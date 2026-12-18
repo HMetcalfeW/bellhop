@@ -382,7 +382,8 @@ reading. Bellhop reads the rate limits Codex writes to its local sessions. For C
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
 hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
 Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
-reading. A stale or missing reading leaves either harness available to launch.
+reading, except Antigravity: its line shows "No reading yet" until a new Antigravity session
+reports usage. A stale or missing reading leaves either harness available to launch.
 
 Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
 the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm

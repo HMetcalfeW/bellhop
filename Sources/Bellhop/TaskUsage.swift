@@ -266,9 +266,10 @@ final class TaskUsage {
         UsageSource.allCases.filter { shows($0) && (summary(for: $0, now: now).status != .missing || isWaiting($0, now: now)) }
     }
 
-    /// Antigravity's line is switched on but no number exists yet: its status line runs only in a new
-    /// session, so the switch would otherwise look broken. Claude's and Codex's lines stay hidden until
-    /// they have something to say.
+    /// Antigravity's line is switched on but no number exists yet, so the switch would otherwise look
+    /// broken. Its status line is known to run in a session that starts after the switch; whether a running
+    /// session picks it up is untested, and a payload without quota never produces a reading. Claude's and
+    /// Codex's lines stay hidden until they have something to say.
     func isWaiting(_ source: UsageSource, now: Date) -> Bool {
         source == .agy && shows(.agy) && summary(for: .agy, now: now).status == .missing
     }

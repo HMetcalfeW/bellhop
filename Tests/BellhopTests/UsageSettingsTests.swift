@@ -699,8 +699,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(SystemRows.usageFootnote == "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on.")
         let note = SystemRows.usageFootnoteWithAgy
         #expect(note.contains("Antigravity usage needs Antigravity CLI’s"))
-        #expect(note.contains("Antigravity shows usage once a new session starts."))
-        #expect(!note.contains("next session"))
+        #expect(note.hasSuffix("Bellhop adds them when switched on. Antigravity usage is read when a new session starts."))
         #expect(note.contains("Claude usage needs Claude Code’s status line"))
     }
 

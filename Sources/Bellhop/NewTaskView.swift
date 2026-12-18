@@ -33,9 +33,20 @@ enum UsageLabel {
         }
     }
 
-    static let waiting = "No reading yet"
-    static let waitingDetail = "Starts with your next Antigravity session"
-    static let waitingAccessibility = "No reading yet. Antigravity usage starts with your next Antigravity session."
+    /// What an enabled line says while it has no reading: the left text, the right-hand detail, and the
+    /// one sentence VoiceOver reads for both. The detail is an instruction, so it stays true for every account.
+    struct WaitingLine: Equatable {
+        let text: String
+        let detail: String
+        var accessibility: String { "\(text). \(detail)." }
+    }
+
+    static let waitingLine = WaitingLine(text: "No reading yet", detail: "Start a new Antigravity session to read it")
+
+    /// The right-hand detail of a line: the waiting instruction, or the reading's own age and state.
+    static func detail(_ summary: UsageSummary, waiting: Bool, now: Date) -> String {
+        waiting ? waitingLine.detail : detail(summary, now: now)
+    }
 
     private static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }
@@ -85,7 +96,7 @@ struct UsageStrip: View {
                 .foregroundStyle(Theme.text1)
                 .frame(width: Self.nameWidth, alignment: .leading)
             if waiting {
-                Text(UsageLabel.waiting).foregroundStyle(Theme.text2)
+                Text(UsageLabel.waitingLine.text).foregroundStyle(Theme.text2)
             } else if summary.reportedLimit {
                 Text("Rate limit reported").foregroundStyle(Phase.error.tint)
             } else {
@@ -102,7 +113,7 @@ struct UsageStrip: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(waiting ? UsageLabel.waitingDetail : UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
+            Text(UsageLabel.detail(summary, waiting: waiting, now: now)).foregroundStyle(Theme.text3)
         }
         .font(Theme.mono(10))
         .lineLimit(1)
@@ -117,7 +128,7 @@ private struct WaitingLabel: ViewModifier {
 
     func body(content: Content) -> some View {
         if waiting {
-            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingAccessibility)
+            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingLine.accessibility)
         } else {
             content
         }

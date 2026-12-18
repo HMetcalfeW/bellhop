@@ -174,13 +174,38 @@ import Testing
     }
 
     @Test func theWaitingLineHasItsOwnWordsAndAccessibilityLabel() {
-        #expect(UsageLabel.waiting == "No reading yet")
-        #expect(UsageLabel.waitingDetail == "Starts with your next Antigravity session")
-        #expect(UsageLabel.waitingAccessibility.contains("No reading yet") && UsageLabel.waitingAccessibility.contains("Antigravity"))
+        let line = UsageLabel.waitingLine
+        #expect(line.text == "No reading yet")
+        #expect(line.detail == "Start a new Antigravity session to read it")
+        #expect(line.accessibility == "\(line.text). \(line.detail).")
+        #expect(line.accessibility == "No reading yet. Start a new Antigravity session to read it.")
         let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        let words = [UsageLabel.waiting, UsageLabel.waitingDetail].map { ($0 as NSString).size(withAttributes: [.font: font]).width }
+        let words = [line.text, line.detail].map { ($0 as NSString).size(withAttributes: [.font: font]).width }
         let room = Metrics.expandedWidth - 2 * 20 - UsageStrip.nameWidth - 2 * 8
         #expect(words.reduce(0, +) < room, "both fit on one line: \(words) of \(room) pt")
+    }
+
+    @Test func aWaitingSummaryUsesTheWaitingDetailAndAnyOtherUsesItsOwn() throws {
+        let now = Date()
+        let waiting = usage(agy: .installed, sources: []).summary(for: .agy, now: now)
+        #expect(UsageLabel.detail(waiting, waiting: true, now: now) == UsageLabel.waitingLine.detail)
+        #expect(UsageLabel.detail(waiting, waiting: false, now: now) == "No usage reading")
+        let fresh = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-120)).summary(for: .agy, now: now)
+        #expect(UsageLabel.detail(fresh, waiting: false, now: now) == UsageLabel.detail(fresh, now: now))
+        #expect(UsageLabel.detail(fresh, waiting: false, now: now) == "Read 2m ago")
+    }
+
+    @Test func aRealReadingNeverReadsAsWaiting() throws {
+        let now = Date()
+        let fresh = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-60))
+        #expect(fresh.summary(for: .agy, now: now).status == .fresh && !fresh.isWaiting(.agy, now: now))
+        let stale = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-3600))
+        #expect(stale.summary(for: .agy, now: now).status == .stale && !stale.isWaiting(.agy, now: now))
+        let window = try #require(LimitWindow(minutes: 300, used: 90, reset: now.addingTimeInterval(60).timeIntervalSince1970))
+        let spent = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
+        spent.record(UsageReading(windows: [window], seenAt: now), for: .agy)
+        let after = now.addingTimeInterval(120)
+        #expect(spent.summary(for: .agy, now: after).status == .reset && !spent.isWaiting(.agy, now: after))
     }
 
     @Test func antigravityGoesStaleAndResetLikeTheOthers() throws {
