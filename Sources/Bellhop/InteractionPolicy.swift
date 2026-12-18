@@ -230,6 +230,16 @@ enum PeekPolicy {
             .min { $0.phase.rank < $1.phase.rank } ?? incoming
     }
 
+    /// What the peek shows at its right. A live approval waiter comes first: its card still needs the
+    /// click, so a stale worker request must not replace the prompt to answer.
+    enum Trailing: Equatable { case clickToAnswer, possiblyStale, elapsed, nothing }
+
+    static func trailing(for session: AgentSession, waiting: Bool, count: Int) -> Trailing {
+        if waiting { return .clickToAnswer }
+        if session.possiblyStaleApproval { return .possiblyStale }
+        return count <= 1 ? .elapsed : .nothing
+    }
+
     static func attentionCount(_ sessions: [AgentSession]) -> Int {
         Set(sessions.filter { $0.phase == .attention || $0.phase == .error }.map(\.id)).count
     }

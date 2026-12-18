@@ -628,6 +628,12 @@ extension AgentSession {
         return true
     }
 
+    /// A detached Codex worker's request on its own row. It keeps the request's real time, so the open
+    /// question count and the finder see it, unlike the `attention` setter's undated request.
+    mutating func showDetachedWorkerRequest(_ request: CodexSubagents.Request?) {
+        pendingAttention = request.map { [PendingAttention(agentID: nil, attention: $0.attention, at: $0.time)] } ?? []
+    }
+
     mutating func replaceCodexSubagents(_ children: [Subagent], requests: [CodexSubagents.Request], at ts: Date) {
         let verifiedIDs = Set(children.map { $0.id.lowercased() })
         let fallback = subagents.filter { child in

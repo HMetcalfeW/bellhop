@@ -1042,7 +1042,7 @@ final class SessionStore {
         let previous = sessions[id]
         var row = session
         let request = worker.pendingApproval(for: id)
-        row.attention = request?.attention
+        row.showDetachedWorkerRequest(request)
         row.possiblyStaleDetachedApproval = request != nil && worker.worker.approvalIsInactive(for: id, asOf: approvalObservedAt)
         row.setPhase(.working, at: request?.time ?? row.updatedAt)
         row.replaceCodexSubagents([], requests: [], at: row.updatedAt)

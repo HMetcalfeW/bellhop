@@ -636,6 +636,88 @@ import Testing
         #expect(h.store.sessions["root"]?.possiblyStaleWorkerIDs.isEmpty == true)
     }
 
+    private let detachedWorker = "20202020-2020-2020-2020-202020202020"
+
+    private func detachedAsk(_ text: String) -> [String: Any] {
+        ["tool_name": "AskUserQuestion", "tool_use_id": "ask",
+         "tool_input": ["questions": [["question": text]]]]
+    }
+
+    @Test func aDetachedWorkersQuestionIsAnOpenQuestionAndFindsWithIsQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = detachedWorker
+        h.event("SessionStart", "root", 0)
+        h.event("PermissionRequest", id, 1, child: id, extra: detachedAsk("Which fixture?"))
+        let row = try #require(h.store.sessions[id])
+        #expect(row.attention?.kind == .question)
+        #expect(row.openQuestions?.count == 1)
+        #expect(row.openQuestions?.preview == "Which fixture?")
+        #expect(SessionMatch.find("is:question ", live: [row], history: []).map(\.target) == [.jump(id)])
+    }
+
+    @Test func aDetachedWorkersPermissionIsNotAnOpenQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = detachedWorker
+        h.event("SessionStart", "root", 0)
+        h.event("PermissionRequest", id, 1, child: id, extra: ["tool_name": "Read", "tool_use_id": "read"])
+        let row = try #require(h.store.sessions[id])
+        #expect(row.attention?.title == "Allow Read?")
+        #expect(row.openQuestions == nil)
+        #expect(SessionMatch.find("is:question ", live: [row], history: []).isEmpty)
+    }
+
+    @Test func dismissingTheDetachedRowRemovesItsQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        _ = try h.ownSpool()
+        let id = detachedWorker
+        h.event("SessionStart", "root", 0)
+        h.event("PermissionRequest", id, 1, child: id, extra: detachedAsk("Which fixture?"))
+        try #require(h.store.sessions[id]?.openQuestions?.count == 1)
+        h.store.dismiss(id)
+        #expect(h.store.sessions[id] == nil)
+        #expect(h.store.ordered.allSatisfy { $0.openQuestions == nil })
+    }
+
+    @Test func thePossiblyStaleLabelDoesNotHideADetachedQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = detachedWorker
+        var observed = at(h.time)
+        h.store.clock = { observed }
+        h.event("SessionStart", "root", 0)
+        h.event("PermissionRequest", id, 1, child: id, extra: detachedAsk("Which fixture?"))
+        observed = at(h.time + AgentSession.subagentExpiry + 2)
+        h.store.prune(now: observed, alive: { _ in false })
+        let row = try #require(h.store.sessions[id])
+        #expect(row.possiblyStaleApproval)
+        #expect(row.openQuestions?.count == 1)
+    }
+
+    @Test func theLiveApprovalWaiterKeepsTheAnswerPromptOverAStaleLabelInThePeek() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = detachedWorker
+        var observed = at(h.time)
+        h.store.clock = { observed }
+        h.event("SessionStart", "root", 0)
+        h.event("PermissionRequest", id, 1, child: id, extra: ["tool_name": "Read", "tool_use_id": "read"])
+        observed = at(h.time + AgentSession.subagentExpiry + 2)
+        h.store.prune(now: observed, alive: { _ in false })
+        let stale = try #require(h.store.sessions[id])
+        try #require(stale.possiblyStaleApproval)
+        #expect(PeekPolicy.trailing(for: stale, waiting: true, count: 1) == .clickToAnswer)
+        #expect(PeekPolicy.trailing(for: stale, waiting: false, count: 1) == .possiblyStale)
+
+        h.event("PreToolUse", id, AgentSession.subagentExpiry + 3, child: id, extra: ["tool_name": "Write"])
+        let fresh = try #require(h.store.sessions[id])
+        #expect(!fresh.possiblyStaleApproval)
+        #expect(PeekPolicy.trailing(for: fresh, waiting: false, count: 1) == .elapsed)
+        #expect(PeekPolicy.trailing(for: fresh, waiting: false, count: 2) == .nothing)
+    }
+
     @Test func ordinaryWorkerApprovalKeepsItsExistingExpiryWithoutStaleLabel() throws {
         let h = try Harness()
         defer { h.clean() }

@@ -727,14 +727,17 @@ struct PeekView: View {
             HStack(spacing: 0) {
                 StateWord(text: band.text, phase: band.phase, dot: false)
                 Spacer(minLength: ui.notch.width + 16)
-                if s.possiblyStaleApproval {
-                    PossiblyStaleLabel().accessibilityHidden(true)
-                } else if ui.approval.waiting.contains(s.id) {
+                switch PeekPolicy.trailing(for: s, waiting: ui.approval.waiting.contains(s.id), count: count) {
+                case .clickToAnswer:
                     Text("Click to answer")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.text2)
-                } else if count <= 1 {
+                case .possiblyStale:
+                    PossiblyStaleLabel().accessibilityHidden(true)
+                case .elapsed:
                     Elapsed(since: s.phaseSince)
+                case .nothing:
+                    EmptyView()
                 }
             }
             .padding(.horizontal, 20)
