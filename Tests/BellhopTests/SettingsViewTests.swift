@@ -101,7 +101,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .submitSearch, .openStore, .playDraft, .saveDraft,
          .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
-         .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+         .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+         .updatePrimary, .toggleUpdateChecks, .openReleases:
         false
     }
 }

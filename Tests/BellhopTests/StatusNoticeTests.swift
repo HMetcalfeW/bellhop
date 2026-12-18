@@ -146,11 +146,13 @@ import Testing
 
     @Test func theWordsAndButtons() {
         #expect(StatusNotice.restartAfterUpdate.title == "Bellhop was updated · Restart to finish")
-        #expect(StatusNotice.restartAfterUpdate.button == ("Restart", .restart))
+        #expect(StatusNotice.restartAfterUpdate.button?.label == "Restart")
+        #expect(StatusNotice.restartAfterUpdate.button?.action == .restart)
         let socket = StatusNotice.eventSocketFailed(reason: "No permission to create Bellhop's socket.")
         #expect(socket.title == "Bellhop can't receive session events")
         #expect(socket.detail == "No permission to create Bellhop's socket.")
-        #expect(socket.button == ("Try Again", .retrySocket))
+        #expect(socket.button?.label == "Try Again")
+        #expect(socket.button?.action == .retrySocket)
     }
 
     @Test(arguments: [
@@ -176,6 +178,74 @@ import Testing
     @Test func theButtonsSayWhatTheyDoToVoiceOver() {
         #expect(StatusNotice.restartAfterUpdate.buttonAccessibilityLabel == "Restart Bellhop to finish updating")
         #expect(StatusNotice.eventSocketFailed(reason: "x").buttonAccessibilityLabel == "Try again to receive session events")
+    }
+
+    // MARK: The updater's notice
+
+    /// Every phase, with what its notice says, whether it has a button, and what VoiceOver reads on it.
+    private static let appUpdateRows: [(phase: UpdatePhase, title: String?, detail: String?, button: String?, voiceOver: String?)] = [
+        (.idle, nil, nil, nil, nil),
+        (.checking, nil, nil, nil, nil),
+        (.upToDate, nil, nil, nil, nil),
+        (.available("0.3.1"), "Bellhop 0.3.1 is available", nil, "Update", "Update Bellhop to 0.3.1"),
+        (.downloading("0.3.1", fraction: nil), "Downloading Bellhop 0.3.1…", nil, nil, nil),
+        (.downloading("0.3.1", fraction: 0.42), "Downloading Bellhop 0.3.1…", nil, nil, nil),
+        (.preparing("0.3.1"), "Preparing Bellhop 0.3.1…", nil, nil, nil),
+        (.ready("0.3.1"), "Bellhop 0.3.1 is ready · Restart to finish", nil, "Restart", "Restart Bellhop to finish updating"),
+        (.installing("0.3.1"), "Installing Bellhop 0.3.1…", nil, nil, nil),
+        (.failed(.unreachable), "Bellhop couldn't update", "Couldn't reach GitHub to check for updates.", "Try Again",
+         "Try updating Bellhop again"),
+        (.failed(.other(code: 4005)), "Bellhop couldn't update", "The update couldn't be installed (error 4005).", "Try Again",
+         "Try updating Bellhop again"),
+    ]
+
+    @Test(arguments: appUpdateRows.indices)
+    func eachPhaseHasItsNoticeOrNone(index: Int) {
+        let row = Self.appUpdateRows[index]
+        let notice = StatusNotice.appUpdate(for: row.phase)
+        #expect(notice?.title == row.title, "\(row.phase)")
+        #expect(notice?.detail == row.detail, "\(row.phase)")
+        #expect(notice?.button?.label == row.button, "\(row.phase)")
+        #expect(notice?.button?.action == (row.button == nil ? nil : NoticeAction.update), "\(row.phase)")
+        if let voiceOver = row.voiceOver { #expect(notice?.buttonAccessibilityLabel == voiceOver) }
+        #expect(notice.map { $0.kind == .appUpdate } ?? true)
+    }
+
+    @Test func aStepInProgressHasNoButtonAndIsNotATarget() {
+        var notices = StatusNotices()
+        notices.raise(StatusNotice.appUpdate(for: .downloading("0.3.1", fraction: 0.1))!)
+        #expect(notices.count == 1, "it still takes its row")
+        #expect(notices.targets.isEmpty, "a row with nothing to click is not a stop for the keyboard")
+        notices.raise(.restartAfterUpdate)
+        #expect(notices.targets == [.notice(.restart)], "the one that has a button still is")
+    }
+
+    @Test func theUpdateNoticeChangesStageInPlaceAndOffersTheButtonOnlyWhereThereIsOne() {
+        var notices = StatusNotices()
+        let first = notices.raise(StatusNotice.appUpdate(for: .available("0.3.1"))!)
+        #expect(first, "new")
+        #expect(notices.targets == [.notice(.update)])
+        let second = notices.raise(StatusNotice.appUpdate(for: .downloading("0.3.1", fraction: nil))!)
+        #expect(!second, "the same row, changed")
+        #expect(notices.targets.isEmpty)
+        let third = notices.raise(StatusNotice.appUpdate(for: .ready("0.3.1"))!)
+        #expect(!third)
+        #expect(notices.targets == [.notice(.update)] && notices.count == 1)
+    }
+
+    @Test func aNoticeWithAButtonIsATargetAndTheOthersKeepTheirs() {
+        var notices = StatusNotices()
+        notices.raise(.eventSocketFailed(reason: "x"))
+        notices.raise(StatusNotice.appUpdate(for: .available("10.10.10"))!)
+        #expect(notices.targets == [.notice(.retrySocket), .notice(.update)])
+    }
+
+    @Test func anUpdateNoticeNeverShowsAPathOrAnErrorText() {
+        let notice = StatusNotice.appUpdate(for: .failed(UpdateFailure(NSError(
+            domain: "x", code: 9, userInfo: [NSLocalizedDescriptionKey: "/Users/someone/secret"]))))
+        let detail = notice?.detail ?? ""
+        #expect(!detail.contains("/Users"))
+        #expect(notice?.detail == "The update couldn't be installed (error 9).")
     }
 
     @Test func anUnknownErrorIsNotPrintedRaw() {
@@ -539,7 +609,7 @@ private final class Rig {
         #expect(StatusNotice.restartAfterUpdate.title == "Bellhop was updated · Restart to finish")
         #expect(StatusNotice.restartAfterDifferentVersion.title
                 == "A different version of Bellhop was installed · Restart to finish")
-        #expect(StatusNotice.restartAfterDifferentVersion.button == ("Restart", .restart))
+        #expect(StatusNotice.restartAfterDifferentVersion.button?.action == .restart)
     }
 }
 

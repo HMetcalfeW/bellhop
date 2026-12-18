@@ -221,6 +221,12 @@ final class IslandController: NSObject {
     var retryEventSocket: (() -> Void)?
     /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
     var updateWatch: UpdateWatch?
+    /// Bellhop's own updater. Nil in a source build and in tests until one is set: About then has no
+    /// Updates group and no update action does anything. Setting it starts following its phase.
+    var updates: UpdateModel? {
+        didSet { followUpdates() }
+    }
+    private var updatesEpoch = 0
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -511,7 +517,18 @@ final class IslandController: NSObject {
             if let version { $0.version = version }
             if let build { $0.build = build }
         }
+        readUpdates()
         readGeneral()
+    }
+
+    /// Gives a freshly built settings model the updater's phase and switch.
+    private func readUpdates() {
+        guard let updates else { return }
+        let (phase, automatic) = MainActor.assumeIsolated { (updates.phase, updates.automaticChecks) }
+        settingsModel?.updateSystem {
+            $0.update = phase
+            $0.updateChecksAutomatically = automatic
+        }
     }
 
     /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a
@@ -1242,6 +1259,37 @@ final class IslandController: NSObject {
         raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
     }
 
+    /// Keeps the notice and About's state in step with the updater, now and after every change.
+    /// The change handler runs before the value changes, so it only hops to the main queue and reads there.
+    private func followUpdates() {
+        updatesEpoch += 1
+        let epoch = updatesEpoch
+        guard let updates else {
+            clearNotice(.appUpdate)
+            settingsModel?.updateSystem { $0.update = nil }
+            return
+        }
+        let weakSelf = WeakController(value: self)
+        let (phase, automatic) = MainActor.assumeIsolated {
+            withObservationTracking { (updates.phase, updates.automaticChecks) } onChange: {
+                DispatchQueue.main.async {
+                    guard let self = weakSelf.value, self.updatesEpoch == epoch else { return }
+                    self.followUpdates()
+                }
+            }
+        }
+        if let notice = StatusNotice.appUpdate(for: phase) {
+            // The island never opens itself for an update: the grey ring on the collapsed island is the whole announcement.
+            raiseNotice(notice, announce: false)
+        } else {
+            clearNotice(.appUpdate)
+        }
+        settingsModel?.updateSystem {
+            $0.update = phase
+            $0.updateChecksAutomatically = automatic
+        }
+    }
+
     private func performNotice(_ action: NoticeAction) {
         guard !ui.settingsOpen else { return }
         switch action {
@@ -1251,6 +1299,10 @@ final class IslandController: NSObject {
         case .retrySocket:
             guard ui.notices.contains(.eventSocketFailed) else { return }
             retryEventSocket?()
+        case .update:
+            // A step in progress has no button, so a stale press (a key held down) finds nothing to do.
+            guard ui.notices.items.contains(where: { $0.kind == .appUpdate && $0.button != nil }) else { return }
+            MainActor.assumeIsolated { updates?.primary() }
         }
     }
 
@@ -1506,6 +1558,9 @@ final class IslandController: NSObject {
             let shortcuts = general.setWaitingShortcut(shortcut)
             settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .openRepository: openExternal(AboutInfo.repositoryURL)
+        case .updatePrimary: MainActor.assumeIsolated { updates?.primary() }
+        case .setUpdateChecks(let on): MainActor.assumeIsolated { updates?.setAutomaticChecks(on) }
+        case .openReleases: openExternal(AboutInfo.releasesURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
         }

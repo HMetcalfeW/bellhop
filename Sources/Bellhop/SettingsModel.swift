@@ -57,6 +57,9 @@ enum SettingsEffect: Equatable {
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
     case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
+    case updatePrimary       // About's first Updates row: check, update or restart, whichever the phase offers
+    case setUpdateChecks(Bool)   // About's Check Automatically switch
+    case openReleases        // About's Release Notes row: opens `AboutInfo.releasesURL`, never data
     case protectPhonePairing(Bool)
     case quit
 }
@@ -260,6 +263,7 @@ final class SettingsModel {
     var pageHeight: CGFloat {
         SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
+            + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
     }
 
     // MARK: Reading
@@ -368,7 +372,8 @@ final class SettingsModel {
         case .smart(let action): performSmart(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             menu(a)
         }
     }
@@ -747,6 +752,18 @@ extension SettingsModel {
         case .quit:
             guard route == .about else { return }
             effect(.quit)
+        case .updatePrimary:
+            // A row that is dimmed while a step runs is not a target, and neither is its key.
+            guard route == .about, let phase = system.update,
+                  SystemRows.updateRow(phase, automaticChecks: system.updateChecksAutomatically).isTarget else { return }
+            effect(.updatePrimary)
+        case .toggleUpdateChecks:
+            guard route == .about, system.update != nil else { return }
+            system.updateChecksAutomatically.toggle()
+            effect(.setUpdateChecks(system.updateChecksAutomatically))
+        case .openReleases:
+            guard route == .about else { return }
+            effect(.openReleases)
         default: break
         }
     }
@@ -840,7 +857,8 @@ extension SettingsModel {
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage, .openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
-        case .about: [.openRepository, .quit]
+        case .about:
+            (system.update == nil ? [] : [.updatePrimary, .toggleUpdateChecks, .openReleases]) + [.openRepository, .quit]
         case .smart: smartKeyRows
         case .smartModel: smart.modelKeyRows
         case .smartSent: []
@@ -1791,6 +1809,10 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
+    case aboutSource = "about-source", aboutUpdateAvailable = "about-update-available",
+         aboutUpdateDownloading = "about-update-downloading", aboutUpdateReady = "about-update-ready",
+         aboutUpdateFailed = "about-update-failed", aboutUpdateHover = "about-update-hover",
+         aboutUpdateLong = "about-update-long"
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
     var fileName: String { "settings-\(rawValue)" }
@@ -1803,7 +1825,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
-        case .about: .about
+        case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateReady,
+             .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong: .about
         }
     }
 
@@ -1833,7 +1856,14 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
-        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .about: .healthy
+        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .aboutSource: .healthy
+        case .about: .release(.idle)
+        case .aboutUpdateAvailable, .aboutUpdateHover: .release(.available("0.3.1"))
+        case .aboutUpdateDownloading: .release(.downloading("0.3.1", fraction: 0.42))
+        case .aboutUpdateReady: .release(.ready("0.3.1"))
+        case .aboutUpdateFailed: .release(.failed(.unreachable))
+        // The longest version string the row and the notice have to hold.
+        case .aboutUpdateLong: .release(.available("10.10.10"), version: "10.10.9", build: "1009")
         }
     }
 
@@ -1847,6 +1877,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse: .toggleHoverOpen
         case .about: .openRepository
+        case .aboutUpdateHover: .updatePrimary
         default: nil
         }
     }
