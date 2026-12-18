@@ -554,6 +554,7 @@ struct SettingsAboutPage: View {
             .padding(.horizontal, SettingsGrid.pad)
             .frame(height: 40)
             .accessibilityElement(children: .combine)
+            if let phase = model.systemState.update { updatesGroup(phase, model.systemState).padding(.top, groupGap) }
             VStack(spacing: 0) {
                 SettingsRow(place: .first, hot: ui.isHot(.openRepository)) {
                     Text("GitHub").font(.system(size: 13)).foregroundStyle(Theme.text1)
@@ -584,6 +585,64 @@ struct SettingsAboutPage: View {
             .settingsTarget(.quit)
             .padding(.top, groupGap)
         }
+    }
+
+    /// Check for Updates (or Update, or Restart: one row for the phase), the automatic-check switch
+    /// and the notes link, with the line that says what the checks do under them.
+    private func updatesGroup(_ phase: UpdatePhase, _ state: SystemSettingsState) -> some View {
+        let row = SystemRows.updateRow(phase, automaticChecks: state.updateChecksAutomatically)
+        return VStack(spacing: 0) {
+            updateRow(row)
+            SettingsSwitchRow(title: "Check Automatically", on: state.updateChecksAutomatically,
+                              hot: ui.isHot(.toggleUpdateChecks), place: .middle)
+                .contentShape(Rectangle())
+                .settingsTarget(.toggleUpdateChecks)
+            SettingsRow(place: .last, hot: ui.isHot(.openReleases)) {
+                Text("Release Notes").font(.system(size: 13)).foregroundStyle(Theme.text1)
+                Spacer(minLength: 12)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(SettingsText.tertiary(hot: ui.isHot(.openReleases)))
+            }
+            .contentShape(Rectangle())
+            .accessibilityLabel("Release Notes")
+            .settingsTarget(.openReleases)
+            footnote(row)
+        }
+    }
+
+    /// `SettingsGroupFooter`'s line, one grey lighter when it reports a failure.
+    private func footnote(_ row: UpdateRow) -> some View {
+        Text(row.footnote)
+            .font(.system(size: 11))
+            .foregroundStyle(row.level == .secondary ? Theme.text2 : Theme.text3)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, SettingsGrid.pad)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    /// The row is a target only where the phase offers an action; otherwise it is dimmed like a busy hook switch.
+    @ViewBuilder
+    private func updateRow(_ row: UpdateRow) -> some View {
+        let action = SettingsAction.updatePrimary
+        let drawn = SettingsRow(place: .first, hot: row.isTarget && ui.isHot(action)) {
+            // Only the words are dimmed: the row keeps its fill, like the group it belongs to.
+            Group {
+                Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Spacer(minLength: 12)
+                if let value = row.value {
+                    Text(value).font(.system(size: 13)).foregroundStyle(Theme.text2).lineLimit(1)
+                }
+            }
+            .opacity(row.isTarget ? 1 : 0.4)
+        }
+        .contentShape(Rectangle())
+        .accessibilityLabel(row.title)
+        .accessibilityValue(row.value ?? "")
+        if row.isTarget { drawn.settingsTarget(action) } else { drawn }
     }
 }
 

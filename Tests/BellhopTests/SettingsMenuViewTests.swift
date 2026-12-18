@@ -591,6 +591,100 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list.suffix(2) == [.openRepository, .quit])
     }
 
+    // MARK: About's Updates group
+
+    private func aboutWithUpdater(_ phase: UpdatePhase = .idle, checks: Bool = true) -> (SettingsModel, EffectLog) {
+        let log = EffectLog()
+        let model = opened(log, .release(phase, automaticChecks: checks))
+        model.perform(.openPage(.about))
+        return (model, log)
+    }
+
+    @Test func theUpdatesRowsJoinAboutOnlyWhenThereIsAnUpdater() {
+        let (withUpdater, _) = aboutWithUpdater()
+        #expect(withUpdater.keyRows == [.updatePrimary, .toggleUpdateChecks, .openReleases, .openRepository, .quit])
+        let source = opened(EffectLog())
+        source.perform(.openPage(.about))
+        #expect(source.keyRows == [.openRepository, .quit], "without an updater About lists only GitHub and Quit")
+        #expect(source.pageHeight == SettingsLayout.compact, "and keeps the short page height")
+        #expect(withUpdater.pageHeight == SettingsLayout.compact + SettingsLayout.aboutUpdates)
+        #expect(SettingsLayout.compact + SettingsLayout.aboutUpdates <= SettingsLayout.full)
+    }
+
+    @Test func aDimmedFirstRowIsNotAKeyStopAndTheOtherTwoStillAre() {
+        for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .downloading("0.3.1", fraction: nil),
+                      .preparing("0.3.1"), .installing("0.3.1")] {
+            let (model, _) = aboutWithUpdater(phase)
+            #expect(model.keyRows == [.toggleUpdateChecks, .openReleases, .openRepository, .quit], "\(phase)")
+        }
+        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+            let (model, _) = aboutWithUpdater(phase)
+            #expect(model.keyRows.first == .updatePrimary, "\(phase)")
+        }
+    }
+
+    @Test func theFirstRowAsksTheUpdaterOnlyWhereThePhaseOffersAnAction() {
+        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+            let (model, log) = aboutWithUpdater(phase)
+            model.perform(.updatePrimary)
+            #expect(log.list.last == .updatePrimary, "\(phase)")
+        }
+        for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .preparing("0.3.1"), .installing("0.3.1")] {
+            let (model, log) = aboutWithUpdater(phase)
+            let before = log.list
+            model.perform(.updatePrimary)
+            #expect(log.list == before, "\(phase): a dimmed row is not a target, and neither is its key")
+        }
+    }
+
+    @Test func theSwitchFlipsAndAsksForTheNewValueEachTime() {
+        let (model, log) = aboutWithUpdater(checks: true)
+        model.perform(.toggleUpdateChecks)
+        #expect(!model.systemState.updateChecksAutomatically)
+        #expect(log.list.last == .setUpdateChecks(false))
+        model.perform(.toggleUpdateChecks)
+        #expect(model.systemState.updateChecksAutomatically)
+        #expect(log.list.last == .setUpdateChecks(true))
+    }
+
+    @Test func theReleaseNotesRowAsksToOpenTheReleasesPage() {
+        let (model, log) = aboutWithUpdater()
+        model.perform(.openReleases)
+        #expect(log.list.last == .openReleases)
+    }
+
+    @Test func withNoUpdaterTheFirstTwoDoNothing() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.about))
+        let before = log.list
+        model.perform(.updatePrimary)
+        model.perform(.toggleUpdateChecks)
+        #expect(log.list == before)
+        #expect(model.systemState.updateChecksAutomatically, "the switch did not move either")
+    }
+
+    @Test func noneOfTheThreeActsOffTheAboutPage() {
+        let log = EffectLog()
+        let model = opened(log, .release(.available("0.3.1")))
+        let before = log.list
+        let three: [SettingsAction] = [.updatePrimary, .toggleUpdateChecks, .openReleases]
+        for action in three { model.perform(action) }  // the root
+        for kind in [RootRowKind.hooks, .general, .sounds] {
+            model.perform(.openPage(kind))
+            for action in three { model.perform(action) }
+            model.perform(.back)
+        }
+        #expect(log.list == before, "nothing was asked for: \(log.list)")
+        #expect(model.systemState.updateChecksAutomatically)
+    }
+
+    @Test func theUpdatesRowsAreKeyRowsAndNotListRows() {
+        for action in [SettingsAction.updatePrimary, .toggleUpdateChecks, .openReleases] {
+            #expect(action.isRow && !action.inList && !action.hasChevron, "\(action)")
+        }
+    }
+
     @Test func theRepositoryIsHttpsOnGitHubAndTheAllowListStillRefusesIt() {
         let url = AboutInfo.repositoryURL
         #expect(url.scheme == "https" && url.host == "github.com")

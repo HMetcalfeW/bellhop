@@ -3,14 +3,16 @@ import SwiftUI
 struct SessionFinderView: View {
     let ui: IslandUI
     let results: [SessionMatch]
+    let now: Date
     @Environment(\.bellhopSnapshot) private var snapshot
 
     private let placeholder = "Title, project, worktree, branch, or harness"
 
-    private var selection: IslandTarget? {
+    var selection: IslandTarget? {
         if let hover = ui.hovered {
             if hover.isJumpRecoveryAction { return nil }
             if results.contains(where: { $0.target == hover }) { return hover }
+            if case .jump = hover, SessionMatch.questionsOnly(ui.finderQuery) { return nil }
         }
         return results.first?.target
     }
@@ -70,6 +72,7 @@ struct SessionFinderView: View {
                     .foregroundStyle(Theme.text2)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if let questions = result.openQuestions { questionLine(questions) }
             }
             Spacer(minLength: 8)
             Text(result.target.sessionID == nil ? "Resume" : "Jump")
@@ -77,9 +80,28 @@ struct SessionFinderView: View {
                 .foregroundStyle(hot ? Theme.text1 : Theme.text2)
         }
         .padding(.horizontal, 10)
-        .frame(height: 42)
+        .frame(height: result.openQuestions == nil ? 42 : 58)
         .background(HoverFill(hot: hot))
         .help(result.cwd)
         .islandTarget(result.target)
+    }
+
+    private func questionLine(_ questions: OpenQuestions) -> some View {
+        let remaining = questions.count - 1
+        return HStack(spacing: 6) {
+            Text(questions.preview)
+                .lineLimit(1)
+            if remaining > 0 {
+                Text("+\(remaining)")
+                    .monospacedDigit()
+                    .fixedSize()
+                    .accessibilityLabel("\(remaining) more \(remaining == 1 ? "question" : "questions")")
+            }
+            Text("Waiting \(Elapsed.format(now.timeIntervalSince(questions.since)))")
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.text2)
     }
 }

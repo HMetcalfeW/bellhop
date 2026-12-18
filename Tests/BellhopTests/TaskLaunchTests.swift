@@ -295,8 +295,12 @@ import Testing
         let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: .installed)
         let sessions = (0..<30).map { session("\($0)") }
         let original = Metrics.bodySize(.expanded, ui, sessions, [])
-        ui.taskUsage = usage
+        let nothingToShow = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: nil)
+        ui.taskUsage = nothingToShow
         #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height, "no data, no strip")
+        ui.taskUsage = usage
+        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height(lines: 1),
+                "the waiting line counts like any other line")
         for source in UsageSource.allCases {
             let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
             usage.record(UsageReading(windows: [window], seenAt: Date()), for: source)

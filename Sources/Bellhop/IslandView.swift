@@ -55,6 +55,8 @@ final class IslandUI {
     var mode: IslandMode = .collapsed
     var hovering = false
     var hovered: IslandTarget?
+    /// The controller currently accepts plain digit jumps in the live list.
+    var showsJumpHints = false
     var peekID: String?
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
@@ -273,6 +275,13 @@ enum Metrics {
             groups.append(SessionGroup(title: last.title, sessions: last.sessions + newcomers))
         }
         return groups
+    }
+
+    static func questionControl(in groups: [SessionGroup], live: [AgentSession]) -> (sectionID: String, count: Int)? {
+        // A freeze can keep a new question outside Needs you, or leave it without that heading entirely.
+        guard let section = groups.first(where: { $0.title == RowText.sectionTitle(.attention) }) ?? groups.first else { return nil }
+        let count = live.reduce(0) { $0 + ($1.openQuestions?.count ?? 0) }
+        return count > 0 ? (section.id, count) : nil
     }
 
     /// Recent sessions not already live. Unexpanded it returns one past the limit, which is how the
@@ -871,7 +880,7 @@ struct ExpandedView: View {
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
             if ui.finderOpen {
-                SessionFinderView(ui: ui, results: matches)
+                SessionFinderView(ui: ui, results: matches, now: now)
             } else {
                 ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 ApprovalBlock(ui: ui, sessions: sessions)
@@ -889,12 +898,15 @@ struct ExpandedView: View {
         let groups = Metrics.groups(sessions, frozen: ui.frozen)
         let labels = RowLabels(sessions)
         let recent = Metrics.historyRows(history, expanded: ui.historyExpanded)
+        let questionControl = Metrics.questionControl(in: groups, live: sessions)
         var next = 0
         let starts: [Int] = groups.map { g in defer { next += g.sessions.count }; return next }
         return VStack(spacing: Metrics.sectionGap) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { gi, g in
                 VStack(spacing: 0) {
-                    SectionHeader(title: g.title, count: g.sessions.count)
+                    SectionHeader(counts: RowText.sectionCounts(g),
+                                  questionCount: questionControl?.sectionID == g.id ? questionControl?.count ?? 0 : 0,
+                                  questionsHot: ui.hovered == .findQuestions)
                     ForEach(Array(g.sessions.enumerated()), id: \.element.id) { i, s in
                         SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i)
                             .id(IslandTarget.jump(s.id))
@@ -907,7 +919,7 @@ struct ExpandedView: View {
             if !history.isEmpty, ui.historyOpen {
                 VStack(spacing: 0) {
                     if sessions.isEmpty {
-                        SectionHeader(title: "Recent", count: recent.rows.count)
+                        SectionHeader(counts: [.init(title: "Recent", count: recent.rows.count)])
                     } else {
                         HistoryToggleRow(ui: ui, count: historyTotal, order: next)
                             .id(IslandTarget.historyToggle)
@@ -1008,9 +1020,6 @@ private struct StatusNoticeRow: View {
     let ui: IslandUI
 
     var body: some View {
-        let button = notice.button
-        let target = IslandTarget.notice(button.action)
-        let hot = ui.hovered == target
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(notice.title)
@@ -1025,38 +1034,64 @@ private struct StatusNoticeRow: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(button.label)
-                .font(.system(size: 12))
-                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
-                .padding(.horizontal, 9)
-                .frame(height: 25)
-                .background(HoverFill(hot: hot, radius: 8))
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
-                .islandTarget(target)
-                .accessibilityLabel(notice.buttonAccessibilityLabel)
+            if let button = notice.button { buttonView(button) }
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.statusNoticeHeight)
     }
+
+    private func buttonView(_ button: (label: String, action: NoticeAction)) -> some View {
+        let target = IslandTarget.notice(button.action)
+        let hot = ui.hovered == target
+        return Text(button.label)
+            .font(.system(size: 12))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .padding(.horizontal, 9)
+            .frame(height: 25)
+            .background(HoverFill(hot: hot, radius: 8))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
+            .islandTarget(target)
+            .accessibilityLabel(notice.buttonAccessibilityLabel)
+    }
 }
 
 struct SectionHeader: View {
-    let title: String
-    let count: Int
+    let counts: [RowText.SectionCount]
+    var questionCount = 0
+    var questionsHot = false
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.text3)
-            Text("\(count)")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(Theme.text3)
+            ForEach(Array(counts.enumerated()), id: \.element.title) { index, section in
+                if index > 0 {
+                    Text("·").font(.system(size: 11)).accessibilityHidden(true)
+                }
+                Text(section.title)
+                    .font(.system(size: 11, weight: .semibold))
+                if let count = section.count {
+                    Text("\(count)")
+                        .font(.system(size: 11).monospacedDigit())
+                }
+            }
+            if questionCount > 0 { questionsButton }
             Spacer()
         }
+        .foregroundStyle(Theme.text3)
         .padding(.horizontal, 10)
         .padding(.top, 8)
         .frame(height: Metrics.sectionHeader, alignment: .center)
+    }
+
+    private var questionsButton: some View {
+        Text("Questions \(questionCount)")
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(questionsHot ? Theme.text1 : Theme.text2)
+            .padding(.horizontal, 7)
+            .frame(height: 18)
+            .background(HoverFill(hot: questionsHot, radius: 6))
+            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fillRaised))
+            .islandTarget(.findQuestions)
+            .accessibilityLabel("Show \(questionCount) open \(questionCount == 1 ? "question" : "questions")")
     }
 }
 
@@ -1168,8 +1203,15 @@ struct SessionRow: View {
     var animateIn = true
     var inPeek = false
 
+    var jumpHint: Int? {
+        guard !inPeek, ui.mode == .expanded, !ui.editorOpen, ui.showsJumpHints,
+              (0..<9).contains(order) else { return nil }
+        return order + 1
+    }
+
     var body: some View {
         let s = session
+        let shortcut = jumpHint
         let onDismiss = ui.hovered == .dismiss(s.id)
         let hot = DismissButton.isArmed(hovered: ui.hovered, id: s.id)
         let a = s.phase == .attention ? s.attention : nil
@@ -1240,6 +1282,18 @@ struct SessionRow: View {
                     .frame(height: 16)
                 }
                 .frame(width: 64, alignment: .trailing)
+                .overlay(alignment: .topLeading) {
+                    if let shortcut {
+                        Text("\(shortcut)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(Theme.text3)
+                            .fixedSize()
+                            .frame(height: 16)
+                            .offset(x: -10)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -1248,6 +1302,7 @@ struct SessionRow: View {
         .background(HoverFill(hot: hot).padding(.vertical, 1.5))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
+        .accessibilityHint(shortcut.map { "Press \($0) to jump to this session" } ?? "")
         .modifier(Stagger(index: animateIn ? order : -1000))
     }
 }

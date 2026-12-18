@@ -73,9 +73,8 @@ extension NewTaskSources {
         Run.detached(executable, args, discardStderr: true, completion: completion)
     }
 
-    /// What the running app gives the New Task form: Claude's settings files, the hook binary's
-    /// `codex-models`, and the remembered choice in Bellhop's support folder. Only `BELLHOP_HOME` is
-    /// read from the environment.
+    /// Claude's settings files, Codex's model list and folder settings, and Bellhop's last choices.
+    /// Only `BELLHOP_HOME` is read from the environment here.
     static func live() -> NewTaskSources {
         let override = ProcessInfo.processInfo.environment["BELLHOP_HOME"] ?? ""
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -87,7 +86,8 @@ extension NewTaskSources {
             // The child inherits the environment: bellhop-hook builds its own allow-listed one for Codex
             // and needs PATH and CODEX_HOME to find it.
             codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
-            memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")))
+            memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")),
+            codexSettings: HarnessSettingsStore.live())
     }
 }
 
@@ -185,6 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.eventSocketResult(socketFailure)
         island.restartApp = { AppRelauncher.live().restart() }
         island.updateWatch = UpdateWatch.live()
+        // Nil in a source build: the island then has no updater at all, and `--snapshot` never gets here.
+        island.updates = MainActor.assumeIsolated { Updates.live() }
         updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
             island?.checkForUpdate()
         }

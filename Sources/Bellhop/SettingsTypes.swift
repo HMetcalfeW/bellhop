@@ -93,6 +93,8 @@ enum SettingsAction: Hashable {
     case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
+    // About's Updates group.
+    case updatePrimary, toggleUpdateChecks, openReleases
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
@@ -112,7 +114,8 @@ enum SettingsAction: Hashable {
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
         }
     }
@@ -134,7 +137,8 @@ enum SettingsAction: Hashable {
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
@@ -194,6 +198,8 @@ enum SettingsLayout {
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
+    /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.
+    static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
     /// The Antigravity row of the Usage group, when it shows.
     static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
     /// The Usage footnote runs to a second line once it names Antigravity as well.

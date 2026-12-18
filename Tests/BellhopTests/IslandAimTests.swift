@@ -46,6 +46,46 @@ import Testing
         #expect(ids(Metrics.groups(after, frozen: frozen)) == ["a", "b", "c"])
     }
 
+    @Test func theFrozenYourTurnHeadingCountsOnlyCurrentReadyAndFinishedRows() throws {
+        let before = rows([("done", .yourTurn), ("ready", .idle)])
+        let frozen = FrozenOrder(Metrics.groups(before))
+        let after = rows([("ready", .idle), ("done", .working)])
+        let held = try #require(Metrics.groups(after, frozen: frozen).first)
+        #expect(held.title == "Your turn")
+        #expect(held.sessions.map(\.id) == ["done", "ready"])
+        #expect(RowText.sectionCounts(held) == [.init(title: "Ready", count: 1)])
+
+        let working = rows([("ready", .working), ("done", .working)])
+        let stillHeld = try #require(Metrics.groups(working, frozen: frozen).first)
+        #expect(stillHeld.sessions.map(\.id) == ["done", "ready"])
+        #expect(RowText.sectionCounts(stillHeld) == [.init(title: "Your turn", count: nil)])
+    }
+
+    @MainActor @Test func jumpHintsMatchFrozenTargetsThroughTheNinthLiveRow() {
+        let before = rows([("waiting", .attention), ("ready", .idle)] + (1...8).map { ("w\($0)", .working) })
+        let frozen = FrozenOrder(Metrics.groups(before))
+        let after = rows([("w8", .attention), ("ready", .working), ("waiting", .yourTurn)]
+                         + (1...7).map { ("w\($0)", .working) })
+        let held = Metrics.groups(after, frozen: frozen).flatMap(\.sessions)
+        #expect(held.map(\.id) == before.map(\.id))
+
+        let keyRows: [IslandTarget] = [.approvalCard] + held.map { .jump($0.id) } + [.historyToggle, .resume("past")]
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.showsJumpHints = true
+        ui.frozen = frozen
+        let labels = RowLabels(after)
+        let hints = held.enumerated().map { index, session in
+            SessionRow(session: session, ui: ui, labels: labels, order: index).jumpHint
+        }
+        #expect(hints == (1...9).map { Optional($0) } + [nil])
+        for (index, hint) in hints.enumerated() {
+            if let hint {
+                #expect(KeyPolicy.jumpTarget(index: hint - 1, order: keyRows) == .jump(held[index].id))
+            }
+        }
+    }
+
     @Test func aFreezeOfNothingLetsTheLiveOrderStand() {
         let frozen = FrozenOrder(Metrics.groups([]))
         let after = rows([("w", .working), ("t", .yourTurn)])

@@ -39,6 +39,7 @@ enum Snapshot {
                 var hover: IslandTarget? = nil
                 var historyOpen = false
                 var freezeBeforeQuestion = false
+                var showsJumpHints = false
                 var recovery: JumpIssue? = nil
                 var recentRecovery = false
                 var finderQuery: String? = nil
@@ -56,6 +57,7 @@ enum Snapshot {
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-keyboard", store: full, history: recent, mode: .expanded, showsJumpHints: true),
                 Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-long-folder-paths", store: demoLongFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-same-folder", store: sameFolder, history: noHistory, mode: .expanded),
@@ -81,6 +83,8 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
+                Shot(name: "12-session-finder-questions", store: demoStore(questionBatch: true), history: history,
+                     mode: .expanded, finderQuery: "is:question "),
                 Shot(name: "12-session-finder-recovery", store: full, history: history, mode: .expanded,
                      recovery: .automationDenied, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
@@ -118,6 +122,21 @@ enum Snapshot {
                      notices: [.restartAfterDifferentVersion]),
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
                      notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
+                Shot(name: "16-collapsed-notice-app-update", store: full, history: history, mode: .collapsed,
+                     notices: [updateNotice(.available("0.3.1"))]),
+                Shot(name: "16-notice-app-update-available", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.available("0.3.1"))]),
+                Shot(name: "16-notice-app-update-available-hover", store: full, history: recent, mode: .expanded,
+                     hover: .notice(.update), notices: [updateNotice(.available("0.3.1"))]),
+                Shot(name: "16-notice-app-update-downloading", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.downloading("0.3.1", fraction: 0.42))]),
+                Shot(name: "16-notice-app-update-ready", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.ready("0.3.1"))]),
+                Shot(name: "16-notice-app-update-failed", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.failed(.unreachable))]),
+                // The longest version string the title and its button have to share a row with.
+                Shot(name: "16-notice-app-update-long", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.available("10.10.10"))]),
                 Shot(name: "17-expanded-smart-titles", store: smart, history: noHistory, mode: .expanded),
                 Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
                 Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
@@ -131,6 +150,7 @@ enum Snapshot {
                 let ui = IslandUI()
                 ui.notch = shot.approval?.notch ?? CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
+                ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
                 if let approval = shot.approval { ui.approval = approval.display(sessions: shot.store.ordered, at: Date()) }
                 ui.peekGeneration = 1
@@ -200,6 +220,11 @@ enum Snapshot {
         if localIcons { for agent in ["claude", "codex", "agy"] { icons.resolveNow(agent: agent) } }
     }
 
+    /// The updater's notice for a phase in a shot; every phase used here has one.
+    static func updateNotice(_ phase: UpdatePhase) -> StatusNotice {
+        StatusNotice.appUpdate(for: phase)!
+    }
+
     @MainActor static func write(_ view: some View, _ url: URL) {
         guard let img = render(view) else { return }
         writeCG(img, url)
@@ -249,9 +274,10 @@ enum Snapshot {
     /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
     /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
     /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
+    /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
     private enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
-        case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy"
+        case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy", waitingAgy = "waiting-agy"
 
         var sources: [UsageSource] {
             switch self {
@@ -260,8 +286,12 @@ enum Snapshot {
             case .none: []
             case .threeLines, .staleAgy: [.claude, .codex, .agy]
             case .agyOnly: [.agy]
+            case .waitingAgy: [.claude, .codex, .agy]
             }
         }
+
+        /// The sources that have a reading; Antigravity's status line is on without one in `waitingAgy`.
+        var readings: [UsageSource] { self == .waitingAgy ? [.claude, .codex] : sources }
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
@@ -270,7 +300,7 @@ enum Snapshot {
                               claudeStatus: on.contains(.claude) ? .installed : .absent,
                               agyStatus: on.contains(.agy) ? .installed : .absent, showCodex: on.contains(.codex))
         let used: [UsageSource: Double] = [.claude: 78, .codex: 36, .agy: 52]
-        for source in on {
+        for source in demo.readings {
             let stale = demo == .stale || (demo == .staleAgy && source == .agy)
             let seenAt = now.addingTimeInterval(stale ? -3600 : -120)
             let limits = [
@@ -318,7 +348,7 @@ enum Snapshot {
 
     /// Five sessions: four in one folder, one Codex, one working row with two subagents and a
     /// shell, one with a dev server still running, one untitled.
-    static func demoStore(only: Set<String>? = nil) -> SessionStore {
+    static func demoStore(only: Set<String>? = nil, questionBatch: Bool = false) -> SessionStore {
         let projects = demoRoot.appendingPathComponent("Projects").path
         let site = "\(projects)/site"
         let store = inlineStore()
@@ -352,9 +382,13 @@ enum Snapshot {
                     "tool_input": ["file_path": "\(projects)/bellhop/Sources/Bellhop/IslandController.swift"]], ago: 20)
 
         send("d2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Codex hook installer", "model": "claude-sonnet-5-5"], ago: 12 * 60)
+        var questions: [[String: Any]] = [
+            ["question": "Install the Codex hooks globally or only for this project?",
+             "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]],
+        ]
+        if questionBatch { questions.append(["question": "Keep the current hook settings?"]) }
         send("d2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
-                    "tool_input": ["questions": [["question": "Install the Codex hooks globally or only for this project?",
-                                                  "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]]]]],
+                    "tool_input": ["questions": questions]],
              ago: 75)
 
         send("d3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix flaky history parser test", "model": "gpt-6.2-sol"],

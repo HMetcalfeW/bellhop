@@ -33,6 +33,21 @@ enum UsageLabel {
         }
     }
 
+    /// What an enabled line says while it has no reading: the left text, the right-hand detail, and the
+    /// one sentence VoiceOver reads for both. The detail is an instruction, so it stays true for every account.
+    struct WaitingLine: Equatable {
+        let text: String
+        let detail: String
+        var accessibility: String { "\(text). \(detail)." }
+    }
+
+    static let waitingLine = WaitingLine(text: "No reading yet", detail: "Start a new Antigravity session to read it")
+
+    /// The right-hand detail of a line: the waiting instruction, or the reading's own age and state.
+    static func detail(_ summary: UsageSummary, waiting: Bool, now: Date) -> String {
+        waiting ? waitingLine.detail : detail(summary, now: now)
+    }
+
     private static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }
         return minutes == 10_080 ? "Week" : duration(Double(minutes) * 60)
@@ -74,12 +89,15 @@ struct UsageStrip: View {
 
     private func line(_ source: UsageSource) -> some View {
         let summary = usage.summary(for: source, now: now)
+        let waiting = usage.isWaiting(source, now: now)
         return HStack(spacing: 8) {
             Text(source.name)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.text1)
                 .frame(width: Self.nameWidth, alignment: .leading)
-            if summary.reportedLimit {
+            if waiting {
+                Text(UsageLabel.waitingLine.text).foregroundStyle(Theme.text2)
+            } else if summary.reportedLimit {
                 Text("Rate limit reported").foregroundStyle(Phase.error.tint)
             } else {
                 ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
@@ -95,11 +113,25 @@ struct UsageStrip: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
+            Text(UsageLabel.detail(summary, waiting: waiting, now: now)).foregroundStyle(Theme.text3)
         }
         .font(Theme.mono(10))
         .lineLimit(1)
         .frame(height: Self.lineHeight)
+        .modifier(WaitingLabel(waiting: waiting))
+    }
+}
+
+/// Reads the waiting line as one sentence instead of its two fragments.
+private struct WaitingLabel: ViewModifier {
+    let waiting: Bool
+
+    func body(content: Content) -> some View {
+        if waiting {
+            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingLine.accessibility)
+        } else {
+            content
+        }
     }
 }
 

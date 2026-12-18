@@ -13,7 +13,7 @@ extension Snapshot {
     /// Which part of the panel a status item shot draws under the item.
     private enum StatusPanel {
         case none
-        case island(store: SessionStore, history: HistoryStore, mode: IslandMode, peek: String?)
+        case island(store: SessionStore, history: HistoryStore, mode: IslandMode, peek: String?, notices: [StatusNotice] = [])
         case settings(SettingsModel)
     }
 
@@ -23,6 +23,9 @@ extension Snapshot {
         writeStatusItemShot(url("16-status-item-needs-you"), content: StatusItemContent.make(full.ordered, now: Date()), panel: .none)
         writeStatusItemShot(url("16-status-item-panel"), content: StatusItemContent.make(full.ordered, now: Date()),
                             panel: .island(store: full, history: recent, mode: .expanded, peek: nil))
+        writeStatusItemShot(url("16-status-item-notice"), content: StatusItemContent.make(full.ordered, now: Date()),
+                            panel: .island(store: full, history: recent, mode: .expanded, peek: nil,
+                                           notices: [updateNotice(.available("0.3.1"))]))
         writeStatusItemShot(url("16-status-item-peek"), content: StatusItemContent.make(full.ordered, now: Date()),
                             panel: .island(store: full, history: recent, mode: .peek, peek: "d2"))
         writeStatusItemShot(url("16-status-item-settings"), content: StatusItemContent.make(full.ordered, now: Date()),
@@ -38,9 +41,10 @@ extension Snapshot {
         switch panel {
         case .none:
             break
-        case .island(let store, let history, let mode, let peek):
+        case .island(let store, let history, let mode, let peek, let notices):
             ui.mode = mode
             ui.peekID = peek
+            for notice in notices { ui.notices.raise(notice) }
             ui.peekGeneration = 1
             let sessions = store.ordered
             body = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, Metrics.historyShown(history, sessions))
@@ -68,7 +72,7 @@ extension Snapshot {
             switch panel {
             case .none:
                 EmptyView()
-            case .island(let store, let history, _, _):
+            case .island(let store, let history, _, _, _):
                 IslandView(store: store, history: history, ui: ui)
                     .frame(width: panelSize.width, height: h - bar, alignment: .top)
                     .offset(x: placed?.minX ?? 0, y: bar)

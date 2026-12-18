@@ -161,6 +161,10 @@ struct SystemSettingsState: Equatable {
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
     var build = "1"
+    /// The updater's phase. Nil when this build has no updater (a source build): About then draws no Updates group.
+    var update: UpdatePhase?
+    /// The Check Automatically switch, as the updater holds it.
+    var updateChecksAutomatically = true
 
     /// What the pull-request row shows: the preference, and gh to carry it out.
     var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
@@ -262,15 +266,31 @@ enum AboutInfo {
     /// opens this and never a URL taken from data, so the openURL allow-list is not involved.
     static let repositoryURL = URL(string: "https://github.com/HMetcalfeW/bellhop")!
     static let license = "MIT"
+    /// The repository's releases page, a compile-time constant like `repositoryURL`: About's Release
+    /// Notes row opens this and never a URL from an appcast.
+    static let releasesURL = URL(string: repositoryURL.absoluteString + "/releases")!
+}
+
+/// About's first Updates row and the line under the group, for one phase.
+struct UpdateRow: Equatable {
+    var title: String
+    var value: String?
+    /// False while a step runs: the row is drawn at 40 % and is not a target.
+    var isTarget: Bool
+    var footnote: String
+    /// A failure's sentence is drawn in secondary grey, every other footnote in tertiary.
+    var level: HookStatusLevel
 }
 
 // MARK: - Rows and copy
 
 enum SystemRows {
     static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
-    /// Whether a running Antigravity session picks the change up is unverified, so the line promises only the next one.
+    /// Antigravity's status line is known to run in a session that starts after the switch; whether a running
+    /// session picks it up is untested, and a payload without quota never produces a reading. So the line says when
+    /// usage is read, never that numbers will appear.
     static let usageFootnoteWithAgy = "Claude usage needs Claude Code’s status line, and Antigravity usage needs Antigravity CLI’s. "
-        + "Bellhop adds them when switched on, and Antigravity reports usage from its next session."
+        + "Bellhop adds them when switched on. Antigravity usage is read when a new session starts."
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
@@ -577,6 +597,34 @@ enum SystemRows {
 
     // MARK: About and General
 
+    static let updateChecksFootnote = "Bellhop checks GitHub once a day."
+    static let updateChecksOffFootnote = "Automatic checks are off."
+    static let restartFootnote = "Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then."
+
+    /// The Check for Updates row for a phase, and the footnote under the group.
+    static func updateRow(_ phase: UpdatePhase, automaticChecks: Bool) -> UpdateRow {
+        let quiet = automaticChecks ? updateChecksFootnote : updateChecksOffFootnote
+        func row(_ title: String, value: String? = nil, target: Bool, footnote: String? = nil,
+                 level: HookStatusLevel = .tertiary) -> UpdateRow {
+            UpdateRow(title: title, value: value, isTarget: target, footnote: footnote ?? quiet, level: level)
+        }
+        switch phase {
+        case .idle: return row("Check for Updates", target: true)
+        case .checking: return row("Checking…", target: false)
+        case .upToDate: return row("Check for Updates", value: "Up to date", target: true)
+        case .available(let version): return row("Update to \(version)", value: "Update", target: true)
+        case .downloading(let version, let fraction):
+            return row("Downloading \(version)…", value: fraction.map { "\(Int(($0 * 100).rounded()))%" }, target: false)
+        case .preparing(let version): return row("Preparing \(version)…", target: false)
+        case .ready(let version):
+            return row("Restart to Update", value: version, target: true, footnote: restartFootnote)
+        case .installing(let version):
+            return row("Installing \(version)…", target: false, footnote: restartFootnote)
+        case .failed(let failure):
+            return row("Check for Updates", target: true, footnote: failure.sentence, level: .secondary)
+        }
+    }
+
     /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
     static func versionLine(_ state: SystemSettingsState) -> String {
         state.build.isEmpty ? "Version \(state.version)" : "Version \(state.version) (\(state.build))"
@@ -660,6 +708,19 @@ extension SystemSettingsState {
         var state = base
         state.localApproval = LocalApprovalState(on: on, running: running, syncing: syncing, failed: failed,
                                                  untrusted: untrusted)
+        return state
+    }
+}
+
+extension SystemSettingsState {
+    /// A release build, which has an updater, in the given phase. The installed version is 0.3.0.
+    static func release(_ phase: UpdatePhase, version: String = "0.3.0", build: String = "3",
+                        automaticChecks: Bool = true) -> SystemSettingsState {
+        var state = SystemSettingsState.healthy
+        state.version = version
+        state.build = build
+        state.update = phase
+        state.updateChecksAutomatically = automaticChecks
         return state
     }
 }

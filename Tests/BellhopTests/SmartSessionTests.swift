@@ -530,13 +530,22 @@ private func hookJoined(_ head: String, _ tail: String) -> String { head + " …
         #expect(!kept.startsMidMessage)
     }
 
-    @Test func theTailsFirstPartialLineIsNeverAFence() throws {
+    @Test func aFenceShapedFirstLineWithAnInfoStringMayBeTheEndOfAProseLine() throws {
         let head = head1500("Intro.\n```\n", closing: "```\nThe end is clo")
         let tail = tail2500(start: "``` and then prose that matters.\nShall I merge it?\n```\n", end: "```")
         let message = hookJoined(head, tail)
         #expect(message.count == 4_003)
         let kept = try #require(stopped(message).lastMessageTail)
         #expect(kept.text == "Intro. The end is … and then prose that matters. Shall I merge it?")
+    }
+
+    @Test func aFirstLineWithAnInfoStringThatOpensABlockTheTailClosesIsCode() throws {
+        let head = head1500("Intro.\n```\n", closing: "```\nThe end is clo")
+        let tail = tail2500(start: "``` and then code();\n", end: "```\nShall I merge it?")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003)
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro. The end is … Shall I merge it?")
     }
 
     @Test func aFenceAtTheEndOfTheHeadWithNoCloserDropsOnlyTheHead() throws {
