@@ -163,6 +163,27 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         let text = #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8"}]"#
         #expect(parse(text)["b"]?.url.host == "ghe.example.com")
     }
+
+    @Test func anEnterpriseHostWithAnExplicitHttpsPortIsAccepted() {
+        let text = #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:8443/team/r/pull/8"}]"#
+        let pull = parse(text)["b"]
+        #expect(pull?.url.host == "ghe.example.com")
+        #expect(pull?.url.port == 8443)
+    }
+
+    @Test(arguments: [
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:0/team/r/pull/8"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:65536/team/r/pull/8"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:/team/r/pull/8"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8?w=1"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8#diff"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8/"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8/files"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/../r/pull/8"}]"#,
+    ])
+    func aMalformedEnterpriseURLIsSkipped(text: String) {
+        #expect(parse(text).isEmpty)
+    }
 }
 
 @Suite struct GitHubCLILocateTests {
@@ -631,6 +652,54 @@ private final class FakeGH {
         #expect(store.sessions["a"]?.pullRequest == nil)   // the stale answer is ignored
         watcher.refresh()
         #expect(gh.calls.count == 2)
+    }
+
+    @Test func reenablingWhileAStaleCallIsRunningStartsTheNextCallAutomatically() throws {
+        start("a", in: main1)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.calls == [main1.path])
+        watcher.enabled = false
+        watcher.enabled = true
+        #expect(gh.calls == [main1.path])
+        // Once the cancelled call finishes, the re-enabled refresh runs without another manual refresh.
+        gh.answerNext(ghJSON([(3, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        try #require(gh.calls == [main1.path, main1.path])
+        gh.answerNext(ghJSON([(9, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest?.number == 9)
+    }
+
+    @Test func reenablingWithMultipleRepositoriesRefreshesBothThePreviouslyRunningAndQueuedOnes() throws {
+        start("a", in: main1)
+        start("b", in: main2)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.calls == [main1.path])
+        watcher.enabled = false
+        watcher.enabled = true
+        #expect(gh.calls == [main1.path])
+        gh.answerNext(ghJSON([(1, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        try #require(gh.calls == [main1.path, main1.path])
+        gh.answerNext(ghJSON([(11, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest?.number == 11)
+        try #require(gh.calls == [main1.path, main1.path, main2.path])
+        gh.answerNext(ghJSON([(22, "main", false)]))
+        #expect(store.sessions["b"]?.pullRequest?.number == 22)
+    }
+
+    @Test func disablingAgainBeforeAStaleCallFinishesPreventsTheQueuedRefreshFromStarting() {
+        start("a", in: main1)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.calls == [main1.path])
+        watcher.enabled = false
+        watcher.enabled = true
+        watcher.enabled = false
+        gh.answerNext(ghJSON([(3, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        #expect(gh.calls == [main1.path])
     }
 
     @Test func turningOffAsksTheCliToCancelWhatIsRunning() {
