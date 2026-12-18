@@ -89,7 +89,7 @@ enum SettingsAction: Hashable {
     case smart(SmartAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
-    case toggleClaudeUsage, toggleCodexUsage
+    case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
     // About's Updates group.
@@ -111,7 +111,7 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
@@ -135,7 +135,7 @@ enum SettingsAction: Hashable {
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
@@ -175,6 +175,10 @@ enum SettingsLayout {
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.
     static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
+    /// The Antigravity row of the Usage group, when it shows.
+    static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
+    /// The Usage footnote runs to a second line once it names Antigravity as well.
+    static let usageFootnoteLine: CGFloat = 16
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488

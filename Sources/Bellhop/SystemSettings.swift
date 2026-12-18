@@ -151,6 +151,10 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
+    /// The same three for Antigravity CLI's `~/.gemini/antigravity-cli/settings.json`.
+    var agyUsage: TaskUsage.ClaudeStatus?
+    var agyUsageBusy = false
+    var agyUsageError: String?
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
@@ -165,11 +169,27 @@ struct SystemSettingsState: Equatable {
 
     var claudeUsageOn: Bool { claudeUsage == .installed }
 
+    var agyUsageOn: Bool { agyUsage == .installed }
+
+    /// The Antigravity row shows once its status is known and there is something to switch: its hooks are
+    /// on, or Bellhop's status line is still installed, so turning the hooks off never strands that line.
+    var showsAgyUsage: Bool { agyUsage != nil && (agy == .installed || agyUsageOn) }
+
+    /// The Antigravity refusal that may draw: it belongs to the row, so it hides with the row. The view
+    /// and the page height both read this, so they cannot disagree.
+    var shownAgyUsageError: String? { showsAgyUsage ? agyUsageError : nil }
+
     /// A fresh read of the status line. The last refusal stands only while the file still reads as it
     /// did when it was refused: once it reads differently, the condition it described is gone.
     mutating func claudeStatusRead(_ status: TaskUsage.ClaudeStatus) {
         if status != claudeUsage { claudeUsageError = nil }
         claudeUsage = status
+    }
+
+    /// The same for Antigravity's status line.
+    mutating func agyStatusRead(_ status: TaskUsage.ClaudeStatus) {
+        if status != agyUsage { agyUsageError = nil }
+        agyUsage = status
     }
 
     func command(for agent: HookAgent) -> HookCommand? { running[agent] }
@@ -257,12 +277,22 @@ struct UpdateRow: Equatable {
 
 enum SystemRows {
     static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
+    /// Whether a running Antigravity session picks the change up is unverified, so the line promises only the next one.
+    static let usageFootnoteWithAgy = "Claude usage needs Claude Code’s status line, and Antigravity usage needs Antigravity CLI’s. "
+        + "Bellhop adds them when switched on, and Antigravity reports usage from its next session."
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
         if status == .custom { return "Claude Code already has a status line of its own, so Bellhop left it alone." }
         return installing ? "Couldn’t add Bellhop’s status line to Claude Code’s settings."
                           : "Couldn’t remove Bellhop’s status line from Claude Code’s settings."
+    }
+
+    /// The same for Antigravity CLI.
+    static func agyUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
+        if status == .custom { return "Antigravity CLI already has a status line of its own, so Bellhop left it alone." }
+        return installing ? "Couldn’t add Bellhop’s status line to Antigravity CLI’s settings."
+                          : "Couldn’t remove Bellhop’s status line from Antigravity CLI’s settings."
     }
 
     // MARK: Root

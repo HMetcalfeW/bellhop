@@ -27,6 +27,10 @@ if args.count > 1 {
     case "statusline-status": exit(ClaudeStatusLine.status().rawValue)
     case "statusline-install": exit(ClaudeStatusLine.configure(install: true))
     case "statusline-uninstall": exit(ClaudeStatusLine.configure(install: false))
+    case "agy-statusline": exit(AgyStatusLine.capture())
+    case "agy-statusline-status": exit(AgyStatusLine.status().rawValue)
+    case "agy-statusline-install": exit(AgyStatusLine.configure(install: true))
+    case "agy-statusline-uninstall": exit(AgyStatusLine.configure(install: false))
     case "codex-install": exit(CodexInstaller.install())
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
@@ -82,6 +86,11 @@ if args.count > 1 {
                                         nothing else was in it
           bellhop-hook agy-status       exit 0 installed, 1 not installed, 2 installed but different
                                         (needs repair), 5 hooks.json unreadable
+          bellhop-hook agy-statusline-install    enable Bellhop usage in Antigravity when no other status
+                                        line is set (~/.gemini/antigravity-cli/settings.json)
+          bellhop-hook agy-statusline-uninstall  remove the status line Bellhop installed
+          bellhop-hook agy-statusline-status     exit 0 installed, 1 not installed, 2 another status line
+                                        is set, 3 settings.json unreadable or not JSON
           bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]
                                         print one JSON snapshot of the settings the Agents page shows:
                                         Claude's settings files, or Codex's config through its app-server

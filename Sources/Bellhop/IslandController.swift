@@ -182,6 +182,13 @@ final class IslandController: NSObject {
     var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
     /// What those defaults act through; tests replace it to record instead of acting.
     var jumpIO: JumpIO = .live
+    /// Stops one session's process for the Agents page's Restart, and says how it ended. The default is
+    /// the live engine, which signals a process; tests replace it so nothing is signalled.
+    var runStop: (StopRequest, @escaping (StopTarget) -> Bool, @escaping (StopOutcome) -> Void) -> Void = { request, recheck, done in
+        SessionStop.stop(request, io: .live, recheck: recheck, completion: done)
+    }
+    /// What Restart checks before it stops anything; tests replace it so no Automation probe runs.
+    var preflightIO: StopPreflightIO = .live
     /// Whether there is a codex command to resume with.
     var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
@@ -341,6 +348,8 @@ final class IslandController: NSObject {
     private var hookQuestionChangedAt: TimeInterval?
     private var phoneQuestionChangedAt: TimeInterval?
     private var agentsQuestionChangedAt: TimeInterval?
+    /// The same for the question under a session's Restart.
+    private var agentsRestartQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
     /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
     /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
@@ -497,7 +506,8 @@ final class IslandController: NSObject {
             agents: AgentsSettingsModel(
                 store: harnessStore,
                 folders: { [store] in store.sessions.values.sorted { $0.updatedAt > $1.updatedAt }.map(\.cwd) },
-                reveal: { [weak self] in self?.revealInFinder($0) }),
+                reveal: { [weak self] in self?.revealInFinder($0) },
+                restart: restartModel()),
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
@@ -529,6 +539,27 @@ final class IslandController: NSObject {
             $0.update = phase
             $0.updateChecksAutomatically = automatic
         }
+    }
+
+    /// The model behind the Agents page's "Restart to apply", over the live store and the live stop and
+    /// resume. Nothing in it runs until the owner clicks Restart.
+    private func restartModel() -> SessionRestartModel {
+        SessionRestartModel(
+            stop: { [weak self] request, recheck, done in self?.runStop(request, recheck, done) },
+            // The resume goes straight to `Jumper`, not through `beginJump`: that collapses the island and
+            // raises a recovery strip, and this page shows the outcome in its own row.
+            resume: { [weak self] entry, done in self?.runResume(entry, done) },
+            // The Automation probe asks without prompting (`askUserIfNeeded: false`), which is the only
+            // thing the SDK warns about for the main thread, and it is a single local query; the resolution
+            // of the codex command reads the file system. So it runs where the click is handled.
+            preflight: { [weak self] session in
+                guard let self else { return .resumeUnsupported }
+                return SessionStop.preflight(session: session, io: self.preflightIO)
+            },
+            sessions: { [store] in Array(store.sessions.values) },
+            contextFor: { [store] in store.restartContext(for: $0) },
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
+            log: { SessionStopLog.notice($0) })
     }
 
     /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a
@@ -826,6 +857,10 @@ final class IslandController: NSObject {
         // opened or moved is dropped.
         if target == .settings(.agents(.confirm)) {
             changed = [changed, agentsQuestionChangedAt].compactMap { $0 }.max()
+        }
+        // Restart's question stops a process, so it has the same rule.
+        if target == .settings(.agents(.confirmRestart)) {
+            changed = [changed, agentsRestartQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {
@@ -1521,12 +1556,14 @@ final class IslandController: NSObject {
         let asking = model.confirmingHookOff
         let disconnecting = model.phone.confirmingDisconnect
         let agentsAsking = model.agents.question
+        let restartAsking = model.agents.restart.confirmingID
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
         if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
+        if model.agents.restart.confirmingID != restartAsking { agentsRestartQuestionChangedAt = now }
         // Another app may have let go of the shortcut since launch.
         if model.route == .general, before != .general, let retry = general.retryShortcuts {
             let shortcuts = retry()
@@ -1563,6 +1600,7 @@ final class IslandController: NSObject {
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
         case .setClaudeUsage(let on): setClaudeUsage(on)
+        case .setAgyUsage(let on): setAgyUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
             taskUsage.showCodex = on
@@ -1603,6 +1641,7 @@ final class IslandController: NSObject {
         let codexUsage = general.showCodexUsage()
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
+        readAgyUsage()
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
@@ -1622,10 +1661,19 @@ final class IslandController: NSObject {
         taskUsage.refreshClaudeStatus(force: true)
     }
 
-    /// Every read of the status line, from the island's own refreshes too, keeps the Usage switch in step.
+    /// The same for Antigravity CLI's settings.
+    private func readAgyUsage() {
+        if let cached = taskUsage.agyStatus { settingsModel?.updateSystem { $0.agyStatusRead(cached) } }
+        taskUsage.refreshAgyStatus(force: true)
+    }
+
+    /// Every read of a status line, from the island's own refreshes too, keeps the Usage switches in step.
     private func followClaudeStatus() {
         taskUsage.onClaudeStatus = { [weak self] status in
             self?.settingsModel?.updateSystem { $0.claudeStatusRead(status) }
+        }
+        taskUsage.onAgyStatus = { [weak self] status in
+            self?.settingsModel?.updateSystem { $0.agyStatusRead(status) }
         }
     }
 
@@ -1637,6 +1685,17 @@ final class IslandController: NSObject {
                 $0.claudeUsage = status
                 $0.claudeUsageBusy = false
                 $0.claudeUsageError = succeeded ? nil : SystemRows.claudeUsageError(status: status, installing: on)
+            }
+        }
+    }
+
+    /// The Antigravity switch was flipped: the one place Bellhop edits `~/.gemini/antigravity-cli/settings.json`.
+    private func setAgyUsage(_ on: Bool) {
+        taskUsage.setAgyStatusLine(install: on) { [weak self] status, succeeded in
+            self?.settingsModel?.updateSystem {
+                $0.agyUsage = status
+                $0.agyUsageBusy = false
+                $0.agyUsageError = succeeded ? nil : SystemRows.agyUsageError(status: status, installing: on)
             }
         }
     }
