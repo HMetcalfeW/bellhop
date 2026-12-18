@@ -413,7 +413,7 @@ final class ApprovalCoordinator {
             tool: facts.tool, cwd: parsed.cwd,
             detail: ApprovalDetail.render(tool: parsed.tool, input: parsed.toolInput, cwd: parsed.cwd,
                                           oversize: parsed.oversize),
-            offeredAt: clock.uptime)
+            offeredAt: clock.uptime, inputDigest: facts.digest)
         track(waiter)
         log(.localOffered, rid: facts.rid, waiter: waiter)
         onLocalChange(localRequests)

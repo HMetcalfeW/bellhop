@@ -180,6 +180,8 @@ private struct PendingAttention: Equatable {
     var possibleToolIDs: Set<String>?
     /// The Codex thread (its transcript path) that raised a permission request; see `codexThread`.
     var thread: String?
+    /// The directory of the permission hook, even if a later hook moves the session.
+    var permissionCwd: String?
 }
 
 private struct AttentionToolEvent: Equatable {
@@ -254,6 +256,19 @@ struct AgentSession: Identifiable, Equatable {
     }
     /// The subagent that raised `attention`, nil when the main thread did.
     var attentionFrom: String? { pendingAttention.last?.agentID }
+
+    func matchesPermissionRequest(tool: String, digest: String?, cwd: String, agentID: String?) -> Bool {
+        guard let digest, let pending = pendingAttention.last, let request = pending.tool, request.isRequest,
+              let permissionCwd = pending.permissionCwd, !permissionCwd.isEmpty,
+              permissionCwd.utf8.elementsEqual(cwd.utf8)
+        else { return false }
+        let sameAgent = switch (agentID, pending.agentID) {
+        case (nil, nil): true
+        case (let id?, let origin?): id.utf8.elementsEqual(origin.utf8)
+        default: false
+        }
+        return sameAgent && request.inputDigest == digest && request.name.utf8.elementsEqual(tool.utf8)
+    }
 
     /// A newer permission may be on top of a question that still needs an answer.
     var openQuestions: OpenQuestions? {
@@ -892,11 +907,12 @@ extension AgentSession {
             }
             let a = blocking ?? Attention(kind: .permission, title: "Allow \(Self.toolLabel(tool.name))?",
                                           detail: Self.summarize(tool.name, input))
+            let permissionCwd = a.kind == .permission ? event["cwd"] as? String : nil
             if tool.id == nil, a.kind == .permission {
-                noteAnonymousPermission(a, for: tool, from: agentID, thread: thread, at: ts)
+                noteAnonymousPermission(a, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
             } else {
                 guard !wasFinished(tool, from: agentID, after: ts) else { return false }
-                raise(a, for: tool, from: agentID, thread: thread, at: ts)
+                raise(a, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
             }
         }
         return true
@@ -926,7 +942,7 @@ extension AgentSession {
     }
 
     private mutating func noteAnonymousPermission(_ a: Attention, for tool: AttentionTool, from agentID: String?,
-                                                  thread: String?, at ts: Date) {
+                                                  thread: String?, permissionCwd: String?, at ts: Date) {
         let possibleIDs = Set(activeAttentionTools.compactMap { active -> String? in
             guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
                   tool.matchesInput(of: active.tool) else { return nil }
@@ -934,7 +950,9 @@ extension AgentSession {
             return pendingAttention.contains { $0.agentID == agentID && $0.tool?.id == id } ? nil : id
         })
         if possibleIDs.isEmpty {
-            if !wasFinished(tool, from: agentID, after: ts) { raise(a, for: tool, from: agentID, thread: thread, at: ts) }
+            if !wasFinished(tool, from: agentID, after: ts) {
+                raise(a, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
+            }
             return
         }
         let existing = pendingAttention.filter { $0.agentID == agentID && $0.tool == tool }
@@ -942,7 +960,7 @@ extension AgentSession {
         guard existing.count < allPossibleIDs.count else { return }
         removePermissionNotification(from: agentID, at: ts)
         addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs,
-                                    thread: thread))
+                                    thread: thread, permissionCwd: permissionCwd))
     }
 
     private mutating func addRequest(_ pending: PendingAttention) {
@@ -973,7 +991,7 @@ extension AgentSession {
     }
 
     private mutating func raise(_ a: Attention, for tool: AttentionTool, from agentID: String?, thread: String?,
-                                at ts: Date) {
+                                permissionCwd: String? = nil, at ts: Date) {
         removePermissionNotification(from: agentID, at: ts)
         if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
             if tool.id != nil { pendingAttention[index].tool?.id = tool.id }
@@ -984,7 +1002,8 @@ extension AgentSession {
         if tool.id == nil, pendingAttention.contains(where: {
                $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
            }) { return }
-        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, thread: thread))
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts,
+                                    thread: thread, permissionCwd: permissionCwd))
     }
 
     private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any], at ts: Date) {
