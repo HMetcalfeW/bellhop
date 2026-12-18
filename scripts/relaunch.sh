@@ -7,8 +7,9 @@
 # waits for the process to be gone and start retries. Only the current user's processes count.
 # stop matches by exact name (so a stale copy at another path is stopped too) but spares any
 # process started with a `--snapshot` argument: that is a render, such as the one scripts/gate.sh
-# runs, and an install must not kill it. start matches the installed app's executable path, so a
-# `.build/release/Bellhop --snapshot` run does not count.
+# runs, and an install must not kill it. start counts only non-render processes whose command line
+# holds the installed app's executable path, so a `.build/release/Bellhop` run elsewhere does not
+# count and neither does a `--snapshot` render of the installed app.
 # Overridable for tests:
 #   BELLHOP_PROC            process name            (Bellhop)
 #   BELLHOP_UID             user id to match        (id -u)
@@ -33,24 +34,28 @@ START_POLLS="${BELLHOP_START_POLLS:-50}"
 OPEN_TRIES="${BELLHOP_OPEN_TRIES:-3}"
 OPEN_BACKOFF="${BELLHOP_OPEN_BACKOFF:-0.5}"
 
-# islands: pids of the user's live $PROC processes, without the ones started with `--snapshot`
-# (Bellhop treats any argv element equal to it as snapshot mode). A pid that exits before ps reads
-# it is gone, so it is left out.
+# islands [EXE]: pids of the user's live $PROC processes, without the ones started with
+# `--snapshot` (Bellhop treats any argv element equal to it as snapshot mode), and with EXE in
+# their command line when given. When ps cannot read a pid, `kill -0` tells a process that exited
+# before ps ran (skipped) from a live one ps cannot describe (kept, so stop never reports success
+# for an island it did not signal).
 islands() {
-  local pid args
+  local exe="${1:-}" pid args
   for pid in $(pgrep -u "$UID_" -x "$PROC" 2>/dev/null || true); do
-    args="$(ps -ww -o args= -p "$pid" 2>/dev/null)" || continue
-    case " $args " in
-      *" --snapshot "*) ;;
-      *) echo "$pid" ;;
-    esac
+    if args="$(ps -ww -o args= -p "$pid" 2>/dev/null)"; then
+      case " $args " in *" --snapshot "*) continue ;; esac
+      case "$args" in *"$exe"*) ;; *) continue ;; esac
+    else
+      "$KILL" -0 "$pid" 2>/dev/null || continue
+    fi
+    echo "$pid"
   done
 }
 
 # running [APP]: any of the user's islands, or with APP's executable when given.
 running() {
   if [ -n "${1:-}" ]; then
-    pgrep -u "$UID_" -f "$1/Contents/MacOS/$PROC" >/dev/null 2>&1
+    [ -n "$(islands "$1/Contents/MacOS/$PROC")" ]
   else
     [ -n "$(islands)" ]
   fi

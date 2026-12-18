@@ -17,21 +17,16 @@ trap cleanup EXIT
 fakes="$dir/fakes"
 mkdir -p "$fakes"
 
-# pgrep: requires -u (exit 2 otherwise) and logs its args. Without -f it lists pids like the real
-# one: FAKE_PID (1001) while FAKE_MODE says it lives, plus FAKE_RENDER_PID (2002, never exits)
-# when FAKE_RENDER is set, and exits 1 when it lists nothing. FAKE_MODE=exits_after_N lives for N
-# polls; sigkill_only lives until kill -KILL; never_dies lives; anything else is not running.
-# With -f it is running only after the fake open succeeded, and only if the pattern matches
-# FAKE_PROC_CMD (the fake process's command line).
+# pgrep: only `pgrep -u UID -x NAME`; requires -u (exit 2 otherwise) and logs its args. It lists
+# pids like the real one: 1001 (the island) while FAKE_MODE says it lives, plus 2002 (a render that
+# never exits) when FAKE_RENDER is set, and exits 1 when it lists nothing. FAKE_MODE=exits_after_N
+# lives for N polls; sigkill_only lives until kill -KILL; never_dies lives; launched lives once the
+# fake open succeeded; anything else is not running.
 cat > "$fakes/pgrep" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$FAKE_DIR/pgrep.log"
 case " $* " in *" -u "*) ;; *) exit 2 ;; esac
 if [ "${1:-}" = -u ]; then shift 2; fi
-if [ "${1:-}" = -f ]; then
-  [ -e "$FAKE_DIR/launched" ] && grep -Eq -- "$2" <<< "$FAKE_PROC_CMD"
-  exit
-fi
 [ "${1:-}" = -x ] && [ "${2:-}" = bellhop-fake ] || exit 1
 alive=0
 case "$FAKE_MODE" in
@@ -41,13 +36,14 @@ case "$FAKE_MODE" in
     [ "$n" -le "${FAKE_MODE#exits_after_}" ] && alive=1 ;;
   sigkill_only) [ ! -e "$FAKE_DIR/killed" ] && alive=1 ;;
   never_dies) alive=1 ;;
+  launched) [ -e "$FAKE_DIR/launched" ] && alive=1 ;;
 esac
 [ "$alive" -eq 1 ] && echo 1001
 [ -n "${FAKE_RENDER:-}" ] && echo 2002
 [ "$alive" -eq 1 ] || [ -n "${FAKE_RENDER:-}" ]
 STUB
 # ps: only `ps -ww -o args= -p PID`; prints the command line recorded for PID, or fails like ps
-# does for a pid that is gone.
+# does for a pid it cannot read (no recorded command line).
 cat > "$fakes/ps" <<'STUB'
 #!/bin/bash
 [ "$1 $2 $3 $4" = "-ww -o args= -p" ] || { echo "fake ps: unexpected args: $*" >&2; exit 2; }
@@ -58,7 +54,8 @@ cat > "$fakes/pkill" <<'STUB'
 echo "$*" >> "$FAKE_DIR/pkill.log"
 exit 0
 STUB
-# kill: `kill -SIGNAL PID`. FAKE_KILL_FAILS makes it fail like kill does for a pid that is gone.
+# kill: `kill -SIGNAL PID`, `kill -0 PID` included. FAKE_KILL_FAILS makes it fail like kill does for
+# a pid that is gone.
 cat > "$fakes/kill" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$FAKE_DIR/kill.log"
@@ -83,12 +80,13 @@ code=0
 run() {
   local mode="$1" fails="$2"; shift 2
   rm -f "$dir"/{polls,killed,launched,opens,pkill.log,pgrep.log,kill.log}
-  echo /fake/Bellhop.app/Contents/MacOS/bellhop-fake > "$dir/args.1001"
+  echo "${FAKE_PROC_CMD:-/fake/Bellhop.app/Contents/MacOS/bellhop-fake}" > "$dir/args.1001"
+  [ -z "${FAKE_NO_ARGS:-}" ] || rm -f "$dir/args.1001"
   echo "/work/.build/release/bellhop-fake --snapshot /work/shots" > "$dir/args.2002"
   code=0
   out="$(PATH="$fakes:$PATH" FAKE_DIR="$dir" FAKE_MODE="$mode" FAKE_OPEN_FAILS="$fails" \
     FAKE_RENDER="${FAKE_RENDER:-}" FAKE_KILL_FAILS="${FAKE_KILL_FAILS:-}" BELLHOP_KILL="$fakes/kill" \
-    FAKE_PROC_CMD="${FAKE_PROC_CMD:-/fake/Bellhop.app/Contents/MacOS/bellhop-fake}" BELLHOP_UID=4242 \
+    BELLHOP_UID=4242 \
     BELLHOP_PROC=bellhop-fake BELLHOP_OPEN="$fakes/open" BELLHOP_POLL=0.01 \
     BELLHOP_STOP_POLLS=5 BELLHOP_KILL_POLLS=5 BELLHOP_START_POLLS=5 BELLHOP_OPEN_BACKOFF=0.01 \
     "$SCRIPT" "$@" 2>&1)" || code=$?
@@ -134,6 +132,18 @@ check "unkillable process is reported" has "still running"
 FAKE_KILL_FAILS=1 run exits_after_1 0 stop
 check "a process gone before the signal does not fail stop" test "$code" -eq 0
 
+# stop: ps cannot read a live island, so kill -0 decides: still alive means it is signalled.
+FAKE_NO_ARGS=1 run exits_after_2 0 stop
+check "an unreadable live island is still signalled" grep -qx -- '-TERM 1001' "$dir/kill.log"
+check "an unreadable live island is probed with signal 0" grep -qx -- '-0 1001' "$dir/kill.log"
+check "stop succeeds once the unreadable island exits" test "$code" -eq 0
+
+# stop: pgrep lists a pid that is gone by the time ps and kill -0 look: nothing is signalled.
+FAKE_NO_ARGS=1 FAKE_KILL_FAILS=1 run never_dies 0 stop
+check "a vanished pid is probed with signal 0" grep -qx -- '-0 1001' "$dir/kill.log"
+check "a vanished pid gets no TERM or KILL" bash -c '! grep -Eq -- "^-(TERM|KILL) " "$1"' _ "$dir/kill.log"
+check "stop succeeds when the listed pid vanished" test "$code" -eq 0
+
 # stop: a snapshot render beside an island is spared and never waited for.
 FAKE_RENDER=1 run exits_after_2 0 stop
 check "stop with a render running succeeds" test "$code" -eq 0
@@ -150,12 +160,17 @@ check "stop with only a render running never kills by name" test ! -e "$dir/pkil
 # start: open succeeds first try, verified by the installed app's executable path for the user.
 run launched 0 start /fake/Bellhop.app
 check "open succeeding first try launches once" test "$code" -eq 0 -a "$(opens)" -eq 1
-check "start verifies the installed app path" grep -q -- '^-u 4242 -f /fake/Bellhop.app/Contents/MacOS/bellhop-fake$' "$dir/pgrep.log"
+check "start lists the user's processes by exact name" grep -qx -- '-u 4242 -x bellhop-fake' "$dir/pgrep.log"
 
 # start: a process with the right name at a different path does not count.
 FAKE_PROC_CMD=/work/.build/release/bellhop-fake run launched 0 start /fake/Bellhop.app
 check "same name at another path does not satisfy start" test "$code" -ne 0
 check "same name at another path prints message" has "did not start"
+
+# start: a snapshot render of the installed app does not count as the island running.
+FAKE_PROC_CMD="/fake/Bellhop.app/Contents/MacOS/bellhop-fake --snapshot /work/shots" run launched 0 start /fake/Bellhop.app
+check "a render at the installed path does not satisfy start" test "$code" -ne 0
+check "a render at the installed path prints message" has "did not start"
 
 # start: open fails twice, then works.
 run launched 2 start /fake/Bellhop.app
