@@ -1,9 +1,10 @@
 # Smart Titles
 
 Smart Titles lets a model write two things Bellhop would otherwise take from the agent or your first
-prompt: a short **title** for a Codex session, and a one-line **summary** of a long question or of an
-agent's last message. Claude Code names its own sessions, so Bellhop never asks a model to title one.
-It is off until you turn it on in **Settings → Smart Titles**.
+prompt: a short **title** for a Codex session, and a one-line **summary** of an agent's last message
+when it stops. Claude Code names its own sessions, so Bellhop never asks a model to title one. An
+agent's question is always shown word for word. It is off until you turn it on in **Settings → Smart
+Titles**.
 
 Titles and summaries are marked as written by a model and the original text stays one hover away.
 Permissions and plans are never summarised, option labels are never rewritten, and nothing a model
@@ -15,6 +16,8 @@ Open **Settings → Smart Titles** and pick where the text is written:
 
 - **Off**: nothing is sent anywhere. Titles come from the agent or your first prompt.
 - **Claude API**: Bellhop sends the text below to `api.anthropic.com` with your own API key.
+- **On-Device**: Apple's on-device model, through the FoundationModels framework, names sessions on
+  this Mac. It needs no key and makes no network connection, and it writes titles only.
 - **Custom Command**: Bellhop runs a program you choose, on this Mac, and gives it the text.
 
 For **Claude API**, copy an Anthropic API key and press **Paste Key**. Bellhop reads the clipboard
@@ -28,6 +31,33 @@ shows it with the time it took, so you can see the setup works before a real ses
 Bellhop calls only `POST /v1/messages` and `GET /v1/models`, and only while Claude API is on. The
 model list is asked for when you open the Model page and sends the key and nothing else.
 
+### On-Device
+
+The model is the one behind Apple Intelligence, so it needs macOS 26 or later on a Mac that can run
+it, with Apple Intelligence turned on and its model downloaded. It runs on this Mac: Bellhop sends
+nothing anywhere, there is no key, and the only text it handles is what the table below lists for a
+title. Its **Model** row reads "Apple on-device model"; there is nothing to pick. Apple changes the
+model with macOS updates, so titles can read differently after one.
+
+**It names sessions only.** On-Device never writes the one-line summary of an agent's last message,
+so a finished turn shows the agent's own words. In testing its titles were good, while about a third
+of its turn lines were wrong or misleading, and a wrong status line is worse than none.
+
+Bellhop asks the system for the model's status each time it is about to send a request and when you
+open the page, so there is nothing to refresh: when a download finishes or you turn Apple
+Intelligence on, the next prompt is titled. The row says why it cannot write a title now:
+
+| Row says | Meaning |
+|---|---|
+| Apple Intelligence · titles only · stays on this Mac | Ready |
+| Apple Intelligence is off | Turn it on in System Settings; amber while On-Device is chosen |
+| Model not ready | The model is still downloading; amber while chosen |
+| This Mac is not eligible, Needs macOS 26, Not available in this build | It cannot run here. The row is dimmed and skipped by the click and the arrow keys unless a setting carried from another Mac already chose it |
+
+A reply that talks instead of naming the session ("Sure! Here's a title: …", "I can't…", "Title: …")
+is rejected, and so is any title over 60 characters or 8 words. **Send Test Request** says which:
+"Answer wasn't a title" or "Answer over 60 characters or 8 words".
+
 ## What gets sent
 
 Only the live events of a session trigger work; restoring sessions at launch never does.
@@ -36,24 +66,43 @@ Only the live events of a session trigger work; restoring sessions at launch nev
 |---|---|
 | Your first prompt, to name a Codex session | up to 600 characters |
 | Your latest prompt, to rename one | up to 300 |
-| An agent's question and its choices, to summarise a long one | up to 1,200 characters |
-| The agent's last message when it stops, to summarise it | up to 1,200, code blocks removed |
+| The agent's last message when it stops, to summarise it (Claude API and Custom Command; never On-Device) | up to 1,200, code removed |
 
 Never sent: tool output, files, plans, and code blocks in the agent's messages. Code in your prompts,
 and inline code in the agent's messages, can be sent. Text that looks like a secret (an API key, a
 token, a private key) is not sent at all and the request is skipped. Protected paths (`.env`,
 `.ssh`, keys) are replaced with `[path]`. After that, the provider's own terms apply to what it
 receives: Bellhop cannot control retention at Anthropic, and text sent to a command is handled by
-that command.
+that command. With On-Device the text stays on this Mac.
 
 ## Limits and failures
 
-Two requests run at once and at most eight wait, newest first for the same session. Bellhop sends at
-most 500 requests a day (counted since local midnight, shown as **Today**). Three failures in a row
-pause requests for five minutes. A key that is rejected, a model that is not found or cannot take
-the request, or a command that is missing or not executable stops requests until you fix it: paste
-a new key, pick another model or command, or pass **Send Test Request**. The root row shows what
-stopped, with a dot (amber needs you, red stopped). A skipped request is not a failure.
+Two requests run at once (one for On-Device, where **Send Test Request** takes that slot like any
+request) and at most eight wait, newest first for the same session. Bellhop sends at most 500 requests a day (counted since local midnight, shown as **Today**).
+Three failures in a row, on any task, pause requests for five minutes; a successful request or a
+passing **Send Test Request** ends the run, and a failed test counts toward it. A key that is
+rejected, a model that is not found or cannot take the request, or a command that is missing or not
+executable stops requests until you fix it: paste a new key, pick another model or command, or pass
+**Send Test Request**. The root row shows what stopped, with a dot (amber needs you, red stopped),
+and "Not responding" while paused. A skipped request is not a failure. A model that is busy, or an
+On-Device model that is rate limited, counts as a failure and meets the same pause.
+
+A Custom Command that handles titles but not turn lines (or the reverse) loses only the task it
+fails. After three runs of that task that exit non-zero or return an `error`, with a request of the
+other task having worked since the first of them, Bellhop stops sending that task and the row reads
+"· titles only" or "· turn lines only". The other task's failures in between do not undo that, so a
+sequence such as turn line fails, title works, turn line fails, title fails, turn line fails stops
+the turn lines and also pauses everything for five minutes. A command that fails both tasks and
+never works at all, such as one whose model is not running, is never stopped this way: it only
+pauses. Timeouts and a missing file are not "the command said no" and never stop a task.
+
+Those counts belong to one version of the command and to one run of failures. They start over when
+a pause begins, when a hard stop or a passing **Send Test Request** ends the run, and when the
+file changes. A test is not a request of the other task, so it never counts as that task working
+and does not lift a stop. A stop ends when the file at the chosen path changes (a link and the file
+behind it are both watched, and the file is checked before each send, when the page opens and when
+a test runs), when you change the provider or any setting, or when Bellhop restarts.
+A task that is stopped sends nothing and uses none of the day's 500.
 
 ## What is stored
 
@@ -87,13 +136,16 @@ field is optional text passed to it as `model`.
 }
 ```
 
-A summary request has `"task": "summary"`, `"limits": { "max_chars": 120 }` and an `input` of
-`kind` (`"question"`), `text`, `options` and `question_count`.
+A turn-line request has `"task": "turn_summary"`, `"limits": { "max_chars": 120 }` and an `input` of
+`kind` (`"last_message"`) and `text`: the end of the agent's last message, code blocks removed and
+cut to 1,200 characters. A command that does not handle a task returns an empty `text` for it, or
+exits non-zero; see the stop described under Limits and failures. Sessions the command itself starts
+(`BELLHOP_CLASSIFIER=1`) are never titled or summarised.
 
 | Key | Meaning |
 |---|---|
 | `bellhop_classifier` | The contract version, the integer 1. A command that does not know it exits non-zero. |
-| `task` | `"title"` or `"summary"`. A command that does not handle a task exits non-zero or returns an empty `text`. |
+| `task` | `"title"` or `"turn_summary"`. A command that does not handle a task returns an empty `text` (no result, not an error) or exits non-zero. |
 | `agent` | `"claude"` or `"codex"`. |
 | `model` | The Model field; absent when it is empty. |
 | `instructions` | The prompt Bellhop would give Claude. A command may use it or its own. |
