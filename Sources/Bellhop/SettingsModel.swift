@@ -851,10 +851,10 @@ extension SettingsModel {
         }
     }
 
-    /// The three provider rows, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
+    /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
     private var smartKeyRows: [SettingsAction] {
         let state = smart.state
-        var rows = SmartProvider.allCases.map { SettingsAction.smart(.select($0)) }
+        var rows = SmartProvider.allCases.filter(state.canSelect).map { SettingsAction.smart(.select($0)) }
         if state.provider == .claudeAPI { rows.append(.smart(.openModel)) }
         if SmartCopy.sendTestRow(state).enabled { rows.append(.smart(.sendTest)) }
         rows.append(.smart(.openSent))
@@ -868,7 +868,7 @@ extension SettingsModel {
         let state = smart.state
         switch action {
         case .select(let provider):
-            guard route == .smart else { return }
+            guard route == .smart, state.canSelect(provider) else { return }
             smart.controls.select(provider)
         case .pasteKey:
             guard route == .smart else { return }

@@ -78,12 +78,8 @@ struct SmartPrivacyTests {
         #expect(title(first: "use this one: " + split) == nil)
     }
 
-    @Test func aSecretInAnOptionLabelOrTheQuestionSkipsTheSummary() {
+    @Test func aSecretInTheLastMessageSkipsTheTurnSummary() {
         let secret = fakeKey()
-        #expect(SmartText.summaryRequest(agent: "claude", kind: "question", text: "Which of these should I use for the build?",
-                                         options: ["A", secret], questionCount: 1) == nil)
-        #expect(SmartText.summaryRequest(agent: "claude", kind: "question", text: "Should I use \(secret) for the build step?",
-                                         options: [], questionCount: 1) == nil)
         #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "All done. The token is \(secret), shall I keep it?", tailStartsMidMessage: false, fullMessageHadSecret: false) == nil)
     }
 
@@ -170,46 +166,12 @@ struct SmartPrivacyTests {
         #expect(text(request, "first_prompt") == "fix the parsertest now please")
     }
 
-    @Test func aSummaryKeepsOnlyFourOptionsEachCut() throws {
-        let labels = ["One", "", "Two", String(repeating: "x", count: 90), "Four", "Five"]
-        let request = try #require(SmartText.summaryRequest(
-            agent: "claude", kind: "question", text: "Which of these should I use for the build?", options: labels, questionCount: 3))
-        guard case .strings(let kept)? = request.input["options"] else { Issue.record("no options"); return }
-        #expect(kept.count == 3)
-        #expect(kept[2].count == 60)
-        #expect(request.input["question_count"] == .int(3))
-        #expect(request.input["kind"] == .string("question"))
-    }
-
-    @Test func aSummaryWithNoOptionsOmitsThemAndClampsTheCount() throws {
-        let request = try #require(SmartText.summaryRequest(
-            agent: "claude", kind: "input", text: "Please enter the name of the new branch", options: [" "], questionCount: 0))
-        #expect(request.input["options"] == nil)
-        #expect(request.input["question_count"] == .int(1))
-    }
-
-    @Test func aSummaryOnlyCoversAQuestionOrAnInput() {
-        for kind in ["permission", "plan", "", "Question"] {
-            #expect(SmartText.summaryRequest(agent: "claude", kind: kind, text: "Do you want me to run rm -rf build now?",
-                                             options: [], questionCount: 1) == nil, "\(kind)")
-        }
-    }
-
-    @Test func aSummaryTextIsCutToTwelveHundredAndTooLittleSkips() throws {
-        let long = String(repeating: "alpha beta ", count: 300)
-        let request = try #require(SmartText.summaryRequest(agent: "claude", kind: "question", text: long, options: [], questionCount: 1))
-        let kept = try #require(text(request, "text"))
-        #expect(kept.count <= SmartText.questionLimit)
-        #expect(kept.hasPrefix("alpha beta"))
-        #expect(SmartText.summaryRequest(agent: "claude", kind: "question", text: "Proceed?", options: [], questionCount: 1) == nil)
-    }
-
     @Test func aTurnSummaryKeepsTheEndOfALongMessageAndScrubsItLikeTheRest() throws {
         let body = String(repeating: "filler text here. ", count: 200) + "Shall I merge the branch now, or wait for CI?"
         let request = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: body + " See ~/.ssh/config.", tailStartsMidMessage: true, fullMessageHadSecret: false))
         let kept = try #require(text(request, "text"))
         #expect(request.task == .turnSummary)
-        #expect(kept.count <= SmartText.questionLimit)
+        #expect(kept.count <= SmartText.lastMessageLimit)
         #expect(kept.contains("Shall I merge the branch now, or wait for CI?"))
         #expect(kept.hasSuffix("See [path]."))
         #expect(request.input["kind"] == .string("last_message"))
@@ -250,12 +212,6 @@ struct SmartTruncationTests {
             #expect(!sent.contains("…"))
             #expect(sent.hasPrefix("ab ab ab"))
         }
-    }
-
-    @Test func aSummaryRequestDropsTheCutWordOfAStoredQuestion() throws {
-        let (stored, piece) = try storedWithCutToken()
-        let request = try #require(SmartText.summaryRequest(agent: "claude", kind: "question", text: stored, options: [], questionCount: 1))
-        #expect(try #require(text(request, "text")).contains(piece) == false)
     }
 
     @Test func aWordCutAtTheEndIsDroppedButEarlierWordsStay() throws {
@@ -302,17 +258,6 @@ struct SmartTruncationTests {
         #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "x " + message, tailStartsMidMessage: true,
                                              fullMessageHadSecret: SmartText.hasSecret(message)) == nil)
     }
-
-    @Test func aCutTokenInAnOptionLabelIsDroppedToo() throws {
-        let (stored, piece) = try storedWithCutToken()
-        let request = try #require(SmartText.summaryRequest(
-            agent: "claude", kind: "question", text: "Which of these should I use for the build?",
-            options: ["Fine", "see " + piece + "…"], questionCount: 1))
-        guard case .strings(let labels)? = request.input["options"] else { Issue.record("no options"); return }
-        #expect(labels == ["Fine", "see"])
-        #expect(!labels.joined().contains(piece))
-        _ = stored
-    }
 }
 
 struct SmartCacheKeyTests {
@@ -329,11 +274,16 @@ struct SmartCacheKeyTests {
     }
 
     @Test func theKeyIsStableAndIgnoresKeyOrder() throws {
-        let one = SmartRequest(task: .summary, agent: "claude", input: ["a": .string("x"), "b": .int(2), "c": .strings(["p", "q"])])
-        let two = SmartRequest(task: .summary, agent: "claude", input: ["c": .strings(["p", "q"]), "b": .int(2), "a": .string("x")])
+        let one = SmartRequest(task: .turnSummary, agent: "claude", input: ["a": .string("x"), "b": .int(2), "c": .strings(["p", "q"])])
+        let two = SmartRequest(task: .turnSummary, agent: "claude", input: ["c": .strings(["p", "q"]), "b": .int(2), "a": .string("x")])
         #expect(one.cacheKey == two.cacheKey)
         #expect(one.cacheKey.count == 64)
         #expect(SmartText.canonicalJSON(one.input) == #"{"a":"x","b":2,"c":["p","q"]}"#)
+    }
+
+    @Test func theOnlyTasksAreATitleAndATurnLine() {
+        #expect(SmartTask.allCases == [.title, .turnSummary])
+        #expect(SmartTask.allCases.map(\.rawValue) == ["title", "turn_summary"])
     }
 
     @Test func theTaskIsPartOfTheKey() {
@@ -370,26 +320,57 @@ struct SmartReplyTests {
         Case(name: "sixty one characters", raw: String(repeating: "a", count: 61), task: .title, expected: nil),
         Case(name: "empty", raw: "", task: .title, expected: nil),
         Case(name: "only quotes and a stop", raw: "\"\".", task: .title, expected: nil),
-        Case(name: "only whitespace", raw: " \n\t ", task: .summary, expected: nil),
-        Case(name: "clean summary", raw: "Shorten the hover dwell, pre-warm the layout, or both?", task: .summary,
-             expected: "Shorten the hover dwell, pre-warm the layout, or both?"),
-        Case(name: "summary of many words", raw: String(repeating: "word ", count: 20).trimmingCharacters(in: .whitespaces),
-             task: .summary, expected: String(repeating: "word ", count: 20).trimmingCharacters(in: .whitespaces)),
-        Case(name: "one hundred twenty characters", raw: String(repeating: "x", count: 120), task: .summary, expected: String(repeating: "x", count: 120)),
-        Case(name: "one hundred twenty one characters", raw: String(repeating: "x", count: 121), task: .summary, expected: nil),
+        Case(name: "only whitespace", raw: " \n\t ", task: .turnSummary, expected: nil),
+        Case(name: "turn line of many words", raw: String(repeating: "word ", count: 20).trimmingCharacters(in: .whitespaces),
+             task: .turnSummary, expected: String(repeating: "word ", count: 20).trimmingCharacters(in: .whitespaces)),
+        Case(name: "one hundred twenty characters", raw: String(repeating: "x", count: 120), task: .turnSummary, expected: String(repeating: "x", count: 120)),
+        Case(name: "one hundred twenty one characters", raw: String(repeating: "x", count: 121), task: .turnSummary, expected: nil),
         Case(name: "turn summary clean", raw: "Merge now, or wait for CI?", task: .turnSummary, expected: "Merge now, or wait for CI?"),
         Case(name: "turn summary too long", raw: String(repeating: "x", count: 121), task: .turnSummary, expected: nil),
-        Case(name: "secret pattern", raw: "Use " + fakeKey(), task: .summary, expected: nil),
-        Case(name: "high entropy run", raw: "Check " + randomRun, task: .summary, expected: nil),
+        Case(name: "secret pattern", raw: "Use " + fakeKey(), task: .turnSummary, expected: nil),
+        Case(name: "high entropy run", raw: "Check " + randomRun, task: .turnSummary, expected: nil),
     ]
 
     @Test(arguments: cases) private func aReplyIsAcceptedOrRejected(_ item: Case) {
         #expect(SmartText.accept(item.raw, for: item.task) == item.expected)
     }
 
-    @Test func aTitleLimitIsTighterThanASummaryLimit() {
+    @Test(arguments: ["Sure! Here's a title: Fix hover", "Sure, Fix hover delay", "Here is a title", "Here's Fix hover",
+                      "Sorry, I can't name this", "I can't name this session", "I cannot name this session",
+                      "Certainly, Fix hover", "Okay, Fix hover", "OK Fix hover", "Yes Fix hover", "No title here",
+                      "As requested, Fix hover", "Unfortunately no title", "You asked for a title", "I'm not sure",
+                      "I'll call it Fix hover", "I've named it Fix hover", "Title: Fix hover", "title: fix hover",
+                      "Fix hover, as an AI would", "Fix hover, I can\u{2019}t say"])
+    func chatterIsNotATitle(_ reply: String) {
+        #expect(SmartText.accept(reply, for: .title) == nil, "\(reply)")
+        #expect(SmartText.check(reply, for: .title) == .failure(.notATitle), "\(reply)")
+    }
+
+    @Test(arguments: ["Here-doc parser fix", "Heredoc parser fix", "Notes page layout", "Assets folder cleanup", "Add has an AI helper",
+                      "Ok-button hover fix", "Youtube embed fix", "Title bar hover fix", "Isolate the parser test",
+                      "Fix the Title: header parse"])
+    func aTitleThatOnlyBeginsLikeChatterIsKept(_ reply: String) {
+        #expect(SmartText.accept(reply, for: .title) == reply, "\(reply)")
+    }
+
+    @Test func aTurnLineIsNotJudgedForChatter() {
+        #expect(SmartText.accept("I merged the branch; CI is green", for: .turnSummary) == "I merged the branch; CI is green")
+    }
+
+    @Test func aRefusedReplySaysWhyItWasRefused() {
+        #expect(SmartText.check("", for: .title) == .failure(.empty))
+        #expect(SmartText.check("\"\".", for: .title) == .failure(.empty))
+        #expect(SmartText.check(String(repeating: "a", count: 61), for: .title) == .failure(.overLimit))
+        #expect(SmartText.check("one two three four five six seven eight nine", for: .title) == .failure(.overLimit))
+        #expect(SmartText.check("Use " + fakeKey(), for: .title) == .failure(.notATitle))
+        #expect(SmartText.check("Fix hover delay", for: .title) == .success("Fix hover delay"))
+        // Over the limit wins over chatter: a long "Sure, here's…" is simply too long.
+        #expect(SmartText.check("Sure! Here's a title for this session: " + String(repeating: "x", count: 40), for: .title)
+                == .failure(.overLimit))
+    }
+
+    @Test func aTitleLimitIsTighterThanATurnLinesLimit() {
         #expect(SmartText.limits(for: .title) == SmartLimits(maxChars: 60, maxWords: 8))
-        #expect(SmartText.limits(for: .summary) == SmartLimits(maxChars: 120, maxWords: nil))
         #expect(SmartText.limits(for: .turnSummary) == SmartLimits(maxChars: 120, maxWords: nil))
     }
 }
@@ -406,7 +387,7 @@ struct SmartInstructionsTests {
 
     @Test func theTitlePromptAsksForThreeToSixWordsAndTheSummaryPromptsForOneLine() {
         #expect(SmartText.instructions(for: .title).contains("3 to 6 words"))
-        #expect(SmartText.instructions(for: .summary).contains("at most 90 characters"))
+        #expect(SmartText.instructions(for: .turnSummary).contains("at most 90 characters"))
         #expect(SmartText.instructions(for: .turnSummary).contains("last message"))
         #expect(SmartText.instructions(for: .turnSummary).contains("asking the user"))
     }

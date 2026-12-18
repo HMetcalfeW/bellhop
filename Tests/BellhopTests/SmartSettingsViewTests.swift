@@ -148,15 +148,16 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
 
     @Test func theKeyboardReachesTheProvidersThenModelTestAndWhatGetsSent() {
         let ready = model(state())
-        #expect(ready.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.command)),
-                                  .smart(.openModel), .smart(.sendTest), .smart(.openSent)])
+        #expect(ready.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
+                                  .smart(.select(.command)), .smart(.openModel), .smart(.sendTest), .smart(.openSent)])
         let noKey = model(state(.claudeAPI, key: false))
-        #expect(noKey.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.command)),
-                                  .smart(.openModel), .smart(.openSent)], "no test without a key")
+        #expect(noKey.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
+                                  .smart(.select(.command)), .smart(.openModel), .smart(.openSent)], "no test without a key")
         let command = model(state(.command, key: false, command: true))
         #expect(command.keyRows.contains(.smart(.sendTest)) && !command.keyRows.contains(.smart(.openModel)))
         let off = model(state(.off, key: true))
-        #expect(off.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.command)), .smart(.openSent)])
+        #expect(off.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
+                               .smart(.select(.command)), .smart(.openSent)])
     }
 
     @Test func theModelPageListsTheBuiltInsThenWhatTheKeyOffers() {
@@ -172,7 +173,7 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
 
     @Test func theSmartPagesShareOneHeightAndTheRootHoldsSevenRows() {
         for route in [SettingsRoute.smart, .smartModel, .smartSent] {
-            #expect(SettingsLayout.height(for: route) == 384, "\(route)")
+            #expect(SettingsLayout.height(for: route) == 432, "\(route)")
         }
         #expect(SettingsLayout.height(for: .root) == 336)
     }

@@ -101,15 +101,8 @@ private func titleRequest(first: String = "can you look at why the island takes 
 private let turnRequest = SmartRequest(task: .turnSummary, agent: "codex", input: [
     "kind": .string("last_message"), "text": .string("All three tests pass. Shall I merge the branch now, or wait for CI?"),
 ])
-private let questionRequest = SmartRequest(task: .summary, agent: "claude", input: [
-    "kind": .string("question"), "text": .string("I found two causes: the hover dwell timer waits 120 ms"),
-    "question_count": .int(1),
-])
 /// Title-shaped input under another task: only the task itself can stop these.
 private let turnWithTitleInput = SmartRequest(task: .turnSummary, agent: "codex", input: [
-    "first_prompt": .string("can you look at why the island takes a moment to open when I hover"),
-])
-private let questionWithTitleInput = SmartRequest(task: .summary, agent: "claude", input: [
     "first_prompt": .string("can you look at why the island takes a moment to open when I hover"),
 ])
 
@@ -143,7 +136,7 @@ struct SmartOnDeviceClassifierTests {
         #expect(model.calls.map(\.prompt) == ["First request: can you look at why the island takes a moment to open when I hover"])
     }
 
-    @Test(arguments: [turnRequest, questionRequest, turnWithTitleInput, questionWithTitleInput])
+    @Test(arguments: [turnRequest, turnWithTitleInput])
     func anyOtherTaskIsANoResultWithoutTouchingTheModel(request: SmartRequest) async {
         let model = FakeOnDeviceModel()
         let result = await classifier(model).classify(request)

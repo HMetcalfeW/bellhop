@@ -33,10 +33,6 @@ private let titleRequest = SmartRequest(task: .title, agent: "claude", input: [
     "first_prompt": .string("can you look at why the island takes a moment to open when I hover"),
     "latest_prompt": .string("also make the close animation match"),
 ])
-private let summaryRequest = SmartRequest(task: .summary, agent: "claude", input: [
-    "kind": .string("question"), "text": .string("I found two causes: the hover dwell timer waits 120 ms before it starts"),
-    "options": .strings(["Shorten dwell", "Pre-warm layout", "Both"]), "question_count": .int(1),
-])
 private let turnRequest = SmartRequest(task: .turnSummary, agent: "codex", input: [
     "kind": .string("last_message"), "text": .string("All three tests pass. Shall I merge the branch now, or wait for CI?"),
 ])
@@ -80,7 +76,7 @@ private func classify(_ http: FakeHTTP, model: String = "claude-haiku-5-5", key:
 
 struct SmartClaudeRequestTests {
     private static let models = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "my-lab.model:2@beta"]
-    private static let requests = [titleRequest, summaryRequest, turnRequest]
+    private static let requests = [titleRequest, turnRequest]
 
     private func expectedBody(model: String, request: SmartRequest) -> NSDictionary {
         let key = request.task == .title ? "title" : "summary"
@@ -175,9 +171,8 @@ struct SmartClaudeReplyTests {
         #expect(await classify(http) == .success("Fix flaky parser test"))
     }
 
-    @Test func bothSummariesReadTheSummaryKey() async {
+    @Test func aTurnLineReadsTheSummaryKey() async {
         let http = FakeHTTP(json: message(content: [textBlock(#"{"summary":"Shorten dwell, pre-warm, or both?"}"#)]))
-        #expect(await classify(http, summaryRequest) == .success("Shorten dwell, pre-warm, or both?"))
         #expect(await classify(http, turnRequest) == .success("Shorten dwell, pre-warm, or both?"))
     }
 
@@ -497,19 +492,20 @@ struct SmartCommandContractTests {
     }
 
     @Test func eachTaskCarriesItsOwnNameLimitsAndInput() async throws {
-        let summary = try await classify(exited(#"{"text":"x"}"#), request: summaryRequest).1.calls[0].input
+        let title = try await classify(exited(#"{"text":"x"}"#), request: titleRequest).1.calls[0].input
         let turn = try await classify(exited(#"{"text":"x"}"#), request: turnRequest).1.calls[0].input
-        let summaryObject = try #require(try JSONSerialization.jsonObject(with: summary) as? [String: Any])
+        let titleObject = try #require(try JSONSerialization.jsonObject(with: title) as? [String: Any])
         let turnObject = try #require(try JSONSerialization.jsonObject(with: turn) as? [String: Any])
-        #expect(summaryObject["task"] as? String == "summary")
+        #expect(titleObject["task"] as? String == "title")
         #expect(turnObject["task"] as? String == "turn_summary")
         #expect(turnObject["agent"] as? String == "codex")
-        #expect((summaryObject["limits"] as? NSDictionary) == ["max_chars": 120])
-        #expect(summaryObject["instructions"] as? String == SmartText.instructions(for: .summary))
+        #expect((titleObject["limits"] as? NSDictionary) == ["max_chars": 60, "max_words": 8])
+        #expect((turnObject["limits"] as? NSDictionary) == ["max_chars": 120])
+        #expect(titleObject["instructions"] as? String == SmartText.instructions(for: .title))
         #expect(turnObject["instructions"] as? String == SmartText.instructions(for: .turnSummary))
-        let input = try #require(summaryObject["input"] as? [String: Any])
-        #expect(input["options"] as? [String] == ["Shorten dwell", "Pre-warm layout", "Both"])
-        #expect(input["question_count"] as? Int == 1)
+        let input = try #require(turnObject["input"] as? [String: Any])
+        #expect(input["kind"] as? String == "last_message")
+        #expect(input["options"] == nil && input["question_count"] == nil)
     }
 
     @Test func aMissingNonExecutableOrDirectoryFileNeverReachesTheRunner() async throws {

@@ -9,6 +9,7 @@ import Foundation
 enum SmartProvider: String, CaseIterable {
     case off
     case claudeAPI
+    case onDevice
     case command
 }
 
@@ -197,6 +198,11 @@ struct SmartSettingsState: Equatable {
     var modelList: SmartModelListState = .notLoaded
     /// True for a few seconds after "Paste Key" found no key on the clipboard.
     var clipboardHadNoKey = false
+    /// What the system model said when the service last looked. It changes on its own (a download
+    /// finishes, the user turns Apple Intelligence on), so it is read again at every send.
+    var onDeviceStatus: OnDeviceStatus = .available
+    /// Custom Command only: the task the command keeps failing while it answers the other one.
+    var refusedTask: SmartTask?
 
     init() {}
 
@@ -228,8 +234,16 @@ struct SmartSettingsState: Equatable {
         switch provider {
         case .off: return false
         case .claudeAPI: return hasKey
+        case .onDevice: return onDeviceStatus == .available
         case .command: return hasUsableCommand
         }
+    }
+
+    /// A row the user may pick. An On-Device row that this Mac or build can never run is dimmed and
+    /// skipped, unless settings carried from another Mac already selected it: then it stays reachable
+    /// so it can be left.
+    func canSelect(_ choice: SmartProvider) -> Bool {
+        choice != .onDevice || provider == .onDevice || !onDeviceStatus.isUnsupported
     }
 
     /// The service's problem, or the daily cap once it is reached.
@@ -244,6 +258,16 @@ struct SmartSettingsState: Equatable {
         guard case .loaded(let models) = modelList else { return [] }
         return Array(models.filter { SmartModels.builtIn(id: $0.id) == nil }
             .sorted { $0.created > $1.created }.prefix(Self.otherModelCount))
+    }
+}
+
+extension OnDeviceStatus {
+    /// No wait or setting on this Mac changes the answer.
+    var isUnsupported: Bool {
+        switch self {
+        case .notEligible, .needsMacOS26, .notInBuild: return true
+        case .available, .appleIntelligenceOff, .notReady: return false
+        }
     }
 }
 
@@ -271,6 +295,8 @@ struct SmartProviderRow: Equatable {
     let selected: Bool
     /// The trailing button's label; nil when the row has none.
     let button: String?
+    /// Drawn grey and never a target: the provider cannot run here.
+    let dimmed: Bool
 }
 
 enum SmartModelFieldKind: Equatable {
@@ -278,6 +304,8 @@ enum SmartModelFieldKind: Equatable {
     case picker(value: String)
     /// Custom Command: free text passed to the command as `model`.
     case field(placeholder: String, text: String)
+    /// On-Device: the one system model, named and not changeable.
+    case fixed(value: String)
 }
 
 struct SmartModelFieldRow: Equatable {
@@ -317,7 +345,12 @@ struct SmartSentRow: Equatable {
 /// Every string on the root row and the three pages, derived from one state.
 enum SmartCopy {
     static let pageTitle = "Smart Titles"
-    static let providerFooter = "The one you pick writes session titles and sums up what agents ask. Bellhop sends it your prompts, those questions and an agent's last message when it stops, never tool output or files."
+    static let providerFooter = "The one you pick names Codex sessions and writes a line when an agent stops. Bellhop sends it your prompts and an agent's last message, never tool output or files."
+    static let claudeFooter = "Sent to api.anthropic.com with your key."
+    static let onDeviceFooter = "Names sessions only, on this Mac, with Apple's model: no key and no network. The model changes with macOS updates."
+    static let commandFooter = "Given to the program you chose, on this Mac."
+    static let onDeviceModelName = "Apple on-device model"
+    static let onDeviceReady = "Apple Intelligence · titles only · stays on this Mac"
     static let todayLabel = "Today"
     static let whatGetsSentLabel = "What Gets Sent"
     static let modelPageTitle = "Model"
@@ -327,12 +360,11 @@ enum SmartCopy {
     static let noKeyOnClipboard = "No key on the clipboard"
     static let sentHeader = "Sent"
     static let neverSentHeader = "Never sent"
-    static let sentFooter = "Code in your prompts, and inline code in the agent's messages, can be sent. Claude API: sent to api.anthropic.com with your key and the model you pick. Custom Command: given to the program you chose, on this Mac."
+    static let sentFooter = "Code in your prompts, and inline code in the agent's messages, can be sent. Claude API: sent to api.anthropic.com with your key and the model you pick. On-Device: runs on this Mac and sends nothing. Custom Command: given to the program you chose, on this Mac."
 
     static let sent: [SmartSentRow] = [
         SmartSentRow(title: "Your first prompt, to name a Codex session", detail: "up to 600 characters"),
         SmartSentRow(title: "Your latest prompt, to rename one", detail: "up to 300"),
-        SmartSentRow(title: "An agent's question and its choices", detail: "up to 1,200 characters"),
         SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200, code blocks removed"),
     ]
 
@@ -353,6 +385,10 @@ enum SmartCopy {
             guard state.hasKey else { return SmartLine("Needs a key", .warning) }
             if let problem = state.effectiveProblem { return SmartLine(problemText(problem), .error) }
             return SmartLine(SmartModels.shortName(state.model))
+        case .onDevice:
+            if let words = onDeviceWords(state.onDeviceStatus) { return SmartLine(words, .warning) }
+            if let problem = state.effectiveProblem { return SmartLine(problemText(problem), .error) }
+            return SmartLine("On-Device")
         case .command:
             switch state.commandStatus {
             case .none: return SmartLine("Needs a command", .warning)
@@ -362,6 +398,18 @@ enum SmartCopy {
                 if let problem = state.effectiveProblem { return SmartLine(problemText(problem), .error) }
                 return SmartLine("Custom")
             }
+        }
+    }
+
+    /// Why On-Device cannot write a title right now; nil when it can.
+    static func onDeviceWords(_ status: OnDeviceStatus) -> String? {
+        switch status {
+        case .available: return nil
+        case .appleIntelligenceOff: return "Apple Intelligence is off"
+        case .notReady: return "Model not ready"
+        case .notEligible: return "This Mac is not eligible"
+        case .needsMacOS26: return "Needs macOS 26"
+        case .notInBuild: return "Not available in this build"
         }
     }
 
@@ -385,13 +433,16 @@ enum SmartCopy {
                 return SmartProviderRow(
                     provider: provider, title: "Off",
                     detail: SmartLine("Titles come from the agent or your first prompt"),
-                    selected: selected, button: nil)
+                    selected: selected, button: nil, dimmed: false)
             case .claudeAPI:
                 return SmartProviderRow(provider: provider, title: "Claude API", detail: claudeDetail(state, selected: selected),
-                                        selected: selected, button: state.hasKey ? "Remove" : "Paste Key")
+                                        selected: selected, button: state.hasKey ? "Remove" : "Paste Key", dimmed: false)
+            case .onDevice:
+                return SmartProviderRow(provider: provider, title: "On-Device", detail: onDeviceDetail(state, selected: selected),
+                                        selected: selected, button: nil, dimmed: !state.canSelect(.onDevice))
             case .command:
                 return SmartProviderRow(provider: provider, title: "Custom Command", detail: commandDetail(state, selected: selected),
-                                        selected: selected, button: state.commandStatus == .none ? "Choose…" : "Change…")
+                                        selected: selected, button: state.commandStatus == .none ? "Choose…" : "Change…", dimmed: false)
             }
         }
     }
@@ -405,10 +456,20 @@ enum SmartCopy {
         return SmartLine("Key ends in \(hint)")
     }
 
+    private static func onDeviceDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
+        guard let words = onDeviceWords(state.onDeviceStatus) else { return SmartLine(onDeviceReady) }
+        return SmartLine(words, selected ? .warning : .neutral)
+    }
+
     private static func commandDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
         switch state.commandStatus {
         case .none: return selected ? SmartLine("Needs a command", .warning) : SmartLine("None chosen")
-        case .chosen(let name): return SmartLine(name)
+        case .chosen(let name):
+            switch state.refusedTask {
+            case .turnSummary?: return SmartLine("\(name) · titles only")
+            case .title?: return SmartLine("\(name) · turn lines only")
+            case nil: return SmartLine(name)
+            }
         case .notFound: return SmartLine("Not found", .error)
         case .notExecutable: return SmartLine("Not executable", .error)
         }
@@ -421,6 +482,8 @@ enum SmartCopy {
         case .command:
             return SmartModelFieldRow(label: "Model", kind: .field(placeholder: "Optional", text: state.commandModel),
                                       dimmed: dimmed, problem: nil)
+        case .onDevice:
+            return SmartModelFieldRow(label: "Model", kind: .fixed(value: onDeviceModelName), dimmed: false, problem: nil)
         case .off, .claudeAPI:
             let problem: SmartLine?
             switch state.problem {
@@ -430,6 +493,16 @@ enum SmartCopy {
             }
             return SmartModelFieldRow(label: "Model", kind: .picker(value: SmartModels.shortName(state.model)),
                                       dimmed: dimmed, problem: problem)
+        }
+    }
+
+    /// The words under the provider rows: the general line while Off, then one line for the chosen provider.
+    static func providerFooter(_ state: SmartSettingsState) -> String {
+        switch state.provider {
+        case .off: return providerFooter
+        case .claudeAPI: return claudeFooter
+        case .onDevice: return onDeviceFooter
+        case .command: return commandFooter
         }
     }
 
@@ -451,6 +524,15 @@ enum SmartCopy {
         return SmartActionRow(label: todayLabel,
                               value: SmartLine("\(state.requestsToday) of \(SmartSettingsState.dailyCap) requests", tone),
                               enabled: false)
+    }
+
+    /// The Test row's reason for a reply that came back but is not a usable title.
+    static func reason(for problem: SmartReplyProblem) -> String {
+        switch problem {
+        case .empty: return "Reply was empty"
+        case .overLimit: return "Answer over 60 characters or 8 words"
+        case .notATitle: return "Answer wasn't a title"
+        }
     }
 
     /// The Test row's short reason for a failed request.
