@@ -1469,6 +1469,12 @@ private extension LastMessageTail {
         let length: Int
         let hasInfo: Bool
 
+        init(mark: Character, length: Int, hasInfo: Bool) {
+            self.mark = mark
+            self.length = length
+            self.hasInfo = hasInfo
+        }
+
         init?(_ line: Substring) {
             let body = line.drop(while: \.isWhitespace)
             guard let mark = body.first, mark == "`" || mark == "~" else { return nil }
@@ -1483,6 +1489,13 @@ private extension LastMessageTail {
         func isClosed(by other: Fence) -> Bool { other.mark == mark && other.length >= length && !other.hasInfo }
     }
 
+    /// Which lines are fenced code under one reading of a text, and whether the text ends outside every block.
+    struct Reading {
+        let code: [Bool]
+        let endsOutside: Bool
+        var endsInProse: Bool { code.last == false }
+    }
+
     /// What the hook writes between the first 1,500 and the last 2,500 characters of a message over 4,000.
     static let join = Array(" … ")
     static let headLength = 1_500
@@ -1490,52 +1503,105 @@ private extension LastMessageTail {
 
     /// `message` without its fenced code blocks, a block that is never closed running to the end of its text.
     ///
-    /// A message the hook cut is two texts joined by ` … `. The tail starts in the middle of a line, which is
-    /// never a fence; when it holds an odd number of fences it began inside a block, which the first fence
-    /// with no info string closes (one with an info string can only open a block). The words that touch the
-    /// join may be pieces of a token, so they go and the join stays. A ` … ` anywhere else is plain text.
+    /// A message the app received whole is read from its first line, where no block is open. A message the hook
+    /// cut is two texts joined by ` … `. The head starts the message, so it is read the same way. The tail
+    /// starts at an unknown place, so it is read under every state it could have begun in (`tailReadings`) and
+    /// the lines any plausible reading calls code are dropped. The words that touch the join may be pieces of
+    /// a token, so they go and the join stays. A ` … ` anywhere else is plain text.
     static func prose(of message: String) -> String {
         let chars = Array(message)
         guard chars.count == cutLength, chars[headLength..<(headLength + join.count)].elementsEqual(join) else {
-            return outsideBlocks(lines(message)).kept.joined(separator: "\n")
+            let all = lines(message)
+            return kept(all, in: [read(all)]).joined(separator: "\n")
         }
-        let head = outsideBlocks(lines(String(chars[..<headLength])))
-        var headText = head.kept.joined(separator: "\n")
+        let headLines = lines(String(chars[..<headLength]))
+        let head = read(headLines)
+        var headText = kept(headLines, in: [head]).joined(separator: "\n")
         if head.endsInProse { headText = withoutLastWord(headText) }
 
         let tailLines = lines(String(chars[(headLength + join.count)...]))
-        let fences = tailLines.indices.dropFirst().compactMap { line in Fence(tailLines[line]).map { (line: line, fence: $0) } }
-        let tailText: String
-        if fences.count % 2 == 1, let closer = fences.first(where: { !$0.fence.hasInfo }) {
-            tailText = outsideBlocks(Array(tailLines[(closer.line + 1)...])).kept.joined(separator: "\n")
-        } else {
-            tailText = withoutFirstWord(outsideBlocks(tailLines, firstLineIsProse: true).kept.joined(separator: "\n"))
-        }
-        return headText + String(join) + tailText
+        let keptTail = keptIndices(tailLines.count, in: plausible(tailReadings(tailLines)))
+        let tailText = keptTail.map { tailLines[$0] }.joined(separator: "\n")
+        // The tail's first line is a piece of a line, so its first word may be a piece of a token. When that
+        // line is code, the first line kept is a whole one.
+        return headText + String(join) + (keptTail.first == 0 ? withoutFirstWord(tailText) : tailText)
     }
 
     static func lines(_ text: String) -> [Substring] {
         text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     }
 
-    /// The lines outside fenced blocks, and whether the text's last line is one of them.
-    static func outsideBlocks(_ lines: [Substring], firstLineIsProse: Bool = false) -> (kept: [Substring], endsInProse: Bool) {
-        var kept: [Substring] = []
-        var open: Fence?
-        var endsInProse = false
-        for (index, line) in lines.enumerated() {
-            endsInProse = false
-            let fence = index == 0 && firstLineIsProse ? nil : Fence(line)
+    /// Reads `lines` as Markdown does: a block opened by a fence closes only at a fence line of the same mark,
+    /// at least as long and with no info string, and everything inside it, other fence lines included, is code.
+    /// `open` is the block already open before the first line.
+    static func read(_ lines: [Substring], open: Fence? = nil) -> Reading {
+        var open = open
+        var code: [Bool] = []
+        code.reserveCapacity(lines.count)
+        for line in lines {
+            let fence = Fence(line)
             if let block = open {
+                code.append(true)
                 if let fence, block.isClosed(by: fence) { open = nil }
             } else if let fence {
+                code.append(true)
                 open = fence
             } else {
-                kept.append(line)
-                endsInProse = true
+                code.append(false)
             }
         }
-        return (kept, endsInProse)
+        return Reading(code: code, endsOutside: open == nil)
+    }
+
+    /// Every way the tail of a cut message could have begun. The middle the hook dropped hides which, so the
+    /// tail is read once for each:
+    /// - outside every block. A first line that looks like a fence line is one: the cut fell at the start of
+    ///   the line or in its indent, and a fence line that is really the end of a longer line only costs prose;
+    /// - outside every block, the first line's fence cut short of its real length, so only a longer closer
+    ///   ends the block (one reading per longer bare fence of its mark further down);
+    /// - inside a block of unknown mark and length that a later fence line closes. A fence line can close it
+    ///   only if no earlier fence line of its mark is as long, since that one would have closed it first.
+    static func tailReadings(_ lines: [Substring]) -> [Reading] {
+        guard let firstLine = lines.first else { return [] }
+        var readings = [read(lines)]
+
+        if let opener = Fence(firstLine) {
+            let rest = Array(lines.dropFirst())
+            let longer = Set(rest.compactMap { line -> Int? in
+                guard let fence = Fence(line), !fence.hasInfo, fence.mark == opener.mark, fence.length > opener.length else { return nil }
+                return fence.length
+            })
+            for length in longer.sorted() {
+                let after = read(rest, open: Fence(mark: opener.mark, length: length, hasInfo: false))
+                readings.append(Reading(code: [true] + after.code, endsOutside: after.endsOutside))
+            }
+        }
+
+        var longestBare: [Character: Int] = [:]
+        for (index, line) in lines.enumerated() {
+            guard let fence = Fence(line), !fence.hasInfo else { continue }
+            defer { longestBare[fence.mark] = max(longestBare[fence.mark] ?? 0, fence.length) }
+            guard (longestBare[fence.mark] ?? 0) < fence.length else { continue }
+            let after = read(Array(lines[(index + 1)...]))
+            readings.append(Reading(code: Array(repeating: true, count: index + 1) + after.code, endsOutside: after.endsOutside))
+        }
+        return readings
+    }
+
+    /// Messages end in prose far more often than inside a block, so the readings that end outside are the
+    /// ones to believe; when none does, all of them are kept in play.
+    static func plausible(_ readings: [Reading]) -> [Reading] {
+        let outside = readings.filter(\.endsOutside)
+        return outside.isEmpty ? readings : outside
+    }
+
+    /// The lines no reading calls code: where the readings disagree the line is dropped, never kept.
+    static func keptIndices(_ count: Int, in readings: [Reading]) -> [Int] {
+        (0..<count).filter { index in !readings.contains { $0.code[index] } }
+    }
+
+    static func kept(_ lines: [Substring], in readings: [Reading]) -> [Substring] {
+        keptIndices(lines.count, in: readings).map { lines[$0] }
     }
 
     static func withoutLastWord(_ text: String) -> String {
