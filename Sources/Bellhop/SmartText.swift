@@ -190,8 +190,8 @@ enum SmartText {
         guard token.hasScalar(in: "/") || token.scalarStarts(with: "~") || token.scalarStarts(with: ".") else { return false }
         let parts = ProjectPaths.components(of: token)
         if ProtectedPaths.contains(parts) { return true }
-        // The home folder's own protected places, however the home is written: `~/Library`,
-        // `~bob/.ssh`, `$HOME/Library`, `${HOME}/.codex`, `/Users/<name>/.codex` (any case).
+        // The home folder's own protected places (`Library` and any dot-folder), however the home is
+        // written: `~/Library`, `~bob/.ssh`, `$HOME/Library`, `${HOME}/.codex`, `/Users/<name>/.codex` (any case).
         let below: String?
         if let first = parts.first, first.scalarStarts(with: "~") || first == "$HOME" || first == "${HOME}" {
             below = parts.dropFirst().first
@@ -201,7 +201,7 @@ enum SmartText {
             below = nil
         }
         guard let below else { return false }
-        return ProtectedPaths.homeLocations.contains { $0.caseInsensitiveCompare(below) == .orderedSame }
+        return ProtectedPaths.protectsHomeEntry(below)
     }
 
     private static let homeFolder = try! NSRegularExpression(
