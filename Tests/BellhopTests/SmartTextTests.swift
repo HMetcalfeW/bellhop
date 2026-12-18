@@ -337,8 +337,8 @@ struct SmartReplyTests {
 
     @Test(arguments: ["Sure! Here's a title: Fix hover", "Sure, Fix hover delay", "Here is a title", "Here's Fix hover",
                       "Sorry, I can't name this", "I can't name this session", "I cannot name this session",
-                      "Certainly, Fix hover", "Okay, Fix hover", "OK Fix hover", "Yes Fix hover", "No title here",
-                      "As requested, Fix hover", "Unfortunately no title", "You asked for a title", "I'm not sure",
+                      "Certainly, Fix hover", "Okay, Fix hover", "OK: Fix hover", "Yes, Fix hover", "No, Fix hover",
+                      "Here are some titles", "As requested, Fix hover", "Unfortunately no title", "I'm not sure",
                       "I'll call it Fix hover", "I've named it Fix hover", "Title: Fix hover", "title: fix hover",
                       "Fix hover, as an AI would", "Fix hover, I can\u{2019}t say"])
     func chatterIsNotATitle(_ reply: String) {
@@ -348,7 +348,8 @@ struct SmartReplyTests {
 
     @Test(arguments: ["Here-doc parser fix", "Heredoc parser fix", "Notes page layout", "Assets folder cleanup", "Add has an AI helper",
                       "Ok-button hover fix", "Youtube embed fix", "Title bar hover fix", "Isolate the parser test",
-                      "Fix the Title: header parse"])
+                      "Fix the Title: header parse", "No results page layout", "Here docs parser fix", "As const assertions",
+                      "OK button style fix", "Yes votes counter fix", "You can rename sessions", "No title for empty prompts"])
     func aTitleThatOnlyBeginsLikeChatterIsKept(_ reply: String) {
         #expect(SmartText.accept(reply, for: .title) == reply, "\(reply)")
     }

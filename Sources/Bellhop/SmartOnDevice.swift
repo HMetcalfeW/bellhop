@@ -51,7 +51,7 @@ struct OnDeviceClassifier: SmartClassifier {
     /// A title request is answered; any other task is a no-result without touching the model, so a
     /// caller that routes a turn line here gets an empty reply and nothing is sent.
     func classify(_ request: SmartRequest) async -> Result<String, SmartFailure> {
-        guard request.task == .title, let prompt = Self.prompt(for: request),
+        guard request.task == .title, !Task.isCancelled, let prompt = Self.prompt(for: request),
               model.status() == .available else { return .success("") }
         switch await race(prompt: prompt) {
         case .reply(.text(let text)): return .success(text)

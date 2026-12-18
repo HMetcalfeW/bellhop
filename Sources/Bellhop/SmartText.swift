@@ -246,8 +246,15 @@ enum SmartText {
         try? check(raw, for: task).get()
     }
 
-    /// `accept`, with the reason a reply was refused: the Test row says which.
-    static func check(_ raw: String, for task: SmartTask) -> Result<String, SmartReplyProblem> {
+    /// A title read back from the file. It was shown before, so only the shape rules apply: a real
+    /// title that begins with "No" or "Here" must survive a restart.
+    static func acceptStored(_ raw: String) -> String? {
+        try? check(raw, for: .title, isNewReply: false).get()
+    }
+
+    /// `accept`, with the reason a reply was refused: the Test row says which. Chatter is judged only
+    /// for a reply that has just arrived.
+    static func check(_ raw: String, for task: SmartTask, isNewReply: Bool = true) -> Result<String, SmartReplyProblem> {
         var line = collapse(removeInvisible(raw))
         var previous = ""
         while line != previous {
@@ -262,24 +269,35 @@ enum SmartText {
         guard line.count <= limit.maxChars else { return .failure(.overLimit) }
         if let maxWords = limit.maxWords, line.split(separator: " ").count > maxWords { return .failure(.overLimit) }
         guard Redactor.scrub(line).hits == 0 else { return .failure(.notATitle) }
-        if task == .title, isChatter(line) { return .failure(.notATitle) }
+        if isNewReply, task == .title, isChatter(line) { return .failure(.notATitle) }
         return .success(line)
     }
 
+    /// Openers that are never the start of a title.
     private static let chatterOpeners: Set<String> = [
-        "i", "i'm", "i'll", "i've", "sure", "yes", "no", "here", "here's", "sorry", "certainly", "okay", "ok", "as",
-        "unfortunately", "you",
+        "i", "i'm", "i'll", "i've", "here's", "sure", "certainly", "sorry", "unfortunately",
     ]
-    private static let chatterPhrases = ["i can't", "i cannot", "as an ai"]
+    /// Words that begin real titles ("No results page layout", "OK button style fix") and are chatter only
+    /// with a conversational signal: punctuation right after them ("No, ...", "OK: ...") or, for "Here",
+    /// "is" or "are" after it.
+    private static let plainOpeners: Set<String> = ["no", "yes", "ok", "okay", "as", "you", "here"]
+    private static let chatterPhrases = ["i can't", "i cannot", "as an ai", "as requested"]
 
-    /// A reply that talks to the user instead of naming the session: an opener such as "Sure" or
-    /// "Here's", a refusal, or a "Title:" label. Only whole first words count, so "Here-doc parser fix"
-    /// passes. A model that follows its instructions never writes one of these.
+    /// A reply that talks to the user instead of naming the session: a first-person or polite opener, a
+    /// refusal, a "Title:" label, or a plain opener with a conversational signal. Whole words only, so
+    /// "Here-doc parser fix" and "Here docs parser fix" pass.
     static func isChatter(_ line: String) -> Bool {
         let text = line.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
         if text.hasPrefix("title:") { return true }
-        let words = text.split(separator: " ").map { $0.trimmingCharacters(in: chatterPunctuation) }
-        guard let first = words.first, !chatterOpeners.contains(first) else { return true }
+        let tokens = text.split(separator: " ")
+        let words = tokens.map { $0.trimmingCharacters(in: chatterPunctuation) }
+        guard let first = words.first else { return true }
+        if chatterOpeners.contains(first) { return true }
+        if plainOpeners.contains(first) {
+            let punctuated = tokens[0].count != first.count
+            let second = words.dropFirst().first
+            if punctuated || (first == "here" && (second == "is" || second == "are")) { return true }
+        }
         // Padded, so a phrase matches whole words: "has an AI helper" does not hold "as an ai".
         let padded = " " + words.joined(separator: " ") + " "
         return chatterPhrases.contains { padded.contains(" " + $0 + " ") }

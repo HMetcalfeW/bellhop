@@ -66,7 +66,7 @@ Only the live events of a session trigger work; restoring sessions at launch nev
 |---|---|
 | Your first prompt, to name a Codex session | up to 600 characters |
 | Your latest prompt, to rename one | up to 300 |
-| The agent's last message when it stops, to summarise it (Claude API and Custom Command; never On-Device) | up to 1,200, code blocks removed |
+| The agent's last message when it stops, to summarise it (Claude API and Custom Command; never On-Device) | up to 1,200, code removed |
 
 Never sent: tool output, files, plans, and code blocks in the agent's messages. Code in your prompts,
 and inline code in the agent's messages, can be sent. Text that looks like a secret (an API key, a
@@ -77,8 +77,8 @@ that command. With On-Device the text stays on this Mac.
 
 ## Limits and failures
 
-Two requests run at once (one for On-Device) and at most eight wait, newest first for the same
-session. Bellhop sends at most 500 requests a day (counted since local midnight, shown as **Today**).
+Two requests run at once (one for On-Device, where **Send Test Request** takes that slot like any
+request) and at most eight wait, newest first for the same session. Bellhop sends at most 500 requests a day (counted since local midnight, shown as **Today**).
 Three failures in a row, on any task, pause requests for five minutes; a successful request or a
 passing **Send Test Request** ends the run, and a failed test counts toward it. A key that is
 rejected, a model that is not found or cannot take the request, or a command that is missing or not
@@ -88,12 +88,20 @@ and "Not responding" while paused. A skipped request is not a failure. A model t
 On-Device model that is rate limited, counts as a failure and meets the same pause.
 
 A Custom Command that handles titles but not turn lines (or the reverse) loses only the task it
-fails: after three runs of that task that exit non-zero or return an `error`, with a request of the
+fails. After three runs of that task that exit non-zero or return an `error`, with a request of the
 other task having worked since the first of them, Bellhop stops sending that task and the row reads
-"· titles only" or "· turn lines only". A passing test does not count as that other task working,
-and does not lift the stop. The stop ends when the file at the chosen path changes (it is checked
-before each send), when you change the provider or a setting, or when Bellhop restarts. A command
-that fails both tasks, such as one whose model is not running, is never stopped this way: it pauses.
+"· titles only" or "· turn lines only". The other task's failures in between do not undo that, so a
+sequence such as turn line fails, title works, turn line fails, title fails, turn line fails stops
+the turn lines and also pauses everything for five minutes. A command that fails both tasks and
+never works at all, such as one whose model is not running, is never stopped this way: it only
+pauses. Timeouts and a missing file are not "the command said no" and never stop a task.
+
+Those counts belong to one version of the command and to one run of failures. They start over when
+a pause begins, when a hard stop or a passing **Send Test Request** ends the run, and when the
+file changes. A test is not a request of the other task, so it never counts as that task working
+and does not lift a stop. A stop ends when the file at the chosen path changes (a link and the file
+behind it are both watched, and the file is checked before each send, when the page opens and when
+a test runs), when you change the provider or any setting, or when Bellhop restarts.
 A task that is stopped sends nothing and uses none of the day's 500.
 
 ## What is stored

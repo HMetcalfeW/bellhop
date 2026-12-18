@@ -469,7 +469,7 @@ struct SmartSettingsCopyTests {
     @Test func whatGetsSentListsTheLastMessageAndWhatNeverLeaves() {
         #expect(SmartCopy.sent.map(\.title) == ["Your first prompt, to name a Codex session", "Your latest prompt, to rename one",
                                                 "The agent's last message when it stops"])
-        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300", "up to 1,200, code blocks removed"])
+        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300", "up to 1,200, code removed · not On-Device"])
         #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, plans, and code blocks in the agent's messages",
                                                      "Text that looks like a secret", "Protected paths (.env, .ssh, keys)"])
         #expect(SmartCopy.neverSent[0].detail.isEmpty)
@@ -484,7 +484,7 @@ struct SmartSettingsCopyTests {
         // Questions are shown word for word, so no copy offers to sum them up.
         #expect(!SmartCopy.providerFooter.contains("question"))
         #expect(!SmartCopy.sent.contains { $0.title.contains("question") })
-        #expect(SmartCopy.providerFooter.hasPrefix("The one you pick names Codex sessions and writes a line when an agent stops."))
+        #expect(SmartCopy.providerFooter.contains("Claude API and Custom Command also write a line when an agent stops."))
     }
 
     @Test func noStringOnAnyPageCanHoldTheKeyOrMoreThanItsHint() {

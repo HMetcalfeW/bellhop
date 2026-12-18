@@ -161,16 +161,25 @@ final class SmartTextService {
         let command: CommandStamp
     }
 
+    /// Where the command is and when it last changed. A symlinked command carries the link's own stamp and
+    /// its target's, so editing the file behind a link counts as a change too.
     private struct CommandStamp: Equatable {
         let path: String?
         let modified: Date?
+        let target: String?
+        let targetModified: Date?
     }
 
     /// One task's run of command failures, and whether a request of the other task has worked since the first.
+    /// The run belongs to one version of the command: a different stamp starts it over.
     private struct TaskRun {
+        let command: CommandStamp
         var failures = 0
         var otherSucceeded = false
     }
+
+    /// A Send Test Request that waits for the one slot a provider that answers one request at a time has.
+    private var slotWaiters: [CheckedContinuation<Void, Never>] = []
 
     private var refusal: Refusal?
     private var taskRuns: [SmartTask: TaskRun] = [:]
@@ -334,6 +343,7 @@ final class SmartTextService {
     /// finished downloading or been switched on.
     func settingsOpened() {
         refreshCommandStatus()
+        releaseRefusalIfCommandChanged()
         onDeviceStatus = onDeviceModel.status()
         onChange?()
     }
@@ -580,11 +590,12 @@ final class SmartTextService {
             guard job.epoch == epoch, canSend(job.request.task), let classifier = makeClassifier(classifierConfig()),
                   countRequest() else { continue }
             runningCount += 1
+            // The version of the command this request runs: a file edited meanwhile makes its result stale.
+            let command = commandStamp()
             track { [self] in
                 let result = await classifier.classify(job.request)
-                runningCount -= 1
-                finish(job, result)
-                pump()
+                finish(job, result, command: command)
+                releaseSlot()
             }
         }
     }
@@ -599,14 +610,14 @@ final class SmartTextService {
         return true
     }
 
-    private func finish(_ job: Job, _ result: Result<String, SmartFailure>) {
+    private func finish(_ job: Job, _ result: Result<String, SmartFailure>, command: CommandStamp) {
         guard job.epoch == epoch else { return }
         let task = job.request.task
         switch result {
         case .failure(let failure):
-            record(failure, for: task)
+            record(failure, for: task, command: command)
         case .success(let raw):
-            succeeded(task)
+            succeeded(task, command: command)
             // An empty or invalid reply is "no result", not a failure.
             guard let text = SmartText.accept(raw, for: task) else { return }
             cache.store(text, for: job.request.cacheKey)
@@ -619,53 +630,91 @@ final class SmartTextService {
 
     /// A request answered, even with nothing: the run of failures ends, and a task that is failing
     /// has proof that the command itself works.
-    private func succeeded(_ task: SmartTask) {
+    private func succeeded(_ task: SmartTask, command: CommandStamp) {
         consecutiveFailures = 0
         taskRuns[task] = nil
         let other = Self.other(than: task)
-        taskRuns[other]?.otherSucceeded = true
+        if taskRuns[other]?.command == command { taskRuns[other]?.otherSucceeded = true }
     }
 
     /// A hard stop holds until the key, model or command changes or a test passes. Anything else
     /// counts toward the breaker, which pauses requests for five minutes after three in a row. A
     /// command that fails one task three times while the other task has worked loses only that task.
-    /// A failed test has no task: it counts toward the run and nothing else.
-    private func record(_ failure: SmartFailure, for task: SmartTask? = nil) {
+    /// A failed test has no task: it counts toward the run and nothing else. A pause or a hard stop ends the
+    /// per-task counts too: they must not outlive the failures that made them.
+    private func record(_ failure: SmartFailure, for task: SmartTask? = nil, command: CommandStamp? = nil) {
         if failure.isHardStop {
             hardStop = failure
+            taskRuns = [:]
             waiting.removeAll()
             if failure == .commandMissing { refreshCommandStatus() }
             return
         }
         consecutiveFailures += 1
-        if let task { countCommandFailure(failure, task) }
+        if let task, let command { countCommandFailure(failure, task, command: command) }
         guard consecutiveFailures >= Self.breakerFailures else { return }
         pausedUntil = clock().addingTimeInterval(Self.breakerPause)
         consecutiveFailures = 0
+        taskRuns = [:]
         waiting.removeAll()
     }
 
-    private func countCommandFailure(_ failure: SmartFailure, _ task: SmartTask) {
+    /// Counts a failure of the command against its task. A failure from a version of the command that is no
+    /// longer the one on disk says nothing about the current one: it counts for nothing and ends the runs.
+    private func countCommandFailure(_ failure: SmartFailure, _ task: SmartTask, command: CommandStamp) {
         guard prefs.provider == .command, failure.isCommandFailure, refusal == nil else { return }
-        var run = taskRuns[task, default: TaskRun()]
+        guard command == commandStamp() else {
+            taskRuns = [:]
+            return
+        }
+        var run = taskRuns[task] ?? TaskRun(command: command)
+        if run.command != command { run = TaskRun(command: command) }
         run.failures += 1
         taskRuns[task] = run
         guard run.failures >= Self.breakerFailures, run.otherSucceeded else { return }
-        refusal = Refusal(task: task, command: commandStamp())
+        refusal = Refusal(task: task, command: command)
         taskRuns = [:]
         waiting.removeAll { $0.request.task == task }
     }
 
-    /// Where the command is and when it last changed: a new file or an edited one gets another chance.
     private func commandStamp() -> CommandStamp {
-        let path = prefs.commandPath
-        let modified = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0)[.modificationDate] as? Date }
-        return CommandStamp(path: path, modified: modified)
+        guard let path = prefs.commandPath else { return CommandStamp(path: nil, modified: nil, target: nil, targetModified: nil) }
+        func modified(_ path: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        }
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        return CommandStamp(path: path, modified: modified(path), target: target, targetModified: modified(target))
     }
 
+    /// A command that is another file, or the same one edited, gets another chance. The page hears of it.
     private func releaseRefusalIfCommandChanged() {
-        guard let current = refusal, current.command != commandStamp() else { return }
+        let stamp = commandStamp()
+        taskRuns = taskRuns.filter { $0.value.command == stamp }
+        guard let current = refusal, current.command != stamp else { return }
         refusal = nil
+        onChange?()
+    }
+
+    // MARK: The one slot
+
+    /// A provider that answers one request at a time has one slot, and Send Test Request takes it like any
+    /// other request: a test beside a title would make the second one a rate-limit failure.
+    private func takeSlot() async {
+        if runningCount < Self.concurrency(for: prefs.provider) {
+            runningCount += 1
+            return
+        }
+        await withCheckedContinuation { slotWaiters.append($0) }
+    }
+
+    /// Hands the slot to a waiting test, or frees it and starts the next waiting request.
+    private func releaseSlot() {
+        if !slotWaiters.isEmpty {
+            slotWaiters.removeFirst().resume()
+            return
+        }
+        runningCount -= 1
+        pump()
     }
 
     private func classifierConfig() -> SmartClassifierConfig {
@@ -688,7 +737,8 @@ final class SmartTextService {
     /// pass clears a hard stop and the breaker.
     @discardableResult
     func sendTest() async -> SmartTestState {
-        refreshOnDevice()
+        if prefs.provider == .onDevice { refreshOnDevice() }
+        releaseRefusalIfCommandChanged()
         let state = settingsState
         guard test != .running, state.isReady, let classifier = makeClassifier(classifierConfig()) else { return test }
         guard countRequest() else {
@@ -698,20 +748,24 @@ final class SmartTextService {
         }
         test = .running
         onChange?()
-        let started = clock()
         let before = epoch
+        await takeSlot()
+        defer { releaseSlot() }
+        guard before == epoch else { return test }
+        let started = clock()
         let result = await classifier.classify(SmartText.testRequest)
         guard before == epoch else { return test }
         switch result {
         case .failure(let failure):
             record(failure)
-            test = .failed(reason: SmartCopy.reason(for: failure, timeout: timeoutSeconds))
+            test = .failed(reason: SmartCopy.reason(for: failure, timeout: timeoutSeconds, provider: prefs.provider))
         case .success(let raw):
             switch SmartText.check(raw, for: .title) {
             case .success(let title):
                 hardStop = nil
                 consecutiveFailures = 0
                 pausedUntil = nil
+                taskRuns = [:]
                 test = .passed(title: title, seconds: max(0, clock().timeIntervalSince(started)))
             case .failure(let problem):
                 test = .failed(reason: SmartCopy.reason(for: problem))
@@ -772,8 +826,8 @@ final class SmartTextService {
               let file = try? JSONDecoder().decode(SmartTitleFile.self, from: data),
               file.version == SmartTitleFile.version else { return }
         let cutoff = clock().timeIntervalSince1970 - Self.titleLifetime
-        // A title in the file is checked like a reply: the file is the user's to edit.
-        let live = file.titles.filter { $0.value.at >= cutoff && SmartText.accept($0.value.title, for: .title) == $0.value.title }
+        // A title in the file is checked for shape and secrets, not for chatter: the file is the user's to edit.
+        let live = file.titles.filter { $0.value.at >= cutoff && SmartText.acceptStored($0.value.title) == $0.value.title }
         titles = Self.newest(live)
         if file.usage.day == dayString() {
             usageDay = file.usage.day

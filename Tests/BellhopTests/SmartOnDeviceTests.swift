@@ -52,12 +52,16 @@ private func parkUntilCancelled() async {
 /// Waits inside `respond` until its task is cancelled, then reports the cancel through `cancelled`.
 private final class HangingOnDeviceModel: OnDeviceModel, @unchecked Sendable {
     let cancelled: AsyncStream<Void>
+    /// Yields once per `respond` call, as it begins.
+    let began: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
+    private let beganSignal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
     private var started = 0
 
     init() {
         (cancelled, signal) = AsyncStream.makeStream(of: Void.self)
+        (began, beganSignal) = AsyncStream.makeStream(of: Void.self)
     }
 
     var respondCalls: Int { lock.withLock { started } }
@@ -66,6 +70,7 @@ private final class HangingOnDeviceModel: OnDeviceModel, @unchecked Sendable {
 
     func respond(instructions: String, prompt: String, maxTokens: Int) async -> OnDeviceReply {
         lock.withLock { started += 1 }
+        beganSignal.yield()
         await withTaskCancellationHandler {
             await parkUntilCancelled()
         } onCancel: {
@@ -76,17 +81,32 @@ private final class HangingOnDeviceModel: OnDeviceModel, @unchecked Sendable {
     }
 }
 
-/// A sleep that returns only when its task is cancelled, and records what it was asked to wait for.
+/// A sleep that returns only when its task is cancelled. It records what it was asked to wait for and
+/// signals when it has begun and when it was cancelled, so a test waits on those and never on a clock.
 private final class NeverSleeps: @unchecked Sendable {
+    let begun: AsyncStream<Void>
+    let cancelled: AsyncStream<Void>
+    private let begunSignal: AsyncStream<Void>.Continuation
+    private let cancelledSignal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
     private var asked: [TimeInterval] = []
+
+    init() {
+        (begun, begunSignal) = AsyncStream.makeStream(of: Void.self)
+        (cancelled, cancelledSignal) = AsyncStream.makeStream(of: Void.self)
+    }
 
     var requested: [TimeInterval] { lock.withLock { asked } }
 
     var sleep: @Sendable (TimeInterval) async -> Void {
         { [self] seconds in
             lock.withLock { asked.append(seconds) }
-            await parkUntilCancelled()
+            begunSignal.yield()
+            await withTaskCancellationHandler {
+                await parkUntilCancelled()
+            } onCancel: {
+                cancelledSignal.yield()
+            }
         }
     }
 }
@@ -174,9 +194,12 @@ struct SmartOnDeviceClassifierTests {
         #expect(model.respondCalls == 1)
     }
 
-    @Test func aCancelledCallerGetsNoResultNotATimeout() async {
+    @Test func aCallerCancelledInFlightGetsNoResultNotATimeout() async {
         let model = HangingOnDeviceModel()
         let caller = Task { await classifier(model).classify(titleRequest()) }
+        // Cancel only once the model has the request: the cancel must reach `respond`, not stop it from starting.
+        var began = model.began.makeAsyncIterator()
+        await began.next()
         caller.cancel()
         #expect(await caller.value == .success(""))
         var iterator = model.cancelled.makeAsyncIterator()
@@ -184,12 +207,30 @@ struct SmartOnDeviceClassifierTests {
         #expect(model.respondCalls == 1)
     }
 
+    @Test func aCallerThatIsAlreadyCancelledNeverStartsTheModel() async {
+        let model = FakeOnDeviceModel()
+        let (gate, open) = AsyncStream.makeStream(of: Void.self)
+        let caller = Task { () -> Result<String, SmartFailure> in
+            for await _ in gate {}
+            return await classifier(model).classify(titleRequest())
+        }
+        caller.cancel()
+        open.finish()
+        #expect(await caller.value == .success(""))
+        #expect(model.calls.isEmpty)
+    }
+
     @Test func theTimerIsGivenTheTimeoutAndIsCancelledWhenTheReplyWins() async {
         let sleeps = NeverSleeps()
         var custom = classifier(FakeOnDeviceModel(), sleeps: sleeps)
         custom.timeout = 7
         #expect(await custom.classify(titleRequest()) == .success("Fix hover delay"))
+        // The timer task may not have begun when the reply wins: wait for it, then for its cancel.
+        var begun = sleeps.begun.makeAsyncIterator()
+        await begun.next()
         #expect(sleeps.requested == [7])
+        var cancelled = sleeps.cancelled.makeAsyncIterator()
+        await cancelled.next()
     }
 }
 

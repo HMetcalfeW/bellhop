@@ -345,7 +345,7 @@ struct SmartSentRow: Equatable {
 /// Every string on the root row and the three pages, derived from one state.
 enum SmartCopy {
     static let pageTitle = "Smart Titles"
-    static let providerFooter = "The one you pick names Codex sessions and writes a line when an agent stops. Bellhop sends it your prompts and an agent's last message, never tool output or files."
+    static let providerFooter = "Names Codex sessions; Claude API and Custom Command also write a line when an agent stops. Bellhop sends prompts and the agent's last message, never tool output or files."
     static let claudeFooter = "Sent to api.anthropic.com with your key."
     static let onDeviceFooter = "Names sessions only, on this Mac, with Apple's model: no key and no network. The model changes with macOS updates."
     static let commandFooter = "Given to the program you chose, on this Mac."
@@ -365,7 +365,7 @@ enum SmartCopy {
     static let sent: [SmartSentRow] = [
         SmartSentRow(title: "Your first prompt, to name a Codex session", detail: "up to 600 characters"),
         SmartSentRow(title: "Your latest prompt, to rename one", detail: "up to 300"),
-        SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200, code blocks removed"),
+        SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200, code removed · not On-Device"),
     ]
 
     static let neverSent: [SmartSentRow] = [
@@ -536,7 +536,9 @@ enum SmartCopy {
     }
 
     /// The Test row's short reason for a failed request.
-    static func reason(for failure: SmartFailure, timeout: Int) -> String {
+    static func reason(for failure: SmartFailure, timeout: Int, provider: SmartProvider = .claudeAPI) -> String {
+        // The system model is local: a server it never talks to cannot be the cause.
+        if provider == .onDevice, failure == .server { return "Model assets unavailable" }
         switch failure {
         case .keyRejected: return "Key rejected"
         case .modelNotFound: return "Model not found"

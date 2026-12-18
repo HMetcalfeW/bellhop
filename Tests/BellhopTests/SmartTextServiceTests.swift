@@ -937,6 +937,21 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.cachedTitle(for: "ok") == "A fine title")
     }
 
+    @Test func aStoredTitleThatBeginsLikeChatterStillLoads() {
+        let now = at(0).timeIntervalSince1970
+        let titles = ["No results page layout", "Here docs parser fix", "As const assertions", "OK button style fix",
+                      "OK: keymap cleanup", "Here are the hook installer notes"]
+        let h = Harness(seed: { url in
+            var entries = Dictionary(uniqueKeysWithValues: titles.enumerated().map {
+                ("s\($0.offset)", SmartTitleFile.Entry(title: $0.element, at: now, prompts: 0))
+            })
+            entries["secret"] = .init(title: "Use " + fakeKey(), at: now, prompts: 0)
+            try? JSONEncoder().encode(SmartTitleFile(titles: entries)).write(to: url)
+        })
+        for (index, title) in titles.enumerated() { #expect(h.service.cachedTitle(for: "s\(index)") == title, "\(title)") }
+        #expect(h.service.cachedTitle(for: "secret") == nil, "shape and secret rules still apply to the file")
+    }
+
     @Test func theFileIsPrivateAndHoldsOnlyTitlesAndCounters() async throws {
         let h = Harness()
         h.classifier.respond { _ in .reply("Speed up island hover") }
@@ -1852,7 +1867,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         (.text(""), "Reply was empty"),
         (.failed(.guardrail), "Reply was empty"),
         (.failed(.rateLimited), "Rate limited"),
-        (.failed(.assetsUnavailable), "Server error"),
+        (.failed(.assetsUnavailable), "Model assets unavailable"),
     ])
     func aTestThatDoesNotProduceATitleSaysWhy(_ reply: OnDeviceReply, _ reason: String) async {
         let h = live(FakeSystemModel(reply: reply))
@@ -1907,6 +1922,47 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.status == SmartLine("On-Device"))
     }
 
+    @Test func aTestWaitsForTheModelsOneSlotInsteadOfCollidingWithATitle() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        h.service.startTest()
+        for _ in 0..<5 { await Task.yield() }
+        #expect(h.classifier.requests.count == 1, "the model is busy with the title")
+        #expect(h.service.test == .running && h.service.runningCount == 1)
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.classifier.waitForRequests(2)
+        h.classifier.releaseOldest(.success("Speed up hover"))
+        await h.service.settled()
+        #expect(h.service.test == .passed(title: "Speed up hover", seconds: 0))
+        #expect(h.service.runningCount == 0)
+        #expect(h.service.settingsState.problem == nil, "no rate-limit failure was provoked")
+    }
+
+    @Test func aTitleWaitsWhileATestHoldsTheSlot() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.service.startTest()
+        await h.classifier.waitForRequests(1)
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        #expect(h.service.runningCount == 1 && h.service.waitingCount == 1 && h.classifier.requests.count == 1)
+        h.classifier.releaseOldest(.success("Speed up hover"))
+        await h.classifier.waitForRequests(2)
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.title() == "Speed up island hover" && h.service.runningCount == 0)
+    }
+
+    @Test func aTestForAnotherProviderNeverAsksTheSystemModel() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(h.systemModel.statusReads == 0)
+    }
+
     @Test func theStatusIsReadWhenTheServiceStarts() {
         let model = FakeSystemModel(status: .notReady)
         let h = Harness(provider: .onDevice, key: false, systemModel: model)
@@ -1927,7 +1983,9 @@ private func titleOf(_ request: SmartRequest) -> String {
 
     @MainActor private struct Rig {
         let h: Harness
+        /// The path the user chose: the file, or a link to `target`.
         let file: URL
+        let target: URL
         let script: Script
 
         var refused: SmartTask? { h.service.settingsState.refusedTask }
@@ -1953,17 +2011,36 @@ private func titleOf(_ request: SmartRequest) -> String {
         }
     }
 
-    private func rig(provider: SmartProvider = .command) throws -> Rig {
+    private func rig(provider: SmartProvider = .command, symlink: Bool = false) throws -> Rig {
         let h = Harness(provider: provider, key: provider == .claudeAPI)
         let script = Script()
         h.classifier.respond { [script] request in request.task == .title ? script.title : script.turn }
         let directory = h.directory.appendingPathComponent("bin", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let file = directory.appendingPathComponent("classify.sh")
-        try "#!/bin/sh\nexit 0\n".write(to: file, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let target = directory.appendingPathComponent("classify.sh")
+        try "#!/bin/sh\nexit 0\n".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        var file = target
+        if symlink {
+            file = directory.appendingPathComponent("classify-link")
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+        }
         if provider == .command { h.service.setCommand(file) }
-        return Rig(h: h, file: file, script: script)
+        return Rig(h: h, file: file, target: target, script: script)
+    }
+
+    private func touch(_ url: URL, day: Double = 1) throws {
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: day * 86_400)], ofItemAtPath: url.path)
+    }
+
+    /// A Claude session's turn whose request is held; returns once the classifier has it.
+    private func holdTurn(_ r: Rig, _ n: Int) async {
+        let before = r.h.classifier.requests.count
+        let id = "c\(n)"
+        r.h.start(id, agent: "claude")
+        r.h.ingest("UserPromptSubmit", session: id, agent: "claude", extra: ["prompt": "fix the parser \(n)"])
+        r.h.ingest("Stop", session: id, agent: "claude", extra: ["last_assistant_message": "\(closingMessage) Variant \(n)."])
+        await r.h.classifier.waitForRequests(before + 1)
     }
 
     /// Three turn failures with a title request that worked in between.
@@ -1997,7 +2074,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         await refuseTurnLines(r)
         await r.turn(4)
         #expect(r.turnRequests == 3 && r.refused == .turnSummary, "an untouched file stays refused")
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 86_400)], ofItemAtPath: r.file.path)
+        try touch(r.file)
         r.script.turn = .reply("Merge now, or wait for CI?")
         await r.turn(5)
         #expect(r.turnRequests == 4, "the next send looks at the file")
@@ -2018,15 +2095,116 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(r.turnRequests == 4)
     }
 
-    @Test func aChangeOfProviderOrSettingGivesTurnLinesAnotherChance() async throws {
+    @Test(arguments: ["a round trip through another provider", "the command's model text", "choosing the same file again"])
+    func aChangeOfProviderOrOfSettingsGivesTurnLinesAnotherChance(_ change: String) async throws {
         let r = try rig()
         await refuseTurnLines(r)
-        r.h.service.select(.claudeAPI)
-        r.h.service.select(.command)
-        #expect(r.refused == nil)
+        switch change {
+        case "the command's model text": r.h.service.setCommandModel("llama3.2")
+        case "choosing the same file again": r.h.service.setCommand(r.file)
+        default:
+            r.h.service.select(.claudeAPI)
+            r.h.service.select(.command)
+        }
+        #expect(r.refused == nil, "\(change)")
         r.script.turn = .reply("Merge now, or wait for CI?")
         await r.turn(4)
         #expect(r.turnRequests == 4)
+    }
+
+    @Test func aPauseEndsThePartialRunOfEachTask() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        r.script.title = .fail(.timedOut)
+        await r.title(2)
+        await r.title(3)
+        #expect(r.h.service.status == SmartLine("Not responding", .error))
+        r.h.clock.advance(301)
+        r.script.title = .reply("Speed up island hover")
+        await r.turn(3)
+        #expect(r.refused == nil, "the two failures before the pause are not the third failure")
+        #expect(r.turnRequests == 3)
+    }
+
+    @Test func aPassingTestEndsThePartialRunOfEachTask() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        #expect(await r.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        await r.turn(3)
+        #expect(r.refused == nil)
+    }
+
+    @Test func aFileEditedBetweenTwoFailuresStartsTheRunOver() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        try touch(r.file)
+        await r.turn(3)
+        #expect(r.refused == nil)
+        await r.turn(4)
+        await r.turn(5)
+        #expect(r.refused == nil, "three failures need a title that worked since the first one, on this version")
+    }
+
+    @Test func aFileEditedWhileARequestRunsMakesItsFailureCountForNothing() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        r.script.turn = .hold
+        await holdTurn(r, 3)
+        try touch(r.file)
+        r.h.classifier.releaseOldest(.failure(.commandFailed))
+        await r.h.service.settled()
+        #expect(r.refused == nil, "the failure came from the old file")
+    }
+
+    @Test func aRefusalIsLiftedForAnOpenPageAndAPassingTest() async throws {
+        let r = try rig()
+        await refuseTurnLines(r)
+        try touch(r.file)
+        let changes = r.h.changes
+        r.h.service.settingsOpened()
+        #expect(r.refused == nil && r.h.changes > changes)
+
+        let again = try rig()
+        await refuseTurnLines(again)
+        try touch(again.file)
+        #expect(await again.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(again.refused == nil, "the test looked at the file")
+    }
+
+    @Test func editingTheFileBehindALinkLiftsTheRefusal() async throws {
+        let r = try rig(symlink: true)
+        await refuseTurnLines(r)
+        await r.turn(4)
+        #expect(r.refused == .turnSummary && r.turnRequests == 3)
+        try touch(r.target)
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        await r.turn(5)
+        #expect(r.refused == nil && r.turnRequests == 4, "a link's own date never changes when its file does")
+    }
+
+    @Test func pointingTheLinkAtAnotherFileLiftsTheRefusal() async throws {
+        let r = try rig(symlink: true)
+        await refuseTurnLines(r)
+        let other = r.target.deletingLastPathComponent().appendingPathComponent("other.sh")
+        try "#!/bin/sh\nexit 0\n".write(to: other, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: other.path)
+        try FileManager.default.removeItem(at: r.file)
+        try FileManager.default.createSymbolicLink(at: r.file, withDestinationURL: other)
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        await r.turn(4)
+        #expect(r.refused == nil && r.turnRequests == 4)
     }
 
     @Test func aPassingTestIsNotATitleSuccessAndClearsNoRefusal() async throws {
