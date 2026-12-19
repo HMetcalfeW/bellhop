@@ -73,8 +73,8 @@ import Testing
         let rig = Rig(hosted: true)
         let model = try #require(rig.c.settingsModel)
         model.updateSystem {
-            $0.claude = .installed(count: useKeyboard ? 0 : 13, total: 13)
-            $0.codex = useKeyboard ? .active : .notInstalled
+            $0.hooks[.claude] = .counted(useKeyboard ? 0 : 13, of: 13)
+            $0.hooks[.codex] = useKeyboard ? .installed : .notInstalled
         }
         let target = IslandTarget.settings(.openHooks)
         #expect(rig.c.keyRows() == [target], "the other harness can still be set up")
@@ -97,7 +97,7 @@ import Testing
         let agent: HookAgent = useKeyboard ? .codex : .claude
         rig.completions.value.removeFirst()(useKeyboard ? 1 : 0,
                                              "Bellhop hooks: \(useKeyboard ? 0 : 13)/13 events installed")
-        if useKeyboard { model.updateSystem { $0.codex = .active } }
+        if useKeyboard { model.updateSystem { $0.hooks[.codex] = .installed } }
         let session: [String: Any] = [
             "agent": agent.rawValue,
             "event": ["session_id": "first", "hook_event_name": "SessionStart"],
@@ -252,9 +252,9 @@ import Testing
         rig.c.perform(.settings(.openPage(.hooks)))
         let model = try #require(rig.c.settingsModel)
         model.updateSystem {
-            $0.claude = .installed(count: 13, total: 13)
-            $0.codex = .active
-            $0.agy = .installed
+            $0.hooks[.claude] = .counted(13, of: 13)
+            $0.hooks[.codex] = .installed
+            $0.hooks[.agy] = .installed
         }
         clock.value += Motion.rowClickGuard * 4  // the page itself is old enough, only the question is new
         rig.c.perform(.settings(.toggleHook(agent)))
@@ -287,7 +287,7 @@ import Testing
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
-        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .installed }
         rig.c.perform(.settings(.openPage(.hooks)))
         try await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
@@ -307,7 +307,7 @@ import Testing
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
-        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .notInstalled }
         try await rig.settle { rig.rect(.openPage(.hooks)) != nil }
         let row = try #require(rig.rect(.openPage(.hooks)))
         let p = CGPoint(x: row.maxX - 12, y: row.midY - 4)
@@ -398,7 +398,7 @@ import Testing
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")  // stale, dropped
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         #expect(rig.c.settingsModel!.system.running[.claude] == nil)
-        #expect(rig.c.settingsModel!.system.claude == .installed(count: 13, total: 13))
+        #expect(rig.c.settingsModel!.system.hook(.claude) == .counted(13, of: 13))
     }
 
     @Test func aStatusAnswerWhileAnInstallIsStillRunningKeepsTheRow() {
@@ -417,13 +417,13 @@ import Testing
     @Test func codexFromThePageGoesThroughTheSharedCodexOperations() {
         let rig = Rig()
         rig.c.perform(.settings(.open))
-        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .notInstalled }
         rig.c.perform(.settings(.openPage(.hooks)))
         rig.c.perform(.settings(.toggleHook(.codex)))
         #expect(rig.codexRuns.value.contains("codex-install"), "through CodexHooks, like the right-click menu")
         #expect(!rig.runs.value.contains("codex-install"))
         #expect(rig.c.settingsModel?.system.running[.codex] == nil, "a run that ends where it began still ends the row")
-        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .installed }
         rig.c.perform(.settings(.toggleHook(.codex)))
         rig.c.perform(.settings(.confirmHookOff(.codex)))
         #expect(rig.codexRuns.value.contains("codex-uninstall"))
@@ -434,7 +434,7 @@ import Testing
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.hooks)))
         rig.c.codexHooks.refresh(force: true)  // no hooks file: not installed
-        rig.c.settingsModel?.updateSystem { $0.codex = .untrusted }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .untrusted }
         rig.c.perform(.settings(.repairHook(.codex)))
         rig.c.perform(.settings(.repairHook(.codex)))
         #expect(rig.codexRuns.value.filter { $0 == "codex-install" }.count == 2, "the first ended, so a second may start")
@@ -445,12 +445,12 @@ import Testing
         let rig = Rig(codexExit: 5)
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.hooks)))
-        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .installed }
         rig.c.perform(.settings(.toggleHook(.codex)))
         rig.c.perform(.settings(.confirmHookOff(.codex)))
         #expect(rig.codexRuns.value.contains("codex-uninstall"))
         #expect(rig.c.settingsModel?.system.running[.codex] == nil)
-        #expect(rig.c.settingsModel?.system.codex == .error)
+        #expect(rig.c.settingsModel?.system.hook(.codex) == .readFailed)
     }
 
     @Test func theTurnOffGuardRestartsWhenTheQuestionOpens() {
@@ -492,7 +492,7 @@ import Testing
     @Test func reopeningSettingsDuringAHeldCodexRunKeepsTheRowAndStartsNothingNew() {
         let rig = Rig(holdCodex: true)
         rig.c.perform(.settings(.open))
-        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .notInstalled }
         rig.c.perform(.settings(.openPage(.hooks)))
         rig.c.perform(.settings(.toggleHook(.codex)))
         #expect(rig.codexRuns.value == ["codex-install"])
@@ -576,7 +576,7 @@ import Testing
         var changes = 0
         h.onChange = { changes += 1 }
         h.install()
-        #expect(h.state == .active && changes == 1)
+        #expect(h.state == .installed && changes == 1)
     }
 }
 
@@ -867,7 +867,7 @@ import Testing
     var c: IslandController { rig.c }
     var model: SettingsModel { rig.c.settingsModel! }
 
-    init(hosted: Bool = false, claudeEvents: Int = 13, codex: CodexHookState = .active) {
+    init(hosted: Bool = false, claudeEvents: Int = 13, codex: HookState = .installed) {
         rig = SettingsClickGuardTests.Rig(hosted: hosted)
         rig.c.localApproval = LocalApprovalControls(defaults: suite.defaults)
         fake.answers = nil
@@ -878,7 +878,7 @@ import Testing
         c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: \(claudeEvents)/13 events installed")
         c.settingsModel?.updateSystem {
-            $0.codex = codex
+            $0.hooks[.codex] = codex
             $0.localApproval = LocalApprovalState()
         }
         c.perform(.settings(.openPage(.hooks)))
@@ -1323,12 +1323,12 @@ import Testing
     // MARK: Layout
 
     @Test func theSwitchIsATargetOnlyWhileTheAgentsHooksAreOn() async throws {
-        let r = ApprovalSwitchRig(hosted: true, claudeEvents: 0, codex: .active)
+        let r = ApprovalSwitchRig(hosted: true, claudeEvents: 0, codex: .installed)
         defer { r.suite.remove() }
         try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil }
         #expect(r.rig.rect(.toggleApproval(.claude)) == nil, "Claude's hooks are off: the switch is dimmed and not a target")
         #expect(r.row(.claude).status == "Needs Claude Code hooks")
-        r.c.settingsModel?.updateSystem { $0.claude = .installed(count: 13, total: 13) }
+        r.c.settingsModel?.updateSystem { $0.hooks[.claude] = .counted(13, of: 13) }
         try await r.rig.settle { r.rig.rect(.toggleApproval(.claude)) != nil }
         #expect(r.rig.rect(.repairApproval(.codex)) == nil)
     }

@@ -2,44 +2,36 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// What the app knows about Bellhop's Codex hooks, from the exit code of `bellhop-hook codex-status`.
-enum CodexHookState: Equatable {
-    case unknown, notInstalled, active, untrusted, needsReload, trustUnknown, error
-
-    /// 0 trusted, 1 not installed, 2 untrusted, 3 trusted but a host needs a reload, 4 trust
-    /// unknown (no codex, RPC failed), 5 hooks.json unparseable or unwritable. Anything else
-    /// (a crash, the binary missing) is an error.
-    init(exitCode: Int32) {
+extension HookState {
+    /// What `bellhop-hook codex-status` said, from its exit code: 0 trusted, 1 not installed, 2
+    /// untrusted, 3 trusted but a host needs a reload, 4 trust unknown (no codex, RPC failed), 5
+    /// hooks.json unparseable or unwritable. Anything else (a crash, the binary missing) is a read
+    /// failure. `outdated` is whether the status line was marked `, outdated`: 0.1.0's entries,
+    /// which still work.
+    static func codex(exitCode: Int32, output: String) -> HookState {
+        let condition: Condition
         switch exitCode {
-        case 0: self = .active
-        case 1: self = .notInstalled
-        case 2: self = .untrusted
-        case 3: self = .needsReload
-        case 4: self = .trustUnknown
-        default: self = .error
+        case 0: condition = .installed
+        case 1: condition = .notInstalled
+        case 2: condition = .untrusted
+        case 3: condition = .needsReload
+        case 4: condition = .trustUnknown
+        default: condition = .failed(.read)
         }
+        return HookState(condition: condition, outdated: codexOutdated(output: output))
     }
 
-    /// Whether `codex-status` marked the line `, outdated`: 0.1.0's entries, which still work.
-    static func isOutdated(output: String) -> Bool {
+    static func codexOutdated(output: String) -> Bool {
         output.split(whereSeparator: \.isNewline).contains {
             let line = $0.trimmingCharacters(in: .whitespaces)
             return line.hasPrefix("Codex hooks:") && line.contains(", outdated")
-        }
-    }
-
-    /// Whether Bellhop's entries are in hooks.json.
-    var installed: Bool {
-        switch self {
-        case .active, .untrusted, .needsReload, .trustUnknown: true
-        case .unknown, .notInstalled, .error: false
         }
     }
 }
 
 /// Runs the hook binary's Codex subcommands off the main thread and keeps the last result.
 /// Everything is reported on `queue`; call it from there (the main queue in the app).
-final class CodexHooks {
+final class CodexHooks: HookDriving {
     typealias Runner = (_ executable: String, _ args: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
 
     /// `codex-status` starts `codex app-server`, so a result is reused for this long.
@@ -81,10 +73,7 @@ final class CodexHooks {
         }
     }
 
-    private(set) var state: CodexHookState = .unknown
-    /// The last status said the hooks are in 0.1.0's form. They count as installed; this only lets
-    /// Settings offer an Update.
-    private(set) var outdated = false
+    private(set) var state = HookState()
     /// Called after `state` changes.
     var onChange: (() -> Void)?
     /// Called once when an install or uninstall command ends, whatever state it leaves.
@@ -139,7 +128,7 @@ final class CodexHooks {
         guard operations == 0 else { return }
         guard Self.mentionsHook(at: hooksURL()) else {
             mentionedAtLastCheck = false
-            publish(.notInstalled, outdated: false, ifCurrent: begin())
+            publish(HookState(condition: .notInstalled), ifCurrent: begin())
             return
         }
         let appeared = mentionedAtLastCheck == false
@@ -150,7 +139,7 @@ final class CodexHooks {
         let mine = begin()
         lastRefresh = now()
         runner(binary, ["codex-status"]) { [weak self] code, output in
-            self?.publish(CodexHookState(exitCode: code), outdated: CodexHookState.isOutdated(output: output), ifCurrent: mine)
+            self?.publish(HookState.codex(exitCode: code, output: output), ifCurrent: mine)
         }
     }
 
@@ -163,9 +152,9 @@ final class CodexHooks {
             self.operations -= 1
             self.lastRefresh = self.now()  // the exit code is a full status check
             self.mentionedAtLastCheck = nil
-            let state = CodexHookState(exitCode: code)
-            if state.installed { onConfigured?() }
-            self.publish(state, outdated: CodexHookState.isOutdated(output: output), ifCurrent: mine)
+            let state = HookState.codex(exitCode: code, output: output)
+            if state.entriesPresent == true { onConfigured?() }
+            self.publish(state, ifCurrent: mine)
             self.onFinish?()
         }
     }
@@ -181,7 +170,7 @@ final class CodexHooks {
                 onConfigured?()
                 self.refresh(force: true)
             } else {
-                self.publish(.error, outdated: false, ifCurrent: mine)
+                self.publish(HookState(condition: .failed(.read)), ifCurrent: mine)
             }
             self.onFinish?()
         }
@@ -192,10 +181,16 @@ final class CodexHooks {
         return generation
     }
 
-    private func publish(_ new: CodexHookState, outdated newOutdated: Bool, ifCurrent token: Int) {
-        guard token == generation, new != state || newOutdated != outdated else { return }
+    func run(_ command: HookCommand, onConfigured: @escaping () -> Void) {
+        switch command {
+        case .installing: install(onConfigured: onConfigured)
+        case .removing: uninstall(onConfigured: onConfigured)
+        }
+    }
+
+    private func publish(_ new: HookState, ifCurrent token: Int) {
+        guard token == generation, new != state else { return }
         state = new
-        outdated = newOutdated
         onChange?()
     }
 }

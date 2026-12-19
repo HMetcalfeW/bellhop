@@ -6,15 +6,17 @@ import Testing
 // The first-run guide's model: copy, rows, footers, the launch policy, detection and the links.
 // Everything here is pure; detection runs in a temp home through closures.
 
-private let full = ClaudeHookStatus.installed(count: 13, total: 13)
-private let none = ClaudeHookStatus.installed(count: 0, total: 13)
+private let full = HookState.counted(13, of: 13)
+private let none = HookState.counted(0, of: 13)
 
-private func inputs(claude: ClaudeHookStatus = none, codex: CodexHookState = .notInstalled,
+private func inputs(claude: HookState = none, codex: HookState = .notInstalled,
                     running: [HookAgent: HookCommand] = [:], failure: ConnectFailure? = nil,
                     found: Set<HookAgent> = [.claude, .codex], done: Bool = false,
                     codexPath: String = SetupInputs.defaultCodexPath, received: Set<HookAgent> = [],
                     login: SetupLogin? = nil) -> SetupInputs {
-    SetupInputs(claude: claude, codex: codex, running: running, claudeFailure: failure,
+    var claude = claude
+    claude.connectFailure = failure
+    return SetupInputs(hooks: [.claude: claude, .codex: codex], running: running,
                 found: found, setupDone: done, codexPath: codexPath, received: received, login: login)
 }
 
@@ -27,21 +29,21 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
     @Test(arguments: [
         // Claude Code and Codex connected, Codex needs a restart
-        (full, CodexHookState.needsReload, "Connected. Start a new claude session, or restart Codex, and it appears here."),
-        (full, .active, "Connected. Start a new claude or Codex session and it appears here."),
+        (full, HookState.needsReload, "Connected. Start a new claude session, or restart Codex, and it appears here."),
+        (full, .installed, "Connected. Start a new claude or Codex session and it appears here."),
         (full, .trustUnknown, "Connected. Start a new claude session in a terminal and it appears here."),
         (full, .notInstalled, "Connected. Start a new claude session in a terminal and it appears here."),
         (none, .needsReload, "Connected. Restart Codex and its sessions appear here."),
-        (none, .active, "Connected. Start a new Codex session and it appears here."),
+        (none, .installed, "Connected. Start a new Codex session and it appears here."),
     ])
-    func connectedLeads(claude: ClaudeHookStatus, codex: CodexHookState, expected: String) {
+    func connectedLeads(claude: HookState, codex: HookState, expected: String) {
         #expect(lead(inputs(claude: claude, codex: codex)) == expected)
     }
 
     @Test func theConnectedLeadsDrawClaudeInTheMonoFace() {
         let pieces = guide(inputs(claude: full)).lead
         #expect(pieces.filter(\.mono).map(\.text) == ["claude"])
-        #expect(guide(inputs(codex: .active)).lead.allSatisfy { !$0.mono })
+        #expect(guide(inputs(codex: .installed)).lead.allSatisfy { !$0.mono })
     }
 
     @Test func aStatusNotReadYetSaysItIsChecking() {
@@ -69,18 +71,18 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func aPartialClaudeInstallIsRepairNotConnected() {
-        #expect(!lead(inputs(claude: .installed(count: 9, total: 13))).hasPrefix("Connected."))
+        #expect(!lead(inputs(claude: .counted(9, of: 13))).hasPrefix("Connected."))
     }
 
-    @Test(arguments: [CodexHookState.untrusted, .trustUnknown, .error])
-    func codexThatIsUntrustedUnconfirmedOrBrokenNeverProducesAConnectedLead(state: CodexHookState) {
+    @Test(arguments: [HookState.untrusted, .trustUnknown, .readFailed])
+    func codexThatIsUntrustedUnconfirmedOrBrokenNeverProducesAConnectedLead(state: HookState) {
         #expect(!lead(inputs(codex: state)).hasPrefix("Connected."))
-        #expect(!lead(inputs(claude: .failed(.update, last: nil), codex: state)).hasPrefix("Connected."))
+        #expect(!lead(inputs(claude: .updateFailed, codex: state)).hasPrefix("Connected."))
     }
 
     @Test func aFailedClaudeIsNotConnectedEither() {
-        #expect(!lead(inputs(claude: .failed(.update, last: nil))).hasPrefix("Connected."))
-        #expect(!lead(inputs(claude: .failed(.read, last: nil))).hasPrefix("Connected."))
+        #expect(!lead(inputs(claude: .updateFailed)).hasPrefix("Connected."))
+        #expect(!lead(inputs(claude: .readFailed)).hasPrefix("Connected."))
     }
 }
 
@@ -97,14 +99,14 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(guide(inputs(running: [.claude: .installing])).state == .connecting)
         #expect(guide(inputs(claude: full)).state == .connectedWaiting)
         #expect(guide(inputs(codex: .needsReload)).state == .connectedWaiting)
-        #expect(guide(inputs(claude: .failed(.update, last: nil))).state == .failed)
+        #expect(guide(inputs(claude: .updateFailed)).state == .failed)
         #expect(guide(inputs(claude: full, codex: .untrusted)).state == .failed)
         #expect(guide(inputs(codex: .trustUnknown)).state == .failed, "Connected is proven: unconfirmed trust is a failure")
-        #expect(guide(inputs(codex: .error)).state == .failed)
+        #expect(guide(inputs(codex: .readFailed)).state == .failed)
     }
 
     @Test func aRunningCommandMakesTheCardConnectingWhateverElseIsTrue() {
-        #expect(guide(inputs(claude: .failed(.update, last: nil), running: [.claude: .installing])).state == .connecting)
+        #expect(guide(inputs(claude: .updateFailed, running: [.claude: .installing])).state == .connecting)
         #expect(guide(inputs(claude: full, running: [.codex: .installing])).state == .connecting)
     }
 
@@ -157,21 +159,21 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     @Test func aConnectedRowSaysReceivingOnceAnEventCame() {
         #expect(row(.claude, inputs(claude: full, received: [.claude])).status == "Receiving events")
         #expect(row(.claude, inputs(claude: full, received: [.codex])).status == "Waiting for the first event…")
-        #expect(row(.codex, inputs(codex: .active, received: [.codex])).status == "Receiving events")
+        #expect(row(.codex, inputs(codex: .installed, received: [.codex])).status == "Receiving events")
         #expect(row(.codex, inputs(codex: .needsReload, received: [.codex])).status == "Restart Codex to load the hooks")
     }
 
     @Test func claudeWithSomeEventsOffersRepairWithAnAmberDot() {
-        let r = row(.claude, inputs(claude: .installed(count: 9, total: 13)))
+        let r = row(.claude, inputs(claude: .counted(9, of: 13)))
         #expect(r.status == "Some hooks are missing")
         #expect(r.control == .button(.repair, .group, live: true))
         #expect(r.dot == .amber && r.level == .secondary)
     }
 
-    @Test(arguments: [(ClaudeFailure.update, "Couldn’t update ~/.claude/settings.json"),
-                      (ClaudeFailure.read, "Couldn’t read ~/.claude/settings.json")])
-    func claudeThatFailedOffersTryAgainWithARedDot(kind: ClaudeFailure, status: String) {
-        let r = row(.claude, inputs(claude: .failed(kind, last: nil)))
+    @Test(arguments: [(HookState.Failure.update, "Couldn’t update ~/.claude/settings.json"),
+                      (HookState.Failure.read, "Couldn’t read ~/.claude/settings.json")])
+    func claudeThatFailedOffersTryAgainWithARedDot(kind: HookState.Failure, status: String) {
+        let r = row(.claude, inputs(claude: HookState(condition: .failed(kind))))
         #expect(r.status == status)
         #expect(r.control == .button(.tryAgain, .primary, live: true))
         #expect(r.dot == .red && r.level == .secondary)
@@ -193,10 +195,10 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test(arguments: [
-        (CodexHookState.active, "Waiting for the first event…", StatusDot?.none),
+        (HookState.installed, "Waiting for the first event…", StatusDot?.none),
         (.needsReload, "Restart Codex to load the hooks", .amber),
     ])
-    func codexThatIsInstalledAndTrustedIsConnected(state: CodexHookState, status: String, dot: StatusDot?) {
+    func codexThatIsInstalledAndTrustedIsConnected(state: HookState, status: String, dot: StatusDot?) {
         let r = row(.codex, inputs(codex: state))
         #expect(r.status == status)
         #expect(r.control == .connected)
@@ -205,11 +207,11 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test(arguments: [
-        (CodexHookState.untrusted, "Codex hasn’t trusted the hooks yet", StatusDot.amber),
+        (HookState.untrusted, "Codex hasn’t trusted the hooks yet", StatusDot.amber),
         (.trustUnknown, "Couldn’t confirm Codex trusts the hooks", .amber),
-        (.error, "Couldn’t update ~/.codex/hooks.json", .red),
+        (.readFailed, "Couldn’t update ~/.codex/hooks.json", .red),
     ])
-    func codexThatIsUntrustedUnconfirmedOrBrokenOffersTryAgain(state: CodexHookState, status: String, dot: StatusDot) {
+    func codexThatIsUntrustedUnconfirmedOrBrokenOffersTryAgain(state: HookState, status: String, dot: StatusDot) {
         let r = row(.codex, inputs(codex: state))
         #expect(r.status == status)
         #expect(r.control == .button(.tryAgain, .primary, live: true))
@@ -223,7 +225,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     @Test func theCodexPathShownFollowsCodexHome() {
         let path = "~/work/codex-home/hooks.json"
         #expect(row(.codex, inputs(codexPath: path)).status.contains(path))
-        #expect(guide(inputs(codex: .error, codexPath: path)).footer.contains(path))
+        #expect(guide(inputs(codex: .readFailed, codexPath: path)).footer.contains(path))
     }
 
     // Commands in flight
@@ -247,7 +249,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func aRunningCommandWinsOverAFailedStatus() {
-        let r = row(.claude, inputs(claude: .failed(.update, last: nil), running: [.claude: .installing]))
+        let r = row(.claude, inputs(claude: .updateFailed, running: [.claude: .installing]))
         #expect(r.status == "Connecting…")
         #expect(r.dot == nil)
     }
@@ -257,7 +259,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     @Test func theButtonsSpeakTheirAgentToVoiceOver() {
         #expect(row(.claude, inputs()).controlLabel == "Connect Claude Code")
         #expect(row(.codex, inputs(codex: .untrusted)).controlLabel == "Try again, Codex")
-        #expect(row(.claude, inputs(claude: .installed(count: 9, total: 13))).controlLabel == "Repair Claude Code")
+        #expect(row(.claude, inputs(claude: .counted(9, of: 13))).controlLabel == "Repair Claude Code")
         #expect(row(.claude, inputs(claude: full)).controlLabel == nil)
     }
 
@@ -265,8 +267,8 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(guide(inputs()).liveTargets == [.setup(.connect(.claude)), .setup(.connect(.codex))])
         #expect(guide(inputs(claude: full)).liveTargets == [.setup(.connect(.codex))])
         #expect(guide(inputs(running: [.claude: .installing])).liveTargets == [.setup(.connect(.codex))])
-        #expect(guide(inputs(claude: full, codex: .active)).liveTargets.isEmpty)
-        #expect(guide(inputs(claude: full, codex: .active, login: SetupLogin(on: true))).liveTargets == [.setup(.toggleLogin)])
+        #expect(guide(inputs(claude: full, codex: .installed)).liveTargets.isEmpty)
+        #expect(guide(inputs(claude: full, codex: .installed, login: SetupLogin(on: true))).liveTargets == [.setup(.toggleLogin)])
         #expect(guide(inputs(login: SetupLogin(on: true))).liveTargets == [.setup(.connect(.claude)), .setup(.connect(.codex))],
                 "no login switch until something is connected")
     }
@@ -275,15 +277,15 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 // MARK: - Open at Login
 
 @Suite struct SetupLoginTests {
-    private func login(_ l: SetupLogin, claude: ClaudeHookStatus = full) -> SetupLoginRow? {
+    private func login(_ l: SetupLogin, claude: HookState = full) -> SetupLoginRow? {
         guide(inputs(claude: claude, login: l)).login
     }
 
     @Test func theRowShowsOnceAnAgentIsConnected() {
         #expect(login(SetupLogin(on: true), claude: none) == nil)
-        #expect(login(SetupLogin(on: true), claude: .installed(count: 9, total: 13)) == nil, "a partial install is not connected")
+        #expect(login(SetupLogin(on: true), claude: .counted(9, of: 13)) == nil, "a partial install is not connected")
         #expect(login(SetupLogin(on: true)) != nil)
-        #expect(guide(inputs(codex: .active, login: SetupLogin(on: true))).login != nil)
+        #expect(guide(inputs(codex: .installed, login: SetupLogin(on: true))).login != nil)
         #expect(guide(inputs(codex: .trustUnknown, login: SetupLogin(on: true))).login == nil)
     }
 
@@ -306,7 +308,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 // MARK: - Footer
 
 @Suite struct SetupFooterTests {
-    private let failed = ClaudeHookStatus.failed(.update, last: nil)
+    private let failed = HookState.updateFailed
 
     @Test func theBackupLineIsTheDefault() {
         let g = guide(inputs())
@@ -316,7 +318,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func aConnectedAgentChangesTheFooterToTheRestartNote() {
-        for i in [inputs(claude: full), inputs(codex: .active), inputs(codex: .needsReload)] {
+        for i in [inputs(claude: full), inputs(codex: .installed), inputs(codex: .needsReload)] {
             let g = guide(i)
             #expect(g.footer == "Sessions that were already open won’t show until you restart them.")
             #expect(g.link.action == .openDetails)
@@ -341,7 +343,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func codexErrorAndUntrustedHaveTheirOwnLines() {
-        let error = guide(inputs(codex: .error))
+        let error = guide(inputs(codex: .readFailed))
         #expect(error.footer == "Check that ~/.codex/hooks.json is valid JSON and writable, then try again.")
         #expect(error.link.action == .openTroubleshooting && error.footerIsProblem)
         let untrusted = guide(inputs(codex: .untrusted))
@@ -357,7 +359,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func aClaudeFailureWinsTheFooterOverAConnectedCodex() {
-        let g = guide(inputs(claude: failed, codex: .active, failure: .invalidFile))
+        let g = guide(inputs(claude: failed, codex: .installed, failure: .invalidFile))
         #expect(g.footer.hasPrefix("The file isn’t valid JSON"))
         #expect(g.footerIsProblem)
     }
@@ -396,9 +398,9 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 @Suite struct SetupCopyTests {
     /// Every state the card can be in: both agents by every state, found and not, done and not.
     private static var everyGuide: [SetupGuide] {
-        let claudes: [ClaudeHookStatus] = [.unknown, none, full, .installed(count: 9, total: 13),
-                                           .failed(.update, last: nil), .failed(.read, last: 13)]
-        let codexes: [CodexHookState] = [.unknown, .notInstalled, .active, .needsReload, .trustUnknown, .untrusted, .error]
+        let claudes: [HookState] = [.unknown, none, full, .counted(9, of: 13),
+                                           .updateFailed, HookState(condition: .failed(.read), lastCount: 13)]
+        let codexes: [HookState] = [.unknown, .notInstalled, .installed, .needsReload, .trustUnknown, .untrusted, .readFailed]
         var guides: [SetupGuide] = []
         for claude in claudes {
             for codex in codexes {
@@ -628,7 +630,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
     @Test func theFooterLinksOpenThoseConstants() {
         #expect(guide(inputs()).link.action == .openDetails)
-        #expect(guide(inputs(codex: .error)).link.action == .openTroubleshooting)
+        #expect(guide(inputs(codex: .readFailed)).link.action == .openTroubleshooting)
     }
 
     @Test func theHomeDirectoryIsWrittenAsATilde() {

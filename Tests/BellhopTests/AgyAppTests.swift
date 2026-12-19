@@ -49,6 +49,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         }
 
         var hooks: SharedHooks { c.sharedHooks }
+        var agy: HookState { c.sharedHooks.states[.agy] ?? HookState() }
         var settings: SystemSettingsState { c.settingsModel!.systemState }
 
         func count(_ command: String) -> Int { runs.value.filter { $0 == command }.count }
@@ -69,7 +70,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         let rig = Rig()
         rig.c.runSettingsEffect(.refreshHookStatus)
         #expect(rig.runs.value.sorted() == ["agy-status", "status"])
-        #expect(rig.hooks.agy == .unknown)
+        #expect(rig.agy == .unknown)
     }
 
     /// The real `show()` on a display without a notch, so the panel is never ordered on screen
@@ -92,9 +93,9 @@ private final class LaunchStatusItem: StatusItemPresenting {
         let rig = launchedRig()
         #expect(rig.count("agy-status") == 1)
         #expect(rig.count("status") == 1)
-        #expect(rig.hooks.agy == .unknown)
+        #expect(rig.agy == .unknown)
         rig.answer("agy-status", code: 0)
-        #expect(rig.hooks.agy == .installed, "the root Hooks row has its value with no Settings visit")
+        #expect(rig.agy == .installed, "the root Hooks row has its value with no Settings visit")
     }
 
     /// The first-run guide the controller shows while no Claude or Codex hook is present, with the
@@ -102,14 +103,14 @@ private final class LaunchStatusItem: StatusItemPresenting {
     @Test func installedAntigravityDoesNotConnectTheGuide() throws {
         let rig = launchedRig()
         rig.answer("agy-status", code: 1)
-        #expect(rig.hooks.agy == .notInstalled)
+        #expect(rig.agy == .notInstalled)
         let baseline = try #require(rig.c.ui.setup, "no Claude or Codex hook, so the guide is up")
         #expect(baseline.state == .notConnected)
 
-        for (code, expected) in [(Int32(0), AgyHookState.installed), (2, .partial), (5, .error)] {
+        for (code, expected) in [(Int32(0), HookState.installed), (2, .partial), (5, .readFailed)] {
             rig.c.runSettingsEffect(.refreshHookStatus)
             rig.answer("agy-status", code: code)
-            #expect(rig.hooks.agy == expected)
+            #expect(rig.agy == expected)
             #expect(rig.c.ui.setup == baseline, "Antigravity \(expected) must not connect or change the guide")
         }
     }
@@ -120,13 +121,13 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.hooks.running.isEmpty)
     }
 
-    @Test(arguments: [(Int32(0), AgyHookState.installed), (1, .notInstalled), (2, .partial), (5, .error), (127, .error)])
-    func eachExitCodeReachesTheSharedStateAndTheSettingsModel(_ code: Int32, _ expected: AgyHookState) {
+    @Test(arguments: [(Int32(0), HookState.installed), (1, .notInstalled), (2, .partial), (5, .readFailed), (127, .readFailed)])
+    func eachExitCodeReachesTheSharedStateAndTheSettingsModel(_ code: Int32, _ expected: HookState) {
         let rig = Rig()
         rig.c.runSettingsEffect(.refreshHookStatus)
         rig.answer("agy-status", code: code)
-        #expect(rig.hooks.agy == expected)
-        #expect(rig.settings.agy == expected)
+        #expect(rig.agy == expected)
+        #expect(rig.settings.hook(.agy) == expected)
     }
 
     @Test func onlyTheLatestStatusAnswerCounts() {
@@ -134,9 +135,9 @@ private final class LaunchStatusItem: StatusItemPresenting {
         rig.c.runSettingsEffect(.refreshHookStatus)
         rig.c.runSettingsEffect(.refreshHookStatus)
         rig.answer("agy-status", code: 0)  // the older request answers first, and is ignored
-        #expect(rig.hooks.agy == .unknown)
+        #expect(rig.agy == .unknown)
         rig.answer("agy-status", code: 1)
-        #expect(rig.hooks.agy == .notInstalled)
+        #expect(rig.agy == .notInstalled)
     }
 
     // MARK: Install and uninstall
@@ -153,9 +154,9 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.hooks.running[.agy] == .installing, "the row says Installing until the status is read")
 
         rig.answer("agy-status", code: 0)
-        #expect(rig.hooks.agy == .installed)
+        #expect(rig.agy == .installed)
         #expect(rig.hooks.running[.agy] == nil)
-        #expect(rig.settings.agy == .installed && rig.settings.running[.agy] == nil)
+        #expect(rig.settings.hook(.agy) == .installed && rig.settings.running[.agy] == nil)
     }
 
     @Test func reopeningSettingsBeforeTheStatusAnswersStillEndsTheCommand() {
@@ -166,9 +167,9 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.count("agy-status") == 2)
 
         rig.answer("agy-status", code: 0)  // the superseded read: its answer is dropped
-        #expect(rig.hooks.agy == .unknown)
+        #expect(rig.agy == .unknown)
         rig.answer("agy-status", code: 0)
-        #expect(rig.hooks.agy == .installed)
+        #expect(rig.agy == .installed)
         #expect(rig.hooks.running[.agy] == nil, "the row leaves Installing even though the read that ends it was superseded")
         #expect(rig.settings.running[.agy] == nil)
 
@@ -193,7 +194,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.runs.value == ["agy-uninstall"])
         rig.answer("agy-uninstall", code: 0)
         rig.answer("agy-status", code: 1)
-        #expect(rig.hooks.agy == .notInstalled)
+        #expect(rig.agy == .notInstalled)
         #expect(rig.hooks.running[.agy] == nil)
     }
 
@@ -201,7 +202,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         let rig = Rig()
         rig.c.runHook(.agy, .installing)
         rig.answer("agy-install", code: 5)
-        #expect(rig.hooks.agy == .error)
+        #expect(rig.agy == .readFailed)
         #expect(rig.hooks.running[.agy] == nil)
         #expect(rig.count("agy-status") == 0)
         #expect(SystemRows.hookRow(agent: .agy, rig.settings).status == "Couldn’t read hooks.json")
@@ -211,8 +212,8 @@ private final class LaunchStatusItem: StatusItemPresenting {
         let rig = Rig()
         rig.c.runHook(.agy, .installing)
         rig.answer("agy-install", code: 6)
-        #expect(rig.hooks.agy == .nameTaken)
-        #expect(rig.settings.agy == .nameTaken)
+        #expect(rig.agy == .nameTaken)
+        #expect(rig.settings.hook(.agy) == .nameTaken)
         #expect(rig.hooks.running[.agy] == nil)
         #expect(rig.count("agy-status") == 0)
         let row = SystemRows.hookRow(agent: .agy, rig.settings)
@@ -226,14 +227,14 @@ private final class LaunchStatusItem: StatusItemPresenting {
         rig.c.runHook(.agy, .installing)
         rig.answer("agy-install", code: 6)
         rig.answer("agy-status", code: 1)
-        #expect(rig.hooks.agy == .nameTaken)
+        #expect(rig.agy == .nameTaken)
     }
 
     @Test func aFailedUninstallIsAnError() {
         let rig = Rig()
         rig.c.runHook(.agy, .removing)
         rig.answer("agy-uninstall", code: 5)
-        #expect(rig.hooks.agy == .error)
+        #expect(rig.agy == .readFailed)
         #expect(rig.hooks.running[.agy] == nil)
     }
 
@@ -243,7 +244,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         rig.c.runHook(.agy, .installing)
         rig.answer("agy-install", code: 5)
         rig.answer("agy-status", code: 1)  // asked before the install; it must not hide the failure
-        #expect(rig.hooks.agy == .error)
+        #expect(rig.agy == .readFailed)
     }
 
     @Test func aSecondCommandWhileOneRunsStartsNothing() {
@@ -261,7 +262,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         rig.answer("agy-status", code: 0)
         #expect(!rig.runs.value.contains("install") && !rig.runs.value.contains("uninstall"))
         #expect(rig.hooks.running.isEmpty)
-        #expect(rig.hooks.claude == .unknown && rig.hooks.codex != .active)
+        #expect(rig.hooks.states[.claude] == .unknown && rig.hooks.states[.codex] != .installed)
     }
 
     @Test func aFreshInstallForgetsTheEventsTheOldOneSent() {
@@ -289,9 +290,9 @@ private final class LaunchStatusItem: StatusItemPresenting {
         let rig = Rig()
         rig.c.runSettingsEffect(.refreshHookStatus)
         rig.answer("agy-status", code: 2)
-        #expect(rig.hooks.agy == .partial)
+        #expect(rig.agy == .partial)
         rig.c.wireSettings()  // a model made after the state was read starts from it
-        #expect(rig.settings.agy == .partial)
+        #expect(rig.settings.hook(.agy) == .partial)
     }
 
     // MARK: Logging

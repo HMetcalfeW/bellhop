@@ -23,6 +23,9 @@ enum HookAgent: String, CaseIterable, Equatable, Hashable {
     }
 
     var name: String { descriptor.name }
+
+    /// The words a hook row needs; nil for an agent with no hook driver.
+    var words: HookWords? { HookWords.all[descriptor.id] }
 }
 
 /// A hook command in flight for one agent.
@@ -32,100 +35,12 @@ enum HookCommand: Equatable {
     var statusText: String { self == .installing ? "Installing…" : "Removing…" }
 }
 
-/// Why a Claude hook command counts as failed.
-enum ClaudeFailure: Equatable {
-    /// `status` printed something that is not a status line.
-    case read
-    /// `install` or `uninstall` exited non-zero.
-    case update
-}
-
-/// What `bellhop-hook status` said about Claude Code's `~/.claude/settings.json`.
-enum ClaudeHookStatus: Equatable {
-    /// Not asked yet, or the answer has not arrived.
-    case unknown
-    /// `count` of `total` events carry Bellhop's hook.
-    case installed(count: Int, total: Int)
-    /// A command failed. `last` is the count read before it, so the switch can stay as it was.
-    case failed(ClaudeFailure, last: Int?)
-
-    /// Parses `Bellhop hooks: n/m events installed`. The exit code is deliberately ignored when
-    /// the line parses: `status` exits 1 for "some but not all", which is a count, not a failure.
-    /// Output that does not parse (including the installer's `Could not parse ...settings.json`)
-    /// is a read failure; `previous` supplies the count to carry.
-    init(output: String, exitCode: Int32, previous: ClaudeHookStatus = .unknown) {
-        guard let (count, total) = Self.count(in: output) else {
-            self = .failed(.read, last: previous.lastCount)
-            return
-        }
-        self = .installed(count: count, total: total)
-    }
-
-    /// Whether `status` said the entries are in the bare form 0.1.0 wrote: they count as installed
-    /// (the line above reads 13/13) and still work, but would break if Bellhop were deleted. A line
-    /// of its own, so nothing that reads the count changes.
-    static func isOutdated(output: String) -> Bool {
-        output.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("Bellhop hooks: outdated") }
-    }
-
-    /// The status after an install or uninstall exited non-zero, keeping what was last read.
-    func afterUpdateFailure() -> ClaudeHookStatus { .failed(.update, last: lastCount) }
-
-    /// The count last read, through a failure.
-    var lastCount: Int? {
-        switch self {
-        case .installed(let count, _): count
-        case .failed(_, let last): last
-        case .unknown: nil
-        }
-    }
-
-    private static let prefix = "Bellhop hooks: "
-    private static let suffix = " events installed"
-
-    private static func count(in output: String) -> (Int, Int)? {
-        for line in output.split(whereSeparator: \.isNewline) {
-            let text = line.trimmingCharacters(in: .whitespaces)
-            guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { continue }
-            let fraction = text.dropFirst(prefix.count).dropLast(suffix.count)
-            let parts = fraction.split(separator: "/", omittingEmptySubsequences: false)
-            guard parts.count == 2,
-                  let n = digits(parts[0]), let of = digits(parts[1]), of > 0, n <= of else { return nil }
-            return (n, of)
-        }
-        return nil
-    }
-
-    private static func digits(_ text: Substring) -> Int? {
-        text.isEmpty || !text.allSatisfy({ $0 >= "0" && $0 <= "9" }) ? nil : Int(text)
-    }
-
-    /// Every event is installed.
-    var isComplete: Bool {
-        if case .installed(let count, let total) = self { return count >= total }
-        return false
-    }
-
-    /// Some but not all events are installed.
-    var isPartial: Bool {
-        if case .installed(let count, let total) = self { return count > 0 && count < total }
-        return false
-    }
-
-    /// At least one event is installed.
-    var hasAny: Bool {
-        if case .installed(let count, _) = self { return count > 0 }
-        return false
-    }
-}
-
 // MARK: - State
 
 /// Everything the Hooks, General and About pages and the root need to say what they say.
 struct SystemSettingsState: Equatable {
-    var claude: ClaudeHookStatus = .unknown
-    var codex: CodexHookState = .unknown
-    var agy: AgyHookState = .unknown
+    /// What each agent's hooks are; an agent with no entry has not answered yet.
+    var hooks: [HookAgent: HookState] = [:]
     /// The agents with a command running, and which. Normally at most one.
     var running: [HookAgent: HookCommand] = [:]
     var soundsOn = true
@@ -140,10 +55,6 @@ struct SystemSettingsState: Equatable {
     var shortcuts = ShortcutSettings()
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
     var showCodexUsage = true
-    /// The hooks are in 0.1.0's bare form: Connected and working, with an optional Update (never a
-    /// Repair). Only meaningful while the agent reads as complete.
-    var claudeOutdated = false
-    var codexOutdated = false
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
@@ -175,7 +86,7 @@ struct SystemSettingsState: Equatable {
 
     /// The Antigravity row shows once its status is known and there is something to switch: its hooks are
     /// on, or Bellhop's status line is still installed, so turning the hooks off never strands that line.
-    var showsAgyUsage: Bool { agyUsage != nil && (agy == .installed || agyUsageOn) }
+    var showsAgyUsage: Bool { agyUsage != nil && (hook(.agy).condition == .installed || agyUsageOn) }
 
     /// The Antigravity refusal that may draw: it belongs to the row, so it hides with the row. The view
     /// and the page height both read this, so they cannot disagree.
@@ -195,6 +106,8 @@ struct SystemSettingsState: Equatable {
     }
 
     func command(for agent: HookAgent) -> HookCommand? { running[agent] }
+
+    func hook(_ agent: HookAgent) -> HookState { hooks[agent] ?? HookState() }
 }
 
 // MARK: - Row types
@@ -339,57 +252,54 @@ enum SystemRows {
         }
     }
 
-    /// First match wins. `trustUnknown` counts as installed and fine here.
+    /// One agent's contribution to the root's Hooks value.
+    struct HookSummaryEntry {
+        var name: String
+        var shortName: String
+        var state: HookState
+    }
+
+    /// First match wins, over the agents that can install hooks and have a driver, in roster order.
+    /// `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
-        let failed = failedAgents(state)
+        let entries = HookAgent.allCases.compactMap { agent -> HookSummaryEntry? in
+            guard agent.descriptor.support[.hookInstall]?.isAvailable == true, agent.words != nil else { return nil }
+            return HookSummaryEntry(name: agent.name, shortName: agent.descriptor.shortName, state: state.hook(agent))
+        }
+        return hooksSummary(entries)
+    }
+
+    static func hooksSummary(_ entries: [HookSummaryEntry]) -> HooksSummary {
+        let failed = entries.filter {
+            switch $0.state.condition {
+            case .failed, .nameTaken: true
+            default: false
+            }
+        }
         if !failed.isEmpty {
             let text = failed.count == 1 ? "\(failed[0].name) failed" : "\(failed.count) failed"
             return HooksSummary(text: text, dot: .red)
         }
-        if state.codex == .needsReload {
-            return HooksSummary(text: "Restart Codex", dot: .amber)
+        if let reload = entries.first(where: { $0.state.condition == .needsReload }) {
+            return HooksSummary(text: "Restart \(reload.shortName)", dot: .amber)
         }
-        let repair = repairAgents(state)
+        let repair = entries.filter { $0.state.condition == .partial || $0.state.condition == .untrusted }
         if !repair.isEmpty {
             let text = repair.count == 1 ? "\(repair[0].name) needs repair" : "\(repair.count) need repair"
             return HooksSummary(text: text, dot: .amber)
         }
-        if state.claude == .unknown || state.codex == .unknown || state.agy == .unknown {
+        if entries.contains(where: { $0.state.condition == .unknown }) {
             return HooksSummary(text: "Checking…", dot: nil)
         }
-        let installed = installedAgents(state)
+        let installed = entries.filter { $0.state.condition == .installed || $0.state.condition == .trustUnknown }
         if installed.isEmpty {
             return HooksSummary(text: "Not installed", dot: .amber)
         }
         // Three names overflow the row.
-        if installed.count == HookAgent.allCases.count {
+        if installed.count >= 3 {
             return HooksSummary(text: "\(installed.count) agents", dot: nil)
         }
         return HooksSummary(text: installed.map(\.name).joined(separator: ", "), dot: nil)
-    }
-
-    private static func failedAgents(_ state: SystemSettingsState) -> [HookAgent] {
-        var agents: [HookAgent] = []
-        if case .failed = state.claude { agents.append(.claude) }
-        if state.codex == .error { agents.append(.codex) }
-        if state.agy == .error || state.agy == .nameTaken { agents.append(.agy) }
-        return agents
-    }
-
-    private static func repairAgents(_ state: SystemSettingsState) -> [HookAgent] {
-        var agents: [HookAgent] = []
-        if state.claude.isPartial { agents.append(.claude) }
-        if state.codex == .untrusted { agents.append(.codex) }
-        if state.agy == .partial { agents.append(.agy) }
-        return agents
-    }
-
-    private static func installedAgents(_ state: SystemSettingsState) -> [HookAgent] {
-        var agents: [HookAgent] = []
-        if state.claude.isComplete { agents.append(.claude) }
-        if state.codex.installed { agents.append(.codex) }
-        if state.agy == .installed { agents.append(.agy) }
-        return agents
     }
 
     // MARK: Hooks page
@@ -406,7 +316,7 @@ enum SystemRows {
                 row.status = activity
                 row.level = .secondary
             }
-        } else if agent == .claude, state.claude.isPartial, state.command(for: agent) == nil {
+        } else if state.hook(agent).condition == .partial, state.hook(agent).events != nil, state.command(for: agent) == nil {
             row.detail = row.status
             row.status = "Some hooks are missing"
         }
@@ -429,105 +339,47 @@ enum SystemRows {
     }
 
     private static func settledHookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
-        switch agent {
-        case .claude:
-            let row = claudeRow(state.claude)
-            return state.claudeOutdated && state.claude.isComplete ? outdatedRow(row) : row
-        case .codex:
-            let row = codexRow(state.codex)
-            return state.codexOutdated && state.codex == .active ? outdatedRow(row) : row
-        case .agy:
-            return agyRow(state.agy)
+        let hook = state.hook(agent)
+        guard let words = agent.words else { return checkingRow }
+        func make(_ status: String, dot: StatusDot? = nil, on: Bool = true, repair: Bool = false) -> HookRowModel {
+            HookRowModel(status: status, dot: dot, level: dot == nil ? .tertiary : .secondary,
+                         switchOn: on, switchEnabled: true, offersRepair: repair)
         }
-    }
-
-    /// The row of hooks that work in 0.1.0's form: still on, with a quiet line and an Update button.
-    private static func outdatedRow(_ row: HookRowModel) -> HookRowModel {
-        var row = row
-        row.status = outdatedStatus
-        row.level = .secondary
-        row.offersUpdate = true
-        return row
-    }
-
-    static let outdatedStatus = "Update available: protects against a deleted Bellhop"
-
-    static func hookActivity(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> String? {
-        guard state.command(for: agent) == nil else { return nil }
-        switch agent {
-        case .claude:
-            guard state.claude.isComplete else { return nil }
-        case .codex:
-            guard state.codex == .active else { return nil }
-        case .agy:
-            guard state.agy == .installed else { return nil }
-        }
-        return received ? "Receiving events" : "Start or restart \(agent.name) to send the first event."
-    }
-
-    private static func claudeRow(_ status: ClaudeHookStatus) -> HookRowModel {
-        switch status {
-        case .unknown:
-            return checkingRow
-        case .failed(let kind, let last):
-            return HookRowModel(status: kind == .read ? "Couldn’t read settings.json" : "Couldn’t update settings.json",
-                                dot: .red, level: .secondary,
-                                switchOn: (last ?? 0) > 0, switchEnabled: true, offersRepair: true)
-        case .installed(let count, let total):
-            if count <= 0 { return notInstalledRow }
-            if count >= total {
-                return HookRowModel(status: "\(total) of \(total) events", dot: nil, level: .tertiary,
-                                    switchOn: true, switchEnabled: true, offersRepair: false)
-            }
-            return HookRowModel(status: "\(count) of \(total) events", dot: .amber, level: .secondary,
-                                switchOn: true, switchEnabled: true, offersRepair: true)
-        }
-    }
-
-    private static func codexRow(_ state: CodexHookState) -> HookRowModel {
-        switch state {
-        case .unknown:
-            return checkingRow
-        case .notInstalled:
-            return notInstalledRow
-        case .active:
-            return HookRowModel(status: "Trusted", dot: nil, level: .tertiary,
-                                switchOn: true, switchEnabled: true, offersRepair: false)
-        case .untrusted:
-            return HookRowModel(status: "Not trusted", dot: .amber, level: .secondary,
-                                switchOn: true, switchEnabled: true, offersRepair: true)
-        case .needsReload:
-            return HookRowModel(status: "Restart Codex to load hooks", dot: .amber, level: .secondary,
-                                switchOn: true, switchEnabled: true, offersRepair: false)
-        case .trustUnknown:
-            return HookRowModel(status: "Installed · trust not confirmed", dot: nil, level: .tertiary,
-                                switchOn: true, switchEnabled: true, offersRepair: true)
-        case .error:
-            return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
-                                switchOn: false, switchEnabled: true, offersRepair: true)
-        }
-    }
-
-    private static func agyRow(_ state: AgyHookState) -> HookRowModel {
-        switch state {
+        switch hook.condition {
         case .unknown:
             return checkingRow
         case .notInstalled:
             return notInstalledRow
         case .installed:
-            return HookRowModel(status: "Installed", dot: nil, level: .tertiary,
-                                switchOn: true, switchEnabled: true, offersRepair: false)
+            if hook.outdated {
+                var row = make(outdatedStatus)
+                row.level = .secondary
+                row.offersUpdate = true
+                return row
+            }
+            return make(hook.events.map { "\($0.total) of \($0.total) events" } ?? words.installed)
         case .partial:
-            return HookRowModel(status: "Needs repair", dot: .amber, level: .secondary,
-                                switchOn: true, switchEnabled: true, offersRepair: true)
-        case .error:
-            return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
-                                switchOn: false, switchEnabled: true, offersRepair: true)
+            return make(hook.events.map { "\($0.count) of \($0.total) events" } ?? "Needs repair", dot: .amber, repair: true)
+        case .untrusted:
+            return make("Not trusted", dot: .amber, repair: true)
+        case .needsReload:
+            return make("Restart \(agent.descriptor.shortName) to load hooks", dot: .amber)
+        case .trustUnknown:
+            return make("Installed · trust not confirmed", repair: true)
+        case .failed(let failure):
+            let verb = failure == .read ? "read" : "update"
+            return make("Couldn’t \(verb) \(words.file)", dot: .red, on: (hook.lastCount ?? 0) > 0, repair: true)
         case .nameTaken:
             // Repair rewrites Bellhop's own entry; it cannot free a name that is somebody else's.
-            return HookRowModel(status: "Another hook is already named bellhop", dot: .red, level: .secondary,
-                                switchOn: false, switchEnabled: true, offersRepair: false)
+            return make("Another hook is already named bellhop", dot: .red, on: false)
         }
+    }
+
+    static let outdatedStatus = "Update available: protects against a deleted Bellhop"
+
+    static func hookActivity(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> String? {
+        guard state.command(for: agent) == nil, state.hook(agent).condition == .installed else { return nil }
+        return received ? "Receiving events" : "Start or restart \(agent.name) to send the first event."
     }
 
     private static let checkingRow = HookRowModel(
@@ -560,16 +412,11 @@ enum SystemRows {
         return footers
     }
 
-    /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not arrived.
+    /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not
+    /// arrived. False for an agent that cannot be answered in the island, whatever its hooks say.
     static func hooksAreOn(agent: HookAgent, _ state: SystemSettingsState) -> Bool? {
-        switch agent {
-        case .claude:
-            return state.claude == .unknown ? nil : (state.claude.lastCount ?? 0) > 0
-        case .codex:
-            return state.codex == .unknown ? nil : state.codex.installed
-        case .agy:
-            return false
-        }
+        guard agent.descriptor.support[.localApproval]?.isAvailable == true else { return false }
+        return state.hook(agent).entriesPresent
     }
 
     /// One agent's row in the group. A running change wins over what it will replace, as on the hook rows.
@@ -696,31 +543,37 @@ enum SystemRows {
 // MARK: - Demo states
 
 extension SystemSettingsState {
+    private static let claudeFull = HookState.counted(13, of: 13)
+    private static let installed = HookState(condition: .installed)
+    private static let notInstalled = HookState(condition: .notInstalled)
+
     /// Claude and Codex installed and fine; Antigravity, which is switched on by choice, not installed.
-    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .notInstalled,
-                                             githubCLIFound: true)
+    static let healthy = SystemSettingsState(
+        hooks: [.claude: claudeFull, .codex: installed, .agy: notInstalled], githubCLIFound: true)
     /// All three agents installed and fine.
-    static let allInstalled = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .installed,
-                                                  githubCLIFound: true)
+    static let allInstalled = SystemSettingsState(
+        hooks: [.claude: claudeFull, .codex: installed, .agy: installed], githubCLIFound: true)
     /// Claude fine, Codex installed but not trusted.
-    static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted,
-                                                    agy: .notInstalled)
+    static let codexUntrusted = SystemSettingsState(
+        hooks: [.claude: claudeFull, .codex: HookState(condition: .untrusted), .agy: notInstalled])
     /// Claude with 9 of 13 events, Codex fine.
-    static let claudePartial = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active,
-                                                   agy: .notInstalled)
+    static let claudePartial = SystemSettingsState(
+        hooks: [.claude: .counted(9, of: 13), .codex: installed, .agy: notInstalled])
     /// No agent installed.
-    static let nothingInstalled = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .notInstalled,
-                                                      agy: .notInstalled)
+    static let nothingInstalled = SystemSettingsState(
+        hooks: [.claude: .counted(0, of: 13), .codex: notInstalled, .agy: notInstalled])
     /// Nothing has answered yet.
-    static let checking = SystemSettingsState(claude: .unknown, codex: .unknown, agy: .unknown)
+    static let checking = SystemSettingsState(hooks: [.claude: HookState(), .codex: HookState(), .agy: HookState()])
     /// Claude's install is running.
-    static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active, agy: .notInstalled,
-                                             running: [.claude: .installing])
+    static let running = SystemSettingsState(
+        hooks: [.claude: .counted(0, of: 13), .codex: installed, .agy: notInstalled], running: [.claude: .installing])
     /// Claude's and Codex's hooks are in 0.1.0's form: working, with an Update on each.
-    static let outdated = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .notInstalled,
-                                              claudeOutdated: true, codexOutdated: true)
+    static let outdated = SystemSettingsState(
+        hooks: [.claude: HookState(condition: .installed, events: .init(count: 13, total: 13), lastCount: 13, outdated: true),
+                .codex: HookState(condition: .installed, outdated: true), .agy: notInstalled])
     /// Claude's last update failed on a full install, so its switch stays on.
-    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active, agy: .notInstalled)
+    static let failed = SystemSettingsState(
+        hooks: [.claude: HookState(condition: .failed(.update), lastCount: 13), .codex: installed, .agy: notInstalled])
 
     /// The hooks as `base` has them (Claude and Codex fine unless said), with the Allow and Deny switches as given.
     static func approval(base: SystemSettingsState = .healthy, on: Set<HookAgent> = [], running: Set<HookAgent> = [],

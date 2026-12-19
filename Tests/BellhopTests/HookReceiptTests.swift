@@ -79,21 +79,21 @@ import Testing
         #expect(SystemRows.hookActivity(agent: .claude, state, received: false) == nil)
         #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == nil)
 
-        state.codex = .active
+        state.hooks[.codex] = .installed
         #expect(SystemRows.hookRow(agent: .claude, state).status == "Not installed")
         #expect(SystemRows.hookActivity(agent: .codex, state, received: false) ==
                 "Start or restart Codex to send the first event.")
         #expect(SystemRows.hookActivity(agent: .codex, state, received: true) == "Receiving events")
 
-        state.codex = .notInstalled
-        state.claude = .installed(count: 13, total: 13)
+        state.hooks[.codex] = .notInstalled
+        state.hooks[.claude] = .counted(13, of: 13)
         #expect(SystemRows.hookRow(agent: .codex, state).status == "Not installed")
         #expect(SystemRows.hookActivity(agent: .claude, state, received: false) ==
                 "Start or restart Claude Code to send the first event.")
         #expect(SystemRows.hookActivity(agent: .claude, state, received: true) == "Receiving events")
 
         state.running[.claude] = .removing
-        state.codex = .needsReload
+        state.hooks[.codex] = .needsReload
         #expect(SystemRows.hookActivity(agent: .claude, state, received: true) == nil)
         #expect(SystemRows.hookRow(agent: .codex, state).status == "Restart Codex to load hooks")
         #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == nil)

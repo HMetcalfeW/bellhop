@@ -281,9 +281,9 @@ func fakeLocalApproval() -> LocalApprovalControls {
 
     @Test func aFailedHookUpdateThatKeptEventsStillCountsAsHooksOn() {
         var state = SystemSettingsState.healthy
-        state.claude = .failed(.update, last: 13)
+        state.hooks[.claude] = HookState(condition: .failed(.update), lastCount: 13)
         #expect(SystemRows.hooksAreOn(agent: .claude, state) == true)
-        state.claude = .failed(.read, last: nil)
+        state.hooks[.claude] = HookState(condition: .failed(.read))
         #expect(SystemRows.hooksAreOn(agent: .claude, state) == false)
     }
 
@@ -312,10 +312,10 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let none = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude, .codex])
         #expect(texts(none) == [SystemRows.approvalFooter], "both read Needs hooks: only the standing promise")
         var codexOnly = SystemSettingsState.approval(on: [.claude, .codex])
-        codexOnly.claude = .installed(count: 0, total: 13)
+        codexOnly.hooks[.claude] = .counted(0, of: 13)
         #expect(texts(codexOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter, SystemRows.approvalCodexFooter])
         var claudeOnly = SystemSettingsState.approval(on: [.claude, .codex])
-        claudeOnly.codex = .notInstalled
+        claudeOnly.hooks[.codex] = .notInstalled
         #expect(texts(claudeOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter],
                 "Codex needs hooks, so its line is gone")
         #expect(texts(.approval(base: .checking, on: [.claude])) == [SystemRows.approvalFooter], "not known yet")

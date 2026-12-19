@@ -211,7 +211,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.confirmingHookOff == nil, "switching on never asks")
         model.perform(.toggleHook(.claude))
         #expect(log.hookRuns.count == 1, "a dimmed switch is not a target")
-        model.updateSystem { $0.running[.claude] = nil; $0.claude = .installed(count: 13, total: 13) }
+        model.updateSystem { $0.running[.claude] = nil; $0.hooks[.claude] = .counted(13, of: 13) }
         #expect(SystemRows.hookRow(agent: .claude, model.systemState).status == "13 of 13 events")
     }
 
@@ -246,7 +246,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func turnOffIgnoresAQuestionForAHookThatIsAlreadyOff() {
         let (model, log) = hooksPage()
         model.perform(.toggleHook(.codex))
-        model.updateSystem { $0.codex = .notInstalled }
+        model.updateSystem { $0.hooks[.codex] = .notInstalled }
         model.perform(.confirmHookOff(.codex))
         #expect(model.confirmingHookOff == nil && log.hookRuns.isEmpty)
     }
@@ -314,7 +314,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func aFailedClaudeUpdateShowsTheFailedRowUntilTheNextStatus() {
         let (model, _) = hooksPage()
-        model.updateSystem { $0.claude = $0.claude.afterUpdateFailure() }
+        model.updateSystem { $0.hooks[.claude] = $0.hook(.claude).afterUpdateFailure(output: "") }
         let row = SystemRows.hookRow(agent: .claude, model.systemState)
         #expect(row.status == "Couldn’t update settings.json" && row.offersRepair && row.switchOn)
         #expect(SystemRows.rootRows(model.systemState).first { $0.kind == .hooks }?.value == "Claude Code failed")
@@ -331,7 +331,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let untrusted = SystemRows.connectionRow(agent: .codex, .codexUntrusted, received: true)
         #expect(untrusted.status == "Not trusted" && untrusted.detail == nil && untrusted.offersRepair)
         var reloading = SystemSettingsState.healthy
-        reloading.codex = .needsReload
+        reloading.hooks[.codex] = .needsReload
         let restart = SystemRows.connectionRow(agent: .codex, reloading, received: true)
         #expect(restart.status == "Restart Codex to load hooks" && !restart.offersRepair)
     }
@@ -474,7 +474,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.toggleApproval(.codex))
         #expect(model.confirmingApprovalOn == nil && log.approvalChanges.isEmpty)
         #expect(!model.keyRows.contains(.toggleApproval(.claude)) && !model.keyRows.contains(.toggleApproval(.codex)))
-        model.updateSystem { $0.claude = .installed(count: 13, total: 13) }
+        model.updateSystem { $0.hooks[.claude] = .counted(13, of: 13) }
         #expect(model.keyRows.contains(.toggleApproval(.claude)) && !model.keyRows.contains(.toggleApproval(.codex)),
                 "only the agent whose hooks are on")
     }
@@ -760,7 +760,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func theRootListsPhoneUnderSoundsAndShowsTheConnectionStatus() {
-        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active, agy: .notInstalled)
+        let state = SystemSettingsState(hooks: [.claude: .counted(9, of: 13), .codex: .installed, .agy: .notInstalled])
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
         #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults",
@@ -1215,8 +1215,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }?.value == "Checking…",
                 "until the first answers")
         rig.answer(1, "Bellhop hooks: 9/13 events installed")
-        #expect(rig.model.system.claude == .installed(count: 9, total: 13))
-        #expect(rig.model.system.codex == .active, "Codex's answer came through onChange")
+        #expect(rig.model.system.hook(.claude) == .counted(9, of: 13))
+        #expect(rig.model.system.hook(.codex) == .installed, "Codex's answer came through onChange")
         let hooks = SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }
         #expect(hooks?.value == "Claude Code needs repair" && hooks?.dot == .amber)
     }
@@ -1227,9 +1227,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
         rig.controller.perform(.settings(.back))
         rig.gear()
-        #expect(rig.model.system.claude == .installed(count: 13, total: 13))
+        #expect(rig.model.system.hook(.claude) == .counted(13, of: 13))
         rig.answer(0, "garbled")
-        if case .failed(.read, let last) = rig.model.system.claude { #expect(last == 13) } else { Issue.record("not failed") }
+        let after = rig.model.system.hook(.claude)
+        #expect(after.condition == .failed(.read) && after.lastCount == 13)
     }
 
     @Test func onlyTheLatestStatusAnswerCounts() {
@@ -1238,9 +1239,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.back))
         rig.gear()
         rig.answer(0, "Bellhop hooks: 13/13 events installed")  // the older request
-        #expect(rig.model.system.claude == .unknown)
+        #expect(rig.model.system.hook(.claude) == .unknown)
         rig.answer(1, "Bellhop hooks: 2/13 events installed")
-        #expect(rig.model.system.claude == .installed(count: 2, total: 13))
+        #expect(rig.model.system.hook(.claude) == .counted(2, of: 13))
     }
 
     // MARK: Install, uninstall, repair
@@ -1320,9 +1321,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
         rig.gear()
         rig.answer(0, Self.outdatedClaude)
-        #expect(rig.model.system.claude == .installed(count: 13, total: 13))
-        #expect(rig.model.system.codex == .active)
-        #expect(rig.model.system.claudeOutdated && rig.model.system.codexOutdated)
+        #expect(rig.model.system.hook(.claude).condition == .installed)
+        #expect(rig.model.system.hook(.claude).events == .init(count: 13, total: 13))
+        #expect(rig.model.system.hook(.codex).condition == .installed)
+        #expect(rig.model.system.hook(.claude).outdated && rig.model.system.hook(.codex).outdated)
         for agent in [HookAgent.claude, .codex] {
             let row = SystemRows.hookRow(agent: agent, rig.model.systemState)
             #expect(row.status == "Update available: protects against a deleted Bellhop")
@@ -1338,7 +1340,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let rig = Rig(codexMentionsHooks: true, codexOutput: "Codex hooks: 10/10 events installed, trusted")
         rig.gear()
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
-        #expect(!rig.model.system.claudeOutdated && !rig.model.system.codexOutdated)
+        #expect(!rig.model.system.hook(.claude).outdated && !rig.model.system.hook(.codex).outdated)
         for agent in HookAgent.allCases { #expect(!SystemRows.hookRow(agent: agent, rig.model.systemState).offersUpdate) }
     }
 
@@ -1353,13 +1355,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.answer(0)
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
         let row = SystemRows.hookRow(agent: .claude, rig.model.systemState)
-        #expect(row.status == "13 of 13 events" && !row.offersUpdate && !rig.model.system.claudeOutdated)
+        #expect(row.status == "13 of 13 events" && !row.offersUpdate && !rig.model.system.hook(.claude).outdated)
     }
 
     @Test func updateOnCodexRunsCodexInstall() {
         let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
         rig.gear()
-        #expect(rig.model.system.codexOutdated)
+        #expect(rig.model.system.hook(.codex).outdated)
         rig.go(.hooks)
         rig.controller.codexHooks.refresh(force: true)
         rig.controller.perform(.settings(.repairHook(.codex)))
@@ -1381,7 +1383,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func aPartialClaudeInstallIsStillARepairEvenIfTheFlagIsStale() {
         var state = SystemSettingsState.claudePartial
-        state.claudeOutdated = true
+        state.hooks[.claude]?.outdated = true
         let row = SystemRows.hookRow(agent: .claude, state)
         #expect(row.offersRepair && !row.offersUpdate && row.dot == .amber)
     }
@@ -1394,7 +1396,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.repairHook(.codex)))
         #expect(rig.codexRuns.value.last == ["codex-install"], "through CodexHooks, like the right-click menu")
         #expect(rig.runs.value == ["status"], "not through the Claude runner")
-        #expect(rig.model.system.codex == .active, "exit 0 is a trusted, active install")
+        #expect(rig.model.system.hook(.codex) == .installed, "exit 0 is a trusted, active install")
         #expect(rig.model.system.running[.codex] == nil)
         rig.controller.perform(.settings(.toggleHook(.codex)))
         rig.controller.perform(.settings(.confirmHookOff(.codex)))
