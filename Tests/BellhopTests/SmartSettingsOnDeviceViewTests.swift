@@ -30,29 +30,28 @@ private func state(_ provider: SmartProvider, _ status: OnDeviceStatus = .availa
 
 private let unsupported: [OnDeviceStatus] = [.notEligible, .needsMacOS26, .notInBuild]
 private let waiting: [OnDeviceStatus] = [.appleIntelligenceOff, .notReady]
-private let providers: [SmartAction] = [.select(.off), .select(.claudeAPI), .select(.command)]
+private let setup: [SettingsAction] = [.smart(.pasteKey), .smart(.chooseCommand), .smart(.openSent)]
 
 @MainActor @Suite struct SmartSettingsOnDeviceViewTests {
     init() { _ = TestEnv.support }
 
     @Test(arguments: unsupported)
-    func anUnsupportedRowIsSkippedByTheArrowKeysAndTheClick(_ status: OnDeviceStatus) {
+    func anUnsupportedRowHasNoActivationTarget(_ status: OnDeviceStatus) {
         let calls = Calls()
         let m = model(state(.off, status), calls)
         #expect(!m.keyRows.contains(.smart(.select(.onDevice))))
-        #expect(m.keyRows == providers.map { .smart($0) } + [.smart(.openSent)])
+        #expect(m.keyRows == setup)
         m.perform(.smart(.select(.onDevice)))
         #expect(calls.list.isEmpty, "a click on a dimmed row does nothing")
-        m.perform(.smart(.select(.command)))
-        #expect(calls.list == ["select command"], "the others are untouched")
+        m.perform(.smart(.openSent))
+        #expect(m.route == .smartSent, "privacy stays reachable")
     }
 
     @Test(arguments: unsupported)
-    func anUnsupportedRowThatIsAlreadyChosenStaysReachable(_ status: OnDeviceStatus) {
+    func anUnsupportedSourceThatIsAlreadyChosenCanStillBeTurnedOff(_ status: OnDeviceStatus) {
         let calls = Calls()
         let m = model(state(.onDevice, status), calls)
-        #expect(m.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
-                              .smart(.select(.command)), .smart(.openSent)])
+        #expect(m.keyRows == [.smart(.select(.off))] + setup)
         m.perform(.smart(.select(.off)))
         #expect(calls.list == ["select off"], "settings carried from another Mac can be left")
     }
@@ -68,8 +67,7 @@ private let providers: [SmartAction] = [.select(.off), .select(.claudeAPI), .sel
 
     @Test func theRowsComeInTheOrderOffClaudeOnDeviceCommand() {
         let m = model(state(.off))
-        #expect(Array(m.keyRows.prefix(4)) == [.smart(.select(.off)), .smart(.select(.claudeAPI)),
-                                              .smart(.select(.onDevice)), .smart(.select(.command))])
+        #expect(m.keyRows == [.smart(.pasteKey), .smart(.select(.onDevice)), .smart(.chooseCommand), .smart(.openSent)])
     }
 
     @Test func theTestRowIsReachableOnlyWhileTheModelCanAnswerAndThereIsNoModelPage() {

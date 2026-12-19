@@ -663,6 +663,22 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(probe.frame(.confirm) == nil && probe.frame(.cancel) == nil, "no question is open")
     }
 
+    @Test func theProjectSummaryIsAboveTheSavedChoicesAndAddsNoTargets() async throws {
+        let route = AgentsRoute.list(HarnessRowID("claude.model"))
+        let defaults = AgentsSettingsModel.demo(.choiceSaved)
+        let project = AgentsSettingsModel.demo(.choiceOverridden)
+        let keys = defaults.keyRows(for: route)
+        let first = try #require(keys.first)
+        let defaultsProbe = try await live(defaults, route: route)
+        let projectProbe = try await live(project, route: route)
+        let firstDefault = try #require(defaultsProbe.frame(first))
+        let firstAfterSummary = try #require(projectProbe.frame(first))
+        #expect(firstAfterSummary.minY == firstDefault.minY + 2 * SettingsMetrics.rowHeight + SettingsMetrics.sectionGap)
+        #expect(project.keyRows(for: route) == keys)
+        #expect(projectProbe.actions(among: keys) == keys)
+        #expect(projectProbe.targets.count == defaultsProbe.targets.count)
+    }
+
     @Test func theQuestionRegistersItsTwoButtonsAndTheChoicesStayTargets() async throws {
         let agents = AgentsSettingsModel.demo(.choiceConfirm)
         let id = HarnessRowID("claude.model")
