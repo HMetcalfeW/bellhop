@@ -405,7 +405,7 @@ final class SettingsModel {
     }
 
     private func availableDefault(for slot: SoundSlot) -> SoundChoice? {
-        let choice = SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment)
+        let choice = SettingsRows.playableDefault(slot, settings: settings, tones: tones, clipsDir: store.clipsDir)
         guard SettingsRows.isMissing(choice, settings: settings, tones: tones, clipsDir: store.clipsDir) else {
             return choice
         }
@@ -940,7 +940,7 @@ final class SettingsModel {
     private func audible(_ slot: SoundSlot) -> SoundChoice {
         let c = store.settings.choice(bucket: slot.bucket, moment: slot.moment)
         return SettingsRows.isMissing(c, settings: store.settings, tones: tones, clipsDir: store.clipsDir)
-            ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : c
+            ? SettingsRows.playableDefault(slot, settings: store.settings, tones: tones, clipsDir: store.clipsDir) : c
     }
 
     private func spawn(_ body: @escaping @MainActor () async -> Void) {
@@ -1236,9 +1236,7 @@ extension SettingsModel {
         case .root: RootRowKind.allCases.map { .openPage($0) }
         case .appearance: appearanceKeyRows.map(SettingsAction.appearance)
         case .main:
-            [.toggleEnabled] + SoundAgent.buckets.flatMap { bucket in
-                SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
-            }
+            [.toggleEnabled] + slotKeyRows
         case .hooks:
             SystemRows.hookListings(systemState).filter(\.isAvailable).map(\.id)
                 .filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
@@ -1258,6 +1256,13 @@ extension SettingsModel {
             phone.keyActions(for: route).map(SettingsAction.phone)
         case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
+        }
+    }
+
+    /// The Sounds page's scrolling rows, below its two fixed master rows.
+    var slotKeyRows: [SettingsAction] {
+        SoundAgent.buckets(system.roster).flatMap { bucket in
+            SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
         }
     }
 
@@ -1770,11 +1775,18 @@ enum SettingsRows {
     static func row(_ slot: SoundSlot, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> SlotRow {
         let choice = settings.choice(bucket: slot.bucket, moment: slot.moment)
         let gone = isMissing(choice, settings: settings, tones: tones, clipsDir: clipsDir)
-        let shown = gone ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : choice
+        let shown = gone ? playableDefault(slot, settings: settings, tones: tones, clipsDir: clipsDir) : choice
         return SlotRow(slot: slot, moment: slot.moment.label,
                        sound: soundName(shown, settings: settings, tones: tones),
                        detail: gone ? missingDetail : detail(choice, settings: settings),
                        missing: gone)
+    }
+
+    /// The slot's default, or the shared default when the default is an inherited clip that is gone.
+    static func playableDefault(_ slot: SoundSlot, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> SoundChoice {
+        let inherited = settings.defaultChoice(bucket: slot.bucket, moment: slot.moment)
+        return isMissing(inherited, settings: settings, tones: tones, clipsDir: clipsDir)
+            ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : inherited
     }
 
     static func isMissing(_ c: SoundChoice, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> Bool {
@@ -1835,7 +1847,7 @@ enum SettingsRows {
     }
 
     static func clipAssignment(_ slot: SoundSlot) -> String {
-        let agent = SoundAgent.buckets.contains(slot.bucket) ? SoundAgent.label(slot.bucket) : slot.bucket
+        let agent = SoundAgent.buckets().contains(slot.bucket) ? SoundAgent.label(slot.bucket) : slot.bucket
         return "\(agent) · \(slot.moment.label)"
     }
 
@@ -1959,10 +1971,11 @@ enum SettingsMetrics {
     /// A fade shorter than this clicks (it does not meet the 20 ms criterion).
     static let minFade: Double = 0.08
 
-    /// The main page without its foot: a gap, the two master rows, and three headed sections of
-    /// three rows. The status line takes no room until it has something to say.
-    static var mainHeight: CGFloat {
-        let sections = CGFloat(SoundAgent.buckets.count)
+    /// The main page without its foot: a gap, the two master rows, and one headed section of three
+    /// rows for each bucket. The status line takes no room until it has something to say. The
+    /// page is `SettingsLayout.full` tall whatever this comes to: the sections scroll.
+    static func mainHeight(sections count: Int) -> CGFloat {
+        let sections = CGFloat(count)
         let perSection = sectionGap + sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
         return pageInset + 2 * playRowHeight + sections * perSection
     }

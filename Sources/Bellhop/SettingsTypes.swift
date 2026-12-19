@@ -129,7 +129,8 @@ enum SettingsAction: Hashable {
     /// scrolls with the songs, so `.libraryPlaylists` is a row. `.libraryAction` is a row too: its
     /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
     /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
-    /// configured Phone page, whose controls `PhoneSettingsAction.inList` names.
+    /// configured Phone page, whose controls `PhoneSettingsAction.inList` names. The Sounds sections
+    /// scroll under the two master rows, so a slot's edit and play targets are in the list too.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
@@ -137,12 +138,13 @@ enum SettingsAction: Hashable {
              .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult, .previewPicker,
              .smart(.chooseModel),
              .toggleHook, .repairHook, .confirmHookOff, .cancelHookOff,
-             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval:
+             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
+             .editSlot, .playSlot:
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
         case .phone(let action): action.inList
-        case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
+        case .open, .back, .toggleEnabled, .resetSlot, .tab,
              .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
              .smart,

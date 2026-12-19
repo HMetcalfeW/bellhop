@@ -8,12 +8,13 @@ import Testing
     @Test func rawValuesOfEveryContractAreUnchanged() {
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(AgentHarness.allCases.map(\.rawValue) == ["claude", "codex"])
-        #expect(SoundAgent.buckets == ["claude", "codex", "other"])
+        #expect(SoundAgent.buckets() == ["claude", "codex", "agy", "other"])
     }
 
     @Test func displayNamesComeFromTheDescriptorAndKeepTheirWords() {
         #expect(TaskHarness.claude.name == "Claude" && TaskHarness.codex.name == "Codex")
         #expect(SoundAgent.label("claude") == "Claude" && SoundAgent.label("codex") == "Codex")
+        #expect(SoundAgent.label("agy") == "Antigravity" && SoundAgent.label("other") == "Other agents")
         #expect(SystemRows.turnOffPrompt(agent: .claude).consequence == "Bellhop will stop seeing Claude sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .codex).consequence == "Bellhop will stop seeing Codex sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .agy).consequence == "Bellhop will stop seeing Antigravity sessions.")
@@ -37,9 +38,13 @@ import Testing
         #expect(AgentHarness(rawValue: "agy") == nil)
     }
 
-    @Test func soundsPutAntigravityInTheOtherBucket() {
-        #expect(SoundAgent.bucket("agy") == "other")
-        #expect(SoundAgent.label("agy") == "Other agents")
+    @Test func soundsGiveAntigravityItsOwnBucketAndLeaveUnknownAgentsInOther() {
+        #expect(SoundAgent.bucket("agy") == "agy")
+        #expect(SoundAgent.label("agy") == "Antigravity")
+        for unknown in ["future", "gemini", "", "Claude"] {
+            #expect(SoundAgent.bucket(unknown) == "other", "\(unknown)")
+            #expect(SoundAgent.label(unknown) == "Other agents", "\(unknown)")
+        }
     }
 
     @Test func theIslandNamesAndDrawsAntigravity() {

@@ -134,7 +134,7 @@ extension SettingsModel {
 extension SettingsRows {
     /// "Codex · Finished"; with `short`, "Other" stands for "Other agents" so it fits beside the camera.
     static func crumb(_ slot: SoundSlot, short: Bool = false) -> String {
-        let agent = short && SoundAgent.bucket(slot.bucket) == "other" ? "Other" : SoundAgent.label(slot.bucket)
+        let agent = short && SoundAgent.bucket(slot.bucket) == SoundAgent.other ? "Other" : SoundAgent.label(slot.bucket)
         return "\(agent) · \(slot.moment.label)"
     }
 }
@@ -641,32 +641,39 @@ struct QuietButton: View {
 
 // MARK: - Main page
 
-/// Play sounds and the volume in one group, then the agent by moment grid, a group per agent.
-/// With `height` nil the page is as tall as its content, which is what `SettingsMetrics.mainHeight`
-/// plus the foot describes.
+/// Play sounds and the volume in one group that stays put, then the agent by moment grid, a group per
+/// bucket, in a list that scrolls when the groups are taller than what is left of the page. The status
+/// line sits under the list, so a notice is never scrolled out of sight.
 struct SettingsMainPage: View {
     let model: SettingsModel
     let ui: IslandUI
-    var height: CGFloat? = SettingsLayout.full
 
     var body: some View {
+        let buckets = SoundAgent.buckets(model.system.roster)
         VStack(spacing: 0) {
-            PlaySoundsRow(model: model, ui: ui)
-            VolumeRow(model: model)
-            ForEach(SoundAgent.buckets, id: \.self) { bucket in
-                SettingsGroupHeader(title: SoundAgent.label(bucket))
-                ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
-                    SlotRowView(model: model, ui: ui, row: model.row(for: SoundSlot(bucket: bucket, moment: moment)),
-                                place: RowPlace(index, of: SoundMoment.allCases.count))
-                }
+            VStack(spacing: 0) {
+                PlaySoundsRow(model: model, ui: ui)
+                VolumeRow(model: model)
             }
-            if height != nil { Spacer(minLength: 0) }
+            .padding(.top, SettingsMetrics.pageInset)
+            .padding(.horizontal, SettingsGrid.inset)
+            SettingsScrollList(keyRows: { model.slotKeyRows }, reveal: model.reveal, snapshotAtEnd: model.listAtEnd) {
+                VStack(spacing: 0) {
+                    ForEach(buckets, id: \.self) { bucket in
+                        SettingsGroupHeader(title: SoundAgent.label(bucket))
+                        ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
+                            SlotRowView(model: model, ui: ui,
+                                        row: model.row(for: SoundSlot(bucket: bucket, moment: moment)),
+                                        place: RowPlace(index, of: SoundMoment.allCases.count))
+                        }
+                    }
+                }
+                .padding(.horizontal, SettingsGrid.inset)
+            }
             SettingsStatusLine(model: model)
+                .padding(.bottom, model.status.text.isEmpty ? 0 : SettingsMetrics.pageFoot)
         }
-        .padding(.top, SettingsMetrics.pageInset)
-        .padding(.bottom, SettingsMetrics.pageFoot)
-        .padding(.horizontal, SettingsGrid.inset)
-        .frame(height: height, alignment: .top)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 

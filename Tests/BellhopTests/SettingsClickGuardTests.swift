@@ -1613,3 +1613,106 @@ private struct SilentTransport: AlertTransport {
         #expect(region.contains(CGPoint(x: confirm.midX, y: confirm.midY)), "the confirm button is a target in view")
     }
 }
+
+// MARK: - The Sounds sections scroll under the two master rows
+
+@MainActor @Suite(.serialized) struct SettingsClickGuardSoundsTests {
+    @MainActor private struct Setup {
+        let rig = SettingsClickGuardTests.Rig(hosted: true)
+        var c: IslandController { rig.c }
+        var model: SettingsModel { rig.c.settingsModel! }
+        static let masterRows = SettingsMetrics.pageInset + 2 * SettingsMetrics.playRowHeight
+
+        init() {
+            rig.c.perform(.settings(.open))
+            rig.c.perform(.settings(.openPage(.sounds)))
+        }
+
+        func ready() async throws {
+            // The page settles when the transition into it has finished and the list fills what the master rows leave.
+            try await rig.settle {
+                rig.rect(.editSlot(SoundSlot(bucket: "claude", moment: .attention))) != nil
+                    && c.ui.listRegion?.height == SettingsLayout.full - Setup.masterRows
+            }
+        }
+
+        func edit(_ bucket: String, _ moment: SoundMoment) -> SettingsAction {
+            .editSlot(SoundSlot(bucket: bucket, moment: moment))
+        }
+    }
+
+    private func centre(_ rect: CGRect) -> CGPoint { CGPoint(x: rect.midX, y: rect.midY) }
+
+    @Test func aSlotRowOutsideTheListRegionIsNotHit() async throws {
+        let s = Setup()
+        try await s.ready()
+        let region = try #require(s.c.ui.listRegion)
+        #expect(region.height == SettingsLayout.full - Setup.masterRows, "the list is what is left under the two master rows")
+        let toggle = try #require(s.rig.rect(.toggleEnabled))
+        #expect(toggle.maxY <= region.minY, "Play sounds sits above the list")
+        #expect(s.c.hit(centre(toggle)) == .settings(.toggleEnabled), "and is still a target")
+
+        let claude = try #require(s.rig.rect(s.edit("claude", .attention)))
+        let antigravity = try #require(s.rig.rect(s.edit("agy", .error)))
+        let other = try #require(s.rig.rect(s.edit("other", .error)))
+        #expect(region.contains(centre(claude)) && region.contains(centre(antigravity)), "three sections show at rest")
+        #expect(!region.contains(centre(other)), "Other agents is below the fold")
+        #expect(s.c.hit(centre(claude)) == .settings(s.edit("claude", .attention)))
+        #expect(s.c.hit(centre(other)) == nil, "a slot scrolled out of view is not a target")
+        let click = ClickInput(shown: .expanded, target: s.c.hit(centre(other)), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .none)
+
+        // The list scrolled so that Antigravity's rows are below its bottom edge.
+        let cut = try #require(s.rig.rect(s.edit("agy", .attention)))
+        s.c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width, height: cut.minY - region.minY - 1)
+        #expect(s.c.hit(centre(cut)) == nil)
+        #expect(s.c.hit(centre(claude)) == .settings(s.edit("claude", .attention)), "a row still in view is")
+    }
+
+    @Test func thePlayColumnOfASlotScrolledOutOfViewIsNotHitEither() async throws {
+        let s = Setup()
+        try await s.ready()
+        let region = try #require(s.c.ui.listRegion)
+        let slot = SoundSlot(bucket: "other", moment: .error)
+        let play = try #require(s.rig.rect(.playSlot(slot)))
+        #expect(!region.contains(centre(play)))
+        #expect(s.c.hit(centre(play)) == nil)
+        let visible = try #require(s.rig.rect(.playSlot(SoundSlot(bucket: "codex", moment: .finished))))
+        #expect(s.c.hit(centre(visible)) == .settings(.playSlot(SoundSlot(bucket: "codex", moment: .finished))))
+    }
+
+    @Test func everySlotControlTheListDrawsIsARowOfTheList() async throws {
+        let s = Setup()
+        try await s.ready()
+        let slots = s.c.ui.targets.compactMap { frame -> (SettingsAction, TargetFrame)? in
+            switch frame.target {
+            case .settings(let action):
+                switch action {
+                case .editSlot, .playSlot: (action, frame)
+                default: nil
+                }
+            default: nil
+            }
+        }
+        #expect(slots.filter { if case .editSlot = $0.0 { true } else { false } }.count == 4 * SoundMoment.allCases.count,
+                "a row for every moment of every section, below the fold included")
+        for (action, frame) in slots {
+            #expect(action.inList, "\(action)")
+            #expect(frame.scrollRegion == .subMode, "\(action) clips to the list's viewport")
+        }
+        let toggle = try #require(s.c.ui.targets.first { $0.target == .settings(.toggleEnabled) })
+        #expect(toggle.scrollRegion == nil, "the master switch is not part of the list")
+    }
+
+    @Test func aKeyMoveToTheLastSlotRevealsIt() async throws {
+        let s = Setup()
+        try await s.ready()
+        let rows = s.model.keyRows
+        let last = SettingsAction.editSlot(SoundSlot(bucket: "other", moment: .error))
+        #expect(rows.last == last)
+        for _ in rows { s.c.handle(.move(1)) }
+        #expect(s.model.keyFocus == last)
+        #expect(s.model.reveal == last, "the list scrolls to the end")
+        #expect(s.model.slotKeyRows.last == last && s.model.slotKeyRows.first == s.edit("claude", .attention))
+    }
+}

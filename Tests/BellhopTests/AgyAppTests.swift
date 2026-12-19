@@ -338,9 +338,10 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(AgentIcon.fallbackSymbol(agent: "future") == "terminal")
     }
 
-    @Test func antigravitySoundsShareTheOtherBucket() {
-        #expect(SoundAgent.bucket("agy") == "other")
-        #expect(SoundAgent.buckets == ["claude", "codex", "other"])
+    @Test func antigravitySoundsHaveTheirOwnBucketAndStartFromOtherAgents() {
+        #expect(SoundAgent.bucket("agy") == "agy")
+        #expect(SoundAgent.buckets() == ["claude", "codex", "agy", "other"])
+        #expect(SoundDefaults.choice(bucket: "agy", moment: .finished) == SoundDefaults.choice(bucket: "other", moment: .finished))
     }
 
     @Test func nothingAboutAntigravityTurnsOnAlertsLaunchResumeOrApprovals() {

@@ -2033,9 +2033,12 @@ private final class Rig {
 }
 
 @Suite struct SettingsMetricsTests {
-    @Test func theMainPageFitsWithoutScrolling() {
-        #expect(SettingsMetrics.mainHeight + SettingsMetrics.pageFoot <= SettingsLayout.full)
-        #expect(SettingsMetrics.mainHeight > 0)
+    @Test func theMainPageScrollsOnceFourSectionsAreListed() {
+        let sections = SoundAgent.buckets().count
+        #expect(sections == 4)
+        #expect(SettingsMetrics.mainHeight(sections: 3) + SettingsMetrics.pageFoot <= SettingsLayout.full, "three still fit")
+        #expect(SettingsMetrics.mainHeight(sections: sections) + SettingsMetrics.pageFoot > SettingsLayout.full)
+        #expect(SettingsMetrics.mainHeight(sections: sections) > 0)
     }
 
     @Test func theEditorFitsWithAndWithoutTheOverview() {
@@ -2050,9 +2053,10 @@ private final class Rig {
         #expect(SettingsMetrics.pickerListTop == 80)
     }
 
-    @Test func theMainPageIsFourHundredSeventyTwoAndTheFootMakesItTheFullBody() {
-        #expect(SettingsMetrics.mainHeight == 472)
-        #expect(SettingsMetrics.mainHeight + SettingsMetrics.pageFoot == SettingsLayout.full)
+    @Test func threeSectionsAreFourHundredSeventyTwoAndTheFootMakesThemTheFullBody() {
+        #expect(SettingsMetrics.mainHeight(sections: 3) == 472)
+        #expect(SettingsMetrics.mainHeight(sections: 3) + SettingsMetrics.pageFoot == SettingsLayout.full)
+        #expect(SettingsMetrics.mainHeight(sections: 4) == 600, "88 for the master rows and 128 for each section")
         // The editor keeps room for a notice above its buttons.
         #expect(SettingsMetrics.clipHeight(showsOverview: true) + SettingsMetrics.statusHeight <= SettingsLayout.full)
     }
@@ -2065,6 +2069,91 @@ private final class Rig {
     }
 }
 
+@Suite struct SettingsAntigravitySoundsTests {
+    private let agyFinished = SoundSlot(bucket: "agy", moment: .finished)
+    private let otherFinished = SoundSlot(bucket: "other", moment: .finished)
+
+    @Test func theMainPageListsEveryKnownAgentThenOtherAgents() {
+        let rig = Rig()
+        rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
+        let rows = rig.model.keyRows
+        #expect(rows.first == .toggleEnabled)
+        #expect(rows.dropFirst().count == 4 * SoundMoment.allCases.count)
+        let buckets = rows.dropFirst().compactMap { action -> String? in
+            if case .editSlot(let slot) = action { slot.bucket } else { nil }
+        }
+        #expect(Array(Set(buckets)).sorted() == ["agy", "claude", "codex", "other"])
+        #expect(buckets == ["claude", "codex", "agy", "other"].flatMap { Array(repeating: $0, count: 3) })
+        #expect(rig.model.slotKeyRows == Array(rows.dropFirst()), "the list's rows are the slot rows")
+        #expect(rig.model.pageHeight == SettingsLayout.full, "the page stays the full body and scrolls")
+    }
+
+    @Test func theKeyRowsFollowTheRoster() {
+        let rig = Rig()
+        rig.model.updateSystem { $0.roster = [.claude, .codex] }
+        #expect(rig.model.slotKeyRows.count == 3 * SoundMoment.allCases.count)
+        #expect(!rig.model.slotKeyRows.contains(.editSlot(agyFinished)))
+    }
+
+    @Test func theDefaultRowNamesTheInheritedSoundAndTheSlotKeepsFollowingIt() {
+        let rig = Rig()
+        rig.openPicker(agyFinished)
+        #expect(rig.model.defaultName(for: agyFinished) == "Bottle")
+        rig.store.update { $0.set(.builtin("system/Pop"), bucket: "other", moment: .finished) }
+        #expect(rig.model.defaultName(for: agyFinished) == "Pop")
+        #expect(rig.model.usesDefault(agyFinished))
+        #expect(rig.model.row(for: agyFinished).sound == "Pop")
+        rig.model.perform(.previewPicker(.defaultSound))
+        #expect(rig.player.previews == [.choice(.builtin("system/Pop"), .finished)])
+        #expect(rig.store.settings.choices["agy"] == nil, "looking at it saves nothing")
+    }
+
+    @Test func claudeAndCodexDefaultsIgnoreOther() {
+        let rig = Rig()
+        rig.store.update { $0.set(.builtin("system/Funk"), bucket: "other", moment: .finished) }
+        rig.openPicker(codexFinished)
+        #expect(rig.model.defaultName(for: codexFinished) == "Pop")
+    }
+
+    @Test func choosingForAntigravityLeavesOtherAgentsAlone() {
+        let rig = Rig()
+        rig.openPicker(agyFinished)
+        rig.model.perform(.choose(.builtin("system/Glass")))
+        #expect(rig.store.settings.choices["agy"]?["finished"] == .builtin("system/Glass"))
+        #expect(rig.store.settings.choices["other"] == nil)
+        #expect(rig.model.row(for: otherFinished).sound == "Bottle")
+        #expect(!rig.model.usesDefault(agyFinished))
+        rig.model.perform(.resetSlot(agyFinished))
+        #expect(rig.store.settings.choices["agy"] == nil, "sparse again: the key goes")
+    }
+
+    @Test func aGoneClipInheritedFromOtherShowsAndPlaysTheSharedDefault() throws {
+        let rig = Rig()
+        try rig.addClip("gone", onDisk: false)
+        rig.store.update { $0.set(.clip("gone"), bucket: "other", moment: .finished) }
+        let row = rig.model.row(for: agyFinished)
+        #expect(row.missing)
+        #expect(row.sound == "Bottle", "the shared default, not the clip that is gone")
+        rig.model.perform(.open)
+        rig.model.perform(.playSlot(agyFinished))
+        #expect(rig.player.previews == [.choice(.builtin("system/Bottle"), .finished)])
+    }
+
+    @Test func aSilentOtherSlotKeepsAnInheritingAntigravitySlotSilent() {
+        let rig = Rig()
+        rig.store.update { $0.set(SoundChoice.none, bucket: "other", moment: .error) }
+        #expect(rig.model.row(for: SoundSlot(bucket: "agy", moment: .error)).sound == "None")
+    }
+
+    @Test func theCrumbNamesAntigravity() {
+        #expect(SettingsRows.crumb(agyFinished) == "Antigravity · Finished")
+        #expect(SettingsRows.crumb(agyFinished, short: true) == "Antigravity · Finished")
+        #expect(SettingsRows.crumb(otherFinished, short: true) == "Other · Finished")
+        #expect(SettingsRows.clipAssignment(agyFinished) == "Antigravity · Finished")
+    }
+}
+
 @Suite struct SettingsDemoTests {
     @Test func everyRouteBuilds() throws {
         let slot = codexFinished
@@ -2074,7 +2163,7 @@ private final class Rig {
             #expect(m.isShown)
         }
         let main = SettingsModel.demo(route: .main)
-        let rows = SoundAgent.buckets.flatMap { b in SoundMoment.allCases.map { main.row(for: SoundSlot(bucket: b, moment: $0)) } }
+        let rows = SoundAgent.buckets().flatMap { b in SoundMoment.allCases.map { main.row(for: SoundSlot(bucket: b, moment: $0)) } }
         let details = rows.map(\.detail)
         #expect(details.contains("Miles Davis · Apple Music preview") && details.contains("Your file"))
         #expect(rows.contains { $0.sound == "None" && $0.detail.isEmpty })
