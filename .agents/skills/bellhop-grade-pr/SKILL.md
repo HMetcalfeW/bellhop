@@ -48,8 +48,8 @@ copies the item's own HEAD instead, so use it only when that HEAD is `$head`). K
 
 ## 3. Behind main or conflicting
 
-If `merge-tree` reports conflicts, or main gained a change to a hot file since the
-branch point, merge `origin/main` into the PR branch (merge, never rebase) before grading:
+If `merge-tree` reports conflicts, or main gained a change to a hot file since the branch point,
+merge `origin/main` into the PR branch (merge, never rebase) before grading:
 
 - Hot files: `IslandView.swift`, `IslandController.swift`, `Snapshot.swift`, `SettingsView.swift`,
   `Theme.swift`, `scripts/test.sh`. Check with
