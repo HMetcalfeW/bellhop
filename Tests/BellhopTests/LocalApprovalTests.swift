@@ -829,6 +829,29 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         #expect(!a.permits(id: "r1", input: .chord, at: 5))
     }
 
+    @Test func aPointerMovedOutsideAndThenCoveredByTheGrowingIslandIsNoTouch() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointer(onScreen: there, insideIsland: false)
+        a.islandResized()
+        a.pointer(onScreen: there, insideIsland: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 5), "the island grew over a pointer that was outside")
+        a.pointer(onScreen: there, insideIsland: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 5), "and a pointer that stays put is still no touch")
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), insideIsland: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 5), "a move inside the island afterwards is one")
+    }
+
+    @Test func aPointerThatMovesOntoTheIslandWithNoResizeIsATouch() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointer(onScreen: there, insideIsland: false)
+        a.pointer(onScreen: there, insideIsland: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 5))
+    }
+
     @Test func aSampleInsideAtAnotherPositionIsATouch() {
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)

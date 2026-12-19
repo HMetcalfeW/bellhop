@@ -16,15 +16,16 @@ Each rule gives its reason, which usually comes from a real incident.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`. It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
+- CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. The macOS job runs
+  `scripts/test.sh` and checks the release build for warnings.
 
 ## Commands
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
-scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
-scripts/gate.sh --post-status         # the same run on a clean tree, then posts the `local-gate` commit status for the exact HEAD it tested (see Git and PRs)
+scripts/gate.sh [--runs 2]            # local check with a fresh zero-warning release build, full tests under temp homes and a snapshot render
+scripts/gate.sh --post-status         # post local-gate for the tested HEAD while live protection requires it
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
 ```
 
@@ -150,11 +151,12 @@ swift build -c release                # must finish with zero warnings (CI fails
   (no separate windows or NSMenu pages).
 - **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
-- **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it
-  works (the `bellhop-snapshots` skill). Builder reports have called truncated titles "matching".
-  Include long-title and real notch fixtures.
+- **Render and look.** For any UI change, render locally and open the new and affected PNGs
+  before saying it works (the `bellhop-snapshots` skill). For PR grading, render from the pinned
+  PR head. Include long-title and real notch fixtures.
 - **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
-  after any UI change and every merge from `main`, and commit the shots that changed.
+  after any UI change and every merge from `main`. Commit changed shots and remove intentionally
+  retired shots in the same UI PR.
 - **Comments explain a non-obvious why.** No plan, finding, review or PR IDs and no history ("used
   to", "now", "after the fix") in comments: they go stale, and the git log already holds history.
 
@@ -167,38 +169,32 @@ swift build -c release                # must finish with zero warnings (CI fails
 - Branch from a fresh `origin/main` (`git fetch origin` first). Sync with `main` by merge, never by rebase.
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
-- **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
-  date with `main`, every conversation must be resolved, the `local-gate` commit status must be green
-  on the head, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner
-  approval will be enforced). Admins have no bypass.
-  Never use `gh pr merge --admin`. A red check is fixed, not bypassed.
-- **The merge gate is the `local-gate` status on the exact head.** `scripts/gate.sh --post-status`
-  posts it from the grading session's own clean checkout, once, after the full gate passed on that
-  head; the independent review runs in parallel. A green status means only that the full gate passed
-  on that exact head. The review with no high findings is a separate rule that the merging session
-  checks before `gh pr merge`: a head with an open high finding is not merged. The script refuses a
-  dirty tree, posts `failure` naming the step that failed, and posts no `success` if HEAD moved or
-  the tree got dirty during the run. `BELLHOP_GATE_SWIFT` and `BELLHOP_GATE_TEST` are test seams
-  only, never used with a real post. The script refuses them by default when the gh seam is unset,
-  but the real control is the rule that nobody posts the status by hand, or for a head that was not
-  tested; a new head (a merge of `main` included) needs a new gate run and a new status. Hosted CI
-  (the "Swift and hook tests" job; never rename it) still runs on every PR for visibility but is
-  advisory: GitHub's macOS runners are often unavailable, and a job that never got a runner is not a
-  failure. A hosted run that fails on a real test is still investigated.
+- **`main` is branch-protected.** A PR and signed commits are required, every conversation must be
+  resolved, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW). Follow live
+  branch protection for the required contexts. Admins have no bypass. Never use `gh pr merge --admin`.
+- **Hosted checks.** Both `Swift and hook tests` and `Static checks` must succeed on the current PR
+  revision. Keep both job names. Missing, pending, skipped, neutral, cancelled or failed jobs block
+  the grade. See [MAINTAINERS.md](MAINTAINERS.md) for the owner's cutover and rollback procedure.
+- **While protection requires `local-gate`**, also run `scripts/gate.sh --post-status` in the grading
+  session's own clean checkout of the exact head. The script refuses a dirty tree, posts `failure`
+  naming the failing step and withholds `success` if HEAD moves or the tree gets dirty. Never post
+  by hand or use test seams for a real post. A new head needs a fresh run. After the owner switches
+  protection to the hosted checks, the full local gate is optional.
 - **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
-  a rebase. Resolve review conversations before merge.
+  a rebase. The graded head must include the latest `origin/main` before marking ready and again
+  before merging. Resolve review conversations before merge.
 - **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
   after @HMetcalfeW approves; until then the grade-and-merge flow below applies. Agents never approve
   or dismiss reviews.
 - **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
   could not release.
-- **The grade** (the `bellhop-grade-pr` skill): `swift build -c release` with zero warnings, the FULL
-  `scripts/test.sh` green on a Mac (twice if you touched timing), an independent review with no high
-  findings, snapshots rendered and inspected for UI changes, and the `local-gate` status posted for
-  the exact head. A reviewer is never the agent that wrote the code.
-- A graded, ready PR is squash-merged by a host Claude session once `local-gate` is green on the
-  graded head, pinned to that head (`--match-head-commit`). Codex sessions hand merges to a host
+- **The grade** (the `bellhop-grade-pr` skill) requires both successful hosted jobs, including a
+  warning-free release build and the full macOS test suite, any live `local-gate` requirement, an
+  independent review with no open high findings, and visual inspection for UI changes. Run the full
+  macOS suite twice for changes that touch timing. A reviewer is never the agent that wrote the code.
+- A host Claude session squash-merges a graded, ready PR once the checks required by live branch
+  protection pass, pinned to the graded head (`--match-head-commit`). Codex sessions hand merges to a host
   session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
   comments show the owner's account, and link the review from the queue item.
 - **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
