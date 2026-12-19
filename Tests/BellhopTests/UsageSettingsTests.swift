@@ -746,6 +746,8 @@ extension UsageHookProcessTests {
             var controls = fakeGeneralControls()
             controls.showCodexUsage = { prefs.codex }
             controls.setShowCodexUsage = { prefs.codex = $0 }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = controls
             let sound = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"), legacySound: { true })
             let library = SoundLibrary(roots: [])

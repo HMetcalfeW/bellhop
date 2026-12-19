@@ -786,6 +786,17 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         }
     }
 
+    @Test func theApprovalDemoStatesCarryTheirSwitchesAndStayDistinct() {
+        let states: [SystemSettingsState] = [.approval(), .approval(on: [.claude]), .approval(on: [.claude, .codex]),
+                                             .approval(on: [.claude], running: [.claude]), .approval(failed: [.claude]),
+                                             .approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])]
+        for (i, a) in states.enumerated() {
+            for b in states[(i + 1)...] { #expect(a != b) }
+        }
+        #expect(SystemSettingsState.healthy.localApproval == LocalApprovalState(), "nothing is on until it is switched on")
+        #expect(SystemSettingsState().localApproval.on.isEmpty)
+    }
+
     @Test func aFreshStateIsCheckingWithNothingRunning() {
         let s = SystemSettingsState()
         #expect(s.claude == .unknown && s.codex == .unknown && s.agy == .unknown)

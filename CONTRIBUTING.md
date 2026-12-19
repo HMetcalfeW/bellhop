@@ -37,8 +37,8 @@ Where things live:
 scripts/test.sh                       # the test gate: Swift tests, hook, release, cask, relaunch and helper scripts
 scripts/test.sh unit                  # Swift tests only
 scripts/test.sh unit --filter <Name>  # a focused Swift run
-scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
-scripts/gate.sh --post-status         # maintainers: the same run on a clean tree, then posts the `local-gate` status for the exact HEAD it tested
+scripts/gate.sh [--runs 2]            # local release build, full tests under temp homes and snapshot render
+scripts/gate.sh --post-status         # post `local-gate` after testing the exact clean HEAD
 swift build -c release                # must finish with zero warnings
 ```
 
@@ -46,9 +46,12 @@ swift build -c release                # must finish with zero warnings
 while running nothing. Use `scripts/test.sh`, which passes the flags that make Swift Testing work,
 and check that its output reports a non-zero test count. A green run with no count is not a pass.
 
-CI runs `scripts/test.sh` and a release build on every pull request to `main` that changes more than
-docs (advisory; see Pull requests). The build must have zero warnings, because CI fails on any `warning:` line. Run
-`swift build -c release` before you push.
+GitHub Actions runs **Swift and hook tests** and **Static checks** on every pull request to `main`.
+The macOS job runs `scripts/test.sh` and requires a zero-warning release build. After the hosted
+gate cutover, local builds and tests are optional for the gate. UI changes require a local
+snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
+A documentation-only pull request skips the macOS job; see
+[Pull requests](#pull-requests).
 
 Do not run many builds at once. Several parallel builds and test runs can exhaust the per-user
 process limit ("fork failed: resource temporarily unavailable"). Two at a time is a sensible cap.
@@ -70,23 +73,31 @@ process limit ("fork failed: resource temporarily unavailable"). Two at a time i
 
 Run Bellhop only as `--snapshot <dir>`. Any other launch (even `--help`) starts a second island
 next to your own, and `scripts/build.sh install` and `scripts/demo.sh` drive the real app. To
-render every state to PNG:
+render every state to PNG, build from the current PR revision and use a fresh temp directory.
 
 ```sh
-swift build -c release
-.build/release/Bellhop --snapshot /tmp/bellhop-shots
+(
+  set -eu
+  render_dir=$(mktemp -d)
+  mkdir "$render_dir/bellhop" "$render_dir/codex"
+  swift build -c release
+  bin=$(swift build -c release --show-bin-path)
+  BELLHOP_HOME="$render_dir/bellhop" CODEX_HOME="$render_dir/codex" \
+    "$bin/Bellhop" --snapshot "$render_dir/snapshots"
+  printf 'Snapshots in %s\n' "$render_dir/snapshots"
+)
 ```
 
 To see fake sessions in your own running copy, `scripts/demo.sh` fills the island with four sessions
 in every state and `scripts/demo.sh clear` removes them. They drive the running app, so use them
 only with your own installed copy, never in tests or CI.
 
-For any UI change, render the snapshots and open the PNGs before you call it done. Include long
-titles and the real notch fixtures, because truncated text is easy to mistake for a match. Every
-shot listed in `Snapshot.swift` has a committed PNG in `docs/screens/`: re-render after any UI
-change and commit the shots that changed. Committed renders use the fallback glyphs, so no
-third-party logo ends up in the repository. `--local-icons` renders this Mac's real icons; never
-commit that output or any vendor icon file.
+For any UI change, render the snapshots locally and inspect the new and affected PNGs, including
+the long-title and real notch fixtures. Render again after merging `main` into the UI branch.
+
+Every shot listed in `Snapshot.swift` has a committed PNG in `docs/screens/`. Refresh the changed
+shots for UI changes and commit them with the change. Committed renders use the fallback glyphs.
+Keep `--local-icons` output and vendor icon files out of the repository.
 
 UI work follows the Apple-native direction: a flat black island, settings inside the island, and
 colour only on state dots, provider icons and the settings root tiles. All other text and fills are
@@ -139,23 +150,24 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
    The sign-off adds a `Signed-off-by:` line and certifies the
    [Developer Certificate of Origin](https://developercertificate.org): that you wrote the change or
    have the right to submit it under the project's MIT licence.
-5. Open a **draft** pull request against `main` using the template. Mark it ready when the checks
-   pass and you have looked it over yourself.
-6. Merge `main` into the branch when it conflicts or when `main` changed a file your change touches
-   or depends on. Do not rebase: a force push loses review context. GitHub does not require the branch
-   to be up to date, but the grade is on the exact head that merges.
-7. Resolve every conversation. The `local-gate` status must be green on the head. A maintainer posts
-   it with `scripts/gate.sh --post-status` from a clean checkout of that exact commit, with a new,
-   empty `--out` directory for each run, a retry included (the default is a fresh temp one), and
-   green means only that the full gate passed there. The independent review with no high findings is
-   a separate rule that the merging maintainer checks before merging. Nobody posts the status by
-   hand or for a commit that was not tested, so a new push needs a new run. Hosted CI (the "Swift
-   and hook tests" check) still runs on every pull request that changes more than docs, for
-   visibility, but is advisory: GitHub's
-   macOS runners are often unavailable, and a job that never got a runner is not a failure. A hosted
-   run that fails on a real test is still looked into. A maintainer reviews every pull request, and
-   code-owner approval ([CODEOWNERS](.github/CODEOWNERS)) will be enforced too. Pull requests are
-   squash-merged by a maintainer, never with `gh pr merge --admin`.
+5. Open a **draft** pull request against `main` using the template. Mark it ready once the required
+   checks pass on the current revision, independent review has no high findings, and UI evidence has
+   been inspected for UI changes.
+6. Keep the branch up to date by merging `main` into it. Resolve every conversation before merge.
+7. Use the checks required by live branch protection. After the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover),
+   GitHub Actions must report **Swift and hook tests** and **Static checks** green on the current
+   PR revision. While `local-gate` is required, a maintainer runs `scripts/gate.sh --post-status` in a
+   clean checkout of that exact commit. Use a fresh output directory for every run, including
+   retries, or use the script's default temp directory. Post the status through the script and rerun
+   the gate after any change to the PR head.
+   A documentation-only change is the one exception: when the **Which checks apply** job reports it,
+   **Swift and hook tests** is skipped by design and that skip counts as a pass. **Static checks** must
+   still be green, and every other missing, pending, skipped, neutral, cancelled or failed check blocks.
+   Only the documentation paths on the allowlist in [`scripts/ci-changes.sh`](scripts/ci-changes.sh)
+   count as docs. `README.md`, `AGENTS.md`, `docs/screens/`, anything under `.github/` and every other
+   path count as code, and a decision that fails or is empty runs the suite.
+8. A maintainer reviews every pull request. Code-owner approval will be enforced via
+   [CODEOWNERS](.github/CODEOWNERS). A maintainer squash-merges the reviewed revision.
 
 Do not add `Co-Authored-By` trailers or "generated with" lines to commits, pull requests or files.
 

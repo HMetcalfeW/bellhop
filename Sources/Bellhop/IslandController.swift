@@ -203,6 +203,15 @@ final class IslandController: NSObject {
     }
     /// Runs a `bellhop-hook` subcommand; the completion gets its exit code and output.
     var runHooks: (_ command: String, _ completion: @escaping (Int32, String) -> Void) -> Void = Hooks.run
+    /// The Allow and Deny switches' saved values. Tests hand it a private defaults suite.
+    var localApproval = LocalApprovalControls.live
+    /// What brings an agent's approval hook entry in line with the switches. Tests replace it so
+    /// nothing edits a real config.
+    lazy var approvalHooks: ApprovalHooking = makeApprovalHooks(run: ApprovalHooks.runner())
+    /// Agents with a hook entry change running, and those that must run once more when it ends
+    /// because a switch moved meanwhile.
+    private var approvalSyncing: Set<HookAgent> = []
+    private var approvalResync: Set<HookAgent> = []
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
@@ -310,6 +319,10 @@ final class IslandController: NSObject {
     private var openWork: DispatchWorkItem?
     private var jumpAttempt: UUID?
     private var runningJump: UUID?
+    private var runningJumpCancellation: JumpCancellation?
+    /// Bound only while `queueJump` is synchronously launching a jump closure, so direct
+    /// `runResume` calls outside the island jump queue keep an unscoped `JumpIO`.
+    private var dispatchingJumpCancellation: JumpCancellation?
     private var pendingJump: (() -> Void)?
     private var waitingCycle = WaitingSessionCycle()
     private var preserveFinderOnResign = false
@@ -319,13 +332,16 @@ final class IslandController: NSObject {
 
     /// The island's frame and the mode actually shown. Set synchronously when the mode changes,
     /// so the hit region is right at once; the view's report keeps it current afterwards.
-    private var frameSize = CGSize.zero
+    private var frameSize = CGSize.zero {
+        // A change of size is the island moving under the pointer, which is not the pointer moving.
+        didSet { if frameSize != oldValue { arming.islandResized() } }
+    }
     private var shown: IslandMode = .collapsed
 
     private var hover = HoverPolicy()
-    /// Whether the island is the user's: a click or the hot key opened it, or a click claimed it. The
-    /// same condition under which the panel may take the keyboard, and the only one in which the
-    /// approval card draws buttons.
+    /// Whether the island is the user's for approvals: a click or the hot key opened it, or a click on
+    /// the card claimed it. It is the only condition in which the card draws buttons or can be answered.
+    /// A hover-opened island that took the keyboard for settings, New Task or the finder is not this.
     private(set) var userOpened = false
     private var panelHasKey = false
     private var arming = ApprovalArming()
@@ -414,16 +430,16 @@ final class IslandController: NSObject {
         followClaudeStatus()
         runJump = { [weak self] session, completion in
             guard let self else { return completion(nil) }
-            Jumper.jump(to: session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+            Jumper.jump(to: session, hints: self.store.jumpHints(for: session), io: self.currentJumpIO(), completion: completion)
         }
         runResume = { [weak self] entry, completion in
             guard let self else { return completion(nil) }
             let hints = self.store.jumpHints(forThread: entry.id, activeAt: entry.lastActive)
-            Jumper.resume(entry, hints: hints, io: self.jumpIO, completion: completion)
+            Jumper.resume(entry, hints: hints, io: self.currentJumpIO(), completion: completion)
         }
         runResumeClosed = { [weak self] session, completion in
             guard let self else { return completion(nil) }
-            Jumper.resumeClosed(session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+            Jumper.resumeClosed(session, hints: self.store.jumpHints(for: session), io: self.currentJumpIO(), completion: completion)
         }
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
@@ -529,6 +545,9 @@ final class IslandController: NSObject {
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
+            // A change of the hook entry may already be running (a guide Connect or a menu install ended
+            // before the model existed): its hook row must wait, or a click would strand "Installing…".
+            $0.localApproval.syncing = approvalSyncing
             if let version { $0.version = version }
             if let build { $0.build = build }
         }
@@ -586,12 +605,10 @@ final class IslandController: NSObject {
             select: { provider in onMain { service.select(provider) } },
             pasteKey: { onMain { _ = service.pasteKey() } },
             removeKey: { onMain { service.removeKey() } },
-            chooseCommand: { [weak self, weak model] in
-                SettingsServices.chooseCommand(above: self?.panel) { url in
-                    if let url { onMain { service.setCommand(url) } }
-                    model?.commandChosen()
-                }
+            chooseCommand: { [weak self] finish in
+                SettingsServices.chooseCommand(above: self?.panel, completion: finish)
             },
+            setCommand: { url in onMain { _ = service.setCommand(url) } },
             setModel: { id in onMain { service.setModel(id) } },
             setCommandModel: { text in onMain { service.setCommandModel(text) } },
             sendTest: { onMain { service.startTest() } },
@@ -853,6 +870,10 @@ final class IslandController: NSObject {
             changed = [changed, recoveryLayoutChangedAt].compactMap { $0 }.max()
         }
         if case .settings(.confirmHookOff) = target {
+            changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
+        }
+        // Turning Allow and Deny on edits the agent's config, so its button has the same guard.
+        if case .settings(.confirmApprovalOn) = target {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmDisconnect)) {
@@ -1494,10 +1515,16 @@ final class IslandController: NSObject {
         }
     }
 
+    private func currentJumpIO() -> JumpIO {
+        guard let cancellation = dispatchingJumpCancellation else { return jumpIO }
+        return jumpIO.scoped(to: cancellation)
+    }
+
     private func beginJump(preserveEditor: Bool = false) -> UUID {
         let attempt = UUID()
         jumpAttempt = attempt
         pendingJump = nil
+        runningJumpCancellation?.cancel()
         clearJumpRecovery()
         preserveFinderOnResign = preserveEditor && ui.finderOpen
         if preserveEditor {
@@ -1509,17 +1536,23 @@ final class IslandController: NSObject {
         return attempt
     }
 
-    /// Finish an already-started activation before issuing a newer one so the older
+    /// Finish or cancel an already-started activation before issuing a newer one so the older
     /// terminal command cannot take focus back. Keep only the latest waiting action.
     private func queueJump(_ attempt: UUID, sessionID: String, isRecent: Bool = false,
                            run: @escaping (@escaping (JumpIssue?) -> Void) -> Void) {
         guard jumpAttempt == attempt else { return }
         let start = { [weak self] in
             guard let self else { return }
+            let cancellation = JumpCancellation()
             self.runningJump = attempt
+            self.runningJumpCancellation = cancellation
+            let previous = self.dispatchingJumpCancellation
+            self.dispatchingJumpCancellation = cancellation
+            defer { self.dispatchingJumpCancellation = previous }
             run { [weak self] issue in
                 guard let self, self.runningJump == attempt else { return }
                 self.runningJump = nil
+                self.runningJumpCancellation = nil
                 if self.jumpAttempt == attempt {
                     self.jumpAttempt = nil
                     self.presentJumpIssue(issue, sessionID: sessionID, isRecent: isRecent)
@@ -1529,7 +1562,12 @@ final class IslandController: NSObject {
                 pending?()
             }
         }
-        if runningJump == nil { start() } else { pendingJump = start }
+        if runningJump == nil {
+            start()
+        } else {
+            pendingJump = start
+            runningJumpCancellation?.cancel()
+        }
     }
 
     private func presentJumpIssue(_ issue: JumpIssue?, sessionID: String, isRecent: Bool) {
@@ -1563,24 +1601,35 @@ final class IslandController: NSObject {
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
         let before = model.route
+        let clipDeletion = model.clipDeletion
+        let clipDeletionFailure = model.clipDeletionFailure
         let asking = model.confirmingHookOff
+        let askingApproval = model.confirmingApprovalOn
         let disconnecting = model.phone.confirmingDisconnect
         let agentsAsking = model.agents.question
         let restartAsking = model.agents.restart.confirmingID
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
-        if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
+        if model.confirmingHookOff != asking || model.confirmingApprovalOn != askingApproval { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
         if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
         if model.agents.restart.confirmingID != restartAsking { agentsRestartQuestionChangedAt = now }
+        if model.clipDeletion != clipDeletion || model.clipDeletionFailure != clipDeletionFailure {
+            settingsRouteChangedAt = now
+            panel?.makeFirstResponder(nil)
+        }
         // Another app may have let go of the shortcut since launch.
         if model.route == .general, before != .general, let retry = general.retryShortcuts {
             let shortcuts = retry()
             model.updateSystem { $0.shortcuts = shortcuts }
         }
         if model.route != before || model.pageHeight != oldPageHeight {
-            settingsRouteChangedAt = now
+            // A Hooks question opening or closing moves only the island's foot. Its own button carries
+            // the question's clock (`hookQuestionChangedAt`), so the other buttons are not held for it.
+            let hooksQuestionMoved = model.route == .hooks && before == .hooks
+                && (model.confirmingHookOff != asking || model.confirmingApprovalOn != askingApproval)
+            if !hooksQuestionMoved { settingsRouteChangedAt = now }
             panel?.makeFirstResponder(nil)
             frameChanged(from: height)
         }
@@ -1603,6 +1652,7 @@ final class IslandController: NSObject {
         case .holdChanged: holdsChanged()
         case .refreshHookStatus: refreshHookStatus()
         case .runHook(let agent, let command): runHook(agent, command)
+        case .setLocalApproval(let agent, let on): setLocalApproval(agent, on)
         case .setLogin(let on): setLogin(on)
         case .setHoverOpen(let on): general.setHoverOpen(on)
         case .setKeepHistory(let on): general.setKeepHistoryOpen(on)
@@ -1652,10 +1702,12 @@ final class IslandController: NSObject {
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
         let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
+        let approvalOn = Set(LocalApprovalSetting.agents.filter(localApproval.isOn))
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
         readAgyUsage()
         settingsModel?.updateSystem {
+            $0.localApproval.on = approvalOn
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
             $0.loginError = self.login.error
@@ -1782,7 +1834,9 @@ final class IslandController: NSObject {
     /// An install or an uninstall: the Hooks page's switches, the right-click menu and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
     func runHook(_ agent: HookAgent, _ command: HookCommand) {
-        guard sharedHooks.running[agent] == nil else { return }
+        // The installers rewrite the same file and take no lock, so not while an approval change does.
+        guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
+        if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
         switch (agent, command) {
         case (.claude, .installing): runClaudeHook("install", command)
@@ -1790,6 +1844,19 @@ final class IslandController: NSObject {
         case (.codex, _): runCodexHook(command)
         case (.agy, .installing): runAgyHook("agy-install", command)
         case (.agy, .removing): runAgyHook("agy-uninstall", command)
+        }
+    }
+
+    /// Allow and Deny rides on the agent's hooks. When the user removes them the saved switch goes off
+    /// too, so putting the hooks back never turns it on without a new confirmation. Only this agent's
+    /// local switch: phone approval is a different setting.
+    private func turnApprovalOffWithHooks(_ agent: HookAgent) {
+        guard LocalApprovalSetting.agents.contains(agent), localApproval.isOn(agent) else { return }
+        localApproval.set(false, agent)
+        changeApproval {
+            $0.on.remove(agent)
+            $0.failed.remove(agent)
+            $0.untrusted.remove(agent)
         }
     }
 
@@ -1838,6 +1905,119 @@ final class IslandController: NSObject {
         }
     }
 
+    // MARK: Allow and Deny
+
+    /// The installer wired to this controller's hook state, switches and phone pairing, over a runner. A
+    /// test hands it a runner that records instead of launching.
+    func makeApprovalHooks(run: @escaping ApprovalHooks.Runner) -> ApprovalHooks {
+        ApprovalHooks(
+            hooksOn: { [weak self] in self?.hooksAreOn($0) ?? false },
+            localOn: { [weak self] in self?.localApproval.isOn($0) ?? false },
+            phoneOn: { [weak self] in self?.phoneApprovalIsOn($0) },
+            run: run)
+    }
+
+    /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
+    private func hooksAreOn(_ agent: HookAgent) -> Bool { hooksStatus(agent) ?? false }
+
+    private func hooksStatus(_ agent: HookAgent) -> Bool? {
+        var state = SystemSettingsState()
+        state.claude = sharedHooks.claude
+        state.codex = sharedHooks.codex
+        return SystemRows.hooksAreOn(agent: agent, state)
+    }
+
+    /// Phone approval is on for the agent, in a pairing that can approve. The entry stays while it is.
+    /// Nil when the pairing cannot be read (the Keychain is locked or the record is unusable): the
+    /// entry may still be the phone's, so nothing is removed on a guess.
+    func phoneApprovalIsOn(_ agent: HookAgent) -> Bool? {
+        guard let phone = phoneNotifications else { return false }
+        return MainActor.assumeIsolated {
+            switch phone.state {
+            case .unavailable: nil
+            case .unpaired: false
+            case .paired(let preferences): preferences.canApprove && preferences.approvalEnabled(bucket: agent.rawValue)
+            }
+        }
+    }
+
+    /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
+    /// While a hooks command rewrites the same file only the save happens: the entry is synced when
+    /// that command ends, and by then it reads the saved switch.
+    private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
+        localApproval.set(on, agent)
+        guard sharedHooks.running[agent] == nil else { return }
+        syncApproval(agent, shows: true)
+    }
+
+    /// Brings the agent's entry in line, one change at a time: one asked for while another runs is
+    /// run again when that ends, so the entry follows the latest switches. `shows` puts the row in
+    /// its running state until the last change ends.
+    private func syncApproval(_ agent: HookAgent, shows: Bool) {
+        guard LocalApprovalSetting.agents.contains(agent) else { return }
+        changeApproval {
+            $0.syncing.insert(agent)
+            if shows { $0.running.insert(agent) }
+        }
+        guard approvalSyncing.insert(agent).inserted else {
+            approvalResync.insert(agent)
+            return
+        }
+        approvalHooks.sync(agent) { [weak self] result in self?.approvalSynced(agent, result) }
+    }
+
+    private func approvalSynced(_ agent: HookAgent, _ result: ApprovalSyncResult) {
+        approvalSyncing.remove(agent)
+        if approvalResync.remove(agent) != nil {
+            syncApproval(agent, shows: false)
+            return
+        }
+        if result == .skipped {
+            changeApproval {
+                $0.running.remove(agent)
+                $0.syncing.remove(agent)
+            }
+            return
+        }
+        let wasOn = localApproval.isOn(agent)
+        var untrusted = false
+        var failed = false
+        switch result {
+        case .installed, .removed, .skipped: break
+        case .untrusted: untrusted = wasOn
+        case .failed(_, let installing):
+            // A failed install nobody asked for here (the phone's) is not this switch's to report.
+            failed = wasOn || !installing
+            if failed { localApproval.set(false, agent) }
+        }
+        changeApproval {
+            $0.running.remove(agent)
+            $0.syncing.remove(agent)
+            if untrusted { $0.untrusted.insert(agent) } else { $0.untrusted.remove(agent) }
+            if failed {
+                $0.failed.insert(agent)
+                $0.on.remove(agent)
+            } else {
+                $0.failed.remove(agent)
+            }
+        }
+    }
+
+    /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
+    /// once the hooks' state is known, since an unread state would read as off and remove the entry.
+    private func syncApprovalAfterHooks(_ agent: HookAgent) {
+        guard let hooksOn = hooksStatus(agent) else { return }
+        syncApproval(agent, shows: hooksOn && localApproval.isOn(agent))
+    }
+
+    /// Changes what the Hooks page shows of the switches, and the island's height with it: the
+    /// footers and the failed state come and go.
+    private func changeApproval(_ change: (inout LocalApprovalState) -> Void) {
+        let height = frameSize.height
+        settingsModel?.updateSystem { change(&$0.localApproval) }
+        if ui.settingsOpen { frameChanged(from: height) }
+    }
+
     /// The one writer of the shared hook state. What changed is copied to the settings model when there
     /// is one, and the guide is rebuilt. Fields that did not change are left alone in the model.
     private func changeHooks(_ change: (inout SharedHooks) -> Void) {
@@ -1854,6 +2034,9 @@ final class IslandController: NSObject {
             if now.running != before.running { $0.running = now.running }
         }
         rebuildSetup()
+        for agent in LocalApprovalSetting.agents where before.running[agent] != nil && now.running[agent] == nil {
+            syncApprovalAfterHooks(agent)
+        }
     }
 
     /// Codex reports through `CodexHooks`; its state and the end of its commands join the shared state.
@@ -2048,11 +2231,12 @@ final class IslandController: NSObject {
     /// search field can type. It is a click-opened island in every respect from then on.
     /// A passive jump-recovery open takes no keys by itself, but the gear press is an explicit
     /// click: from then on the island is click-opened and no longer passive.
+    /// It gives the island the keyboard and nothing more: the card stays unanswerable until a click on
+    /// the card claims the island (`claimIsland`).
     private func promoteToClickOpened() {
         guard let panel, !panel.keyAllowed, KeyPolicy.canBeKey(opener: .click, mode: ui.mode) else { return }
         if recoveryPresentation == .passive { recoveryPresentation = nil }
         panel.keyAllowed = true
-        userOpened = true
         panel.makeKey()
         syncJumpHints()
     }
@@ -2330,12 +2514,14 @@ final class IslandController: NSObject {
             if action == .close { set(.collapsed) }
             return
         }
+        let isDeletingClip = model.clipDeletion != nil
+        let recovery = isDeletingClip ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny, .tab:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
-            if model.textFocused {
+            if model.textFocused && !isDeletingClip {
                 panel?.makeFirstResponder(nil)
                 model.setTextFocused(false)
             } else {
@@ -2344,8 +2530,9 @@ final class IslandController: NSObject {
         case .left:
             settingsBack(model)
         case .move(let delta):
-            let order = model.keyRows.map(IslandTarget.settings) + recoveryKeys
-            guard let next = KeyPolicy.next(current: ui.hovered, order: order, delta: delta) else { return }
+            let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
+            let current = isDeletingClip ? model.keyFocus.map(IslandTarget.settings) : ui.hovered
+            guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if case .settings(let row) = next {
                 keyHighlighted = true
                 ui.hovered = next
@@ -2355,10 +2542,10 @@ final class IslandController: NSObject {
                 selectWithKeyboard(next)
             }
         case .activate:
-            if let target = highlightedRecovery { perform(target) }
+            if let target = recovery { perform(target) }
             else if let row = highlightedSettingsRow(model) { performSettings(model.activation(of: row)) }
         case .space:
-            if let target = highlightedRecovery { perform(target) }
+            if let target = recovery { perform(target) }
             else if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
         case .right:
             if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
@@ -2414,7 +2601,7 @@ final class IslandController: NSObject {
     }
 
     private func syncJumpHints() {
-        let show = panelHasKey && userOpened && listViewShowing
+        let show = panelHasKey && (userOpened || panel?.keyAllowed == true) && listViewShowing
         if ui.showsJumpHints != show { ui.showsJumpHints = show }
     }
 
@@ -2537,7 +2724,8 @@ final class IslandController: NSObject {
     private func claimIsland() {
         guard ui.mode == .expanded, !userOpened else { return }
         promoteToClickOpened()
-        guard userOpened else { return }
+        guard panel?.keyAllowed == true else { return }
+        userOpened = true
         arming.opened(at: now, pointerOnScreen: pointerLocation())
         voiceOverOnCard = false
         approvalsChanged()
@@ -2688,6 +2876,8 @@ final class IslandController: NSObject {
         newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
         guard newTaskModel.folder == seed.folder, newTaskModel.harness == seed.harness else { return }
         if ui.mode == .peek { set(.expanded, opener: .click) }
+        // A context menu can end outside the composer. Wait for the pointer to return.
+        leaveHeld = true
         setNewTaskOpen(true)
     }
 

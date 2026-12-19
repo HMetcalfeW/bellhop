@@ -16,15 +16,20 @@ Each rule gives its reason, which usually comes from a real incident.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every push to `main`, nightly, and every PR to `main` except a docs-only one (`scripts/ci-changes.sh` holds the docs allowlist; a path not on it, `README.md`, `AGENTS.md` and `docs/screens/` included, counts as code, and a failed decision runs the suite). It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
+- CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. The macOS job runs
+  `scripts/test.sh` and checks the release build for warnings. The nightly run (05:17 UTC on `main`)
+  reports a failure by opening or updating one issue titled `Nightly macOS tests failed on main`; the
+  next green nightly comments on it and closes it.
+  A docs-only PR is the one exception: when the `Which checks apply` job reports it,
+  `Swift and hook tests` is skipped by design (see Hosted checks).
 
 ## Commands
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
-scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
-scripts/gate.sh --post-status         # the same run on a clean tree, then posts the `local-gate` commit status for the exact HEAD it tested (see Git and PRs)
+scripts/gate.sh [--runs 2]            # local check with a fresh zero-warning release build, full tests under temp homes and a snapshot render
+scripts/gate.sh --post-status         # post local-gate for the tested HEAD while live protection requires it
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
 ```
 
@@ -146,15 +151,21 @@ swift build -c release                # must finish with zero warnings (CI fails
 
 ## Design
 
-- Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages).
-- **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
+- Apple-native: the island defaults to opaque black in Classic, with full state colours. Focus also
+  uses opaque black, with quiet routine marks. Menus follow System Settings and settings live inside
+  the island (no separate windows or NSMenu pages).
+- Keep the camera region black. Fall back to opaque black under Increase Contrast or if rendering
+  fails, and preserve the saved palette. Reset selects Classic.
+- **Keep colour scoped.** Opt-in island backdrops and palette samples may use decorative colour.
+  Reserve status colours for state dots, the associated collapsed count and the amber decision bell.
+  Keep the existing colours of provider icons and settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
-- **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it
-  works (the `bellhop-snapshots` skill). Builder reports have called truncated titles "matching".
-  Include long-title and real notch fixtures.
+- **Render and look.** For any UI change, render locally and open the new and affected PNGs
+  before saying it works (the `bellhop-snapshots` skill). For PR grading, render from the pinned
+  PR head. Include long-title and real notch fixtures.
 - **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
-  after any UI change and every merge from `main`, and commit the shots that changed.
+  after any UI change and every merge from `main`. Commit changed shots and remove intentionally
+  retired shots in the same UI PR.
 - **Comments explain a non-obvious why.** No plan, finding, review or PR IDs and no history ("used
   to", "now", "after the fix") in comments: they go stale, and the git log already holds history.
 
@@ -167,54 +178,39 @@ swift build -c release                # must finish with zero warnings (CI fails
 - Branch from a fresh `origin/main` (`git fetch origin` first). Sync with `main` by merge, never by rebase.
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
-- **`main` is branch-protected:** a PR is required, commits must be signed, every conversation must
-  be resolved, the `local-gate` commit status must be green
-  on the head, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner
-  approval will be enforced). Admins have no bypass. GitHub does not require the branch to be up to
-  date with `main` (that setting is off; see "Up to date means a merge" below).
-  Never use `gh pr merge --admin`. A red check is fixed, not bypassed.
-- **The merge gate is the `local-gate` status on the exact head.** `scripts/gate.sh --post-status`
-  posts it from the grading session's own clean checkout, once, after the full gate passed on that
-  head; the independent review runs in parallel. A green status means only that the full gate passed
-  on that exact head. The review with no high findings is a separate rule that the merging session
-  checks before `gh pr merge`: a head with an open high finding is not merged. The script refuses a
-  dirty tree, posts `failure` naming the step that failed, and posts no `success` if HEAD moved or
-  the tree got dirty during the run. `BELLHOP_GATE_SWIFT` and `BELLHOP_GATE_TEST` are test seams
-  only, never used with a real post. The script refuses them by default when the gh seam is unset,
-  but the real control is the rule that nobody posts the status by hand, or for a head that was not
-  tested; a new head (a merge of `main` included) needs a new gate run and a new status. Hosted CI
-  (the "Swift and hook tests" job; never rename it) still runs on every PR that changes more than
-  docs, for visibility, but is advisory: GitHub's macOS runners are often unavailable, and a job that never got a runner is not a
-  failure. A hosted run that fails on a real test is still investigated.
-- **Up to date means a merge, and the grade is on the exact head.** GitHub no longer forces a re-sync
-  before every merge, so the session that grades merges `main` into the branch (never a rebase)
-  whenever `main` has moved in a way that could matter: a textual conflict, or a change to a hot file
-  (the `bellhop-grade-pr` skill lists them). It grades that head, and the PR merges at that head,
-  pinned with `--match-head-commit`. A clean textual merge with a newer `main` is not proof it
-  builds, which is why the next rule exists. Resolve review conversations before merge.
-- **A red `main` stops every merge.** If the newest completed push run of "macOS tests" on `main`
-  failed on a real test or build error (not a runner that was never acquired), no PR merges until it
-  is fixed forward or reverted. The first PR after a red `main` is that fix, graded like any other
-  PR. A run still in progress is not a pass: wait for it before merging, since push runs of
-  consecutive merges do not cancel each other. The host checks this before each `gh pr merge`.
-  To classify a failed run, open its URL. It is a real failure when a test assertion failed, the
-  build failed, or the test stage hung: the hang guard printed `no output for 300 s`, or the 25-minute
-  step limit cut off the test stage after it reported FAIL. That holds even when the merged change
-  could not have caused it (a docs-only change, say): fix or revert, never wave it through. It is not
-  a red `main` when the job never got a runner, was cancelled, or failed before any step ran for an
-  infrastructure reason (runner lost or an outage).
+- **`main` is branch-protected.** A PR and signed commits are required, every conversation must be
+  resolved, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW). Follow live
+  branch protection for the required contexts. Admins have no bypass. Never use `gh pr merge --admin`.
+- **Hosted checks.** Both `Swift and hook tests` and `Static checks` must succeed on the current PR
+  revision. Keep both job names. Missing, pending, skipped, neutral, cancelled or failed jobs block
+  the grade. See [MAINTAINERS.md](MAINTAINERS.md) for the owner's cutover and rollback procedure.
+- **Docs-only exception.** When the `Which checks apply` job reports a docs-only change,
+  `Swift and hook tests` is skipped by design and GitHub reports the skipped job as a success. That
+  skip counts as a pass for the grade and for the merge. `Static checks` must still succeed, and every
+  other missing, pending, skipped, neutral, cancelled or failed job still blocks. Only an explicit
+  allowlist of documentation paths counts as docs (`scripts/ci-changes.sh`); `README.md`, `AGENTS.md`,
+  `docs/screens/`, anything under `.github/` and every other path count as code, and a decision that
+  fails or is empty runs the suite.
+- **While protection requires `local-gate`**, also run `scripts/gate.sh --post-status` in the grading
+  session's own clean checkout of the exact head. The script refuses a dirty tree, posts `failure`
+  naming the failing step and withholds `success` if HEAD moves or the tree gets dirty. Never post
+  by hand or use test seams for a real post. A new head needs a fresh run. After the owner switches
+  protection to the hosted checks, the full local gate is optional.
+- **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
+  a rebase. The graded head must include the latest `origin/main` before marking ready and again
+  before merging. Resolve review conversations before merge.
 - **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
   after @HMetcalfeW approves; until then the grade-and-merge flow below applies. Agents never approve
   or dismiss reviews.
 - **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
   could not release.
-- **The grade** (the `bellhop-grade-pr` skill): `swift build -c release` with zero warnings, the FULL
-  `scripts/test.sh` green on a Mac (twice if you touched timing), an independent review with no high
-  findings, snapshots rendered and inspected for UI changes, and the `local-gate` status posted for
-  the exact head. A reviewer is never the agent that wrote the code.
-- A graded, ready PR is squash-merged by a host Claude session once `local-gate` is green on the
-  graded head, pinned to that head (`--match-head-commit`). Codex sessions hand merges to a host
+- **The grade** (the `bellhop-grade-pr` skill) requires both successful hosted jobs, including a
+  warning-free release build and the full macOS test suite, any live `local-gate` requirement, an
+  independent review with no open high findings, and visual inspection for UI changes. Run the full
+  macOS suite twice for changes that touch timing. A reviewer is never the agent that wrote the code.
+- A host Claude session squash-merges a graded, ready PR once the checks required by live branch
+  protection pass, pinned to the graded head (`--match-head-commit`). Codex sessions hand merges to a host
   session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
   comments show the owner's account, and link the review from the queue item.
 - **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.

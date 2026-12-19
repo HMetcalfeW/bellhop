@@ -47,11 +47,14 @@ echo "swift $*" >> "$FAKE_DIR/calls.log"
 exit 0
 STUB
 
-# xcrun: only `otool -l BINARY` (the real LC_RPATH listing format) and `install_name_tool -delete_rpath`.
+# xcrun: `lipo -archs BINARY`, `otool -l BINARY` (the real LC_RPATH listing format) and `install_name_tool -delete_rpath`.
 cat > "$fakes/xcrun" <<'STUB'
 #!/bin/bash
 echo "xcrun $*" >> "$FAKE_DIR/calls.log"
 case "${1:-}" in
+  lipo)
+    [ "${2:-}" = -archs ] && [ $# -eq 3 ] && [ -f "$3" ] || { echo "fake xcrun: unexpected: $*" >&2; exit 2; }
+    echo "arm64" ;;
   otool)
     [ "${2:-}" = -l ] && [ $# -eq 3 ] || { echo "fake xcrun: unexpected: $*" >&2; exit 2; }
     for rp in @executable_path/../Frameworks /Library/Developer/CommandLineTools/usr/lib/swift-5.5/macosx /usr/lib/swift; do

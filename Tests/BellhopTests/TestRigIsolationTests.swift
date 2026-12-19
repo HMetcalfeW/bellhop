@@ -7,8 +7,9 @@ import Testing
 // own `codexRoot:` (else it lists the real ~/.codex/sessions) and each `CodexHooks(` names its own
 // `hooksURL:` (else it reads the real ~/.codex/hooks.json); `.init(` spellings count, and so does a
 // value passed to a controller through a variable. Per controller: it is given `taskUsage:` and
-// `codexHooks:`, and the rig assigns `.runHooks =` and `.general =` (else settings spawns the hook and
-// reads the login item and preferences). The right-click menu still reads `Prefs` and the login-item
+// `codexHooks:`, and the rig assigns `.runHooks =`, `.general =`, `.approvalHooks =` and `.localApproval =`
+// (else settings spawns the hook, reads the login item and preferences, and a switch or a hooks change
+// launches the approval installer and writes the real defaults). The right-click menu still reads `Prefs` and the login-item
 // status directly in Sources, so that path is not covered here.
 
 enum RigIsolation {
@@ -87,7 +88,7 @@ enum RigIsolation {
     ///
     /// Per `IslandController(` / `.init(` call: `taskUsage:` and `codexHooks:` are present, and the text
     /// from the call to the next construction (or the end of the file) assigns `.runHooks =` and
-    /// `.general =` as members, so a local named `general` does not count. That region check is
+    /// `.general =`, `.approvalHooks =` and `.localApproval =` as members, so a local named `general` does not count. That region check is
     /// text-based. The rule is deliberately blanket: every rig is held to it, including ones that never
     /// open settings. Parens inside string literals are skipped when finding the end of a call.
     static func problems(in text: String) -> [String] {
@@ -118,6 +119,8 @@ enum RigIsolation {
             }
             if rest.range(of: #"\.runHooks\s*=(?!=)"#, options: .regularExpression) == nil { found.append(at + "missing runHooks fake") }
             if rest.range(of: #"\.general\s*=(?!=)"#, options: .regularExpression) == nil { found.append(at + "missing general fake") }
+            if rest.range(of: #"\.approvalHooks\s*=(?!=)"#, options: .regularExpression) == nil { found.append(at + "missing approvalHooks fake") }
+            if rest.range(of: #"\.localApproval\s*=(?!=)"#, options: .regularExpression) == nil { found.append(at + "missing localApproval fake") }
         }
         return found
     }
@@ -125,13 +128,16 @@ enum RigIsolation {
 
 @Suite struct TestRigIsolationTests {
     /// A rig as a test file would write it, split across lines, with each part optional.
-    private func rig(taskUsage: Bool = true, codexHooks: Bool = true, runHooks: Bool = true, general: Bool = true) -> String {
+    private func rig(taskUsage: Bool = true, codexHooks: Bool = true, runHooks: Bool = true, general: Bool = true,
+                     approvalHooks: Bool = true, localApproval: Bool = true) -> String {
         var args = ["store: SessionStore()", "history: HistoryStore(preview: [])"]
         if codexHooks { args.append("codexHooks: fakeCodexHooks()") }
         if taskUsage { args.append("taskUsage: tempTaskUsage()") }
         var lines = ["let c = IslandController(" + args.joined(separator: ",\n    ") + ")"]
         if runHooks { lines.append("c.runHooks = { _, _ in }") }
         if general { lines.append("c.general = fakeGeneralControls()") }
+        if approvalHooks { lines.append("c.approvalHooks = fakeApprovalHooks()") }
+        if localApproval { lines.append("c.localApproval = fakeLocalApproval()") }
         return lines.joined(separator: "\n")
     }
 
@@ -165,6 +171,15 @@ enum RigIsolation {
     @Test func aRigThatNeverStubsTheClosuresFails() {
         #expect(RigIsolation.problems(in: rig(runHooks: false, general: false))
                 == ["line 1: missing runHooks fake", "line 1: missing general fake"])
+    }
+
+    @Test func aRigThatNeverFakesTheApprovalSeamsFails() {
+        #expect(RigIsolation.problems(in: rig(approvalHooks: false, localApproval: false))
+                == ["line 1: missing approvalHooks fake", "line 1: missing localApproval fake"])
+        #expect(RigIsolation.problems(in: rig(approvalHooks: false)) == ["line 1: missing approvalHooks fake"])
+        #expect(RigIsolation.problems(in: rig(localApproval: false)) == ["line 1: missing localApproval fake"])
+        let local = rig(approvalHooks: false) + "\nlet approvalHooks = 1\nlet same = c.approvalHooks == nil"
+        #expect(RigIsolation.problems(in: local) == ["line 1: missing approvalHooks fake"], "a local or a read is not a fake")
     }
 
     @Test func aDefaultRootTaskUsageFails() {

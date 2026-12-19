@@ -37,10 +37,11 @@ private let bundledList = answerJSON(source: "bundled", [
 private final class ConfigRunner {
     var calls: [[String]] = []
     var pending: [(Int32, String) -> Void] = []
-    lazy var store = HarnessSettingsStore(binary: "/fake/bellhop-hook") { [unowned self] _, args, done in
+    var now = Date(timeIntervalSinceReferenceDate: 0)
+    lazy var store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: { [unowned self] _, args, done in
         calls.append(args)
         pending.append(done)
-    }
+    }, now: { [unowned self] in now })
 
     func answer(cwd: String, model: HarnessValue?, effort: HarnessValue?, first: Bool = true) throws {
         let snapshot = HarnessSnapshot(harness: .codex, cwd: cwd, readings: [
@@ -164,6 +165,99 @@ private let forbiddenFlags: Set<String> = [
                                                     "model_reasoning_effort=\"medium\"", "hello there"])
         #expect(config.calls.count == 1)
         #expect(form.runner.calls == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func reopeningReadsCodexDefaultsWithoutReloadingTheCatalog(seeded: Bool) throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        #expect(form.model.modelTitle == "Default · GPT-6.2-Sol")
+
+        form.model.closeTransients()
+        if seeded { form.model.seedTask(folder: form.dir.path, harness: .codex) }
+        form.model.opened(sessions: [], history: [])
+        try #require(config.calls.count == 2)
+
+        form.model.closeTransients()
+        config.now += HarnessSettingsStore.refreshInterval + 1
+        if seeded { form.model.seedTask(folder: form.dir.path, harness: .codex) }
+        form.model.opened(sessions: [], history: [])
+        try #require(config.calls.count == 2, "Reopening shares the same pending read")
+
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6-luna"), effort: .string("ultra"))
+        #expect(form.model.modelTitle == "Default · GPT-6-Luna")
+        #expect(form.model.effortTitle == "Default · Ultra")
+        #expect(form.runner.calls == 1)
+    }
+
+    @Test func lateDefaultsDoNotInsertLastUsedAboveTheHighlightedModel() throws {
+        let config = ConfigRunner()
+        let form = try Form(remembered: [.codex: TaskChoice(effort: "high")],
+                            codexAnswer: (0, accountList), codexSettings: config.store)
+        form.model.toggleList(.model)
+        let highlighted = try #require(form.names().firstIndex(of: "GPT-6.2-Sol"))
+        #expect(highlighted == 1)
+        #expect(form.model.listTargets[highlighted] == .newTask(.pickModel(highlighted)))
+
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        #expect(form.names()[highlighted] == "GPT-6.2-Sol")
+        form.model.pickModel(highlighted)
+        #expect(form.model.choice == TaskChoice(model: "gpt-6.2-sol"))
+
+        form.model.toggleList(.model)
+        #expect(form.names()[highlighted] == "Last used · High")
+        form.model.pickModel(highlighted)
+        #expect(form.model.choice == TaskChoice(effort: "high"))
+    }
+
+    @Test func invalidatedLastUsedKeepsItsRowUntilTheModelListReopens() throws {
+        let config = ConfigRunner()
+        let form = try Form(remembered: [.codex: TaskChoice(effort: "high")],
+                            codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        form.choose("GPT-6-Luna")
+        form.model.toggleList(.model)
+        let highlighted = try #require(form.names().firstIndex(of: "Last used · High"))
+
+        let project = form.dir.appendingPathComponent("worktree")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.model.finishChoosing(project)
+        try config.answer(cwd: project.path, model: .string("gpt-6-luna"), effort: .string("low"))
+        #expect(form.names()[highlighted] == "Last used · High")
+        form.model.pickModel(highlighted)
+        #expect(form.model.choice == TaskChoice(model: "gpt-6-luna"))
+
+        form.model.toggleList(.model)
+        #expect(form.names()[highlighted] == "GPT-6.2-Sol")
+    }
+
+    @Test(arguments: [false, true])
+    func sameFolderRefreshKeepsLastUsedVisibleAndChecksTheNewDefault(supportsHigh: Bool) throws {
+        let config = ConfigRunner()
+        let form = try Form(remembered: [.codex: TaskChoice(effort: "high")],
+                            codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        form.choose("GPT-6-Luna")
+        form.model.opened(sessions: [], history: [])
+        try #require(config.calls.count == 2)
+        #expect(form.model.modelOptions.first?.name == "Agent default")
+
+        form.model.toggleList(.model)
+        let highlighted = try #require(form.names().firstIndex(of: "Last used · High"))
+        form.model.pickModel(highlighted)
+        #expect(form.model.choice == TaskChoice(model: "gpt-6-luna"), "A pending read cannot apply remembered effort")
+
+        form.model.toggleList(.model)
+        let freshModel = supportsHigh ? "gpt-6.2-sol" : "gpt-6-luna"
+        try config.answer(cwd: form.dir.path, model: .string(freshModel), effort: .string("low"))
+        #expect(form.names()[highlighted] == "Last used · High")
+        form.model.pickModel(highlighted)
+        let choice = supportsHigh ? TaskChoice(effort: "high") : TaskChoice(model: "gpt-6-luna")
+        #expect(form.model.choice == choice)
+
+        form.model.toggleList(.model)
+        #expect(form.names().contains("Last used · High") == supportsHigh)
     }
 
     @Test func aLateCodexReadCannotReplaceTheSeededFoldersDefaults() throws {
@@ -780,6 +874,8 @@ private let forbiddenFlags: Set<String> = [
             c = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
                                  codexHooks: fakeCodexHooks(), taskUsage: usage)
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             c.ui.taskUsage = usage
             c.ui.newTaskModel = c.newTaskModel

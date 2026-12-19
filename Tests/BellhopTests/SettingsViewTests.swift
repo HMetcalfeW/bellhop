@@ -98,8 +98,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
         action.inList || action == .retry
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
-         .submitSearch, .openStore, .playDraft, .saveDraft,
+         .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
          .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
          .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
          .updatePrimary, .toggleUpdateChecks, .openReleases:
@@ -220,7 +221,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .open, .back, .toggleEnabled, .editSlot(slot), .playSlot(slot), .resetSlot(slot),
             .tab(.builtin), .tab(.library("appleMusic")),
             .choose(.none), .choose(.builtin("system/Glass")), .choose(.clip("c")), .clipTone("system/Glass"),
-            .chooseFile, .deleteClip("c"),
+            .chooseFile, .deleteClip("c"), .cancelClipDeletion, .confirmClipDeletion("c"),
             .librarySongs, .libraryPlaylists, .libraryPlaylist("p"), .librarySong("s"),
             .libraryAction("privacy"), .submitSearch, .searchResult(1), .openStore("https://music.apple.com/x"),
             .playDraft, .saveDraft,
@@ -347,6 +348,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         let ui = c.ui
@@ -470,6 +473,21 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let target = try #require(c.hit(CGPoint(x: disc.midX, y: disc.midY)))
         c.perform(target)
         #expect(model.pageTitle == "Playlists")
+    }
+
+    @Test func theClipConfirmationHidesPickerTargetsAndItsControlsAreHittable() async throws {
+        let model = SettingsModel.demo(.filesDeleteConfirm)
+        let confirm = SettingsAction.confirmClipDeletion("demo-file")
+        let c = try await controller(for: model) { ui in
+            ui.targets.contains { $0.target == .settings(confirm) }
+        }
+        #expect(c.ui.listRegion == nil)
+        #expect(!Self.hasField(c.ui))
+        #expect(frame(of: .chooseFile, in: c) == nil)
+        for action in [.back, .cancelClipDeletion, confirm] {
+            let rect = try #require(frame(of: action, in: c))
+            #expect(c.hit(CGPoint(x: rect.midX, y: rect.midY)) == .settings(action))
+        }
     }
 
     @Test func thePlaylistsRowIsAbsentWhileTheFieldHoldsTextAndWhileTheLibraryIsNotReady() async throws {
@@ -677,7 +695,8 @@ struct Shot: Sendable, CustomStringConvertible {
     }
 
     @Test(arguments: [
-        SettingsDemoState.builtin, .builtinNoMatch, .files, .filesEmpty, .library, .libraryPlaylists, .libraryOpen,
+        SettingsDemoState.builtin, .builtinNoMatch, .files, .filesEmpty, .filesDeleteConfirm, .filesDeleteFailure,
+        .library, .libraryPlaylists, .libraryOpen,
         .libraryLoading, .libraryBlocked, .search, .searchIdle, .searchNone, .searchError, .searchFailed,
         .clip, .clipLong, .clipLoading, .clipError, .clipNotice,
     ])

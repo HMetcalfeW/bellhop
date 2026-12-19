@@ -34,6 +34,8 @@ private final class UpdateRig {
                                  history: HistoryStore(preview: []), codexHooks: codex, taskUsage: tempTaskUsage())
         controller = c
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         c.scheduleClose = { [unowned self] _, _ in scheduled += 1 }
         c.openExternal = { [unowned self] in opened.append($0) }

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Tests of the GitHub workflows' logic and shape. No network: the re-run workflow's script is
-# extracted from the workflow file and run against fixture API responses through a fake `gh`.
+# Tests of the GitHub workflows. The re-run step uses fixture API responses through a fake gh.
 #   scripts/test-ci-workflows.sh
 set -euo pipefail
 
@@ -420,15 +419,68 @@ check_not "no event field is interpolated into a run block" bash -c "
   awk '/^ +run:/ { r = 1 } r && /\\\$\\{\\{/ { print; bad = 1 } END { exit !bad }' '$RERUN'"
 
 # ---------------------------------------------------------------------------------------------
+# Required checks
+# ---------------------------------------------------------------------------------------------
+for workflow in "$MACOS" "$LINT"; do
+  pr_trigger="$(awk '
+    /^on:$/ { events = 1; next }
+    events && /^[^ #]/ { exit }
+    events && /^  pull_request:/ { pr = 1; print; next }
+    pr && /^  [^ #]/ { exit }
+    pr && /^ +[^ #]/ { print }
+  ' "$workflow")"
+  check "${workflow##*/} runs on every pull request to main" \
+    test "$pr_trigger" = $'  pull_request:\n    branches: [main]'
+  permissions="$(awk '
+    /^permissions:$/ { perms = 1; next }
+    perms && /^[^ #]/ { exit }
+    perms && /^ +[^ #]/ { print }
+  ' "$workflow")"
+  check "${workflow##*/} grants read-only contents and no other permissions" \
+    test "$permissions" = '  contents: read'
+  if [ "$workflow" = "$MACOS" ]; then
+    job_id='test'
+    job_name='Swift and hook tests'
+  else
+    job_id='lint'
+    job_name='Static checks'
+  fi
+  job_keys="$(awk -v header="  $job_id:" '
+    /^jobs:$/ { jobs = 1; next }
+    jobs && /^[^ #]/ { exit }
+    jobs && $0 == header { required = 1; next }
+    required && /^  [^ #]/ { exit }
+    required && /^    [^ #]/ { print }
+  ' "$workflow")"
+  check "${workflow##*/} keeps the required job name '$job_name'" \
+    grep -qxF "    name: $job_name" <<<"$job_keys"
+  # The one exception is the docs-only path: 'Swift and hook tests' alone may carry `needs: changes`
+  # and a single-line `if:`, whose behaviour the table further down pins.
+  if [ "$workflow" = "$MACOS" ]; then
+    job_keys="$(grep -vxE '    needs: changes|    if: \$\{\{ .* \}\}' <<<"$job_keys")"
+  fi
+  check_not "'$job_name' has no job conditions, dependencies, matrix or permission overrides beyond the documented ones" \
+    grep -Eq '^    (if|needs|strategy|continue-on-error|permissions):' <<<"$job_keys"
+done
+
+if [ "$HAVE_JQ" = 1 ]; then
+  check "required status checks are exactly the two GitHub Actions job names" jq -es '
+    . == [{checks:[
+      {context:"Swift and hook tests", app_id:15368},
+      {context:"Static checks", app_id:15368}
+    ]}]
+  ' "$ROOT/.github/required-status-checks.json"
+else
+  skip "jq is not installed: required status checks JSON was not validated"
+fi
+
+# ---------------------------------------------------------------------------------------------
 # macos-tests.yml
 # ---------------------------------------------------------------------------------------------
-check "job name is still 'Swift and hook tests'" grep -qx '    name: Swift and hook tests' "$MACOS"
-check "job id is still 'test'" grep -qx '  test:' "$MACOS"
 check "job runs on macos-26" grep -qx '    runs-on: macos-26' "$MACOS"
 check "job timeout is still 45 minutes" grep -qx '    timeout-minutes: 45' "$MACOS"
-check "workflow permissions are still contents: read only" bash -c "awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$MACOS' | grep -qx '  contents: read'"
-check "triggers: pull_request and push on main, and a nightly schedule" \
-  bash -c "grep -q '^  pull_request:' '$MACOS' && grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
+check "triggers include push and the nightly schedule" \
+  bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
 check "first step prints swift and Xcode versions" bash -c "
   step_first=\$(awk '/^  test:/ { t = 1 } t && /^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
@@ -546,6 +598,11 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$broken/scripts/ci-changes.sh"
 decide_in "$broken" pull_request
 check "Decide: a failing ci-changes.sh fails the step with no output, so the suite job runs" bash -c "[ '$decide_rc' != 0 ] && [ -z '$decide_out' ]"
 
+
+for mac_step in "Run tests" "Release build has no warnings"; do
+  check_not "'$mac_step' cannot skip or ignore failures" \
+    grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$MACOS" "$mac_step")"
+done
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' has its 25 minute limit" grep -qx '        timeout-minutes: 25' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
@@ -624,6 +681,288 @@ check "artifact upload covers the test log and the release-build log" bash -c "
   grep -q 'runner.temp }}/test.log' <<<\"\$1\" && grep -q 'runner.temp }}/release-build.log' <<<\"\$1\"" _ "$upload"
 check "artifact name includes the run attempt" grep -Fq 'github.run_attempt' <<<"$upload"
 
+# The nightly failure report: its shape, then its script run against a fake `gh`.
+# job_block <workflow file> <job id>: the job's own lines, up to the next job.
+job_block() {
+  awk -v want="  $2:" '
+    $0 == want { found = 1; print; next }
+    found && /^  [A-Za-z0-9_-]+:/ { exit }
+    found { print }
+  ' "$1"
+}
+NR_STEP="Open, update or close the nightly issue"
+nr_job="$(job_block "$MACOS" nightly-report)"
+test_job="$(job_block "$MACOS" test)"
+check "nightly-report job exists" grep -qx '  nightly-report:' "$MACOS"
+check "nightly-report needs the test job" grep -qxE '    needs: \[test\]|    needs: test' <<<"$nr_job"
+check "nightly-report runs always, on the schedule event only" bash -c "
+  line=\$(grep -x '    if: .*' <<<\"\$1\") && [[ \$line == *'always()'* ]] && [[ \$line == *\"github.event_name == 'schedule'\"* ]]" _ "$nr_job"
+check "nightly-report runs on ubuntu-latest, so a macOS shortage never blocks it" grep -qx '    runs-on: ubuntu-latest' <<<"$nr_job"
+check "nightly-report has a 5 minute limit" grep -qx '    timeout-minutes: 5' <<<"$nr_job"
+nr_perms="$(awk '/^    permissions:/ { p = 1; next } p && /^      [a-z-]+:/ { print; next } p { exit }' <<<"$nr_job" | sed 's/^ *//' | sort | tr '\n' ' ')"
+if [ "$nr_perms" = "actions: read issues: write " ]; then ok "nightly-report permissions are exactly issues: write and actions: read"; else bad "nightly-report permissions are: $nr_perms"; fi
+check "workflow-level permissions are exactly contents: read" bash -c "[ \"\$(awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$MACOS')\" = '  contents: read' ]"
+check_not "no write scope at the workflow level" bash -c "awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$MACOS' | grep -q write"
+check_not "the test job gets no permissions block of its own" grep -q '^    permissions:' <<<"$test_job"
+check_not "nightly-report uses no action and no checkout" grep -Eq 'uses:|checkout' <<<"$nr_job"
+check "nightly-report GH_TOKEN is the workflow's github.token" grep -qx '          GH_TOKEN: ${{ github.token }}' <<<"$nr_job"
+check "nightly-report passes the test result through env" grep -qx '          TEST_RESULT: ${{ needs.test.result }}' <<<"$nr_job"
+check_not "nightly-report sets no shell override (a Linux step runs bash -e; the script sets pipefail itself)" grep -q '^        shell:' <<<"$nr_job"
+check "the test job keeps its name" grep -qx '    name: Swift and hook tests' <<<"$test_job"
+
+extract_run "$MACOS" "$NR_STEP" > "$TMP/nightly.sh"
+check "nightly report step was extracted" test -s "$TMP/nightly.sh"
+check_not "nightly report script has no \${{ }} expression in it" grep -Fq '${{' "$TMP/nightly.sh"
+check "nightly report script runs under set -euo pipefail" grep -qx 'set -euo pipefail' "$TMP/nightly.sh"
+check_not "a failing gh issue create/comment/close is never swallowed" grep -Eq 'gh issue (create|comment|close).*(\|\||; *true)' "$TMP/nightly.sh"
+check "nightly report passes the run attempt through env" grep -qx '          RUN_ATTEMPT: ${{ github.run_attempt }}' <<<"$nr_job"
+check "the issue title is a constant, written once in the script" bash -c "[ \"\$(grep -cF 'Nightly macOS tests failed on main' '$TMP/nightly.sh')\" -eq 1 ]"
+check_not "the issue lookup does not use the search index" bash -c "sed '/^ *#/d' '$TMP/nightly.sh' | grep -Fq -e '--search'"
+
+NR_BIN="$TMP/nr-bin"
+NR_FX="$TMP/nr-fixtures"
+mkdir -p "$NR_BIN" "$NR_FX"
+cat > "$NR_BIN/gh" <<'FAKE'
+#!/usr/bin/env bash
+# Fake gh: records argv and the --body text, answers with the JSON fixture files named by the FAKE_*
+# variables (the script under test runs the real jq over them), and never reaches the network.
+{
+  printf 'CALL %s %s\n' "$1" "${2-}"
+  for a in "$@"; do printf '  ARG %s\n' "$a"; done
+} >> "$FAKE_GH_LOG"
+prev=""
+for a in "$@"; do
+  [ "$prev" != --body ] || printf '%s\n' "$a" > "$FAKE_GH_LOG.body"
+  prev="$a"
+done
+case "$1 ${2-}" in
+  "issue list") [ -z "${FAKE_LIST_FAIL-}" ] || exit 1; [ -z "${FAKE_LIST-}" ] || cat "$FAKE_LIST" ;;
+  "api "*) [ -z "${FAKE_API_FAIL-}" ] || exit 1; [ -z "${FAKE_API-}" ] || cat "$FAKE_API" ;;
+  "issue create") [ -z "${FAKE_CREATE_FAIL-}" ] || exit 1; echo "https://example.invalid/issues/99" ;;
+  "issue comment") [ -z "${FAKE_COMMENT_FAIL-}" ] || exit 1 ;;
+  "issue close") [ -z "${FAKE_CLOSE_FAIL-}" ] || exit 1 ;;
+  *) exit 99 ;;
+esac
+exit 0
+FAKE
+chmod +x "$NR_BIN/gh"
+NR_URL="https://github.com/example/bellhop/actions/runs/777"
+NR_TITLE='Nightly macOS tests failed on main'
+NR_JQ_DIR=""
+[ "$HAVE_JQ" -eq 0 ] || NR_JQ_DIR="$(dirname "$(command -v jq)")"
+NR_N=0
+NR_SCRIPT="$TMP/nightly.sh"
+# run_nightly RESULT LISTFILE APIFILE [VAR=value ...]: runs the extracted step the way a hosted Linux
+# runner does for a step with no `shell:` (bash -e, no pipefail of its own: the script sets it), with
+# only the fake gh and jq on PATH. Sets NR_RC and NR_LOG (the body of the last --body is in $NR_LOG.body).
+run_nightly() {
+  local result="$1" list="$2" api="$3"
+  shift 3
+  NR_N=$((NR_N + 1))
+  NR_LOG="$TMP/nightly-$NR_N.log"
+  : > "$NR_LOG"
+  NR_RC=0
+  env -i PATH="$NR_BIN:$NR_JQ_DIR:/usr/bin:/bin" HOME="$TMP" GH_TOKEN=test-token GH_REPO=example/bellhop RUN_ID=777 \
+    RUN_ATTEMPT=2 RUN_URL="$NR_URL" HEAD_SHA=0123456789abcdef0123456789abcdef01234567 TEST_RESULT="$result" \
+    FAKE_GH_LOG="$NR_LOG" FAKE_LIST="$list" FAKE_API="$api" "$@" \
+    bash --noprofile --norc -e "$NR_SCRIPT" >/dev/null 2>&1 </dev/null || NR_RC=$?
+}
+nr_calls() { grep -c "^CALL $1\$" "$NR_LOG" || true; }
+# nr_expect DESCRIPTION CREATES COMMENTS CLOSES [fail]: the count of each write call, and exit 0 (or non-zero with "fail").
+nr_expect() {
+  local desc="$1" got rc_ok=1
+  got="create=$(nr_calls 'issue create') comment=$(nr_calls 'issue comment') close=$(nr_calls 'issue close') rc=$NR_RC"
+  if [ "${5-}" = fail ]; then [ "$NR_RC" -ne 0 ] || rc_ok=0; else [ "$NR_RC" -eq 0 ] || rc_ok=0; fi
+  if [ "$rc_ok" -eq 1 ] && [ "${got% rc=*}" = "create=$2 comment=$3 close=$4" ]; then ok "$desc"; else bad "$desc ($got)"; fi
+}
+body_has() { grep -qxF -- "$1" "$NR_LOG.body"; }
+nr_comment_target() { grep -qxF "  ARG $1" < <(awk '/^CALL issue comment/ { c = 1; next } c && /^CALL/ { exit } c' "$NR_LOG"); }
+
+# Fixtures for `gh issue list --json number,title,author`.
+# list_item NUMBER LOGIN IS_BOT TITLE: one issue (LOGIN "null" makes the author null, as for a deleted user).
+list_item() {
+  if [ "$2" = null ]; then
+    printf '{"number": %s, "title": "%s", "author": null}' "$1" "$4"
+  else
+    printf '{"number": %s, "title": "%s", "author": {"is_bot": %s, "login": "%s"}}' "$1" "$4" "$3" "$2"
+  fi
+}
+# mk_list FILE ITEM...: a JSON array of the items.
+mk_list() {
+  local f="$1" sep="" i
+  shift
+  printf '[' > "$f"
+  for i in "$@"; do printf '%s%s' "$sep" "$i" >> "$f"; sep=","; done
+  printf ']\n' >> "$f"
+}
+# Fixtures for `gh api repos/.../actions/runs/ID/jobs`. The first is the shape of the real payload of
+# run 50285545488 (trimmed to the fields the filter reads); the rest vary it.
+cat > "$NR_FX/jobs-real.json" <<'JSON'
+{"total_count":1,"jobs":[{"id":155102422306,"run_id":50285545488,"workflow_name":"macOS tests","head_branch":"main","status":"completed","conclusion":"failure","name":"Swift and hook tests","steps":[
+{"name":"Set up job","status":"completed","conclusion":"success","number":1},
+{"name":"Toolchain versions","status":"completed","conclusion":"success","number":2},
+{"name":"Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1","status":"completed","conclusion":"success","number":3},
+{"name":"Run tests","status":"completed","conclusion":"failure","number":4},
+{"name":"Release build has no warnings","status":"completed","conclusion":"skipped","number":5},
+{"name":"Failure summary","status":"completed","conclusion":"success","number":6},
+{"name":"Upload logs","status":"completed","conclusion":"success","number":7},
+{"name":"Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1","status":"completed","conclusion":"success","number":14},
+{"name":"Complete job","status":"completed","conclusion":"success","number":15}],
+"labels":["macos-26"],"runner_name":"GitHub Actions 1000004043"}]}
+JSON
+cat > "$NR_FX/jobs-nosteps.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":[]}]}
+JSON
+cat > "$NR_FX/jobs-nullsteps.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":null}]}
+JSON
+cat > "$NR_FX/jobs-timedout.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"timed_out","steps":[
+{"name":"Set up job","conclusion":"success"},{"name":"Run tests","conclusion":"timed_out"},{"name":"Upload logs","conclusion":"success"}]}]}
+JSON
+cat > "$NR_FX/jobs-cancelled.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"cancelled","steps":[
+{"name":"Set up job","conclusion":"success"},{"name":"Run tests","conclusion":"cancelled"},{"name":"Failure summary","conclusion":"skipped"}]}]}
+JSON
+cat > "$NR_FX/jobs-success.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"success","steps":[{"name":"Run tests","conclusion":"success"}]}]}
+JSON
+cat > "$NR_FX/jobs-inprogress.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":[{"name":"Run tests","conclusion":"failure"}]},
+{"name":"Nightly failure report","status":"in_progress","conclusion":null,"steps":[{"name":"Open, update or close the nightly issue","status":"in_progress","conclusion":null}]}]}
+JSON
+cat > "$NR_FX/jobs-two.json" <<'JSON'
+{"jobs":[{"name":"Swift and hook tests","conclusion":"failure","steps":[
+{"name":"Run tests","conclusion":"failure"},{"name":"Release build has no warnings","conclusion":"failure"}]}]}
+JSON
+printf 'this is not json\n' > "$NR_FX/jobs-garbage.json"
+mk_list "$NR_FX/list-none.json"
+
+nr_report_tests() {
+  local f="$NR_FX/list-none.json" api="$NR_FX/jobs-real.json" bot
+  run_nightly failure "$f" "$api"
+  nr_expect "failure with no open issue opens exactly one issue, and no comment or close" 1 0 0
+  check "new issue has the exact title" grep -qxF "  ARG $NR_TITLE" "$NR_LOG"
+  check "new issue body has the run URL, the short commit and the failing step" bash -c "
+    grep -qxF 'Run: $NR_URL' '$NR_LOG.body' && grep -qxF 'Commit: 0123456' '$NR_LOG.body' \
+      && grep -qxF -- '- Swift and hook tests / Run tests' '$NR_LOG.body'"
+  check "the body names the exact logs artifact of this run attempt, kept 14 days" bash -c "
+    grep -qF 'artifact ci-logs-attempt-2 of the run' '$NR_LOG.body' && grep -qF 'kept 14 days' '$NR_LOG.body'"
+  check "the jobs lookup is for this run" grep -qxF "  ARG repos/example/bellhop/actions/runs/777/jobs" "$NR_LOG"
+  check "the issue list is open issues with author, no search" bash -c "
+    grep -qxF '  ARG --state' '$NR_LOG' && grep -qxF '  ARG open' '$NR_LOG' && grep -qxF '  ARG number,title,author' '$NR_LOG' && ! grep -qF -e '--search' '$NR_LOG'"
+  check "only the passing and skipped steps of the real payload are left out of the body" bash -c "
+    ! grep -qF -e 'Set up job' -e 'Release build' -e 'Upload logs' -e unknown '$NR_LOG.body'"
+
+  # Which open issues count: only the exact title, opened by the Actions bot.
+  local human exact
+  exact="$(list_item 42 app/github-actions true "$NR_TITLE")"
+  mk_list "$NR_FX/l1.json" "$exact"
+  run_nightly failure "$NR_FX/l1.json" "$api"
+  nr_expect "failure with an open bot issue comments on it and creates nothing" 0 1 0
+  check "the comment goes to that issue's number and carries the run URL and failing step" bash -c "
+    awk '/^CALL issue comment/ { c = 1; next } c && /^CALL/ { exit } c' '$NR_LOG' | grep -qxF '  ARG 42' && grep -qxF 'Run: $NR_URL' '$NR_LOG.body' \
+      && grep -qxF -- '- Swift and hook tests / Run tests' '$NR_LOG.body'"
+  for bot in app/github-actions 'github-actions[bot]' github-actions; do
+    mk_list "$NR_FX/l2.json" "$(list_item 42 "$bot" true "$NR_TITLE")"
+    run_nightly failure "$NR_FX/l2.json" "$api"
+    nr_expect "the Actions bot login '$bot' is accepted" 0 1 0
+  done
+  for ignored in "someone:false" "github-actions[bot]:false" "someone-else[bot]:true" "xgithub-actions:true" "github-actions[bot]x:true" "app/github-actions-evil:true" "null:true"; do
+    mk_list "$NR_FX/l3.json" "$(list_item 42 "${ignored%:*}" "${ignored#*:}" "$NR_TITLE")"
+    run_nightly failure "$NR_FX/l3.json" "$api"
+    nr_expect "an exact-title issue by '${ignored%:*}' (is_bot ${ignored#*:}) is ignored: a new issue is opened" 1 0 0
+    run_nightly success "$NR_FX/l3.json" ""
+    nr_expect "a passing nightly leaves that issue alone" 0 0 0
+  done
+  mk_list "$NR_FX/l4.json" "$(list_item 5 app/github-actions true "$NR_TITLE (old)")" "$(list_item 6 app/github-actions true "Something else")"
+  run_nightly failure "$NR_FX/l4.json" "$api"
+  nr_expect "a near-miss title and an unrelated bot issue are ignored" 1 0 0
+  human="$(list_item 7 someone false "$NR_TITLE")"
+  mk_list "$NR_FX/l5.json" "$human" "$exact"
+  run_nightly failure "$NR_FX/l5.json" "$api"
+  nr_expect "a human and a bot issue with the exact title: the bot's is commented on" 0 1 0
+  check "it is the bot's number, not the human's" nr_comment_target 42
+  mk_list "$NR_FX/l6.json" "$exact" "$(list_item 17 app/github-actions true "$NR_TITLE")"
+  run_nightly failure "$NR_FX/l6.json" "$api"
+  check "with several bot issues only the first is commented on" bash -c "
+    [ \"\$(grep -c '^CALL issue comment\$' '$NR_LOG')\" -eq 1 ]" 
+  check "  and it is the first one's number" nr_comment_target 42
+
+  run_nightly success "$NR_FX/l1.json" ""
+  nr_expect "success with an open issue comments, then closes it" 0 1 1
+  check "the comment comes before the close, both on that issue, and names the run" bash -c "
+    [ \"\$(grep '^CALL issue' '$NR_LOG' | tail -2 | tr '\n' ' ')\" = 'CALL issue comment CALL issue close ' ] && [ \"\$(grep -cxF '  ARG 42' '$NR_LOG')\" -eq 2 ] && grep -qF '$NR_URL' '$NR_LOG.body'"
+  run_nightly success "$f" ""
+  nr_expect "success with no open issue makes no create, comment or close call" 0 0 0
+
+  # Failures of gh itself must fail the step, never open a duplicate or close without a comment.
+  run_nightly failure "$f" "$api" FAKE_LIST_FAIL=1
+  nr_expect "a failing issue list fails the step and creates, comments and closes nothing" 0 0 0 fail
+  run_nightly success "$f" "" FAKE_LIST_FAIL=1
+  nr_expect "a failing issue list on a passing nightly fails the step too" 0 0 0 fail
+  run_nightly failure "$f" "$api" FAKE_CREATE_FAIL=1
+  nr_expect "a failing gh issue create fails the step" 1 0 0 fail
+  run_nightly failure "$NR_FX/l1.json" "$api" FAKE_COMMENT_FAIL=1
+  nr_expect "a failing comment on a failed nightly fails the step" 0 1 0 fail
+  run_nightly success "$NR_FX/l1.json" "" FAKE_COMMENT_FAIL=1
+  nr_expect "a failing comment on a passing nightly fails the step and the issue is not closed" 0 1 0 fail
+  run_nightly success "$NR_FX/l1.json" "" FAKE_CLOSE_FAIL=1
+  nr_expect "a failing close fails the step" 0 1 1 fail
+  # The script's own `set -euo pipefail` is what stops a failing list: bash -e alone would see only jq/sed.
+  sed 's/^set -euo pipefail$/set -eu/' "$TMP/nightly.sh" > "$TMP/nightly-nopipefail.sh"
+  check "control: the mutated copy really lost pipefail" bash -c "! grep -qx 'set -euo pipefail' '$TMP/nightly-nopipefail.sh' && [ -s '$TMP/nightly-nopipefail.sh' ]"
+  NR_SCRIPT="$TMP/nightly-nopipefail.sh"
+  run_nightly failure "$f" "$api" FAKE_LIST_FAIL=1
+  NR_SCRIPT="$TMP/nightly.sh"
+  nr_expect "control: without pipefail a failing issue list would open a duplicate issue (hence set -euo pipefail)" 1 0 0
+
+  # The failing-step filter, over each shape of jobs payload.
+  run_nightly failure "$f" "$NR_FX/jobs-nosteps.json"
+  check "a failed job with no steps is named '<job> / unknown'" body_has "- Swift and hook tests / unknown"
+  run_nightly failure "$f" "$NR_FX/jobs-nullsteps.json"
+  check "a failed job with null steps is named '<job> / unknown'" body_has "- Swift and hook tests / unknown"
+  run_nightly failure "$f" "$NR_FX/jobs-timedout.json"
+  check "a timed-out job and step is reported" body_has "- Swift and hook tests / Run tests"
+  check_not "  and its successful steps are not" grep -qF -e 'Set up job' -e 'Upload logs' "$NR_LOG.body"
+  run_nightly failure "$f" "$NR_FX/jobs-cancelled.json"
+  check "a cancelled job and step is reported" body_has "- Swift and hook tests / Run tests"
+  check_not "  and its skipped steps are not" grep -qF 'Failure summary' "$NR_LOG.body"
+  run_nightly failure "$f" "$NR_FX/jobs-two.json"
+  check "every failed step is listed" bash -c "
+    grep -qxF -- '- Swift and hook tests / Run tests' '$NR_LOG.body' && grep -qxF -- '- Swift and hook tests / Release build has no warnings' '$NR_LOG.body'"
+  run_nightly failure "$f" "$NR_FX/jobs-inprogress.json"
+  check "the report job itself (null conclusion) is not listed" body_has "- Swift and hook tests / Run tests"
+  check_not "  nor named at all" grep -qF 'Nightly failure report' "$NR_LOG.body"
+  run_nightly failure "$f" "$NR_FX/jobs-success.json"
+  nr_expect "a failed result with only successful jobs in the payload still opens the issue" 1 0 0
+  check "  with the failing step 'unknown'" body_has "- unknown"
+  run_nightly failure "$f" ""
+  nr_expect "failure with no jobs answer still opens the issue" 1 0 0
+  check "  with the failing step 'unknown'" body_has "- unknown"
+  run_nightly failure "$f" "$NR_FX/jobs-garbage.json"
+  nr_expect "failure with a jobs answer that is not JSON still opens the issue" 1 0 0
+  check "  with the failing step 'unknown'" body_has "- unknown"
+  run_nightly failure "$f" "$api" FAKE_API_FAIL=1
+  nr_expect "failure with a failing jobs lookup still opens the issue" 1 0 0
+  check "  with the failing step 'unknown'" body_has "- unknown"
+}
+
+if [ -s "$TMP/nightly.sh" ]; then
+  # Cancelled, skipped and empty results must not touch an issue, and do not need jq.
+  for other in cancelled skipped ""; do
+    mk_list "$NR_FX/l1.json" "$(list_item 42 app/github-actions true "$NR_TITLE")"
+    run_nightly "$other" "$NR_FX/l1.json" "$NR_FX/jobs-real.json"
+    nr_expect "result '${other:-empty}' touches no issue and exits 0" 0 0 0
+    check "result '${other:-empty}' does not even call gh" bash -c "[ ! -s '$NR_LOG' ]"
+  done
+  if [ "$HAVE_JQ" -eq 1 ]; then
+    nr_report_tests
+  else
+    skip "jq is not installed: the report script's jq-driven cases (issue lookup, failing-step filter, failure paths) are not run"
+  fi
+fi
+
 # ---------------------------------------------------------------------------------------------
 # Every workflow: pins
 # ---------------------------------------------------------------------------------------------
@@ -634,15 +973,20 @@ check_not "no workflow pipes a download into a shell" grep -Eq 'curl[^|]*\|[[:sp
 # ---------------------------------------------------------------------------------------------
 # lint.yml and dependabot.yml
 # ---------------------------------------------------------------------------------------------
-check_not "lint job is not named like the required macOS check" grep -Eq '^ *name: Swift and hook tests' "$LINT"
-check "lint job runs on ubuntu-latest with read-only contents" bash -c "grep -qx '    runs-on: ubuntu-latest' '$LINT' && awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$LINT' | grep -qx '  contents: read'"
-check "lint triggers on pull_request and push to main" bash -c "grep -q '^  pull_request:' '$LINT' && grep -q '^  push:' '$LINT'"
+check "lint job runs on ubuntu-latest" grep -qx '    runs-on: ubuntu-latest' "$LINT"
+check "lint also triggers on push" grep -q '^  push:' "$LINT"
 mac_sha="$(grep -o 'actions/checkout@[0-9a-f]\{40\}' "$MACOS" | head -1)"
 check "lint pins checkout to the same SHA as the macOS workflow" bash -c "[ -n '$mac_sha' ] && grep -q '$mac_sha' '$LINT'"
 check "lint checkout does not persist credentials" grep -qx '          persist-credentials: false' "$LINT"
 check "lint downloads are verified with sha256sum -c" bash -c "[ \"\$(grep -c 'sha256sum -c' '$LINT')\" -eq 2 ]"
 check "lint runs actionlint, check-banned and the new tests" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT' && grep -q 'scripts/test-check-banned.sh' '$LINT' && grep -q 'scripts/test-ci-workflows.sh' '$LINT'"
+for lint_step in "Install shellcheck and actionlint" shellcheck; do
+  check_not "lint step '$lint_step' cannot skip or ignore failures" \
+    grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$LINT" "$lint_step")"
+done
 for lint_step in actionlint "Banned content" "Tests of the checks"; do
+  check_not "lint step '$lint_step' cannot ignore failures" \
+    grep -q '^        continue-on-error:' <<<"$(step_block "$LINT" "$lint_step")"
   check "lint step '$lint_step' runs even if an earlier step failed (so each reports on its own)" bash -c "
     step_block() { awk -v want=\"- name: \$1\" 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$LINT'; }
     step_block \"\$1\" | grep -qxF '        if: \${{ !cancelled() }}'" _ "$lint_step"

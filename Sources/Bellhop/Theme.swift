@@ -1,9 +1,8 @@
 import CoreGraphics
 import SwiftUI
 
-// Quiet style: the island is flat black, text is white at four levels, and hue means state and
-// nothing else. A state's colour appears only inside a small dot (and the one count beside the
-// collapsed island's dot):
+// Classic uses flat black, with text in white at four levels. State colour belongs to the state
+// dots, the count in the collapsed island and the amber decision bell:
 //
 //   needs you  amber   · you have a decision to make
 //   your turn  green   · the agent is done and waiting for you
@@ -11,7 +10,7 @@ import SwiftUI
 //   error      red     · something failed
 //   ready      grey    · nothing to do
 //
-// The settings root's category tiles and a real product's own icon are the other places hue appears.
+// Opt-in island backdrops, palette samples, settings root tiles and provider icons may also use hue.
 //
 // Every colour, level and fill lives here. No other file but Snapshot contains a hex literal or a
 // white opacity.
@@ -72,6 +71,25 @@ enum Theme {
     static let readyHex = "8E8E93"     // systemGray
 
     static let surface = Color.black
+    static let decisionBell = Color(hex: needsYouHex)
+
+    static let initialCustomStops = AppearancePreferences.GradientStops(base: "566AFF", light: "F7A1BC", shadow: "A42ADE")!
+
+    static func gradientStops(
+        for palette: AppearancePreferences.Palette,
+        custom: AppearancePreferences.GradientStops
+    ) -> AppearancePreferences.GradientStops? {
+        typealias Stops = AppearancePreferences.GradientStops
+        return switch palette {
+        case .classic, .focus: nil
+        case .glacier: Stops(base: "2975FF", light: "1AE7EC", shadow: "7842FC")
+        case .iris: Stops(base: "9053FF", light: "EF74ED", shadow: "495DFF")
+        case .ember: Stops(base: "E23468", light: "FFB455", shadow: "8B3FFF")
+        case .jade: Stops(base: "10977A", light: "B9FC75", shadow: "1381E3")
+        case .pearl: Stops(base: "8595BC", light: "FFE6CF", shadow: "C79AB9")
+        case .custom: custom
+        }
+    }
 
     /// Titles, the question, header counts, selected items.
     static let text1 = TextLevel(normal: 0.92, increased: 1.0)
@@ -111,8 +129,7 @@ enum Theme {
     static let fillTileHex = "636366"
     static let fillTile = Color(hex: fillTileHex)
 
-    /// The root's category tiles, under a white glyph (System Settings' own pairing). Colour is
-    /// never decoration, except here.
+    /// The root's category tiles, under a white glyph (System Settings' own pairing).
     static let tileSoundsHex = "FF2D55"   // systemPink
     static let tilePhoneHex = "40C8E0"    // systemTeal (dark)
     static let tileAgentsHex = "A2845E"   // systemBrown (light): no other tile's hue and no state's, 3.5:1 under white

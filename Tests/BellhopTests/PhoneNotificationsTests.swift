@@ -152,6 +152,8 @@ private struct NotificationRig {
         let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                           taskUsage: tempTaskUsage(), phoneNotifications: rig.service)
         controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         controller.scheduleClose = { _, _ in }
         let output = RecordingOutput()

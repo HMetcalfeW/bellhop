@@ -9,9 +9,9 @@
 ## Checklist
 
 - [ ] Tests cover the positive and the negative case
-- [ ] `scripts/test.sh` is green and reports a non-zero test count (plain `swift test` runs 0 tests)
-- [ ] `swift build -c release` finishes with zero warnings
-- [ ] For UI changes: snapshots rendered and looked at, and `docs/screens/` updated
+- [ ] Required checks pass on the current PR revision ([Pull requests](https://github.com/HMetcalfeW/bellhop/blob/main/CONTRIBUTING.md#pull-requests))
+- [ ] Independent review has no high findings
+- [ ] For UI changes, snapshots from the current PR revision were rendered locally and inspected, and `docs/screens/` is current
 - [ ] Commits are signed and signed off (`git commit -S --signoff`)
 - [ ] No secrets, personal paths or third-party logos
-- [ ] If `main` conflicts with the branch, it is merged in (not rebased), and every conversation is resolved
+- [ ] The branch has merged the latest `main` and every conversation is resolved

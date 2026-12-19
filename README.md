@@ -1,10 +1,22 @@
-# Bellhop
+<p align="center">
+  <img src="docs/bellhop.png" width="128" alt="Gopher bellhop ringing a service bell">
+</p>
+<h1 align="center">Bellhop</h1>
 
-A Dynamic-Island-style home for your coding agents, living in the MacBook notch.
-Agents ring; Bellhop shows you who's working, whose turn it is, and what they're
-asking. Click a session to jump straight to its terminal tab. It follows Claude Code and Codex.
+<p align="center">
+  <strong>See agent requests in your MacBook&nbsp;notch.</strong><br>
+  Click a Claude Code or Codex session to return to its terminal or editor.
+</p>
 
-![expanded](docs/screens/3-expanded.png)
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#how-it-works">How it works</a>
+</p>
+
+<p align="center">
+  <a href="docs/screens/3-expanded.png"><img src="docs/screens/3-expanded.png" width="620" alt="Bellhop’s expanded notch showing an agent question above sessions grouped by status"></a>
+</p>
 
 ## Quick start
 
@@ -198,7 +210,8 @@ page of its own.
   turning one off asks first, in the page, and says what stops working. A line under the name says
   whether the hooks are whole, need repair or failed, with a Repair button when they do. A
   connected agent shows **Awaiting first event** until Bellhop gets a live event from it, then
-  **Receiving events**.
+  **Receiving events**. A second group, **Allow and Deny in Bellhop**, has one switch for each of
+  them (see [Allow and Deny in the notch](#allow-and-deny-in-the-notch)).
 - **Smart Titles** (off until you turn it on) has a model write session titles and one-line summaries
   of long questions and of an agent's last message, with your own Claude API key or a program you
   choose. It sends only prompts, questions and last messages, never tool output or files, and
@@ -284,6 +297,68 @@ paths and session IDs on the Mac. An anonymous ntfy topic is accessible to anyon
 its name, so keep the topic and QR codes private. Phone alerts work independently of sound
 settings.
 
+### Allow and Deny in the notch
+
+Off by default, and never on until you turn it on. For an agent whose switch is on, its
+permission requests show in the island with the whole request, and you answer them there instead
+of in the terminal. Claude Code and Codex only; shell commands are included (they are never sent to
+the phone, but you are at the Mac).
+
+**Turn it on.** Open **Settings → Hooks**. The group **Allow and Deny in Bellhop** has a switch
+for each agent, and it needs that agent's hooks to be on first. Click the switch, then **Turn On**
+in the question that opens (**Cancel** or a second click closes it and changes nothing). Only a click
+or a VoiceOver press confirms **Turn On**; Return and Space on the switch open and close the question
+and never turn it on. Turning an agent's hooks off turns its switch off too, so putting the hooks back
+asks again. Bellhop
+adds one extra hook to that agent's settings. It applies to sessions started from now on, so
+restart the ones already open. Turning it off takes effect at once. The hook is removed a
+moment later, unless phone approval for that agent still needs it.
+
+**Answer.** The request shows its tool, folder and the whole command or change, up to 20 rows;
+a character that would draw blank, wide, right to left or outside the box shows as a small
+chip with its code. The buttons are dimmed for the first second.
+
+- Click **Allow** or **Deny**.
+- Or, with the card highlighted (move to it with **↓** or **Tab**), press **Command-Return** to
+  allow or **Command-D** to deny. The keys work only after you have used the island since that
+  request appeared: moved the pointer onto it, clicked, or pressed an arrow key or Tab. Opening
+  the island with the hot key and pressing Command-Return at once does nothing, and neither does
+  the key while a session row or a notice is highlighted.
+- VoiceOver users press the buttons, which are named for their request.
+- **Answer in Terminal** hands the request back to the agent's own prompt and jumps to it. So does
+  clicking that session's row, pressing its digit, or Control-Option-J: any way into the session's
+  terminal returns the request to the agent's own prompt, with no answer.
+
+Plain **Return**, **Space**, the digits, hovering, a peek, a double click and a held key never
+answer. A hover or a peek shows **Click to answer** and nothing else; one click takes the card.
+**Esc** closes the island and answers nothing. When several sessions ask at once, one card shows
+and the others wait as small stubs; a stub only opens its card.
+
+**What is never done for you.** Bellhop does not answer on a timer, a rule, a default or a
+remembered choice, and it does not answer by doing nothing. It only ever sends a plain allow or a
+plain deny: never an edited request, a saved "always allow" rule or an interrupt. A request that
+could not be shown whole (very long, or too many rows) can only be denied or handed back. Any
+other end gives no answer, and the agent asks in its own terminal as it would without Bellhop: the
+request timing out, the session moving on, you answering in the terminal, you switching it off or
+quitting Bellhop.
+
+**Codex.** While a request waits here, Codex hides its own prompt for up to 2 minutes. Click
+**Answer in Terminal** to bring it back at once; after 2 minutes, or if Bellhop quits, it comes back
+on its own with no answer. A request that is too long to read in that time (with VoiceOver, say)
+returns the same way.
+
+**Limits.**
+
+- If you allow a long-running Claude Code command in the terminal while its card is still up, the
+  card stays until the command ends or 300 seconds pass, because Claude Code sends nothing in
+  between. A click then sends an answer Claude Code ignores, and a Deny does not stop the command
+  that is already running. **Answer in Terminal** removes the card without an answer.
+- Codex only runs a hook it trusts. Until it does, the row reads "Codex hasn't trusted the hook
+  yet" with a **Repair** button, which runs the change again; nothing waits in the island meanwhile.
+- A session that started before you turned the switch on, or whose hook entry you removed by hand,
+  shows no card even though the switch reads On. The terminal still asks, so nothing is lost.
+  Turning the switch off and on again puts the hook back.
+
 ### Sounds
 
 Sounds is the first row of the menu. A grid sets the
@@ -339,7 +414,9 @@ needed). Use **↑** and **↓** to move through the list. The island scrolls to
 row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
 **1** to **9** jump straight to the corresponding live session. Numbers appear beside the
 first nine sessions when the list has keyboard focus. An island opened by hover never takes
-the keyboard. **Esc** closes the list.
+the keyboard. **Esc** closes the list. With a permission request showing, **Command-Return**
+allows it and **Command-D** denies it only under the conditions in
+[Allow and Deny in the notch](#allow-and-deny-in-the-notch); **Return** never does.
 
 **Control-Option-J** jumps directly to the first live session waiting for your input.
 Press it again to cycle through waiting sessions in list order, including when the island is

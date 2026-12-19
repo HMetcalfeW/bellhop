@@ -29,8 +29,8 @@ jumps to the session's terminal.
         |                               +--> Jumper: osascript, `open`, wezterm / kitty / tmux CLIs
         |                                    -> the session's terminal tab
         |
-        +-- decide.sock <-- `bellhop-hook await` (phone approval, opt-in)
-        |       |
+        +-- decide.sock <-- `bellhop-hook await` / `codex-await` (Allow and Deny in the island,
+        |       |           and phone approval; each opt-in, nothing listens while both are off)
         |       +--> ntfy server (HTTPS) <--> phone page (docs/remote), end-to-end encrypted
         |
    bellhop-hook agy-install / agy-status  (edits ~/.gemini/config/hooks.json only)
@@ -75,7 +75,7 @@ is open.
 | Packaging | `scripts/assemble-app.sh` copies the `Bellhop` and `bellhop-hook` executables, `Resources/Info.plist` and `Resources/AppIcon.icns` into `Bellhop.app`. A release is a universal binary (`arm64` and `x86_64`, `lipo`) in a zip named `Bellhop-<version>-<build>.zip` | `scripts/assemble-app.sh`, `scripts/release.sh` |
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
-| CI | GitHub Actions, workflow "macOS tests", job "Swift and hook tests" on the `macos-26` runner: `scripts/test.sh`, then a release build that fails on any `warning:`. A `changes` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips that job for a docs-only PR, and every push to `main` and the nightly run always run it. The job restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. It runs on every PR that changes more than docs but is advisory: the merge gate is the `local-gate` commit status that `scripts/gate.sh --post-status` posts for the commit it tested. The release workflow has a tag-check job on `ubuntu-latest` and a "Sign, notarize and publish" job on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/release.yml`, `scripts/gate.sh`, `scripts/ci-changes.sh` |
+| CI | GitHub Actions runs "Swift and hook tests" and "Static checks" on every PR to `main`. The `macos-26` job runs `scripts/test.sh` and a zero-warning release build, and restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. Both jobs become required at the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover). A `Which checks apply` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips `Swift and hook tests` for a docs-only PR by design; every push to `main` and the nightly run always run it. The macOS job also runs nightly on `main`; that scheduled run has a Linux report job that opens, updates and closes one GitHub issue for the ongoing failure. The release workflow checks the tag on `ubuntu-latest` and signs, notarizes and publishes on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/lint.yml`, `.github/workflows/release.yml`, `scripts/ci-changes.sh` |
 | Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
@@ -152,7 +152,7 @@ requests (uses GitHub CLI)** turns it off.
 | ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
-| GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` (a maintainer's merge gate, not the app) sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. Bellhop reads no token. The gate script posts only when run with `--post-status`, and reads no token either: `gh` holds the login |
+| GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
 
 The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
 `RelayConfig.defaultPageURL`; its source is `docs/remote/`).
@@ -195,7 +195,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
 | `Resources/` | `Info.plist`, `AppIcon.icns`, `Release.entitlements`; `ThirdPartyLicenses/` arrives with the first third-party package |
 | `docs/` | `screens/` (committed renders), `remote/` (the phone page and `PROTOCOL.md`, its wire protocol), `releasing.md`, `TODO.md` |
-| `.github/workflows/` | `macos-tests.yml` and `release.yml` |
+| `.github/workflows/` | `macos-tests.yml`, `lint.yml` and `release.yml` |
 | `.agents/skills/` | Repo skills for coding agents; `.claude/skills/` links to them |
 
 `Package.swift` has four targets: the `BellhopSupport` library, the `Bellhop` and `bellhop-hook`
@@ -210,7 +210,9 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 - `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
   tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` runs
   `swift test`, the hook build and every script stage in it.
-- `scripts/gate.sh`: the merge gate. A fresh zero-warning release build, the full tests, a snapshot render. With `--post-status` it also posts the `local-gate` commit status for the clean HEAD it tested, through the maintainer's `gh` login; `main` requires that status.
+- `scripts/gate.sh` runs a fresh zero-warning release build, the full tests and a snapshot render
+  locally. `--post-status` posts `local-gate` on the exact clean HEAD it tested for use when live
+  branch protection requires that status.
 - `scripts/build.sh`: builds `Bellhop.app` and, with `install`, installs it to `~/Applications`.
 - `scripts/release.sh`: builds the universal app, signs, notarizes, staples and zips it. Owner only.
 - `.github/workflows/release.yml`: on a `vX.Y.Z` tag, checks the tag, then runs `scripts/release.sh`,

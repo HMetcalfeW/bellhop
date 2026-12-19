@@ -28,6 +28,7 @@ private let notch = CGSize(width: 200, height: 37)
 private final class EffectLog {
     var list: [SettingsEffect] = []
     var hookRuns: [SettingsEffect] { list.filter { if case .runHook = $0 { true } else { false } } }
+    var approvalChanges: [SettingsEffect] { list.filter { if case .setLocalApproval = $0 { true } else { false } } }
 }
 
 private final class SilentPlayer: SoundPreviewing {
@@ -147,9 +148,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             #expect(SettingsLayout.height(for: route) == 488)
         }
-        for route in [SettingsRoute.phone, .hooks, .waitingShortcut, .about] {
+        for route in [SettingsRoute.phone, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
         }
+        #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2]),
+                "Hooks holds the Allow and Deny group under its rows")
         #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General holds the Usage group too")
     }
 
@@ -309,6 +312,241 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         // The relay's approve-install and approve-uninstall come later, as their own page.
         let names = [HookCommand.installing, .removing].map(\.statusText) + SystemRows.rootRows(.healthy).map(\.title)
         #expect(!names.contains { $0.localizedCaseInsensitiveContains("approv") })
+    }
+}
+
+// MARK: - Allow and Deny in Bellhop
+
+@Suite struct LocalApprovalSettingsSwitchTests {
+    private func hooksPage(_ state: SystemSettingsState = .healthy) -> (SettingsModel, EffectLog) {
+        let log = EffectLog()
+        let model = opened(log, state)
+        model.perform(.openPage(.hooks))
+        return (model, log)
+    }
+
+    @Test func theGroupStartsOffForBothAgentsAndSavesNothing() {
+        let (model, log) = hooksPage()
+        for agent in LocalApprovalSetting.agents {
+            let row = SystemRows.approvalRow(agent: agent, model.systemState)
+            #expect(row.status == "Off" && !row.switchOn, "\(agent)")
+        }
+        #expect(log.approvalChanges.isEmpty)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func aSwitchThatIsOffAsksFirstAndSavesNothingUntilTurnOn(agent: HookAgent) {
+        let (model, log) = hooksPage()
+        model.perform(.toggleApproval(agent))
+        #expect(model.confirmingApprovalOn == agent)
+        #expect(log.approvalChanges.isEmpty, "asking changes nothing")
+        #expect(!model.systemState.localApproval.on.contains(agent))
+        model.perform(.confirmApprovalOn(agent))
+        #expect(log.approvalChanges == [.setLocalApproval(agent, true)])
+        #expect(model.confirmingApprovalOn == nil)
+        let row = SystemRows.approvalRow(agent: agent, model.systemState)
+        #expect(row.status == "Turning on…" && row.switchOn && !row.switchEnabled, "the row waits for the entry")
+    }
+
+    @Test func turnOnNeedsTheQuestionToBeOpenForThatAgent() {
+        let (model, log) = hooksPage()
+        model.perform(.confirmApprovalOn(.claude))
+        model.perform(.toggleApproval(.codex))
+        model.perform(.confirmApprovalOn(.claude))
+        #expect(log.approvalChanges.isEmpty, "a Turn On with no question for its agent saves nothing")
+    }
+
+    @Test func cancelASecondClickMovingTheHighlightLeftAndBackEachCloseItWithNothingSaved() {
+        let (model, log) = hooksPage()
+        let closers: [(String, () -> Void)] = [
+            ("Cancel", { model.perform(.cancelApprovalOn) }),
+            ("a second click", { model.perform(.toggleApproval(.claude)) }),
+            ("the highlight moving", { model.highlight(.toggleApproval(.codex)) }),
+            ("Left or Esc", { _ = model.keyBack() }),
+            ("Back", { model.perform(.back) }),
+        ]
+        for (name, close) in closers {
+            if model.route != .hooks { model.perform(.openPage(.hooks)) }
+            if model.confirmingApprovalOn == nil { model.perform(.toggleApproval(.claude)) }
+            #expect(model.confirmingApprovalOn == .claude, Comment(rawValue: name))
+            close()
+            #expect(model.confirmingApprovalOn == nil, Comment(rawValue: name))
+        }
+        #expect(log.approvalChanges.isEmpty)
+        #expect(model.systemState.localApproval.on.isEmpty)
+    }
+
+    @Test func aSwitchThatIsOnTurnsOffAtOnceWithoutAQuestion() {
+        let (model, log) = hooksPage(.approval(on: [.claude, .codex]))
+        model.perform(.toggleApproval(.claude))
+        #expect(model.confirmingApprovalOn == nil)
+        #expect(log.approvalChanges == [.setLocalApproval(.claude, false)])
+        #expect(!model.systemState.localApproval.on.contains(.claude), "the island stops offering with the click")
+        #expect(model.systemState.localApproval.on.contains(.codex))
+    }
+
+    @Test func offWhileAHooksCommandRunsIsSavedAtOnceAndTheRowShowsNoChangeOfItsOwn() {
+        var state = SystemSettingsState.approval(on: [.claude, .codex])
+        state.running[.claude] = .removing
+        let (model, log) = hooksPage(state)
+        #expect(model.keyRows.contains(.toggleApproval(.claude)), "an on switch is still a key row")
+        model.perform(.toggleApproval(.claude))
+        #expect(log.approvalChanges == [.setLocalApproval(.claude, false)])
+        #expect(!model.systemState.localApproval.on.contains(.claude), "the island stops offering with the click")
+        #expect(model.systemState.localApproval.running.isEmpty, "no change of the entry is running")
+        let row = SystemRows.approvalRow(agent: .claude, model.systemState)
+        #expect(row.status == "Waiting for Claude Code hooks…" && !row.switchOn && !row.switchEnabled)
+    }
+
+    @Test func onWhileAHooksCommandRunsStillSavesNothing() {
+        var state = SystemSettingsState.approval()
+        state.running[.claude] = .removing
+        let (model, log) = hooksPage(state)
+        model.perform(.toggleApproval(.claude))
+        model.perform(.confirmApprovalOn(.claude))
+        model.perform(.repairApproval(.claude))
+        #expect(model.confirmingApprovalOn == nil && log.approvalChanges.isEmpty)
+        #expect(!model.keyRows.contains(.toggleApproval(.claude)))
+    }
+
+    @Test func oneQuestionIsOpenAtATimeAcrossBothGroups() {
+        let (model, _) = hooksPage()
+        model.perform(.toggleHook(.claude))
+        #expect(model.confirmingHookOff == .claude)
+        model.perform(.toggleApproval(.codex))
+        #expect(model.confirmingHookOff == nil && model.confirmingApprovalOn == .codex)
+        model.perform(.toggleHook(.codex))
+        #expect(model.confirmingApprovalOn == nil && model.confirmingHookOff == .codex)
+    }
+
+    @Test func aKeyWithTheQuestionOpenNeverConfirmsTurnOn() {
+        let (model, log) = hooksPage()
+        #expect(model.activation(of: .toggleApproval(.claude)) == .toggleApproval(.claude))
+        model.perform(.toggleApproval(.claude))
+        for action in [model.activation(of: .toggleApproval(.claude)), model.spaceAction(of: .toggleApproval(.claude))] {
+            #expect(action == .toggleApproval(.claude), "a key is the row's own action, which closes the question")
+            #expect(action != .confirmApprovalOn(.claude))
+        }
+        model.perform(.confirmApprovalOn(.claude))
+        #expect(log.approvalChanges == [.setLocalApproval(.claude, true)], "a click or an accessibility press still confirms")
+    }
+
+    @Test func withTheAgentsHooksOffTheSwitchIsNotATargetAndNotAKeyRow() {
+        let (model, log) = hooksPage(.nothingInstalled)
+        model.perform(.toggleApproval(.claude))
+        model.perform(.toggleApproval(.codex))
+        #expect(model.confirmingApprovalOn == nil && log.approvalChanges.isEmpty)
+        #expect(!model.keyRows.contains(.toggleApproval(.claude)) && !model.keyRows.contains(.toggleApproval(.codex)))
+        model.updateSystem { $0.claude = .installed(count: 13, total: 13) }
+        #expect(model.keyRows.contains(.toggleApproval(.claude)) && !model.keyRows.contains(.toggleApproval(.codex)),
+                "only the agent whose hooks are on")
+    }
+
+    @Test func aRunningChangeIsNotATargetAndAChangeCannotStartTwice() {
+        let (model, log) = hooksPage(.approval(on: [.claude], running: [.claude]))
+        model.perform(.toggleApproval(.claude))
+        model.perform(.repairApproval(.claude))
+        #expect(log.approvalChanges.isEmpty)
+        #expect(!model.keyRows.contains(.toggleApproval(.claude)))
+    }
+
+    @Test func repairIsOfferedOnlyForCodexThatHasNotTrustedTheHookAndRunsTheChangeAgain() {
+        let (model, log) = hooksPage(.approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex]))
+        model.perform(.repairApproval(.claude))
+        #expect(log.approvalChanges.isEmpty, "Claude has nothing to repair")
+        model.perform(.repairApproval(.codex))
+        #expect(log.approvalChanges == [.setLocalApproval(.codex, true)], "the entry is installed again, still on")
+        let row = SystemRows.approvalRow(agent: .codex, model.systemState)
+        #expect(row.status == "Turning on…" && !row.offersRepair, "the old answer is cleared while it runs")
+        model.perform(.repairApproval(.codex))
+        #expect(log.approvalChanges.count == 1, "not while it runs")
+    }
+
+    // MARK: Hooks and approval changes never run on one agent's file together
+
+    @Test(arguments: [true, false])
+    func whileAnApprovalChangeRunsTheHookRowIsNotATargetNorAKeyRowAndNothingStarts(running: Bool) {
+        let state = SystemSettingsState.approval(running: running ? [.claude] : [], syncing: running ? [] : [.claude])
+        let (model, log) = hooksPage(state)
+        model.perform(.toggleHook(.claude))
+        model.perform(.repairHook(.claude))
+        #expect(log.hookRuns.isEmpty && model.confirmingHookOff == nil, "a click on the dimmed row does nothing")
+        #expect(!model.keyRows.contains(.toggleHook(.claude)) && model.keyRows.contains(.toggleHook(.codex)))
+        model.perform(.toggleHook(.codex))
+        #expect(model.confirmingHookOff == .codex, "the other agent is not held")
+    }
+
+    @Test func aHooksQuestionOpenBeforeAnApprovalChangeStartedCannotStartTheRemoval() {
+        let (model, log) = hooksPage()
+        model.perform(.toggleHook(.claude))
+        #expect(model.confirmingHookOff == .claude)
+        model.updateSystem { $0.localApproval.syncing = [.claude] }
+        model.perform(.confirmHookOff(.claude))
+        #expect(log.hookRuns.isEmpty, "Turn Off is refused while the approval change rewrites the file")
+        #expect(model.systemState.running[.claude] == nil)
+    }
+
+    @Test(arguments: [HookCommand.installing, .removing])
+    func whileAHooksCommandRunsAnOffApprovalSwitchIsNotATargetNorAKeyRowAndNothingStarts(command: HookCommand) {
+        var state = SystemSettingsState.approval()
+        state.running[.claude] = command
+        let (model, log) = hooksPage(state)
+        model.perform(.toggleApproval(.claude))
+        model.perform(.repairApproval(.claude))
+        #expect(log.approvalChanges.isEmpty && model.confirmingApprovalOn == nil)
+        #expect(model.systemState.localApproval.on.isEmpty, "the saved switch did not move")
+        #expect(!model.keyRows.contains(.toggleApproval(.claude)) && model.keyRows.contains(.toggleApproval(.codex)))
+    }
+
+    @Test func anApprovalQuestionOpenBeforeAHooksCommandStartedCannotTurnOn() {
+        let (model, log) = hooksPage()
+        model.perform(.toggleApproval(.claude))
+        #expect(model.confirmingApprovalOn == .claude)
+        model.updateSystem { $0.running[.claude] = .removing }
+        model.perform(.confirmApprovalOn(.claude))
+        #expect(log.approvalChanges.isEmpty, "Turn On is refused while the hooks command rewrites the file")
+        #expect(!model.systemState.localApproval.on.contains(.claude))
+    }
+
+    @Test func theActionsDoNothingOffThePage() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.toggleApproval(.claude))
+        model.perform(.confirmApprovalOn(.claude))
+        model.perform(.repairApproval(.codex))
+        #expect(log.approvalChanges.isEmpty && model.confirmingApprovalOn == nil)
+    }
+
+    @Test func antigravityHasNoSwitch() {
+        let (model, log) = hooksPage(.allInstalled)
+        model.perform(.toggleApproval(.agy))
+        #expect(model.confirmingApprovalOn == nil && log.approvalChanges.isEmpty)
+    }
+
+    @Test func thePageGrowsWithTheQuestionAndTheFootersAndShrinksBack() {
+        let (model, _) = hooksPage()
+        let off = model.pageHeight
+        model.perform(.toggleApproval(.claude))
+        #expect(model.pageHeight == off + SettingsLayout.approvalQuestion && !model.shrinking)
+        model.perform(.cancelApprovalOn)
+        #expect(model.pageHeight == off && model.shrinking, "closing the question shrinks the island")
+        model.perform(.toggleHook(.claude))
+        #expect(model.pageHeight == off + SettingsLayout.hookQuestion)
+        model.perform(.cancelHookOff)
+        model.updateSystem { $0.localApproval.on = [.claude, .codex] }
+        #expect(model.pageHeight == SettingsLayout.hooks(question: 0, footerLines: [2, 1, 2]))
+        #expect(model.pageHeight > off && model.pageHeight <= SettingsLayout.full)
+    }
+
+    @Test func everyApprovalActionIsAClickTargetNotAListRowAndOnlyTheSwitchIsAKeyRow() {
+        for action in [SettingsAction.toggleApproval(.claude), .confirmApprovalOn(.claude), .cancelApprovalOn,
+                       .repairApproval(.codex)] {
+            #expect(!action.inList, "\(action)")
+        }
+        #expect(SettingsAction.toggleApproval(.claude).isRow)
+        for action in [SettingsAction.confirmApprovalOn(.claude), .cancelApprovalOn, .repairApproval(.codex)] {
+            #expect(!action.isRow, "\(action)")
+        }
     }
 }
 
@@ -503,7 +741,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
                                   .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
-        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy)], "no Repair, no Back")
+        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
+                                  .toggleApproval(.claude), .toggleApproval(.codex)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
@@ -540,7 +779,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.editSlot(slot))
         for action in model.keyRows { #expect(action.isRow, "\(action)") }
         let notRows: [SettingsAction] = [.back, .open, .tab(.search), .repairHook(.codex), .cancelHookOff,
-                                         .confirmHookOff(.claude), .playDraft, .saveDraft, .openStore("x"),
+                                         .confirmHookOff(.claude), .repairApproval(.codex), .cancelApprovalOn,
+                                         .confirmApprovalOn(.claude), .playDraft, .saveDraft, .openStore("x"),
                                          .deleteClip("c"), .clipTone("t"), .playSlot(slot), .libraryAction("a")]
         for action in notRows { #expect(!action.isRow, "\(action)") }
     }
@@ -878,6 +1118,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 runs.value.append(command)
                 completions.value.append(completion)
             }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = GeneralControls(
                 loginEnabled: { prefs.login }, setLogin: { on in
                     if prefs.loginFails { throw URLError(.cancelled) }
@@ -1320,6 +1562,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 closes.works.append(work)
             }
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = GeneralControls(
                 loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
                 keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in },
@@ -1596,7 +1840,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
     }
 
-    @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate])
+    @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
+                      .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude, .hooksApprovalRunning])
     func hooksPagesWithNothingWrongHaveNoHueAndShowGlyphTiles(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let ear = ear
@@ -1605,6 +1850,25 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
         #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "\(state): a glyph tile on fillTile")
+    }
+
+    @Test func aFailedApprovalSwitchHasOnlyItsRedDotAsHue() async throws {
+        let px = try shot(.hooksApprovalFailed)
+        let found = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+        }
+        let xs = found.map(\.x), ys = found.map(\.y)
+        #expect(!found.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one dot")
+    }
+
+    @Test func everyApprovalStateIsTallerThanTheOffPageOnlyByWhatItAdds() {
+        let off = SettingsModel.demo(.hooks).pageHeight
+        #expect(SettingsModel.demo(.hooksApprovalAsking).pageHeight == off + SettingsLayout.approvalQuestion)
+        #expect(SettingsModel.demo(.hooksApprovalClaude).pageHeight > off, "the applies line")
+        #expect(SettingsModel.demo(.hooksApprovalOn).pageHeight > SettingsModel.demo(.hooksApprovalClaude).pageHeight,
+                "Codex adds its own line")
+        #expect(SettingsModel.demo(.hooksApprovalFailed).pageHeight == off, "the switch went back off")
+        #expect(SettingsModel.demo(.hooksConfirm).pageHeight == off + SettingsLayout.hookQuestion)
     }
 
     @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
@@ -1763,6 +2027,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.soundStore = store
         c.soundLibrary = library
         c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         c.wireSettings()
@@ -1791,6 +2057,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         c.ui.settingsOpen = true

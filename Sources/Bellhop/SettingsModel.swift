@@ -52,6 +52,7 @@ enum SettingsEffect: Equatable {
     case holdChanged         // text focus, a drag or the file chooser started or ended
     case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
+    case setLocalApproval(HookAgent, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
@@ -174,6 +175,20 @@ struct ClipDraft: Equatable {
 
 // MARK: - The model
 
+enum ClipDeletionFailure: Equatable {
+    case settingsChanged, saveFailed, removeFailed, restoreFailed
+
+    var isRetry: Bool { self != .settingsChanged }
+
+    var message: String {
+        switch self {
+        case .settingsChanged: "Sound settings changed. Review the assignments before deleting."
+        case .saveFailed: "Couldn’t save the updated sound settings. The clip and its assignments are still saved."
+        case .removeFailed, .restoreFailed: "Couldn’t delete Bellhop’s copy. The clip and its assignments are still saved."
+        }
+    }
+}
+
 @Observable
 final class SettingsModel {
     // Route and picker
@@ -192,11 +207,14 @@ final class SettingsModel {
     private(set) var libraryStates: [String: LibraryState] = [:]
     private(set) var search = SearchState()
     private(set) var draft: ClipDraft?
+    private(set) var clipDeletion: SavedClipDeletion?
+    private(set) var clipDeletionFailure: ClipDeletionFailure?
     private(set) var volumeDraft: Double?           // the volume while its strip is being dragged
 
     // The menu
     private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
     private(set) var confirmingHookOff: HookAgent?   // the Hooks page's open "Turn off ...?" line
+    private(set) var confirmingApprovalOn: HookAgent? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
     private(set) var shrinking = false               // the last page change made the island shorter
@@ -271,7 +289,12 @@ final class SettingsModel {
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
     var pageHeight: CGFloat {
-        SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
+        if route == .hooks {
+            let question = confirmingApprovalOn != nil ? SettingsLayout.approvalQuestion
+                : confirmingHookOff != nil ? SettingsLayout.hookQuestion : 0
+            return SettingsLayout.hooks(question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines))
+        }
+        return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
             + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .general ? usageGroupExtraHeight : 0)
@@ -329,6 +352,11 @@ final class SettingsModel {
         store.settings.clips.filter { SettingsRows.matches($0.name + " " + SettingsRows.sourceDetail($0.origin), query) }
     }
 
+    func canResetSavedClip(in slot: SoundSlot) -> Bool {
+        if case .clip = store.settings.choice(bucket: slot.bucket, moment: slot.moment) { return true }
+        return false
+    }
+
     /// The "None" and "Default (...)" rows are hidden while the field filters.
     var showsFixedRows: Bool { query.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -369,6 +397,14 @@ final class SettingsModel {
     // MARK: Actions
 
     func perform(_ a: SettingsAction) {
+        if let deletion = clipDeletion {
+            switch a {
+            case .back, .cancelClipDeletion: dismissClipDeletion()
+            case .confirmClipDeletion(let id) where id == deletion.clip.id: confirmClipDeletion(deletion)
+            default: break
+            }
+            return
+        }
         switch a {
         case .open, .openHooks, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
         case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
@@ -376,17 +412,22 @@ final class SettingsModel {
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
+        case .cancelClipDeletion, .confirmClipDeletion: break
         case .phone(let action):
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
         case .agents(let action): performAgents(action)
         case .smart(let action): performSmart(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
+            // The Hooks page changes height as its questions and footers come and go.
+            let before = pageHeight
             menu(a)
+            if route == .hooks, pageHeight != before { shrinking = pageHeight < before }
         }
     }
 
@@ -434,8 +475,13 @@ final class SettingsModel {
         case .playSlot(let slot):
             player.preview(audible(slot), as: slot.moment)
         case .resetSlot(let slot):
-            store.update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
-            player.preview(audible(slot), as: slot.moment)
+            guard route == .picker(slot) else { return }
+            do {
+                try store.resetSlot(slot)
+                player.preview(audible(slot), as: slot.moment)
+            } catch {
+                notice = SettingsStatus(text: "Couldn’t read the saved sound settings. Try again.", isError: true)
+            }
         case .tab(let t):
             guard case .picker = route, t != tab else { return }
             tab = t
@@ -462,13 +508,45 @@ final class SettingsModel {
             changeHolds { choosingFile = true }
             effect(.chooseFile)
         case .deleteClip(let id):
-            guard let meta = store.settings.clips.first(where: { $0.id == id }) else { return }
-            if SettingsRows.isPlainFileName(meta.file) {
-                try? FileManager.default.removeItem(at: store.clipsDir.appendingPathComponent(meta.file))
-            }
-            store.update { $0.removeClip(id) }
+            guard isShown, case .picker = route, tab == .files, !choosingFile,
+                  let deletion = store.settings.clipDeletion(id) else { return }
+            clipDeletion = deletion
+            notice = nil
+            opToken &+= 1
+            player.stopPreview()
+            setTextFocused(false)
+            highlight(.cancelClipDeletion)
         default: break
         }
+    }
+
+    private func confirmClipDeletion(_ deletion: SavedClipDeletion) {
+        do {
+            try store.deleteClip(deletion)
+            dismissClipDeletion()
+        } catch SavedClipDeletionError.changed {
+            if let current = store.settings.clipDeletion(deletion.clip.id), current.clip == deletion.clip {
+                clipDeletion = current
+                clipDeletionFailure = .settingsChanged
+            } else {
+                dismissClipDeletion()
+                notice = SettingsStatus(text: "The saved clip changed. Review it before deleting.", isError: true)
+            }
+        } catch SavedClipDeletionError.saveFailed {
+            clipDeletionFailure = .saveFailed
+        } catch SavedClipDeletionError.restoreFailed {
+            clipDeletionFailure = .restoreFailed
+        } catch {
+            clipDeletionFailure = .removeFailed
+        }
+        if clipDeletion != nil { highlight(.cancelClipDeletion) }
+    }
+
+    private func dismissClipDeletion() {
+        clipDeletion = nil
+        clipDeletionFailure = nil
+        reveal = nil
+        keyFocus = nil
     }
 
     private func browse(_ a: SettingsAction) {
@@ -535,23 +613,26 @@ final class SettingsModel {
         player.stopPreview()
         smart.commitDrafts()
         smart.discardDrafts()
+        if smart.commandChooserToken != nil { opToken &+= 1 }
         textFocused = false
         dragging = false
         volumeDraft = nil
         confirmingHookOff = nil
+        confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
         _ = agents.closeQuestion()
-        reveal = nil
-        keyFocus = nil
+        dismissClipDeletion()
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
         isShown = false
     }
 
-    /// The command chooser came back, with its choice already handed to the service, or a cancel.
-    func commandChosen() {
-        guard choosingFile else { return }
+    private func commandChosen(_ url: URL?, token: Int) {
+        guard smart.commandChooserToken == token else { return }
+        smart.commandChooserToken = nil
         changeHolds { choosingFile = false }
+        guard opToken == token, isShown, route == .smart, let url else { return }
+        smart.controls.setCommand(url)
     }
 
     /// The file chooser came back. Nil is a cancel: nothing else changes.
@@ -642,6 +723,7 @@ final class SettingsModel {
         query = ""
         notice = nil
         confirmingHookOff = nil
+        confirmingApprovalOn = nil
         reveal = nil
         keyFocus = nil
         player.stopPreview()
@@ -720,11 +802,22 @@ extension SettingsModel {
             confirmingHookOff = nil
             startHook(agent, .removing)
         case .cancelHookOff: confirmingHookOff = nil
+        case .toggleApproval(let agent): toggleApproval(agent)
+        case .confirmApprovalOn(let agent):
+            guard route == .hooks, confirmingApprovalOn == agent, approvalRow(agent).switchEnabled else { return }
+            confirmingApprovalOn = nil
+            startApproval(agent, on: true)
+        case .cancelApprovalOn: confirmingApprovalOn = nil
+        case .repairApproval(let agent):
+            guard route == .hooks, approvalRow(agent).offersRepair else { return }
+            confirmingApprovalOn = nil
+            startApproval(agent, on: true)
         case .repairHook(let agent):
             // The same install runs for Repair and for Update; both are this action.
             let row = SystemRows.hookRow(agent: agent, systemState)
             guard route == .hooks, row.offersRepair || row.offersUpdate else { return }
             confirmingHookOff = nil
+            confirmingApprovalOn = nil
             startHook(agent, .installing)
         case .toggleLogin:
             guard route == .general else { return }
@@ -843,6 +936,7 @@ extension SettingsModel {
     private func toggleHook(_ agent: HookAgent) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, row.switchEnabled else { return }
+        confirmingApprovalOn = nil
         if row.switchOn {
             confirmingHookOff = confirmingHookOff == agent ? nil : agent
         } else {
@@ -850,8 +944,38 @@ extension SettingsModel {
         }
     }
 
+    private func approvalRow(_ agent: HookAgent) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
+
+    /// A click on an Allow and Deny switch. Off asks first, because on changes the user's config and
+    /// lets a click run a command; on needs no question, since turning it off only removes that. A
+    /// switch that is dimmed (hooks off, or a change running) is not a target.
+    private func toggleApproval(_ agent: HookAgent) {
+        let row = approvalRow(agent)
+        guard route == .hooks, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
+        confirmingHookOff = nil
+        if row.switchOn {
+            confirmingApprovalOn = nil
+            startApproval(agent, on: false)
+        } else {
+            confirmingApprovalOn = confirmingApprovalOn == agent ? nil : agent
+        }
+    }
+
+    /// The switch is saved at once, so the island stops or starts offering with the click; the
+    /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
+    /// while a hooks command runs is only saved: the row shows no change of its own, because the
+    /// entry is brought in line when that command ends.
+    private func startApproval(_ agent: HookAgent, on: Bool) {
+        guard !system.localApproval.busy(agent) else { return }
+        if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
+        if on || system.command(for: agent) == nil { system.localApproval.running.insert(agent) }
+        system.localApproval.failed.remove(agent)
+        system.localApproval.untrusted.remove(agent)
+        effect(.setLocalApproval(agent, on))
+    }
+
     private func startHook(_ agent: HookAgent, _ command: HookCommand) {
-        guard system.running[agent] == nil else { return }
+        guard system.running[agent] == nil, !system.localApproval.busy(agent) else { return }
         system.running[agent] = command
         effect(.runHook(agent, command))
     }
@@ -868,7 +992,9 @@ extension SettingsModel {
             [.toggleEnabled] + SoundAgent.buckets.flatMap { bucket in
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
             }
-        case .hooks: HookAgent.allCases.map { .toggleHook($0) }
+        case .hooks:
+            HookAgent.allCases.filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
+                + LocalApprovalSetting.agents.filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
@@ -899,18 +1025,17 @@ extension SettingsModel {
         return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
     }
 
-    /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
     private var smartKeyRows: [SettingsAction] {
         let state = smart.state
-        var rows = SmartProvider.allCases.filter(state.canSelect).map { SettingsAction.smart(.select($0)) }
-        if state.provider == .claudeAPI { rows.append(.smart(.openModel)) }
+        var rows: [SettingsAction] = SmartCopy.providerRows(state).flatMap {
+            [$0.setup, $0.activation].compactMap { $0.map { .smart($0.action) } }
+        }
+        if state.provider == .claudeAPI, state.isReady { rows.append(.smart(.openModel)) }
         if SmartCopy.sendTestRow(state).enabled { rows.append(.smart(.sendTest)) }
         rows.append(.smart(.openSent))
         return rows
     }
 
-    /// What a key does on the Smart Titles pages. The trailing buttons are reached by pointer and by
-    /// accessibility actions, as on the Phone page.
     private func performSmart(_ action: SmartAction) {
         guard isShown else { return }
         let state = smart.state
@@ -919,20 +1044,23 @@ extension SettingsModel {
             guard route == .smart, state.canSelect(provider) else { return }
             smart.controls.select(provider)
         case .pasteKey:
-            guard route == .smart else { return }
+            guard route == .smart, !state.hasKey else { return }
             smart.controls.pasteKey()
         case .removeKey:
             guard route == .smart, state.hasKey else { return }
             smart.controls.removeKey()
         case .chooseCommand:
             guard route == .smart, !choosingFile else { return }
+            opToken &+= 1
+            let token = opToken
+            smart.commandChooserToken = token
             changeHolds { choosingFile = true }
-            smart.controls.chooseCommand()
+            smart.controls.chooseCommand { [weak self] url in self?.commandChosen(url, token: token) }
         case .sendTest:
             guard route == .smart, SmartCopy.sendTestRow(state).enabled else { return }
             smart.controls.sendTest()
         case .openModel:
-            guard route == .smart, state.provider == .claudeAPI else { return }
+            guard route == .smart, state.provider == .claudeAPI, state.isReady else { return }
             go(.smartModel)
         case .openSent:
             guard route == .smart else { return }
@@ -944,12 +1072,14 @@ extension SettingsModel {
     }
 
     private func pickerKeyRows(_ slot: SoundSlot) -> [SettingsAction] {
+        if let deletion = clipDeletion { return [.cancelClipDeletion, .confirmClipDeletion(deletion.clip.id)] }
         switch tab {
         case .builtin:
             let fixed: [SettingsAction] = showsFixedRows ? [.choose(.none), .resetSlot(slot)] : []
             return fixed + toneSections().flatMap { $0.tones.map { SettingsAction.choose(.builtin($0.id)) } }
         case .files:
-            return [.chooseFile] + savedClips().map { .choose(.clip($0.id)) }
+            let reset: [SettingsAction] = canResetSavedClip(in: slot) ? [.resetSlot(slot)] : []
+            return reset + [.chooseFile] + savedClips().map { .choose(.clip($0.id)) }
         case .library(let id):
             let state = libraryState(id)
             guard state.phase == .ready else { return [] }
@@ -968,6 +1098,7 @@ extension SettingsModel {
         keyFocus = row
         reveal = row
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
+        if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
     }
 
@@ -978,6 +1109,9 @@ extension SettingsModel {
     /// asking, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
+        // Turning Allow and Deny on lets a click run a command, so a key never confirms it: only a click or an
+        // accessibility press of Turn On does, as for a loosening change on the Agents page. A key on the
+        // asking switch is the row's own action, which closes the question.
         // A key confirms an Agents question only when the change does not loosen what the agent asks.
         if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row
@@ -989,12 +1123,17 @@ extension SettingsModel {
         return activation(of: row)
     }
 
-    /// Left and Esc: close an open Hooks question and nothing else, or else go back one level.
+    /// Left and Esc close a confirmation, or go back one level.
     /// Returns the action to perform, nil when the question closed.
     func keyBack() -> SettingsAction? {
+        if clipDeletion != nil { return .cancelClipDeletion }
         if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }
         if confirmingHookOff != nil {
             confirmingHookOff = nil
+            return nil
+        }
+        if confirmingApprovalOn != nil {
+            confirmingApprovalOn = nil
             return nil
         }
         if agents.closeQuestion() { return nil }
@@ -1376,9 +1515,9 @@ enum SettingsRows {
         return q.isEmpty || text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
     }
 
-    /// Clip metadata is editable JSON: a file name that climbs out of the Sounds folder is not followed.
-    static func isPlainFileName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+    static func clipAssignment(_ slot: SoundSlot) -> String {
+        let agent = SoundAgent.buckets.contains(slot.bucket) ? SoundAgent.label(slot.bucket) : slot.bucket
+        return "\(agent) · \(slot.moment.label)"
     }
 
     static func message(for error: Error) -> String {
@@ -1408,6 +1547,7 @@ final class SmartSettingsModel {
     @ObservationIgnored var controls = SmartControls()
     /// The Smart Titles page opened: the service looks at the command file again.
     @ObservationIgnored var onPageOpened: () -> Void = {}
+    @ObservationIgnored var commandChooserToken: Int?
 
     private(set) var modelIDDraft: String?
     private(set) var commandModelDraft: String?
@@ -1560,11 +1700,13 @@ extension SettingsModel {
                      agents: AgentsSettingsModel = AgentsSettingsModel(),
                      agentsScroll: AgentsSnapshotScroll = AgentsSnapshotScroll(),
                      smart: SmartSettingsModel = SmartSettingsModel(),
+                     removeSavedCopy: ((URL) throws -> Void)? = nil,
                      liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
-        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
+        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil },
+                                       removeSavedCopy: removeSavedCopy)
         let seeded = demoSettings()
         for clip in seeded.clips { try? Data().write(to: store.clipsDir.appendingPathComponent(clip.file)) }
         store.update { $0 = seeded }
@@ -1680,6 +1822,7 @@ extension SettingsModel {
         let model = demo(route: state.route, liveHookAgents: { state == .hooksReceiving ? [.codex] : [] })
         model.system = state.system
         model.confirmingHookOff = state.confirming
+        model.confirmingApprovalOn = state.confirmingApproval
         return model
     }
 
@@ -1729,6 +1872,18 @@ extension SettingsModel {
         case .filesEmpty:
             let m = picker(.files)
             m.store.update { $0 = SoundSettings() }
+            return m
+        case .filesDeleteConfirm, .filesDeleteFailure:
+            let m = demo(route: .picker(slot), tab: .files,
+                         removeSavedCopy: { _ in throw CocoaError(.fileWriteNoPermission) })
+            let id = "demo-file"
+            m.store.update {
+                $0.set(.clip(id), bucket: slot.bucket, moment: slot.moment)
+                $0.set(.clip(id), bucket: "other", moment: .error)
+                $0.set(.clip(id), bucket: "legacy-agent", moment: .finished)
+            }
+            m.perform(.deleteClip(id))
+            if state == .filesDeleteFailure { m.perform(.confirmClipDeletion(id)) }
             return m
         case .library:
             return picker(.library(lib))
@@ -1806,6 +1961,7 @@ enum SettingsDemoState: String, CaseIterable {
     case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long"
     case builtin, builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"
+    case filesDeleteConfirm = "files-delete-confirm", filesDeleteFailure = "files-delete-failure"
     case library, libraryPlaylists = "library-playlists", libraryOpen = "library-open"
     case libraryLoading = "library-loading", libraryBlocked = "library-blocked"
     case search, searchIdle = "search-idle", searchNone = "search-none", searchError = "search-error"
@@ -1836,6 +1992,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
+    case hooksApprovalAsking = "hooks-approval-asking", hooksApprovalOn = "hooks-approval-on",
+         hooksApprovalClaude = "hooks-approval-claude", hooksApprovalRunning = "hooks-approval-running",
+         hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
@@ -1853,7 +2012,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-             .hooksReceiving, .hooksAntigravity: .hooks
+             .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
+             .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -1870,6 +2030,12 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksNone: .nothingInstalled
         case .hooksUpdate: .outdated
         case .hooksAntigravity: .allInstalled
+        case .hooksApprovalOn: .approval(on: [.claude, .codex])
+        case .hooksApprovalClaude: .approval(on: [.claude])
+        case .hooksApprovalAsking: .healthy
+        case .hooksApprovalRunning: .approval(on: [.claude], running: [.claude])
+        case .hooksApprovalFailed: .approval(failed: [.claude])
+        case .hooksApprovalUntrusted: .approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])
         case .general:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
         case .generalUsageOff:
@@ -1911,6 +2077,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
 
     /// The Hooks question open in the shot.
     var confirming: HookAgent? { self == .hooksConfirm ? .claude : nil }
+
+    /// The Allow and Deny question open in the shot.
+    var confirmingApproval: HookAgent? { self == .hooksApprovalAsking ? .claude : nil }
 
     /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {
