@@ -821,10 +821,48 @@ private let forbiddenFlags: Set<String> = [
 
     // MARK: Geometry
 
-    @Test func fiveFoldersAndTheModelRowFitThePanelAndTheListUsesTheFoldersSpace() {
-        let content: CGFloat = 6 + 81 + 10 + NewTaskView.lineHeight + 10 + NewTaskView.regionHeight + 4 + 28 + 32 + 12
-        #expect(NewTaskView.regionHeight == 144, "six 24 pt lines, which is five folders and their header")
-        #expect(content <= NewTaskView.height, "\(content) pt in \(NewTaskView.height)")
+    @Test(arguments: [NewTaskDemo.foldersEmpty, .foldersRecent, .foldersLong, .codexLoading, .codexListFull, .effortList])
+    func aChooserUsesTheSameSpaceRegardlessOfContents(_ demo: NewTaskDemo) {
+        let ui = IslandUI()
+        let model = NewTaskModel.demo(demo)
+        ui.newTaskModel = model
+        ui.newTaskOpen = true
+        let open = Metrics.bodySize(.expanded, ui, [], []).height
+        #expect(open == ui.notch.height + NewTaskView.height + 144)
+        #expect(model.dismissTransient())
+        #expect(Metrics.bodySize(.expanded, ui, [], []).height == ui.notch.height + NewTaskView.height)
+    }
+
+    @Test(arguments: [NewTaskDemo.foldersEmpty, .foldersRecent, .foldersLong])
+    func theFolderChooserKeepsBrowseReachableAfterItsRecents(_ demo: NewTaskDemo) {
+        let model = NewTaskModel.demo(demo)
+        let expectedCount = demo == .foldersEmpty ? 0 : (demo == .foldersRecent ? 2 : 5)
+        #expect(model.recent.count == expectedCount)
+        #expect(model.listTargets == (0..<expectedCount).map { .newTask(.recentFolder($0)) } + [.newTask(.chooseFolder)])
+        #expect(CGFloat(model.listTargets.count) * NewTaskView.lineHeight <= NewTaskView.regionHeight)
+        let original = model.folder
+        model.selectRecent(expectedCount)
+        #expect(model.folder == original && model.openList == .folder)
+        if expectedCount > 1 {
+            model.selectRecent(1)
+            #expect(model.folder == model.recent[1] && model.openList == nil)
+            model.selectRecent(0)
+            #expect(model.folder == model.recent[1], "a hidden recent row can't change the destination")
+        }
+    }
+
+    @Test func cancellingBrowsePreservesTheFolderChooserAndItsDraft() throws {
+        let form = try Form()
+        let model = form.model
+        model.prompt = "Keep the draft"
+        model.toggleList(.folder)
+        #expect(model.beginChoosing())
+        model.finishChoosing(nil)
+        #expect(!model.choosing && model.openList == .folder)
+        #expect(model.folder == form.dir.path && model.prompt == "Keep the draft")
+        #expect(model.beginChoosing())
+        model.finishChoosing(form.dir)
+        #expect(!model.choosing && model.openList == nil)
     }
 
     private func rows(_ count: Int, custom: Bool = true) -> [NewTaskListLayout.Row] {
@@ -903,6 +941,55 @@ private let forbiddenFlags: Set<String> = [
         #expect(rig.c.ui.hovered == .newTask(.pickChoice(.model("opus"))))
         rig.key(KeyPolicy.returnKey)
         #expect(rig.model.choice.model == "opus" && rig.model.openList == nil)
+    }
+
+    @Test func returnChoosesTheHighlightedFolderEvenIfTheCatalogAnswersWhileItIsOpen() throws {
+        let rig = try Rig(useCatalog: true)
+        let second = rig.form.dir.appendingPathComponent("a-very-long-directory-for-the-next-task")
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
+        let entries = [rig.form.dir, second].enumerated().map { index, directory in
+            HistoryEntry(id: "\(index)", cwd: directory.path, title: "Fixture", lastActive: Date(timeIntervalSince1970: Double(2 - index)))
+        }
+        rig.model.opened(sessions: [], history: entries)
+        rig.model.prompt = "Fix the pricing table"
+        rig.c.perform(.newTask(.selectHarness(.codex)))
+        rig.key(KeyPolicy.down)
+        #expect(rig.c.ui.hovered == .newTask(.folderList))
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.openList == .folder)
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.folder == rig.form.dir.path && rig.model.openList == .folder)
+        rig.key(KeyPolicy.down)
+        rig.key(KeyPolicy.down)
+        #expect(rig.c.ui.hovered == .newTask(.recentFolder(1)))
+
+        let height = Metrics.bodySize(.expanded, rig.c.ui, [], []).height
+        rig.form.runner.answer(0, accountList)
+        #expect(Metrics.bodySize(.expanded, rig.c.ui, [], []).height == height)
+        #expect(rig.c.ui.hovered == .newTask(.recentFolder(1)))
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.folder == second.path && rig.model.openList == nil)
+        #expect(rig.model.prompt == "Fix the pricing table" && !rig.model.launching)
+        #expect(rig.c.ui.hovered == nil)
+    }
+
+    @Test func escapeClosesTheFolderChooserBeforeTheComposer() throws {
+        let rig = try Rig()
+        rig.key(KeyPolicy.down)
+        rig.key(KeyPolicy.space)
+        #expect(rig.model.openList == .folder)
+        rig.key(KeyPolicy.down)
+        #expect(rig.c.ui.hovered == .newTask(.chooseFolder))
+        rig.model.focus(true, in: .prompt)
+        #expect(rig.c.keyGoesToField(keyCode: KeyPolicy.down, action: .move(1)))
+        #expect(rig.c.keyGoesToField(keyCode: KeyPolicy.returnKey, action: .activate))
+        #expect(!rig.c.keyGoesToField(keyCode: KeyPolicy.escape, action: .close))
+        rig.key(KeyPolicy.escape)
+        #expect(rig.model.openList == nil && rig.c.ui.newTaskOpen && !rig.model.choosing)
+        #expect(rig.c.ui.hovered == nil)
+        #expect(rig.model.focusedField == .prompt)
+        rig.key(KeyPolicy.escape)
+        #expect(!rig.c.ui.newTaskOpen && rig.c.ui.mode == .expanded && !rig.model.textFocused)
     }
 
     @Test func returnStillOpensCustomWhenTheCatalogArrivesAfterHighlightingIt() throws {
@@ -1002,12 +1089,12 @@ private let forbiddenFlags: Set<String> = [
         #expect(rig.model.openList == .model && rig.model.choice == TaskChoice())
     }
 
-    @Test func withNoListOpenTheKeysDoWhatTheyDidBefore() throws {
+    @Test func returnAndSpaceNeedAKeyboardHighlightToOpenTheFolderChooser() throws {
         let rig = try Rig()
-        rig.key(KeyPolicy.down)
+        rig.c.ui.hovered = .newTask(.folderList)
         rig.key(KeyPolicy.returnKey)
         rig.key(KeyPolicy.space)
-        #expect(rig.c.ui.hovered == nil && rig.model.openList == nil && rig.model.choice == TaskChoice())
+        #expect(rig.model.openList == nil && rig.model.choice == TaskChoice())
         #expect(rig.c.ui.newTaskOpen && !rig.model.launching, "Return does not launch from the keyboard")
     }
 

@@ -4,11 +4,10 @@ import Observation
 
 enum NewTaskAction: Hashable {
     case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), launch
-    case modelList, effortList, pickChoice(NewTaskListLayout.Row.Kind), commitCustom, retryModels
+    case folderList, modelList, effortList, pickChoice(NewTaskListLayout.Row.Kind), commitCustom, retryModels
 }
 
-/// The list that is open in place of the folder rows.
-enum NewTaskList: Equatable { case model, effort }
+enum NewTaskList: Equatable { case folder, model, effort }
 
 /// The two text fields of the form; each reports its own focus.
 enum NewTaskField: Equatable { case prompt, custom }
@@ -80,6 +79,7 @@ final class NewTaskModel {
     static let failedModelsText = "Couldn't load Codex's model list."
     static let loadingModelsText = "Loading models…"
     static let customName = "Custom…"
+    static let recentFolderLimit = NewTaskListLayout.lines - 1
 
     private(set) var harness: TaskHarness = .claude
     private(set) var folder: String?
@@ -169,7 +169,7 @@ final class NewTaskModel {
         for path in live + past where TaskLaunch.existingDirectory(path) {
             let key = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
             if seen.insert(key).inserted { paths.append(path) }
-            if paths.count == 5 { break }
+            if paths.count == recentFolderLimit { break }
         }
         return paths
     }
@@ -183,13 +183,14 @@ final class NewTaskModel {
     }
 
     func selectRecent(_ index: Int) {
-        guard recent.indices.contains(index) else { return }
+        guard openList == .folder, !choosing, recent.indices.contains(index) else { return }
         setFolder(recent[index])
     }
 
     private func setFolder(_ path: String) {
         seededForOpen = false
         folder = path
+        if openList == .folder { openList = nil }
         message = nil
         refreshDefaults()
     }
@@ -364,6 +365,7 @@ final class NewTaskModel {
     // MARK: Lists
 
     func toggleList(_ list: NewTaskList) {
+        guard list != .folder || !choosing else { return }
         let wasCustom = customEditing
         if wasCustom { cancelCustom() }
         if list == .effort, !effortEnabled { return }
@@ -373,11 +375,12 @@ final class NewTaskModel {
         message = nil
     }
 
-    /// The open list's rows, or nil with no list open.
+    /// The open model or effort list's rows.
     var listLayout: NewTaskListLayout? {
         guard let openList else { return nil }
         let current = choice
         switch openList {
+        case .folder: return nil
         case .model:
             let all = modelRows(current)
             return NewTaskListLayout.make(all, base: modelStatus)
@@ -430,7 +433,10 @@ final class NewTaskModel {
 
     /// The click targets in list order. A highlight follows its choice when rows move.
     var listTargets: [IslandTarget] {
-        listLayout?.rows.map(\.target) ?? []
+        if openList == .folder {
+            return recent.indices.map { .newTask(.recentFolder($0)) } + [.newTask(.chooseFolder)]
+        }
+        return listLayout?.rows.map(\.target) ?? []
     }
 
     func pick(_ kind: NewTaskListLayout.Row.Kind) {
@@ -576,6 +582,7 @@ final class NewTaskModel {
 enum NewTaskDemo: CaseIterable {
     case codexDefault, claudeDefault, modelList, modelPolicy, effortList, custom, customLong, invalid
     case codexAccount, codexList, codexListFull, codexBundled, codexLoading, codexFailed, exited
+    case foldersEmpty, foldersRecent, foldersLong
 
     var fileName: String {
         switch self {
@@ -594,6 +601,9 @@ enum NewTaskDemo: CaseIterable {
         case .codexLoading: "13-new-task-codex-loading"
         case .codexFailed: "13-new-task-codex-failed"
         case .exited: "13-new-task-exited"
+        case .foldersEmpty: "13-new-task-folders-empty"
+        case .foldersRecent: "13-new-task-folders-recent"
+        case .foldersLong: "13-new-task-folders-long"
         }
     }
 
@@ -643,6 +653,16 @@ extension NewTaskModel {
         case .exited:
             model.choices[.claude] = TaskChoice(model: "fable", effort: "max")
             model.message = "Claude exited right away. Check Terminal."
+        case .foldersEmpty:
+            model.recent = []
+            model.prompt = ""
+            model.openList = .folder
+        case .foldersRecent:
+            model.openList = .folder
+        case .foldersLong:
+            let directory = "/work/clients/customer-experience/experiments/\(String(repeating: "international-checkout/", count: 5))"
+            model.recent = [directory + "pricing", directory + "billing", "/work/atlas", "/work/api", "/work/infra"]
+            model.openList = .folder
         }
         model.folder = model.recent.first
         let fixed = settings
