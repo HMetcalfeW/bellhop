@@ -197,15 +197,23 @@ alert. `message` is one of:
 | `<Agent> finished` | 3 |
 | `<Agent> hit an error` | 3 |
 | `Bellhop test notification` (the test alert) | 3 |
+| `Local PR signal · ready to merge` (opt-in external signal) | 4 |
+| `Local PR signal · review passed` (opt-in external signal) | 3 |
+| `Local PR signal · review feedback` (opt-in external signal) | 4 |
+| `Local PR signal · checks failed` (opt-in external signal) | 3 |
+| `Local PR signal · merge conflict` (opt-in external signal) | 3 |
+| `Local PR signal · merged` (opt-in external signal) | 3 |
+| `Local PR signal · merge needs review` (opt-in external signal) | 4 |
 
 `<Agent>` is `Claude` or `Codex`. If the user has opted in to session names in alerts,
 ` · <title>` (a middle dot between spaces) is appended to `<Agent> needs you`, `<Agent> finished`
-and `<Agent> hit an error`, but not to an approval alert, the coalesced alert or the test alert.
-The title is the session's authored or resolved title, cut to 40 characters. A title that trips the
-Mac's secret scrubber is left out. An alert has no tags, attachments, actions or icon. `click` is
-present only for an approval request and carries the request id and nothing else. Apart from that
-opt-in title, the text of an alert never contains a command, a path, a prompt, assistant text, a
-session id, a topic, or anything derived from a tool input.
+and `<Agent> hit an error`, but not to an approval alert, the coalesced alert, the test alert or an
+external signal alert. The title is the session's authored or resolved title, cut to 40 characters.
+A title that trips the Mac's secret scrubber is left out. An alert has no tags, attachments, actions
+or icon. `click` is present only for an approval request and carries the request id and nothing
+else; external signal alerts never include a `click` URL. Apart from that opt-in title, the text of
+an alert never contains a command, a path, a prompt, assistant text, a session id, a topic, or
+anything derived from a tool input.
 
 ### Request detail (data topic)
 

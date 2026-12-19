@@ -297,7 +297,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let audit = RelayAudit(clock: clock)
         let phoneNotifications = PhoneNotifications(secrets: KeychainSecretStore(), presence: SystemPresence(),
                                                     clock: clock, makeTransport: { try NtfyTransport(server: $0, token: $1) },
+                                                    externalAlertsEnabled: { Prefs.externalPhoneAlerts },
                                                     audit: { audit.log($0) })
+        externalStore.onAlert = { [weak phoneNotifications] event in
+            MainActor.assumeIsolated { _ = phoneNotifications?.externalAlert(event) }
+        }
         let approval = ApprovalWiring(
             store: store, controls: .live, notifications: phoneNotifications, presence: SystemPresence(),
             clock: clock, socketPath: DecisionServer.socketPath, audit: { audit.log($0) })

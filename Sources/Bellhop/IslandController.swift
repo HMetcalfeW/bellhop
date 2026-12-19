@@ -1720,6 +1720,7 @@ final class IslandController: NSObject {
         case .setUpdateChecks(let on): MainActor.assumeIsolated { updates?.setAutomaticChecks(on) }
         case .openReleases: openExternal(AboutInfo.releasesURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
+        case .setExternalPhoneAlerts(let on): general.setExternalPhoneAlerts(on)
         case .quit: quitApp()
         }
     }
@@ -1750,8 +1751,10 @@ final class IslandController: NSObject {
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
         let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
+        let externalPhoneAlerts = general.externalPhoneAlerts()
         let approvalOn = Set(LocalApprovalSetting.agents.filter(localApproval.isOn))
         taskUsage.showCodex = codexUsage
+        settingsModel?.phone.externalAlertsEnabled = externalPhoneAlerts
         readClaudeUsage()
         readAgyUsage()
         settingsModel?.updateSystem {
@@ -3181,6 +3184,24 @@ enum Prefs {
     static func setShowExternalSignals(_ value: Bool, in defaults: UserDefaults) {
         defaults.set(value, forKey: showExternalSignalsKey)
     }
+
+    static let externalPhoneAlertsKey = "externalPhoneAlerts"
+
+    /// Whether newly alerted local external signals are forwarded to the paired phone. Off unless switched on.
+    static var externalPhoneAlerts: Bool {
+        get { externalPhoneAlerts(in: .standard) }
+        set { setExternalPhoneAlerts(newValue, in: .standard) }
+    }
+
+    static func externalPhoneAlerts(in defaults: UserDefaults) -> Bool {
+        guard let stored = defaults.object(forKey: externalPhoneAlertsKey) as? NSNumber,
+              CFGetTypeID(stored) == CFBooleanGetTypeID() else { return false }
+        return stored.boolValue
+    }
+
+    static func setExternalPhoneAlerts(_ value: Bool, in defaults: UserDefaults) {
+        defaults.set(value, forKey: externalPhoneAlertsKey)
+    }
 }
 
 /// What the General page reads and writes, as closures so a test replaces the login item and the defaults.
@@ -3196,6 +3217,8 @@ struct GeneralControls {
     var githubCLIFound: () -> Bool
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
+    var externalPhoneAlerts: () -> Bool = { false }
+    var setExternalPhoneAlerts: (Bool) -> Void = { _ in }
     var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
     var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
     /// Registers the shortcuts again and returns how that went. General calls it as it opens, since
@@ -3215,7 +3238,9 @@ struct GeneralControls {
         setShowPullRequests: { Prefs.showPullRequests = $0 },
         githubCLIFound: { GitHubCLI.locate() != nil },
         showCodexUsage: { Prefs.showCodexUsage },
-        setShowCodexUsage: { Prefs.showCodexUsage = $0 })
+        setShowCodexUsage: { Prefs.showCodexUsage = $0 },
+        externalPhoneAlerts: { Prefs.externalPhoneAlerts },
+        setExternalPhoneAlerts: { Prefs.externalPhoneAlerts = $0 })
 }
 
 extension HookPresence {

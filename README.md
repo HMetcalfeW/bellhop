@@ -287,13 +287,20 @@ the test. If you don’t see it on the phone, check the server and topic under
 use a fake transport and the snapshots render sample data.
 
 Phone alerts are opt-in. By default, both agents send alerts when a session needs you,
-finishes or hits an error. **Only when I’m away** sends after three minutes idle or as soon
+finishes or hits an error. **External signals** is off by default; when you switch it on,
+newly alerted local PR signals also send a fixed `Local PR signal · …` status line (up to 30
+per 24 hours within the topic’s 200-publish daily cap, in bursts of up to four with a
+60-second refill; reconciled snapshots, repeated event IDs and `info` notices send nothing).
+**Only when I’m away** sends after three minutes idle or as soon
 as the Mac locks or its display sleeps. Use the minus and plus buttons to change the idle
 threshold. **Pause phone alerts** also pauses tests and keeps your selections. **Disconnect**
 removes the pairing from the Mac. To remove the old subscription from your phone, unsubscribe
 in the ntfy app.
 
-Bellhop’s default lock-screen text contains the agent and the kind of event. The ntfy
+Bellhop’s default lock-screen text contains the agent and the kind of event. External signal
+alerts send only the fixed `Local PR signal · …` status line: never notice titles, details,
+repository names, pull-request links or worktree paths, and any process running under your
+Mac user account can post a local signal when external signals are enabled. The ntfy
 server can see the topic, alert text and delivery metadata. Bellhop keeps prompts, commands,
 paths and session IDs on the Mac. An anonymous ntfy topic is accessible to anyone who knows
 its name, so keep the topic and QR codes private. Phone alerts work independently of sound

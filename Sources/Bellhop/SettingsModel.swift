@@ -64,6 +64,7 @@ enum SettingsEffect: Equatable {
     case setUpdateChecks(Bool)   // About's Check Automatically switch
     case openReleases        // About's Release Notes row: opens `AboutInfo.releasesURL`, never data
     case protectPhonePairing(Bool)
+    case setExternalPhoneAlerts(Bool)
     case quit
 }
 
@@ -1085,13 +1086,20 @@ extension SettingsModel {
             switch action {
             case .reload: phone.reload()
             case .retryPause: phone.retryPause()
-            default: phone.disconnect()
+            default:
+                phone.disconnect()
+                if phone.state == .unpaired {
+                    effect(.setExternalPhoneAlerts(false))
+                }
             }
             shrinking = pageHeight < before
         case .togglePaused, .toggleAway, .decreaseAway, .increaseAway, .toggleMoment:
             let before = pageHeight
             phone.updatePreference(action)
             if pageHeight != before { shrinking = pageHeight < before }
+        case .toggleExternalAlerts:
+            phone.externalAlertsEnabled.toggle()
+            effect(.setExternalPhoneAlerts(phone.externalAlertsEnabled))
         }
     }
 

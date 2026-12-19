@@ -242,7 +242,7 @@ enum SettingsLayout {
     static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
-    static let phoneConfigured: CGFloat = 384
+    static let phoneConfigured: CGFloat = 488
     /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
