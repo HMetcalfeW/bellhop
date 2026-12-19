@@ -225,6 +225,7 @@ final class SettingsModel {
     /// A snapshot cannot scroll: how far down the Agents list is drawn. Only `demo` sets it; a live list ignores it.
     private(set) var agentsScroll = AgentsSnapshotScroll()
     let smart: SmartSettingsModel
+    let appearance: IslandAppearance
     var phoneNotifications: PhoneNotifications? {
         get { phone.notifications }
         set { phone.notifications = newValue }
@@ -265,6 +266,7 @@ final class SettingsModel {
          phone: PhoneSettingsModel = PhoneSettingsModel(),
          agents: AgentsSettingsModel = AgentsSettingsModel(),
          smart: SmartSettingsModel = SmartSettingsModel(),
+         appearance: IslandAppearance = IslandAppearance(),
          liveHookAgents: @escaping () -> Set<HookAgent> = { [] },
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
@@ -279,6 +281,7 @@ final class SettingsModel {
         self.phone = phone
         self.agents = agents
         self.smart = smart
+        self.appearance = appearance
         self.liveHookAgents = liveHookAgents
         self.effect = effect
     }
