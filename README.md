@@ -461,6 +461,12 @@ sessions with unanswered questions. Add a project name to narrow the results. Ea
 the first question, how long it has been waiting and how many more are pending. Jump to the
 session to answer there. Bellhop counts structured questions only and keeps them in memory.
 
+Right-click a live session in the island and choose **Mark for Follow-up**. To find your marks,
+choose **Show Follow-ups** from the island’s context menu or type `is:follow-up` in search.
+Add a project name or `is:question` to narrow the results. Finder shows a bookmark beside each
+marked session. Choose **Clear Follow-up** from the session’s menu to remove the mark. Marks
+last until the session leaves the island or Bellhop quits.
+
 ### Start a task
 
 Click **+** in the expanded island to open **New task**. Pick Claude or Codex, select a recent

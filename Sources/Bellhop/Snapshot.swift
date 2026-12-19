@@ -16,6 +16,12 @@ enum Snapshot {
             configureIcons(localIcons: localIcons)
 
             let full = demoStore()
+            let followUps = demoStore()
+            for id in ["d1", "d3"] {
+                if let context = followUps.sessionContext(for: id) {
+                    followUps.setFollowUp(true, for: id, context: context)
+                }
+            }
             let working = demoStore(only: ["d1"])
             let empty = SessionStore()
             let history = HistoryStore(preview: demoHistory())
@@ -85,6 +91,8 @@ enum Snapshot {
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
                 Shot(name: "12-session-finder-questions", store: demoStore(questionBatch: true), history: history,
                      mode: .expanded, finderQuery: "is:question "),
+                Shot(name: "12-session-finder-follow-ups", store: followUps, history: history,
+                     mode: .expanded, finderQuery: SessionMatch.followUpFilter + " "),
                 Shot(name: "12-session-finder-recovery", store: full, history: history, mode: .expanded,
                      recovery: .automationDenied, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
