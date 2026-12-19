@@ -230,6 +230,26 @@ enum PeekPolicy {
             .min { $0.phase.rank < $1.phase.rank } ?? incoming
     }
 
+    /// What the peek shows at its right. A live approval waiter comes first: its card still needs the
+    /// click, so a stale worker request must not replace the prompt to answer.
+    enum Trailing: Equatable { case clickToAnswer, possiblyStale, elapsed, nothing }
+
+    static func trailing(for session: AgentSession, waiting: Bool, count: Int) -> Trailing {
+        if waiting { return .clickToAnswer }
+        if session.possiblyStaleApproval { return .possiblyStale }
+        return count <= 1 ? .elapsed : .nothing
+    }
+
+    /// What VoiceOver hears for the peek's trailing text, from the same rule as `trailing`, so the spoken
+    /// and the drawn text cannot disagree. Elapsed time is already read from its own element.
+    static func spokenStatus(for session: AgentSession, waiting: Bool) -> String? {
+        switch trailing(for: session, waiting: waiting, count: 1) {
+        case .clickToAnswer: "Click to answer"
+        case .possiblyStale: RowText.possiblyStale
+        case .elapsed, .nothing: nil
+        }
+    }
+
     static func attentionCount(_ sessions: [AgentSession]) -> Int {
         Set(sessions.filter { $0.phase == .attention || $0.phase == .error }.map(\.id)).count
     }

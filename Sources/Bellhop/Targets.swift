@@ -8,6 +8,8 @@ import SwiftUI
 enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
     case jump(String)      // live session id
+    case agentTree(String)
+    case agentNode(session: String, agent: String)
     case resume(String)    // history session id
     case setup(SetupAction)  // a control of the first-run guide: Connect, Try Again, Repair, Details, Troubleshooting
     case showMore          // expands the history list
@@ -49,6 +51,13 @@ enum IslandTarget: Hashable {
         }
     }
 
+    var agentTreeSessionID: String? {
+        switch self {
+        case .agentTree(let id), .agentNode(let id, _): id
+        default: nil
+        }
+    }
+
     /// A row that names one session: its jump, or its ×. A click on one acts on that session, so it
     /// must land on the row the pointer was aimed at (`InteractionPolicy.click`).
     var namesSession: Bool {
@@ -69,7 +78,7 @@ enum IslandTarget: Hashable {
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss: true
+        case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
         case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .approval, .approvalCard: false
         case .settings(let action): action.inList

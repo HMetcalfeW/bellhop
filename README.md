@@ -184,8 +184,10 @@ at a glance:
   worktree, the branch (or the commit, when detached) and the open pull request
   (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
   (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
-  a permission prompt the exact command, and running subagents and background shells sit on
-  one line under the row. **Recent** lists past sessions, newest first; resuming one opens
+  a permission prompt the exact command. Click the agent count below a session to see every
+  running subagent, with children indented under their running parent. Select an agent to see its activity. Codex labels
+  use task names, nicknames, or roles when available. Click the session title to jump to its
+  terminal. **Recent** lists past sessions, newest first; resuming one opens
   Terminal, never the IDE, even for a thread that began in VS Code (a thread the IDE still has open
   gets a second client). A thread a terminal already holds is focused instead, and with no `codex`
   binary Bellhop says so. **Show more** reveals the rest of the cached history.
@@ -415,10 +417,13 @@ Control-Option-B opens and closes the island from anywhere (no Accessibility per
 needed). Use **↑** and **↓** to move through the list. The island scrolls to keep the highlighted
 row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
 **1** to **9** jump straight to the corresponding live session. Numbers appear beside the
-first nine sessions when the list has keyboard focus. An island opened by hover never takes
-the keyboard. **Esc** closes the list. With a permission request showing, **Command-Return**
-allows it and **Command-D** denies it only under the conditions in
-[Allow and Deny in the notch](#allow-and-deny-in-the-notch); **Return** never does.
+first nine sessions when the list has keyboard focus. On a session with running agents, press
+**→** to open its tree and **→** again to select the first worker. Use **↑** and **↓** to
+browse workers. **Return** or **Space** toggles a worker’s details. **←** closes the details or
+moves to its parent. On the agent count, **←** closes that tree. **Esc** backs out and closes the list.
+With a permission request showing, **Command-Return** allows it and **Command-D** denies it only
+under the conditions in [Allow and Deny in the notch](#allow-and-deny-in-the-notch); **Return**
+never does. An island opened by hover never takes the keyboard.
 
 **Control-Option-J** jumps directly to the first live session waiting for your input.
 Press it again to cycle through waiting sessions in list order, including when the island is

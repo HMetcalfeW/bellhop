@@ -227,7 +227,7 @@ private let verify = "/usr/bin/python3 /private/tmp/x/verify.py full-final"
     }
 
     @Test func theStoreClearsAnAnsweredCodexRequestButNotAClaudeOne() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         func send(_ agent: String, _ name: String, _ ts: Double, _ extra: [String: Any]) {
             store.ingest(agentEnvelope(name, session: agent == "codex" ? codexSessionID : "claude", agent: agent,
                                        ts: ts, extra: extra))
@@ -299,7 +299,7 @@ private let verify = "/usr/bin/python3 /private/tmp/x/verify.py full-final"
     }
 
     @Test func outOfOrderDeliveryStillAnswersAndStillGuards() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         func send(_ name: String, _ ts: Double, _ extra: [String: Any]) {
             store.ingest(agentEnvelope(name, session: codexSessionID, agent: "codex", ts: ts, extra: extra))
         }

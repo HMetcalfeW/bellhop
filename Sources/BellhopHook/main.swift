@@ -176,14 +176,19 @@ guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { ex
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)
 
-switch HookDialect.spool(for: event) {
-case .write(let name):
-    try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
-    try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
-case .remove(let name):
-    try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
-case .skip:
-    break
+// Codex's hosted workers can share the root's session ID. Save child events separately.
+if hookAgent == .codex {
+    try? CodexSpool.save(envelope, in: spoolDir, home: CodexInstaller.codexHome)
+} else {
+    switch HookDialect.spool(for: event) {
+    case .write(let name):
+        try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
+    case .remove(let name):
+        try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
+    case .skip:
+        break
+    }
 }
 
 // MARK: Send
@@ -197,19 +202,8 @@ func send(_ data: Data) {
     var tv = timeval(tv_sec: 1, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(socketPath.utf8)
-    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return }
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-        raw.copyBytes(from: bytes)
-        raw[bytes.count] = 0
-    }
-    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let ok = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
-    }
-    guard ok == 0 else { return }  // Bellhop isn't running: fine.
+    guard let addr = UnixSocketAddress(path: socketPath) else { return }
+    guard addr.connect(fd) == 0 else { return }  // Bellhop isn't running: fine.
     data.withUnsafeBytes { raw in
         var off = 0
         while off < raw.count {

@@ -196,8 +196,17 @@ private let livenessTable: [LivenessCase] = [
     @Test func deadHostDropsEveryCodexThreadButNotClaude() throws {
         let tag = UUID().uuidString.prefix(8)
         let (a, b, c) = ("cxa-\(tag)", "cxb-\(tag)", "cl-\(tag)")
-        let files = try [a, b, c].map(writeSpool)
+        // The Codex files sit in a spool of their own: the shared one's lock is taken by other tests.
+        let codexSpool = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: codexSpool, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: codexSpool) }
+        let files = try [a, b].map { id in
+            let file = codexSpool.appendingPathComponent("\(id).json")
+            try Data("{}".utf8).write(to: file)
+            return file
+        } + [writeSpool(c)]
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexSpoolDirectory = codexSpool
         var removed: [String] = []
         store.onRemove = { removed.append($0) }
         store.ingest(agentEnvelope("SessionStart", session: a, agent: "codex", pid: 900))
