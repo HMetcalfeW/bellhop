@@ -217,6 +217,83 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
     @Test func nilCompletionIsFine() {
         #expect(Run.detached("/usr/bin/true", [], completion: nil))
     }
+
+    @Test(arguments: [false, true])
+    func cancelBeforeAttachStopsTheAttachedProcess(viaTerminate: Bool) async {
+        let handle = Run.Handle()
+        if viaTerminate { handle.terminate() } else { handle.cancel() }
+        let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
+        let launched = Run.detached("/bin/sleep", ["600"], queue: queue, handle: handle) { status, _ in
+            sink.yield(status)
+        }
+        #expect(launched)
+        var status: Int32?
+        for await value in statuses { status = value; break }
+        #expect(status == SIGTERM)
+        #expect(!handle.hasAttachedProcess)
+    }
+
+    @Test func handleReleasesItsProcessAfterExitAndOnLaunchFailure() async throws {
+        let fifo = try Fifo()
+        defer { fifo.remove() }
+        let handle = Run.Handle()
+        let arrival = Arrival()
+        let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
+        let launched = Run.detached("/bin/cat", [fifo.path], queue: queue, handle: handle) { status, _ in
+            arrival.mark()
+            sink.yield(status)
+        }
+        #expect(launched)
+        #expect(handle.hasAttachedProcess)
+        guard launched else { return }
+        let released = await fifo.release { arrival.hasArrived }
+        #expect(released)
+        var status: Int32?
+        for await value in statuses { status = value; break }
+        #expect(status == 0)
+        #expect(!handle.hasAttachedProcess)
+        handle.cancel()  // safe no-op after exit
+
+        let failedHandle = Run.Handle()
+        let failedStatus: Int32 = await withCheckedContinuation { cont in
+            let started = Run.detached("/nonexistent/bellhop-nope", [], queue: queue, handle: failedHandle) { code, _ in
+                cont.resume(returning: code)
+            }
+            #expect(!started)
+        }
+        #expect(failedStatus == -1)
+        #expect(!failedHandle.hasAttachedProcess)
+    }
+
+    @Test(arguments: [
+        ("hello\n", nil as Int?, "hello\n", false),
+        ("", 10 as Int?, "", false),
+        ("hello", 2 as Int?, "", true),
+    ])
+    func capturedTextClosesTheReaderDescriptor(content: String, limit: Int?, expectedText: String, expectedOverLimit: Bool) throws {
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-capture-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("out.txt")
+        try Data(content.utf8).write(to: file)
+        let reader = try FileHandle(forReadingFrom: file)
+        let fd = reader.fileDescriptor
+        var before = stat()
+        #expect(fstat(fd, &before) == 0)
+        let captured = Run.capturedText(from: reader, limit: limit)
+        #expect(captured.text == expectedText)
+        #expect(captured.overLimit == expectedOverLimit)
+        withExtendedLifetime(reader) {
+            let closed: Bool
+            if fcntl(fd, F_GETFD) == -1 {
+                closed = errno == EBADF
+            } else {
+                var after = stat()
+                closed = fstat(fd, &after) != 0 || after.st_dev != before.st_dev || after.st_ino != before.st_ino
+            }
+            #expect(closed, "capturedText must close the reader descriptor before returning")
+        }
+    }
 }
 
 @Suite struct JumperResumeTests {
@@ -1144,7 +1221,7 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
 }
 
 @Suite struct NoBlockingCallsTests {
-    @Test(arguments: ["Jumper.swift", "CodexHooks.swift", "Run.swift"])
+    @Test(arguments: ["Jumper.swift", "CodexHooks.swift", "Run.swift", "TaskLauncher.swift"])
     func sourceHasNoBlockingWaitOrInProcessAppleScript(_ file: String) throws {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -1152,5 +1229,277 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
         #expect(!text.contains("waitUntilExit"))
         #expect(!text.contains("NSAppleScript"))
+    }
+}
+
+private final class ArmedJumpDeadline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(TimeInterval, DispatchWorkItem)] = []
+
+    func record(_ seconds: TimeInterval, _ work: DispatchWorkItem) {
+        lock.withLock { entries.append((seconds, work)) }
+    }
+
+    var first: (TimeInterval, DispatchWorkItem)? { lock.withLock { entries.first } }
+}
+
+@Suite struct JumperProcessSafetyTests {
+    private let neverFires = Run.Schedule { _, _ in }
+
+    private func makeScript(_ body: String, in dir: URL, name: String) throws -> String {
+        let url = dir.appendingPathComponent(name)
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url.path
+    }
+
+    private func makeScratch() throws -> URL {
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-jump-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func releaseFifo(_ path: String, stopWhen done: @escaping @Sendable () -> Bool) async -> Bool {
+        await Task.detached {
+            while true {
+                let fd = open(path, O_WRONLY | O_NONBLOCK)
+                if fd >= 0 {
+                    close(fd)
+                    return true
+                }
+                guard errno == ENXIO, !done() else { return false }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }.value
+    }
+
+    @Test func childEnvironmentKeepsAllowlistedKeysAndDropsSecrets() {
+        let parent: [String: String] = [
+            "PATH": "/opt/homebrew/bin:/usr/bin",
+            "HOME": "/Users/example",
+            "USER": "example",
+            "LOGNAME": "example",
+            "TMPDIR": "/var/folders/x/T/",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "en_US.UTF-8",
+            "LC_CTYPE": "UTF-8",
+            "TERM": "xterm-256color",
+            "TMUX": "/tmp/tmux-501/default,100,0",
+            "TMUX_TMPDIR": "/tmp/tmux-custom",
+            "WEZTERM_UNIX_SOCKET": "/tmp/wezterm.sock",
+            "KITTY_LISTEN_ON": "unix:/tmp/kitty.sock",
+            "XDG_RUNTIME_DIR": "/tmp/runtime",
+            "AWS_SECRET_ACCESS_KEY": "secret-aws",
+            "GITHUB_TOKEN": "ghp_secret",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "OPENAI_API_KEY": "sk-openai-secret",
+            "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+        ]
+        let filtered = Jumper.childEnvironment(from: parent)
+        for key in Jumper.childEnvironmentKeys {
+            #expect(filtered[key] == parent[key], "\(key) should pass through")
+        }
+        for secret in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK"] {
+            #expect(filtered[secret] == nil, "\(secret) must not reach jump helpers")
+        }
+        #expect(Jumper.childEnvironment(from: [:]).isEmpty)
+        #expect(Jumper.childEnvironment(from: ["PATH": "/usr/bin"]) == ["PATH": "/usr/bin"])
+        #expect(Set(Jumper.childEnvironment().keys).isSubset(of: Set(Jumper.childEnvironmentKeys)))
+    }
+
+    @Test func liveJumpIOStripsUnlistedEnvironmentVariables() async {
+        let parent = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/example",
+            "TMUX": "/tmp/tmux.sock,1,0",
+            "WEZTERM_UNIX_SOCKET": "/tmp/wezterm.sock",
+            "KITTY_LISTEN_ON": "unix:/tmp/kitty.sock",
+            "AWS_SECRET_ACCESS_KEY": "secret-aws",
+            "GITHUB_TOKEN": "ghp_secret",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+        ]
+        let io = JumpIO.live(schedule: neverFires, environment: { Jumper.childEnvironment(from: parent) })
+        let (code, output): (Int32, String) = await withCheckedContinuation { cont in
+            io.run("/usr/bin/env", []) { cont.resume(returning: ($0, $1)) }
+        }
+        #expect(code == 0)
+        #expect(output.contains("PATH=/usr/bin:/bin"))
+        #expect(output.contains("TMUX=/tmp/tmux.sock,1,0"))
+        #expect(output.contains("WEZTERM_UNIX_SOCKET=/tmp/wezterm.sock"))
+        #expect(output.contains("KITTY_LISTEN_ON=unix:/tmp/kitty.sock"))
+        #expect(!output.contains("AWS_SECRET_ACCESS_KEY"))
+        #expect(!output.contains("GITHUB_TOKEN"))
+        #expect(!output.contains("ANTHROPIC_API_KEY"))
+        #expect(!output.contains("secret-aws"))
+    }
+
+    @MainActor @Test func hungJumpTimesOutAndDoesNotWedgeSubsequentJumps() async throws {
+        let dir = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let hung = try makeScript("exec /bin/sleep 600", in: dir, name: "hung.sh")
+        let ok = try makeScript("echo true", in: dir, name: "ok.sh")
+
+        let armed = ArmedJumpDeadline()
+        let schedule = Run.Schedule { seconds, work in armed.record(seconds, work) }
+        let liveIO = JumpIO.live(schedule: schedule)
+        var launchCount = 0
+        var exits: [Int32] = []
+        var io = liveIO
+        io.openApp = { _, _, done in done?(true) }
+        io.runWithHandle = { _, _, handle, done in
+            launchCount += 1
+            let script = launchCount == 1 ? hung : ok
+            liveIO.runWithHandle?(script, [], handle) { code, output in
+                exits.append(code)
+                done?(code, output)
+            }
+        }
+
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let controller = IslandController(store: store, history: HistoryStore(preview: []),
+                                          codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
+        controller.scheduleClose = { _, _ in }
+        controller.jumpIO = io
+
+        let s1 = live("s1", tty: "ttys001", env: ["__CFBundleIdentifier": "com.apple.Terminal"])
+        let s2 = live("s2", tty: "ttys002", env: ["__CFBundleIdentifier": "com.apple.Terminal"])
+        controller.jump(s1)
+        try await mainActorWait { armed.first != nil }
+        let (seconds, work) = try #require(armed.first)
+        #expect(seconds == Jumper.commandTimeout)
+        work.perform()
+        try await mainActorWait { controller.ui.jumpRecovery?.sessionID == "s1" }
+        #expect(controller.ui.jumpRecovery?.issue == .tabUnavailable)
+        #expect(exits == [SIGTERM])
+
+        controller.jump(s2)
+        try await mainActorWait { exits.count == 2 }
+        #expect(exits == [SIGTERM, 0])
+        #expect(controller.ui.jumpRecovery == nil)
+    }
+
+    @MainActor @Test func supersedingJumpCancelsHungPredecessorAndRunsPendingJump() async throws {
+        let dir = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let hung = try makeScript("exec /bin/sleep 600", in: dir, name: "hung.sh")
+        let ok = try makeScript("echo true", in: dir, name: "ok.sh")
+
+        let liveIO = JumpIO.live(schedule: neverFires)
+        var launchCount = 0
+        var fallbackCount = 0
+        var exits: [Int32] = []
+        var io = liveIO
+        io.openApp = { _, _, done in
+            fallbackCount += 1
+            done?(true)
+        }
+        io.runWithHandle = { _, _, handle, done in
+            launchCount += 1
+            let script = launchCount == 1 ? hung : ok
+            liveIO.runWithHandle?(script, [], handle) { code, output in
+                exits.append(code)
+                done?(code, output)
+            }
+        }
+
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let controller = IslandController(store: store, history: HistoryStore(preview: []),
+                                          codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
+        controller.scheduleClose = { _, _ in }
+        controller.jumpIO = io
+
+        let s1 = live("s1", tty: "ttys001", env: ["__CFBundleIdentifier": "com.apple.Terminal"])
+        let s2 = live("s2", tty: "ttys002", env: ["__CFBundleIdentifier": "com.apple.Terminal"])
+        controller.jump(s1)
+        try await mainActorWait { launchCount == 1 }
+        controller.jump(s2)
+        try await mainActorWait { exits.count == 2 }
+        #expect(exits == [SIGTERM, 0])
+        #expect(fallbackCount == 0, "a cancelled jump must not steal focus with its fallback app")
+        #expect(controller.ui.jumpRecovery == nil)
+    }
+
+    @MainActor @Test func concurrentSiblingSubprocessesOfOneJumpDoNotCancelEachOther() async throws {
+        let dir = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tmuxFifo = dir.appendingPathComponent("tmux.fifo").path
+        let weztermFifo = dir.appendingPathComponent("wezterm.fifo").path
+        try #require(mkfifo(tmuxFifo, 0o600) == 0)
+        try #require(mkfifo(weztermFifo, 0o600) == 0)
+        let hung = try makeScript("exec /bin/sleep 600", in: dir, name: "hung.sh")
+
+        let sessionEnv = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]
+        let liveIO = JumpIO.live(schedule: neverFires)
+
+        // Positive: sibling tmux and wezterm commands share one cancellation scope and run concurrently.
+        let scope = JumpCancellation()
+        var handles: [Run.Handle] = []
+        var runCount = 0
+        var finished = false
+        var outcome: JumpIssue? = .appUnavailable
+        var io = liveIO
+        io.isExecutable = { $0 == "/opt/homebrew/bin/tmux" || $0 == "/opt/homebrew/bin/wezterm" }
+        io.openApp = { _, _, done in done?(true) }
+        io.runWithHandle = { exe, args, handle, done in
+            runCount += 1
+            if let handle { handles.append(handle) }
+            if exe.hasSuffix("/tmux"), args.contains("switch-client") {
+                liveIO.runWithHandle?("/bin/cat", [tmuxFifo], handle, done)
+            } else if exe.hasSuffix("/wezterm") {
+                liveIO.runWithHandle?("/bin/cat", [weztermFifo], handle, done)
+            } else {
+                liveIO.runWithHandle?("/usr/bin/true", [], handle, done)
+            }
+        }
+        Jumper.jump(to: live("sib", env: sessionEnv), io: io.scoped(to: scope)) { issue in
+            outcome = issue
+            finished = true
+        }
+        try await mainActorWait { handles.count == 2 }
+        #expect(!scope.isCancelled)
+        let tmuxHandle = handles[0]
+        let weztermHandle = handles[1]
+        try #require(tmuxHandle.hasAttachedProcess && weztermHandle.hasAttachedProcess)
+        async let releasedTmux = releaseFifo(tmuxFifo) { !tmuxHandle.hasAttachedProcess }
+        async let releasedWezterm = releaseFifo(weztermFifo) { !weztermHandle.hasAttachedProcess }
+        let (tmuxDone, weztermDone) = await (releasedTmux, releasedWezterm)
+        #expect(tmuxDone && weztermDone)
+        try await mainActorWait { finished }
+        #expect(outcome == nil)
+        #expect(runCount == 4, "all three tmux steps and wezterm complete without cancelling each other")
+
+        // Negative: cancelling the scope stops both concurrent siblings and skips remaining tmux steps.
+        let cancelScope = JumpCancellation()
+        var cancelLaunches = 0
+        var cancelExits: [Int32] = []
+        var cancelFinished = false
+        var cancelIO = liveIO
+        cancelIO.isExecutable = { $0 == "/opt/homebrew/bin/tmux" || $0 == "/opt/homebrew/bin/wezterm" }
+        cancelIO.openApp = { _, _, done in done?(true) }
+        cancelIO.runWithHandle = { _, _, handle, done in
+            cancelLaunches += 1
+            liveIO.runWithHandle?(hung, [], handle) { code, output in
+                cancelExits.append(code)
+                done?(code, output)
+            }
+        }
+        Jumper.jump(to: live("sib-cancel", env: sessionEnv), io: cancelIO.scoped(to: cancelScope)) { _ in
+            cancelFinished = true
+        }
+        try await mainActorWait { cancelLaunches == 2 }
+        cancelScope.cancel()
+        try await mainActorWait { cancelFinished }
+        #expect(cancelLaunches == 2, "remaining tmux commands are skipped once cancelled")
+        #expect(cancelExits == [SIGTERM, SIGTERM])
     }
 }
