@@ -453,7 +453,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     private final class Silent: SoundPreviewing {
         func preview(_ c: SoundChoice, as moment: SoundMoment) {}
-        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
         func stopPreview() {}
     }
 

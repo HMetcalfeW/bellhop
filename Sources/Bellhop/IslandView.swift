@@ -94,6 +94,13 @@ final class IslandUI {
     var settingsOpen = false
     /// The settings state. Nil until the first gear press; the mount reads it from here.
     var settingsModel: SettingsModel?
+    var availableSettingsHeight: CGFloat = .infinity
+
+    func settingsPageHeight(_ model: SettingsModel?) -> CGFloat {
+        let recovery = jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight
+        return SettingsLayout.visibleHeight(for: model?.route, preferred: model?.pageHeight ?? SettingsLayout.root,
+                                            available: max(0, availableSettingsHeight - recovery))
+    }
     var taskUsage: TaskUsage?
     var newTaskOpen = false
     var newTaskModel: NewTaskModel?
@@ -385,9 +392,12 @@ enum Metrics {
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
-            if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height + recovery) }
+            if ui.newTaskOpen {
+                let chooserOpen = ui.newTaskModel?.openList != nil
+                return CGSize(width: expandedWidth, height: n.height + NewTaskView.height(chooserOpen: chooserOpen) + recovery)
+            }
             if ui.settingsOpen {
-                let pageHeight = ui.settingsModel?.pageHeight ?? SettingsLayout.root
+                let pageHeight = ui.settingsPageHeight(ui.settingsModel)
                 return SettingsView.bodySize(notch: n, pageHeight: pageHeight + recovery)
             }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
@@ -410,7 +420,8 @@ enum Metrics {
     static func panelSize(notch: CGSize) -> CGSize {
         CGSize(
             width: expandedWidth + 2 * ear(.expanded) + 2 * shadowSide,
-            height: notch.height + max(maxList + UsageStrip.height + footer, SettingsLayout.height, NewTaskView.height) + shadowBelow
+            height: notch.height + max(maxList + UsageStrip.height + footer, SettingsLayout.height,
+                                      NewTaskView.height(chooserOpen: true) + jumpRecoveryHeight) + shadowBelow
         )
     }
 

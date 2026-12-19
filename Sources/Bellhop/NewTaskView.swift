@@ -164,11 +164,30 @@ struct NewTaskButton: View {
 }
 
 struct NewTaskView: View {
-    static let height: CGFloat = 363
     static let lineHeight: CGFloat = 24
-    /// Six lines: the folder section, or the list that opens in its place.
-    static let regionHeight: CGFloat = 6 * lineHeight
+    static let regionHeight = CGFloat(NewTaskListLayout.lines) * lineHeight
     static let modelButtonWidth: CGFloat = 232
+    private static let effortButtonWidth: CGFloat = 136
+    static let horizontalInset: CGFloat = 20
+    static let tileSpacing: CGFloat = 8
+    static let tileInset: CGFloat = 8
+    static let usageSpacing: CGFloat = 8
+    static let resetMinimumScale: CGFloat = 0.9
+    private static let topInset: CGFloat = 6
+    private static let tileHeight: CGFloat = 76
+    private static let sectionGap: CGFloat = 10
+    private static let folderHeight: CGFloat = 28
+    private static let promptGap: CGFloat = 8
+    private static let promptHeight: CGFloat = 32
+    private static let launchGap: CGFloat = 6
+    private static let launchHeight: CGFloat = 32
+    private static let bottomInset: CGFloat = 12
+
+    static let height = topInset + tileHeight + sectionGap + lineHeight + sectionGap + folderHeight
+        + promptGap + promptHeight + launchGap + launchHeight + bottomInset
+
+    static func height(chooserOpen: Bool) -> CGFloat { height + (chooserOpen ? regionHeight : 0) }
+
     let ui: IslandUI
     @Bindable var model: NewTaskModel
     let usage: TaskUsage
@@ -179,41 +198,43 @@ struct NewTaskView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 4) {
-                Image(systemName: "chevron.left").font(.system(size: 9, weight: .semibold))
-                Text("New task").font(.system(size: 12, weight: .semibold))
-            }
-            .foregroundStyle(Theme.text1)
-            .frame(height: ui.notch.height)
-            .accessibilityLabel("Back to sessions")
-            .islandTarget(.newTask(.back))
-
-            HStack(spacing: 8) {
+            header
+            HStack(spacing: Self.tileSpacing) {
                 ForEach(TaskHarness.allCases, id: \.self) { tile($0) }
             }
-            .padding(.top, 6)
-            choiceRow.padding(.top, 10)
-            Group {
-                if let layout = model.listLayout { choiceList(layout) } else { folderPicker }
+            .padding(.top, Self.topInset)
+            choiceRow.padding(.top, Self.sectionGap)
+            if let layout = model.listLayout {
+                choiceList(layout)
+                    .frame(height: Self.regionHeight, alignment: .top)
             }
-            .frame(height: Self.regionHeight, alignment: .top)
-            .padding(.top, 10)
-            Spacer(minLength: 4)
-            promptField
-            HStack(spacing: 10) {
-                control(model.launching ? "Opening Terminal…" : "Launch in \(model.harness.name)",
-                        .launch, enabled: !model.launching)
-                if let message = model.message {
-                    Text(message).font(.system(size: 11)).foregroundStyle(Phase.error.tint)
-                        .lineLimit(2).accessibilityAddTraits(.updatesFrequently)
+            VStack(alignment: .leading, spacing: 0) {
+                folderRow
+                if model.openList == .folder {
+                    folderList.frame(height: Self.regionHeight, alignment: .top)
                 }
-                Spacer(minLength: 0)
+                promptField.padding(.top, Self.promptGap)
+                launchRow.padding(.top, Self.launchGap)
             }
-            .frame(height: 32)
+            .padding(.top, Self.sectionGap)
         }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 12)
-        .frame(height: Self.height + ui.notch.height, alignment: .top)
+        .padding(.horizontal, Self.horizontalInset)
+        .padding(.bottom, Self.bottomInset)
+        .frame(height: Self.height(chooserOpen: model.openList != nil) + ui.notch.height, alignment: .top)
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            SettingsBackDisc(hot: ui.hovered == .newTask(.back))
+                .accessibilityLabel("Back to sessions")
+                .islandTarget(.newTask(.back))
+            Text("New task")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+                .accessibilityAddTraits(.isHeader)
+        }
+        .padding(.leading, -2)
+        .frame(height: ui.notch.height)
     }
 
     private func tile(_ harness: TaskHarness) -> some View {
@@ -232,33 +253,46 @@ struct NewTaskView: View {
             HStack(spacing: 5) {
                 Text(harness.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
                 if selected {
-                    Image(systemName: "checkmark").accessibilityLabel("Selected").foregroundStyle(Theme.text1)
+                    Image(systemName: "checkmark").accessibilityHidden(true).foregroundStyle(Theme.text1)
                 }
                 Spacer(minLength: 0)
-                if more { Text("More headroom").foregroundStyle(Phase.yourTurn.tint) }
+                if more { Text("More headroom").foregroundStyle(Theme.text2) }
             }
             if shown {
                 if summary.reportedLimit {
-                    Text("Rate limit reported").foregroundStyle(Phase.error.tint)
+                    Text("Rate limit reported").foregroundStyle(Theme.text1)
                 } else {
                     ForEach(Array(UsageStrip.windows(summary, now: now).enumerated()), id: \.offset) { _, label in
-                        Text(label.full).foregroundStyle(Theme.text2)
+                        HStack(spacing: Self.usageSpacing) {
+                            Text(label.remaining)
+                                .fontWeight(label.isLow ? .semibold : .regular)
+                                .foregroundStyle(label.isLow ? Theme.text1 : Theme.text2)
+                                .layoutPriority(1)
+                            Text(label.reset)
+                                .foregroundStyle(Theme.text2)
+                                .minimumScaleFactor(Self.resetMinimumScale)
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(label.full)
                     }
                 }
-                Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
+                Text(UsageLabel.detail(summary, now: now))
+                    .foregroundStyle(Theme.text2)
+                    .fontWeight(summary.status == .stale || summary.status == .reset ? .semibold : .regular)
             }
             Spacer(minLength: 0)
         }
         .font(Theme.mono(10))
         .lineLimit(1)
-        .padding(8)
-        .frame(height: 81, alignment: .top)
+        .padding(Self.tileInset)
+        .frame(height: Self.tileHeight, alignment: .top)
         .background(backing, in: RoundedRectangle(cornerRadius: 8))
         .overlay {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(ui.hovered == target ? AnyShapeStyle(Theme.text3) : AnyShapeStyle(Theme.hairline))
         }
         .islandTarget(target)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: Model and effort
@@ -284,16 +318,18 @@ struct NewTaskView: View {
         let target = IslandTarget.newTask(action)
         let hot = (ui.hovered == target && enabled) || open
         let label = HStack(spacing: 6) {
-            Text(RowText.truncateMiddle(value, limit: 28)).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+            Text(value).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
             Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(Theme.text3)
+                .fixedSize()
         }
         .foregroundStyle(enabled ? Theme.text1 : Theme.text3)
         .padding(.horizontal, 10)
-        .frame(height: Self.lineHeight)
-        .fixedSize()
+        .frame(width: action == .modelList ? Self.modelButtonWidth : Self.effortButtonWidth, height: Self.lineHeight)
         .background(hot ? Theme.fillStrong : Theme.fillRaised, in: RoundedRectangle(cornerRadius: 6))
         .accessibilityLabel("\(name), \(value)")
+        .help(value)
         return Group {
             if enabled { label.islandTarget(target) } else { label }
         }
@@ -321,7 +357,7 @@ struct NewTaskView: View {
         .background(Theme.fillHover, in: RoundedRectangle(cornerRadius: 6))
     }
 
-    /// The open list, in the folder section's place: ticked rows in up to three columns, and a status line.
+    /// Ticked rows in up to three columns, with a status line when needed.
     private func choiceList(_ layout: NewTaskListLayout) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
@@ -366,28 +402,59 @@ struct NewTaskView: View {
         .accessibilityAddTraits(row.selected ? .isSelected : [])
     }
 
-    private var folderPicker: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text("Folder").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2)
-                Text(model.folder.map(abbreviate) ?? "Choose a folder")
-                    .font(Theme.mono(11)).foregroundStyle(Theme.text1)
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                control("Choose…", .chooseFolder)
-            }
+    private var folderRow: some View {
+        let target = IslandTarget.newTask(.folderList)
+        let open = model.openList == .folder
+        return HStack(spacing: 8) {
+            Label("Folder", systemImage: "folder")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.text2)
+                .fixedSize()
+            Spacer(minLength: 4)
+            Text(model.folder.map(abbreviate) ?? "Choose a folder")
+                .font(Theme.mono(11))
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Image(systemName: open ? "chevron.up" : "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(Theme.text2)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Self.folderHeight)
+        .background(open || ui.hovered == target ? Theme.fillStrong : Theme.fillRaised,
+                    in: RoundedRectangle(cornerRadius: 6))
+        .islandTarget(target)
+        .accessibilityLabel(model.folder.map { "Folder, \($0)" } ?? "Choose a folder")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .help(model.folder ?? "Choose a folder")
+    }
+
+    private var folderList: some View {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(model.recent.enumerated()), id: \.offset) { index, path in
                 let target = IslandTarget.newTask(.recentFolder(index))
-                Label(abbreviate(path), systemImage: model.folder == path ? "checkmark" : "folder")
-                    .font(Theme.mono(11)).foregroundStyle(model.folder == path ? Theme.text1 : Theme.text2)
-                    .lineLimit(1).truncationMode(.middle)
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 22)
-                    .background(HoverFill(hot: ui.hovered == target, radius: 5))
-                    .islandTarget(target)
+                folderListRow(abbreviate(path), symbol: model.folder == path ? "checkmark" : "folder", target: target)
+                    .accessibilityLabel(path)
+                    .accessibilityAddTraits(model.folder == path ? .isSelected : [])
+                    .help(path)
             }
+            folderListRow("Browse…", symbol: "folder.badge.plus", target: .newTask(.chooseFolder))
         }
+    }
+
+    private func folderListRow(_ title: String, symbol: String, target: IslandTarget) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).frame(width: 14).accessibilityHidden(true)
+            Text(title).lineLimit(1).truncationMode(.middle)
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.text1)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: Self.lineHeight)
+        .background(HoverFill(hot: ui.hovered == target, radius: 5))
+        .islandTarget(target)
     }
 
     private var promptField: some View {
@@ -395,7 +462,10 @@ struct NewTaskView: View {
             Text("Prompt").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2)
             Group {
                 if snapshot {
-                    Text(model.prompt.isEmpty ? "What should it do?" : model.prompt).foregroundStyle(Theme.text2)
+                    Text(model.prompt.isEmpty ? "What should it do?" : model.prompt)
+                        .font(.system(size: 12))
+                        .foregroundStyle(model.prompt.isEmpty ? Theme.text3 : Theme.text1)
+                        .lineLimit(1)
                 } else {
                     SearchField(text: $model.prompt, placeholder: "What should it do?", onSubmit: {
                         perform?(.newTask(.launch))
@@ -406,19 +476,43 @@ struct NewTaskView: View {
             }
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 28)
-            .background(Theme.fillHover, in: RoundedRectangle(cornerRadius: 6))
+            .frame(height: Self.promptHeight)
+            .background(Theme.fillRaised, in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(model.focusedField == .prompt ? Theme.text2 : Theme.text4)
+                    .allowsHitTesting(false)
+            }
         }
+    }
+
+    private var launchRow: some View {
+        HStack(spacing: 10) {
+            if let message = model.message {
+                Text(message).font(.system(size: 11)).foregroundStyle(Phase.error.tint)
+                    .lineLimit(2).accessibilityAddTraits(.updatesFrequently)
+            }
+            Spacer(minLength: 0)
+            control(model.launching ? "Opening Terminal…" : "Launch in \(model.harness.name)",
+                    .launch, enabled: !model.launching)
+                .fixedSize()
+        }
+        .frame(height: Self.launchHeight)
     }
 
     private func control(_ title: String, _ action: NewTaskAction, enabled: Bool = true) -> some View {
         let target = IslandTarget.newTask(action)
+        let primary = action == .launch && enabled
+        let hot = ui.hovered == target && enabled
         let label = Text(title).font(.system(size: 11, weight: .semibold))
             .foregroundStyle(enabled ? Theme.text1 : Theme.text3)
             .padding(.horizontal, 10)
-            .frame(height: 24)
-            .background(ui.hovered == target && enabled ? Theme.fillStrong : Theme.fillRaised,
-                        in: RoundedRectangle(cornerRadius: 6))
+            .frame(height: action == .launch ? Self.launchHeight : Self.lineHeight)
+            .background {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(primary ? AnyShapeStyle(Theme.fillControl) : AnyShapeStyle(hot ? Theme.fillStrong : Theme.fillRaised))
+                    .overlay(HoverFill(hot: primary && hot, radius: 6))
+            }
         return Group {
             if enabled { label.islandTarget(target) } else { label }
         }

@@ -319,6 +319,33 @@ import Testing
         #expect(!more(.claude, .codex))
     }
 
+    @Test func newTaskCanKeepBothWindowsAndAStaleReadingLegibleInEachTile() throws {
+        let now = at(0)
+        let longPeriod = 52_559_999
+        let maxAge = Double(longPeriod) * 60
+        let resetAt = now.addingTimeInterval(maxAge).timeIntervalSince1970
+        let longWindow = try #require(LimitWindow(minutes: longPeriod, used: 99.5, reset: resetAt))
+        let week = try #require(LimitWindow(minutes: 10_080, used: 39, reset: nil))
+        let reading = UsageReading(windows: [longWindow, week], seenAt: now.addingTimeInterval(-maxAge))
+        let summary = UsageSummary(reading: reading, failure: nil, now: now)
+        let windows = UsageStrip.windows(summary, now: now)
+        #expect(windows.count == 2)
+        #expect(windows.contains { $0.isLow && $0.remaining.contains("<1% left") && $0.reset.contains("36499d") })
+        #expect(windows.contains { $0.remaining == "Week 61% left" && $0.reset == "reset unknown" })
+        let detail = UsageLabel.detail(summary, now: now)
+        #expect(detail == "Stale · 36499d 23h ago")
+
+        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        let tileWidth = (Metrics.expandedWidth - 2 * NewTaskView.horizontalInset - NewTaskView.tileSpacing) / 2
+        let tileContentWidth = tileWidth - 2 * NewTaskView.tileInset
+        for window in windows {
+            let resetWidth = width(window.reset) * NewTaskView.resetMinimumScale
+            #expect(width(window.remaining) + NewTaskView.usageSpacing + resetWidth <= tileContentWidth)
+        }
+        #expect(width(detail) <= tileContentWidth)
+    }
+
     // MARK: Antigravity's reading file
 
     private func supportWithAgyReading(_ reading: UsageReading?) throws -> URL {
