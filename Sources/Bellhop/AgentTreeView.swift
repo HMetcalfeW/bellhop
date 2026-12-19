@@ -202,6 +202,8 @@ extension IslandUI {
 struct AgentTreeView: View {
     let session: AgentSession
     let ui: IslandUI
+    @Environment(\.islandGradientActive) private var gradientActive
+    @Environment(\.contrastIncreased) private var increasedContrast
     var referenceDate: Date?
 
     var body: some View {
@@ -266,11 +268,16 @@ struct AgentTreeView: View {
     }
 
     private func nodeRow(_ row: AgentTreeLayout.Row, indent: CGFloat, now: Date) -> some View {
-        HStack(spacing: 7) {
+        let tint = gradientActive && !increasedContrast
+            ? Theme.sessionStateTint(row.phase, preferences: ui.appearance.preferences) : nil
+        return HStack(spacing: 7) {
             disclosure(row.isOpen)
             Circle()
-                .fill(row.phase.tint)
+                .fill(tint.map { Color(hex: $0.dot) } ?? row.phase.tint)
                 .frame(width: 5, height: 5)
+                .background {
+                    if tint != nil { Circle().fill(Theme.surface).padding(-2) }
+                }
                 .accessibilityHidden(true)
             Text(row.name)
                 .font(.system(size: 12, weight: .medium))
@@ -280,8 +287,10 @@ struct AgentTreeView: View {
             Spacer(minLength: 4)
             Text(row.stateText)
                 .font(.system(size: 11))
-                .foregroundStyle(Theme.text2)
+                .foregroundStyle(tint.map { Color(hex: $0.label) } ?? Theme.text2.color(increased: increasedContrast))
                 .fixedSize()
+                .padding(.horizontal, tint == nil ? 0 : 5)
+                .background(tint == nil ? Color.clear : Theme.sessionStateBacking, in: Capsule())
             if let start = row.startedAt {
                 Elapsed(since: start, referenceDate: now).fixedSize()
             }

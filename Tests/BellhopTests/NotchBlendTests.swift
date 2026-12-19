@@ -247,18 +247,14 @@ private let notchBody = [
         let s = store(phase)
         let px = try render(s, mode: .expanded)
         let left = body(.expanded, s.ordered).left
-        // The icon sits 20 pt in (list inset, row inset); its top is the header, list pad, section
-        // header and the row's 11 pt padding plus the 2 pt nudge down. The dot is centred 3 pt
-        // inside the icon's bottom-trailing corner.
-        let x = left + 20 + 32 - 3
-        let y = notch.height + Metrics.listPadTop + Metrics.sectionHeader + 11 + 2 + 32 - 3
-        let got = px.rgba(Int(x * scale), Int(y * scale))
+        let center = try #require(dotCentres(s.ordered, left: left).first)
+        let got = px.rgba(Int(center.x * scale), Int(center.y * scale))
         let want = ColorMath.rgb(phase.tintHex)
         func off(_ have: UInt8, _ want: Double) -> Int { abs(Int(have) - Int((want * 255).rounded())) }
         // ImageRenderer's colour management moves a saturated sRGB colour by up to 5 of 255 on
         // the way to these pixels, so "the phase's colour" is held to 6.
         let worst = max(off(got.r, want.r), off(got.g, want.g), off(got.b, want.b))
-        #expect(worst <= 6, "\(phase): \(got) at (\(x), \(y)), \(worst) off")
+        #expect(worst <= 6, "\(phase): \(got) at \(center), \(worst) off")
     }
 
     @Test(arguments: Phase.allCases, [IslandMode.peek, .expanded])
@@ -279,16 +275,18 @@ private let notchBody = [
     }
 
     /// Where each live row's state dot is, in the canvas.
-    private func dotCentres(_ sessions: [AgentSession], left: CGFloat, top: CGFloat, indent: CGFloat,
-                            groups: Bool) -> [CGPoint] {
-        let labels = RowLabels(sessions)
-        var y = top
+    private func dotCentres(_ sessions: [AgentSession], left: CGFloat) -> [CGPoint] {
+        var y = notch.height + Metrics.listPadTop
         var centres: [CGPoint] = []
         for g in Metrics.groups(sessions) {
-            if groups { y += Metrics.sectionHeader }
+            y += Metrics.sectionHeader
             for s in g.sessions {
-                centres.append(CGPoint(x: left + indent + 29, y: y + 11 + 2 + 29))
-                y += Metrics.rowHeight(s, labels: labels)
+                let plan = SessionRowLayout(s, detail: .standard)
+                let supplement = s.phase == .attention && s.attention?.hasAction == true || Metrics.hasChildren(s)
+                let contentHeight = max(33, plan.lineHeight * (supplement ? 3 : 2))
+                // The icon and its 1 pt nudge are top-aligned inside the centered content.
+                centres.append(CGPoint(x: left + 20 + 29, y: y + (plan.height - contentHeight) / 2 + 1 + 29))
+                y += plan.height + AgentTreeLayout(session: s, disclosure: .init()).height
             }
             y += Metrics.sectionGap
         }
@@ -302,7 +300,7 @@ private let notchBody = [
         // Expanded: a dot on each row's icon, and one beside the header count.
         let px = try render(s, mode: .expanded)
         let (left, size) = body(.expanded, sessions)
-        let rows = dotCentres(sessions, left: left, top: notch.height + Metrics.listPadTop, indent: 20, groups: true)
+        let rows = dotCentres(sessions, left: left)
         #expect(rows.count == 5)
         let header = CGRect(x: left, y: 0, width: size.width, height: notch.height)
         let listAndFooter = CGRect(x: left, y: notch.height, width: size.width, height: size.height - notch.height - 22)
@@ -315,14 +313,21 @@ private let notchBody = [
         let spread = max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0))
         #expect(spread <= 8, "the header's colour spans \(spread) pt: more than one 6 pt dot")
 
-        // Peek: the one row's icon dot, and nothing in the band above it (no dot beside the state word).
+        // Peek: the decision bell outside the camera and the row's provider mark carry the hue.
         let one = store(.attention)
         let ppx = try render(one, mode: .peek)
         let (pleft, psize) = body(.peek, one.ordered)
-        let peekDot = [CGPoint(x: pleft + 20 + 29, y: notch.height + 11 + 2 + 29)]
-        let peekBand = CGRect(x: pleft, y: 0, width: psize.width, height: psize.height - 22)
-        let peekStrays = await scan(ppx) { $0.chroma(in: peekBand, over: 24, awayFrom: peekDot, radius: 5) }
-        #expect(peekStrays.isEmpty, "peek: \(peekStrays.count) coloured pixels outside the dot, first \(peekStrays.prefix(3))")
+        let bell = CGRect(x: pleft + 19, y: (notch.height - 15) / 2, width: 17, height: 15)
+        let peekDot = CGPoint(x: pleft + 20 + 25, y: notch.height + Metrics.decisionPeekRow / 2 + 11)
+        // The backdrop can show through the antialiased corners below the straight sides.
+        let radius = Metrics.bottomRadius(.peek)
+        let sides = CGRect(x: pleft, y: 0, width: psize.width, height: psize.height - radius)
+        let bottom = CGRect(x: pleft + radius, y: sides.maxY, width: psize.width - 2 * radius, height: radius)
+        let chroma = await scan(ppx) { pixels in
+            [sides, bottom].flatMap { pixels.chroma(in: $0, over: 24, awayFrom: [peekDot], radius: 5) }
+        }
+        #expect(chroma.contains(where: bell.contains), "the question peek shows the amber bell")
+        #expect(chroma.allSatisfy(bell.contains), "peek colour stays inside the bell or provider mark")
     }
 
     /// Git context is plain text in the meta's grey: a row with a pull request draws exactly as many
@@ -359,7 +364,7 @@ private let notchBody = [
         let sessions = s.ordered
         let px = try render(s, mode: .expanded, installedIcon: AgentIcon.Found(image: orangeIcon(), fullBleed: fullBleed))
         let (left, size) = body(.expanded, sessions)
-        let dots = dotCentres(sessions, left: left, top: notch.height + Metrics.listPadTop, indent: 20, groups: true)
+        let dots = dotCentres(sessions, left: left)
         // The dot sits 29 pt into a 32 pt tile; an app icon overdraws its tile by 1.6 pt a side.
         let tiles = dots.map { CGRect(x: $0.x - 29 - 2, y: $0.y - 29 - 2, width: 36, height: 36) }
         let listAndFooter = CGRect(x: left, y: notch.height, width: size.width, height: size.height - notch.height - 22)

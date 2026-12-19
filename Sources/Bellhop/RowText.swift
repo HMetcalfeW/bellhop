@@ -4,6 +4,79 @@ import Foundation
 /// rules are testable without building a view.
 enum RowText {
     static let possiblyStale = "Possibly stale"
+
+    static func sessionStatus(_ readout: SessionReadout, possiblyStaleApproval: Bool) -> String {
+        if possiblyStaleApproval { return possiblyStale }
+        switch readout.state {
+        case .request(let request):
+            return switch request.kind {
+            case .question: "Question"
+            case .permission: "Permission"
+            case .plan: "Plan review"
+            case .input: "Input needed"
+            }
+        case .needsYou: return "Needs you"
+        case .failed: return "Failed"
+        case .working: return "Working"
+        case .ready: return "Ready"
+        case .yourTurn: return "Your turn"
+        case .unknown: return readout.freshness.isStale ? "Stale" : "Unknown"
+        }
+    }
+
+    static func sessionMark(_ state: SessionReadout.State) -> Phase {
+        switch state {
+        case .request, .needsYou: .attention
+        case .failed: .error
+        case .working: .working
+        case .yourTurn: .yourTurn
+        case .ready, .unknown: .idle
+        }
+    }
+
+    static func sessionActivity(
+        _ session: AgentSession, readout: SessionReadout, detail: AppearancePreferences.Detail
+    ) -> Activity? {
+        switch readout.state {
+        case .request, .needsYou, .failed:
+            return activity(session)
+        default: break
+        }
+        guard detail != .brief else { return nil }
+        switch readout.state {
+        case .working:
+            guard let action = readout.lastAction else { return Activity(text: "No tool activity reported", style: .dim) }
+            let actor: String? = switch action.source {
+            case .subagent(let name): name ?? "Subagent"
+            case .main, .session: nil
+            }
+            return Activity(text: [actor, [action.verb, action.object].compactMap { $0 }.joined(separator: " ")]
+                .compactMap { $0 }.joined(separator: metaSeparator))
+        case .unknown:
+            return Activity(text: readout.freshness.isStale ? "No recent activity" : "No activity reported", style: .dim)
+        default:
+            return activity(session)
+        }
+    }
+
+    static func sessionAge(_ freshness: SessionReadout.Freshness) -> String? {
+        switch freshness {
+        case .fresh(let age), .stale(let age): Elapsed.format(age)
+        case .unknown: nil
+        }
+    }
+
+    static func sessionContext(_ readout: SessionReadout) -> String? {
+        let parts = [readout.agent, readout.branch, readout.model].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: metaSeparator)
+    }
+
+    static func sessionEvent(_ event: SessionReadout.Event) -> String {
+        switch event.kind {
+        case .promptSubmitted: "Prompt submitted"
+        case .subagentObserved(let name): "Subagent observed" + (name.map { " · \($0)" } ?? "")
+        }
+    }
     // MARK: Activity (line two of a live row)
 
     struct Activity: Equatable {
@@ -88,14 +161,19 @@ enum RowText {
 
     // MARK: Action details (line three of a needs-you row)
 
+    static func approvalMatchesPreview(_ s: AgentSession, request: LocalRequest) -> Bool {
+        s.phase == .attention && s.attention?.kind == .permission
+            && request.sessionID == s.id && request.agent == s.agent
+            && request.cwd.utf8.elementsEqual(s.cwd.utf8)
+            && s.matchesPermissionRequest(tool: request.tool, digest: request.inputDigest,
+                                          cwd: request.cwd, agentID: request.agentID)
+    }
+
     static func approvalReference(_ s: AgentSession, visibleApproval: ApprovalDisplay?) -> String? {
-        guard s.phase == .attention, let attention = s.attention, attention.kind == .permission,
+        guard let attention = s.attention,
               let detail = attention.detail, !detail.isEmpty,
               visibleApproval?.position?.count == 1, let request = visibleApproval?.open,
-              request.sessionID == s.id, request.agent == s.agent,
-              request.cwd.utf8.elementsEqual(s.cwd.utf8),
-              s.matchesPermissionRequest(tool: request.tool, digest: request.inputDigest,
-                                         cwd: request.cwd, agentID: request.agentID)
+              approvalMatchesPreview(s, request: request)
         else { return nil }
 
         // The card and row update independently. Only replace text the card shows whole.
@@ -183,14 +261,26 @@ enum RowText {
     }
 
     /// "2 need you" in the needs-you palette, else "1 working", else nothing.
-    static func headerRight(_ sessions: [AgentSession]) -> HeaderCount? {
-        let attention = sessions.filter { $0.phase == .attention }.count
-        let errors = sessions.filter { $0.phase == .error }.count
-        let need = attention + errors
+    static func headerRight(_ sessions: [AgentSession], localWaiting: Set<String>? = nil, now: Date? = nil) -> HeaderCount? {
+        let attention: Int
+        let need: Int
+        if let localWaiting {
+            let waiting = WaitingSessions.ids(in: sessions, localWaiting: localWaiting)
+            attention = waiting.count
+            need = waiting.union(sessions.lazy.filter { $0.phase == .error }.map(\.id)).count
+        } else {
+            attention = sessions.filter { $0.phase == .attention }.count
+            need = attention + sessions.filter { $0.phase == .error }.count
+        }
         if need > 0 {
             return HeaderCount(text: "\(need) need\(need == 1 ? "s" : "") you", phase: attention > 0 ? .attention : .error)
         }
-        let working = sessions.filter { $0.phase == .working }.count
+        let working = sessions.filter { session in
+            guard session.phase == .working else { return false }
+            guard let now else { return true }
+            let age = now.timeIntervalSince(session.updatedAt)
+            return session.updatedAt > .distantPast && age >= 0 && age < SessionReadout.staleAfter
+        }.count
         return working > 0 ? HeaderCount(text: "\(working) working", phase: .working) : nil
     }
 
@@ -214,17 +304,20 @@ enum RowText {
         let count: Int?
     }
 
-    static func sectionCounts(_ group: SessionGroup) -> [SectionCount] {
-        guard group.title == sectionTitle(.yourTurn) else {
-            return [SectionCount(title: group.title, count: group.sessions.count)]
+    static func sectionCounts(_ group: SessionGroup, readouts: [String: SessionReadout] = [:]) -> [SectionCount] {
+        var totals: [String: Int] = [:]
+        for session in group.sessions {
+            let title: String
+            if let readout = readouts[session.id], readout.state == .unknown {
+                title = readout.freshness.isStale ? "Stale" : "Unknown"
+            } else {
+                title = session.phase == .idle ? "Ready" : sectionTitle(session.phase)
+            }
+            totals[title, default: 0] += 1
         }
-        let finished = group.sessions.filter { $0.phase == .yourTurn }.count
-        let ready = group.sessions.filter { $0.phase == .idle }.count
-        var counts: [SectionCount] = []
-        if finished > 0 { counts.append(SectionCount(title: group.title, count: finished)) }
-        if ready > 0 { counts.append(SectionCount(title: "Ready", count: ready)) }
-        // A frozen section can outlast the states that put its rows there.
-        return counts.isEmpty ? [SectionCount(title: group.title, count: nil)] : counts
+        let labels = ["Needs you", "Your turn", "Ready", "Working", "Stale", "Unknown"]
+        let order = [group.title] + labels.filter { $0 != group.title }
+        return order.compactMap { title in totals[title].map { SectionCount(title: title, count: $0) } }
     }
 
     // MARK: Meta

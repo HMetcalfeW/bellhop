@@ -8,6 +8,7 @@ import SwiftUI
 enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
     case jump(String)      // live session id
+    case sessionDetails(String)
     case agentTree(String)
     case agentNode(session: String, agent: String)
     case resume(String)    // history session id
@@ -27,6 +28,8 @@ enum IslandTarget: Hashable {
     case notice(NoticeAction)  // the button on a status notice
     case externalNotice(ExternalNoticeAction)  // an external signal row or its controls
     case approval(ApprovalAction)  // a control of the approval card or of a stub under it
+    case approvalSessionDetails(String)
+    case approvalSessionDismiss(String)
     /// The card's own stop in the keyboard order, and the pointer's target over its body. Performing
     /// it does nothing: Return, Space and Delete on a highlighted card decide nothing.
     case approvalCard
@@ -35,19 +38,18 @@ enum IslandTarget: Hashable {
         self == .retryJump || self == .resumeClosedSession || self == .automationSettings || self == .dismissJumpRecovery
     }
 
-    /// Part of the approval card or its stubs: none of these is a row of the list, none is a key row
-    /// except the card itself, and none names a session for Delete or the right-click menu.
+    /// Part of the pinned approval card or its stubs, outside the scrolling list.
     var isApprovalSurface: Bool {
         switch self {
-        case .approval, .approvalCard: true
+        case .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: true
         default: false
         }
     }
 
-    /// The live session a row, or its ×, stands for.
+    /// The live session a row or a pinned session control stands for.
     var sessionID: String? {
         switch self {
-        case .jump(let id), .dismiss(let id): id
+        case .jump(let id), .dismiss(let id), .approvalSessionDetails(let id), .approvalSessionDismiss(let id): id
         default: nil
         }
     }
@@ -66,11 +68,19 @@ enum IslandTarget: Hashable {
         default: nil
         }
     }
+
+    var sessionDetailsID: String? {
+        switch self {
+        case .sessionDetails(let id), .approvalSessionDetails(let id): id
+        default: nil
+        }
+    }
+
     /// A row that names one session: its jump, or its ×. A click on one acts on that session, so it
     /// must land on the row the pointer was aimed at (`InteractionPolicy.click`).
     var namesSession: Bool {
         switch self {
-        case .jump, .resume, .dismiss: true
+        case .jump, .resume, .dismiss, .sessionDetails, .approvalSessionDetails, .approvalSessionDismiss: true
         default: false
         }
     }
@@ -93,9 +103,9 @@ enum IslandTarget: Hashable {
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
+        case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
         case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
-             .externalNotice, .approval, .approvalCard: false
+             .externalNotice, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
         case .settings(let action): action.inList
         }
     }
@@ -103,14 +113,14 @@ enum IslandTarget: Hashable {
     /// Default scroll region used when a synthetic test builds a `TargetFrame` outside SwiftUI environment propagation.
     var fallbackScrollRegion: ScrollRegion? {
         switch self {
-        case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
+        case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
             .sessions
         case .externalNotice:
             .externalSignals
         case .settings(let action):
             action.inList ? .subMode : nil
         case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
-             .newTask, .notice, .approval, .approvalCard:
+             .newTask, .notice, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil
         }
     }

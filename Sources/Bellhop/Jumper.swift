@@ -18,6 +18,7 @@ enum JumpLog {
         case nil: "none"
         case .open?: "open"
         case .jump(let id)?: "jump(\(id))"
+        case .sessionDetails?: "sessionDetails"
         case .agentTree?: "agentTree"
         case .agentNode?: "agentNode"
         case .resume(let id)?: "resume(\(id))"
@@ -42,6 +43,8 @@ enum JumpLog {
             }
         case .approval?: "approval"
         case .approvalCard?: "approvalCard"
+        case .approvalSessionDetails?: "approvalSessionDetails"
+        case .approvalSessionDismiss?: "approvalSessionDismiss"
         }
     }
 

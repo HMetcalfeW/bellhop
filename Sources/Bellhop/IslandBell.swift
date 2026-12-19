@@ -1,0 +1,196 @@
+import SwiftUI
+
+enum WaitingSessions {
+    /// Rows are top-level sessions. A child's request belongs to its parent, and the coordinator's
+    /// live waiters can outlast the row event. A stale worker approval alone is uncertain.
+    static func ids(in sessions: [AgentSession], localWaiting: Set<String>) -> Set<String> {
+        Set(sessions.lazy.filter { session in
+            localWaiting.contains(session.id)
+                || (session.phase == .attention && (!session.possiblyStaleApproval || session.openQuestions != nil))
+        }.map(\.id))
+    }
+}
+
+struct IslandBellSummary: Equatable {
+    enum Status: String {
+        case check = "Check"
+        case failed = "Failed"
+        case ready = "Ready"
+        case stale = "Stale"
+        case working = "Working"
+
+        var phase: Phase {
+            switch self {
+            case .check: .attention
+            case .failed: .error
+            case .ready: .yourTurn
+            case .stale, .working: .working
+            }
+        }
+    }
+
+    let sessionCount: Int
+    let waitingCount: Int
+    let status: Status?
+
+    init(_ sessions: [AgentSession], localWaiting: Set<String>, now: Date) {
+        waitingCount = WaitingSessions.ids(in: sessions, localWaiting: localWaiting).count
+        let lit = !RowText.isQuiet(sessions, now: now) || waitingCount > 0
+        sessionCount = lit ? Set(sessions.lazy.map(\.id)).count : 0
+        if lit && sessions.contains(where: { $0.phase == .error }) {
+            status = .failed
+        } else if lit && waitingCount == 0 {
+            status = Self.routineStatus(sessions, now: now)
+        } else {
+            status = nil
+        }
+    }
+
+    private static func routineStatus(_ sessions: [AgentSession], now: Date) -> Status? {
+        let phase = sessions.min(by: { $0.phase.rank < $1.phase.rank })?.phase
+        switch phase {
+        case .attention: return .check
+        case .error: return .failed
+        case .yourTurn, .idle: return .ready
+        case .working:
+            let observations = sessions.lazy.filter { $0.phase == .working }.map {
+                SessionReadout.freshness(at: $0.updatedAt, now: now)
+            }
+            if observations.contains(where: \.isFresh) { return .working }
+            let hasStaleObservation = observations.contains {
+                if case .stale = $0 { return true }
+                return false
+            }
+            return hasStaleObservation ? .stale : .check
+        case nil: return nil
+        }
+    }
+
+    var sessionLabel: String { RowText.headerLeft(sessionCount: sessionCount, agents: 0) }
+
+    static let wingInset: CGFloat = 10
+    static let wingSpacing: CGFloat = 6
+    private static let stateFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+
+    func wingWidth(notice: Bool) -> CGFloat {
+        guard sessionCount > 0 || notice else { return 0 }
+        let sessions = sessionCount > 0 ? 12 + 5 + RowMeasure.width(String(sessionCount), Self.countFont) : 0
+        var right: [CGFloat] = []
+        if let status {
+            // StateWord puts a 6 pt dot and a 6 pt gap before the failure label.
+            right.append(RowMeasure.width(status.rawValue, Self.stateFont) + (status == .failed ? 12 : 0))
+        }
+        if waitingCount > 0 {
+            right.append(DecisionBell.glyphWidth + DecisionBell.countSpacing
+                         + RowMeasure.width(String(waitingCount), Self.countFont))
+        }
+        if notice { right.append(NoticeMark.diameter) }
+        let indicators = right.reduce(0, +) + CGFloat(max(0, right.count - 1)) * Self.wingSpacing
+        return max(Metrics.wing, max(sessions, indicators) + Self.wingInset)
+    }
+}
+
+struct DecisionPeekContent: Equatable {
+    let kind: String
+    let asker: String
+    let request: String
+    let destination: String
+    let spokenValue: String
+
+    init?(_ session: AgentSession, localWaiting: Set<String>) {
+        let local = localWaiting.contains(session.id)
+        guard session.phase == .attention || (local && session.phase != .error) else { return nil }
+
+        let attention = session.attention
+        kind = switch attention?.kind {
+        case .question: "Question"
+        case .permission: "Permission"
+        case .plan: "Plan review"
+        case .input, nil: local ? "Permission" : "Needs you"
+        }
+        if let childID = session.attentionFrom {
+            let child = session.subagents.first(where: { $0.id == childID })
+            let name = child.map { session.agent == CodexHistory.agent ? $0.displayLabel : $0.type }
+            asker = "\(name.flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent") · \(session.harnessLabel)"
+        } else {
+            asker = session.harnessLabel
+        }
+
+        request = switch attention?.kind {
+        case .question, .plan:
+            attention?.restartDetailsNotice ?? attention?.detail ?? attention?.title ?? "Waiting for you"
+        case .permission, .input, nil:
+            attention?.restartDetailsNotice ?? attention?.title ?? (local ? "Approval requested" : "Waiting for you")
+        }
+        var spoken = [request]
+        if let attention, attention.kind == .question, attention.restartDetailsNotice == nil, !attention.options.isEmpty {
+            spoken.append(RowText.optionHintsText(attention.options))
+        }
+        if let status = PeekPolicy.spokenStatus(for: session, waiting: local) {
+            spoken.append(status)
+        }
+        spokenValue = spoken.joined(separator: ", ")
+
+        if local {
+            // Clicking a local waiter in a peek opens the island, even if a second kind of request
+            // is the latest observed event for that session.
+            destination = attention == nil || attention?.kind == .permission ? "Review in Bellhop" : "Open session"
+        } else if session.agent == CodexHistory.agent && session.origin == .vscode {
+            destination = "Answer in VS Code"
+        } else if session.hasTerminal || session.tuiBound {
+            destination = "Answer in terminal"
+        } else {
+            destination = "Open session"
+        }
+    }
+}
+
+struct DecisionPeekRow: View {
+    let session: AgentSession
+    let content: DecisionPeekContent
+    let title: String
+    let hot: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HarnessMark(phase: .attention, agent: session.agent, size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                    .help(title)
+                Text(content.request)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(2)
+                    .help(content.request)
+                    .accessibilityHidden(true)
+                HStack(spacing: 8) {
+                    Text(content.asker)
+                        .lineLimit(1)
+                        .help(content.asker)
+                    Spacer(minLength: 0)
+                    Text(content.destination)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .accessibilityHidden(true)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.text2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Metrics.decisionPeekRow)
+        .background {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(hot ? Theme.fillWindow : Theme.fillHover)
+                .allowsHitTesting(false)
+        }
+        .islandTarget(.jump(session.id))
+        .accessibilityValue(content.spokenValue)
+    }
+}

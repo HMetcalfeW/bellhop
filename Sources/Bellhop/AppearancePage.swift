@@ -6,21 +6,26 @@ struct AppearancePage: View {
     @Environment(\.contrastIncreased) private var increasedContrast
 
     private var saved: AppearancePreferences { model.appearance.preferences }
-    private var hasGradient: Bool { saved.gradientStops != nil }
+    private var preview: AppearancePreferences { model.appearancePreview }
+    private var hasGradient: Bool { preview.gradientStops != nil }
     private var contrastFallback: Bool { increasedContrast && hasGradient }
 
     var body: some View {
         SettingsList(tracksRegion: true) {
             VStack(spacing: 0) {
                 section("Preview", value: contrastFallback ? "Increase Contrast keeps the island black" : "Sample sessions")
-                AppearancePreview(preferences: model.appearancePreview, contrastFallback: contrastFallback)
+                AppearancePreview(preferences: preview, contrastFallback: contrastFallback)
                 section("Palette", value: saved.palette.title).padding(.top, 8)
                 SettingsRow(height: 62) {
-                    ForEach(model.appearancePalettes, id: \.self) { palette in
+                    ForEach(AppearancePreferences.Palette.allCases, id: \.self) { palette in
                         swatch(palette)
                     }
                 }
                 .id(AppearanceScrollAnchor.palette)
+                if let draft = model.customGradientDraft {
+                    section("Custom gradient", value: "Unsaved preview").padding(.top, 8)
+                    CustomGradientEditor(model: model, ui: ui, draft: draft)
+                }
                 section("Finish", value: hasGradient ? nil : "Choose a gradient to adjust")
                     .padding(.top, 8)
                 SettingsRow(height: 38, place: .first) {
@@ -30,6 +35,7 @@ struct AppearancePage: View {
                 }
                 .id(AppearanceScrollAnchor.finish)
                 lightRow.id(AppearanceScrollAnchor.light)
+                detailPicker.id(AppearanceScrollAnchor.detail)
                 footer.padding(.top, 8).id(AppearanceScrollAnchor.reset)
             }
             .padding(.top, SettingsMetrics.pageInset)
@@ -52,7 +58,7 @@ struct AppearancePage: View {
     private func swatch(_ palette: AppearancePreferences.Palette) -> some View {
         let selected = saved.palette == palette
         let action = SettingsAction.appearance(.palette(palette))
-        let stops = Theme.gradientStops(for: palette, custom: saved.customStops)
+        let stops = Theme.gradientStops(for: palette, custom: preview.customStops)
         return VStack(spacing: 4) {
             ZStack {
                 Circle().fill(.linearGradient(colors: stops.map {
@@ -92,7 +98,7 @@ struct AppearancePage: View {
     @ViewBuilder
     private func finishButton(_ finish: AppearancePreferences.Finish) -> some View {
         let action = SettingsAction.appearance(.finish(finish))
-        let selected = hasGradient && saved.finish == finish
+        let selected = hasGradient && preview.finish == finish
         let label = HStack(spacing: 5) {
             Image(systemName: "checkmark").opacity(selected ? 1 : 0).accessibilityHidden(true)
             Text(finish.title)
@@ -159,7 +165,7 @@ struct AppearancePage: View {
     private var footer: some View {
         let action = SettingsAction.appearance(.reset)
         return HStack(spacing: 10) {
-            SettingsStatusLine(model: model)
+            if model.customGradientDraft == nil { SettingsStatusLine(model: model) }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
                 Image(systemName: "arrow.counterclockwise").accessibilityHidden(true)
@@ -176,6 +182,30 @@ struct AppearancePage: View {
         }
     }
 
+    private var detailPicker: some View {
+        VStack(spacing: 0) {
+            section("Session detail").padding(.top, 8)
+            SettingsRow(height: 38) {
+                ForEach(AppearancePreferences.Detail.allCases, id: \.self) { detail in
+                    let action = SettingsAction.appearance(.detail(detail))
+                    let selected = saved.detail == detail
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark").opacity(selected ? 1 : 0).accessibilityHidden(true)
+                        Text(detail.rawValue.capitalized)
+                    }
+                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? Theme.text1 : Theme.text2)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
+                    .background(HoverFill(hot: selected || ui.isHot(action)))
+                    .overlay { focusRing(action) }
+                    .settingsTarget(action)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func focusRing(_ action: SettingsAction) -> some View {
         if model.keyFocus == action {
@@ -189,6 +219,7 @@ private struct AppearancePreview: View {
     let preferences: AppearancePreferences
     let contrastFallback: Bool
     @State private var ui = IslandUI()
+    private static let sampleDate = Date(timeIntervalSince1970: 1_800_000_000)
 
     private static let samples: [AgentSession] = [
         sample("claude", title: "Refine the navigation", folder: "studio", phase: .working),
@@ -197,13 +228,16 @@ private struct AppearancePreview: View {
 
     var body: some View {
         let labels = RowLabels(Self.samples)
-        let height = Self.samples.reduce(CGFloat(26)) { $0 + Metrics.rowHeight($1, peek: true, labels: labels) }
+        let sampleLayouts = Self.samples.map { SessionRowLayout($0, detail: preferences.detail) }
+        let readouts = SessionReadout.make(Self.samples, now: Self.sampleDate.addingTimeInterval(12), home: "/")
+        let height = sampleLayouts.reduce(CGFloat(26)) { $0 + $1.height }
         let size = CGSize(width: 384, height: height)
         let appearance = contrastFallback ? "Black with Increase Contrast" : preferences.palette.title
         VStack(spacing: 0) {
             Color.clear.frame(height: 18)
-            ForEach(Self.samples) { session in
-                SessionRow(session: session, ui: ui, labels: labels, animateIn: false, inPeek: true)
+            ForEach(Array(Self.samples.enumerated()), id: \.element.id) { index, session in
+                SessionListRow(session: session, readout: readouts[index], labels: labels, ui: ui,
+                               layout: sampleLayouts[index], previewPreferences: preferences)
             }
         }
         .padding(.horizontal, 12)
@@ -213,17 +247,18 @@ private struct AppearancePreview: View {
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Sample island")
-        .accessibilityValue("\(appearance), Claude Code working, Codex finished")
+        .accessibilityValue("\(appearance), \(preferences.detail.rawValue.capitalized) detail, Claude Code working, Codex finished")
         .frame(maxWidth: .infinity)
         .background(Theme.fillWindow, in: RoundedRectangle(cornerRadius: SettingsGrid.radius))
     }
 
     private static func sample(_ agent: String, title: String, folder: String, phase: Phase) -> AgentSession {
-        var session = AgentSession(id: "appearance-preview-\(agent)", at: .distantPast)
+        var session = AgentSession(id: "appearance-preview-\(agent)", at: sampleDate)
         session.agent = agent
         session.title = title
         session.cwd = "/Projects/\(folder)"
         session.phase = phase
+        session.model = agent == "codex" ? "gpt-6.2-sol" : "claude-sonnet-4-6"
         if phase == .working { session.tool = ToolActivity(name: "Edit", summary: "Navigation.swift") }
         return session
     }

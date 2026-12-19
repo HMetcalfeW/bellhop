@@ -1529,6 +1529,33 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.keyFocus == .openPage(.about))
     }
 
+    @Test func appearanceTabEntersAndLeavesCustomColorFieldsWithoutSaving() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.appearance)
+        rig.light(.appearance(.palette(.custom)))
+        rig.press(.activate)
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus == .appearance(.customColor(.base)))
+        rig.press(.activate)
+        #expect(rig.model.customFieldFocus == .base)
+        rig.model.focusCustomGradientColor(.base, focused: true)
+        rig.model.clearKeyFocus()
+        #expect(!rig.controller.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(1)))
+        #expect(rig.controller.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(1), composing: true))
+        rig.press(.tab(1))
+        #expect(rig.model.customFieldFocus == .light)
+        rig.model.focusCustomGradientColor(.light, focused: true)
+        rig.press(.tab(-1))
+        #expect(rig.model.customFieldFocus == .base)
+        rig.model.focusCustomGradientColor(.base, focused: true)
+        rig.press(.close)
+        #expect(rig.model.customGradientDraft != nil && !rig.model.textFocused)
+        rig.press(.close)
+        #expect(rig.model.route == .root && rig.model.customGradientDraft == nil)
+        #expect(rig.ui.appearance.preferences == .classic)
+    }
+
     @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
         let rig = Rig()
         rig.gear()

@@ -1,0 +1,108 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+@Suite struct SessionRowDetailTests {
+    @Test func densityChangesAddedContextWhileKeepingTheObservedActionTruthful() throws {
+        var session = AgentSession(id: "working", at: at(1))
+        session.cwd = "/Projects/bellhop"
+        session.branch = "appearance"
+        session.apply("SessionStart", ["session_title": "Check the rows", "model": "claude-sonnet-4-6"], at: at(2))
+        session.apply("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/Projects/Menu.swift"]], at: at(5))
+        let row = try #require(SessionReadout.make([session], now: at(47), home: "/").first)
+        #expect(row.task == "Check the rows" && row.project == "bellhop")
+        #expect(RowText.sessionStatus(row, possiblyStaleApproval: false) == "Working")
+        #expect(RowText.sessionAge(row.freshness) == "42s")
+        #expect(RowText.sessionContext(row) == "Claude Code · appearance · Sonnet 4.6")
+        #expect(RowText.sessionActivity(session, readout: row, detail: .brief) == nil)
+        #expect(RowText.sessionActivity(session, readout: row, detail: .standard)?.text == "Requested read Menu.swift")
+        let brief = SessionRowLayout(session, detail: .brief)
+        let standard = SessionRowLayout(session, detail: .standard)
+        let detailed = SessionRowLayout(session, detail: .detailed)
+        #expect(brief.height < standard.height && standard.height < detailed.height)
+        #expect(!brief.showsAge && standard.showsAge && detailed.showsAge)
+        #expect(!standard.showsMetadata && detailed.showsMetadata)
+
+        let expired = try #require(SessionReadout.make([session], now: at(305), home: "/").first)
+        #expect(RowText.sessionStatus(expired, possiblyStaleApproval: false) == "Stale")
+        #expect(RowText.sessionMark(expired.state) == .idle)
+        #expect(RowText.sessionActivity(session, readout: expired, detail: .standard)?.text == "No recent activity")
+        #expect(RowText.headerRight([session], now: at(305)) == nil)
+    }
+
+    @Test func childQuestionKeepsItsSourceOriginalWordingAndOptionsAtEveryDensity() throws {
+        var session = AgentSession(id: "parent", at: at(1))
+        session.apply("SessionStart", ["session_title": "Check fixtures"], at: at(2))
+        session.apply("UserPromptSubmit", ["prompt": "Check fixtures"], at: at(3))
+        session.apply("SubagentStart", ["agent_id": "child", "agent_type": "Explore"], at: at(4))
+        let before = Metrics.groups([session])
+        session.apply("PreToolUse", [
+            "agent_id": "child", "tool_name": "AskUserQuestion",
+            "tool_input": ["questions": [["question": "Which fixture should I use?",
+                                           "options": [["label": "Legacy"], ["label": "Current"]]]]],
+        ], at: at(5))
+        let question = try #require(session.attention)
+        let savedSummary = session.setAttentionSummary("Choose a fixture", matching: question)
+        #expect(savedSummary)
+        let row = try #require(SessionReadout.make([session], now: at(9), home: "/").first)
+        #expect(RowText.sessionStatus(row, possiblyStaleApproval: false) == "Question")
+        #expect(RowText.sessionMark(row.state) == .attention)
+        #expect(question.options == ["Legacy", "Current"])
+        for density in AppearancePreferences.Detail.allCases {
+            let frozen = FrozenOrder(before, detail: density)
+            let visible = SessionRowLayout(session, detail: density, frozen: frozen)
+            #expect(visible.height == frozen.sessionHeights[session.id])
+            #expect(visible.hasRoomForSupplement)
+            let activity = try #require(RowText.sessionActivity(session, readout: row, detail: density))
+            #expect(activity.text == "Explore asks: Choose a fixture")
+            #expect(activity.original == "Explore asks: Which fixture should I use?")
+            let groups = Metrics.groups([session], frozen: frozen)
+            let group = try #require(groups.first)
+            #expect(group.title == "Working")
+            #expect(RowText.sectionCounts(group, readouts: [row.id: row]) == [.init(title: "Needs you", count: 1)])
+            #expect(Metrics.questionControl(in: groups, live: [session])?.count == 1)
+        }
+        let layout = SessionDetailLayout(row)
+        #expect(layout.eventCapacity == 2)
+        #expect(row.recentEvents.map(RowText.sessionEvent) == ["Subagent observed · Explore", "Prompt submitted"])
+    }
+
+    @Test func readyFailureAndYourTurnAreDistinctAndMissingDataDoesNotInventActivity() throws {
+        var session = AgentSession(id: "ready", at: .distantPast)
+        session.agent = ""
+        let missing = try #require(SessionReadout.make([session], now: at(1), home: "/").first)
+        #expect(missing.project == nil && missing.task == nil)
+        #expect(RowText.sessionAge(missing.freshness) == nil && RowText.sessionContext(missing) == nil)
+        #expect(SessionDetailLayout(missing).eventCapacity == 0)
+        #expect(RowText.sessionStatus(missing, possiblyStaleApproval: false) == "Unknown")
+
+        session.apply("SessionStart", [:], at: at(2))
+        let ready = try #require(SessionReadout.make([session], now: at(5), home: "/").first)
+        #expect(RowText.sessionStatus(ready, possiblyStaleApproval: false) == "Ready")
+        session.apply("Interrupt", [:], at: at(3))
+        let turn = try #require(SessionReadout.make([session], now: at(5), home: "/").first)
+        #expect(RowText.sessionStatus(turn, possiblyStaleApproval: false) == "Your turn")
+        session.apply("StopFailure", ["error_details": "The network connection closed"], at: at(4))
+        let failed = try #require(SessionReadout.make([session], now: at(5), home: "/").first)
+        #expect(RowText.sessionStatus(failed, possiblyStaleApproval: false) == "Failed")
+        #expect(RowText.sessionMark(failed.state) == .error)
+        #expect(RowText.sessionActivity(session, readout: failed, detail: .brief)?.text == "The network connection closed")
+    }
+
+    @Test func tallDetailAddsOnlyItsOwnedSpaceToTheScrollableContent() throws {
+        var owner = AgentSession(id: "owner", at: at(2))
+        owner.title = String(repeating: "Long task heading ", count: 24)
+        owner.cwd = "/Projects/owner"
+        let others = (0..<18).map { AgentSession(id: "row-\($0)", at: at(2)) }
+        let sessions = [owner] + others
+        let row = try #require(SessionReadout.make(sessions, now: at(5), home: "/").first)
+        #expect(row.task?.count ?? 0 <= 120)
+        let open = [owner.id: SessionDetailLayout(row)]
+        let full = Metrics.contentHeight(sessions, [], detail: .detailed)
+        #expect(Metrics.contentHeight(sessions, [], detail: .detailed, sessionDetails: open)
+                    == full + open[owner.id]!.height)
+        #expect(Metrics.listHeight(sessions, [], detail: .detailed, sessionDetails: open) == Metrics.maxList)
+        #expect(Metrics.contentHeight(others, [], detail: .detailed, sessionDetails: open)
+                    == Metrics.contentHeight(others, [], detail: .detailed))
+    }
+}

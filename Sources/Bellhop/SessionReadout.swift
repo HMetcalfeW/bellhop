@@ -46,6 +46,11 @@ struct SessionReadout: Identifiable, Equatable {
             if case .fresh = self { return true }
             return false
         }
+
+        var isStale: Bool {
+            if case .stale = self { return true }
+            return false
+        }
     }
 
     struct Event: Equatable {
@@ -93,7 +98,7 @@ struct SessionReadout: Identifiable, Equatable {
         }
     }
 
-    private static func freshness(at event: Date, now: Date) -> Freshness {
+    static func freshness(at event: Date, now: Date) -> Freshness {
         let age = now.timeIntervalSince(event)
         guard event > .distantPast, age.isFinite, age >= 0 else { return .unknown }
         return age < staleAfter ? .fresh(age: age) : .stale(age: age)
@@ -190,7 +195,10 @@ struct SessionReadout: Identifiable, Equatable {
             // ID fallback, which must be checked whole before revealing even a short prefix.
             let suffix = String(label.dropFirst(prefix.count))
             guard suffix == candidate.tty || safeLine(candidate.id) == candidate.id else { return }
-            result[candidate.id] = String(label.prefix(lineLimit))
+            let ending = String((RowText.metaSeparator + suffix).prefix(lineLimit / 2))
+            let available = lineLimit - ending.count
+            let heading = title.count <= available ? title : String(title.prefix(available - 1)) + "…"
+            result[candidate.id] = heading + ending
         }
     }
 

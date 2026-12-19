@@ -287,6 +287,12 @@ struct AgentSession: Identifiable, Equatable {
         return sameAgent && request.inputDigest == digest && request.name.utf8.elementsEqual(tool.utf8)
     }
 
+    /// Other attention can be live underneath the permission preview.
+    var hasOnlyPermissionAttention: Bool {
+        pendingAttention.count == 1 && pendingAttention.first?.attention.kind == .permission
+            && codexSubagentRequests.isEmpty
+    }
+
     /// A newer permission may be on top of a question that still needs an answer. Codex workers' questions
     /// count too; a worker request already held as a pending one is counted once.
     var openQuestions: OpenQuestions? {
