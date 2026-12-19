@@ -264,6 +264,7 @@ SIGNAL_PINS=(
   $'Sources/Bellhop/EventServer.swift\tsrc.suspend()'
   $'Sources/Bellhop/EventServer.swift\tsrc.suspend()'
   $'Sources/Bellhop/EventServer.swift\tsrc.suspend()'
+  $'Sources/Bellhop/ExternalEventServer.swift\tsrc.suspend()'
 )
 # Blocks of consecutive lines (trimmed) that SessionStop.swift must hold, each exactly once. A blank
 # line separates blocks.

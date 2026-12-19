@@ -328,6 +328,11 @@ final class ExternalEventServer {
         onFlowControlChange?(snapshotLocked())
     }
 
+    private func pauseAcceptLocked(_ src: DispatchSourceRead) {
+        acceptPaused = true
+        src.suspend()
+    }
+
     private func reevaluateAcceptLocked() {
         guard running, let src = acceptSource else {
             notifyFlowControlLocked()
@@ -335,8 +340,7 @@ final class ExternalEventServer {
         }
         let shouldPause = connections.count >= effectiveMaxConcurrentConnections
         if shouldPause && !acceptPaused {
-            acceptPaused = true
-            src.suspend()
+            pauseAcceptLocked(src)
         } else if !shouldPause && acceptPaused {
             acceptPaused = false
             src.resume()
@@ -349,8 +353,7 @@ final class ExternalEventServer {
         while running && serverGeneration == gen {
             if connections.count >= effectiveMaxConcurrentConnections {
                 if !acceptPaused, let src = acceptSource {
-                    acceptPaused = true
-                    src.suspend()
+                    pauseAcceptLocked(src)
                     notifyFlowControlLocked()
                 }
                 return
