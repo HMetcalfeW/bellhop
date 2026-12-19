@@ -13,6 +13,10 @@ import Foundation
 final class DecisionServer {
     struct Failure: Error { let call: String; let code: Int32 }
 
+    /// Per-connection caps, timeouts and test seams. `now`, `retryWrite`, `deadline`, and their
+    /// returned cancel closures run while `Connection` holds its lock, so implementations must
+    /// schedule callbacks asynchronously on the given queue and must not call back into
+    /// `Connection`.
     struct Limits {
         /// The most bytes in one request line, newline excluded.
         var lineCap = DecisionWire.requestLineCap
@@ -24,13 +28,18 @@ final class DecisionServer {
         /// The monotonic clock, in nanoseconds, that the write deadline is measured on. Replaceable so a
         /// test decides when the deadline passes.
         var now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
-        /// Sleeps for the given milliseconds between retries after `ENOBUFS`. Replaceable so a test can
-        /// record the pause without waiting for it.
-        var pause: (Int32) -> Void = { _ = poll(nil, 0, $0) }
+        /// Schedules a retry on `queue` after the given milliseconds when `write(2)` fails with
+        /// `ENOBUFS`, returning a cancel closure. Replaceable so a test can record or drive retries
+        /// without waiting for them.
+        var retryWrite: (Int32, DispatchQueue, @escaping () -> Void) -> () -> Void = { ms, queue, fire in
+            let item = DispatchWorkItem(block: fire)
+            queue.asyncAfter(deadline: .now() + .milliseconds(Int(ms)), execute: item)
+            return item.cancel
+        }
         /// `write(2)`; replaceable so tests can make it fail the way a full or exhausted socket does.
         var write: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }
-        /// Arms a connection's read deadline: `fire` runs on `queue` after the delay unless the returned
-        /// closure was called first. Replaceable so a test decides when, and whether, it fires.
+        /// Arms a connection's read or write deadline: `fire` runs on `queue` after the delay unless
+        /// the returned closure was called first. Replaceable so a test decides when, and whether, it fires.
         var deadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void = { delay, queue, fire in
             let item = DispatchWorkItem(block: fire)
             queue.asyncAfter(deadline: .now() + delay, execute: item)
@@ -40,36 +49,111 @@ final class DecisionServer {
 
     /// One waiting hook. The handler keeps it until the request ends, then calls `finish` once.
     final class Connection {
+        /// Tracks the file descriptor and the sources or in-flight writes using it so `close(2)`
+        /// runs once, only after the connection closes and every user has finished, even if
+        /// `Connection` itself has already been deallocated.
+        private final class DescriptorState {
+            private let cond = NSCondition()
+            private let fd: Int32
+            private var activeUsers = 0
+            private var closing = false
+            private var closeClaimed = false
+            private var released = false
+
+            init(fd: Int32) { self.fd = fd }
+
+            deinit {
+                if !closeClaimed { close(fd) }
+            }
+
+            var isReleased: Bool {
+                cond.lock()
+                defer { cond.unlock() }
+                return released
+            }
+
+            func retain() {
+                cond.lock()
+                activeUsers += 1
+                cond.unlock()
+            }
+
+            func release() {
+                let fdToClose = claimClose { activeUsers -= 1 }
+                if let fdToClose { finishClose(fdToClose) }
+            }
+
+            func closeWhenIdle() {
+                let fdToClose = claimClose { closing = true }
+                if let fdToClose { finishClose(fdToClose) }
+            }
+
+            func waitUntilReleased() {
+                cond.lock()
+                defer { cond.unlock() }
+                while !released { cond.wait() }
+            }
+
+            private func claimClose(_ mutate: () -> Void) -> Int32? {
+                cond.lock()
+                defer { cond.unlock() }
+                mutate()
+                guard closing, activeUsers == 0, !closeClaimed else { return nil }
+                closeClaimed = true
+                return fd
+            }
+
+            private func finishClose(_ fdToClose: Int32) {
+                close(fdToClose)
+                cond.lock()
+                released = true
+                cond.broadcast()
+                cond.unlock()
+            }
+        }
+
         /// Called on the main queue, once, if the peer closes or sends any further byte before
         /// `finish`. Set by the handler on the main queue.
         var onGone: (() -> Void)?
 
         private let lock = NSLock()
-        private var fd: Int32
-        private var source: DispatchSourceRead?
-        private var cancelDeadline: (() -> Void)?
+        private let fd: Int32
+        private let fdState: DescriptorState
+        private let queue: DispatchQueue
+        private var readSource: DispatchSourceRead?
+        private var writeSource: DispatchSourceWrite?
+        private var writeSourceGeneration: UInt64 = 0
+        private var cancelReadDeadline: (() -> Void)?
+        private var cancelWriteDeadline: (() -> Void)?
+        private var cancelWriteRetry: (() -> Void)?
+        private var writeRetryGeneration: UInt64 = 0
         private var buffer = Data()
+        private var writeBuffer: [UInt8] = []
+        private var writeOffset = 0
+        private var writeDeadline: UInt64 = 0
         private var delivered = false
         private var finished = false
         private var closed = false
-        private var released = false
         private let lineCap: Int
         private let writeTimeout: TimeInterval
         private let writeBytes: (Int32, UnsafeRawPointer, Int) -> Int
         private let now: () -> UInt64
-        private let pause: (Int32) -> Void
+        private let scheduleWriteRetry: (Int32, DispatchQueue, @escaping () -> Void) -> () -> Void
         private let armDeadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void
         private let deliver: (Data, Connection) -> Void
         private let onClosed: (Connection) -> Void
 
-        fileprivate init(fd: Int32, limits: Limits, deliver: @escaping (Data, Connection) -> Void,
+        fileprivate init(fd: Int32, queue: DispatchQueue, limits: Limits,
+                         deliver: @escaping (Data, Connection) -> Void,
                          onClosed: @escaping (Connection) -> Void) {
             self.fd = fd
+            fdState = DescriptorState(fd: fd)
+            self.queue = queue
             lineCap = limits.lineCap
             writeTimeout = limits.writeTimeout
             writeBytes = limits.write
             now = limits.now
-            pause = limits.pause
+            scheduleWriteRetry = limits.retryWrite
             armDeadline = limits.deadline
             self.deliver = deliver
             self.onClosed = onClosed
@@ -79,42 +163,51 @@ final class DecisionServer {
         var descriptor: Int32 { lock.withLock { closed ? -1 : fd } }
 
         /// True once `close(2)` has been called on the descriptor. For tests only.
-        var descriptorReleased: Bool { lock.withLock { released } }
+        var descriptorReleased: Bool { fdState.isReleased }
+
+        /// Blocks until `close(2)` has been called on the descriptor. For tests only.
+        func waitUntilReleased() { fdState.waitUntilReleased() }
 
         /// Writes the one reply line for `decision` and closes; `nil` closes with no bytes. Only the
-        /// first call does anything. Safe from any thread and after the peer has gone.
+        /// first call does anything. Returns without blocking and drains on the server queue. Safe
+        /// from any thread and after the peer has gone.
         func finish(_ decision: ReplyDecision?) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard !finished else { return }
-            finished = true
-            if !closed, let decision { writeLine(decision) }
-            endLocked(notifyGone: false)
+            let shouldRun: Bool = lock.withLock {
+                guard !finished else { return false }
+                finished = true
+                cancelReadDeadline?()
+                cancelReadDeadline = nil
+                readSource?.cancel()
+                readSource = nil
+                return !closed
+            }
+            guard shouldRun else { return }
+            queue.async { [self] in
+                if let decision {
+                    beginWrite(decision)
+                } else {
+                    closeFromFinish()
+                }
+            }
         }
 
         // MARK: Server side
 
-        fileprivate func start(on queue: DispatchQueue, timeout: TimeInterval) {
+        fileprivate func start(timeout: TimeInterval) {
             lock.lock()
             defer { lock.unlock() }
-            // A `stop()` between the admit and here closed the connection before any source
-            // existed, so nothing else will ever close the descriptor. A read source on it would
-            // also fire on EOF forever.
-            guard !closed else {
-                released = true
-                close(fd)
-                return
-            }
-            let fd = self.fd
+            // Skip arming a read source when `stop()` closed or `finish` ended the connection
+            // between admission and start; `shutDown()` already closed the descriptor, and a read
+            // source on a closed socket would fire on EOF forever.
+            guard !closed, !finished else { return }
+            let fdState = self.fdState
+            fdState.retain()
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             src.setEventHandler { [weak self] in self?.readable() }
-            src.setCancelHandler { [weak self] in
-                close(fd)
-                self?.markReleased()
-            }
-            source = src
+            src.setCancelHandler { fdState.release() }
+            readSource = src
             src.resume()
-            cancelDeadline = armDeadline(timeout, queue) { [weak self] in self?.timedOut() }
+            cancelReadDeadline = armDeadline(timeout, queue) { [weak self] in self?.timedOut() }
         }
 
         /// Closes without writing and without telling the handler (a `stop()`).
@@ -132,16 +225,13 @@ final class DecisionServer {
             guard !closed else { return }
             closed = true
             finished = true
-            released = true
-            close(fd)
+            fdState.closeWhenIdle()
         }
-
-        private func markReleased() { lock.withLock { released = true } }
 
         private func timedOut() {
             lock.lock()
             defer { lock.unlock() }
-            guard !closed, !delivered else { return }
+            guard !closed, !delivered, !finished else { return }
             endLocked(notifyGone: false)
         }
 
@@ -149,7 +239,7 @@ final class DecisionServer {
             lock.lock()
             defer { lock.unlock() }
             var chunk = [UInt8](repeating: 0, count: 16 * 1024)
-            while !closed {
+            while !closed, !finished {
                 let n = read(fd, &chunk, chunk.count)
                 if n < 0 {
                     if errno == EINTR { continue }
@@ -180,55 +270,185 @@ final class DecisionServer {
             let line = Data(buffer[0..<newline])
             buffer = Data()
             delivered = true
-            cancelDeadline?()
-            cancelDeadline = nil
+            cancelReadDeadline?()
+            cancelReadDeadline = nil
             deliver(line, self)
         }
 
-        /// Writes the whole line, or as much as the deadline allows. A full socket (`EAGAIN`) is
-        /// waited on with `poll`, and an exhausted kernel buffer pool (`ENOBUFS`) is retried after a
-        /// short pause: either would otherwise turn a verified answer into no answer. Giving up
-        /// closes the connection, and a hook takes a line without its newline as no answer.
-        private func writeLine(_ decision: ReplyDecision) {
-            let bytes = Array((decision == .allow ? DecisionWire.allowLine : DecisionWire.denyLine).utf8)
-            let deadline = now() + UInt64(min(max(writeTimeout, 0), 1e9) * 1_000_000_000)
-            var offset = 0
-            while offset < bytes.count {
-                let n = bytes.withUnsafeBytes { writeBytes(fd, $0.baseAddress! + offset, bytes.count - offset) }
-                if n > 0 {
-                    offset += n
-                    continue
+        private static func boundedTimeout(_ value: TimeInterval) -> TimeInterval {
+            guard !value.isNaN, value > 0 else { return 0 }
+            return min(value, 1e9)
+        }
+
+        private func closeFromFinish() {
+            lock.lock()
+            defer { lock.unlock() }
+            endLocked(notifyGone: false)
+        }
+
+        private func beginWrite(_ decision: ReplyDecision) {
+            let shouldDrain: Bool = lock.withLock {
+                guard !closed else { return false }
+                let line = decision == .allow ? DecisionWire.allowLine : DecisionWire.denyLine
+                writeBuffer = Array(line.utf8)
+                writeOffset = 0
+                let timeout = Self.boundedTimeout(writeTimeout)
+                if timeout > 0 {
+                    let timeoutNs = UInt64(timeout * 1_000_000_000)
+                    let (sum, overflow) = now().addingReportingOverflow(timeoutNs)
+                    writeDeadline = overflow ? UInt64.max : sum
+                } else {
+                    writeDeadline = 0
                 }
-                let error = errno
-                if n < 0 && error == EINTR { continue }
-                guard n < 0, error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS else { return }
-                let current = now()
-                guard deadline > current else { return }
-                let remaining = Int32(clamping: (deadline - current) / 1_000_000 + 1)
-                if error == ENOBUFS {
-                    // A socket stays writable while the kernel is out of buffers, so `poll` would
-                    // return at once and spin; sleep instead.
-                    pause(min(remaining, 10))
-                    continue
+                return true
+            }
+            guard shouldDrain else { return }
+            drainWrite()
+        }
+
+        private func writable(generation: UInt64) {
+            let active = lock.withLock { !closed && writeSource != nil && writeSourceGeneration == generation }
+            guard active else { return }
+            drainWrite()
+        }
+
+        private func writeRetryFired(generation: UInt64) {
+            let active: Bool = lock.withLock {
+                guard !closed, writeRetryGeneration == generation else { return false }
+                cancelWriteRetry = nil
+                return true
+            }
+            guard active else { return }
+            drainWrite()
+        }
+
+        private func writeTimedOut() {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closed else { return }
+            endLocked(notifyGone: false)
+        }
+
+        /// Writes as much of the reply line as the non-blocking socket accepts without waiting. A
+        /// full socket (`EAGAIN`) waits on a write dispatch source and an exhausted kernel buffer
+        /// pool (`ENOBUFS`) retries after a scheduled delay, both bounded by `writeTimeout`. Giving
+        /// up closes the connection, and a hook takes a line without its newline as no answer.
+        private func drainWrite() {
+            while true {
+                let step: (bytes: [UInt8], offset: Int)? = lock.withLock {
+                    guard !closed else { return nil }
+                    guard writeOffset < writeBuffer.count else {
+                        endLocked(notifyGone: false)
+                        return nil
+                    }
+                    fdState.retain()
+                    return (writeBuffer, writeOffset)
                 }
-                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                _ = poll(&pfd, 1, min(remaining, 50))
+                guard let step else { return }
+
+                let n = step.bytes.withUnsafeBytes {
+                    writeBytes(fd, $0.baseAddress! + step.offset, step.bytes.count - step.offset)
+                }
+                let error = n < 0 ? errno : 0
+                fdState.release()
+
+                enum Outcome { case more, done }
+                let outcome: Outcome = lock.withLock {
+                    guard !closed else { return .done }
+                    if n > 0 {
+                        writeOffset = min(writeOffset + n, writeBuffer.count)
+                        if writeOffset >= writeBuffer.count {
+                            endLocked(notifyGone: false)
+                            return .done
+                        }
+                        return .more
+                    }
+                    if n < 0 && error == EINTR { return .more }
+                    guard n < 0, error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS else {
+                        endLocked(notifyGone: false)
+                        return .done
+                    }
+                    let timeout = Self.boundedTimeout(writeTimeout)
+                    guard timeout > 0 else {
+                        endLocked(notifyGone: false)
+                        return .done
+                    }
+                    let current = now()
+                    guard writeDeadline > current else {
+                        endLocked(notifyGone: false)
+                        return .done
+                    }
+                    if cancelWriteDeadline == nil {
+                        cancelWriteDeadline = armDeadline(timeout, queue) { [weak self] in self?.writeTimedOut() }
+                    }
+                    if error == ENOBUFS {
+                        // A socket stays writable while the kernel is out of buffers, so a write
+                        // source would fire immediately and spin; retry after a short delay instead.
+                        cancelWriteSourceLocked()
+                        let remaining = Int32(clamping: (writeDeadline - current) / 1_000_000 + 1)
+                        scheduleRetryLocked(delayMs: min(remaining, 10))
+                        return .done
+                    }
+                    cancelWriteRetryLocked()
+                    armWriteSourceLocked()
+                    return .done
+                }
+                if outcome == .done { return }
             }
         }
 
-        /// The peer sees EOF at once through `shutdown`; the descriptor itself closes in the
-        /// source's cancel handler, after any handler still running on the queue.
+        private func armWriteSourceLocked() {
+            guard writeSource == nil else { return }
+            writeSourceGeneration &+= 1
+            let expected = writeSourceGeneration
+            let fdState = self.fdState
+            fdState.retain()
+            let src = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            src.setEventHandler { [weak self] in self?.writable(generation: expected) }
+            src.setCancelHandler { fdState.release() }
+            writeSource = src
+            src.resume()
+        }
+
+        private func cancelWriteSourceLocked() {
+            writeSourceGeneration &+= 1
+            writeSource?.cancel()
+            writeSource = nil
+        }
+
+        private func scheduleRetryLocked(delayMs: Int32) {
+            writeRetryGeneration &+= 1
+            let expected = writeRetryGeneration
+            cancelWriteRetry?()
+            cancelWriteRetry = scheduleWriteRetry(delayMs, queue) { [weak self] in
+                self?.writeRetryFired(generation: expected)
+            }
+        }
+
+        private func cancelWriteRetryLocked() {
+            writeRetryGeneration &+= 1
+            cancelWriteRetry?()
+            cancelWriteRetry = nil
+        }
+
+        /// The peer sees EOF at once through `shutdown`; the descriptor itself closes once every
+        /// active source and in-flight write has finished.
         private func endLocked(notifyGone: Bool) {
             guard !closed else { return }
             closed = true
-            cancelDeadline?()
-            cancelDeadline = nil
-            shutdown(fd, SHUT_RDWR)
-            source?.cancel()
-            source = nil
+            cancelReadDeadline?()
+            cancelReadDeadline = nil
+            cancelWriteDeadline?()
+            cancelWriteDeadline = nil
+            cancelWriteRetryLocked()
+            readSource?.cancel()
+            readSource = nil
+            cancelWriteSourceLocked()
             let notify = notifyGone && delivered && !finished
             finished = true
             onClosed(self)
+            shutdown(fd, SHUT_RDWR)
+            fdState.closeWhenIdle()
             guard notify else { return }
             DispatchQueue.main.async { [self] in
                 let gone = onGone
@@ -386,7 +606,7 @@ final class DecisionServer {
             return
         }
         let connection = Connection(
-            fd: fd, limits: limits,
+            fd: fd, queue: queue, limits: limits,
             deliver: { [handler] line, connection in
                 DispatchQueue.main.async { handler(line, connection) }
             },
@@ -400,7 +620,7 @@ final class DecisionServer {
         connections[ObjectIdentifier(connection)] = connection
         lock.unlock()
         beforeStart?(connection)
-        connection.start(on: queue, timeout: limits.readTimeout)
+        connection.start(timeout: limits.readTimeout)
     }
 
     private func forget(_ connection: Connection) {

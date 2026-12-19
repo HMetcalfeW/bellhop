@@ -896,11 +896,13 @@ extension SettingsModel {
     }
 
     /// The switch is saved at once, so the island stops or starts offering with the click; the
-    /// controller then runs the hook entry's change and reports back through `updateSystem`.
+    /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
+    /// while a hooks command runs is only saved: the row shows no change of its own, because the
+    /// entry is brought in line when that command ends.
     private func startApproval(_ agent: HookAgent, on: Bool) {
         guard !system.localApproval.busy(agent) else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
-        system.localApproval.running.insert(agent)
+        if on || system.command(for: agent) == nil { system.localApproval.running.insert(agent) }
         system.localApproval.failed.remove(agent)
         system.localApproval.untrusted.remove(agent)
         effect(.setLocalApproval(agent, on))
@@ -1039,7 +1041,9 @@ extension SettingsModel {
     /// asking, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
-        if case .toggleApproval(let agent) = row, confirmingApprovalOn == agent { return .confirmApprovalOn(agent) }
+        // Turning Allow and Deny on lets a click run a command, so a key never confirms it: only a click or an
+        // accessibility press of Turn On does, as for a loosening change on the Agents page. A key on the
+        // asking switch is the row's own action, which closes the question.
         // A key confirms an Agents question only when the change does not loosen what the agent asks.
         if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row
