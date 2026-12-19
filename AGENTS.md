@@ -17,7 +17,9 @@ Each rule gives its reason, which usually comes from a real incident.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
 - CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. The macOS job runs
-  `scripts/test.sh` and checks the release build for warnings.
+  `scripts/test.sh` and checks the release build for warnings. The nightly run (05:17 UTC on `main`)
+  reports a failure by opening or updating one issue titled `Nightly macOS tests failed on main`; the
+  next green nightly comments on it and closes it.
 
 ## Commands
 
