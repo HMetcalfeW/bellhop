@@ -7,6 +7,8 @@ import SwiftUI
 /// What caused the island to open. Logged with the time to first frame.
 enum Opener: String {
     case click, hover, hotKey, peek, jumpRecovery, notice
+    /// A context menu opened Finder. The Finder can take focus without claiming an approval card.
+    case menu
     /// The island opened itself at launch because nothing is connected yet. Never takes the keyboard.
     case launch
     /// Bellhop was opened again while it was running (Finder, Spotlight, `open -a Bellhop`). Never takes the keyboard.
@@ -425,6 +427,12 @@ final class IslandController: NSObject {
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
         super.init()
+        ui.resolveFinderSelection = { [weak self] query in
+            let liveFilter = SessionMatch.liveFilterActive(query)
+            self?.keyHighlighted = liveFilter
+            guard liveFilter else { return nil }
+            return SessionMatch.find(query, live: store.ordered, history: []).first?.target
+        }
         sharedHooks.codex = codexHooks.state
         followCodexHooks()
         followClaudeStatus()
@@ -1416,6 +1424,7 @@ final class IslandController: NSObject {
     /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
     /// to act on, so it goes; then the peek is reconciled.
     func sessionRemoved(_ id: String) {
+        holdFilteredSelection(of: id)
         if let phoneNotifications {
             MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
         }
@@ -2207,10 +2216,9 @@ final class IslandController: NSObject {
         case .recentFolder(let index): newTaskModel.selectRecent(index)
         case .modelList: newTaskModel.toggleList(.model)
         case .effortList: newTaskModel.toggleList(.effort)
-        case .pickModel(let index):
-            newTaskModel.pickModel(index)
-            if newTaskModel.customEditing { ensureKeyForTyping() }  // Custom… opens a field that takes typing focus
-        case .pickEffort(let index): newTaskModel.pickEffort(index)
+        case .pickChoice(let kind):
+            newTaskModel.pick(kind)
+            if kind == .custom, newTaskModel.customEditing { ensureKeyForTyping() }
         case .commitCustom:
             newTaskModel.commitCustom()
             if !newTaskModel.customEditing { panel?.makeFirstResponder(nil) }
@@ -2354,8 +2362,9 @@ final class IslandController: NSObject {
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
     }
 
-    private func setFinderOpen(_ open: Bool, query: String = "") {
-        guard ui.finderOpen != open, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen else { return }
+    private func setFinderOpen(_ open: Bool, query: String = "", replaceQuery: Bool = false) {
+        guard ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen,
+              ui.finderOpen != open || (open && replaceQuery) else { return }
         recoveryLayoutChangedAt = now
         preserveFinderOnResign = false
         if open {
@@ -2366,7 +2375,11 @@ final class IslandController: NSObject {
         }
         keyHighlighted = false
         ui.hovered = nil
-        ui.finderQuery = query
+        if ui.finderQuery == query {
+            ui.finderInitialSelection = ui.resolveFinderSelection?(query)
+        } else {
+            ui.finderQuery = query
+        }
         ui.scrollRequest = nil
         withAnimation(Motion.open) {
             ui.finderOpen = open
@@ -2462,8 +2475,10 @@ final class IslandController: NSObject {
 
     private func defaultFinderTarget(in rows: [IslandTarget]) -> IslandTarget? {
         guard ui.finderOpen else { return nil }
-        // An answered question can disappear while its row is still selected.
-        if case .jump? = ui.hovered, SessionMatch.questionsOnly(ui.finderQuery) { return nil }
+        if SessionMatch.liveFilterActive(ui.finderQuery) {
+            if case .jump? = ui.hovered { return nil }
+            if let initial = ui.finderInitialSelection { return rows.contains(initial) ? initial : nil }
+        }
         return rows.first(where: \.inList)
     }
 
@@ -2584,8 +2599,16 @@ final class IslandController: NSObject {
     /// The user removes a session: no sound, and it stays gone until it is used again.
     func dismissSession(_ id: String) {
         guard store.sessions[id] != nil else { return }
-        if ui.hovered?.sessionID == id { ui.hovered = nil }
+        if ui.hovered?.sessionID == id, !holdFilteredSelection(of: id) { ui.hovered = nil }
         store.dismiss(id)
+    }
+
+    /// Keep Return from falling through to another result until the pointer or highlight moves.
+    @discardableResult
+    private func holdFilteredSelection(of id: String) -> Bool {
+        guard ui.finderOpen, ui.hovered == .jump(id), SessionMatch.liveFilterActive(ui.finderQuery) else { return false }
+        keyHighlighted = true
+        return true
     }
 
     // MARK: Approvals
@@ -2749,7 +2772,7 @@ final class IslandController: NSObject {
     // MARK: Menu
 
     /// Right-click and ctrl-click. The gear opens settings instead; this is the way to Quit and the hooks.
-    /// On a live row the menu starts with "Remove session".
+    /// On a live row the menu includes session actions.
     func showMenu(with event: NSEvent, in view: NSView) {
         let id = host.flatMap { shown != .collapsed ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
         present(makeMenu(removing: id), using: presentSettingsMenu ?? { NSMenu.popUpContextMenu($0, with: event, for: view) })
@@ -2775,11 +2798,12 @@ final class IslandController: NSObject {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        if let sessionID {
-            addSessionActions(for: sessionID, to: menu)
+        if let sessionID, let session = store.sessions[sessionID], let context = store.sessionContext(for: sessionID) {
+            let target = SessionMenuTarget(id: sessionID, context: context)
+            addSessionActions(for: session, target: target, to: menu)
             let remove = NSMenuItem(title: "Remove session", action: #selector(menuRemoveSession(_:)), keyEquivalent: "")
             remove.target = self
-            remove.representedObject = sessionID
+            remove.representedObject = target
             menu.addItem(remove)
             menu.addItem(.separator())
         }
@@ -2795,6 +2819,12 @@ final class IslandController: NSObject {
             i.isEnabled = enabled
             if let on { i.state = on ? .on : .off }
             menu.addItem(i)
+        }
+
+        let followUps = store.followUpCount
+        if followUps > 0 {
+            item("Show Follow-ups (\(followUps))", #selector(menuShowFollowUps), enabled: !ui.settingsOpen && !ui.newTaskOpen)
+            menu.addItem(.separator())
         }
 
         let claudeInstalled = (sharedHooks.claude.lastCount ?? 0) > 0
@@ -2814,12 +2844,16 @@ final class IslandController: NSObject {
         return menu
     }
 
-    private func addSessionActions(for id: String, to menu: NSMenu) {
-        guard let session = store.sessions[id] else { return }
+    private struct SessionMenuTarget {
+        let id: String
+        let context: UUID
+    }
+
+    private func addSessionActions(for session: AgentSession, target: SessionMenuTarget, to menu: NSMenu) {
         func add(_ title: String, _ action: Selector) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
-            item.representedObject = id
+            item.representedObject = session.id
             menu.addItem(item)
         }
         if let pullRequest = session.pullRequest {
@@ -2833,6 +2867,13 @@ final class IslandController: NSObject {
         if newTaskSeed(for: session) != nil {
             add("New Task Here…", #selector(menuNewTaskHere(_:)))
         }
+        let marked = session.markedForFollowUp
+        let title = marked ? "Clear Follow-up" : "Mark for Follow-up"
+        let action = marked ? #selector(menuClearFollowUp(_:)) : #selector(menuMarkForFollowUp(_:))
+        let followUp = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        followUp.target = self
+        followUp.representedObject = target
+        menu.addItem(followUp)
     }
 
     /// Reads the session again: a pull request that went away while the menu was open opens nothing.
@@ -2882,8 +2923,26 @@ final class IslandController: NSObject {
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String else { return }
-        dismissSession(id)
+        guard let target = item.representedObject as? SessionMenuTarget,
+              store.sessionContext(for: target.id) == target.context else { return }
+        dismissSession(target.id)
+    }
+
+    @objc private func menuMarkForFollowUp(_ item: NSMenuItem) { setFollowUp(true, for: item) }
+
+    @objc private func menuClearFollowUp(_ item: NSMenuItem) { setFollowUp(false, for: item) }
+
+    private func setFollowUp(_ marked: Bool, for item: NSMenuItem) {
+        guard let target = item.representedObject as? SessionMenuTarget else { return }
+        if store.setFollowUp(marked, for: target.id, context: target.context), !marked {
+            holdFilteredSelection(of: target.id)
+        }
+    }
+
+    @objc private func menuShowFollowUps() {
+        guard !ui.settingsOpen, !ui.newTaskOpen, store.followUpCount > 0 else { return }
+        if ui.mode != .expanded { set(.expanded, opener: .menu) }
+        setFinderOpen(true, query: SessionMatch.followUpFilter + " ", replaceQuery: true)
     }
 
     @objc private func menuInstall() { runHook(.claude, .installing) }

@@ -310,13 +310,12 @@ struct NewTaskView: View {
 
     /// The open list, in the folder section's place: ticked rows in up to three columns, and a status line.
     private func choiceList(_ layout: NewTaskListLayout) -> some View {
-        let isModel = model.openList == .model
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
                 ForEach(0..<layout.columns, id: \.self) { column in
                     VStack(spacing: 0) {
-                        ForEach(layout.column(column), id: \.index) { index, row in
-                            listRow(row, target: .newTask(isModel ? .pickModel(index) : .pickEffort(index)))
+                        ForEach(layout.column(column), id: \.index) { _, row in
+                            listRow(row)
                         }
                         Spacer(minLength: 0)
                     }
@@ -337,8 +336,9 @@ struct NewTaskView: View {
         }
     }
 
-    private func listRow(_ row: NewTaskListLayout.Row, target: IslandTarget) -> some View {
-        HStack(spacing: 6) {
+    private func listRow(_ row: NewTaskListLayout.Row) -> some View {
+        let target = row.target
+        return HStack(spacing: 6) {
             Image(systemName: "checkmark").font(.system(size: 9, weight: .semibold))
                 .frame(width: 12).opacity(row.selected ? 1 : 0)
             Text(row.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)

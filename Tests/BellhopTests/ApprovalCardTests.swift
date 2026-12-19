@@ -1083,10 +1083,10 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     /// A hover-opened island is the user's for approvals only through a click on the card. The gear, New
     /// Task and the finder keep it open and give it the keys, and must not make the card answerable.
     private enum Detour: CaseIterable, CustomTestStringConvertible {
-        case settings, newTask, finder
+        case settings, newTask, finder, followUps
         var testDescription: String { "\(self)" }
 
-        @MainActor func enter(_ rig: CardRig) {
+        @MainActor func enter(_ rig: CardRig) throws {
             switch self {
             case .settings: rig.controller.perform(.settings(.open))
             case .newTask:
@@ -1094,6 +1094,12 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
                 rig.ui.newTaskModel = rig.controller.newTaskModel
                 rig.controller.perform(.newTask(.open))
             case .finder: rig.controller.perform(.find)
+            case .followUps:
+                let controller = rig.controller
+                let mark = try #require(controller.makeMenu(removing: "a").item(withTitle: "Mark for Follow-up"))
+                _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
+                let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+                _ = (show.target as AnyObject).perform(show.action!)
             }
         }
 
@@ -1101,7 +1107,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
             switch self {
             case .settings: rig.controller.perform(.settings(.back))
             case .newTask: rig.controller.perform(.newTask(.back))
-            case .finder: rig.controller.perform(.find)
+            case .finder, .followUps: rig.controller.perform(.find)
             }
         }
 
@@ -1109,7 +1115,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
             switch self {
             case .settings: rig.ui.settingsOpen
             case .newTask: rig.ui.newTaskOpen
-            case .finder: rig.ui.finderOpen
+            case .finder, .followUps: rig.ui.finderOpen
             }
         }
     }
@@ -1117,7 +1123,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test(arguments: Detour.allCases)
     private func aDetourThroughAnotherPageNeverMakesAHoverOpenedCardAnswerable(_ detour: Detour) async throws {
         let rig = try await CardRig.make(one(), opener: .hover)
-        detour.enter(rig)
+        try detour.enter(rig)
         try #require(detour.isOpen(rig), "\(detour) opened")
         detour.leave(rig)
         try #require(!detour.isOpen(rig), "\(detour) closed")
@@ -1140,7 +1146,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test(arguments: Detour.allCases)
     private func aCardAHoverOpenedIslandKeptThroughADetourIsClaimedByAClickOnIt(_ detour: Detour) async throws {
         let rig = try await CardRig.make(one(), opener: .hover)
-        detour.enter(rig)
+        try detour.enter(rig)
         detour.leave(rig)
         rig.controller.approvalsChanged()
         try await rig.settle { rig.frame(.approval(.claim)) != nil }

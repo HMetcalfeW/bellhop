@@ -1212,12 +1212,12 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     // MARK: Menu
 
-    @Test func theRowMenuStartsWithRemoveSessionAndTheOthersFollow() throws {
+    @Test func theRowMenuOffersFollowUpAndRemoveBeforeTheAppActions() throws {
         let rig = rig(["a"])
         let menu = rig.controller.makeMenu(removing: "a")
-        #expect(rig.titles(menu).first == "Remove session")
-        #expect(menu.items[1].isSeparatorItem)
-        #expect(rig.titles(menu).dropFirst() == rig.titles(rig.controller.makeMenu())[...])
+        #expect(rig.titles(menu).prefix(2) == ["Mark for Follow-up", "Remove session"])
+        #expect(menu.items[2].isSeparatorItem)
+        #expect(rig.titles(menu).dropFirst(2) == rig.titles(rig.controller.makeMenu())[...])
         let item = try #require(menu.item(withTitle: "Remove session"))
         _ = (item.target as AnyObject).perform(item.action!, with: item)
         #expect(rig.store.sessions["a"] == nil)
@@ -1416,6 +1416,75 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
         await rig.turn()
         #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test(arguments: ["Clear Follow-up", "Remove session"])
+    func returnKeepsItsTargetWhenASelectedFollowUpDisappears(_ title: String) async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        for id in ["a", "b"] {
+            rig.store.ingest(envelope("SessionStart", session: id))
+            let context = try #require(rig.store.sessionContext(for: id))
+            rig.store.setFollowUp(true, for: id, context: context)
+        }
+        controller.perform(.find)
+        controller.ui.finderQuery = "is:follow-up"
+        try #require(controller.keyRows() == [.jump("a"), .jump("b")])
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        try #require(controller.ui.hovered == .jump("b"))
+
+        let item = try #require(controller.makeMenu(removing: "b").item(withTitle: title))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        try #require(controller.keyRows() == [.jump("a")])
+        controller.perform(.jump("b"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test(arguments: [true, false])
+    func returnKeepsTheInitialTargetWhenAFollowUpDisappears(_ useMenu: Bool) async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        for id in ["a", "b"] {
+            rig.store.ingest(envelope("SessionStart", session: id))
+            let context = try #require(rig.store.sessionContext(for: id))
+            rig.store.setFollowUp(true, for: id, context: context)
+        }
+        if useMenu {
+            let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (2)"))
+            _ = (show.target as AnyObject).perform(show.action!)
+        } else {
+            controller.perform(.find)
+            controller.ui.finderQuery = "is:follow-up"
+        }
+        try #require(controller.ui.finderInitialSelection == .jump("a"))
+        #expect(controller.ui.hovered == nil)
+        rig.store.ingest(envelope("SessionEnd", session: "a", ts: 2))
+        try #require(controller.keyRows() == [.jump("b")])
+
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        if useMenu {
+            let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+            _ = (show.target as AnyObject).perform(show.action!)
+        } else {
+            controller.ui.finderQuery += " claude"
+        }
+        #expect(controller.ui.finderInitialSelection == .jump("b"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"])
     }
 
     @Test func returnJumpsToTheFirstQuestionBeforeAnyExplicitSelection() async {

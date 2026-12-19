@@ -10,6 +10,7 @@ struct SessionMatch: Identifiable {
     /// The open pull request of a live session's branch. History results carry none.
     let pullRequest: PullRequest?
     let openQuestions: OpenQuestions?
+    let markedForFollowUp: Bool
     private let sessionID: String
     private let searchable: [String]
 
@@ -19,7 +20,7 @@ struct SessionMatch: Identifiable {
 
     private init(target: IslandTarget, sessionID: String, title: String, fullTitle: String?, harness: String, cwd: String,
                  checkout: Git.Checkout?, branch: String?, pullRequest: PullRequest? = nil,
-                 openQuestions: OpenQuestions? = nil) {
+                 openQuestions: OpenQuestions? = nil, markedForFollowUp: Bool = false) {
         self.target = target
         self.sessionID = sessionID
         self.title = title
@@ -29,6 +30,7 @@ struct SessionMatch: Identifiable {
         self.branch = branch ?? checkout?.branch
         self.pullRequest = pullRequest
         self.openQuestions = openQuestions
+        self.markedForFollowUp = markedForFollowUp
         searchable = [title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch,
                       pullRequest.map { "#\($0.number)" }, Self.shortCommit(checkout), openQuestions?.preview]
             .compactMap { $0.map(Self.fold) }
@@ -55,24 +57,27 @@ struct SessionMatch: Identifiable {
     }
 
     private static let questionFilter: Substring = "is:question"
+    static let followUpFilter = "is:follow-up"
 
-    static func questionsOnly(_ query: String) -> Bool {
-        queryTerms(query).contains(questionFilter)
+    static func liveFilterActive(_ query: String) -> Bool {
+        queryTerms(query).contains { $0 == questionFilter || $0 == followUpFilter }
     }
 
     static func find(_ query: String, live: [AgentSession], history: [HistoryEntry]) -> [SessionMatch] {
         let terms = queryTerms(query)
         let questionsOnly = terms.contains(questionFilter)
-        let words = terms.filter { $0 != questionFilter }
+        let followUpsOnly = terms.contains(Substring(followUpFilter))
+        let words = terms.filter { $0 != questionFilter && $0 != followUpFilter }
         var candidates: [SessionMatch] = live.compactMap { session in
+            guard !followUpsOnly || session.markedForFollowUp else { return nil }
             let questions = questionsOnly ? session.openQuestions : nil
             guard !questionsOnly || questions != nil else { return nil }
             return SessionMatch(target: .jump(session.id), sessionID: session.id, title: session.displayTitle ?? "New session",
                                 fullTitle: session.title ?? session.foundTitle, harness: session.harnessLabel, cwd: session.cwd,
                                 checkout: session.checkout, branch: session.branch, pullRequest: session.pullRequest,
-                                openQuestions: questions)
+                                openQuestions: questions, markedForFollowUp: session.markedForFollowUp)
         }
-        if !questionsOnly {
+        if !questionsOnly && !followUpsOnly {
             var seen = Set(live.map(\.id))
             candidates += history.compactMap { entry in
                 guard seen.insert(entry.id).inserted else { return nil }
