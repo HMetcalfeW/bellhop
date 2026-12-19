@@ -73,6 +73,88 @@ func makeApprovalPath(
     return ApprovalPath(server: server, coordinator: coordinator)
 }
 
+/// Joins the approval path to the rest of the app: the saved switch, the session store, the island and
+/// the event socket. The app and the end-to-end tests both build it, so a dropped connection fails a test.
+@MainActor
+final class ApprovalWiring {
+    /// What the callbacks reach once the island exists, and what a test watches them do.
+    private final class Link {
+        weak var island: IslandController?
+        var changed: (([LocalRequest]) -> Void)?
+        var decided: ((LocalRequest, ReplyDecision) -> Void)?
+    }
+
+    let path: ApprovalPath
+    var coordinator: ApprovalCoordinator { path.coordinator }
+    /// The switch the island holds: the saved setting, with the coordinator told after every write.
+    let localApproval: LocalApprovalControls
+    private let store: SessionStore
+    private let link = Link()
+
+    /// Chains onto `store.onRemove`, so set that first.
+    init(
+        store: SessionStore, controls: LocalApprovalControls,
+        notifications: PhoneNotifications, presence: PresenceSource, clock: RelayClock, socketPath: String,
+        sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
+        limits: DecisionServer.Limits = DecisionServer.Limits(),
+        audit: @escaping (RelayAuditEntry) -> Void
+    ) {
+        self.store = store
+        let link = self.link
+        let path = makeApprovalPath(
+            notifications: notifications, presence: presence, clock: clock, socketPath: socketPath,
+            sleep: sleep, randomBytes: randomBytes, limits: limits,
+            title: { [weak store] id in
+                MainActor.assumeIsolated { store?.sessions[id].flatMap(PhoneNotifications.alertTitle) ?? "" }
+            },
+            audit: audit,
+            local: { controls.bucketIsOn($0) },
+            sessionKnown: { [weak store] agent, id in
+                MainActor.assumeIsolated { store?.shows(agent: agent, sessionID: id) ?? false }
+            },
+            onLocalChange: { [link] requests in
+                MainActor.assumeIsolated {
+                    link.island?.approvalsChanged()
+                    link.changed?(requests)
+                }
+            },
+            onLocalDecision: { [weak store, link] request, decision in
+                MainActor.assumeIsolated {
+                    store?.answeredLocally(request)
+                    link.decided?(request, decision)
+                }
+            })
+        self.path = path
+        localApproval = controls.notifying(path.coordinator)
+        // A row that goes (Remove session, /clear, the session ending) takes its requests with it.
+        let previous = store.onRemove
+        store.onRemove = { [weak coordinator = path.coordinator] id in
+            previous?(id)
+            MainActor.assumeIsolated { coordinator?.handBack(sessionID: id) }
+        }
+    }
+
+    func attach(to island: IslandController) {
+        link.island = island
+        island.approvals = path.localApprovals
+        island.localApproval = localApproval
+    }
+
+    /// A hook event from the event socket. A request the event ends is ended before the store reacts,
+    /// so the audit names the event and not the row's removal.
+    func ingest(_ envelope: [String: Any]) {
+        coordinator.sessionMoved(envelope: envelope)
+        store.ingest(envelope)
+    }
+
+    /// Tests watch what the callbacks were handed; the app watches nothing.
+    func observe(changed: (([LocalRequest]) -> Void)? = nil, decided: ((LocalRequest, ReplyDecision) -> Void)? = nil) {
+        link.changed = changed
+        link.decided = decided
+    }
+}
+
 extension ApprovalPath {
     /// What the island holds to show, answer and hand back the requests the coordinator lists.
     var localApprovals: LocalApprovals {
@@ -157,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let history = HistoryStore()
     private let usage = TaskUsage(showCodex: Prefs.showCodexUsage)
     private var server: EventServer?
-    private var approval: ApprovalPath?
+    private var approval: ApprovalWiring?
     private var island: IslandController?
     private var hotKey: HotKey?
     private var pullRequests: PullRequestWatcher?
@@ -188,8 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let server = EventServer(path: Paths.socket) { [weak self] envelope in
             guard EventServer.acceptsHookEnvelope(envelope) else { return }
             self?.usage.receive(envelope)
-            self?.store.ingest(envelope)
-            self?.approval?.coordinator.sessionMoved(envelope: envelope)
+            if let approval = self?.approval { approval.ingest(envelope) } else { self?.store.ingest(envelope) }
         }
         self.server = server
         // Bound before anything else, as it always was; a failure is said in the island once it exists.
@@ -210,29 +291,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let phoneNotifications = PhoneNotifications(secrets: KeychainSecretStore(), presence: SystemPresence(),
                                                     clock: clock, makeTransport: { try NtfyTransport(server: $0, token: $1) },
                                                     audit: { audit.log($0) })
-        let localApproval = LocalApprovalControls.live
-        let approval = makeApprovalPath(
-            notifications: phoneNotifications, presence: SystemPresence(), clock: clock,
-            socketPath: DecisionServer.socketPath,
-            title: { [weak store] id in
-                MainActor.assumeIsolated { store?.sessions[id].flatMap(PhoneNotifications.alertTitle) ?? "" }
-            },
-            audit: { audit.log($0) },
-            local: { localApproval.bucketIsOn($0) },
-            sessionKnown: { [weak store] agent, id in
-                MainActor.assumeIsolated { store?.shows(agent: agent, sessionID: id) ?? false }
-            },
-            onLocalChange: { [weak self] _ in MainActor.assumeIsolated { self?.island?.approvalsChanged() } },
-            onLocalDecision: { [weak store] request, _ in
-                MainActor.assumeIsolated { store?.answeredLocally(request) }
-            })
+        let approval = ApprovalWiring(
+            store: store, controls: .live, notifications: phoneNotifications, presence: SystemPresence(),
+            clock: clock, socketPath: DecisionServer.socketPath, audit: { audit.log($0) })
         self.approval = approval
 
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
         island.harnessStore = .live()
-        island.approvals = approval.localApprovals
-        island.localApproval = localApproval.notifying(approval.coordinator)
+        approval.attach(to: island)
         island.smartText = smartText
         let pullRequests = PullRequestWatcher(store: store)
         pullRequests.enabled = Prefs.showPullRequests
@@ -306,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         server?.stop()
-        approval?.server.stop()
+        approval?.path.server.stop()
     }
 }
 

@@ -150,6 +150,8 @@ private final class Harness {
     let rig: ApprovalRig
     let home: String
     let socket: String
+    /// The app's own wiring, built by the factory the app uses.
+    let wiring: ApprovalWiring
     let path: ApprovalPath
     let admissions = Admissions()
     /// What the app's own wiring is given: the store the session rows live in, and the saved switch.
@@ -191,18 +193,13 @@ private final class Harness {
         let saved = LocalApprovalControls(defaults: suite.defaults)
         for agent in local { saved.set(true, agent) }
         let answers = self.answers
-        path = makeApprovalPath(
-            notifications: rig.notifications, presence: rig.presence, clock: scheduler, socketPath: socket,
-            sleep: { try await scheduler.sleep($0) }, limits: limits, title: { log.titles[$0] ?? "" },
-            audit: { log.audit.append($0) },
-            local: { saved.bucketIsOn($0) },
-            sessionKnown: { agent, id in MainActor.assumeIsolated { store.shows(agent: agent, sessionID: id) } },
-            onLocalChange: { answers.lists.append($0) },
-            onLocalDecision: { request, decision in
-                answers.decisions.append((request, decision))
-                MainActor.assumeIsolated { store.answeredLocally(request) }
-            })
-        controls = saved.notifying(path.coordinator)
+        wiring = ApprovalWiring(
+            store: store, controls: saved, notifications: rig.notifications, presence: rig.presence,
+            clock: scheduler, socketPath: socket, sleep: { try await scheduler.sleep($0) }, limits: limits,
+            audit: { log.audit.append($0) })
+        wiring.observe(changed: { answers.lists.append($0) }, decided: { answers.decisions.append(($0, $1)) })
+        path = wiring.path
+        controls = wiring.localApproval
         let admissions = self.admissions
         path.server.beforeStart = { _ in admissions.note() }
     }
@@ -346,7 +343,6 @@ private final class Harness {
         }
     }
 
-
     // MARK: Local approval
 
     /// The request the hook sends for `agent`, as that agent's hook would: Codex adds its rollout path,
@@ -392,24 +388,41 @@ private final class Harness {
         return try #require(path.coordinator.localRequests.first, "no card: \(fallbackReport(run))")
     }
 
-    /// The same event the event socket forwards to the coordinator for a hook event of the session.
+    /// A hook event as the event socket delivers it: to the coordinator and to the store.
     func event(_ agent: LocalAgent, _ name: String, tool: String? = "Bash", session: String? = nil,
                input: [String: Any]? = ["command": "swift build"], agentID: String? = nil) {
-        var event: [String: Any] = ["session_id": session ?? agent.sessionID, "hook_event_name": name]
-        if let tool { event["tool_name"] = tool }
-        if let input { event["tool_input"] = input }
-        if let agentID { event["agent_id"] = agentID }
-        path.coordinator.sessionMoved(envelope: ["agent": agent.bucket, "event": event])
+        var extra: [String: Any] = [:]
+        if let tool { extra["tool_name"] = tool }
+        if let input { extra["tool_input"] = input }
+        if let agentID { extra["agent_id"] = agentID }
+        var line = envelope(name, session: session ?? agent.sessionID, ts: eventTime, extra: extra)
+        line["agent"] = agent.bucket
+        eventTime += 1
+        wiring.ingest(line)
+    }
+
+    /// A minimal island, with every seam that could touch the owner's config faked, held by the wiring.
+    func attachIsland() -> IslandController {
+        let island = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                      taskUsage: tempTaskUsage())
+        island.approvalHooks = fakeApprovalHooks()
+        island.localApproval = fakeLocalApproval()
+        island.runHooks = { _, _ in }
+        island.general = fakeGeneralControls()
+        wiring.attach(to: island)
+        return island
     }
 
     /// The hook ended with nothing printed, and the app did not tell the store anything was answered.
-    func expectNoDecision(_ run: HookRun, _ agent: LocalAgent, sourceLocation: SourceLocation = #_sourceLocation) async {
+    /// `storeMoved` is for an end that is itself a store event, which may change the row.
+    func expectNoDecision(_ run: HookRun, _ agent: LocalAgent, storeMoved: Bool = false,
+                          sourceLocation: SourceLocation = #_sourceLocation) async {
         let result = await run.result()
         #expect(result.stdout.isEmpty, "\(fallbackReport(run))", sourceLocation: sourceLocation)
         #expect(result.status == 0, "\(fallbackReport(run))", sourceLocation: sourceLocation)
         #expect(await approvalEventually { path.coordinator.localRequests.isEmpty }, sourceLocation: sourceLocation)
         #expect(answers.decisions.isEmpty, "the store is told of decisions only", sourceLocation: sourceLocation)
-        #expect(phase(agent) == .attention, "the row still asks", sourceLocation: sourceLocation)
+        if !storeMoved { #expect(phase(agent) == .attention, "the row still asks", sourceLocation: sourceLocation) }
     }
 
     func ack(_ rid: String) -> String? { rig.acks().first { $0.rid == rid }?.result }
@@ -643,7 +656,6 @@ struct ApprovalEndToEndTests {
     }
 }
 
-
 // MARK: - Allow and Deny in the notch
 
 /// The same hook and the same `makeApprovalPath`, with the island's switch on. The island's own input
@@ -765,7 +777,7 @@ struct LocalApprovalEndToEndTests {
         let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
         _ = try await h.card(from: run)
         h.event(agent, name)
-        await h.expectNoDecision(run, agent)
+        await h.expectNoDecision(run, agent, storeMoved: true)
         #expect(h.rig.log.reasons(.localAnswer) == ["session_moved"])
     }
 
@@ -780,7 +792,7 @@ struct LocalApprovalEndToEndTests {
         await approvalSettle()
         #expect(run.exited == nil && h.path.coordinator.localRequests.count == 1)
         h.event(.claude, "SubagentStop", tool: nil, input: nil, agentID: LocalAgent.subagent)
-        await h.expectNoDecision(run, .claude)
+        await h.expectNoDecision(run, .claude, storeMoved: true)
     }
 
     @Test(arguments: LocalAgent.allCases)
@@ -797,8 +809,8 @@ struct LocalApprovalEndToEndTests {
         h.event(agent, "PermissionRequest")
         h.event(agent, "Notification", tool: nil, input: nil)
         h.event(agent, "SubagentStop", tool: nil, input: nil)
-        h.path.coordinator.sessionMoved(envelope: ["event": "not an object"])
-        h.path.coordinator.sessionMoved(envelope: [:])
+        h.wiring.ingest(["event": "not an object"])
+        h.wiring.ingest([:])
         await approvalSettle()
         #expect(run.exited == nil && h.path.coordinator.localRequests.map(\.id) == [card.id])
         #expect(h.path.localApprovals.decide(card.id, .allow))
@@ -885,6 +897,8 @@ struct LocalApprovalEndToEndTests {
         let run = try h.runHook(arguments: ["codex-await"], stdin: h.payload(.codex))
         let result = await run.result()
         #expect(result.stdout.isEmpty && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(await approvalEventually { h.admissions.count >= 1 })
+        #expect(h.admissions.count == 1, "the hook connected and was turned away: \(h.fallbackReport(run))")
         #expect(h.answers.lists.isEmpty && h.answers.decisions.isEmpty)
     }
 
@@ -993,9 +1007,65 @@ struct LocalApprovalEndToEndTests {
         h.ask(.claude)
         let run = try h.runHook(arguments: ["await"], stdin: h.payload(.claude))
         let card = try await h.card(from: run)
-        #expect(h.rig.transport.published.isEmpty, "nothing reaches the phone")
+        // The phone policy runs off the main queue and a publish follows the stream's open line, so
+        // "nothing was published" proves nothing until the policy has answered.
+        let skipped = { h.rig.log.reasons(.approvalSkipped).contains("shell_not_remote") }
+        _ = await approvalEventually {
+            !h.rig.log.events(.approvalSkipped).isEmpty || !h.rig.transport.streamCalls.isEmpty
+        }
+        #expect(skipped(), "the phone policy refused the shell command")
+        #expect(h.rig.transport.streamCalls.isEmpty, "no reply stream was opened for it")
+        #expect(h.rig.transport.published.isEmpty)
         #expect(h.path.localApprovals.decide(card.id, .allow))
         #expect(await run.result().stdout == allowOutput)
+    }
+
+    // MARK: The app's own wiring
+
+    @Test(arguments: LocalAgent.allCases)
+    func theIslandHoldsTheRequestsAnswersThemAndTheSwitchClosesThem(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        let island = h.attachIsland()
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        #expect(island.approvals.requests().map(\.id) == [card.id], "the island lists the coordinator's requests")
+        #expect(island.ui.approval.open?.id == card.id, "and was told when one arrived")
+        try #require(island.approvals.decide(card.id, .allow), "the island answers through the coordinator")
+        #expect(await run.result().stdout == allowOutput, "\(h.fallbackReport(run))")
+        #expect(island.ui.approval.open == nil, "and when it ended")
+        #expect(h.phase(agent) == .working)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func theIslandsSwitchWritesTellTheCoordinator(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        let island = h.attachIsland()
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        _ = try await h.card(from: run)
+        island.localApproval.set(false, agent.hookAgent)
+        await h.expectNoDecision(run, agent)
+        #expect(island.ui.approval.open == nil)
+        #expect(h.rig.log.reasons(.localAnswer) == ["switched_off"])
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func aRowThatIsRemovedTakesItsRequestWithIt(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        let island = h.attachIsland()
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        h.store.remove(agent.sessionID)
+        await h.expectNoDecision(run, agent, storeMoved: true)
+        #expect(h.store.sessions[agent.sessionID] == nil)
+        #expect(!island.approvals.decide(card.id, .allow), "the card is not answerable any more")
+        #expect(island.ui.approval.open == nil)
+        #expect(h.rig.log.reasons(.localAnswer) == ["handed_back"])
     }
 
     private func editInput(_ h: Harness) -> [String: Any] {

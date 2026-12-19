@@ -660,6 +660,7 @@ struct LocalRequest: Identifiable, Equatable {
     let agentID: String?
     /// The agent's own transcript for the request. A Codex worker sends no `agent_id`, so this is
     /// what tells the store whose request it was.
+    // A var with a default, so the initialiser calls that predate the field still compile.
     private(set) var transcriptPath: String? = nil
     let tool: String
     let cwd: String

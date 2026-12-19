@@ -1155,7 +1155,7 @@ import Testing
         #expect(!r.saved(.claude) && r.model.systemState.localApproval.failed.isEmpty)
     }
 
-    @Test(arguments: [ApprovalSyncResult.installed, .untrusted, .removed, .skipped])
+    @Test(arguments: [ApprovalSyncResult.installed, .untrusted, .removed, .skipped, .failed(1, installing: false)])
     func aCompletionThatArrivesAfterOffNeverWritesTheSwitchBackOn(result: ApprovalSyncResult) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
