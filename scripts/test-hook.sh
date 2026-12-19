@@ -2373,14 +2373,15 @@ echo "== await: the request on the wire"
 await_as none await
 check "wire: one line, v 1, agent claude" test "$(dq 1 "d['v'],d['agent']")" = "1 claude"
 check "wire: pid is the agent's (BELLHOP_PID override), tty key present" test "$(dq 1 "d['pid'],'tty' in d")" = "4242 True"
-check "wire: event carries exactly the seven fields" test "$(dq 1 "sorted(d['event'])")" = "['agent_id', 'cwd', 'permission_mode', 'session_id', 'tool_input', 'tool_name', 'transcript_path']"
+check "wire: event carries exactly the six fields" test "$(dq 1 "sorted(d['event'])")" = "['agent_id', 'cwd', 'permission_mode', 'session_id', 'tool_input', 'tool_name']"
 check "wire: event values and the whole tool_input" test "$(dq 1 "d['event']['session_id'],d['event']['cwd'],d['event']['permission_mode'],d['event']['tool_name'],d['event']['agent_id'],d['event']['tool_input']['replace_all']")" = "s-await /tmp/proj default Edit sub-1 False"
-check "wire: hook_event_name is not sent" bash -c "! grep -q hook_event_name '$DOUT'"
+check "wire: transcript_path and hook_event_name are not sent by await" bash -c "! grep -q -e transcript_path -e secret.jsonl -e hook_event_name '$DOUT'"
 check "wire: the request is a single line" test "$(wc -l < "$DOUT" | tr -d ' ')" = "1"
 : > "$DOUT"
 await_as none codex-await
 check "codex-await: agent is codex" test "$(dq 1 "d['agent']")" = "codex"
 check "codex-await: the request carries the transcript path, which names a Codex worker's thread" test "$(dq 1 "d['event']['transcript_path']")" = "/tmp/secret.jsonl"
+check "codex-await: event carries exactly the seven fields" test "$(dq 1 "sorted(d['event'])")" = "['agent_id', 'cwd', 'permission_mode', 'session_id', 'tool_input', 'tool_name', 'transcript_path']"
 : > "$DOUT"
 NOPATH='{"session_id":"s-await","hook_event_name":"PermissionRequest","cwd":"/tmp/proj","permission_mode":"default","tool_name":"Edit","tool_input":{"file_path":"/tmp/proj/a.swift"}}'
 await_as none codex-await "$NOPATH"

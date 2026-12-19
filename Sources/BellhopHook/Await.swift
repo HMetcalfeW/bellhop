@@ -18,9 +18,14 @@ enum Await {
     /// The longest `session_id`, `cwd` and the like that is sent; a longer one is never eligible.
     static let fieldLimit = 4096
 
-    /// `transcript_path` is how the app tells one Codex worker's request from another's: a worker
-    /// sends the parent's `session_id` and no `agent_id`.
-    static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id", "transcript_path"]
+    static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
+
+    /// What the request carries. Codex's also names its transcript, which is how the app tells one Codex
+    /// worker's request from another's: a worker sends the parent's `session_id` and no `agent_id`.
+    /// Claude names a subagent itself, so its request carries no path.
+    static func eventFields(for agent: AgentID) -> [String] {
+        agent == .codex ? eventFields + ["transcript_path"] : eventFields
+    }
 
     private static var isDebugBuild: Bool {
         #if DEBUG
@@ -72,7 +77,7 @@ enum Await {
     static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any]) -> Data? {
         var event: [String: Any] = [:]
         var oversize = false
-        for key in eventFields {
+        for key in eventFields(for: agent) {
             guard let text = payload[key] as? String else { continue }
             if text.count > fieldLimit { oversize = true } else { event[key] = text }
         }

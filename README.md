@@ -306,7 +306,10 @@ the phone, but you are at the Mac).
 
 **Turn it on.** Open **Settings → Hooks**. The group **Allow and Deny in Bellhop** has a switch
 for each agent, and it needs that agent's hooks to be on first. Click the switch, then **Turn On**
-in the question that opens (**Cancel** or a second click closes it and changes nothing). Bellhop
+in the question that opens (**Cancel** or a second click closes it and changes nothing). Only a click
+or a VoiceOver press confirms **Turn On**; Return and Space on the switch open and close the question
+and never turn it on. Turning an agent's hooks off turns its switch off too, so putting the hooks back
+asks again. Bellhop
 adds one extra hook to that agent's settings. It applies to sessions started from now on, so
 restart the ones already open. Turning it off takes effect at once. The hook is removed a
 moment later, unless phone approval for that agent still needs it.
