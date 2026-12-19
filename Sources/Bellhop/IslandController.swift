@@ -2228,10 +2228,13 @@ final class IslandController: NSObject {
         default: break
         }
         guard ui.newTaskOpen else { return }
+        let previousList = newTaskModel.openList
+        defer { syncNewTaskList(from: previousList) }
         switch action {
         case .back: setNewTaskOpen(false)
         case .selectHarness(let harness): newTaskModel.select(harness)
         case .recentFolder(let index): newTaskModel.selectRecent(index)
+        case .folderList: newTaskModel.toggleList(.folder)
         case .modelList: newTaskModel.toggleList(.model)
         case .effortList: newTaskModel.toggleList(.effort)
         case .pickChoice(let kind):
@@ -2242,8 +2245,13 @@ final class IslandController: NSObject {
             if !newTaskModel.customEditing { panel?.makeFirstResponder(nil) }
         case .retryModels: newTaskModel.retryModels()
         case .chooseFolder:
-            guard newTaskModel.beginChoosing() else { return }
-            SettingsServices.chooseFolder(above: panel) { [weak self] url in self?.newTaskModel.finishChoosing(url) }
+            guard previousList == .folder, newTaskModel.beginChoosing() else { return }
+            SettingsServices.chooseFolder(above: panel) { [weak self] url in
+                guard let self else { return }
+                let previous = self.newTaskModel.openList
+                self.newTaskModel.finishChoosing(url)
+                self.syncNewTaskList(from: previous)
+            }
         case .launch:
             newTaskModel.launch(using: startTask) { [weak self] in
                 guard let self, self.ui.newTaskOpen else { return }
@@ -2251,6 +2259,16 @@ final class IslandController: NSObject {
             }
         case .open: break
         }
+    }
+
+    private func syncNewTaskList(from previous: NewTaskList?) {
+        guard ui.newTaskOpen, previous != newTaskModel.openList else { return }
+        if ui.keyHighlighted {
+            ui.keyHighlighted = false
+            ui.hovered = nil
+        }
+        recoveryLayoutChangedAt = now
+        syncFrame(for: ui.mode)
     }
 
     /// A hover-opened island becomes click-opened when settings open: it takes key, so the
@@ -2586,9 +2604,14 @@ final class IslandController: NSObject {
     private func handleNewTaskKey(_ action: KeyAction) {
         // An open list takes the arrows, Return and Space; Esc closes it (or the custom field) before the panel.
         let listTargets = newTaskModel.listTargets
+        var closedTargets = recoveryKeys
+        if !newTaskModel.textFocused { closedTargets.append(.newTask(.folderList)) }
+        let highlighted = ui.keyHighlighted ? ui.hovered.flatMap { closedTargets.contains($0) ? $0 : nil } : nil
         switch action {
         case .close:
+            let previousList = newTaskModel.openList
             guard newTaskModel.dismissTransient() else { return setNewTaskOpen(false) }
+            syncNewTaskList(from: previousList)
             ui.keyHighlighted = false
             if !newTaskModel.textFocused { panel?.makeFirstResponder(nil) }
         case .move(let delta) where !listTargets.isEmpty:
@@ -2600,9 +2623,9 @@ final class IslandController: NSObject {
                 if let target = ui.hovered, listTargets.contains(target) { perform(target) }
                 return
             }
-            if let target = highlightedRecovery { perform(target) }
+            if let highlighted { perform(highlighted) }
         case .move(let delta):
-            guard let next = KeyPolicy.next(current: highlightedRecovery, order: recoveryKeys, delta: delta) else { return }
+            guard let next = KeyPolicy.next(current: highlighted, order: closedTargets, delta: delta) else { return }
             if newTaskModel.textFocused {
                 panel?.makeFirstResponder(nil)
                 newTaskModel.focus(false)

@@ -385,7 +385,10 @@ enum Metrics {
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
-            if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height + recovery) }
+            if ui.newTaskOpen {
+                let chooserOpen = ui.newTaskModel?.openList != nil
+                return CGSize(width: expandedWidth, height: n.height + NewTaskView.height(chooserOpen: chooserOpen) + recovery)
+            }
             if ui.settingsOpen {
                 let pageHeight = ui.settingsModel?.pageHeight ?? SettingsLayout.root
                 return SettingsView.bodySize(notch: n, pageHeight: pageHeight + recovery)
@@ -410,7 +413,8 @@ enum Metrics {
     static func panelSize(notch: CGSize) -> CGSize {
         CGSize(
             width: expandedWidth + 2 * ear(.expanded) + 2 * shadowSide,
-            height: notch.height + max(maxList + UsageStrip.height + footer, SettingsLayout.height, NewTaskView.height) + shadowBelow
+            height: notch.height + max(maxList + UsageStrip.height + footer, SettingsLayout.height,
+                                      NewTaskView.height(chooserOpen: true) + jumpRecoveryHeight) + shadowBelow
         )
     }
 
