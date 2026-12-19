@@ -297,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.approval = approval
 
         let island = IslandController(store: store, history: history, taskUsage: usage,
-                                      phoneNotifications: phoneNotifications)
+                                      phoneNotifications: phoneNotifications, appearance: SettingsServices.appearance())
         island.harnessStore = .live()
         approval.attach(to: island)
         island.smartText = smartText

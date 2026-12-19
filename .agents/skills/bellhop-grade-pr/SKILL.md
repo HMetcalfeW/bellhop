@@ -12,7 +12,7 @@ SHA**. If anyone pushes, start again at step 1.
 | Gate | Pass |
 |---|---|
 | Merges cleanly with main | `git merge-tree --write-tree origin/main "$head"` exits 0 |
-| Hosted checks | `Swift and hook tests` and `Static checks` both conclude `success` for this PR and `$head` |
+| Hosted checks | `Swift and hook tests` and `Static checks` both conclude `success` for this PR and `$head`; for a docs-only change `Swift and hook tests` is skipped by design (see below) |
 | `local-gate` while required | `scripts/gate.sh --post-status` succeeds and posts the status on `$head` |
 | Independent review | no high findings open |
 | UI renders inspected for UI changes | use the `bellhop-snapshots` skill to render from `$head` locally and view every new and affected image |
@@ -20,6 +20,12 @@ SHA**. If anyone pushes, start again at step 1.
 Follow live branch protection during cutover or rollback. See [MAINTAINERS.md](../../../MAINTAINERS.md)
 for the owner's procedure. The session that merges verifies the independent review has no open high
 findings, every conversation is resolved and any required maintainer approval is present.
+
+Docs-only exception: when the `Which checks apply` job reports a docs-only change, `Swift and hook
+tests` is skipped by design, GitHub reports the skipped job as a success, and that skip counts as a
+pass for the grade and the merge. `Static checks` must still succeed, and every other missing,
+pending, skipped, neutral, cancelled or failed job still blocks. Only the doc paths on the allowlist in
+`scripts/ci-changes.sh` count as docs; everything else, `.github/` included, is code.
 
 ## 1. Pin the head
 
@@ -66,7 +72,9 @@ gh run view "$run_id" --json headSha,event,workflowName,attempt,jobs
 Check `headSha` against `$head` and confirm the `pull_request` event for this PR. Require the
 `Swift and hook tests` job in `macOS tests` and the `Static checks` job in `Lint` to each report
 `SUCCESS` (`success` in the Actions run). The job ID in each link must match the job in the run.
-Missing, pending, skipped, neutral, cancelled and failed jobs block the grade. For UI changes,
+Missing, pending, skipped, neutral, cancelled and failed jobs block the grade, except the docs-only
+skip of `Swift and hook tests` above (the `Which checks apply` job reports it and `Static checks`
+still succeeds). For UI changes,
 use the `bellhop-snapshots` skill to render and inspect PNGs from the pinned checkout in step 2.
 Reuse renders from a successful local gate in that checkout when available. For timing-sensitive
 changes, use `--runs 2` when the local gate is required. After cutover, get a second successful

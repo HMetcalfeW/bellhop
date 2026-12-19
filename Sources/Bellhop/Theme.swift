@@ -36,7 +36,10 @@ struct TextLevel: ShapeStyle {
     let increased: Double
 
     func resolve(in environment: EnvironmentValues) -> Color {
-        color(increased: environment.contrastIncreased)
+        if environment.islandGradientActive, !environment.contrastIncreased, normal >= Theme.text3.normal {
+            return .white.opacity(max(normal, Theme.islandGradientTextOpacity))
+        }
+        return color(increased: environment.contrastIncreased)
     }
 
     func alpha(increased: Bool) -> Double { increased ? self.increased : normal }
@@ -72,6 +75,8 @@ enum Theme {
 
     static let surface = Color.black
     static let decisionBell = Color(hex: needsYouHex)
+    static let islandGradientTextOpacity = 0.90
+    static let islandGradientUsageBacking = surface.opacity(0.45)
 
     static let initialCustomStops = AppearancePreferences.GradientStops(base: "566AFF", light: "F7A1BC", shadow: "A42ADE")!
 
@@ -106,6 +111,7 @@ enum Theme {
     /// field, the segmented track, the header discs, a button on black and the fallback icon tile.
     static let fillRaisedHex = "1C1C1E"
     static let fillRaised = Color(hex: fillRaisedHex)
+    static let islandGradientSettingsGroup = fillRaised.opacity(0.78)
     /// The overview strip's viewport. Controls on a group use `fillControl` instead, because
     /// `#2C2C2E` disappears on a group.
     static let fillStrong = Color(hex: "2C2C2E")
@@ -128,6 +134,11 @@ enum Theme {
     /// A fallback glyph's tile inside a group.
     static let fillTileHex = "636366"
     static let fillTile = Color(hex: fillTileHex)
+    /// The approval card's Deny button: a step above `fillControl` so it reads as a live control
+    /// beside the card's quiet text link, and one step brighter again under Increase Contrast
+    /// (white text on it stays above 4.5:1).
+    static let fillDeny = ContrastFill(normal: Color(hex: fillTileHex), increased: Color(hex: fillDenyIncreasedHex))
+    static let fillDenyIncreasedHex = "727276"
 
     /// The root's category tiles, under a white glyph (System Settings' own pairing).
     static let tileSoundsHex = "FF2D55"   // systemPink
@@ -160,6 +171,14 @@ extension Phase {
     }
 
     var tint: Color { Color(hex: tintHex) }
+
+    func islandTintHex(fullStateColors: Bool) -> String {
+        if fullStateColors { return tintHex }
+        switch self {
+        case .attention, .error: return tintHex
+        case .working, .yourTurn, .idle: return Theme.readyHex
+        }
+    }
 
     var legend: String {
         switch self {

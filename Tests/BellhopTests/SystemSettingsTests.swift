@@ -157,9 +157,10 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 
     // First match wins.
 
-    @Test func checkingBeatsAFailure() {
-        #expect(summary(.unknown, .error).text == "Checking…")
-        #expect(summary(updateFailed, .unknown).text == "Checking…")
+    @Test func aKnownProblemTakesPriorityOverAnotherAgentsPendingRead() {
+        #expect(summary(.unknown, .error).text == "Codex failed")
+        #expect(summary(updateFailed, .unknown).text == "Claude Code failed")
+        #expect(summary(.unknown, .untrusted).text == "Codex needs repair")
     }
 
     @Test func failedBeatsRestartAndRepair() {
@@ -200,7 +201,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         let expected = HooksSummary(text: "Checking…", dot: nil)
         #expect(summary(claudeAll, .active, agy: .unknown) == expected)
         #expect(summary(claudeNone, .notInstalled, agy: .unknown) == expected)
-        #expect(summary(updateFailed, .error, agy: .unknown) == expected)
+        #expect(summary(updateFailed, .error, agy: .unknown) == HooksSummary(text: "2 failed", dot: .red))
         #expect(SystemRows.hooksSummary(state(claudeAll, .active, agy: .notInstalled)).text != "Checking…")
     }
 
@@ -309,7 +310,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         func activity(_ agy: AgyHookState, received: Bool, running: [HookAgent: HookCommand] = [:]) -> String? {
             SystemRows.hookActivity(agent: .agy, state(claudeAll, .active, agy: agy, running: running), received: received)
         }
-        #expect(activity(.installed, received: false) == "Awaiting first event · Start or restart Antigravity CLI")
+        #expect(activity(.installed, received: false) == "Start or restart Antigravity CLI to send the first event.")
         #expect(activity(.installed, received: true) == "Receiving events")
         for state in [AgyHookState.unknown, .notInstalled, .partial, .error, .nameTaken] {
             #expect(activity(state, received: true) == nil, "\(state)")
@@ -373,7 +374,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 
     @Test func codexNeedsReload() {
         #expect(row(.codex, claudeAll, .needsReload) == HookRowModel(
-            status: "Restart Codex to load them", dot: .amber, level: .secondary,
+            status: "Restart Codex to load hooks", dot: .amber, level: .secondary,
             switchOn: true, switchEnabled: true, offersRepair: false))
     }
 
@@ -523,7 +524,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         // CodexHookState(exitCode:) is the only way the app builds the state; pin the pairing the
         // rows rely on (CodexInstaller.swift:196-208 for the codes).
         let byCode: [(Int32, String)] = [
-            (0, "Trusted"), (1, "Not installed"), (2, "Not trusted"), (3, "Restart Codex to load them"),
+            (0, "Trusted"), (1, "Not installed"), (2, "Not trusted"), (3, "Restart Codex to load hooks"),
             (4, "Installed · trust not confirmed"), (5, "Couldn’t read hooks.json"), (99, "Couldn’t read hooks.json"),
         ]
         for (code, text) in byCode {
@@ -556,16 +557,16 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 }
 
 @Suite struct RootRowTests {
-    @Test func theRowsAreSoundsPhoneAgentsHooksSmartTitlesGeneralAbout() {
+    @Test func theRowsPutConnectionsBeforeDefaultsInLayoutOrder() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
-        #expect(rows.map(\.kind) == [.sounds, .phone, .agents, .hooks, .smart, .general, .about])
-        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "slider.horizontal.3", "link", "textformat",
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.kind) == RootRowKind.allCases)
+        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "slider.horizontal.3", "textformat",
                                        "gearshape.fill", "info"])
     }
 
-    @Test func theTilesArePinkTealBrownIndigoPurpleAndTwoNeutral() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .agents, .hooks, .smart, .neutral, .neutral])
+    @Test func theTilesKeepTheirCategoryColors() {
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .agents, .smart, .neutral, .neutral])
     }
 
     @Test func theAgentsTileEqualsNoStateColourAndNoOtherTile() {
@@ -585,9 +586,9 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         #expect(SettingsTint.tile(.smart) == Theme.tileSmart)
     }
 
-    @Test func agentsHasNoValueUntilItHasSomethingToWarnAbout() throws {
+    @Test func agentDefaultsShowsWhatItEditsUntilItHasSomethingToWarnAbout() throws {
         let quiet = try #require(SystemRows.rootRows(.healthy).first { $0.kind == .agents })
-        #expect(quiet.value == nil && quiet.dot == nil)
+        #expect(quiet.value == "Models & permissions" && quiet.dot == nil)
         let warned = try #require(SystemRows.rootRows(.healthy, agentsValue: "Prompts off in Codex").first { $0.kind == .agents })
         #expect(warned.value == "Prompts off in Codex" && warned.dot == .amber)
     }

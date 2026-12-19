@@ -124,6 +124,19 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .hooks, "a stray openPage from another page does nothing")
     }
 
+    @Test func theExplicitConnectionsRouteWorksWhileSettingsIsOpen() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.about))
+        model.highlight(.openRepository)
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.pageTitle == "Connections")
+        #expect(model.keyFocus == nil && model.confirmingHookOff == nil)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus])
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
     @Test func backFromTheSoundsPagesWalksUpOneLevelAtATime() async {
         let model = opened(EffectLog())
         model.perform(.openPage(.sounds))
@@ -230,6 +243,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.hookRuns.isEmpty, "a Turn Off with no question for its agent runs nothing")
     }
 
+    @Test func turnOffIgnoresAQuestionForAHookThatIsAlreadyOff() {
+        let (model, log) = hooksPage()
+        model.perform(.toggleHook(.codex))
+        model.updateSystem { $0.codex = .notInstalled }
+        model.perform(.confirmHookOff(.codex))
+        #expect(model.confirmingHookOff == nil && log.hookRuns.isEmpty)
+    }
+
     @Test func cancelASecondClickMovingTheHighlightAndBackEachCloseItWithNoCommand() {
         let (model, log) = hooksPage()
         let closers: [(String, () -> Void)] = [
@@ -297,6 +318,22 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let row = SystemRows.hookRow(agent: .claude, model.systemState)
         #expect(row.status == "Couldn’t update settings.json" && row.offersRepair && row.switchOn)
         #expect(SystemRows.rootRows(model.systemState).first { $0.kind == .hooks }?.value == "Claude Code failed")
+    }
+
+    @Test func theConnectionLeadsWithTheNextStepAndKeepsSetupDetails() {
+        let waiting = SystemRows.connectionRow(agent: .claude, .healthy, received: false)
+        let receiving = SystemRows.connectionRow(agent: .claude, .healthy, received: true)
+        #expect(waiting.status == "Start or restart Claude Code to send the first event.")
+        #expect(receiving.status == "Receiving events")
+        #expect(waiting.detail == "13 of 13 events" && receiving.detail == waiting.detail)
+        let partial = SystemRows.connectionRow(agent: .claude, .claudePartial, received: true)
+        #expect(partial.status == "Some hooks are missing" && partial.detail == "9 of 13 events" && partial.offersRepair)
+        let untrusted = SystemRows.connectionRow(agent: .codex, .codexUntrusted, received: true)
+        #expect(untrusted.status == "Not trusted" && untrusted.detail == nil && untrusted.offersRepair)
+        var reloading = SystemSettingsState.healthy
+        reloading.codex = .needsReload
+        let restart = SystemRows.connectionRow(agent: .codex, reloading, received: true)
+        #expect(restart.status == "Restart Codex to load hooks" && !restart.offersRepair)
     }
 
     @Test func theHooksActionsDoNothingOffThePage() {
@@ -722,13 +759,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!opened)
     }
 
-    @Test func theRootListsPhoneUnderSoundsAndTheHooksValueIsAStatus() {
+    @Test func theRootListsPhoneUnderSoundsAndShowsTheConnectionStatus() {
         let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active, agy: .notInstalled)
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults",
+                                    "Smart Titles", "General", "About"])
         #expect(rows[1].value == "Set up")
-        #expect(rows[3].value == "Claude Code needs repair" && rows[3].dot == .amber, "with the Hooks page never opened")
+        #expect(rows[2].value == "Claude Code needs repair" && rows[2].dot == .amber, "before opening Connections")
         #expect(model.keyRows.count == 7)
     }
 }
@@ -738,7 +776,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @Suite struct SettingsKeyRowsTests {
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
-        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
+        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.agents),
                                   .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
@@ -1060,7 +1098,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let quiet = try #require(SystemRows.rootRows(opened(EffectLog()).systemState,
                                                       agentsValue: opened(EffectLog()).agents.rootValue)
             .first { $0.kind == .agents })
-        #expect(quiet.value == nil && quiet.dot == nil, "an inert model has nothing to say")
+        #expect(quiet.value == "Models & permissions" && quiet.dot == nil)
     }
 
     @Test func aSnapshotScrollIsSetOnlyByTheDemo() {
@@ -1253,6 +1291,26 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
     }
 
+    @Test func cancelLeavesTheConnectionOnAndFailedTurnOffShowsRepair() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.openHooks))
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")
+        rig.press(.move(1))
+        #expect(rig.model.keyFocus == .toggleHook(.claude))
+        rig.press(.activate)
+        #expect(rig.model.confirmingHookOff == .claude && rig.runs.value == ["status"])
+        rig.controller.perform(.settings(.cancelHookOff))
+        #expect(rig.model.confirmingHookOff == nil && rig.runs.value == ["status"])
+        rig.light(.toggleHook(.claude))
+        rig.press(.activate)
+        rig.press(.activate)
+        #expect(rig.runs.value == ["status", "uninstall"])
+        rig.answer(1)
+        let row = SystemRows.connectionRow(agent: .claude, rig.model.systemState, received: true)
+        #expect(row.status == "Couldn’t update settings.json" && row.switchOn && row.offersRepair)
+        #expect(rig.model.route == .hooks && rig.model.confirmingHookOff == nil)
+    }
+
     // MARK: Hooks in 0.1.0's form: connected, with a quiet Update
 
     private static let outdatedClaude = "Bellhop hooks: 13/13 events installed\nBellhop hooks: outdated (the entries still work; bellhop-hook install updates them)"
@@ -1410,10 +1468,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.quits.value == 1)
     }
 
-    @Test func theRightClickMenuStillHasQuitAndTheHooks() {
+    @Test func theRightClickMenuStillHasQuitAndOpensConnections() {
         let rig = Rig()
         let titles = rig.controller.makeMenu().items.map(\.title)
-        #expect(titles.contains("Quit Bellhop") && titles.contains("Remove Claude Code Hooks"))
+        #expect(titles.contains("Quit Bellhop") && titles.contains("Agent connections…"))
     }
 
     // MARK: Keys
@@ -1426,15 +1484,17 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.phone)))
         rig.press(.move(1))
-        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
-        rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.smart)))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.general)))
         rig.press(.move(-1))
         #expect(rig.ui.hovered == .settings(.openPage(.smart)))
+        rig.press(.move(-1))
+        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
         rig.press(.move(-1))
         #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
         rig.press(.activate)
@@ -1772,6 +1832,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     init() { _ = TestEnv.support }
     private let ear = Metrics.ear(.expanded)
     private var body: CGRect { CGRect(x: ear + 10, y: notch.height, width: 540, height: 216) }
+    private var connectionsCenterY: CGFloat { notch.height + 124 }
+    private var defaultsCenterY: CGFloat { notch.height + 164 }
 
     @Test(arguments: SettingsMenuDemoState.allCases)
     func everyMenuStateRendersAtItsPagesHeight(state: SettingsMenuDemoState) throws {
@@ -1781,13 +1843,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(CGFloat(px.height) == notch.height + height, "\(state)")
     }
 
-    @Test func theHealthyRootHasExactlyFourColouredTiles() async throws {
+    @Test func theHealthyRootHasExactlyFiveColouredTilesInOrder() async throws {
         let px = try shot(.root)
         let ear = ear
         #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
         #expect(px.isColour(ear + 22, notch.height + 68, "40C8E0", tolerance: 3), "Phone is teal")
-        #expect(px.isColour(ear + 22, notch.height + 124, "A2845E", tolerance: 3), "Agents is brown")
-        #expect(px.isColour(ear + 22, notch.height + 164, "5E5CE6", tolerance: 3), "Hooks is indigo, under the brown one")
+        #expect(px.isColour(ear + 22, connectionsCenterY, "5E5CE6", tolerance: 3), "Agent connections is indigo")
+        #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent defaults is brown")
         #expect(px.isColour(ear + 22, notch.height + 204, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
@@ -1801,7 +1863,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         [16, 56, 112, 152, 192].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
     }
 
-    @Test func aCodexProblemAddsOneDotSizedRegionBesideTheHooksValue() async throws {
+    @Test func aCodexProblemAddsOneDotSizedRegionBesideTheConnectionsValue() async throws {
         let px = try shot(.rootHooksProblem)
         let ear = ear
         let tiles = rootTiles
@@ -1811,11 +1873,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
-        #expect(abs(ys.min()! - (notch.height + 164)) < 6, "on the Hooks row")
+        #expect(abs(ys.min()! - connectionsCenterY) < 6, "on the Agent connections row")
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 
-    @Test func anAgentsWarningAddsOneDotSizedRegionBesideItsValueAndNothingElseHasHue() async throws {
+    @Test func anAgentDefaultsWarningAddsOneDotSizedRegionBesideItsValueAndNothingElseHasHue() async throws {
         let model = SettingsModel.demo(route: .root, agents: .demo(.rootWarning))
         model.updateSystem { $0 = .healthy }
         let px = try render(model, hover: nil)
@@ -1827,7 +1889,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
-        #expect(abs(ys.min()! - (notch.height + 124)) < 6, "on the Agents row")
+        #expect(abs(ys.min()! - defaultsCenterY) < 6, "on the Agent defaults row")
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 

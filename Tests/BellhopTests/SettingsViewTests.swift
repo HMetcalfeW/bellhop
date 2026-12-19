@@ -91,8 +91,9 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
 /// exhaustive on purpose: a new `SettingsAction` will not compile until someone decides.
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
+    case .previewPicker(.defaultSound): false
     case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
-         .libraryAction, .searchResult, .smart(.chooseModel):
+         .libraryAction, .searchResult, .previewPicker, .smart(.chooseModel):
         true
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
@@ -222,12 +223,14 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .tab(.builtin), .tab(.library("appleMusic")),
             .choose(.none), .choose(.builtin("system/Glass")), .choose(.clip("c")), .clipTone("system/Glass"),
             .chooseFile, .deleteClip("c"), .cancelClipDeletion, .confirmClipDeletion("c"),
+            .previewPicker(.choice(.builtin("system/Glass"))), .previewPicker(.defaultSound),
+            .previewPicker(.choice(.clip("c"))), .previewPicker(.song("s")), .previewPicker(.track(1)),
             .librarySongs, .libraryPlaylists, .libraryPlaylist("p"), .librarySong("s"),
             .libraryAction("privacy"), .submitSearch, .searchResult(1), .openStore("https://music.apple.com/x"),
             .playDraft, .saveDraft,
         ]
         for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 11)
+        #expect(samples.filter(\.inList).count == 15)
     }
 
     // MARK: Pages and Back
@@ -400,6 +403,56 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     /// The frame of the target for `action` on the page, in island coordinates.
     private func frame(of action: SettingsAction, in c: IslandController) -> CGRect? {
         c.ui.targets.first { $0.target == .settings(action) }?.rect
+    }
+
+    @Test func focusedPickerNameAndPlayHaveSeparateHitTargets() async throws {
+        let model = SettingsModel.demo(route: .picker(slot), tab: .builtin)
+        let name = SettingsAction.choose(.builtin("system/Bottle"))
+        let play = SettingsAction.previewPicker(.choice(.builtin("system/Bottle")))
+        model.highlight(name)
+        let c = try await controller(for: model) { ui in
+            ui.listRegion != nil && ui.targets.contains { $0.target == .settings(play) }
+        }
+        let nameFrame = try #require(frame(of: name, in: c))
+        let playFrame = try #require(frame(of: play, in: c))
+        let region = try #require(c.ui.listRegion)
+        #expect(region.maxY < bottom - SettingsMetrics.pageFoot, "both keyboard hints fit beneath the live list")
+        #expect(!nameFrame.intersects(playFrame))
+        #expect(c.hit(CGPoint(x: nameFrame.midX, y: nameFrame.midY)) == .settings(name))
+        #expect(c.hit(CGPoint(x: playFrame.midX, y: playFrame.midY)) == .settings(play))
+    }
+
+    @Test func theNextArrowAfterPointerBackStartsAtTheRestoredRow() async throws {
+        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
+        c.general = fakeGeneralControls()
+        let root = soundToneRoot(["Tone A.aiff", "Tone B.aiff", "Tone C.aiff"])
+        let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: root)])
+        let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"), legacySound: { nil })
+        c.soundStore = store
+        c.soundLibrary = library
+        c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
+        c.set(.expanded, opener: .click)
+        c.wireSettings()
+        c.perform(.settings(.open))
+        c.perform(.settings(.editSlot(slot)))
+        let model = try #require(c.settingsModel)
+        model.setQuery("Tone")
+        c.handle(.move(1))
+        c.handle(.move(1))
+        #expect(model.keyFocus == .choose(.builtin("system/Tone B")))
+        model.perform(.clipTone("system/Tone B"))
+        await model.settled()
+        try #require(model.route == .clip(slot))
+
+        c.ui.hovered = .settings(.back)
+        c.perform(.settings(.back))
+        #expect(model.keyFocus == .choose(.builtin("system/Tone B")))
+        c.handle(.move(1))
+        #expect(model.keyFocus == .choose(.builtin("system/Tone C")))
     }
 
     @Test func theMarkColumnPlaysAndTheRestOfTheRowEdits() async throws {
@@ -654,6 +707,16 @@ struct Shot: Sendable, CustomStringConvertible {
     private var body: CGRect {
         let size = SettingsView.bodySize(notch: pxNotch)
         return CGRect(x: ear, y: 0, width: size.width, height: size.height)
+    }
+
+    @Test func theFocusedToneLeavesRoomForBothKeyboardHints() async throws {
+        let px = try shot(.builtin, scale: 2)
+        let y = body.maxY - SettingsMetrics.pageFoot - 16
+        let space = CGRect(x: ear + 20, y: y, width: 96, height: 16)
+        let activate = CGRect(x: ear + 345, y: y, width: 195, height: 16)
+        let (spaceInk, activateInk) = await px.scan { ($0.brightest(in: space), $0.brightest(in: activate)) }
+        #expect(spaceInk > 80, "the Space hint fits inside the island")
+        #expect(activateInk > 80, "the Return hint fits inside the island")
     }
 
     /// Where a main-page row's dot sits: the mark column's centre at (28, 120 + 128 x section + 32 x row + 16).

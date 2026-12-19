@@ -111,7 +111,8 @@ private func store(_ phases: [Phase]) -> SessionStore {
 @MainActor
 private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = false,
                     history entries: [HistoryEntry] = [], historyOpen: Bool = false,
-                    installedIcon: AgentIcon.Found? = nil, peek: String = "n1") throws -> Pixels {
+                    installedIcon: AgentIcon.Found? = nil, peek: String = "n1",
+                    appearance: AppearancePreferences = .classic, placement: IslandPlacement? = nil) throws -> Pixels {
     // The rows draw `AgentIcons.shared`: pin it so a real Claude install never leaks into a render.
     // `TestEnv.support` turns icons off when first evaluated; evaluate it before saving, or a first
     // evaluation landing mid-render would be undone by the restore below.
@@ -124,8 +125,9 @@ private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = fa
         AgentIcons.shared.inject(priorIcon, agent: "claude")
         AgentIcons.shared.enabled = priorEnabled
     }
-    let ui = IslandUI()
-    ui.notch = notch
+    let ui = IslandUI(appearance: IslandAppearance(appearance))
+    ui.notch = placement?.notch ?? notch
+    ui.hasNotch = placement?.hasNotch ?? true
     ui.mode = mode
     ui.peekID = peek
     ui.peekGeneration = 1
@@ -154,6 +156,21 @@ private let notchBody = [
 
 @MainActor
 @Suite struct NotchBlendTests {
+    @Test(arguments: [IslandMode.collapsed, .peek, .expanded], [CGFloat(26), 43])
+    func gradientLeavesTheMeasuredHousingOpaqueInEveryMode(mode: IslandMode, safeArea: CGFloat) async throws {
+        let frame = CGRect(x: -1000, y: 0, width: 1512, height: 982)
+        let display = DisplayInfo(frame: frame, visibleFrame: frame.insetBy(dx: 0, dy: safeArea),
+                                  safeAreaTop: safeArea, auxiliaryLeftWidth: 671, auxiliaryRightWidth: 617)
+        let placement = DisplayGeometry.placement(on: display)
+        let pixels = try render(store(.working), mode: mode, hovering: true, appearance: .preview, placement: placement)
+        let housing = CGRect(x: (canvas.width - placement.notch.width) / 2 + 9, y: 0,
+                             width: placement.notch.width - 18, height: placement.notch.height)
+
+        let bad = await scan(pixels) { $0.notBlack(in: housing) }
+        #expect(bad.isEmpty, "\(mode) \(safeArea): \(bad.prefix(3))")
+        #expect(pixels.rgba(4, 300) == (255, 0, 0, 255))
+    }
+
     @Test(arguments: Phase.allCases, [IslandMode.collapsed, .peek, .expanded])
     func theNotchRectIsOpaquePureBlack(phase: Phase, mode: IslandMode) async throws {
         let px = try render(store(phase), mode: mode)

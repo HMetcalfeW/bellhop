@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 import SwiftUI
 import Testing
@@ -455,7 +456,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
                                   complete: r.detail.complete)
     }
 
-    @Test(arguments: [1, 3, 20])
+    @Test(arguments: [1, 3, ApprovalDetail.maxRows])
     func theCardIsAsTallAsItsRowsSay(rows: Int) async throws {
         let r = request("r1", session: "a", input: ["command": lines(rows)])
         #expect(r.detail.rows.count == rows)
@@ -468,7 +469,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aRequestTooLongToShowWholeHasItsNoticeLine() async throws {
-        let r = request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(30)])
+        let r = request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
         #expect(!r.canAllow)
         let rig = try await CardRig.make([r])
         let card = try rig.rect(.approvalCard)
@@ -478,6 +479,84 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.frame(.approval(.deny("r1"))) != nil)
         #expect(rig.frame(.approval(.allow("r1"))) == nil, "an incomplete request has no Allow button")
         #expect(rig.frame(.approval(.terminal("a"))) != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func theTerminalTargetIsAsTallAsAButtonAndAClickOnItAnswersInTheTerminal(incomplete: Bool) async throws {
+        let r = incomplete
+            ? request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
+            : request("r1", session: "a")
+        try #require(r.canAllow != incomplete)
+        let rig = try await CardRig.make([r])
+        try await rig.armTheCard()
+        let link = try rig.rect(.approval(.terminal("a")))
+        let deny = try rig.rect(.approval(.deny("r1")))
+        #expect(link.height >= ApprovalLayout.buttonHeight, "the link is \(link.height) pt tall")
+        #expect(link.width >= 100 + ApprovalLayout.linkSlop, "and \(link.width) pt wide")
+        #expect(!link.intersects(deny), "it does not overlap Deny")
+        if let allow = rig.frame(.approval(.allow("r1"))) { #expect(!link.intersects(allow)) }
+        // A click just inside the bottom corner of the target, outside the label's own text line.
+        let v = try #require(rig.panel.contentView)
+        let inside = CGPoint(x: link.maxX - 2, y: link.maxY - 2)
+        rig.pointer.value = NSPoint(x: rig.panel.frame.minX + inside.x, y: rig.panel.frame.maxY - inside.y)
+        rig.controller.refreshPointer()
+        rig.controller.click(inWindow: v.convert(CGPoint(x: inside.x, y: v.isFlipped ? inside.y : v.bounds.height - inside.y), to: nil),
+                             timestamp: rig.clock.value, clickCount: 1)
+        await rig.turn()
+        #expect(rig.events.value == ["handBack a", "jump a"], "\(rig.events.value)")
+    }
+
+    /// The tallest card (most detail rows, two directory rows, the notice) stays at or under this many points, so
+    /// raising the row count or the row height can never make the island taller than the cap allows.
+    private static let tallestCardCap: CGFloat = 2 * 10 + 16 + 4 + 15 + 2 * 15 + 6 + (20 * 15 + 2 * 6) + 4 + 15 + 8 + 24
+
+    @Test func theDetailBoxHoldsExactlyTheRowsThatFitItsMaximumHeight() {
+        #expect(ApprovalDetail.maxRows == 24)
+        #expect(ApprovalLayout.rowHeight == 12.5)
+        #expect(24 * ApprovalLayout.rowHeight == ApprovalLayout.maxDetailHeight)
+        #expect(25 * ApprovalLayout.rowHeight > ApprovalLayout.maxDetailHeight)
+        #expect(ApprovalLayout.maxDetailHeight == 300)
+    }
+
+    @Test func theTallestCardStaysUnderTheCapAndTheDetailBoxUnderItsMaximum() {
+        let tallest = ApprovalLayout.cardHeight(directoryRows: ApprovalDetail.maxDirectoryRows,
+                                                detailRows: ApprovalDetail.maxRows, complete: false)
+        #expect(Self.tallestCardCap == 454)
+        #expect(tallest <= Self.tallestCardCap, "\(tallest) against \(Self.tallestCardCap)")
+        #expect((444...446).contains(tallest), "the tallest card is \(tallest) pt")
+        #expect(CGFloat(ApprovalDetail.maxRows) * ApprovalLayout.rowHeight <= ApprovalLayout.maxDetailHeight)
+        #expect(ApprovalDetail.fontSize >= 10, "never smaller than 10 pt")
+        let tallGlyphs = NSAttributedString(string: "Aljgpqy|_()[]{}$@\u{C5}\u{E7}", attributes: [.font: ApprovalDetail.font])
+        let ink = CTLineGetImageBounds(CTLineCreateWithAttributedString(tallGlyphs), nil)
+        #expect(ink.height <= ApprovalLayout.rowHeight, "the tallest glyphs (\(ink.height) pt) fit a row")
+    }
+
+    private final class IdealWidth { var value: CGFloat = 0 }
+
+    @Test func theTooLongNoticeIsOneRowInTheTextColumn() {
+        let width = NSAttributedString(string: ApprovalCardView.tooLongNotice,
+                                       attributes: [.font: NSFont.systemFont(ofSize: ApprovalLayout.noticeSize)]).size().width
+        #expect(width <= ApprovalLayout.textColumn - 8, "\(width) against \(ApprovalLayout.textColumn)")
+        // The width SwiftUI's own Text asks for, which is what lineLimit(1) would truncate.
+        let ideal = IdealWidth()
+        let view = Text(ApprovalCardView.tooLongNotice).font(.system(size: ApprovalLayout.noticeSize)).fixedSize()
+            .background(GeometryReader { proxy in
+                ideal.value = proxy.size.width
+                return Color.clear
+            })
+        _ = ImageRenderer(content: view).cgImage
+        #expect(ideal.value > 0)
+        #expect(ideal.value <= ApprovalLayout.textColumn - 8, "drawn \(ideal.value) against \(ApprovalLayout.textColumn)")
+        #expect(ApprovalCardView.tooLongNotice.contains("denied"))
+        #expect(ApprovalCardView.tooLongNotice.contains("terminal"))
+    }
+
+    @Test func voiceOverReadsTheSameNoticeAsTheCardDraws() {
+        let whole = request("r1", session: "a")
+        let cut = request("r2", session: "a", tool: "Write",
+                          input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
+        #expect(!ApprovalCardView.spokenDetail(whole).contains(ApprovalCardView.tooLongNotice))
+        #expect(ApprovalCardView.spokenDetail(cut).hasSuffix(ApprovalCardView.tooLongNotice))
     }
 
     @Test(arguments: [0, 1, 3])
@@ -507,7 +586,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func theTallestBlockFitsTheListAndThePanel() async throws {
-        let list = [request("r0", session: "s0", tool: "Write", input: ["file_path": "f", "content": lines(30)], age: 100)]
+        let list = [request("r0", session: "s0", tool: "Write", input: ["file_path": "f", "content": lines(ApprovalDetail.maxRows + 10)], age: 100)]
             + (1...4).map { request("r\($0)", session: "s\($0)", age: 50) }
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
@@ -842,7 +921,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aChordForAnIncompleteRequestNeverAllows() async throws {
-        let rig = try await CardRig.make([request("r1", session: "a", tool: "Write", input: ["file_path": "f", "content": lines(30)])])
+        let rig = try await CardRig.make([request("r1", session: "a", tool: "Write", input: ["file_path": "f", "content": lines(ApprovalDetail.maxRows + 10)])])
         try await rig.readyForChord()
         rig.chord()
         #expect(rig.decisions.isEmpty)
@@ -879,6 +958,21 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.ui.approval.armed)
         #expect(rig.frame(.approval(.allow("r1"))) != nil)
         #expect(rig.frame(.approval(.deny("r1"))) != nil)
+    }
+
+    @Test func anIncompleteRequestArmsAfterTheSameSecondAndDenyIsALiveTarget() async throws {
+        let r = request("r1", session: "a", tool: "Write",
+                        input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
+        try #require(!r.canAllow)
+        let rig = try await CardRig.make([r])
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.frame(.approval(.deny("r1"))) == nil, "unarmed, Deny is drawn but is not a target yet")
+        #expect(rig.frame(.approval(.terminal("a"))) != nil, "the way to the terminal is open from the start")
+        try await rig.armTheCard()
+        #expect(rig.ui.approval.armed)
+        #expect(rig.frame(.approval(.allow("r1"))) == nil, "an incomplete request has no Allow button")
+        try rig.click(.approval(.deny("r1")))
+        #expect(rig.events.value == ["decide r1 deny"])
     }
 
     @Test func aClickInTheFirstSecondDecidesNothing() async throws {
@@ -989,10 +1083,10 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     /// A hover-opened island is the user's for approvals only through a click on the card. The gear, New
     /// Task and the finder keep it open and give it the keys, and must not make the card answerable.
     private enum Detour: CaseIterable, CustomTestStringConvertible {
-        case settings, newTask, finder
+        case settings, newTask, finder, followUps
         var testDescription: String { "\(self)" }
 
-        @MainActor func enter(_ rig: CardRig) {
+        @MainActor func enter(_ rig: CardRig) throws {
             switch self {
             case .settings: rig.controller.perform(.settings(.open))
             case .newTask:
@@ -1000,6 +1094,12 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
                 rig.ui.newTaskModel = rig.controller.newTaskModel
                 rig.controller.perform(.newTask(.open))
             case .finder: rig.controller.perform(.find)
+            case .followUps:
+                let controller = rig.controller
+                let mark = try #require(controller.makeMenu(removing: "a").item(withTitle: "Mark for Follow-up"))
+                _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
+                let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+                _ = (show.target as AnyObject).perform(show.action!)
             }
         }
 
@@ -1007,7 +1107,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
             switch self {
             case .settings: rig.controller.perform(.settings(.back))
             case .newTask: rig.controller.perform(.newTask(.back))
-            case .finder: rig.controller.perform(.find)
+            case .finder, .followUps: rig.controller.perform(.find)
             }
         }
 
@@ -1015,7 +1115,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
             switch self {
             case .settings: rig.ui.settingsOpen
             case .newTask: rig.ui.newTaskOpen
-            case .finder: rig.ui.finderOpen
+            case .finder, .followUps: rig.ui.finderOpen
             }
         }
     }
@@ -1023,7 +1123,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test(arguments: Detour.allCases)
     private func aDetourThroughAnotherPageNeverMakesAHoverOpenedCardAnswerable(_ detour: Detour) async throws {
         let rig = try await CardRig.make(one(), opener: .hover)
-        detour.enter(rig)
+        try detour.enter(rig)
         try #require(detour.isOpen(rig), "\(detour) opened")
         detour.leave(rig)
         try #require(!detour.isOpen(rig), "\(detour) closed")
@@ -1046,7 +1146,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test(arguments: Detour.allCases)
     private func aCardAHoverOpenedIslandKeptThroughADetourIsClaimedByAClickOnIt(_ detour: Detour) async throws {
         let rig = try await CardRig.make(one(), opener: .hover)
-        detour.enter(rig)
+        try detour.enter(rig)
         detour.leave(rig)
         rig.controller.approvalsChanged()
         try await rig.settle { rig.frame(.approval(.claim)) != nil }
@@ -1357,6 +1457,25 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(abs(text3.1 - text2.0) <= 1, "text3 lifted \(text3.1), text2 \(text2.0)")
         let fill = (try level(Theme.fillControl, false), try level(Theme.fillControl, true))
         #expect(fill.1 > fill.0, "fillControl \(fill)")
+    }
+
+    private func denyPixel(increased: Bool) throws -> Double {
+        let button = ApprovalButton(label: "Deny", key: "\u{2318}D", style: .deny)
+            .background(Color.black)
+            .environment(\.bellhopSnapshotContrast, increased)
+        // 4 pt in from the left edge at 2x, mid height: inside the fill, left of the label.
+        return try red(button, x: 8, y: Int(ApprovalLayout.buttonHeight))
+    }
+
+    @Test func denyIsALiveGreyThatStepsUpUnderIncreaseContrast() throws {
+        let normal = try denyPixel(increased: false)
+        let increased = try denyPixel(increased: true)
+        let control = try red(Rectangle().fill(Theme.fillControl).frame(width: 20, height: 20).background(Color.black), x: 10, y: 10)
+        let link = try red(Rectangle().fill(Color.clear).frame(width: 20, height: 20).background(Color.black), x: 10, y: 10)
+        #expect(increased - normal >= 8, "Deny \(normal) normal, \(increased) with Increase Contrast")
+        #expect(normal > control, "Deny \(normal) is brighter than the flat control fill \(control)")
+        #expect(normal - link >= 60, "Deny \(normal) is a filled button; the terminal link has no fill (\(link))")
+        #expect(Theme.fillDeny.color(increased: true) != Theme.fillDeny.color(increased: false))
     }
 
     /// The header band of a 2x render as ink runs: a run is columns with any pixel lighter than the

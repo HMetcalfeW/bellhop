@@ -69,6 +69,7 @@ struct UsageStrip: View {
     static let windowWidth: CGFloat = 128
     let usage: TaskUsage
     let now: Date
+    @Environment(\.islandGradientActive) private var gradientActive
 
     /// The strip's height for that many lines; no lines, no strip.
     static func height(lines: Int) -> CGFloat { lines == 0 ? 0 : 1 + CGFloat(lines) * lineHeight }
@@ -85,6 +86,13 @@ struct UsageStrip: View {
                 ForEach(lines, id: \.self) { line($0) }
             }
             .padding(.horizontal, Self.horizontalInset)
+            .background {
+                if gradientActive {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Theme.islandGradientUsageBacking)
+                        .padding(.horizontal, Self.horizontalInset / 2)
+                }
+            }
             .frame(height: Self.height(lines: lines.count))
         }
     }
@@ -167,6 +175,7 @@ struct NewTaskView: View {
     let now: Date
     @Environment(\.islandPerform) private var perform
     @Environment(\.bellhopSnapshot) private var snapshot
+    @Environment(\.islandGradientActive) private var gradientActive
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -217,6 +226,7 @@ struct NewTaskView: View {
         let more = UsageLabel.hasMoreHeadroom(own: summary.headroom, other: usage.summary(for: alternate, now: now).headroom,
                                               ownShown: shown, otherShown: usage.shows(alternate))
         let selected = model.harness == harness
+        let backing = selected ? Theme.fillRaised : (gradientActive ? Theme.islandGradientUsageBacking : Theme.fillHover)
         let target = IslandTarget.newTask(.selectHarness(harness))
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
@@ -231,8 +241,8 @@ struct NewTaskView: View {
                 if summary.reportedLimit {
                     Text("Rate limit reported").foregroundStyle(Phase.error.tint)
                 } else {
-                    ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
-                        Text(UsageLabel.window(limit, now: now).full).foregroundStyle(Theme.text2)
+                    ForEach(Array(UsageStrip.windows(summary, now: now).enumerated()), id: \.offset) { _, label in
+                        Text(label.full).foregroundStyle(Theme.text2)
                     }
                 }
                 Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
@@ -243,8 +253,11 @@ struct NewTaskView: View {
         .lineLimit(1)
         .padding(8)
         .frame(height: 81, alignment: .top)
-        .background(selected ? Theme.fillRaised : Theme.fillHover, in: RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ui.hovered == target ? AnyShapeStyle(Theme.text3.color(increased: false)) : AnyShapeStyle(Theme.hairline)) }
+        .background(backing, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(ui.hovered == target ? AnyShapeStyle(Theme.text3) : AnyShapeStyle(Theme.hairline))
+        }
         .islandTarget(target)
     }
 
@@ -310,13 +323,12 @@ struct NewTaskView: View {
 
     /// The open list, in the folder section's place: ticked rows in up to three columns, and a status line.
     private func choiceList(_ layout: NewTaskListLayout) -> some View {
-        let isModel = model.openList == .model
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
                 ForEach(0..<layout.columns, id: \.self) { column in
                     VStack(spacing: 0) {
-                        ForEach(layout.column(column), id: \.index) { index, row in
-                            listRow(row, target: .newTask(isModel ? .pickModel(index) : .pickEffort(index)))
+                        ForEach(layout.column(column), id: \.index) { _, row in
+                            listRow(row)
                         }
                         Spacer(minLength: 0)
                     }
@@ -337,8 +349,9 @@ struct NewTaskView: View {
         }
     }
 
-    private func listRow(_ row: NewTaskListLayout.Row, target: IslandTarget) -> some View {
-        HStack(spacing: 6) {
+    private func listRow(_ row: NewTaskListLayout.Row) -> some View {
+        let target = row.target
+        return HStack(spacing: 6) {
             Image(systemName: "checkmark").font(.system(size: 9, weight: .semibold))
                 .frame(width: 12).opacity(row.selected ? 1 : 0)
             Text(row.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
