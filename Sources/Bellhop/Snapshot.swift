@@ -1115,7 +1115,7 @@ enum ApprovalDemo: String, CaseIterable {
                          cwd: spec.session.cwd,
                          detail: ApprovalDetail.render(tool: spec.tool, input: spec.input, cwd: spec.session.cwd,
                                                        oversize: false, home: Snapshot.demoRoot.path),
-                         offeredAt: -spec.age)
+                         offeredAt: -spec.age, inputDigest: spec.input.flatMap(canonicalDigest))
         }
         let queues = ApprovalQueues(requests: requests)
         var display = ApprovalDisplay()

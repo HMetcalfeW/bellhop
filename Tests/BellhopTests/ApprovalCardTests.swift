@@ -10,14 +10,198 @@ private let home = "/Users/test"
 
 private func request(_ id: String, session: String, agent: String = "claude", tool: String = "Bash",
                      input: [String: Any]? = ["command": "npm test"], age: TimeInterval = 10,
-                     oversize: Bool = false) -> LocalRequest {
-    LocalRequest(id: id, agent: agent, sessionID: session, agentID: nil, tool: tool, cwd: "\(home)/Projects/site",
+                     oversize: Bool = false, agentID: String? = nil) -> LocalRequest {
+    LocalRequest(id: id, agent: agent, sessionID: session, agentID: agentID, tool: tool, cwd: "\(home)/Projects/site",
                  detail: ApprovalDetail.render(tool: tool, input: input, cwd: "\(home)/Projects/site",
                                                oversize: oversize, home: home),
-                 offeredAt: -age)
+                 offeredAt: -age, inputDigest: input.flatMap(canonicalDigest))
 }
 
 private func lines(_ count: Int) -> String { (0..<count).map { "line \($0 + 1)" }.joined(separator: "\n") }
+
+@MainActor
+@Suite struct ApprovalCardRowPreviewTests {
+    init() { _ = TestEnv.support }
+
+    private func waiting(tool: String = "Bash", input: [String: Any] = ["command": "npm test"],
+                         agentID: String? = nil, cwd: String? = "\(home)/Projects/site") -> AgentSession {
+        var session = AgentSession(id: "a", at: t0)
+        var event: [String: Any] = ["tool_name": tool, "tool_input": input]
+        if let cwd { event["cwd"] = cwd }
+        if let agentID {
+            session.apply("SubagentStart", ["agent_id": agentID, "agent_type": "Explore"], at: t0)
+            event["agent_id"] = agentID
+        }
+        session.apply("PermissionRequest", event, at: t0.addingTimeInterval(1))
+        return session
+    }
+
+    private func display(_ requests: LocalRequest...) -> ApprovalDisplay {
+        let queue = ApprovalQueues(requests: requests)
+        return ApprovalDisplay(open: queue.open, position: queue.position, stubs: queue.stubs)
+    }
+
+    @Test func aMatchingBashRequestRefersToTheCard() {
+        let approval = display(request("r1", session: "a"))
+        let session = waiting()
+        #expect(session.attention?.detail == "npm test")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == "Review above or jump to session ↗")
+    }
+
+    @Test func theStandardApprovalFixturesUseTheReference() throws {
+        for demo in [ApprovalDemo.armed, .codex] {
+            let sessions = demo.store.ordered
+            let approval = demo.display(sessions: sessions, at: t0)
+            let open = try #require(approval.open)
+            let session = try #require(sessions.first { $0.id == open.sessionID })
+            #expect(RowText.approvalReference(session, visibleApproval: approval) == "Review above or jump to session ↗")
+        }
+    }
+
+    @Test func aSubagentKeepsItsAttributionAndMatchesItsOwnCard() {
+        let session = waiting(agentID: "worker")
+        let approval = display(request("r1", session: "a", agentID: "worker"))
+        #expect(RowText.activity(session).text == "Explore asks: Allow Bash?")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == "Review above or jump to session ↗")
+        #expect(RowText.approvalReference(session, visibleApproval: display(request("r1", session: "a"))) == nil)
+    }
+
+    @Test func requesterIDsMustMatchByteForByte() {
+        let composed = "worker-caf\u{00E9}"
+        let decomposed = "worker-cafe\u{0301}"
+        let session = waiting(agentID: composed)
+        let matching = display(request("r1", session: "a", agentID: composed))
+        let different = display(request("r1", session: "a", agentID: decomposed))
+        #expect(session.attentionFrom == different.open?.agentID)
+        #expect(RowText.approvalReference(session, visibleApproval: matching) != nil)
+        #expect(RowText.approvalReference(session, visibleApproval: different) == nil)
+    }
+
+    @Test func anotherRequestKeepsTheRowPreview() {
+        let session = waiting()
+        let different = [
+            request("r1", session: "b"),
+            request("r1", session: "a", agent: "codex"),
+            request("r1", session: "a", agentID: "worker"),
+            request("r1", session: "a", tool: "shell"),
+            request("r1", session: "a", input: ["command": "npm run lint"]),
+        ]
+        for request in different {
+            #expect(RowText.approvalReference(session, visibleApproval: display(request)) == nil)
+        }
+    }
+
+    @Test func requestsWithTheSamePreviewCanCarryDifferentInputs() {
+        for (tool, shown, queued) in [
+            ("Bash", ["command": "npm test"], ["command": "npm test\nnpm run lint"]),
+            ("Read", ["file_path": "config.json"], ["file_path": "fixtures/config.json"]),
+        ] {
+            let card = request("r1", session: "a", tool: tool, input: shown)
+            let session = waiting(tool: tool, input: queued)
+            #expect(card.detail.complete)
+            #expect(card.detail.question == [.text(session.attention?.title ?? "")])
+            #expect(card.detail.rows == [[.text(session.attention?.detail ?? "")]])
+            #expect(RowText.approvalReference(session, visibleApproval: display(card)) == nil)
+        }
+    }
+
+    @Test func bothTheCardAndTheSessionMustHaveAnInputDigest() {
+        let session = waiting()
+        let card = request("r1", session: "a")
+        var cardWithoutDigest = card
+        cardWithoutDigest.inputDigest = nil
+        #expect(RowText.approvalReference(session, visibleApproval: display(cardWithoutDigest)) == nil)
+
+        var sessionWithoutToolInput = AgentSession(id: "a", at: t0)
+        sessionWithoutToolInput.apply("PermissionRequest", ["tool_name": card.tool, "cwd": card.cwd],
+                                      at: t0.addingTimeInterval(1))
+        #expect(sessionWithoutToolInput.attention?.kind == .permission)
+        #expect(!sessionWithoutToolInput.matchesPermissionRequest(tool: card.tool, digest: card.inputDigest,
+                                                                  cwd: card.cwd, agentID: card.agentID))
+    }
+
+    @Test func aQueueOrAnAbsentCardKeepsTheRowPreview() {
+        let session = waiting()
+        let approval = request("r1", session: "a")
+        #expect(RowText.approvalReference(session, visibleApproval: nil) == nil)
+        #expect(RowText.approvalReference(session, visibleApproval: ApprovalDisplay(open: approval)) == nil)
+        #expect(RowText.approvalReference(session, visibleApproval: display(approval, request("r2", session: "a"))) == nil)
+        #expect(RowText.approvalReference(session, visibleApproval: display(approval, request("r2", session: "b"))) != nil)
+    }
+
+    @Test func parallelPermissionsKeepTheRowPreviewWithOnlyOneVisibleCard() {
+        let approval = display(request("r1", session: "a"))
+        let event: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "npm test"],
+                                    "cwd": "\(home)/Projects/site"]
+        let first = event.merging(["tool_use_id": "first"]) { _, new in new }
+        let second = event.merging(["tool_use_id": "second"]) { _, new in new }
+        var session = AgentSession(id: "a", at: t0)
+        session.apply("PreToolUse", first, at: t0.addingTimeInterval(1))
+        session.apply("PreToolUse", second, at: t0.addingTimeInterval(2))
+        session.apply("PermissionRequest", event, at: t0.addingTimeInterval(3))
+        session.apply("PermissionRequest", event, at: t0.addingTimeInterval(4))
+        #expect(session.attention?.detail == "npm test")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == nil)
+
+        session.apply("PostToolUse", second, at: t0.addingTimeInterval(5))
+        #expect(session.attention?.detail == "npm test")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == "Review above or jump to session ↗")
+
+        session.apply("PostToolUse", first, at: t0.addingTimeInterval(6))
+        #expect(session.attention == nil)
+    }
+
+    @Test func theSameCommandInAnotherFolderKeepsTheRowPreview() {
+        let approval = display(request("r1", session: "a"))
+        let session = waiting(cwd: "\(home)/Projects/other")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == nil)
+    }
+
+    @Test(arguments: ["\(home)/Projects/other", nil] as [String?])
+    func aLaterHookCannotSupplyThePermissionsFolder(originalCwd: String?) throws {
+        let approval = display(request("r1", session: "a"))
+        let cardCwd = try #require(approval.open?.cwd)
+        var session = waiting(cwd: originalCwd)
+        session.apply("SubagentStart", ["agent_id": "other", "agent_type": "Explore", "cwd": cardCwd],
+                      at: t0.addingTimeInterval(2))
+        #expect(session.cwd == cardCwd)
+        #expect(session.phase == .attention)
+        #expect(session.attention?.detail == "npm test")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == nil)
+    }
+
+    @Test func thePreviewMustMatchTheCardsBytes() {
+        let composed = "caf\u{00E9}"
+        let decomposed = "cafe\u{0301}"
+        let approval = display(request("r1", session: "a", tool: "Read", input: ["file_path": composed]))
+        let matching = waiting(tool: "Read", input: ["file_path": composed])
+        let different = waiting(tool: "Read", input: ["file_path": decomposed])
+        #expect(different.attention?.detail == composed)
+        #expect(different.attention?.detail?.utf8.elementsEqual(composed.utf8) == false)
+        #expect(RowText.approvalReference(matching, visibleApproval: approval) != nil)
+        #expect(RowText.approvalReference(different, visibleApproval: approval) == nil)
+    }
+
+    @Test func aQuestionKeepsItsPreviewEvenWhenTheTextMatches() {
+        var session = waiting()
+        session.attention?.kind = .question
+        let approval = display(request("r1", session: "a"))
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == nil)
+    }
+
+    @Test func anIncompleteOrNonPlainCardKeepsTheRowPreview() {
+        let session = waiting()
+        let approval = display(request("r1", session: "a", oversize: true))
+        #expect(approval.open?.detail.complete == false)
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == nil)
+        for command in ["npm test \u{200B}", "npm test\nnpm run lint", String(repeating: "x", count: 100)] {
+            let input = ["command": command]
+            let approval = display(request("r1", session: "a", input: input))
+            #expect(approval.open?.detail.complete == true)
+            #expect(RowText.approvalReference(waiting(input: input), visibleApproval: approval) == nil)
+        }
+    }
+}
 
 // MARK: - The drawn width of a row is the width that was measured
 

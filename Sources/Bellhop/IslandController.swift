@@ -2869,6 +2869,8 @@ final class IslandController: NSObject {
         newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
         guard newTaskModel.folder == seed.folder, newTaskModel.harness == seed.harness else { return }
         if ui.mode == .peek { set(.expanded, opener: .click) }
+        // A context menu can end outside the composer. Wait for the pointer to return.
+        leaveHeld = true
         setNewTaskOpen(true)
     }
 

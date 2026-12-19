@@ -253,6 +253,38 @@ import Testing
         #expect(launches.first?.prompt == "Keep this draft")
     }
 
+    @Test func newTaskHereHoldsTheIslandUntilThePointerReturns() throws {
+        let rig = Rig()
+        rig.session("a")
+        let controller = rig.controller
+        let outside = NSPoint(x: -5000, y: -5000)
+        var pointer = outside
+        controller.pointerLocation = { pointer }
+        controller.buildWindow()
+        let panel = try #require(controller.islandPanel)
+        panel.ordersFront = false
+        rig.enableComposer()
+        let item = try #require(controller.makeMenu(removing: "a").item(withTitle: "New Task Here…"))
+        var close: DispatchWorkItem?
+        controller.scheduleClose = { _, work in close = work }
+        controller.presentSettingsMenu = { _ in
+            _ = (item.target as AnyObject).perform(item.action!, with: item)
+        }
+
+        controller.statusItemClicked(secondary: true)
+        try #require(close).perform()
+        try #require(controller.ui.mode == .expanded && controller.ui.newTaskOpen)
+
+        pointer = NSPoint(x: panel.frame.midX, y: panel.frame.maxY - 8)
+        controller.refreshPointer()
+        try #require(controller.ui.hovering)
+        close = nil
+        pointer = outside
+        controller.refreshPointer()
+        try #require(close).perform()
+        #expect(controller.ui.mode == .collapsed && !controller.ui.newTaskOpen)
+    }
+
     @Test func newTaskHereIsOnlyOfferedForASupportedAgentWithAnAvailableFolder() {
         let rig = Rig()
         let folder = rig.fixture.dir("folder")

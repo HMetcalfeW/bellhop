@@ -667,6 +667,7 @@ struct LocalRequest: Identifiable, Equatable {
     let detail: ApprovalDetail
     /// Seconds on the coordinator's clock.
     let offeredAt: TimeInterval
+    var inputDigest: String? = nil
 
     /// False whenever the request is not shown whole; then the card offers Deny and Answer in
     /// Terminal only, and the coordinator refuses `allow` for it.
