@@ -143,7 +143,11 @@ final class MemorySecretStore: SecretStore {
     var data: Data?
     var failSave = false
     var failDelete = false
-    func load() throws -> Data? { data }
+    var onLoad: (() -> Void)?
+    func load() throws -> Data? {
+        onLoad?()
+        return data
+    }
     func save(_ data: Data) throws {
         if failSave { throw FixtureFailure.refused }
         self.data = data

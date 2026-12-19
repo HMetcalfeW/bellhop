@@ -387,7 +387,10 @@ enum SmartCopy {
     static let noKeyOnClipboard = "No key on the clipboard"
     static let sentHeader = "Text used by Smart Titles"
     static let neverSentHeader = "Never sent"
-    static let sentFooter = "Inline code may be used. Tests use samples. Model lists use your key without session text."
+    static let sentFooter = """
+        Bellhop may send code from your prompts and inline code from agent replies.
+        Tests use samples. Model lists use your key without session text.
+        """
 
     static let sent: [SmartSentRow] = [
         SmartSentRow(title: "First Codex prompt", detail: "Up to \(SmartText.firstPromptLimit) characters for a title."),

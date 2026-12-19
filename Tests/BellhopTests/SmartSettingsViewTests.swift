@@ -325,7 +325,11 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         for row in SmartCopy.sent {
             #expect(width(row.title, size: 13) + 12 + width(row.detail, size: 11) <= privacyWidth, "\(row.title)")
         }
-        #expect(width(SmartCopy.sentFooter, size: 11) <= privacyWidth)
+        for line in SmartCopy.sentFooter.split(separator: "\n") {
+            #expect(width(String(line), size: 11) <= privacyWidth, "\(line)")
+        }
+        let privacyPage = SmartSentPage().frame(width: Metrics.expandedWidth).environment(\.bellhopSnapshot, true)
+        #expect(NSHostingView(rootView: privacyPage).fittingSize.height <= SettingsLayout.smart)
     }
 
     @Test(arguments: SmartSettingsDemoState.allCases)

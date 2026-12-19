@@ -16,7 +16,7 @@ struct SmartClassifierConfig {
     let model: String
     let commandPath: String?
     let commandModel: String
-    let key: () -> String?
+    let key: @MainActor () -> String?
     let http: SmartHTTP
     let onDeviceModel: OnDeviceModel
 }

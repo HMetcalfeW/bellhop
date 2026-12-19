@@ -491,7 +491,9 @@ struct SmartSettingsCopyTests {
     }
 
     @Test func whatGetsSentSaysThatCodeInPromptsAndInlineCodeCanBeSent() {
-        #expect(SmartCopy.sentFooter.contains("Inline code may be used."))
+        #expect(SmartCopy.sentFooter.contains(
+            "Bellhop may send code from your prompts and inline code from agent replies."
+        ))
         #expect(SmartCopy.sentFooter.contains("Model lists use your key without session text."))
         #expect(!SmartCopy.sent.contains { $0.title.contains("question") })
     }

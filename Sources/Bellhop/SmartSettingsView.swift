@@ -292,7 +292,7 @@ struct SmartSentPage: View {
         VStack(spacing: 0) {
             SettingsGroupHeader(title: header).accessibilityAddTraits(.isHeader)
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                SettingsRow(height: 26, place: RowPlace(index, of: rows.count)) {
+                SettingsRow(height: 24, place: RowPlace(index, of: rows.count)) {
                     Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1)
                     Spacer(minLength: 12)
                     Text(row.detail).font(.system(size: 11)).foregroundStyle(Theme.text3)

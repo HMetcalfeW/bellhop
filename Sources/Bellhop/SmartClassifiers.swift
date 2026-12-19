@@ -71,11 +71,11 @@ enum ClaudeAPI {
 
 struct ClaudeClassifier: SmartClassifier {
     let model: String
-    let key: () -> String?
+    let key: @MainActor () -> String?
     let http: SmartHTTP
     let timeout: TimeInterval
 
-    init(model: String = ClaudeAPI.defaultModel, key: @escaping () -> String?, http: SmartHTTP,
+    init(model: String = ClaudeAPI.defaultModel, key: @escaping @MainActor () -> String?, http: SmartHTTP,
          timeout: TimeInterval = ClaudeAPI.requestTimeout) {
         self.model = model
         self.key = key
@@ -84,11 +84,11 @@ struct ClaudeClassifier: SmartClassifier {
     }
 
     func classify(_ request: SmartRequest) async -> Result<String, SmartFailure> {
-        guard let secret = key(), ClaudeAPI.isHeaderSafe(secret) else { return .failure(.keyRejected) }
         var urlRequest = URLRequest(url: ClaudeAPI.messagesURL, cachePolicy: .reloadIgnoringLocalCacheData,
                                     timeoutInterval: timeout)
         urlRequest.httpMethod = "POST"
         urlRequest.httpBody = Self.body(model: model, request: request)
+        guard let secret = await key(), ClaudeAPI.isHeaderSafe(secret) else { return .failure(.keyRejected) }
         for (name, value) in ClaudeAPI.headers(key: secret) { urlRequest.setValue(value, forHTTPHeaderField: name) }
         do {
             let (data, response) = try await http.send(urlRequest)

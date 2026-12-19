@@ -1512,6 +1512,40 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.transport.requests.map(\.httpMethod) == ["POST"])
     }
 
+    @Test func aSupersededClassifierCannotReadTheReplacementKey() async throws {
+        var captured: SmartClassifier?
+        let h = Harness(makeClassifier: { config in
+            let classifier = SmartTextService.liveClassifier(config)
+            if captured == nil {
+                // Hold the first classifier before it can acquire a key.
+                captured = classifier
+                return nil
+            }
+            return classifier
+        })
+        var readsOnMainThread: [Bool] = []
+        h.secrets.onLoad = { readsOnMainThread.append(Thread.isMainThread) }
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        let stale = try #require(captured)
+        #expect(readsOnMainThread.isEmpty)
+
+        let replacement = fakeKey() + "x"
+        h.clipboardText = replacement
+        #expect(h.service.pasteKey())
+        h.service.select(.claudeAPI)
+
+        #expect(await stale.classify(SmartText.testRequest) == .failure(.keyRejected))
+        #expect(readsOnMainThread.isEmpty)
+        #expect(h.transport.requests.isEmpty)
+
+        #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(readsOnMainThread == [true])
+        #expect(h.transport.requests.count == 1)
+        #expect(h.transport.requests.first?.value(forHTTPHeaderField: "x-api-key") == replacement)
+    }
+
     @Test func theKeyIsReadOnlyWhenARequestIsBuilt() async {
         // The real classifier, a fake transport: the key is in the header and nowhere in the body.
         let h = Harness(makeClassifier: SmartTextService.liveClassifier)
