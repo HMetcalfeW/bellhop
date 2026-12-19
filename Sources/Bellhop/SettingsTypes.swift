@@ -88,10 +88,13 @@ enum SettingsAction: Hashable {
     case agents(AgentsAction)
     case smart(SmartAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
+    case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
+    // About's Updates group.
+    case updatePrimary, toggleUpdateChecks, openReleases
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
@@ -109,8 +112,10 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
         }
     }
@@ -131,15 +136,17 @@ enum SettingsAction: Hashable {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
-             .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
             false
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
-             .confirmHookOff, .cancelHookOff, .repairHook:
+             .confirmHookOff, .cancelHookOff, .repairHook,
+             .confirmApprovalOn, .cancelApprovalOn, .repairApproval:
             false
         }
     }
@@ -161,6 +168,28 @@ enum SettingsLayout {
     static let compact: CGFloat = 216
     /// Seven rows in three groups: the Agents and Smart Titles rows each made the root 40 pt taller than five.
     static let root: CGFloat = compact + 3 * SettingsMetrics.playRowHeight
+    /// How many lines the standing footer under the Allow and Deny group takes at the page's width.
+    static let approvalFooterLines = 2
+    /// The Hooks page: a row for each of the three agents, the Allow and Deny group (its header and two
+    /// rows), the room of an open question, and a footer paragraph of the given line counts, each 6 pt
+    /// under the one before. A line is the footer's 11 pt text and its 2 pt spacing.
+    static func hooks(question: CGFloat, footerLines: [Int]) -> CGFloat {
+        let hookRows = CGFloat(HookAgent.allCases.count) * hookRowHeight
+        let group = SettingsMetrics.sectionGap + SettingsMetrics.sectionHeaderHeight
+            + CGFloat(LocalApprovalSetting.agents.count) * hookRowHeight
+        let footers = footerLines.reduce(CGFloat(0)) { $0 + footerGap + CGFloat($1) * footerLineHeight }
+        return SettingsMetrics.pageInset + hookRows + group + question + footers + SettingsMetrics.pageFoot
+    }
+    /// A row on the Hooks page.
+    static let hookRowHeight: CGFloat = 48
+    /// A question's room under a row, with the 8 pt that closes it. "Turn off ... hooks?" fits one
+    /// line of consequence; the Allow and Deny question's takes two.
+    static let hookQuestion: CGFloat = hookRowHeight + 8
+    static let approvalQuestionRow: CGFloat = 60
+    static let approvalQuestion: CGFloat = approvalQuestionRow + 8
+    static let footerGap: CGFloat = 6
+    static let footerLineHeight: CGFloat = 15
+
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     /// Four 48 pt provider rows, the footer and the four rows under it.
     static let smart: CGFloat = 432
@@ -169,6 +198,8 @@ enum SettingsLayout {
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
+    /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.
+    static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
     /// The Antigravity row of the Usage group, when it shows.
     static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
     /// The Usage footnote runs to a second line once it names Antigravity as well.
@@ -183,7 +214,8 @@ enum SettingsLayout {
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
+        case .hooks: hooks(question: 0, footerLines: [approvalFooterLines])
+        case .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
         case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? Self.phoneConfigured : compact

@@ -1,11 +1,48 @@
 import AppKit
 import BellhopSupport
+import Darwin
 
 enum TaskLauncher {
     typealias Deliver = (String, @escaping (Int32, String) -> Void) -> Void
+    typealias Runner = (String, [String], @escaping (Int32, String) -> Void) -> Void
 
     /// How long after "started" a CLI that exits is still counted as a failed launch.
     static let settle: TimeInterval = 1
+
+    /// How long `osascript` may take to hand the launch command to Terminal.
+    static let openTerminalTimeout: TimeInterval = 15
+
+    /// The only parent environment keys `osascript` receives; unrelated variables are dropped.
+    static let terminalEnvironmentKeys = [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+    ]
+
+    static func terminalEnvironment(from parent: [String: String]) -> [String: String] {
+        var env: [String: String] = [:]
+        for key in terminalEnvironmentKeys {
+            if let value = parent[key] { env[key] = value }
+        }
+        return env
+    }
+
+    /// Reads only the allowlisted keys through `getenv`, never copying unrelated environment values.
+    static func terminalEnvironment() -> [String: String] {
+        var env: [String: String] = [:]
+        for key in terminalEnvironmentKeys {
+            if let value = getenv(key) { env[key] = String(cString: value) }
+        }
+        return env
+    }
+
+    static func liveRunner(timeout: TimeInterval = openTerminalTimeout,
+                           killGrace: TimeInterval = Run.defaultKillGrace,
+                           schedule: Run.Schedule? = nil,
+                           environment: @escaping () -> [String: String] = { terminalEnvironment() }) -> Runner {
+        { exe, args, done in
+            Run.detached(exe, args, environment: environment(), timeout: timeout, killGrace: killGrace,
+                         schedule: schedule, completion: done)
+        }
+    }
 
     static var directory: URL { Paths.support.appendingPathComponent("launch", isDirectory: true) }
 
@@ -14,8 +51,8 @@ enum TaskLauncher {
     }
 
     static func start(_ spec: TaskLaunch, completion: @escaping (String?) -> Void) {
-        start(spec, hook: Paths.hookBinary, directory: directory, timeout: 15, settle: settle, deliver: { openTerminal($0, completion: $1) },
-              completion: completion)
+        start(spec, hook: Paths.hookBinary, directory: directory, timeout: openTerminalTimeout, settle: settle,
+              deliver: { openTerminal($0, completion: $1) }, completion: completion)
     }
 
     /// `now` is the clock the timeout and the settle window run on, so a test moves it by hand instead of waiting.
@@ -45,9 +82,8 @@ enum TaskLauncher {
     /// `run` is the one place a process starts, so a test can record it instead of opening Terminal.
     static func openTerminal(_ command: String, running: Bool = !NSRunningApplication
                                 .runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty,
-                             run: (String, [String], @escaping (Int32, String) -> Void) -> Void = { exe, args, done in
-                                 Run.detached(exe, args, completion: done)
-                             },
+                             executable: String = Jumper.osascript,
+                             run: Runner = liveRunner(),
                              completion: @escaping (Int32, String) -> Void) {
         // The command is typed into Terminal's line editor: a control character in the launcher's path
         // would act as a keystroke. The path is not logged, since it is the text that is refused.
@@ -57,7 +93,7 @@ enum TaskLauncher {
             return
         }
         let script = Jumper.resumeScript(Jumper.resumePlan(terminalRunning: running), command: command)
-        run(Jumper.osascript, ["-e", script], completion)
+        run(executable, ["-e", script], completion)
     }
 
     private final class PendingLaunch {

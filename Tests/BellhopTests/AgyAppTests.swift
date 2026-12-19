@@ -39,6 +39,8 @@ private final class LaunchStatusItem: StatusItemPresenting {
                 runs.value.append(command)
                 pending.value.append((command, completion))
             }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             c.openExternal = { _ in }
             c.scheduleClose = { _, _ in }

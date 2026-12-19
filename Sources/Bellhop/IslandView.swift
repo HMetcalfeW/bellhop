@@ -1020,9 +1020,6 @@ private struct StatusNoticeRow: View {
     let ui: IslandUI
 
     var body: some View {
-        let button = notice.button
-        let target = IslandTarget.notice(button.action)
-        let hot = ui.hovered == target
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(notice.title)
@@ -1037,18 +1034,24 @@ private struct StatusNoticeRow: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(button.label)
-                .font(.system(size: 12))
-                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
-                .padding(.horizontal, 9)
-                .frame(height: 25)
-                .background(HoverFill(hot: hot, radius: 8))
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
-                .islandTarget(target)
-                .accessibilityLabel(notice.buttonAccessibilityLabel)
+            if let button = notice.button { buttonView(button) }
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.statusNoticeHeight)
+    }
+
+    private func buttonView(_ button: (label: String, action: NoticeAction)) -> some View {
+        let target = IslandTarget.notice(button.action)
+        let hot = ui.hovered == target
+        return Text(button.label)
+            .font(.system(size: 12))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .padding(.horizontal, 9)
+            .frame(height: 25)
+            .background(HoverFill(hot: hot, radius: 8))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
+            .islandTarget(target)
+            .accessibilityLabel(notice.buttonAccessibilityLabel)
     }
 }
 

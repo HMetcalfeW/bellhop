@@ -151,6 +151,8 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
+    /// The Allow and Deny switches under the hook rows.
+    var localApproval = LocalApprovalState()
     /// The same three for Antigravity CLI's `~/.gemini/antigravity-cli/settings.json`.
     var agyUsage: TaskUsage.ClaudeStatus?
     var agyUsageBusy = false
@@ -159,6 +161,10 @@ struct SystemSettingsState: Equatable {
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
     var build = "1"
+    /// The updater's phase. Nil when this build has no updater (a source build): About then draws no Updates group.
+    var update: UpdatePhase?
+    /// The Check Automatically switch, as the updater holds it.
+    var updateChecksAutomatically = true
 
     /// What the pull-request row shows: the preference, and gh to carry it out.
     var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
@@ -240,6 +246,13 @@ struct HookRowModel: Equatable {
     var offersUpdate = false
 }
 
+/// A paragraph under the Allow and Deny group, and how many lines it takes at the page's width,
+/// which the page's height is built from.
+struct ApprovalFooter: Equatable {
+    var text: String
+    var lines: Int
+}
+
 /// The confirm line shown before a switch is turned off.
 struct TurnOffPrompt: Equatable {
     var question: String
@@ -253,6 +266,20 @@ enum AboutInfo {
     /// opens this and never a URL taken from data, so the openURL allow-list is not involved.
     static let repositoryURL = URL(string: "https://github.com/HMetcalfeW/bellhop")!
     static let license = "MIT"
+    /// The repository's releases page, a compile-time constant like `repositoryURL`: About's Release
+    /// Notes row opens this and never a URL from an appcast.
+    static let releasesURL = URL(string: repositoryURL.absoluteString + "/releases")!
+}
+
+/// About's first Updates row and the line under the group, for one phase.
+struct UpdateRow: Equatable {
+    var title: String
+    var value: String?
+    /// False while a step runs: the row is drawn at 40 % and is not a target.
+    var isTarget: Bool
+    var footnote: String
+    /// A failure's sentence is drawn in secondary grey, every other footnote in tertiary.
+    var level: HookStatusLevel
 }
 
 // MARK: - Rows and copy
@@ -366,12 +393,22 @@ enum SystemRows {
 
     // MARK: Hooks page
 
-    /// A running command wins over the status it will replace.
+    /// A running command wins over the status it will replace. While an approval change rewrites the
+    /// agent's config the row keeps its words and waits: dimmed, with no Repair or Update.
     static func hookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
         if let command = state.command(for: agent) {
             return HookRowModel(status: command.statusText, dot: nil, level: .tertiary,
                                 switchOn: command == .installing, switchEnabled: false, offersRepair: false)
         }
+        guard state.localApproval.busy(agent) else { return settledHookRow(agent: agent, state) }
+        var row = settledHookRow(agent: agent, state)
+        row.switchEnabled = false
+        row.offersRepair = false
+        row.offersUpdate = false
+        return row
+    }
+
+    private static func settledHookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
         switch agent {
         case .claude:
             let row = claudeRow(state.claude)
@@ -485,7 +522,110 @@ enum SystemRows {
                       consequence: "Bellhop will stop seeing \(agent.descriptor.shortName) sessions.")
     }
 
+    // MARK: Allow and Deny in Bellhop
+
+    static let approvalHeader = "Allow and Deny in Bellhop"
+    static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
+    static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
+    static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
+
+    /// The footer lines under the group, top to bottom: the standing promise, then what the
+    /// switches that are on add to it.
+    static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
+        // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
+        let on = state.localApproval.on.intersection(LocalApprovalSetting.agents)
+            .filter { hooksAreOn(agent: $0, state) == true }
+        var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
+        if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
+        if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
+        return footers
+    }
+
+    /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not arrived.
+    static func hooksAreOn(agent: HookAgent, _ state: SystemSettingsState) -> Bool? {
+        switch agent {
+        case .claude:
+            return state.claude == .unknown ? nil : (state.claude.lastCount ?? 0) > 0
+        case .codex:
+            return state.codex == .unknown ? nil : state.codex.installed
+        case .agy:
+            return false
+        }
+    }
+
+    /// One agent's row in the group. A running change wins over what it will replace, as on the hook rows.
+    static func approvalRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+        let local = state.localApproval
+        let on = local.on.contains(agent)
+        if local.running.contains(agent) {
+            return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
+                                switchOn: on, switchEnabled: false, offersRepair: false)
+        }
+        // A hooks command is rewriting the same file: the entry waits for it and for the change that
+        // follows it. A switch that is on can still be turned off, because that is only a saved
+        // setting and the island must stop offering at once; the entry catches up when the command ends.
+        if state.command(for: agent) != nil {
+            return HookRowModel(status: "Waiting for \(agent.name) hooks…", dot: nil, level: .tertiary,
+                                switchOn: on, switchEnabled: on, offersRepair: false)
+        }
+        switch hooksAreOn(agent: agent, state) {
+        case nil:
+            return checkingRow
+        case false?:
+            return HookRowModel(status: "Needs \(agent.name) hooks", dot: nil, level: .tertiary,
+                                switchOn: false, switchEnabled: false, offersRepair: false)
+        case true?:
+            break
+        }
+        if local.failed.contains(agent) {
+            return HookRowModel(status: "Couldn’t update \(agent.name)’s settings", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: false)
+        }
+        guard on else { return HookRowModel(status: "Off", dot: nil, level: .tertiary,
+                                            switchOn: false, switchEnabled: true, offersRepair: false) }
+        if local.untrusted.contains(agent) {
+            return HookRowModel(status: "\(agent.name) hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        }
+        return HookRowModel(status: "On", dot: nil, level: .tertiary,
+                            switchOn: true, switchEnabled: true, offersRepair: false)
+    }
+
+    static func turnOnPrompt(agent: HookAgent) -> TurnOffPrompt {
+        TurnOffPrompt(question: "Answer \(agent.name)’s permission requests in Bellhop?",
+                      consequence: "Adds a hook to \(agent.name)’s settings. Nothing is ever allowed for you.",
+                      confirm: "Turn On")
+    }
+
     // MARK: About and General
+
+    static let updateChecksFootnote = "Bellhop checks GitHub once a day."
+    static let updateChecksOffFootnote = "Automatic checks are off."
+    static let restartFootnote = "Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then."
+
+    /// The Check for Updates row for a phase, and the footnote under the group.
+    static func updateRow(_ phase: UpdatePhase, automaticChecks: Bool) -> UpdateRow {
+        let quiet = automaticChecks ? updateChecksFootnote : updateChecksOffFootnote
+        func row(_ title: String, value: String? = nil, target: Bool, footnote: String? = nil,
+                 level: HookStatusLevel = .tertiary) -> UpdateRow {
+            UpdateRow(title: title, value: value, isTarget: target, footnote: footnote ?? quiet, level: level)
+        }
+        switch phase {
+        case .idle: return row("Check for Updates", target: true)
+        case .checking: return row("Checking…", target: false)
+        case .upToDate: return row("Check for Updates", value: "Up to date", target: true)
+        case .available(let version): return row("Update to \(version)", value: "Update", target: true)
+        case .downloading(let version, let fraction):
+            return row("Downloading \(version)…", value: fraction.map { "\(Int(($0 * 100).rounded()))%" }, target: false)
+        case .preparing(let version): return row("Preparing \(version)…", target: false)
+        case .ready(let version):
+            return row("Restart to Update", value: version, target: true, footnote: restartFootnote)
+        case .installing(let version):
+            return row("Installing \(version)…", target: false, footnote: restartFootnote)
+        case .failed(let failure):
+            return row("Check for Updates", target: true, footnote: failure.sentence, level: .secondary)
+        }
+    }
 
     /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
     static func versionLine(_ state: SystemSettingsState) -> String {
@@ -562,4 +702,27 @@ extension SystemSettingsState {
                                               claudeOutdated: true, codexOutdated: true)
     /// Claude's last update failed on a full install, so its switch stays on.
     static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active, agy: .notInstalled)
+
+    /// The hooks as `base` has them (Claude and Codex fine unless said), with the Allow and Deny switches as given.
+    static func approval(base: SystemSettingsState = .healthy, on: Set<HookAgent> = [], running: Set<HookAgent> = [],
+                         syncing: Set<HookAgent> = [], failed: Set<HookAgent> = [],
+                         untrusted: Set<HookAgent> = []) -> SystemSettingsState {
+        var state = base
+        state.localApproval = LocalApprovalState(on: on, running: running, syncing: syncing, failed: failed,
+                                                 untrusted: untrusted)
+        return state
+    }
+}
+
+extension SystemSettingsState {
+    /// A release build, which has an updater, in the given phase. The installed version is 0.3.0.
+    static func release(_ phase: UpdatePhase, version: String = "0.3.0", build: String = "3",
+                        automaticChecks: Bool = true) -> SystemSettingsState {
+        var state = SystemSettingsState.healthy
+        state.version = version
+        state.build = build
+        state.update = phase
+        state.updateChecksAutomatically = automaticChecks
+        return state
+    }
 }

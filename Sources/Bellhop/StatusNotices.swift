@@ -14,6 +14,29 @@ struct StatusNotice: Equatable {
         case eventSocketFailed
         /// The external signals socket could not be bound while external signals are enabled.
         case externalSocketFailed
+        /// Bellhop's own updater has something to say, one row for the whole update. The stage changes in place.
+        case appUpdate
+    }
+
+    /// Where the update is. The rows are the four the island draws: an offer, a step in progress
+    /// (no button: nothing to click while it runs), a finished download and a step that failed.
+    enum UpdateStage: Equatable {
+        case available(String)
+        case working(UpdateStep, String)
+        case ready(String)
+        case failed
+    }
+
+    enum UpdateStep: Equatable {
+        case downloading, preparing, installing
+
+        var verb: String {
+            switch self {
+            case .downloading: "Downloading"
+            case .preparing: "Preparing"
+            case .installing: "Installing"
+            }
+        }
     }
 
     let kind: Kind
@@ -21,6 +44,8 @@ struct StatusNotice: Equatable {
     var detail: String?
     /// The bundle on disk is not newer than this process (a downgrade, or a version that cannot be ordered).
     var isDifferentVersion = false
+    /// Set for `appUpdate` only.
+    var update: UpdateStage?
 
     static let restartAfterUpdate = StatusNotice(kind: .restartAfterUpdate, detail: nil)
     static let restartAfterDifferentVersion = StatusNotice(kind: .restartAfterUpdate, detail: nil, isDifferentVersion: true)
@@ -33,6 +58,23 @@ struct StatusNotice: Equatable {
         StatusNotice(kind: .externalSocketFailed, detail: reason)
     }
 
+    /// The notice for the updater's phase, or nil when there is nothing to say: idle, checking and
+    /// up to date raise none, so a check the user asked for leaves no row behind.
+    static func appUpdate(for phase: UpdatePhase) -> StatusNotice? {
+        func make(_ stage: UpdateStage, detail: String? = nil) -> StatusNotice {
+            StatusNotice(kind: .appUpdate, detail: detail, update: stage)
+        }
+        switch phase {
+        case .idle, .checking, .upToDate: return nil
+        case .available(let version): return make(.available(version))
+        case .downloading(let version, _): return make(.working(.downloading, version))
+        case .preparing(let version): return make(.working(.preparing, version))
+        case .ready(let version): return make(.ready(version))
+        case .installing(let version): return make(.working(.installing, version))
+        case .failed(let failure): return make(.failed, detail: failure.sentence)
+        }
+    }
+
     var title: String {
         switch kind {
         case .restartAfterUpdate:
@@ -40,14 +82,29 @@ struct StatusNotice: Equatable {
                                : "Bellhop was updated · Restart to finish"
         case .eventSocketFailed: "Bellhop can't receive session events"
         case .externalSocketFailed: "Bellhop can't receive external signals"
+        case .appUpdate:
+            switch update {
+            case .available(let version): "Bellhop \(version) is available"
+            case .working(let step, let version): "\(step.verb) Bellhop \(version)…"
+            case .ready(let version): "Bellhop \(version) is ready · Restart to finish"
+            case .failed, nil: "Bellhop couldn't update"
+            }
         }
     }
 
-    var button: (label: String, action: NoticeAction) {
+    /// The button, or nil for a row with nothing to click: an update in progress.
+    var button: (label: String, action: NoticeAction)? {
         switch kind {
-        case .restartAfterUpdate: ("Restart", .restart)
-        case .eventSocketFailed: ("Try Again", .retrySocket)
-        case .externalSocketFailed: ("Try Again", .retryExternalSocket)
+        case .restartAfterUpdate: return ("Restart", .restart)
+        case .eventSocketFailed: return ("Try Again", .retrySocket)
+        case .externalSocketFailed: return ("Try Again", .retryExternalSocket)
+        case .appUpdate:
+            switch update {
+            case .available: return ("Update", .update)
+            case .ready: return ("Restart", .update)
+            case .failed: return ("Try Again", .update)
+            case .working, nil: return nil
+            }
         }
     }
 
@@ -57,6 +114,12 @@ struct StatusNotice: Equatable {
         case .restartAfterUpdate: "Restart Bellhop to finish updating"
         case .eventSocketFailed: "Try again to receive session events"
         case .externalSocketFailed: "Try again to receive external signals"
+        case .appUpdate:
+            switch update {
+            case .available(let version): "Update Bellhop to \(version)"
+            case .ready: "Restart Bellhop to finish updating"
+            case .failed, .working, nil: "Try updating Bellhop again"
+            }
         }
     }
 
@@ -86,6 +149,8 @@ enum NoticeAction: Hashable {
     case restart
     case retrySocket
     case retryExternalSocket
+    /// The updater's one action: Update, Restart or Try Again, whichever its phase offers.
+    case update
 }
 
 /// The notices showing now: one per kind, in the order they arrived.
@@ -113,8 +178,8 @@ struct StatusNotices: Equatable {
         items.removeAll { $0.kind == kind }
     }
 
-    /// The buttons, top to bottom: the keyboard's rows.
-    var targets: [IslandTarget] { items.map { .notice($0.button.action) } }
+    /// The buttons, top to bottom: the keyboard's rows. A notice with no button is not a target.
+    var targets: [IslandTarget] { items.compactMap { $0.button.map { .notice($0.action) } } }
 }
 
 // MARK: - Update check

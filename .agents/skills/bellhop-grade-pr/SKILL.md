@@ -1,6 +1,6 @@
 ---
 name: bellhop-grade-pr
-description: Grade a Bellhop pull request and land it - gates, independent review, rendered snapshots, the local-gate status, draft to ready, squash-merge, install. Use when asked to grade, re-check, review, merge or land a Bellhop PR (any author), or when a PR branch conflicts with or falls behind main.
+description: Grade a Bellhop pull request and land it after hosted checks, independent review and UI inspection. Covers draft to ready, squash-merge and install. Use when asked to grade, re-check, review, merge or land a Bellhop PR (any author), or when a PR branch conflicts with or falls behind main.
 ---
 
 # Grade and land a Bellhop PR
@@ -12,16 +12,14 @@ SHA**. If anyone pushes, start again at step 1.
 | Gate | Pass |
 |---|---|
 | Merges cleanly with main | `git merge-tree --write-tree origin/main "$head"` exits 0 |
-| `scripts/gate.sh --post-status` | exit 0 in your clean checkout of `$head`: release build with 0 warnings, full `scripts/test.sh`, a snapshot render. It then posts the `local-gate` status, the check `main` requires on the exact head, admins included |
+| Hosted checks | `Swift and hook tests` and `Static checks` both conclude `success` for this PR and `$head` |
+| `local-gate` while required | `scripts/gate.sh --post-status` succeeds and posts the status on `$head` |
 | Independent review | no high findings open |
-| Renders inspected | `bellhop-snapshots` skill, every NEW and CHANGED image named |
+| UI renders inspected for UI changes | use the `bellhop-snapshots` skill to render from `$head` locally and view every new and affected image |
 
-A green `local-gate` means only that the full gate passed on that exact head. The review row is a
-separate rule, checked by the session that merges before `gh pr merge`: a head with an open high
-finding is not merged, whatever its status says. Nobody posts the status by hand (no `gh api` call,
-no web UI), or for a head that was not tested in your checkout. Hosted CI (the "Swift and hook
-tests" job) still runs on every PR, but it is advisory and never a gate: GitHub's macOS runners are
-often unavailable, and a job that never got a runner is not a failure.
+Follow live branch protection during cutover or rollback. See [MAINTAINERS.md](../../../MAINTAINERS.md)
+for the owner's procedure. The session that merges verifies the independent review has no open high
+findings, every conversation is resolved and any required maintainer approval is present.
 
 ## 1. Pin the head
 
@@ -39,9 +37,8 @@ and say why in the item log.
 
 Never grade in the author's worktree. Check out the pinned head in a role worktree:
 `git worktree add --detach <worktrees dir>/<item>-grade "$head"` (`scripts/worktree.sh role <item> grade`
-copies the item's own HEAD instead, so use it only when that HEAD is `$head`). Remove the
-checkout with `scripts/worktree.sh clean <item>-grade --apply` when the grade is posted. The status
-is posted from this checkout, so keep it clean and at `$head`.
+copies the item's own HEAD instead, so use it only when that HEAD is `$head`). Keep it clean and at
+`$head`, and remove it with `scripts/worktree.sh clean <item>-grade --apply` when the grade is posted.
 
 ## 3. Behind main or conflicting
 
@@ -59,22 +56,39 @@ merge `origin/main` into the PR branch (merge, never rebase) before grading:
 
 ## 4. Gates
 
+List the current PR checks, then follow each of the two hosted job links to its Actions run.
+
+```sh
+gh pr checks "$n" --json name,workflow,event,state,link
+gh run view "$run_id" --json headSha,event,workflowName,attempt,jobs
+```
+
+Check `headSha` against `$head` and confirm the `pull_request` event for this PR. Require the
+`Swift and hook tests` job in `macOS tests` and the `Static checks` job in `Lint` to each report
+`SUCCESS` (`success` in the Actions run). The job ID in each link must match the job in the run.
+Missing, pending, skipped, neutral, cancelled and failed jobs block the grade. For UI changes,
+use the `bellhop-snapshots` skill to render and inspect PNGs from the pinned checkout in step 2.
+Reuse renders from a successful local gate in that checkout when available. For timing-sensitive
+changes, use `--runs 2` when the local gate is required. After cutover, get a second successful
+macOS run attempt on the same head for these changes.
+
+The `Re-run on runner loss` workflow retries jobs that could not acquire a runner up to three
+attempts. Wait for a successful job. For test failures, inspect the corresponding logs with
+`gh run view <run id> --log-failed`. Fix the failure on the PR. If it also fails on `main`, record it
+and queue the fix. Keep the grade pending until the required checks pass.
+
+### While live branch protection requires `local-gate`
+
 ```sh
 scripts/gate.sh --post-status --out "<scratch>/gate-$n-$(git rev-parse --short HEAD)"     # add --runs 2 when the PR touches timing-sensitive tests
 ```
 
-Run it once, in the checkout from step 2, while the review (step 5) runs in parallel. `--out` must
-not exist yet, or be empty, because an old release build in it can hide warnings. Every run needs a
-new directory, a retry on the same head included: add a suffix (`-2`) to the same name, or leave
-`--out` off and gate.sh makes a fresh temp one. On a pass it posts the `local-gate` status
-for `$head`; on a failure it posts `failure` naming the step. It refuses a dirty tree (exit 2,
-nothing built) and posts no `success` if HEAD moved or the tree got dirty during the run. If it cannot post, it exits 1, and that is not a pass: fix the cause (the `gh`
-login, the network) and run it again in a new directory, never post by hand.
-
-It ends with the NEW and STALE renders (by file name, against `docs/screens`). Inspect them, and
-every image the change could affect, with the `bellhop-snapshots` skill.
-
-A red test is fixed, never skipped or overridden. If it fails on main too, say so and queue it.
+Run it in the checkout from step 2 while the independent review runs. Use a fresh `--out` for every
+run, including retries, or omit it to get a temporary directory. A cached release build can hide
+warnings. The script posts `success` on `$head` when the gate passes and `failure` naming any failing
+step. It refuses a dirty tree and withholds `success` if HEAD moves or the tree gets dirty. If posting
+fails, fix the cause and rerun in a fresh directory. Never post by hand. After cutover, local
+verification with `scripts/gate.sh` is optional.
 
 ## 5. Review
 
@@ -96,32 +110,30 @@ you (`ws handover`, step 8), record it with `ws log <id> "<verdict>: <comment UR
 
 ## 6. Fixes
 
-High findings block. Related lows go into the same PR rather than a follow-up PR. Unrelated ones
-become queue items. After the fix push, go back to step 1: the new head has no `local-gate` status,
-and one posted for the old head does not carry over. A re-grade may cover only the fix diff plus the
-gates.
+High findings block. Related lows go into the same PR and unrelated ones become queue items. After
+the fix push, go back to step 1 for the new head's checks and visual evidence. A re-grade may cover
+only the fix diff plus the gates.
 
 ## 7. Ready, merge, verify
 
-Before you merge, check two things on `$head`: `local-gate` is green, and the review has no open
-high finding. A head with an open high finding is not merged, whatever its status says.
+Before marking the PR ready or merging, verify the head is still `$head`, every grade requirement
+passed and every live required check passed. Follow the owner approval and host merge rules in
+AGENTS.md. Fetch `main` and confirm it is an ancestor of `$head` immediately before each action.
+If the fetch fails, stop. If `main` is ahead or has diverged, stop, merge `main` into the branch
+and re-grade the new head from step 1.
 
 ```sh
-gh pr checks "$n" --required            # local-gate must be green for $head; hosted CI is advisory
-gh pr ready "$n"
-gh pr merge "$n" --squash --match-head-commit "$head"
+gh pr view "$n" --json headRefOid --jq .headRefOid
+gh pr checks "$n" --required
+git fetch origin main && git merge-base --is-ancestor origin/main "$head" && gh pr ready "$n"
+git fetch origin main && git merge-base --is-ancestor origin/main "$head" &&
+  gh pr merge "$n" --squash --match-head-commit "$head"
 git fetch origin main
 git diff --stat "$head" origin/main     # empty when the branch held main's tip; else compare the PR diff
 ```
 
-If `gh pr merge` says the branch is behind `main`, go back to step 3: merging `main` makes a new
-head, which needs a new gate run and a new status.
-
-Hosted CI is advisory: `gh pr checks "$n"` without `--required` shows it, but do not wait for it. A
-hosted run that fails on a real test is still investigated:
-`gh run view <run id> --log-failed | rg 'recorded an issue|Expectation failed|error:|FAIL'`.
-Fix the cause on the branch; if main fails the same way, say so and queue it.
-A job with zero steps and the annotation "The job was not acquired by Runner" is an infrastructure failure, not a code failure, and no reason to hold the merge: the `Re-run on runner loss` workflow re-runs it automatically up to three attempts.
+If `gh pr merge` says the branch is behind `main`, go back to step 3. Merging `main` makes a new
+head that needs its own checks and visual evidence.
 
 Never `--admin` (GitHub has no bypass here anyway). Never merge a draft or a head you did not grade. Before deleting the branch run
 `gh pr list --base <branch>`, because deleting it closes stacked PRs.
@@ -145,9 +157,8 @@ These are known to fail. Do not retry them with escalation:
 - Removing worktrees (EPERM).
 - Launching the signed app bundle (exit 134).
 
-Grade what you can: steps 1 to 6 from fetched refs, with headless tests and renders. Record the rest
-under COULD NOT RUN. Hand the host steps to a host session as one command, for example
-`scripts/gate.sh --post-status --runs 2`, since a sandbox cannot reach `gh` to post the status. A
-sandbox cannot push either, so hand commits, pushes, `gh pr ready` and the merge to a host session
-too. If you hold the claim, set the item to `review` and name who will merge
+Grade what you can from fetched refs, hosted checks and local renders. Record incomplete
+steps under COULD NOT RUN. Hand blocked checks, commits, pushes, `gh pr ready` and the merge to a
+host session. Include `scripts/gate.sh --post-status` in that handoff while live protection requires
+it. If you hold the claim, set the item to `review` and name who will merge
 (`ws state <id> review -m "<who merges>"`); otherwise say so with `ws log`.
