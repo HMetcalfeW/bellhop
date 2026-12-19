@@ -328,13 +328,16 @@ final class IslandController: NSObject {
 
     /// The island's frame and the mode actually shown. Set synchronously when the mode changes,
     /// so the hit region is right at once; the view's report keeps it current afterwards.
-    private var frameSize = CGSize.zero
+    private var frameSize = CGSize.zero {
+        // A change of size is the island moving under the pointer, which is not the pointer moving.
+        didSet { if frameSize != oldValue { arming.islandResized() } }
+    }
     private var shown: IslandMode = .collapsed
 
     private var hover = HoverPolicy()
-    /// Whether the island is the user's: a click or the hot key opened it, or a click claimed it. The
-    /// same condition under which the panel may take the keyboard, and the only one in which the
-    /// approval card draws buttons.
+    /// Whether the island is the user's for approvals: a click or the hot key opened it, or a click on
+    /// the card claimed it. It is the only condition in which the card draws buttons or can be answered.
+    /// A hover-opened island that took the keyboard for settings, New Task or the finder is not this.
     private(set) var userOpened = false
     private var panelHasKey = false
     private var arming = ApprovalArming()
@@ -1808,6 +1811,7 @@ final class IslandController: NSObject {
     func runHook(_ agent: HookAgent, _ command: HookCommand) {
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
+        if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
         switch (agent, command) {
         case (.claude, .installing): runClaudeHook("install", command)
@@ -1815,6 +1819,19 @@ final class IslandController: NSObject {
         case (.codex, _): runCodexHook(command)
         case (.agy, .installing): runAgyHook("agy-install", command)
         case (.agy, .removing): runAgyHook("agy-uninstall", command)
+        }
+    }
+
+    /// Allow and Deny rides on the agent's hooks. When the user removes them the saved switch goes off
+    /// too, so putting the hooks back never turns it on without a new confirmation. Only this agent's
+    /// local switch: phone approval is a different setting.
+    private func turnApprovalOffWithHooks(_ agent: HookAgent) {
+        guard LocalApprovalSetting.agents.contains(agent), localApproval.isOn(agent) else { return }
+        localApproval.set(false, agent)
+        changeApproval {
+            $0.on.remove(agent)
+            $0.failed.remove(agent)
+            $0.untrusted.remove(agent)
         }
     }
 
@@ -1900,8 +1917,11 @@ final class IslandController: NSObject {
     }
 
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
+    /// While a hooks command rewrites the same file only the save happens: the entry is synced when
+    /// that command ends, and by then it reads the saved switch.
     private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
         localApproval.set(on, agent)
+        guard sharedHooks.running[agent] == nil else { return }
         syncApproval(agent, shows: true)
     }
 
@@ -2186,11 +2206,12 @@ final class IslandController: NSObject {
     /// search field can type. It is a click-opened island in every respect from then on.
     /// A passive jump-recovery open takes no keys by itself, but the gear press is an explicit
     /// click: from then on the island is click-opened and no longer passive.
+    /// It gives the island the keyboard and nothing more: the card stays unanswerable until a click on
+    /// the card claims the island (`claimIsland`).
     private func promoteToClickOpened() {
         guard let panel, !panel.keyAllowed, KeyPolicy.canBeKey(opener: .click, mode: ui.mode) else { return }
         if recoveryPresentation == .passive { recoveryPresentation = nil }
         panel.keyAllowed = true
-        userOpened = true
         panel.makeKey()
         syncJumpHints()
     }
@@ -2552,7 +2573,7 @@ final class IslandController: NSObject {
     }
 
     private func syncJumpHints() {
-        let show = panelHasKey && userOpened && listViewShowing
+        let show = panelHasKey && (userOpened || panel?.keyAllowed == true) && listViewShowing
         if ui.showsJumpHints != show { ui.showsJumpHints = show }
     }
 
@@ -2675,7 +2696,8 @@ final class IslandController: NSObject {
     private func claimIsland() {
         guard ui.mode == .expanded, !userOpened else { return }
         promoteToClickOpened()
-        guard userOpened else { return }
+        guard panel?.keyAllowed == true else { return }
+        userOpened = true
         arming.opened(at: now, pointerOnScreen: pointerLocation())
         voiceOverOnCard = false
         approvalsChanged()
