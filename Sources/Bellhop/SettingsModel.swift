@@ -2177,6 +2177,12 @@ extension SettingsModel {
         switch state {
         case .main, .mainHover:
             return demo(route: .main)
+        case .mainEnd:
+            return demo(route: .main, listAtEnd: true)
+        case .pickerAntigravity:
+            let m = demo(route: .picker(SoundSlot(bucket: "agy", moment: .attention)), tab: .builtin)
+            m.highlight(.choose(.builtin("system/Bottle")))
+            return m
         case .mainOff:
             let m = demo(route: .main)
             m.store.update {
@@ -2301,8 +2307,8 @@ extension SettingsModel {
 
 /// The settings snapshots, one per state. The raw value is the file name after `settings-`.
 enum SettingsDemoState: String, CaseIterable {
-    case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long"
-    case builtin, builtinNoMatch = "builtin-nomatch"
+    case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long", mainEnd = "main-end"
+    case builtin, pickerAntigravity = "picker-antigravity", builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"
     case filesDeleteConfirm = "files-delete-confirm", filesDeleteFailure = "files-delete-failure"
     case library, libraryPlaylists = "library-playlists", libraryOpen = "library-open"
@@ -2337,7 +2343,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
     case hooksApprovalAsking = "hooks-approval-asking", hooksApprovalOn = "hooks-approval-on",
          hooksApprovalClaude = "hooks-approval-claude", hooksApprovalRunning = "hooks-approval-running",
-         hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted"
+         hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted",
+         hooksOverflow = "hooks-overflow", hooksAntigravityApproval = "hooks-antigravity-approval"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
@@ -2356,7 +2363,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
-             .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted: .hooks
+             .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted, .hooksOverflow,
+             .hooksAntigravityApproval: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -2374,6 +2382,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksUpdate: .outdated
         case .hooksAntigravity: .allInstalled
         case .hooksApprovalOn: .approval(on: [.claude, .codex])
+        case .hooksOverflow: .approval(on: [.codex])
+        case .hooksAntigravityApproval: .approval(base: .allInstalled, on: [.claude, .codex])
         case .hooksApprovalClaude: .approval(on: [.claude])
         case .hooksApprovalAsking: .healthy
         case .hooksApprovalRunning: .approval(on: [.claude], running: [.claude])
@@ -2419,7 +2429,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     }
 
     /// The Hooks question open in the shot.
-    var confirming: AgentID? { self == .hooksConfirm ? .claude : nil }
+    var confirming: AgentID? { self == .hooksConfirm || self == .hooksOverflow ? .claude : nil }
 
     /// The Allow and Deny question open in the shot.
     var confirmingApproval: AgentID? { self == .hooksApprovalAsking ? .claude : nil }

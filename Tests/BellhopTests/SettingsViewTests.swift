@@ -181,20 +181,41 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.full)
     }
 
+    /// The page's own icons are the shared, enabled set, which resolves each installed app's icon off
+    /// the main thread and redraws with it once it arrives, so two renders of one page can differ. The
+    /// snapshots draw the fallback glyphs, and so does this render.
     @Test func aSnapshotOfTheMainPageDrawsTheListFromItsTopOrFromItsEnd() throws {
         let ui = notchUI()
-        func render(atEnd: Bool) throws -> [UInt8] {
+        let icons = AgentIcons()
+        icons.enabled = false
+        func render(atEnd: Bool) throws -> Shot {
             let model = SettingsModel.demo(route: .main, listAtEnd: atEnd)
-            let renderer = ImageRenderer(content: frame(model, ui).environment(\.colorScheme, .dark))
+            let renderer = ImageRenderer(content: frame(model, ui).environment(\.agentIcons, icons).environment(\.colorScheme, .dark))
             renderer.scale = 1
-            let image = try #require(renderer.cgImage)
-            return [UInt8](try #require(image.dataProvider?.data) as Data)
+            return Shot(try #require(renderer.cgImage))
         }
         let rest = try render(atEnd: false)
         let end = try render(atEnd: true)
-        #expect(!rest.isEmpty && rest.count == end.count)
-        #expect(rest != end, "the end shows what the top hides")
-        #expect(try render(atEnd: false) == rest, "a render is repeatable")
+        #expect(rest.width == end.width && rest.height == end.height)
+        // Each section's name row is 32 pt tall and the sections repeat every 128 pt, under the play and
+        // volume rows. Three show at once, so the page is drawn from the top when its first three names
+        // are the roster's first three, and from its end when they are the next three: the end shows the
+        // last section, which the top hides, and the first, which the end hides.
+        let ear = Metrics.ear(.expanded)
+        func name(_ section: Int) -> CGRect {
+            CGRect(x: ear + 20, y: pxNotch.height + 88 + 128 * CGFloat(section), width: 200, height: 32)
+        }
+        let shown = 3
+        #expect(SoundAgent.buckets().count == shown + 1, "the names below are the first three at rest and the last three from the end")
+        for section in 0..<shown - 1 {
+            #expect(end.matches(name(section), rest, name(section + 1)),
+                    "from the end the section at rest's position \(section + 1) is drawn \(section) up")
+        }
+        #expect(!end.matches(name(2), rest, name(2)), "the last section is not any section at rest")
+        #expect(!end.matches(name(0), rest, name(0)), "the first section is gone from the end")
+        #expect(!rest.matches(name(0), rest, name(1)), "the names are drawn")
+        #expect(try render(atEnd: false).isEqual(to: rest), "a render is repeatable")
+        #expect(try render(atEnd: true).isEqual(to: end), "so is the render from the end")
     }
 
     @Test func withoutAModelTheViewIsEmpty() {
@@ -682,6 +703,18 @@ struct Shot: Sendable, CustomStringConvertible {
         bytes = data
     }
 
+    /// Whether `rect` of this shot is the same pixels as `other` of another shot, the two the same size.
+    nonisolated func matches(_ rect: CGRect, _ shot: Shot, _ other: CGRect) -> Bool {
+        for dy in 0..<Int(rect.height) { for dx in 0..<Int(rect.width) {
+            let a = at(rect.minX + CGFloat(dx), rect.minY + CGFloat(dy)), b = shot.at(other.minX + CGFloat(dx), other.minY + CGFloat(dy))
+            if a != b { return false }
+        } }
+        return true
+    }
+
+    /// Whether every pixel matches another render's.
+    nonisolated func isEqual(to other: Shot) -> Bool { width == other.width && height == other.height && bytes == other.bytes }
+
     /// The pixel at a point (top-left origin, in points).
     nonisolated func at(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int) {
         let i = (Int(y * CGFloat(scale)) * width + Int(x * CGFloat(scale))) * 4
@@ -829,7 +862,7 @@ struct Shot: Sendable, CustomStringConvertible {
     }
 
     @Test(arguments: [
-        SettingsDemoState.builtin, .builtinNoMatch, .files, .filesEmpty, .filesDeleteConfirm, .filesDeleteFailure,
+        SettingsDemoState.builtin, .pickerAntigravity, .builtinNoMatch, .files, .filesEmpty, .filesDeleteConfirm, .filesDeleteFailure,
         .library, .libraryPlaylists, .libraryOpen,
         .libraryLoading, .libraryBlocked, .search, .searchIdle, .searchNone, .searchError, .searchFailed,
         .clip, .clipLong, .clipLoading, .clipError, .clipNotice,
@@ -845,7 +878,8 @@ struct Shot: Sendable, CustomStringConvertible {
         #expect(ys.max()! < pxNotch.height, "\(state): the dot is not in the notch band")
         #expect(xs.min()! > body.midX, "\(state): the dot is not on the crumb's side")
         let centre = CGPoint(x: (xs.min()! + xs.max()!) / 2, y: (ys.min()! + ys.max()!) / 2)
-        #expect(px.isColour(centre.x, centre.y, Phase.yourTurn.tintHex), "\(state): the moment is Finished")
+        let moment = state == .pickerAntigravity ? Phase.attention : Phase.yourTurn
+        #expect(px.isColour(centre.x, centre.y, moment.tintHex), "\(state): the crumb's dot is its moment's colour")
     }
 
     // MARK: The header band

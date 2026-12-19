@@ -1126,7 +1126,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
 enum PhoneSettingsDemoState: String, CaseIterable {
     case setup, manual, configured, externalOn = "external-on", subscription, mixed, paused, disconnect, scan, compare, expired
-    case equalCounts = "equal-counts"
+    case equalCounts = "equal-counts", configuredEnd = "configured-end"
     case testError = "test-error"
     case rootPaused = "root-phone-paused"
 
@@ -1151,7 +1151,7 @@ enum PhoneSettingsDemoState: String, CaseIterable {
                                                  makeTransport: { _, _ in FixtureTransport() })
         phone.confirmingDisconnect = self == .disconnect
         if self == .testError { phone.testResult = .failed }
-        return SettingsModel.demo(route: route, phone: phone)
+        return SettingsModel.demo(route: route, phone: phone, listAtEnd: self == .configuredEnd)
     }
 
     private var route: SettingsRoute {

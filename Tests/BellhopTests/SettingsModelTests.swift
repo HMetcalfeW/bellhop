@@ -2172,7 +2172,7 @@ private final class Rig {
 
     @Test func everyDemoStateBuildsItsModel() {
         let states = SettingsDemoState.allCases
-        #expect(states.count == 25)
+        #expect(states.count == 27)
         #expect(Set(states.map(\.fileName)).count == states.count)
         for state in states {
             let m = SettingsModel.demo(state)

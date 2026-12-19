@@ -952,10 +952,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.openRepository, .quit])
     }
 
-    @Test func soundsListsPlaySoundsThenNineSlotsAndNoVolumeOrPlayTarget() {
+    @Test func soundsListsPlaySoundsThenEveryAgentsSlotsAndNoVolumeOrPlayTarget() {
         let model = opened(EffectLog())
         model.perform(.openPage(.sounds))
-        #expect(model.keyRows.count == 1 + 9)
+        #expect(model.keyRows.count == 1 + SoundAgent.buckets().count * SoundMoment.allCases.count)
         #expect(model.keyRows.first == .toggleEnabled)
         #expect(!model.keyRows.contains(.playSlot(slot)))
     }
@@ -2087,7 +2087,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-                      .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude, .hooksApprovalRunning])
+                      .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude, .hooksApprovalRunning,
+                      .hooksOverflow, .hooksAntigravityApproval])
     func hooksPagesWithNothingWrongHaveNoHueAndShowGlyphTiles(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let ear = ear
@@ -2115,6 +2116,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 "Codex adds its own line")
         #expect(SettingsModel.demo(.hooksApprovalFailed).pageHeight == off, "the switch went back off")
         #expect(SettingsModel.demo(.hooksConfirm).pageHeight == off + SettingsLayout.hookQuestion)
+        #expect(SettingsModel.demo(.hooksOverflow).pageHeight == SettingsLayout.full,
+                "Codex's line and Claude's question are taller than the panel: the page is clamped")
+        #expect(SettingsModel.demo(.hooksAntigravityApproval).pageHeight > SettingsModel.demo(.hooksApprovalOn).pageHeight - 1)
     }
 
     @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
