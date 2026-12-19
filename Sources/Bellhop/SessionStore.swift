@@ -42,6 +42,11 @@ enum Paths {
 final class SessionStore {
     private(set) var sessions: [String: AgentSession] = [:]
     private(set) var liveHookAgents: Set<HookAgent> = []
+    /// Incremented whenever a live session is added, removed, or reset to a new session lifetime.
+    private(set) var lifecycleGeneration: UInt64 = 0
+    /// Incremented whenever any live session's terminal routing evidence, directory, origin, or pin changes.
+    private(set) var routingRevision: UInt64 = 0
+    @ObservationIgnored private var sessionRoutingRevisions: [String: UInt64] = [:]
     @ObservationIgnored private(set) var liveSessionHookAgents: Set<HookAgent> = []
     @ObservationIgnored private var hookReceiptRevisions: [HookAgent: Int] = [:]
 
@@ -154,6 +159,38 @@ final class SessionStore {
 
     /// Wall time for session lifetimes and spool housekeeping; tests can replace it.
     @ObservationIgnored var clock: () -> Date = Date.init
+    /// Exact kernel start-time reader for a live non-zombie process; tests replace it for fake PIDs.
+    @ObservationIgnored var exactProcessStartLookup: (Int32) -> ProcessTree.KernelStartTime? = {
+        ProcessTree.startTime(of: $0)
+    }
+
+    private struct RouteSnapshot: Equatable {
+        let agent: String
+        let pid: Int32
+        let tty: String?
+        let tuiBound: Bool
+        let env: [String: String]
+        let routeEvidence: TerminalRouteEvidence?
+        let cwd: String
+        let launchCwd: String?
+        let origin: CodexOrigin
+        let checkoutPath: String?
+        let pin: CodexTerminals.Identity?
+
+        init(_ s: AgentSession, pin: CodexTerminals.Identity?) {
+            agent = s.agent
+            pid = s.pid
+            tty = s.tty
+            tuiBound = s.tuiBound
+            env = s.env
+            routeEvidence = s.routeEvidence
+            cwd = s.cwd
+            launchCwd = s.launchCwd
+            origin = s.origin
+            checkoutPath = s.checkout?.path
+            self.pin = pin
+        }
+    }
 
     private struct EndedSession {
         static let attentionLifetime: TimeInterval = 15
@@ -742,6 +779,8 @@ final class SessionStore {
         let isNew = previous == nil
         let advancedCodexCutoff = advanceCodexCutoffs(envelope, id: id)
         var s = previous ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        let oldSessionStartAt = s.lastSessionStartAt
+        let oldRouteSnapshot = isNew ? nil : RouteSnapshot(s, pin: tuiPins[id])
         if let mainThreadPath { s.noteCodexMainThread(mainThreadPath) }
         // Sticky: a session the classifier command started stays one, whichever event says so first.
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
@@ -755,6 +794,12 @@ final class SessionStore {
                 recordHookReceipt(envelope, fromWorker: provisionalRoot)
             }
             if applied != .ignored || recoveredAttention {
+                if isNew || s.lastSessionStartAt != oldSessionStartAt {
+                    lifecycleGeneration &+= 1
+                    bumpRoutingRevision(for: id)
+                } else if RouteSnapshot(s, pin: tuiPins[id]) != oldRouteSnapshot {
+                    bumpRoutingRevision(for: id)
+                }
                 sessions[id] = s
             }
             if advancedCodexCutoff {
@@ -810,6 +855,12 @@ final class SessionStore {
             }
         }
 
+        if isNew || s.lastSessionStartAt != oldSessionStartAt {
+            lifecycleGeneration &+= 1
+            bumpRoutingRevision(for: id)
+        } else if RouteSnapshot(s, pin: tuiPins[id]) != oldRouteSnapshot {
+            bumpRoutingRevision(for: id)
+        }
         let addedCodexRoot = s.agent == "codex" && sessions[id]?.agent != "codex"
         sessions[id] = s
         if addedCodexRoot { syncCodexSubagents(at: ts) }
@@ -902,16 +953,19 @@ final class SessionStore {
         // The shared Codex daemon reports its own pid and no tty; that never replaces a TUI a sweep bound.
         let tty = envelope["tty"] as? String ?? ""
         let realTTY = !tty.isEmpty && !tty.allSatisfy { $0 == "?" }
+        if let agent = envelope["agent"] as? String { session.agent = agent }
         if !preserveTerminal || !session.hasTerminal || realTTY {
             if !tty.isEmpty, realTTY || !session.tuiBound { session.tty = tty }
             if realTTY { session.tuiBound = false }
-            if !session.tuiBound, let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 {
-                session.pid = pid
-                tookPID = true
+            if !session.tuiBound {
+                if let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 {
+                    session.pid = pid
+                    tookPID = true
+                }
+                session.routeEvidence = directRouteEvidence(from: envelope, agent: session.agent)
             }
         }
         if let env = envelope["env"] as? [String: String], !env.isEmpty { session.env = env }
-        if let agent = envelope["agent"] as? String { session.agent = agent }
         return tookPID
     }
 
@@ -1284,6 +1338,10 @@ final class SessionStore {
                     current.generatedTitle != self.sessions[id]?.generatedTitle ||
                     current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator ||
                     current.launchCwd != self.sessions[id]?.launchCwd {
+                    if let existing = self.sessions[id],
+                       RouteSnapshot(current, pin: self.tuiPins[id]) != RouteSnapshot(existing, pin: self.tuiPins[id]) {
+                        self.bumpRoutingRevision(for: id)
+                    }
                     self.sessions[id] = current
                 }
             }
@@ -1487,7 +1545,10 @@ final class SessionStore {
             current.branch = Self.branch(checkout: current.checkout, seam: lookedUp != nil,
                                          lookedUp: lookedUp?[session.cwd] ?? nil, recorded: current.recordedBranch)
             current.pullRequest = pullRequest(for: current)
-            if current != session { sessions[id] = current }
+            if current != session {
+                if current.checkout?.path != session.checkout?.path { bumpRoutingRevision(for: id) }
+                sessions[id] = current
+            }
         }
     }
 
@@ -1603,7 +1664,9 @@ final class SessionStore {
             tuiEvidence[id] = swept.supersessionTUI[id]
             switch verdict {
             case .matched(let identity, let exact):
+                let oldPin = tuiPins[id]
                 tuiPins[id] = identity
+                if oldPin != identity { bumpRoutingRevision(for: id) }
                 tuiMisses[id] = nil
                 // A process that has a row never gets another from discovery, even after that row is removed.
                 discovered.insert(identity)
@@ -1626,11 +1689,21 @@ final class SessionStore {
     /// Gives a row the terminal and pid of the TUI that holds its thread, so a jump finds the right
     /// tab; a hook from the shared daemon reports neither. Only a row with no terminal of its own.
     private func bind(_ id: String, to tui: CodexTerminals.Identity, tty: String) {
-        guard var row = sessions[id], Liveness.tracksTUI(row), row.pid != tui.pid || row.tty != tty || !row.tuiBound
+        let sweepEvidence = TerminalRouteEvidence(
+            pid: tui.pid,
+            startedExact: tui.startedExact,
+            tty: tty.isEmpty ? nil : tty,
+            env: [:],
+            provenance: .tuiSweep
+        )
+        guard var row = sessions[id], Liveness.tracksTUI(row),
+              row.pid != tui.pid || row.tty != tty || !row.tuiBound || row.routeEvidence != sweepEvidence
         else { return }
         row.pid = tui.pid
         row.tty = tty
         row.tuiBound = true
+        row.routeEvidence = sweepEvidence
+        bumpRoutingRevision(for: id)
         sessions[id] = row
     }
 
@@ -1654,11 +1727,20 @@ final class SessionStore {
             s.pid = proc.pid
             s.tty = proc.tty
             s.tuiBound = true
+            s.routeEvidence = TerminalRouteEvidence(
+                pid: proc.pid,
+                startedExact: proc.exactStartTime,
+                tty: proc.tty.isEmpty ? nil : proc.tty,
+                env: [:],
+                provenance: .tuiSweep
+            )
             s.setPhase(.idle, at: proc.started)
             metadataRevision += 1
+            lifecycleGeneration &+= 1
             sessions[id] = s
             addedRoot = true
             tuiPins[id] = proc.identity
+            bumpRoutingRevision(for: id)
             tuiSwept.insert(id)
             discovered.insert(proc.identity)
             sessionContexts[id] = UUID()
@@ -1913,6 +1995,155 @@ final class SessionStore {
         }
     }
 
+    func routingRevision(for sessionID: String) -> UInt64? {
+        sessionRoutingRevisions[sessionID]
+    }
+
+    private func bumpRoutingRevision(for sessionID: String) {
+        routingRevision &+= 1
+        sessionRoutingRevisions[sessionID] = routingRevision
+    }
+
+    /// Builds atomic `.hookDirect` terminal route evidence from one hook envelope, rejecting
+    /// synthetic or PID-overridden envelopes, envelopes omitting explicit `pid_overridden == false`,
+    /// missing/non-positive PIDs, missing or inconsistent microsecond start times, malformed fields,
+    /// and headless shared Codex daemon hooks.
+    private static func directRouteEvidence(from envelope: [String: Any], agent: String) -> TerminalRouteEvidence? {
+        if let synthetic = envelope["synthetic"] {
+            guard exactBool(synthetic) == false else { return nil }
+        }
+        guard exactBool(envelope["pid_overridden"]) == false else { return nil }
+        guard let pid = exactInt32(envelope["pid"]), pid > 0,
+              let sec = exactInt64(envelope["pid_started_sec"]), sec > 0,
+              let usec = exactInt32(envelope["pid_started_usec"]), (0..<1_000_000).contains(usec)
+        else { return nil }
+
+        let exact = ProcessTree.KernelStartTime(tvSec: sec, tvUsec: usec)
+        if let rawStarted = envelope["pid_started"] {
+            guard let number = nonBoolNumber(rawStarted) else { return nil }
+            let approx = number.doubleValue
+            guard approx.isFinite, abs(approx - exact.secondsSince1970) <= 0.001 else { return nil }
+        }
+
+        let cleanTTY: String?
+        if let rawTTY = envelope["tty"] {
+            guard let text = rawTTY as? String else { return nil }
+            cleanTTY = (!text.isEmpty && !text.allSatisfy { $0 == "?" }) ? text : nil
+        } else {
+            cleanTTY = nil
+        }
+
+        // Shared Codex app-server hooks carry the daemon's PID, no controlling terminal, and the
+        // daemon's environment, so they never constitute direct session terminal routing evidence.
+        if agent == CodexHistory.agent, cleanTTY == nil {
+            return nil
+        }
+
+        let cleanEnv: [String: String]
+        if let rawEnv = envelope["env"] {
+            guard let dict = rawEnv as? [String: String] else { return nil }
+            cleanEnv = dict
+        } else {
+            cleanEnv = [:]
+        }
+
+        return TerminalRouteEvidence(
+            pid: pid,
+            startedExact: exact,
+            tty: cleanTTY,
+            env: cleanEnv,
+            provenance: .hookDirect
+        )
+    }
+
+    private static func exactBool(_ raw: Any?) -> Bool? {
+        if let number = raw as? NSNumber {
+            guard CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            return number.boolValue
+        }
+        return raw as? Bool
+    }
+
+    private static func nonBoolNumber(_ raw: Any?) -> NSNumber? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number
+    }
+
+    private static func exactInt64(_ raw: Any?) -> Int64? {
+        guard let number = nonBoolNumber(raw) else { return nil }
+        let doubleVal = number.doubleValue
+        guard doubleVal.isFinite,
+              doubleVal.rounded(.towardZero) == doubleVal,
+              doubleVal >= -9_007_199_254_740_992,
+              doubleVal <= 9_007_199_254_740_992 else {
+            let intVal = number.int64Value
+            return String(intVal) == number.stringValue ? intVal : nil
+        }
+        let intVal = number.int64Value
+        guard Double(intVal) == doubleVal else { return nil }
+        return intVal
+    }
+
+    private static func exactInt32(_ raw: Any?) -> Int32? {
+        guard let val = exactInt64(raw),
+              val >= Int64(Int32.min),
+              val <= Int64(Int32.max) else { return nil }
+        return Int32(val)
+    }
+
+    /// Verifies right before a deferred external jump action that `sessionID` is still live in the
+    /// store, its lifecycle/routing state still matches, and the resolved terminal process is still
+    /// alive (non-zombie) with exact `KernelStartTime` identity.
+    func isResolvedDestinationValid(
+        for sessionID: String,
+        resolvedPID: Int32?,
+        resolvedStart: ProcessTree.KernelStartTime?,
+        codexTerminal: CodexTerminals.Terminal?,
+        expectedLifecycleGeneration: UInt64? = nil,
+        expectedRoutingRevision: UInt64? = nil
+    ) -> Bool {
+        if let expectedLifecycleGeneration, lifecycleGeneration != expectedLifecycleGeneration {
+            return false
+        }
+        guard let session = sessions[sessionID] else { return false }
+        if let expectedRoutingRevision, sessionRoutingRevisions[sessionID] != expectedRoutingRevision {
+            return false
+        }
+
+        if let terminal = codexTerminal {
+            guard session.agent == CodexHistory.agent, session.origin != .vscode else { return false }
+            let pid = resolvedPID ?? terminal.pid
+            guard pid > 0, terminal.pid == pid else { return false }
+            if let termIdentity = terminal.identity, termIdentity.pid != pid { return false }
+            if let resolvedStart, let termStart = terminal.identity?.startedExact, resolvedStart != termStart {
+                return false
+            }
+            guard let expectedStart = resolvedStart ?? terminal.identity?.startedExact else { return false }
+            guard !terminal.tty.isEmpty, !terminal.tty.allSatisfy({ $0 == "?" }) else { return false }
+            let identity = CodexTerminals.Identity(pid: pid, startedExact: expectedStart)
+            if let pin = tuiPins[sessionID], pin != identity { return false }
+            let hints = jumpHints(for: session)
+            guard !hints.movedOn.contains(identity), !hints.occupied.contains(identity) else { return false }
+            return exactProcessStartLookup(pid) == expectedStart
+        }
+
+        if session.agent == CodexHistory.agent,
+           session.origin == .vscode,
+           resolvedPID == nil,
+           resolvedStart == nil {
+            return !session.hasTerminal && !session.tuiBound
+        }
+
+        guard let pid = resolvedPID, pid > 0, let expectedStart = resolvedStart else { return false }
+        guard !session.tuiBound,
+              let evidence = session.routeEvidence,
+              evidence.provenance == .hookDirect,
+              evidence.pid == pid,
+              evidence.startedExact == expectedStart,
+              !sharesProcess(session) else { return false }
+        return exactProcessStartLookup(pid) == expectedStart
+    }
+
     func remove(_ id: String, discardAt: Date? = nil) {
         codexRolloutBatches[id] = nil
         removeInOrder(id, discardAt: discardAt)
@@ -1938,8 +2169,14 @@ final class SessionStore {
     }
 
     private func removeSession(_ id: String, deleteSpool: Bool = true, preserveDetachedWorker: Bool = false) {
+        let existed = sessions[id] != nil
         let agent = sessions[id]?.agent
         sessions[id] = nil
+        if existed {
+            lifecycleGeneration &+= 1
+            routingRevision &+= 1
+        }
+        sessionRoutingRevisions[id] = nil
         codexOwnRolloutChecks.remove(id)
         codexWorkerRollouts[id] = nil
         if !preserveDetachedWorker { codexProvisionalWorkers[id] = nil }

@@ -46,12 +46,17 @@ struct NativeRegion: Equatable {
 
     let kind: Kind
     let rect: CGRect  // in the "island" coordinate space, like TargetFrame
+    var scrollRegion: ScrollRegion? = nil
 
-    /// The region under `p`. When regions overlap the smallest wins, so a strip inside a larger
-    /// field's frame still gets its own events. Edges follow `CGRect.contains`, as click routing does.
-    static func hit(_ p: CGPoint, in regions: [NativeRegion]) -> NativeRegion? {
+    /// The region under `p`, clipping any region tagged with a `ScrollRegion` to that viewport's rect.
+    /// When regions overlap the smallest wins, so a strip inside a larger field's frame still gets its own events.
+    static func hit(_ p: CGPoint, in regions: [NativeRegion],
+                    scrollRegions: [ScrollRegion: CGRect] = [:]) -> NativeRegion? {
         var best: NativeRegion?
         for r in regions where r.rect.contains(p) {
+            if let sr = r.scrollRegion, let viewport = scrollRegions[sr], !viewport.contains(p) {
+                continue
+            }
             if let b = best, b.rect.width * b.rect.height <= r.rect.width * r.rect.height { continue }
             best = r
         }
@@ -68,13 +73,16 @@ struct NativeRegionsKey: PreferenceKey {
 
 private struct NativeRegionModifier: ViewModifier {
     let kind: NativeRegion.Kind
+    @Environment(\.bellhopScrollRegion) private var scrollRegion
 
     func body(content: Content) -> some View {
         content.background(
             GeometryReader { g in
                 Color.clear.preference(
                     key: NativeRegionsKey.self,
-                    value: [NativeRegion(kind: kind, rect: g.frame(in: .named(IslandSpace.name)))]
+                    value: [NativeRegion(kind: kind,
+                                         rect: g.frame(in: .named(IslandSpace.name)),
+                                         scrollRegion: scrollRegion)]
                 )
             }
         )

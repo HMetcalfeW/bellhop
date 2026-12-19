@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 
 /// What a mouse-down does. Decided here, executed by IslandController.
 enum ClickAction: Equatable {
@@ -62,8 +63,9 @@ enum InteractionPolicy {
         }
         if i.clickCount > 1 { return .none }
         if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
-        if target.inList || target.isApprovalSurface, let s = i.sinceApprovalChange, s < Motion.rowClickGuard { return .none }
-        if target.namesSession, !aimedAtRow(target, i) { return .none }
+        if target.inList || target.isExternalNoticeTarget || target.isApprovalSurface,
+           let s = i.sinceApprovalChange, s < Motion.rowClickGuard { return .none }
+        if target.requiresRowAim, !aimedAtRow(target, i) { return .none }
         if target.isJumpRecoveryAction, let s = i.sinceSettingsChange, s < Motion.rowClickGuard { return .none }
         return .perform(target)
     }
@@ -175,6 +177,14 @@ struct PeekClock {
         }
     }
 
+    static func duration(forExternal urgency: ExternalNoticeUrgency) -> TimeInterval {
+        switch urgency {
+        case .attention: Motion.peekNeedsYou
+        case .error: Motion.peekError
+        case .done: Motion.peekDone
+        }
+    }
+
     mutating func start(duration: TimeInterval, at t: TimeInterval) {
         startedAt = t
         endsAt = t + duration
@@ -213,12 +223,108 @@ struct PeekClock {
     }
 }
 
+/// What a collapsed-island peek currently announces: a live session or an external signal.
+enum PeekSubject: Hashable, Sendable {
+    case session(String)
+    case external(ExternalNoticeKey)
+
+    static func external(source: String, id: String) -> PeekSubject {
+        .external(ExternalNoticeKey(source: source, id: id))
+    }
+
+    var sessionID: String? {
+        if case .session(let id) = self { return id }
+        return nil
+    }
+
+    var externalKey: ExternalNoticeKey? {
+        if case .external(let key) = self { return key }
+        return nil
+    }
+}
+
+/// Unified peek priority tiers (smaller value = higher priority).
+/// An active approval suppresses all peeks before this ordering runs.
+enum PeekPriority: Int, Comparable, Sendable {
+    case sessionAttention = 0
+    case sessionError = 1
+    case externalUrgent = 2
+    case sessionYourTurn = 3
+    case externalDone = 4
+    case sessionPassive = 5
+
+    static func < (lhs: PeekPriority, rhs: PeekPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    static func of(sessionPhase phase: Phase) -> PeekPriority {
+        switch phase {
+        case .attention: .sessionAttention
+        case .error: .sessionError
+        case .yourTurn: .sessionYourTurn
+        case .working, .idle: .sessionPassive
+        }
+    }
+
+    static func of(externalUrgency urgency: ExternalNoticeUrgency) -> PeekPriority {
+        switch urgency {
+        case .attention, .error: .externalUrgent
+        case .done: .externalDone
+        }
+    }
+
+    var isUrgent: Bool {
+        switch self {
+        case .sessionAttention, .sessionError, .externalUrgent:
+            true
+        case .sessionYourTurn, .externalDone, .sessionPassive:
+            false
+        }
+    }
+}
+
 /// Urgent alerts always replace a less urgent peek and receive their full duration.
 /// Coalescing only joins alerts of equal priority; finishes cannot hide a question.
 enum PeekPolicy {
     static func replaces(current: Phase, incoming: Phase, coalescing: Bool) -> Bool {
-        if current.rank != incoming.rank { return incoming.rank < current.rank }
+        replaces(current: PeekPriority.of(sessionPhase: current),
+                 incoming: PeekPriority.of(sessionPhase: incoming),
+                 coalescing: coalescing)
+    }
+
+    static func replaces(current: PeekPriority, incoming: PeekPriority, coalescing: Bool) -> Bool {
+        if current != incoming { return incoming < current }
         return !coalescing
+    }
+
+    /// Chooses the highest-priority peek subject across notable sessions and alert-eligible
+    /// external notices, returning `nil` whenever `approvalBlocking` is `true`.
+    static func selectSubject(
+        sessions: [AgentSession],
+        externalNotices: [StoredExternalNotice],
+        approvalBlocking: Bool
+    ) -> PeekSubject? {
+        guard !approvalBlocking else { return nil }
+        if let attention = sessions.first(where: { $0.phase == .attention }) {
+            return .session(attention.id)
+        }
+        if let error = sessions.first(where: { $0.phase == .error }) {
+            return .session(error.id)
+        }
+        if let urgentExternal = externalNotices.first(where: {
+            ($0.urgency == .attention || $0.urgency == .error) && $0.behavior?.alertEligible == true
+        }) {
+            return .external(source: urgentExternal.source, id: urgentExternal.id)
+        }
+        if let yourTurn = sessions.first(where: { $0.phase == .yourTurn }) {
+            return .session(yourTurn.id)
+        }
+        if let doneExternal = externalNotices.first(where: {
+            $0.urgency == .done && $0.behavior?.alertEligible == true
+        }) {
+            return .external(source: doneExternal.source, id: doneExternal.id)
+        }
+        return nil
     }
 
     /// What a peek on a changed alert becomes: a more urgent alert that is fresh for the series

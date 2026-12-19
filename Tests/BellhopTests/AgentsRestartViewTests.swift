@@ -88,7 +88,7 @@ private final class LiveProbe {
     .coordinateSpace(name: IslandSpace.name)
     .environment(\.colorScheme, .dark)
     .onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 }
-    .onPreferenceChange(ListRegionKey.self) { probe.region = $0 }
+    .onPreferenceChange(ScrollRegionsKey.self) { probe.region = $0[.subMode] }
     let host = NSHostingView(rootView: AnyView(view))
     host.frame = CGRect(origin: .zero, size: size)
     let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)

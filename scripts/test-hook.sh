@@ -119,6 +119,7 @@ check "stdout empty" test -z "$out"
 check "stderr empty" test ! -s "$T/stderr"
 check "envelope: v/agent" test "$(q 1 "d['v'],d['agent']")" = "1 claude"
 check "envelope: pid (BELLHOP_PID override)" test "$(q 1 "d['pid']")" = "4242"
+check "envelope: pid_overridden true when BELLHOP_PID is set" test "$(q 1 "d['pid_overridden']")" = "True"
 check "envelope: pid override alone is not synthetic" test "$(q 1 "'synthetic' in d")" = "False"
 check "envelope: no classifier flag by default" test "$(q 1 "'classifier' in d")" = "False"
 check "envelope: tty key present" test "$(q 1 "'tty' in d")" = "True"
@@ -147,6 +148,7 @@ check "spool file is the envelope" test "$(python3 -I -c "import json;d=json.loa
 wait_lines 2
 check "spool file deleted on SessionEnd" test ! -e "$SPOOL/sess-1.json"
 check "SessionEnd still forwarded" test "$(q 2 "d['event']['hook_event_name']")" = "SessionEnd"
+check "envelope: pid_overridden false without BELLHOP_PID" test "$(q 2 "d['pid_overridden']")" = "False"
 BELLHOP_DEMO=1 "$HOOK" <<<'{"session_id":"demo","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 3
 check "demo events are marked synthetic" test "$(q 3 "d.get('synthetic')")" = "True"
@@ -159,9 +161,11 @@ import subprocess, time
 out = subprocess.run(['ps', '-o', 'lstart=', '-p', '$$'], capture_output=True, text=True).stdout.strip()
 print(time.mktime(time.strptime(out, '%a %b %d %H:%M:%S %Y')))
 ")) < 2")" = "True"
+check "envelope: pid_started_sec and pid_started_usec match pid_started" test "$(q 4 "isinstance(d['pid_started_sec'], int) and isinstance(d['pid_started_usec'], int) and d['pid_started_sec'] > 0 and 0 <= d['pid_started_usec'] < 1000000 and abs(d['pid_started'] - (d['pid_started_sec'] + d['pid_started_usec'] / 1e6)) < 1e-5")" = "True"
 BELLHOP_PID=2147483000 "$HOOK" <<<'{"session_id":"nopid","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 5
 check "envelope: no pid_started for a pid that does not exist" test "$(q 5 "'pid_started' in d")" = "False"
+check "envelope: no pid_started_sec or pid_started_usec for a pid that does not exist" test "$(q 5 "'pid_started_sec' not in d and 'pid_started_usec' not in d")" = "True"
 
 echo "== long fields"
 # Only the final message keeps its end; a prompt, a message and an error are still cut at 4000 + ellipsis.
@@ -4357,6 +4361,78 @@ agyh agy-statusline-uninstall >/dev/null 2>&1
 rm -f "$AGYCFG"
 
 check "help lists the agy status line commands" bash -c "'$HOOK' help | grep -q 'agy-statusline-install' && '$HOOK' help | grep -q 'agy-statusline-uninstall' && '$HOOK' help | grep -q 'agy-statusline-status'"
+
+echo "== agentPid-matched tty and exact start fields"
+start_listener
+PTY_PROBE="$(python3 -I -c '
+import os, pty, subprocess, sys
+
+hook = sys.argv[1]
+
+# 1. Walked non-shell parent running on a real pty reports that pty as tty.
+master1, slave1 = pty.openpty()
+try:
+    tty1_path = os.ttyname(slave1)
+    tty_name = os.path.basename(tty1_path)
+    code_walked = (
+        "import fcntl, os, subprocess, sys, termios; "
+        "os.setsid(); "
+        "fd = os.open(sys.argv[2], os.O_RDWR); "
+        "fcntl.ioctl(fd, termios.TIOCSCTTY, 0); "
+        "os.dup2(fd, 0); os.dup2(fd, 1); os.dup2(fd, 2); "
+        "os.close(fd); "
+        "p = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE); "
+        "p.communicate(b\"{\\\"session_id\\\":\\\"pty-walked\\\",\\\"hook_event_name\\\":\\\"SessionEnd\\\"}\")"
+    )
+    subprocess.check_call([sys.executable, "-I", "-c", code_walked, hook, tty1_path])
+finally:
+    os.close(slave1)
+    os.close(master1)
+
+# 2. Fresh pty parent, but BELLHOP_PID points at a detached helper with NO controlling tty:
+#    envelope tty must come from BELLHOP_PID (empty), NOT from the hook parent pty.
+#    A separate pty pair is required because exiting the first session leader revokes slave1.
+detached = subprocess.Popen(
+    [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+master2, slave2 = pty.openpty()
+try:
+    tty2_path = os.ttyname(slave2)
+    code_override = (
+        "import fcntl, os, subprocess, sys, termios; "
+        "os.setsid(); "
+        "fd = os.open(sys.argv[2], os.O_RDWR); "
+        "fcntl.ioctl(fd, termios.TIOCSCTTY, 0); "
+        "os.dup2(fd, 0); os.dup2(fd, 1); os.dup2(fd, 2); "
+        "os.close(fd); "
+        "env = dict(os.environ, BELLHOP_PID=sys.argv[3]); "
+        "p = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, env=env); "
+        "p.communicate(b\"{\\\"session_id\\\":\\\"pty-override\\\",\\\"hook_event_name\\\":\\\"SessionEnd\\\"}\")"
+    )
+    subprocess.check_call([sys.executable, "-I", "-c", code_override, hook, tty2_path, str(detached.pid)])
+    print(f"{tty_name} {detached.pid}")
+finally:
+    detached.terminate()
+    detached.wait()
+    os.close(slave2)
+    os.close(master2)
+' "$HOOK")"
+PTY_RC=$?
+check "pty probe exited 0" test "$PTY_RC" -eq 0
+if [ "$PTY_RC" -eq 0 ]; then
+  EXPECTED_TTY="${PTY_PROBE%% *}"
+  DETACHED_PID="${PTY_PROBE#* }"
+  wait_lines 2
+  check "walked pty parent reports its controlling tty and pid_overridden=false" \
+    test "$(q 1 "(d['tty'], d['pid_overridden'], type(d['pid_started_sec']) is int, type(d['pid_started_usec']) is int)")" = "('$EXPECTED_TTY', False, True, True)"
+  check "BELLHOP_PID override reads tty from agentPid (empty), not parent pty" \
+    test "$(q 2 "(d['pid'], d['tty'], d['pid_overridden'])")" = "($DETACHED_PID, '', True)"
+fi
+stop_listener
 
 echo "== notify: external signals over external.sock"
 check "help lists notify and documents doorman reservation" bash -c "'$HOOK' help | grep -q 'bellhop-hook notify' && '$HOOK' help | grep -q 'doorman'"

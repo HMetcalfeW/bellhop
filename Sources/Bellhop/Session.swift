@@ -167,6 +167,23 @@ struct PendingSubagent: Equatable {
 }
 
 
+enum RouteProvenance: String, Equatable, Hashable, Sendable {
+    /// Direct hook envelope carrying positive PID, exact microsecond kernel start time,
+    /// complete route environment snapshot, and neither synthetic nor PID-overridden flags.
+    case hookDirect
+    /// Bound by a process-table sweep matching a Codex TUI.
+    case tuiSweep
+}
+
+/// Atomic terminal routing snapshot bound to one verified process lifetime.
+struct TerminalRouteEvidence: Equatable, Sendable {
+    let pid: Int32
+    let startedExact: ProcessTree.KernelStartTime
+    let tty: String?
+    let env: [String: String]
+    let provenance: RouteProvenance
+}
+
 struct AgentSession: Identifiable, Equatable {
     enum OvertakenEvent {
         case ignored, orderingOnly, applied
@@ -211,6 +228,7 @@ struct AgentSession: Identifiable, Equatable {
     /// and a hook from the shared daemon does not overwrite them.
     var tuiBound = false
     var env: [String: String] = [:]
+    var routeEvidence: TerminalRouteEvidence?
     /// Outstanding requests take priority, then the main thread and running subagents.
     var phase: Phase = .idle
     /// What the main thread's own events say, before subagents are taken into account.

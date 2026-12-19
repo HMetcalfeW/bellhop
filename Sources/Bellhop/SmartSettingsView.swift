@@ -225,6 +225,7 @@ struct SmartModelPage: View {
                     SettingsGroupFooter(text: SmartCopy.modelFooter(state))
                 }
             }
+            .scrollRegionViewport(.subMode)
         }
     }
 

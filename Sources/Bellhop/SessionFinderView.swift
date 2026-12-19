@@ -50,7 +50,7 @@ struct SessionFinderView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 6)
             } else {
-                IslandList(ui: ui, height: nil, firstMatch: results.first?.target) {
+                IslandList(ui: ui, height: nil, firstMatch: results.first?.target, scrollRegion: .subMode) {
                     VStack(spacing: 0) {
                         ForEach(results) { result in
                             row(result, hot: selection == result.target).id(result.target)

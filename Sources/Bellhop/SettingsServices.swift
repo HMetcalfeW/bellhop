@@ -75,9 +75,10 @@ enum SettingsServices {
 
     /// The native region a mouse-down at `p` is handed to, or nil when the click is routed by hand.
     /// Never while settings are closed: the session list has no native views.
-    static func passThrough(settingsOpen: Bool, at p: CGPoint, regions: [NativeRegion]) -> NativeRegion.Kind? {
+    static func passThrough(settingsOpen: Bool, at p: CGPoint, regions: [NativeRegion],
+                            scrollRegions: [ScrollRegion: CGRect] = [:]) -> NativeRegion.Kind? {
         guard settingsOpen else { return nil }
-        return NativeRegion.hit(p, in: regions)?.kind
+        return NativeRegion.hit(p, in: regions, scrollRegions: scrollRegions)?.kind
     }
 
     /// Whether a key-down goes to the focused field. Esc never does: it closes the island.
