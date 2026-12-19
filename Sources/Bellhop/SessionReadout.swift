@@ -122,10 +122,10 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     private static func action(for session: AgentSession) -> Action? {
-        // Tool activity has no timestamp of its own. A child observed at the latest event can
-        // supply its own last known tool, while a retained parent tool need not be that recent.
+        // Tools carry no timestamps, so a child observed at the latest update could still have
+        // been followed by a parent tool at the same time.
         let latestChildren = session.subagents.filter { $0.holds && $0.lastSeenAt == session.updatedAt }
-        if latestChildren.count == 1, let child = latestChildren.first, let tool = child.tool {
+        if session.tool == nil, latestChildren.count == 1, let child = latestChildren.first, let tool = child.tool {
             return action(for: tool, source: .subagent(name: safeLine(child.type)))
         }
         if let summary = session.subagentActivity {

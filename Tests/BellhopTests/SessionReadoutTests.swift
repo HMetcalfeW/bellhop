@@ -127,7 +127,7 @@ import Testing
         #expect(future.recentEvents.isEmpty)
     }
 
-    @Test func childReadSupersedesRetainedParentToolAndContinuesAfterParentStop() throws {
+    @Test func childReadIsAttributedWhenNoParentToolCompetes() throws {
         var s = session()
         run(&s, [
             ("UserPromptSubmit", ["prompt": "Review the setup"]),
@@ -140,8 +140,12 @@ import Testing
         s.apply("PreToolUse", ["agent_id": "worker", "tool_name": "Read",
                                "tool_input": ["file_path": "/work/Setup.swift"]], at: at(4))
         #expect(s.tool?.summary == "Parent.swift")
-        #expect(try read(s).lastAction == .init(verb: "Requested read", object: "Setup.swift",
-                                                source: .subagent(name: "Explore")))
+        #expect(try read(s).lastAction == nil)
+
+        s.apply("PreToolUse", ["tool_name": "Write", "tool_input": ["file_path": "/work/Draft.md"]], at: at(4))
+        #expect(s.tool?.summary == "Draft.md")
+        #expect(s.subagents.first?.tool?.summary == "Setup.swift")
+        #expect(try read(s).lastAction == nil)
 
         s.apply("PreToolUse", ["tool_name": "Write", "tool_input": ["file_path": "/work/Notes.md"]], at: at(5))
         #expect(try read(s).lastAction == .init(verb: "Requested write", object: "Notes.md", source: .main))
