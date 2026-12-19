@@ -26,8 +26,15 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     struct Action: Equatable {
+        enum Source: Equatable {
+            case main
+            case subagent(name: String?)
+            case session
+        }
+
         let verb: String
         let object: String?
+        let source: Source
     }
 
     enum Freshness: Equatable {
@@ -58,7 +65,7 @@ struct SessionReadout: Identifiable, Equatable {
     let model: String?
     let branch: String?
     let state: State
-    /// The last known main-thread tool call. A matching completion need not clear `AgentSession.tool`.
+    /// The last known tool observation or a session-level work summary.
     let lastAction: Action?
     /// Age of the latest session observation, which can be newer than `lastAction`.
     let freshness: Freshness
@@ -80,7 +87,7 @@ struct SessionReadout: Identifiable, Equatable {
                 id: session.id, task: titles[session.id], project: safeLine(folder),
                 agent: session.agent.isEmpty ? nil : safeLine(session.harnessLabel), model: safeLine(session.modelLabel),
                 branch: safeLine(session.checkout?.head.label ?? session.branch), state: state,
-                lastAction: state == .working ? session.tool.flatMap(action(for:)) : nil,
+                lastAction: state == .working ? action(for: session) : nil,
                 freshness: freshness, recentEvents: recentEvents(for: session, now: now)
             )
         }
@@ -114,18 +121,32 @@ struct SessionReadout: Identifiable, Equatable {
         }
     }
 
-    private static func action(for tool: ToolActivity) -> Action? {
+    private static func action(for session: AgentSession) -> Action? {
+        // Tool activity has no timestamp of its own. A child observed at the latest event can
+        // supply its own last known tool, while a retained parent tool need not be that recent.
+        let latestChildren = session.subagents.filter { $0.holds && $0.lastSeenAt == session.updatedAt }
+        if latestChildren.count == 1, let child = latestChildren.first, let tool = child.tool {
+            return action(for: tool, source: .subagent(name: safeLine(child.type)))
+        }
+        if let summary = session.subagentActivity {
+            return Action(verb: summary, object: nil, source: .session)
+        }
+        guard latestChildren.isEmpty, let tool = session.tool else { return nil }
+        return action(for: tool, source: .main)
+    }
+
+    private static func action(for tool: ToolActivity, source: Action.Source) -> Action? {
         // Only file tools are known to have a basename as their summary. Other summaries can be
         // shortened commands, search text or tool input, and do not describe the tool's outcome.
         switch tool.name {
-        case "Read": return Action(verb: "Requested read", object: safeLine(tool.summary))
+        case "Read": return Action(verb: "Requested read", object: safeLine(tool.summary), source: source)
         case "Edit", "MultiEdit", "NotebookEdit":
-            return Action(verb: "Requested edit", object: safeLine(tool.summary))
-        case "Write": return Action(verb: "Requested write", object: safeLine(tool.summary))
-        case "Bash": return Action(verb: "Called shell", object: nil)
+            return Action(verb: "Requested edit", object: safeLine(tool.summary), source: source)
+        case "Write": return Action(verb: "Requested write", object: safeLine(tool.summary), source: source)
+        case "Bash": return Action(verb: "Called shell", object: nil, source: source)
         default:
             guard let name = safeLine(AgentSession.toolLabel(tool.name)) else { return nil }
-            return Action(verb: "Called tool", object: name)
+            return Action(verb: "Called tool", object: name, source: source)
         }
     }
 

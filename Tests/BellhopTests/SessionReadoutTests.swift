@@ -29,7 +29,7 @@ import Testing
         #expect(row.model == "gpt-6.2-sol")
         #expect(row.branch == "main")
         #expect(row.state == .working)
-        #expect(row.lastAction == .init(verb: "Requested read", object: "Menu.swift"))
+        #expect(row.lastAction == .init(verb: "Requested read", object: "Menu.swift", source: .main))
         #expect(row.freshness == .fresh(age: 6))
         #expect(row.recentEvents == [.init(kind: .promptSubmitted, at: at(2))])
     }
@@ -112,7 +112,7 @@ import Testing
             ("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test\nprintf done"]]),
         ])
         let edge = SessionReadout.staleAfter + 2
-        #expect(try read(s, now: at(edge - 1)).lastAction == .init(verb: "Called shell", object: nil))
+        #expect(try read(s, now: at(edge - 1)).lastAction == .init(verb: "Called shell", object: nil, source: .main))
 
         let stale = try read(s, now: at(edge))
         #expect(stale.freshness == .stale(age: SessionReadout.staleAfter))
@@ -125,6 +125,46 @@ import Testing
         #expect(future.state == .unknown)
         #expect(future.lastAction == nil)
         #expect(future.recentEvents.isEmpty)
+    }
+
+    @Test func childReadSupersedesRetainedParentToolAndContinuesAfterParentStop() throws {
+        var s = session()
+        run(&s, [
+            ("UserPromptSubmit", ["prompt": "Review the setup"]),
+            ("PreToolUse", ["tool_name": "Edit", "tool_input": ["file_path": "/work/Parent.swift"]]),
+            ("SubagentStart", ["agent_id": "worker", "agent_type": "Explore"]),
+        ])
+        #expect(s.tool?.summary == "Parent.swift")
+        #expect(try read(s).lastAction == nil)
+
+        s.apply("PreToolUse", ["agent_id": "worker", "tool_name": "Read",
+                               "tool_input": ["file_path": "/work/Setup.swift"]], at: at(4))
+        #expect(s.tool?.summary == "Parent.swift")
+        #expect(try read(s).lastAction == .init(verb: "Requested read", object: "Setup.swift",
+                                                source: .subagent(name: "Explore")))
+
+        s.apply("PreToolUse", ["tool_name": "Write", "tool_input": ["file_path": "/work/Notes.md"]], at: at(5))
+        #expect(try read(s).lastAction == .init(verb: "Requested write", object: "Notes.md", source: .main))
+
+        s.apply("Stop", [:], at: at(6))
+        #expect(s.tool == nil)
+        #expect(try read(s).lastAction == .init(verb: "1 agent working", object: nil, source: .session))
+
+        s.apply("PreToolUse", ["agent_id": "worker", "tool_name": "Read",
+                               "tool_input": ["file_path": "/work/Menu.swift"]], at: at(7))
+        let working = try read(s)
+        #expect(working.state == .working)
+        #expect(working.lastAction == .init(verb: "Requested read", object: "Menu.swift",
+                                             source: .subagent(name: "Explore")))
+
+        let stale = try read(s, now: at(7 + SessionReadout.staleAfter))
+        #expect(stale.state == .unknown)
+        #expect(stale.lastAction == nil)
+
+        s.apply("SubagentStop", ["agent_id": "worker"], at: at(8))
+        let finished = try read(s)
+        #expect(finished.state == .yourTurn)
+        #expect(finished.lastAction == nil)
     }
 
     @Test func childQuestionStaysPendingWithItsSourceAndAnEventAge() throws {
@@ -196,7 +236,7 @@ import Testing
         ])
         let row = try read(s)
         #expect(row.task == "Check menu layout")
-        #expect(row.lastAction == .init(verb: "Called tool", object: "Grep"))
+        #expect(row.lastAction == .init(verb: "Called tool", object: "Grep", source: .main))
 
         s.apply("Notification", ["notification_type": "elicitation_dialog", "message": "Use password=example-only-value?"], at: at(3))
         #expect(try read(s).state == .request(.init(kind: .input, source: .main, preview: nil)))
