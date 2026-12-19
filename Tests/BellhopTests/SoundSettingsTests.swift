@@ -323,13 +323,15 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(!FileManager.default.fileExists(atPath: copiedAudio.path))
     }
 
-    @Test func aCompletedUnlinkSurvivesFailureToSaveTheFinalSettings() throws {
+    @Test(arguments: [true, false])
+    func recoveryFinalizesThePendingDeletionOnReload(removed: Bool) throws {
         let file = soundTempDir().appendingPathComponent("sound-settings.json")
         let clip = sampleClip("A")
         var refuseWrite = false
         let store = SoundSettingsStore(file: file, legacySound: { nil }, removeSavedCopy: { url in
-            try FileManager.default.removeItem(at: url)
             refuseWrite = true
+            guard removed else { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.removeItem(at: url)
         }, writeSettings: { data, file in
             if refuseWrite { throw CocoaError(.fileWriteNoPermission) }
             try data.write(to: file, options: .atomic)
@@ -342,13 +344,26 @@ private func unreadable(in dir: URL) -> [URL] {
             $0.set(.builtin("system/Glass"), bucket: "claude", moment: .attention)
         }
 
-        try store.deleteClip(#require(store.settings.clipDeletion(clip.id)))
+        let deletion = try #require(store.settings.clipDeletion(clip.id))
+        if removed {
+            try store.deleteClip(deletion)
+        } else {
+            #expect(throws: SavedClipDeletionError.restoreFailed) { try store.deleteClip(deletion) }
+        }
 
         let reloaded = SoundSettingsStore(file: file, legacySound: { nil }).settings
         #expect(reloaded == store.settings)
-        #expect(reloaded.clips.isEmpty)
-        #expect(reloaded.choices == ["claude": ["attention": .builtin("system/Glass")]])
-        #expect(!FileManager.default.fileExists(atPath: copy.path))
+        #expect(reloaded.clips == (removed ? [] : [clip]))
+        #expect(reloaded.choices["codex"]?["finished"] == (removed ? nil : .clip(clip.id)))
+        #expect(reloaded.choices["claude"]?["attention"] == .builtin("system/Glass"))
+        #expect(FileManager.default.fileExists(atPath: copy.path) == !removed)
+
+        if removed {
+            try Data("restored copy".utf8).write(to: copy)
+        } else {
+            try FileManager.default.removeItem(at: copy)
+        }
+        #expect(SoundSettingsStore(file: file, legacySound: { nil }).settings == reloaded)
     }
 
     @Test(arguments: ["../outside.m4a", "subfolder", "duplicate.m4a"])

@@ -394,7 +394,7 @@ private final class Rig {
         #expect(rig.model.row(for: SoundSlot(bucket: "claude", moment: .finished)).detail == "Apple Music preview")
     }
 
-    @Test func resettingAnAlertKeepsTheClipAndItsOtherAssignments() throws {
+    @Test func resettingAnAlertKeepsTheClipAndAnotherStoresEdits() throws {
         let rig = Rig()
         let file = try rig.addClip("c1")
         rig.store.update {
@@ -403,10 +403,19 @@ private final class Rig {
         }
         rig.openSavedClips()
         #expect(rig.model.keyRows.contains(.resetSlot(codexFinished)))
+        let settingsFile = rig.dir.appendingPathComponent("sound-settings.json")
+        let otherStore = SoundSettingsStore(file: settingsFile, legacySound: { nil })
+        otherStore.update {
+            $0.volume = 0.7
+            $0.set(.builtin("system/Glass"), bucket: "other", moment: .error)
+        }
         rig.model.perform(.resetSlot(codexFinished))
-        #expect(rig.store.settings.choices["codex"] == nil)
-        #expect(rig.store.settings.choices["claude"]?["attention"] == .clip("c1"))
-        #expect(rig.store.settings.clips.map(\.id) == ["c1"])
+        let reloaded = SoundSettingsStore(file: settingsFile, legacySound: { nil }).settings
+        #expect(reloaded == rig.store.settings)
+        #expect(reloaded.volume == 0.7)
+        #expect(reloaded.choices == ["claude": ["attention": .clip("c1")],
+                                     "other": ["error": .builtin("system/Glass")]])
+        #expect(reloaded.clips.map(\.id) == ["c1"])
         #expect(FileManager.default.fileExists(atPath: file.path))
         #expect(!rig.model.keyRows.contains(.resetSlot(codexFinished)))
     }
@@ -538,6 +547,48 @@ private final class Rig {
         #expect(after.volume == 0.75)
         #expect(after.choices == ["other": ["error": .builtin("system/Glass")]])
         #expect(!FileManager.default.fileExists(atPath: copy.path))
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func anotherStoresEditDuringRemovalSurvivesFinalization(removed: Bool, addAssignment: Bool) throws {
+        var editDuringRemoval: () -> Void = {}
+        let rig = Rig(removeSavedCopy: { url in
+            editDuringRemoval()
+            guard removed else { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.removeItem(at: url)
+        })
+        let copy = try rig.addClip("c1")
+        rig.store.update { $0.set(.clip("c1"), bucket: "codex", moment: .finished) }
+        let settingsFile = rig.dir.appendingPathComponent("sound-settings.json")
+        let otherStore = SoundSettingsStore(file: settingsFile, legacySound: { nil })
+        editDuringRemoval = {
+            otherStore.update {
+                $0.volume = 0.8
+                $0.set(.builtin("system/Glass"), bucket: "other", moment: .error)
+                if addAssignment { $0.set(.clip("c1"), bucket: "claude", moment: .attention) }
+            }
+        }
+
+        rig.openSavedClips()
+        rig.model.perform(.deleteClip("c1"))
+        rig.model.perform(.confirmClipDeletion("c1"))
+
+        let reloaded = SoundSettingsStore(file: settingsFile, legacySound: { nil }).settings
+        #expect(reloaded == rig.store.settings)
+        #expect(reloaded.volume == 0.8)
+        #expect(reloaded.choices["other"]?["error"] == .builtin("system/Glass"))
+        #expect(FileManager.default.fileExists(atPath: copy.path) == !removed)
+        if removed && !addAssignment {
+            #expect(rig.model.clipDeletion == nil)
+            #expect(reloaded.clips.isEmpty)
+            #expect(reloaded.choices["codex"] == nil)
+        } else {
+            let assignments = addAssignment ? [claudeAttention, codexFinished] : [codexFinished]
+            #expect(rig.model.clipDeletion?.assignments == assignments)
+            #expect(rig.model.clipDeletionFailure == (addAssignment ? .settingsChanged : .removeFailed))
+            #expect(rig.model.keyFocus == .cancelClipDeletion)
+            #expect(reloaded == otherStore.settings)
+        }
     }
 
     @Test(arguments: [true, false])

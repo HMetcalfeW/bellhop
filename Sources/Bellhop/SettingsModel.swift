@@ -476,8 +476,12 @@ final class SettingsModel {
             player.preview(audible(slot), as: slot.moment)
         case .resetSlot(let slot):
             guard route == .picker(slot) else { return }
-            store.update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
-            player.preview(audible(slot), as: slot.moment)
+            do {
+                try store.resetSlot(slot)
+                player.preview(audible(slot), as: slot.moment)
+            } catch {
+                notice = SettingsStatus(text: "Couldn’t read the saved sound settings. Try again.", isError: true)
+            }
         case .tab(let t):
             guard case .picker = route, t != tab else { return }
             tab = t

@@ -278,8 +278,9 @@ final class SoundSettingsStore {
             return
         }
         if let data = try? Data(contentsOf: file), let loaded = Self.load(data, from: file) {
-            settings = loaded
+            settings = loaded.settings
             diskRevision = data
+            if loaded.recovered, (try? Data(contentsOf: file)) == data { write() }
             return
         }
         Self.setAside(file)
@@ -307,8 +308,13 @@ final class SoundSettingsStore {
         write()
     }
 
+    func resetSlot(_ slot: SoundSlot) throws {
+        try refreshFromDisk()
+        update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
+    }
+
     func deleteClip(_ deletion: SavedClipDeletion) throws {
-        try refreshBeforeDeletion()
+        if try refreshFromDisk() { throw SavedClipDeletionError.changed }
         let clip = deletion.clip
         guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
         let name = clip.file
@@ -322,7 +328,7 @@ final class SoundSettingsStore {
         next.removeClip(clip.id)
         next.version = SoundSettings.currentVersion
         let copy = clipsDir.appendingPathComponent(name, isDirectory: false)
-        let needsRemoval = !Self.savedCopyIsMissing(copy)
+        let needsRemoval = Self.savedCopyIsMissing(copy) != true
         // Keep the previous assignments in the same atomic write as the pending deletion. A
         // fresh store can finish it if the copy is gone or keep the assignments if unlink failed.
         var staged = needsRemoval ? previous : next
@@ -340,25 +346,41 @@ final class SoundSettingsStore {
         do {
             try removeSavedCopy(copy)
         } catch {
-            do {
-                try persist(previous)
-            } catch {
-                NSLog("Bellhop: could not restore sound settings after a failed deletion: \(error)")
-                throw SavedClipDeletionError.restoreFailed
-            }
+            try rollBackClipDeletion(deletion)
             throw SavedClipDeletionError.removeFailed
+        }
+        if try refreshFromDisk() {
+            guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
+            next = settings
+            next.removeClip(clip.id)
+            next.version = SoundSettings.currentVersion
         }
         settings = next
         write()
     }
 
-    private func refreshBeforeDeletion() throws {
+    private func rollBackClipDeletion(_ deletion: SavedClipDeletion) throws {
+        let refreshed: Bool
+        do {
+            refreshed = try refreshFromDisk()
+            if !refreshed { try persist(settings) }
+        } catch {
+            NSLog("Bellhop: could not restore sound settings after a failed deletion: \(error)")
+            throw SavedClipDeletionError.restoreFailed
+        }
+        if refreshed, settings.clipDeletion(deletion.clip.id) != deletion {
+            throw SavedClipDeletionError.changed
+        }
+    }
+
+    @discardableResult
+    private func refreshFromDisk() throws -> Bool {
         guard let data = try? Data(contentsOf: file) else { throw SavedClipDeletionError.saveFailed }
-        guard data != diskRevision else { return }
+        guard data != diskRevision else { return false }
         guard let loaded = Self.load(data, from: file) else { throw SavedClipDeletionError.saveFailed }
-        settings = loaded
+        settings = loaded.settings
         diskRevision = data
-        throw SavedClipDeletionError.changed
+        return true
     }
 
     private static func clipsDirectory(beside file: URL) -> URL {
@@ -369,12 +391,14 @@ final class SoundSettingsStore {
         open(copy.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     }
 
-    private static func savedCopyIsMissing(_ url: URL) -> Bool {
+    /// Nil when the copy cannot be checked, so recovery leaves the pending record in place.
+    private static func savedCopyIsMissing(_ url: URL) -> Bool? {
         let dir = openClipsDirectory(for: url)
-        if dir < 0 { return errno == ENOENT }
+        if dir < 0 { return errno == ENOENT ? true : nil }
         defer { close(dir) }
         var entry = stat()
-        return fstatat(dir, url.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
+        if fstatat(dir, url.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0 { return false }
+        return errno == ENOENT ? true : nil
     }
 
     private static func unlinkSavedCopy(_ url: URL) throws {
@@ -394,18 +418,21 @@ final class SoundSettingsStore {
     // MARK: Disk
 
     /// Nil when the file cannot be used: empty, garbage, or written by a newer Bellhop.
-    private static func load(_ data: Data, from file: URL) -> SoundSettings? {
+    private static func load(_ data: Data, from file: URL) -> (settings: SoundSettings, recovered: Bool)? {
         guard var loaded = try? JSONDecoder().decode(SoundSettings.self, from: data),
               loaded.version <= SoundSettings.currentVersion
         else { return nil }
-        if let id = loaded.pendingClipDeletionID, let clip = loaded.clipDeletion(id)?.clip,
-           ClipMeta.isPlainFileName(clip.file),
-           savedCopyIsMissing(clipsDirectory(beside: file).appendingPathComponent(clip.file, isDirectory: false)) {
+        let pending = loaded.pendingClipDeletionID
+        loaded.pendingClipDeletionID = nil
+        guard let id = pending else { return (loaded, false) }
+        guard let clip = loaded.clipDeletion(id)?.clip, ClipMeta.isPlainFileName(clip.file) else { return (loaded, true) }
+        let copy = clipsDirectory(beside: file).appendingPathComponent(clip.file, isDirectory: false)
+        guard let missing = savedCopyIsMissing(copy) else { return (loaded, false) }
+        if missing {
             loaded.removeClip(id)
             loaded.version = SoundSettings.currentVersion
         }
-        loaded.pendingClipDeletionID = nil
-        return loaded
+        return (loaded, true)
     }
 
     /// Renames an unusable file out of the way so nothing the user wrote is lost.
