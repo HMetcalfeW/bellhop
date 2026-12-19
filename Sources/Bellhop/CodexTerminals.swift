@@ -27,14 +27,35 @@ enum CodexTerminals {
         /// False when the process is in the table but its argv could not be read, so it cannot
         /// be matched to a thread. It still exists, and a pinned TUI that is one never counts as gone.
         var describable = true
+        /// Exact kernel `p_starttime` (`tv_sec`, `tv_usec`); derived from `started` in date-only fixtures.
+        var startedExact: ProcessTree.KernelStartTime? = nil
 
-        var identity: Identity { Identity(pid: pid, started: started) }
+        var exactStartTime: ProcessTree.KernelStartTime {
+            startedExact ?? ProcessTree.KernelStartTime(approximating: started)
+        }
+
+        var identity: Identity { Identity(pid: pid, startedExact: exactStartTime) }
     }
 
-    /// One exact process: a pid alone is reused, so the start time is part of it.
-    struct Identity: Hashable {
+    /// One exact process: a pid alone is reused, so the exact microsecond kernel start time is part of it.
+    struct Identity: Hashable, Sendable {
         var pid: Int32
-        var started: Date
+        var startedExact: ProcessTree.KernelStartTime
+
+        var started: Date {
+            get { startedExact.date }
+            set { startedExact = ProcessTree.KernelStartTime(approximating: newValue) }
+        }
+
+        init(pid: Int32, startedExact: ProcessTree.KernelStartTime) {
+            self.pid = pid
+            self.startedExact = startedExact
+        }
+
+        init(pid: Int32, started: Date) {
+            self.pid = pid
+            self.startedExact = ProcessTree.KernelStartTime(approximating: started)
+        }
     }
 
     /// Where a session's TUI runs.
@@ -45,6 +66,8 @@ enum CodexTerminals {
         var bundle: String?
         /// The TUI's own environment, only the keys the jump needs (tmux, wezterm, kitty).
         var env: [String: String] = [:]
+        /// Exact process identity of the matched TUI when resolved from a process record.
+        var identity: Identity? = nil
     }
 
     /// Everything terminal matching reads from the machine, so tests can feed fixtures.
@@ -213,7 +236,9 @@ enum CodexTerminals {
         let env = sources.environment(tui.pid) ?? [:]
         let ancestors = ProcessTree.ancestors(of: tui.pid, parents: sources.parents())
         let bundle = ancestors.lazy.compactMap { sources.appBundle($0) }.first ?? env["__CFBundleIdentifier"]
-        return Terminal(pid: tui.pid, tty: tui.tty, bundle: bundle, env: env.filter { envKeys.contains($0.key) })
+        return Terminal(pid: tui.pid, tty: tui.tty, bundle: bundle,
+                        env: env.filter { envKeys.contains($0.key) },
+                        identity: tui.identity)
     }
 
     /// A thread whose TUI is being looked for.
@@ -522,19 +547,21 @@ enum CodexTerminals {
         let table = ProcessTree.kernelProcesses()
         guard !table.isEmpty else { return nil }
         return table.compactMap { info in
-            guard ProcessTree.name(of: info) == "codex" else { return nil }
+            guard ProcessTree.name(of: info) == "codex",
+                  let startedExact = ProcessTree.kernelStartTime(of: info) else { return nil }
             let pid = info.kp_proc.p_pid
-            let start = info.kp_proc.p_starttime
-            let started = Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
+            let started = startedExact.date
             // A process with a terminal whose argv cannot be read keeps its terminal, so a stop can tell it
             // from the shared host that has none: it might be the real holder of a thread.
             let tty = ttyName(info)
             guard let tty, let argv = ProcessTree.arguments(of: pid) else {
-                return Proc(pid: pid, tty: tty ?? "", started: started, argv: [], cwd: "", describable: false)
+                return Proc(pid: pid, tty: tty ?? "", started: started, argv: [], cwd: "", describable: false,
+                            startedExact: startedExact)
             }
             let files = ProcessTree.checkedOpenFilePaths(of: pid)
             return Proc(pid: pid, tty: tty, started: started, argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
-                        openFiles: files ?? ProcessTree.openFilePaths(of: pid), openFilesReadable: files != nil)
+                        openFiles: files ?? ProcessTree.openFilePaths(of: pid), openFilesReadable: files != nil,
+                        startedExact: startedExact)
         }
     }
 

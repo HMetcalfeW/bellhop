@@ -57,7 +57,13 @@ final class IslandUI {
     var hovered: IslandTarget?
     /// The controller currently accepts plain digit jumps in the live list.
     var showsJumpHints = false
-    var peekID: String?
+    var peekSubject: PeekSubject?
+    var peekID: String? {
+        get { peekSubject?.sessionID }
+        set { peekSubject = newValue.map(PeekSubject.session) }
+    }
+    /// External signals whose inline detail is currently expanded.
+    var expandedExternalDetails: Set<ExternalNoticeKey> = []
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
     /// When the alert that opened the current peek series began; `PeekPolicy` counts alerts from it.
@@ -104,13 +110,46 @@ final class IslandUI {
     }
     /// Rows or controls moved or changed. The controller re-reads the pointer so the highlight follows.
     @ObservationIgnored var onTargetsChanged: (() -> Void)?
-    @ObservationIgnored var listRegion: CGRect?
+    @ObservationIgnored var scrollRegions: [ScrollRegion: CGRect] = [:]
+    @ObservationIgnored var listRegion: CGRect? {
+        get {
+            if settingsOpen || finderOpen {
+                return scrollRegions[.subMode] ?? scrollRegions[.sessions]
+            }
+            return scrollRegions[.sessions] ?? scrollRegions[.subMode]
+        }
+        set {
+            if let rect = newValue {
+                scrollRegions[.sessions] = rect
+                scrollRegions[.subMode] = rect
+            } else {
+                scrollRegions.removeValue(forKey: .sessions)
+                scrollRegions.removeValue(forKey: .subMode)
+            }
+        }
+    }
     /// Frames of the text field and drag strips, whose mouse-downs go to AppKit.
     @ObservationIgnored var nativeRegions: [NativeRegion] = []
     @ObservationIgnored var onFrame: ((CGSize, IslandMode) -> Void)?
     /// Where VoiceOver's cursor went on the card: whether it is on the card now, and whether the
     /// user moved it there (not Bellhop's own move).
     @ObservationIgnored var onApprovalVoiceOver: ((_ onCard: Bool, _ byUser: Bool) -> Void)?
+
+    func isExternalDetailExpanded(source: String, id: String) -> Bool {
+        expandedExternalDetails.contains(ExternalNoticeKey(source: source, id: id))
+    }
+
+    func toggleExternalNoticeDetail(source: String, id: String) {
+        let key = ExternalNoticeKey(source: source, id: id)
+        if !expandedExternalDetails.remove(key).isNil {
+            return
+        }
+        expandedExternalDetails.insert(key)
+    }
+}
+
+private extension Optional {
+    var isNil: Bool { self == nil }
 }
 
 private struct SnapshotKey: EnvironmentKey { static let defaultValue = false }
@@ -209,14 +248,27 @@ enum Metrics {
     static let shadowSide: CGFloat = 40
     static let shadowBelow: CGFloat = 56
 
-    static func mode(_ ui: IslandUI, _ sessions: [AgentSession]) -> IslandMode {
-        effectiveMode(ui.mode, peekID: ui.peekID, sessions)
+    static func mode(_ ui: IslandUI, _ sessions: [AgentSession],
+                     externalNotices: [StoredExternalNotice] = []) -> IslandMode {
+        effectiveMode(ui.mode, peekSubject: ui.peekSubject, sessions, externalNotices: externalNotices)
     }
 
     /// The mode that will actually be on screen if `mode` is set: a peek whose session is gone is collapsed.
     static func effectiveMode(_ mode: IslandMode, peekID: String?, _ sessions: [AgentSession]) -> IslandMode {
-        if mode == .peek, !sessions.contains(where: { $0.id == peekID }) { return .collapsed }
-        return mode
+        effectiveMode(mode, peekSubject: peekID.map(PeekSubject.session), sessions)
+    }
+
+    static func effectiveMode(_ mode: IslandMode, peekSubject: PeekSubject?, _ sessions: [AgentSession],
+                              externalNotices: [StoredExternalNotice] = []) -> IslandMode {
+        guard mode == .peek else { return mode }
+        switch peekSubject {
+        case .session(let id):
+            return sessions.contains(where: { $0.id == id }) ? .peek : .collapsed
+        case .external(let key):
+            return externalNotices.contains(where: { $0.source == key.source && $0.id == key.id }) ? .peek : .collapsed
+        case nil:
+            return .collapsed
+        }
     }
 
     static func ear(_ m: IslandMode) -> CGFloat { m == .collapsed ? Motion.earCollapsed : Motion.earOpen }
@@ -420,6 +472,7 @@ struct NotchShape: Shape {
 struct IslandView: View {
     let store: SessionStore
     let history: HistoryStore
+    var externalStore: ExternalNoticeStore? = nil
     let ui: IslandUI
     var referenceDate: Date?
     @Environment(\.bellhopSnapshot) private var snapshot
@@ -438,8 +491,10 @@ struct IslandView: View {
 
     private func island(now: Date) -> some View {
         let sessions = store.ordered
+        MainActor.assumeIsolated { _ = externalStore?.notices }
+        let externalNotices = externalStore?.activeNoticesSnapshot() ?? []
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        let mode = Metrics.mode(ui, sessions)
+        let mode = Metrics.mode(ui, sessions, externalNotices: externalNotices)
         let size = Metrics.bodySize(mode, ui, sessions, hist, now: now)
         let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now)
         let ear = Metrics.ear(mode)
@@ -471,7 +526,7 @@ struct IslandView: View {
             .environment(\.bellhopAnimate, animate)
             .background { if !snapshot { OcclusionReader(ui: ui) } }
             .onPreferenceChange(TargetFramesKey.self) { ui.targets = $0 }
-            .onPreferenceChange(ListRegionKey.self) { ui.listRegion = $0 }
+            .onPreferenceChange(ScrollRegionsKey.self) { ui.scrollRegions = $0 }
             .onPreferenceChange(NativeRegionsKey.self) { ui.nativeRegions = $0 }
             .onChange(of: IslandReport(size: frame, mode: mode), initial: true) {
                 ui.onFrame?(frame, mode)
@@ -489,6 +544,10 @@ struct IslandView: View {
         case .peek:
             if let s = sessions.first(where: { $0.id == ui.peekID }) {
                 PeekView(session: s, sessions: sessions, ui: ui)
+                    .transition(.reveal)
+            } else if case .external = ui.peekSubject {
+                Color.clear
+                    .islandTarget(.open)
                     .transition(.reveal)
             }
         case .expanded:
@@ -950,6 +1009,7 @@ struct IslandList<Content: View>: View {
     let ui: IslandUI
     let height: CGFloat?
     var firstMatch: IslandTarget?
+    var scrollRegion: ScrollRegion = .sessions
     @ViewBuilder let content: () -> Content
     @Environment(\.bellhopSnapshot) private var snapshot
 
@@ -971,11 +1031,7 @@ struct IslandList<Content: View>: View {
             }
         }
         .frame(height: height)
-        .background(
-            GeometryReader { g in
-                Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
-            }
-        )
+        .scrollRegionViewport(scrollRegion)
     }
 }
 

@@ -298,8 +298,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             clock: clock, socketPath: DecisionServer.socketPath, audit: { audit.log($0) })
         self.approval = approval
 
-        let island = IslandController(store: store, history: history, taskUsage: usage,
-                                      phoneNotifications: phoneNotifications)
+        let island = IslandController(store: store, history: history, externalStore: externalStore,
+                                      taskUsage: usage, phoneNotifications: phoneNotifications)
+        island.externalPeekViewReady = false
         island.harnessStore = .live()
         approval.attach(to: island)
         island.smartText = smartText

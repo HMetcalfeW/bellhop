@@ -32,6 +32,12 @@ enum JumpLog {
         case .automationSettings?: "automationSettings"
         case .dismissJumpRecovery?: "dismissJumpRecovery"
         case .notice?: "notice"
+        case .externalNotice(let action)?:
+            switch action {
+            case .open(let source, _): "externalNotice(open,\(source))"
+            case .toggleDetail(let source, _): "externalNotice(toggleDetail,\(source))"
+            case .dismiss(let source, _): "externalNotice(dismiss,\(source))"
+            }
         case .approval?: "approval"
         case .approvalCard?: "approvalCard"
         }
@@ -215,6 +221,7 @@ struct JumpIO {
 enum JumpIssue: Equatable {
     case automationDenied
     case tabUnavailable
+    case tabVerificationTimedOut
     case paneUnavailable
     case threadUnavailable
     case appUnavailable
@@ -231,6 +238,7 @@ enum JumpIssue: Equatable {
         switch self {
         case .automationDenied: "Allow Bellhop to control your terminal in Automation settings."
         case .tabUnavailable: "Bellhop couldn’t select this session’s terminal tab."
+        case .tabVerificationTimedOut: "Bellhop activated your terminal, but couldn’t confirm the selected tab."
         case .paneUnavailable: "Bellhop couldn’t select this session’s terminal pane."
         case .threadUnavailable: "Bellhop couldn’t open this Codex thread in VS Code."
         case .appUnavailable: "Bellhop couldn’t open an app for this session."
@@ -244,6 +252,33 @@ enum JumpIssue: Equatable {
         case .unsafePath: "Bellhop won’t resume a session whose folder or codex path has a control character."
         }
     }
+}
+
+/// Outcome of a strict (`allowAppOnlyFallback: false`) jump attempt.
+enum StrictJumpResult: Equatable {
+    /// Exact tab, pane, or VS Code thread was verified and brought forward.
+    case activated
+    /// AppleScript may have activated the terminal app before verification timed out or osascript exited indeterminately.
+    case postActivationTimeout(JumpIssue)
+    /// Destination was unavailable before any foreground app activation occurred, and not invalidated.
+    case unavailable(JumpIssue)
+    /// Attempt was cancelled or invalidated before or during execution; zero side effects may follow.
+    case invalidated
+
+    var issue: JumpIssue? {
+        switch self {
+        case .activated, .invalidated: nil
+        case .postActivationTimeout(let issue), .unavailable(let issue): issue
+        }
+    }
+}
+
+/// Classification of a strict AppleScript TTY-selection run.
+enum StrictScriptOutcome: Equatable {
+    case verified
+    case postActivationTimeout
+    case automationDenied
+    case missing
 }
 
 /// How a resume reaches Terminal. There is no new-tab plan: that needs Accessibility.
@@ -301,8 +336,31 @@ enum Jumper {
 
     // MARK: Jump
 
-    static func jump(to s: AgentSession, hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(), io: JumpIO = .live,
-                     completion: @escaping (JumpIssue?) -> Void = { _ in }) {
+    static func jump(
+        to s: AgentSession,
+        hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(),
+        allowAppOnlyFallback: Bool = true,
+        isStillValid: @escaping () -> Bool = { true },
+        isDestinationValid: @escaping (
+            _ resolvedPID: Int32?,
+            _ resolvedStart: ProcessTree.KernelStartTime?,
+            _ codexTerminal: CodexTerminals.Terminal?
+        ) -> Bool = { _, _, _ in true },
+        io: JumpIO = .live,
+        completion: @escaping (JumpIssue?) -> Void = { _ in }
+    ) {
+        if !allowAppOnlyFallback {
+            jumpStrict(
+                to: s,
+                hints: hints,
+                isStillValid: isStillValid,
+                isDestinationValid: isDestinationValid,
+                io: io
+            ) { result in
+                completion(result.issue)
+            }
+            return
+        }
         guard s.agent == CodexHistory.agent, s.origin != .vscode else {
             jumpToApp(s, io: io, completion: completion)
             return
@@ -332,6 +390,192 @@ enum Jumper {
                 io.trace("jump session=\(s.id): no TUI found, using the session's own terminal")
                 jumpToApp(s, io: io, completion: completion)
             }
+        }
+    }
+
+    /// Strict external jump requiring exact destination proof, zero app-only fallback across all
+    /// terminal routes, and freshness re-verification right before every deferred side effect.
+    static func jumpStrict(
+        to s: AgentSession,
+        hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(),
+        isStillValid: @escaping () -> Bool = { true },
+        isDestinationValid: @escaping (
+            _ resolvedPID: Int32?,
+            _ resolvedStart: ProcessTree.KernelStartTime?,
+            _ codexTerminal: CodexTerminals.Terminal?
+        ) -> Bool = { _, _, _ in true },
+        io: JumpIO = .live,
+        completion: @escaping (StrictJumpResult) -> Void
+    ) {
+        let onceLock = NSLock()
+        var finished = false
+        let finishOnce: (StrictJumpResult) -> Void = { result in
+            let shouldFire: Bool = onceLock.withLock {
+                guard !finished else { return false }
+                finished = true
+                return true
+            }
+            if shouldFire { completion(result) }
+        }
+
+        guard io.cancellation?.isCancelled != true, isStillValid() else {
+            finishOnce(.invalidated)
+            return
+        }
+
+        if opensInVSCode(s) {
+            jumpToVSCodeStrict(s, isStillValid: isStillValid, isDestinationValid: isDestinationValid, io: io, completion: finishOnce)
+            return
+        }
+
+        if s.agent == CodexHistory.agent {
+            io.trace("jump session=\(s.id) agent=codex origin=\(s.origin): strict proof lookup")
+            io.lookUpCodexProof(s.id, hints: hints) { match in
+                guard io.cancellation?.isCancelled != true, isStillValid() else {
+                    finishOnce(.invalidated)
+                    return
+                }
+                switch match {
+                case .found(let found, let evidence):
+                    guard evidence == .exact else {
+                        io.trace("jump session=\(s.id): strict codex jump rejected non-exact match=\(evidence.rawValue)")
+                        finishOnce(.unavailable(.codexTabNotFound))
+                        return
+                    }
+                    guard found.pid > 0,
+                          let identity = found.identity,
+                          identity.pid == found.pid else {
+                        io.trace("jump session=\(s.id): strict codex jump rejected missing exact identity")
+                        finishOnce(.unavailable(.codexTabNotFound))
+                        return
+                    }
+                    let exactStart = identity.startedExact
+                    guard isDestinationValid(found.pid, exactStart, found) else {
+                        io.trace("jump session=\(s.id): strict codex jump rejected destination validation")
+                        finishOnce(.unavailable(.codexTabNotFound))
+                        return
+                    }
+                    io.trace("jump session=\(s.id): strict route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none") match=exact")
+                    let target = terminalSession(for: s.id, cwd: s.cwd, found: found)
+                    let canProceed = {
+                        io.cancellation?.isCancelled != true
+                            && isStillValid()
+                            && isDestinationValid(found.pid, exactStart, found)
+                    }
+                    focusTerminalStrict(of: target, canProceed: canProceed, io: io, completion: finishOnce)
+                case .ambiguous(let count):
+                    io.trace("jump session=\(s.id): strict route=codex-tui-ambiguous candidates=\(count)")
+                    finishOnce(.unavailable(.codexTabNotFound))
+                case .metadataPending:
+                    io.trace("jump session=\(s.id): strict route=codex-tui-metadata-pending")
+                    finishOnce(.unavailable(.codexTabNotFound))
+                case .missing:
+                    io.trace("jump session=\(s.id): strict route=codex-tui-missing")
+                    finishOnce(.unavailable(.codexTerminalClosed))
+                case .unjudged:
+                    if opensInVSCode(s) {
+                        jumpToVSCodeStrict(s, isStillValid: isStillValid, isDestinationValid: isDestinationValid, io: io, completion: finishOnce)
+                        return
+                    }
+                    guard let route = s.routeEvidence, route.provenance == .hookDirect else {
+                        io.trace("jump session=\(s.id): strict codex unjudged rejected without hookDirect route evidence")
+                        finishOnce(.unavailable(.codexNoTerminal))
+                        return
+                    }
+                    guard isDestinationValid(route.pid, route.startedExact, nil) else {
+                        io.trace("jump session=\(s.id): strict codex hookDirect destination invalid")
+                        finishOnce(.unavailable(.codexNoTerminal))
+                        return
+                    }
+                    let target = strictRouteSession(from: s, route: route)
+                    let canProceed = {
+                        io.cancellation?.isCancelled != true
+                            && isStillValid()
+                            && isDestinationValid(route.pid, route.startedExact, nil)
+                    }
+                    focusTerminalStrict(of: target, canProceed: canProceed, io: io, completion: finishOnce)
+                }
+            }
+            return
+        }
+
+        guard let route = s.routeEvidence, route.provenance == .hookDirect else {
+            io.trace("jump session=\(s.id): strict jump rejected without hookDirect route evidence")
+            finishOnce(.unavailable(.tabUnavailable))
+            return
+        }
+        guard isDestinationValid(route.pid, route.startedExact, nil) else {
+            io.trace("jump session=\(s.id): strict jump rejected destination validation")
+            finishOnce(.unavailable(.tabUnavailable))
+            return
+        }
+        let target = strictRouteSession(from: s, route: route)
+        let canProceed = {
+            io.cancellation?.isCancelled != true
+                && isStillValid()
+                && isDestinationValid(route.pid, route.startedExact, nil)
+        }
+        focusTerminalStrict(of: target, canProceed: canProceed, io: io, completion: finishOnce)
+    }
+
+    private static func strictRouteSession(from session: AgentSession, route: TerminalRouteEvidence) -> AgentSession {
+        var copy = AgentSession(id: session.id, at: session.startedAt)
+        copy.agent = session.agent
+        copy.cwd = session.cwd
+        copy.originator = session.originator
+        copy.launchCwd = session.launchCwd
+        copy.pid = route.pid
+        copy.tty = route.tty
+        copy.env = route.env
+        copy.routeEvidence = route
+        return copy
+    }
+
+    private static func jumpToVSCodeStrict(
+        _ s: AgentSession,
+        isStillValid: @escaping () -> Bool,
+        isDestinationValid: @escaping (Int32?, ProcessTree.KernelStartTime?, CodexTerminals.Terminal?) -> Bool,
+        io: JumpIO,
+        completion: @escaping (StrictJumpResult) -> Void
+    ) {
+        guard isDestinationValid(nil, nil, nil) else {
+            completion(.unavailable(.threadUnavailable))
+            return
+        }
+        let urls = codexURLs(cwd: s.cwd, id: s.id)
+        guard let threadURL = urls.thread else {
+            completion(.unavailable(.threadUnavailable))
+            return
+        }
+        let canProceed = {
+            io.cancellation?.isCancelled != true
+                && isStillValid()
+                && isDestinationValid(nil, nil, nil)
+        }
+        guard canProceed() else {
+            completion(.invalidated)
+            return
+        }
+        io.trace("jump session=\(s.id): strict route=vscode-url")
+        let openThread = {
+            guard canProceed() else {
+                completion(.invalidated)
+                return
+            }
+            io.openURL(threadURL) { opened in
+                guard canProceed() else {
+                    completion(.invalidated)
+                    return
+                }
+                completion(opened ? .activated : .unavailable(.threadUnavailable))
+            }
+        }
+        guard let folderURL = urls.folder else {
+            openThread()
+            return
+        }
+        io.openURL(folderURL) { _ in
+            openThread()
         }
     }
 
@@ -494,6 +738,179 @@ enum Jumper {
             io.execute(bin, args) { code, _ in
                 io.trace("jump session=\(s.id): pane CLI exit=\(code) app opened=\(opened)")
                 completion(opened || code == 0 ? nil : .appUnavailable)
+            }
+        }
+    }
+
+    /// Strict terminal focus (`allowAppOnlyFallback: false`) across all 5 terminal routes:
+    /// 1. `TMUX`: validates the host bundle first, focuses tmux stopping on the first failure,
+    ///    and raises the host app only if tmux succeeds.
+    /// 2. WezTerm / kitty: requires pane env var + CLI binary + exit 0 before raising the host app.
+    /// 3. `!inTmux` missing `tty`: returns `.tabUnavailable` with zero app activation.
+    /// 4. Unsupported/unknown host bundle: returns `.tabUnavailable` with zero tmux or app mutation.
+    /// 5. AppleScript (`Terminal.app` / `iTerm2`): selects TTY without calling `activate` on miss,
+    ///    distinguishing confirmed pre-activation misses from post-activation or indeterminate exits
+    ///    with zero Swift `bringAppForward` fallback.
+    private static func focusTerminalStrict(
+        of s: AgentSession,
+        canProceed: @escaping () -> Bool,
+        io: JumpIO,
+        completion: @escaping (StrictJumpResult) -> Void
+    ) {
+        guard canProceed() else {
+            completion(.invalidated)
+            return
+        }
+        let bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
+        guard let bundle, isSupportedStrictTerminalHost(bundle) else {
+            io.trace("jump session=\(s.id): strict route=unsupported-host bundle=\(bundle ?? "none")")
+            completion(.unavailable(.tabUnavailable))
+            return
+        }
+        guard s.env["TMUX"] != nil else {
+            focusHostStrict(of: s, bundle: bundle, inTmux: false, canProceed: canProceed, io: io, completion: completion)
+            return
+        }
+
+        focusTmux(s, canProceed: canProceed, stopOnFailure: true, io: io) { focused in
+            guard canProceed() else {
+                completion(.invalidated)
+                return
+            }
+            guard focused else {
+                io.trace("jump session=\(s.id): strict tmux focus failed, skipping host activation")
+                completion(.unavailable(.paneUnavailable))
+                return
+            }
+            focusHostStrict(of: s, bundle: bundle, inTmux: true, canProceed: canProceed, io: io, completion: completion)
+        }
+    }
+
+    private static func isSupportedStrictTerminalHost(_ bundle: String) -> Bool {
+        switch bundle {
+        case "com.apple.Terminal", "com.googlecode.iterm2", "com.github.wez.wezterm", "net.kovidgoyal.kitty":
+            true
+        default:
+            false
+        }
+    }
+
+    private static func focusHostStrict(
+        of s: AgentSession,
+        bundle: String,
+        inTmux: Bool,
+        canProceed: @escaping () -> Bool,
+        io: JumpIO,
+        completion: @escaping (StrictJumpResult) -> Void
+    ) {
+        guard canProceed() else {
+            completion(.invalidated)
+            return
+        }
+        let tty = s.tty.flatMap { t in
+            !t.isEmpty && t.allSatisfy { $0.isLetter || $0.isNumber } ? t : nil
+        }
+        io.trace("jump session=\(s.id): strict bundle=\(bundle) tty=\(tty ?? "none") tmux=\(inTmux)")
+
+        switch bundle {
+        case "com.apple.Terminal", "com.googlecode.iterm2":
+            if inTmux {
+                // `focusTmux` already selected the verified tmux pane; raise the terminal host app.
+                guard canProceed() else {
+                    completion(.invalidated)
+                    return
+                }
+                bringAppForward(of: s, bundle: bundle, io: io) { opened in
+                    guard canProceed() else {
+                        completion(.invalidated)
+                        return
+                    }
+                    completion(opened ? .activated : .unavailable(.appUnavailable))
+                }
+                return
+            }
+            guard let tty else {
+                io.trace("jump session=\(s.id): strict route=no-tty, no tab to select")
+                completion(.unavailable(.tabUnavailable))
+                return
+            }
+            let terminal = bundle == terminalBundle
+            let script = terminal
+                ? terminalScript(tty, allowAppOnlyFallback: false)
+                : itermScript(tty, allowAppOnlyFallback: false)
+            let route = terminal ? "terminal-script-strict" : "iterm-script-strict"
+            runStrictScript(script, route: route, session: s.id, io: io) { outcome in
+                guard canProceed() else {
+                    completion(.invalidated)
+                    return
+                }
+                switch outcome {
+                case .verified:
+                    completion(.activated)
+                case .postActivationTimeout:
+                    completion(.postActivationTimeout(.tabVerificationTimedOut))
+                case .automationDenied:
+                    completion(.unavailable(.automationDenied))
+                case .missing:
+                    completion(.unavailable(.tabUnavailable))
+                }
+            }
+        case "com.github.wez.wezterm":
+            let args = s.env["WEZTERM_PANE"].flatMap { pane -> [String]? in
+                guard !pane.isEmpty else { return nil }
+                io.trace("jump session=\(s.id): strict route=wezterm pane=\(pane)")
+                return ["cli", "activate-pane", "--pane-id", pane]
+            }
+            focusHostPaneStrict(of: s, bundle: bundle, executables: weztermPaths, args: args,
+                                canProceed: canProceed, io: io, completion: completion)
+        case "net.kovidgoyal.kitty":
+            let args = s.env["KITTY_WINDOW_ID"].flatMap { id -> [String]? in
+                guard !id.isEmpty else { return nil }
+                io.trace("jump session=\(s.id): strict route=kitty window=\(id)")
+                return ["@", "focus-window", "--match", "id:\(id)"]
+            }
+            focusHostPaneStrict(of: s, bundle: bundle, executables: kittyPaths, args: args,
+                                canProceed: canProceed, io: io, completion: completion)
+        default:
+            io.trace("jump session=\(s.id): strict route=unsupported-host bundle=\(bundle)")
+            completion(.unavailable(.tabUnavailable))
+        }
+    }
+
+    private static func focusHostPaneStrict(
+        of s: AgentSession,
+        bundle: String?,
+        executables: [String],
+        args: [String]?,
+        canProceed: @escaping () -> Bool,
+        io: JumpIO,
+        completion: @escaping (StrictJumpResult) -> Void
+    ) {
+        guard canProceed() else {
+            completion(.invalidated)
+            return
+        }
+        guard let args, let bin = executables.first(where: io.isExecutable) else {
+            io.trace("jump session=\(s.id): strict pane CLI or pane env unavailable, skipping app activation")
+            completion(.unavailable(.paneUnavailable))
+            return
+        }
+        io.execute(bin, args) { code, _ in
+            guard canProceed() else {
+                completion(.invalidated)
+                return
+            }
+            guard code == 0 else {
+                io.trace("jump session=\(s.id): strict pane CLI exit=\(code), skipping app activation")
+                completion(.unavailable(.paneUnavailable))
+                return
+            }
+            bringAppForward(of: s, bundle: bundle, io: io) { opened in
+                guard canProceed() else {
+                    completion(.invalidated)
+                    return
+                }
+                completion(opened ? .activated : .unavailable(.appUnavailable))
             }
         }
     }
@@ -730,8 +1147,36 @@ enum Jumper {
 
     // MARK: AppleScript
 
-    static func terminalScript(_ tty: String) -> String {
-        """
+    static func terminalScript(_ tty: String, allowAppOnlyFallback: Bool = true) -> String {
+        guard allowAppOnlyFallback else {
+            return """
+            if not (application "/System/Applications/Utilities/Terminal.app" is running) then return "missing"
+            tell application "/System/Applications/Utilities/Terminal.app"
+              repeat with w in windows
+                set windowID to id of w
+                set targetWindow to window id windowID
+                repeat with tabNumber from 1 to (count of tabs of targetWindow)
+                  if tty of tab tabNumber of targetWindow is "/dev/\(tty)" then
+                    set selected tab of targetWindow to tab tabNumber of targetWindow
+                    if tty of selected tab of targetWindow is not "/dev/\(tty)" then return "missing"
+                    activate
+                    if miniaturized of targetWindow then set miniaturized of targetWindow to false
+                    set frontmost of targetWindow to true
+                    repeat 10 times
+                      if frontmost and frontmost of targetWindow and not (miniaturized of targetWindow) then
+                        if tty of selected tab of targetWindow is "/dev/\(tty)" then return "verified"
+                      end if
+                      delay 0.05
+                    end repeat
+                    return "unverified"
+                  end if
+                end repeat
+              end repeat
+            end tell
+            return "missing"
+            """
+        }
+        return """
         tell application "/System/Applications/Utilities/Terminal.app"
           repeat with w in windows
             set windowID to id of w
@@ -758,8 +1203,37 @@ enum Jumper {
         """
     }
 
-    static func itermScript(_ tty: String) -> String {
-        """
+    static func itermScript(_ tty: String, allowAppOnlyFallback: Bool = true) -> String {
+        guard allowAppOnlyFallback else {
+            return """
+            if not (application "iTerm2" is running) then return "missing"
+            tell application "iTerm2"
+              repeat with w in windows
+                repeat with t in tabs of w
+                  repeat with s in sessions of t
+                    if tty of s is "/dev/\(tty)" then
+                      tell w to select
+                      tell t to select
+                      tell s to select
+                      activate
+                      repeat 10 times
+                        if frontmost and (exists current window) then
+                          if not (miniaturized of current window) then
+                            if tty of current session of current window is "/dev/\(tty)" then return "verified"
+                          end if
+                        end if
+                        delay 0.05
+                      end repeat
+                      return "unverified"
+                    end if
+                  end repeat
+                end repeat
+              end repeat
+            end tell
+            return "missing"
+            """
+        }
+        return """
         tell application "iTerm2"
           repeat with w in windows
             repeat with t in tabs of w
@@ -785,6 +1259,34 @@ enum Jumper {
         end tell
         return false
         """
+    }
+
+    static func strictScriptOutcome(code: Int32, output: String) -> StrictScriptOutcome {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code == 0, trimmed == "verified" || trimmed == "true" {
+            return .verified
+        }
+        if code == 0, trimmed == "missing" {
+            return .missing
+        }
+        if code != 0, output.contains("(-1743)") {
+            return .automationDenied
+        }
+        return .postActivationTimeout
+    }
+
+    static func runStrictScript(
+        _ source: String,
+        route: String,
+        session: String,
+        io: JumpIO,
+        completion: @escaping (StrictScriptOutcome) -> Void
+    ) {
+        io.execute(osascript, ["-e", source]) { code, output in
+            let outcome = strictScriptOutcome(code: code, output: output)
+            io.trace("jump session=\(session): route=\(route) exit=\(code) output=\"\(traceText(output))\" outcome=\(outcome) fallback=false")
+            completion(outcome)
+        }
     }
 
     /// Runs a script that ends in `return true|false` through osascript and reports nil when it said
@@ -814,8 +1316,11 @@ enum Jumper {
 
     // MARK: tmux and other CLIs
 
-    private static func focusTmux(_ s: AgentSession, io: JumpIO, completion: @escaping (Bool) -> Void) {
-        guard let pane = s.env["TMUX_PANE"], let socket = s.env["TMUX"]?.split(separator: ",").first,
+    private static func focusTmux(_ s: AgentSession, canProceed: @escaping () -> Bool = { true },
+                                  stopOnFailure: Bool = false,
+                                  io: JumpIO, completion: @escaping (Bool) -> Void) {
+        guard let pane = s.env["TMUX_PANE"], !pane.isEmpty,
+              let socket = s.env["TMUX"]?.split(separator: ",").first, !socket.isEmpty,
               let bin = tmuxPaths.first(where: io.isExecutable)
         else {
             io.trace("jump session=\(s.id): route=tmux skipped, no pane, socket or tmux binary")
@@ -824,18 +1329,26 @@ enum Jumper {
         }
         io.trace("jump session=\(s.id): route=tmux pane=\(pane)")
         let commands = [["switch-client", "-t", pane], ["select-window", "-t", pane], ["select-pane", "-t", pane]]
-        runInOrder(bin, commands.map { ["-S", String(socket)] + $0 }[...], session: s.id, io: io, completion: completion)
+        runInOrder(bin, commands.map { ["-S", String(socket)] + $0 }[...], session: s.id,
+                   canProceed: canProceed, stopOnFailure: stopOnFailure, io: io, completion: completion)
     }
 
     /// Each command starts when the one before it has finished, without waiting on any thread.
-    private static func runInOrder(_ bin: String, _ commands: ArraySlice<[String]>, session: String, io: JumpIO,
-                                   succeeded: Bool = true, completion: @escaping (Bool) -> Void) {
-        guard io.cancellation?.isCancelled != true else { completion(false); return }
+    private static func runInOrder(_ bin: String, _ commands: ArraySlice<[String]>, session: String,
+                                   canProceed: @escaping () -> Bool = { true },
+                                   stopOnFailure: Bool = false,
+                                   io: JumpIO, succeeded: Bool = true, completion: @escaping (Bool) -> Void) {
+        guard io.cancellation?.isCancelled != true, canProceed() else { completion(false); return }
         guard let next = commands.first else { completion(succeeded); return }
         io.execute(bin, next) { code, _ in
             // The tmux subcommand follows the `-S <socket>` pair.
             io.trace("jump session=\(session): tmux \(next.dropFirst(2).first ?? "?") exit=\(code)")
-            runInOrder(bin, commands.dropFirst(), session: session, io: io,
+            if stopOnFailure, code != 0 {
+                completion(false)
+                return
+            }
+            runInOrder(bin, commands.dropFirst(), session: session, canProceed: canProceed,
+                       stopOnFailure: stopOnFailure, io: io,
                        succeeded: succeeded && code == 0, completion: completion)
         }
     }

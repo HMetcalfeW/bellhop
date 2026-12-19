@@ -23,6 +23,7 @@ enum IslandTarget: Hashable {
     case automationSettings
     case dismissJumpRecovery
     case notice(NoticeAction)  // the button on a status notice
+    case externalNotice(ExternalNoticeAction)  // an external signal row or its controls
     case approval(ApprovalAction)  // a control of the approval card or of a stub under it
     /// The card's own stop in the keyboard order, and the pointer's target over its body. Performing
     /// it does nothing: Return, Space and Delete on a highlighted card decide nothing.
@@ -49,6 +50,14 @@ enum IslandTarget: Hashable {
         }
     }
 
+    /// The external signal `(source, id)` an external notice target stands for.
+    var externalNoticeKey: ExternalNoticeKey? {
+        if case .externalNotice(let action) = self { return action.key }
+        return nil
+    }
+
+    var isExternalNoticeTarget: Bool { externalNoticeKey != nil }
+
     /// A row that names one session: its jump, or its ×. A click on one acts on that session, so it
     /// must land on the row the pointer was aimed at (`InteractionPolicy.click`).
     var namesSession: Bool {
@@ -58,9 +67,16 @@ enum IslandTarget: Hashable {
         }
     }
 
-    /// The same row, whether the pointer is on the row or on its ×.
+    /// Whether a click on this target must pass row-aim settling (`AimGuard`) so rows shifting under
+    /// a stationary pointer never misroute a click to another session or external signal.
+    var requiresRowAim: Bool {
+        namesSession || isExternalNoticeTarget
+    }
+
+    /// The same row, whether the pointer is on the row or on its × / detail toggle.
     func isSameRow(as other: IslandTarget) -> Bool {
         if self == other { return true }
+        if let ext = externalNoticeKey { return ext == other.externalNoticeKey }
         guard let id = sessionID else { return false }
         return id == other.sessionID
     }
@@ -71,8 +87,23 @@ enum IslandTarget: Hashable {
         switch self {
         case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss: true
         case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
-             .approval, .approvalCard: false
+             .externalNotice, .approval, .approvalCard: false
         case .settings(let action): action.inList
+        }
+    }
+
+    /// Default scroll region used when a synthetic test builds a `TargetFrame` outside SwiftUI environment propagation.
+    var fallbackScrollRegion: ScrollRegion? {
+        switch self {
+        case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss:
+            .sessions
+        case .externalNotice:
+            .externalSignals
+        case .settings(let action):
+            action.inList ? .subMode : nil
+        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
+             .newTask, .notice, .approval, .approvalCard:
+            nil
         }
     }
 }
@@ -90,9 +121,66 @@ enum ApprovalAction: Hashable {
     case show(String)
 }
 
+/// Identifies one external signal within `ExternalNoticeStore`.
+struct ExternalNoticeKey: Hashable, Sendable {
+    let source: String
+    let id: String
+}
+
+/// User actions routed on an external signal row.
+enum ExternalNoticeAction: Hashable, Sendable {
+    case open(source: String, id: String)
+    case toggleDetail(source: String, id: String)
+    case dismiss(source: String, id: String)
+
+    var key: ExternalNoticeKey {
+        switch self {
+        case .open(let source, let id),
+             .toggleDetail(let source, let id),
+             .dismiss(let source, let id):
+            ExternalNoticeKey(source: source, id: id)
+        }
+    }
+
+    var source: String { key.source }
+    var id: String { key.id }
+}
+
+/// Scrolling regions in the expanded island whose targets and native inputs clip to their viewport rect.
+enum ScrollRegion: Hashable, Sendable {
+    case sessions
+    case externalSignals
+    case subMode
+}
+
+private struct ScrollRegionKey: EnvironmentKey {
+    static let defaultValue: ScrollRegion? = nil
+}
+
+extension EnvironmentValues {
+    /// The enclosing scrolling viewport in the island, or `nil` outside scrolling containers.
+    var bellhopScrollRegion: ScrollRegion? {
+        get { self[ScrollRegionKey.self] }
+        set { self[ScrollRegionKey.self] = newValue }
+    }
+}
+
 struct TargetFrame: Equatable {
     let target: IslandTarget
     let rect: CGRect  // in the "island" coordinate space (top-left origin, whole panel)
+    var scrollRegion: ScrollRegion?
+
+    init(target: IslandTarget, rect: CGRect) {
+        self.target = target
+        self.rect = rect
+        self.scrollRegion = target.fallbackScrollRegion
+    }
+
+    init(target: IslandTarget, rect: CGRect, scrollRegion: ScrollRegion?) {
+        self.target = target
+        self.rect = rect
+        self.scrollRegion = scrollRegion
+    }
 }
 
 struct TargetFramesKey: PreferenceKey {
@@ -102,11 +190,38 @@ struct TargetFramesKey: PreferenceKey {
     }
 }
 
-/// The visible region of the scrolling list, so rows scrolled out of view can't be hit.
-struct ListRegionKey: PreferenceKey {
-    static let defaultValue: CGRect? = nil
-    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
-        if let n = nextValue() { value = n }
+/// Visible viewport rectangles per `ScrollRegion`, so targets and native inputs scrolled out of view cannot be hit.
+struct ScrollRegionsKey: PreferenceKey {
+    static let defaultValue: [ScrollRegion: CGRect] = [:]
+    static func reduce(value: inout [ScrollRegion: CGRect], nextValue: () -> [ScrollRegion: CGRect]) {
+        for (region, rect) in nextValue() {
+            value[region] = rect
+        }
+    }
+}
+
+private struct ScrollRegionViewportModifier: ViewModifier {
+    let region: ScrollRegion
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.bellhopScrollRegion, region)
+            .background(
+                GeometryReader { g in
+                    Color.clear.preference(
+                        key: ScrollRegionsKey.self,
+                        value: [region: g.frame(in: .named(IslandSpace.name))]
+                    )
+                }
+            )
+    }
+}
+
+extension View {
+    /// Publishes this container's visible frame as the viewport for `region` and propagates `region`
+    /// via `@Environment(\.bellhopScrollRegion)` to descendant targets and native regions.
+    func scrollRegionViewport(_ region: ScrollRegion) -> some View {
+        modifier(ScrollRegionViewportModifier(region: region))
     }
 }
 
@@ -134,6 +249,7 @@ struct IslandTargetModifier: ViewModifier {
     let target: IslandTarget
     var isToggle = false
     @Environment(\.islandPerform) private var perform
+    @Environment(\.bellhopScrollRegion) private var scrollRegion
 
     func body(content: Content) -> some View {
         content
@@ -141,7 +257,9 @@ struct IslandTargetModifier: ViewModifier {
                 GeometryReader { g in
                     Color.clear.preference(
                         key: TargetFramesKey.self,
-                        value: [TargetFrame(target: target, rect: g.frame(in: .named(IslandSpace.name)))]
+                        value: [TargetFrame(target: target,
+                                            rect: g.frame(in: .named(IslandSpace.name)),
+                                            scrollRegion: scrollRegion)]
                     )
                 }
             )

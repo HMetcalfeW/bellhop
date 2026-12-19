@@ -133,19 +133,22 @@ guard let event = dialect.event(from: payload) else { exit(0) }
 
 // MARK: Which process and terminal is this?
 
-let agent = ProcessTree.firstNonShell(from: getppid())
+let processEnv = ProcessInfo.processInfo.environment
+let walkedAgent = ProcessTree.firstNonShell(from: getppid())
 
-var agentPid = agent?.pid ?? 0
-if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {
-    agentPid = p  // used by scripts/demo.sh
+var agentPid = walkedAgent?.pid ?? 0
+var pidOverridden = false
+if let override = processEnv["BELLHOP_PID"], !override.isEmpty {
+    pidOverridden = true
+    agentPid = Int32(override) ?? 0  // used by scripts/demo.sh
 }
 
-// When that process started: a pid alone is reused, so Bellhop compares this before it trusts the
-// pid is still the same session. Read for the pid actually reported, override included.
-let agentStarted = agentPid > 0 ? ProcessTree.entry(of: agentPid)?.started : nil
+// Read start time and controlling terminal from the reported pid itself so an override never pairs
+// one process's pid with an ancestor's tty, and omit start fields when the pid is gone or a zombie.
+let agentEntry = agentPid > 0 ? ProcessTree.entry(of: agentPid) : nil
 
 var tty = ""
-if let p = agent, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
+if let p = agentEntry, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
     let s = String(cString: name)
     if s != "??" { tty = s }
 }
@@ -155,7 +158,6 @@ let envKeys = [
     "TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR",
     "CLAUDE_CODE_ENTRYPOINT",
 ]
-let processEnv = ProcessInfo.processInfo.environment
 var env: [String: String] = [:]
 for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
 
@@ -163,12 +165,17 @@ var envelope: [String: Any] = [
     "v": 1,
     "agent": hookAgent.rawValue,
     "pid": Int(agentPid),
+    "pid_overridden": pidOverridden,
     "tty": tty,
     "ts": Date().timeIntervalSince1970,
     "env": env,
     "event": event,
 ]
-if let agentStarted { envelope["pid_started"] = agentStarted }
+if let agentEntry {
+    envelope["pid_started"] = agentEntry.started
+    envelope["pid_started_sec"] = NSNumber(value: agentEntry.startedExact.tvSec)
+    envelope["pid_started_usec"] = NSNumber(value: agentEntry.startedExact.tvUsec)
+}
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
 // Set only on the agents Bellhop's own classifier command starts: those sessions are not the user's.
 if processEnv["BELLHOP_CLASSIFIER"] == "1" { envelope["classifier"] = true }

@@ -154,6 +154,7 @@ final class ExternalNoticeStore: @unchecked Sendable {
 
     @ObservationIgnored private var housekeepingTimer: DispatchSourceTimer?
     @ObservationIgnored private var _onAlert: (@Sendable (ExternalAlertEvent) -> Void)?
+    @ObservationIgnored private var _onSnapshotSync: (@Sendable @MainActor () -> Void)?
 
     init(
         now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) },
@@ -185,6 +186,12 @@ final class ExternalNoticeStore: @unchecked Sendable {
     var onAlert: (@Sendable (ExternalAlertEvent) -> Void)? {
         get { lock.withLock { _onAlert } }
         set { lock.withLock { _onAlert = newValue } }
+    }
+
+    /// Callback invoked on `@MainActor` whenever an active generation syncs its published snapshot.
+    var onSnapshotSync: (@Sendable @MainActor () -> Void)? {
+        get { lock.withLock { _onSnapshotSync } }
+        set { lock.withLock { _onSnapshotSync = newValue } }
     }
 
     var currentListenerGeneration: UInt64 {
@@ -812,6 +819,8 @@ final class ExternalNoticeStore: @unchecked Sendable {
         if notices != snapshot {
             notices = snapshot
         }
+        let syncCallback = lock.withLock { _onSnapshotSync }
+        syncCallback?()
     }
 
     private func dispatchAlerts(_ alerts: [ExternalAlertEvent]) {
