@@ -3,6 +3,7 @@ import Foundation
 /// Everything the island says in words or counts, as pure functions of the sessions, so the
 /// rules are testable without building a view.
 enum RowText {
+    static let possiblyStale = "Possibly stale"
     // MARK: Activity (line two of a live row)
 
     struct Activity: Equatable {
@@ -27,8 +28,9 @@ enum RowText {
             // Only a question or an input request is ever paraphrased: never a permission or a plan.
             let summary = a.kind == .question || a.kind == .input ? s.attentionSummary : nil
             var prefix = ""
-            if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }), !sub.type.isEmpty {
-                prefix = "\(sub.type) asks: "
+            if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }) {
+                let label = s.agent == CodexHistory.agent ? sub.displayLabel : sub.type
+                if !label.isEmpty { prefix = "\(label) asks: " }
             }
             return Activity(text: prefix + (summary ?? agentText), style: .strong, summarized: summary != nil,
                             original: summary == nil ? nil : prefix + agentText)
@@ -130,8 +132,9 @@ enum RowText {
     static let shellLimit = 28
 
     /// Agents first, newest first, then shells, newest first; at most `childCap` items.
-    static func children(_ s: AgentSession) -> (items: [ChildItem], overflow: Int) {
-        let agents = newestFirst(s.subagents, since: \.startedAt).map {
+    static func children(_ s: AgentSession, includeRunningAgents: Bool = true) -> (items: [ChildItem], overflow: Int) {
+        let listed = includeRunningAgents ? s.subagents : s.subagents.filter { s.agent == "claude" && !$0.holds }
+        let agents = newestFirst(listed, since: \.startedAt).map {
             ChildItem(id: "a:" + $0.id, kind: .agent, label: agentLabel($0), since: $0.startedAt)
         }
         // An ended shell only waits for its subagent to resume (`BackgroundShell.endedAt`); it is not running.
@@ -151,7 +154,7 @@ enum RowText {
             .map(\.element)
     }
 
-    private static func agentLabel(_ a: Subagent) -> String {
+    static func agentLabel(_ a: Subagent) -> String {
         if let d = a.description, !d.isEmpty { return d }
         return a.type.isEmpty ? "subagent" : a.type
     }

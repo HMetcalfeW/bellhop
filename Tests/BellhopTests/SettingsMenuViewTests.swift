@@ -1805,12 +1805,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
 // MARK: - Drawing
 
-@MainActor private func render(_ model: SettingsModel, hover: SettingsAction? = nil, scale: CGFloat = 1) throws -> Shot {
+@MainActor private func render(_ model: SettingsModel, hover: SettingsAction? = nil, scale: CGFloat = 1,
+                               icons: AgentIcons? = nil) throws -> Shot {
+    let renderIcons = icons ?? AgentIcons()
+    if icons == nil { renderIcons.enabled = false }
     let ui = IslandUI()
     ui.notch = notch
     ui.mode = .expanded
     ui.hovered = hover.map { .settings($0) }
     let view = SettingsIslandFrame(model: model, ui: ui)
+        .environment(\.agentIcons, renderIcons)
         .environment(\.bellhopSnapshot, true)
         .environment(\.colorScheme, .dark)
     let renderer = ImageRenderer(content: view)
@@ -1963,41 +1967,36 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func aRealProviderIconIsDrawnUnchangedAndEverythingElseStaysFree() async throws {
         let icons = AgentIcons()
-        icons.enabled = true
         let orange = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
-            NSColor(red: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
+            NSColor(srgbRed: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
             rect.fill()
             return true
         }
         icons.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
-        // A cache miss would look the app up on this Mac, and `inject(nil)` is a miss. Every other
-        // row gets a grey stand-in so nothing is looked up; it adds no hue of its own.
-        let grey = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
-            NSColor(white: 0.5, alpha: 1).setFill()
-            rect.fill()
-            return true
-        }
+        // A cache miss would look the app up on this Mac, so every other row is resolved against a
+        // lookup that finds nothing: it shows the glyph tile, which adds no hue of its own.
+        let nothing = AgentIcon.Lookup(app: { _ in nil }, extensionIcon: { _ in nil })
         for agent in HookAgent.allCases where agent != .claude {
-            icons.inject(AgentIcon.Found(image: grey, fullBleed: true), agent: agent.rawValue)
+            icons.resolveNow(agent: agent.rawValue, lookup: nothing)
         }
-        let ui = IslandUI()
-        ui.notch = notch
-        ui.mode = .expanded
         let model = SettingsModel.demo(.hooks)
-        let view = SettingsIslandFrame(ui: ui, route: .hooks) { SettingsHooksPage(model: model, ui: ui, icons: icons) }
-            .environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark)
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 1
-        let px = Shot(try #require(renderer.cgImage))
-        let ear = ear
-        #expect(px.chroma(in: CGRect(x: ear + 28, y: 28, width: 8, height: 8), over: 24).count == 64,
+        let px = try render(model, icons: icons)
+        let icon = CGRect(x: ear + 20, y: notch.height + 20, width: 24, height: 24)
+        #expect(px.isColour(icon.midX, icon.midY, "D9734D", tolerance: 4), "the provider icon keeps its original hue")
+        #expect(px.chroma(in: icon.insetBy(dx: 8, dy: 8), over: 24).count == 64,
                 "chroma above 24 across the icon")
-        let icon = CGRect(x: ear + 20, y: 20, width: 24, height: 24)
+        #expect(px.isColour(ear + 22, notch.height + 80, "636366", tolerance: 3), "Codex shows a glyph tile")
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { !icon.insetBy(dx: -1, dy: -1).contains($0) }
         }
-        #expect(stray.isEmpty, "only the provider icon carries hue \(stray.prefix(3))")
+        #expect(stray.isEmpty, "only the icon carries hue: \(stray.prefix(3))")
+
+        icons.enabled = false
+        let fallback = try render(model, icons: icons)
+        #expect(fallback.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3),
+                "disabling installed icons restores the glyph even when an icon is cached")
+        #expect(fallback.chroma(in: icon, over: 24).isEmpty)
     }
 
     @Test func aRenderNeverDrawsAnIconTheSharedStoreHoldsWhileIconsAreOff() throws {

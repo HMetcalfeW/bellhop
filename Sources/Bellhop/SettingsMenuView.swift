@@ -91,13 +91,24 @@ private struct RootRowView: View {
 
 // MARK: - Hooks
 
+private struct AgentIconsKey: EnvironmentKey {
+    static let defaultValue = AgentIcons.shared
+}
+
+extension EnvironmentValues {
+    var agentIcons: AgentIcons {
+        get { self[AgentIconsKey.self] }
+        set { self[AgentIconsKey.self] = newValue }
+    }
+}
+
 /// One switch per agent, then the Allow and Deny group under them. Only the switch and "Repair" are
 /// targets: the row itself is not, so a stray click cannot edit `~/.claude/settings.json`. Turning a
 /// hook off asks first, in a line under its row, and so does turning Allow and Deny on.
 struct SettingsHooksPage: View {
     let model: SettingsModel
     let ui: IslandUI
-    var icons: AgentIcons = .shared
+    @Environment(\.agentIcons) private var icons
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Item: Hashable {

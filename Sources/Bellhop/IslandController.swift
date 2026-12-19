@@ -384,9 +384,6 @@ final class IslandController: NSObject {
     private var hasOpened = false
     private let motionLog = Logger(subsystem: "dev.bellhop.app", category: "motion")
 
-    /// Moving the highlight with the keyboard sets `ui.hovered`; this stops the pointer reset
-    /// until the pointer actually moves.
-    private var keyHighlighted = false
     private var lastPointer: CGPoint?
     /// The target under the pointer at the last sample, and when rows last moved under a pointer
     /// that stood still. A click on a session's row soon after is aimed at the row that was there.
@@ -431,7 +428,7 @@ final class IslandController: NSObject {
         super.init()
         ui.resolveFinderSelection = { [weak self] query in
             let liveFilter = SessionMatch.liveFilterActive(query)
-            self?.keyHighlighted = liveFilter
+            self?.ui.keyHighlighted = liveFilter
             guard liveFilter else { return nil }
             return SessionMatch.find(query, live: store.ordered, history: []).first?.target
         }
@@ -823,6 +820,7 @@ final class IslandController: NSObject {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
             if shown == .expanded, t.target.inList, let r = ui.listRegion, !r.contains(p) { continue }
+            if let id = t.target.agentTreeSessionID, !isCurrentAgentTarget(t.target, sessionID: id) { continue }
             if let b = best, b.rect.width * b.rect.height <= t.rect.width * t.rect.height { continue }
             best = t
         }
@@ -849,14 +847,15 @@ final class IslandController: NSObject {
         // moved rows under it without the highlight following yet. Re-reading refreshes the
         // highlight and times any such move, so a click that fails the aim rule still fixes it.
         let highlighted = ui.hovered
-        let followsKeyboard = keyHighlighted
+        let followsKeyboard = ui.keyHighlighted
         refreshPointer()
+        let target = shown == .collapsed ? nil : hit(p)
         let input = ClickInput(
             shown: shown,
-            target: shown == .collapsed ? nil : hit(p),
+            target: target,
             clickCount: clickCount,
             sinceOpen: openedAt.map { timestamp - $0 },
-            sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p)),
+            sinceSettingsChange: settingsChangeSince(timestamp, for: target),
             sinceTargetChange: targetChangedAt.map { timestamp - $0 },
             highlighted: highlighted,
             highlightFollowsKeyboard: followsKeyboard,
@@ -924,12 +923,21 @@ final class IslandController: NSObject {
                 return
             }
             jump(s)
+        case .agentTree(let id):
+            guard isCurrentAgentTarget(t, sessionID: id) else { return }
+            ui.agentTree.toggleSession(id)
+            ui.reconcileAgentTree(in: store.ordered)
+            refreezeAgentTree(id)
+        case .agentNode(let id, let agent):
+            guard isCurrentAgentTarget(t, sessionID: id) else { return }
+            ui.agentTree.toggleDetail(agent, in: id)
+            refreezeAgentTree(id)
         case .resume(let id):
             resumeRecent(id: id)
         case .setup(let action):
             performSetup(action)
         case .showMore:
-            let selected = keyHighlighted && ui.hovered == .showMore
+            let selected = ui.keyHighlighted && ui.hovered == .showMore
             let next = selected ? Metrics.historyShown(history, store.ordered).dropFirst(Metrics.historyLimit).first : nil
             withAnimation(Motion.open) { ui.historyExpanded.toggle() }
             if ui.historyExpanded, let next { selectWithKeyboard(.resume(next.id)) }
@@ -1015,11 +1023,11 @@ final class IslandController: NSObject {
         }
         lastPointer = p
         if moved {
-            keyHighlighted = false
+            ui.keyHighlighted = false
             settingsModel?.clearKeyFocus()
         }
         if inside { leaveHeld = false }
-        if !keyHighlighted, ui.hovered != target { ui.hovered = target }
+        if !ui.keyHighlighted, ui.hovered != target { ui.hovered = target }
         // A different row under a pointer that did not move: the rows moved, not the pointer. The
         // × appearing on the hovered row is the same row.
         // Not when a scroll moved them: the highlight follows the scroll and the owner is watching it.
@@ -1066,7 +1074,9 @@ final class IslandController: NSObject {
             if ui.frozen != nil { ui.frozen = nil }
             return
         }
-        if ui.hovering, ui.frozen == nil { ui.frozen = FrozenOrder(Metrics.groups(store.ordered)) }
+        if ui.hovering, ui.frozen == nil {
+            ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree)
+        }
     }
 
     /// Drops a waiting leave-close. With the pointer outside, nothing is about to close, so the
@@ -1237,7 +1247,7 @@ final class IslandController: NSObject {
     }
 
     private func clearInteractionState() {
-        keyHighlighted = false
+        ui.keyHighlighted = false
         leaveHeld = false
         ui.frozen = nil
         targetUnderPointer = nil
@@ -1250,6 +1260,8 @@ final class IslandController: NSObject {
         ui.settingsOpen = false
         ui.newTaskOpen = false
         ui.finderOpen = false
+        ui.agentTree = AgentTreeDisclosure()
+        ui.agentTreeParents = [:]
         ui.finderQuery = ""
         ui.scrollRequest = nil
         panel?.makeFirstResponder(nil)  // before the close path hands key back
@@ -1340,7 +1352,7 @@ final class IslandController: NSObject {
     /// to the next stage (a pre-lit Restart). It is dropped whenever the stage changes.
     private func dropUpdateHighlight() {
         guard ui.hovered == .notice(.update) else { return }
-        keyHighlighted = false
+        ui.keyHighlighted = false
         ui.hovered = nil
     }
 
@@ -1430,6 +1442,9 @@ final class IslandController: NSObject {
         holdFilteredSelection(of: id)
         if let phoneNotifications {
             MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
+        }
+        if ui.agentTree.openSessions[id] != nil || ui.hovered?.agentTreeSessionID == id {
+            ui.reconcileAgentTree(in: store.ordered)
         }
         if let recovery = ui.jumpRecovery, !recovery.isRecent, recovery.sessionID == id {
             clearJumpRecovery()
@@ -1599,7 +1614,7 @@ final class IslandController: NSObject {
         let height = frameSize.height
         ui.jumpRecovery = nil
         if ui.hovered?.isJumpRecoveryAction == true {
-            keyHighlighted = false
+            ui.keyHighlighted = false
             ui.hovered = nil
         }
         if ui.mode == .expanded { frameChanged(from: height) }
@@ -2089,8 +2104,8 @@ final class IslandController: NSObject {
     /// Rebuilds `ui.setup` from the shared state: the guide while an empty list needs it, else nil.
     private func rebuildSetup() {
         guard setupStarted else { return }
-        // A live event from either agent is the first-event signal: setup is done whatever else is on screen.
-        if !setupDone, !store.liveHookAgents.isEmpty { finishSetup() }
+        // A detached worker can confirm hooks before the first session arrives and gets its peek.
+        if !setupDone, !store.liveSessionHookAgents.isEmpty { finishSetup() }
         let presence = hookPresence()
         guard SetupPolicy.showsGuide(done: setupDone, hookPresent: exactPresence(presence).any) else {
             if ui.setup != nil { ui.setup = nil }
@@ -2376,7 +2391,7 @@ final class IslandController: NSObject {
         } else {
             panel?.makeFirstResponder(nil)
         }
-        keyHighlighted = false
+        ui.keyHighlighted = false
         ui.hovered = nil
         if ui.finderQuery == query {
             ui.finderInitialSelection = ui.resolveFinderSelection?(query)
@@ -2404,7 +2419,11 @@ final class IslandController: NSObject {
         // The card is one stop, after the notices and before the sessions, where it sits on screen. Its
         // buttons, its link and the stubs are never stops: Return acts on a stop, and none of them may be.
         if cardShowsButtons { rows.append(.approvalCard) }
-        rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
+        rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
+            group.sessions.flatMap {
+                [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen).targets
+            }
+        }
         // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
         if sessions.isEmpty { rows += ui.setup?.liveTargets ?? [] }
         if !hist.isEmpty { rows.append(.historyToggle) }
@@ -2444,14 +2463,23 @@ final class IslandController: NSObject {
             handleNewTaskKey(action)
             return
         }
+        if !ui.agentTree.openSessions.isEmpty { ui.reconcileAgentTree(in: store.ordered) }
         let rows = keyRows()
         let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
         let current = hovered ?? defaultFinderTarget(in: rows)
         switch action {
-        case .none, .left, .right, .space:
+        case .none:
             break
+        case .left, .right, .space:
+            if !ui.finderOpen { handleAgentTreeKey(action, current: current) }
         case .close:
-            if ui.finderOpen { setFinderOpen(false) } else { set(.collapsed) }
+            if ui.finderOpen {
+                setFinderOpen(false)
+            } else if let id = current?.agentTreeSessionID, ui.agentTree.openSessions[id] != nil {
+                handleAgentTreeKey(.left, current: current)
+            } else {
+                set(.collapsed)
+            }
         case .find:
             setFinderOpen(true)
         case .move(let delta), .tab(let delta):
@@ -2476,6 +2504,65 @@ final class IslandController: NSObject {
         }
     }
 
+    private func displayedAgentSession(_ id: String) -> AgentSession? {
+        guard ui.mode == .expanded, !ui.finderOpen, !ui.settingsOpen, !ui.newTaskOpen else { return nil }
+        return store.sessions[id]
+    }
+
+    /// Only a line the list draws can be acted on: a frozen tree leaves out what it has no room for.
+    private func isCurrentAgentTarget(_ target: IslandTarget, sessionID: String) -> Bool {
+        agentTreeLayout(sessionID)?.targets.contains(target) ?? false
+    }
+
+    private func agentTreeLayout(_ id: String) -> AgentTreeLayout? {
+        displayedAgentSession(id).map { AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen) }
+    }
+
+    /// A toggle is aimed at the tree itself, so the frozen order takes the height it opens or
+    /// closes to; the rows below move because the owner asked them to.
+    private func refreezeAgentTree(_ id: String) {
+        guard ui.frozen != nil, let session = store.sessions[id] else { return }
+        let tree = AgentTreeLayout(session: session, disclosure: ui.agentTree)
+        ui.frozen?.treeHeights[id] = tree.height
+        ui.frozen?.treeRows[id] = Set(tree.rows.map(\.id))
+    }
+
+    private func setAgentTreeOpen(_ open: Bool, id: String) {
+        guard let tree = agentTreeLayout(id), tree.targets.contains(tree.summary) else { return }
+        if tree.isOpen != open { perform(tree.summary) }
+        selectWithKeyboard(tree.summary)
+    }
+
+    private func handleAgentTreeKey(_ action: KeyAction, current: IslandTarget?) {
+        switch current {
+        case .jump(let id):
+            if action == .right { setAgentTreeOpen(true, id: id) }
+        case .agentTree(let id):
+            guard let tree = agentTreeLayout(id) else { return }
+            if action == .space {
+                perform(tree.summary)
+            } else if action == .right {
+                if let first = tree.rows.first { selectWithKeyboard(first.target) }
+                else { setAgentTreeOpen(true, id: id) }
+            } else if tree.isOpen {
+                setAgentTreeOpen(false, id: id)
+            } else {
+                selectWithKeyboard(.jump(id))
+            }
+        case .agentNode(let id, let agent):
+            guard let tree = agentTreeLayout(id), let row = tree.rows.first(where: { $0.id == agent }) else { return }
+            if action == .space || (action == .right && !row.isOpen) || (action == .left && row.isOpen) {
+                perform(row.target)
+            } else if action == .left {
+                let parent = row.parentID.map { IslandTarget.agentNode(session: id, agent: $0) }
+                selectWithKeyboard(parent ?? tree.summary)
+            } else if let child = row.node.children.first, tree.rows.contains(where: { $0.id == child.id }) {
+                selectWithKeyboard(.agentNode(session: id, agent: child.id))
+            }
+        default: break
+        }
+    }
+
     private func defaultFinderTarget(in rows: [IslandTarget]) -> IslandTarget? {
         guard ui.finderOpen else { return nil }
         if SessionMatch.liveFilterActive(ui.finderQuery) {
@@ -2486,13 +2573,13 @@ final class IslandController: NSObject {
     }
 
     private func selectWithKeyboard(_ target: IslandTarget) {
-        keyHighlighted = true
+        ui.keyHighlighted = true
         ui.hovered = target
         if target.inList { ui.scrollRequest = IslandScrollRequest(target: target) }
     }
 
     private var highlightedRecovery: IslandTarget? {
-        guard keyHighlighted, let target = ui.hovered, recoveryKeys.contains(target) else { return nil }
+        guard ui.keyHighlighted, let target = ui.hovered, recoveryKeys.contains(target) else { return nil }
         return target
     }
 
@@ -2502,7 +2589,7 @@ final class IslandController: NSObject {
         switch action {
         case .close:
             guard newTaskModel.dismissTransient() else { return setNewTaskOpen(false) }
-            keyHighlighted = false
+            ui.keyHighlighted = false
             if !newTaskModel.textFocused { panel?.makeFirstResponder(nil) }
         case .move(let delta) where !listTargets.isEmpty:
             let current = ui.hovered.flatMap { listTargets.contains($0) ? $0 : nil }
@@ -2559,7 +2646,7 @@ final class IslandController: NSObject {
             }
             guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if case .settings(let row) = next {
-                keyHighlighted = true
+                ui.keyHighlighted = true
                 ui.hovered = next
                 model.highlight(row)
             } else {
@@ -2598,7 +2685,7 @@ final class IslandController: NSObject {
         // The notice's Retry and Resume buttons go with the session they act on, so they cannot take the highlight.
         let noticeButtons: [IslandTarget] = [.retryJump, .resumeClosedSession]
         let ownsRecovery = ui.jumpRecovery.map { !$0.isRecent && $0.sessionID == id } ?? false
-        let left = rows.filter { !(noticeButtons.contains($0) && ownsRecovery) }
+        let left = rows.filter { $0.agentTreeSessionID != id && !(noticeButtons.contains($0) && ownsRecovery) }
         guard let from = left.firstIndex(of: .jump(id)) else { return }
         let neighbour = left.indices.contains(from + 1) ? left[from + 1] : (from > 0 ? left[from - 1] : nil)
         dismissSession(id)
@@ -2617,7 +2704,7 @@ final class IslandController: NSObject {
     @discardableResult
     private func holdFilteredSelection(of id: String) -> Bool {
         guard ui.finderOpen, ui.hovered == .jump(id), SessionMatch.liveFilterActive(ui.finderQuery) else { return false }
-        keyHighlighted = true
+        ui.keyHighlighted = true
         return true
     }
 

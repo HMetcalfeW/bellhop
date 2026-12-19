@@ -162,6 +162,20 @@ import Testing
         #expect(RowText.activity(s).text.hasPrefix("Explore asks: "))
     }
 
+    @Test func aCodexWorkerPermissionNamesTheDisambiguatedWorker() throws {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(agentEnvelope("SessionStart", session: "root", agent: "codex", ts: 1))
+        store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: 2,
+                                   extra: ["agent_id": "first-a123456", "agent_type": "default"]))
+        store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: 3,
+                                   extra: ["agent_id": "second-b123456", "agent_type": "default"]))
+        store.ingest(agentEnvelope("PermissionRequest", session: "root", agent: "codex", ts: 4,
+                                   extra: ["agent_id": "second-b123456", "tool_name": "Bash"]))
+
+        let root = try #require(store.sessions["root"])
+        #expect(RowText.activity(root).text == "Subagent b123456 asks: Allow Bash?")
+    }
+
     @Test func errorShowsTheMessageInTheErrorStyle() {
         var s = session()
         run(&s, [("StopFailure", ["error": "rate_limit"])])
@@ -184,15 +198,17 @@ import Testing
         #expect(Metrics.rowHeight(question()) == 80)
         #expect(Metrics.rowHeight(permission()) == 80)  // the command is its third line
         let kids = withChildren(working(tool: "Edit"), agents: [("Explore", "x", 5)])
-        #expect(Metrics.rowHeight(kids) == 78)
+        #expect(Metrics.rowHeight(kids) == 58)
+        #expect(AgentTreeLayout(session: kids, disclosure: .init()).height == AgentTreeLayout.summaryHeight)
         let shellOnly = withChildren(session(), shells: [("npm run dev", 5)])
         #expect(Metrics.rowHeight(shellOnly) == 78)
         #expect(Metrics.rowHeight(kids, peek: true) == 58)  // no child line in the peek
     }
 
-    @Test func hintsWinOverTheChildLine() {
+    @Test func actionHintsAndTheAgentSummaryHaveSeparateSpace() {
         let s = withChildren(question(), agents: [("Explore", "x", 5)])
         #expect(Metrics.rowHeight(s) == 80)
+        #expect(AgentTreeLayout(session: s, disclosure: .init()).height == AgentTreeLayout.summaryHeight)
         #expect(s.attention?.hasAction == true)
     }
 
@@ -405,7 +421,7 @@ import Testing
         let frozen = FrozenOrder(Metrics.groups([row]))
         row.phase = .attention
         row.attention = Attention(kind: .question, title: "Scope?", options: ["Global", "Project"])
-        #expect(Metrics.rowHeight(row, frozen: frozen) == 78)
+        #expect(Metrics.rowHeight(row, frozen: frozen) == 58)
         #expect(Metrics.rowHeight(row) == 80)
     }
 
@@ -478,6 +494,61 @@ import Testing
         #expect(!nextFrame(after, frozen: nil).contains(pointer))
     }
 
+    @Test(arguments: [false, true])
+    func aSubagentStartingAboveAFrozenRowDoesNotMoveIt(treeOpen: Bool) {
+        var disclosure = AgentTreeDisclosure()
+        var before = sessions([("first", .working), ("next", .working)])
+        if treeOpen {
+            before[0].subagents = [Subagent(id: "w0", type: "Explore", startedAt: at(1))]
+            disclosure.toggleSession("first")
+        }
+        let frozen = FrozenOrder(Metrics.groups(before), agentTree: disclosure)
+        var after = before
+        after[0].subagents.insert(Subagent(id: "w1", type: "Plan", startedAt: at(2)), at: 0)
+
+        func nextFrame(_ rows: [AgentSession], frozen: FrozenOrder?) -> CGFloat {
+            var y = Metrics.listPadTop
+            for group in Metrics.groups(rows, frozen: frozen) {
+                y += Metrics.sectionHeader
+                for row in group.sessions {
+                    if row.id == "next" { return y }
+                    y += Metrics.rowHeight(row, frozen: frozen)
+                        + AgentTreeLayout(session: row, disclosure: disclosure, frozen: frozen).height
+                }
+                y += Metrics.sectionGap
+            }
+            return 0
+        }
+        #expect(nextFrame(after, frozen: frozen) == nextFrame(before, frozen: frozen))
+        #expect(Metrics.contentHeight(after, [], frozen: frozen, agentTree: disclosure)
+                == Metrics.contentHeight(before, [], frozen: frozen, agentTree: disclosure))
+        // What the frozen tree cannot hold is not drawn, so it cannot be hit either.
+        let held = AgentTreeLayout(session: after[0], disclosure: disclosure, frozen: frozen)
+        #expect(held.targets.count == (treeOpen ? 2 : 0))
+
+        // Once the freeze lets go, the tree takes its live height and the rows below move.
+        let grown = treeOpen ? AgentTreeLayout.rowHeight : AgentTreeLayout.summaryHeight
+        #expect(nextFrame(after, frozen: nil) == nextFrame(before, frozen: nil) + grown)
+        #expect(AgentTreeLayout(session: after[0], disclosure: disclosure).targets.count == (treeOpen ? 3 : 1))
+    }
+
+    @Test func anAgentStartedUnderAFreezeTakesNoRowInTheFrozenTree() {
+        var disclosure = AgentTreeDisclosure()
+        var before = sessions([("first", .working), ("next", .working)])
+        before[0].subagents = [Subagent(id: "w0", type: "Explore", startedAt: at(1)),
+                               Subagent(id: "gone", type: "Plan", startedAt: at(2))]
+        disclosure.toggleSession("first")
+        let frozen = FrozenOrder(Metrics.groups(before), agentTree: disclosure)
+        // One agent ends and another starts: the frozen tree has room for a row, but not for the newcomer.
+        var after = before
+        after[0].subagents = [Subagent(id: "w0", type: "Explore", startedAt: at(1)),
+                              Subagent(id: "w1", type: "Review", startedAt: at(3))]
+        let held = AgentTreeLayout(session: after[0], disclosure: disclosure, frozen: frozen)
+        #expect(held.rows.map(\.id) == ["w0"])
+        #expect(held.height == AgentTreeLayout(session: before[0], disclosure: disclosure).height)
+        #expect(Set(AgentTreeLayout(session: after[0], disclosure: disclosure).rows.map(\.id)) == ["w0", "w1"])
+    }
+
     @Test func aNewSessionAppendsAndARemovedOneDisappears() {
         let before = sessions([("a", .working), ("b", .working)])
         let frozen = FrozenOrder(Metrics.groups(before))
@@ -508,13 +579,17 @@ import Testing
         let list = [question(), withChildren(working(tool: "Edit", id: "working"), agents: [("Explore", "x", 1)]), yourTurn("Done.", id: "done")]
         let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
         func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
-            let blocks = groups.map { Metrics.sectionHeader + $0.sessions.map { Metrics.rowHeight($0, frozen: frozen) }.reduce(0, +) }
+            let blocks = groups.map { group in
+                Metrics.sectionHeader + group.sessions.map {
+                    Metrics.rowHeight($0, frozen: frozen) + AgentTreeLayout(session: $0, disclosure: .init()).height
+                }.reduce(0, +)
+            }
                 + [Metrics.historyRow + 3 * Metrics.historyRow]  // the toggle row heads the open history
             return Metrics.listPadTop + blocks.reduce(0, +) + CGFloat(blocks.count - 1) * Metrics.sectionGap + Metrics.listPadBottom
         }
         let live = Metrics.contentHeight(list, hist, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
-        let literal: CGFloat = 4 + 106 + 104 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
+        let literal: CGFloat = 4 + 106 + 112 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
 
         // Frozen with the sections the rows had before their phases changed.
