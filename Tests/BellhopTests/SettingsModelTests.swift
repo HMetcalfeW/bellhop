@@ -495,7 +495,7 @@ private final class Rig {
         let changed = rig.store.settings
         rig.model.perform(.confirmClipDeletion("c1"))
         #expect(rig.model.clipDeletion?.assignments == [claudeAttention])
-        #expect(rig.model.clipDeletionFailure == .assignmentsChanged)
+        #expect(rig.model.clipDeletionFailure == .settingsChanged)
         #expect(rig.model.keyFocus == .cancelClipDeletion)
         #expect(rig.store.settings == changed)
         #expect(FileManager.default.fileExists(atPath: file.path))
@@ -503,6 +503,41 @@ private final class Rig {
         rig.model.perform(.confirmClipDeletion("c1"))
         #expect(rig.store.settings.choices == ["codex": ["finished": .builtin("system/Glass")]])
         #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test(arguments: [true, false])
+    func anotherStoreChangingTheSavedSettingsRequiresFreshConfirmation(addAssignment: Bool) throws {
+        let rig = Rig()
+        let copy = try rig.addClip("c1")
+        rig.store.update { $0.set(.clip("c1"), bucket: "codex", moment: .finished) }
+        rig.openSavedClips()
+        rig.model.perform(.deleteClip("c1"))
+        #expect(rig.model.clipDeletion?.assignments == [codexFinished])
+
+        let settingsFile = rig.dir.appendingPathComponent("sound-settings.json")
+        let otherStore = SoundSettingsStore(file: settingsFile, legacySound: { nil })
+        otherStore.update {
+            $0.volume = 0.75
+            $0.set(.builtin("system/Glass"), bucket: "other", moment: .error)
+            if addAssignment { $0.set(.clip("c1"), bucket: "claude", moment: .attention) }
+        }
+        rig.model.perform(.confirmClipDeletion("c1"))
+
+        let expectedAssignments = addAssignment ? [claudeAttention, codexFinished] : [codexFinished]
+        #expect(rig.model.clipDeletion?.assignments == expectedAssignments)
+        #expect(rig.model.clipDeletionFailure == .settingsChanged)
+        #expect(rig.model.keyFocus == .cancelClipDeletion)
+        #expect(rig.store.settings == otherStore.settings)
+        #expect(SoundSettingsStore(file: settingsFile, legacySound: { nil }).settings == otherStore.settings)
+        #expect(FileManager.default.fileExists(atPath: copy.path))
+
+        rig.model.perform(.confirmClipDeletion("c1"))
+        let after = SoundSettingsStore(file: settingsFile, legacySound: { nil }).settings
+        #expect(rig.model.clipDeletion == nil)
+        #expect(after.clips.isEmpty)
+        #expect(after.volume == 0.75)
+        #expect(after.choices == ["other": ["error": .builtin("system/Glass")]])
+        #expect(!FileManager.default.fileExists(atPath: copy.path))
     }
 
     @Test(arguments: [true, false])
@@ -553,6 +588,38 @@ private final class Rig {
         #expect(rig.store.settings.clips.isEmpty)
         #expect(rig.store.settings.choices.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func cancellingAfterFailedRemovalAndRollbackKeepsBothAssignmentsOnReload() throws {
+        let diskError = CocoaError(.fileWriteNoPermission)
+        var failWrite = false
+        let rig = Rig(removeSavedCopy: { _ in
+            failWrite = true
+            throw diskError
+        }, writeSettings: { data, file in
+            if failWrite { throw diskError }
+            try data.write(to: file, options: .atomic)
+        })
+        let copy = try rig.addClip("c1")
+        rig.store.update {
+            $0.set(.clip("c1"), bucket: "codex", moment: .finished)
+            $0.set(.clip("c1"), bucket: "claude", moment: .attention)
+        }
+        let before = rig.store.settings
+        rig.openSavedClips()
+        rig.model.perform(.deleteClip("c1"))
+        rig.model.perform(.confirmClipDeletion("c1"))
+        #expect(rig.model.clipDeletionFailure == .restoreFailed)
+        rig.model.perform(.cancelClipDeletion)
+
+        #expect(rig.model.clipDeletion == nil)
+        #expect(rig.store.settings == before)
+        #expect(try Data(contentsOf: copy) == Data("x".utf8))
+        let settingsFile = rig.dir.appendingPathComponent("sound-settings.json")
+        let reloaded = SoundSettingsStore(file: settingsFile, legacySound: { nil }, writeSettings: { _, _ in
+            throw diskError
+        })
+        #expect(reloaded.settings == before)
     }
 
     @Test func failedSettingsWriteLeavesAudioAndPersistedAssignmentsAndAllowsRetry() throws {

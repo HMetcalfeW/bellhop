@@ -176,16 +176,15 @@ struct ClipDraft: Equatable {
 // MARK: - The model
 
 enum ClipDeletionFailure: Equatable {
-    case assignmentsChanged, saveFailed, removeFailed, restoreFailed
+    case settingsChanged, saveFailed, removeFailed, restoreFailed
 
-    var isRetry: Bool { self != .assignmentsChanged }
+    var isRetry: Bool { self != .settingsChanged }
 
     var message: String {
         switch self {
-        case .assignmentsChanged: "Assignments changed. Review the updated list before deleting."
+        case .settingsChanged: "Sound settings changed. Review the assignments before deleting."
         case .saveFailed: "Couldn’t save the updated sound settings. The clip and its assignments are still saved."
-        case .removeFailed: "Couldn’t delete Bellhop’s copy. The clip and its assignments are still saved."
-        case .restoreFailed: "Bellhop kept the audio copy but couldn’t restore the saved assignments. Retry to finish deleting."
+        case .removeFailed, .restoreFailed: "Couldn’t delete Bellhop’s copy. The clip and its assignments are still saved."
         }
     }
 }
@@ -524,7 +523,7 @@ final class SettingsModel {
         } catch SavedClipDeletionError.changed {
             if let current = store.settings.clipDeletion(deletion.clip.id), current.clip == deletion.clip {
                 clipDeletion = current
-                clipDeletionFailure = .assignmentsChanged
+                clipDeletionFailure = .settingsChanged
             } else {
                 dismissClipDeletion()
                 notice = SettingsStatus(text: "The saved clip changed. Review it before deleting.", isError: true)

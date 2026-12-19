@@ -323,6 +323,34 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(!FileManager.default.fileExists(atPath: copiedAudio.path))
     }
 
+    @Test func aCompletedUnlinkSurvivesFailureToSaveTheFinalSettings() throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        let clip = sampleClip("A")
+        var refuseWrite = false
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, removeSavedCopy: { url in
+            try FileManager.default.removeItem(at: url)
+            refuseWrite = true
+        }, writeSettings: { data, file in
+            if refuseWrite { throw CocoaError(.fileWriteNoPermission) }
+            try data.write(to: file, options: .atomic)
+        })
+        let copy = store.clipsDir.appendingPathComponent(clip.file)
+        try Data("copy".utf8).write(to: copy)
+        store.update {
+            $0.clips = [clip]
+            $0.set(.clip(clip.id), bucket: "codex", moment: .finished)
+            $0.set(.builtin("system/Glass"), bucket: "claude", moment: .attention)
+        }
+
+        try store.deleteClip(#require(store.settings.clipDeletion(clip.id)))
+
+        let reloaded = SoundSettingsStore(file: file, legacySound: { nil }).settings
+        #expect(reloaded == store.settings)
+        #expect(reloaded.clips.isEmpty)
+        #expect(reloaded.choices == ["claude": ["attention": .builtin("system/Glass")]])
+        #expect(!FileManager.default.fileExists(atPath: copy.path))
+    }
+
     @Test(arguments: ["../outside.m4a", "subfolder", "duplicate.m4a"])
     func deletingRefusesUnsafeOrSharedFileNames(name: String) throws {
         let dir = soundTempDir()
