@@ -63,6 +63,17 @@ private func uuid7(at date: Date) -> String {
         #expect(CodexTerminals.creationTime(ofThread: "") == nil)
     }
 
+    @Test func isUUIDAcceptsASCIIHexAndRejectsFullwidthAndMalformedStrings() {
+        #expect(CodexTerminals.isUUID("01a2478b-af54-78d1-930f-225066fef282"))
+        #expect(CodexTerminals.isUUID("01A2478B-AF54-78D1-930F-225066FEF282"))
+        #expect(!CodexTerminals.isUUID("\u{FF10}1a2478b-af54-78d1-930f-225066fef282"))
+        #expect(!CodexTerminals.isUUID("\u{FF21}1a2478b-af54-78d1-930f-225066fef282"))
+        #expect(!CodexTerminals.isUUID("\u{FF41}1a2478b-af54-78d1-930f-225066fef282"))
+        #expect(!CodexTerminals.isUUID("01a2478g-af54-78d1-930f-225066fef282"))
+        #expect(!CodexTerminals.isUUID("01a2478b-af54-78d1-930f-225066fef28"))
+        #expect(!CodexTerminals.isUUID(""))
+    }
+
     @Test func argvNamingTheThreadWinsWhateverTheDirectory() {
         let procs = [
             tui(1, tty: "ttys001", start: -10, cwd: "/work/app"),

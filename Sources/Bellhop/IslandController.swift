@@ -319,6 +319,10 @@ final class IslandController: NSObject {
     private var openWork: DispatchWorkItem?
     private var jumpAttempt: UUID?
     private var runningJump: UUID?
+    private var runningJumpCancellation: JumpCancellation?
+    /// Bound only while `queueJump` is synchronously launching a jump closure, so direct
+    /// `runResume` calls outside the island jump queue keep an unscoped `JumpIO`.
+    private var dispatchingJumpCancellation: JumpCancellation?
     private var pendingJump: (() -> Void)?
     private var waitingCycle = WaitingSessionCycle()
     private var preserveFinderOnResign = false
@@ -423,16 +427,16 @@ final class IslandController: NSObject {
         followClaudeStatus()
         runJump = { [weak self] session, completion in
             guard let self else { return completion(nil) }
-            Jumper.jump(to: session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+            Jumper.jump(to: session, hints: self.store.jumpHints(for: session), io: self.currentJumpIO(), completion: completion)
         }
         runResume = { [weak self] entry, completion in
             guard let self else { return completion(nil) }
             let hints = self.store.jumpHints(forThread: entry.id, activeAt: entry.lastActive)
-            Jumper.resume(entry, hints: hints, io: self.jumpIO, completion: completion)
+            Jumper.resume(entry, hints: hints, io: self.currentJumpIO(), completion: completion)
         }
         runResumeClosed = { [weak self] session, completion in
             guard let self else { return completion(nil) }
-            Jumper.resumeClosed(session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+            Jumper.resumeClosed(session, hints: self.store.jumpHints(for: session), io: self.currentJumpIO(), completion: completion)
         }
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
@@ -1528,10 +1532,16 @@ final class IslandController: NSObject {
         }
     }
 
+    private func currentJumpIO() -> JumpIO {
+        guard let cancellation = dispatchingJumpCancellation else { return jumpIO }
+        return jumpIO.scoped(to: cancellation)
+    }
+
     private func beginJump(preserveEditor: Bool = false) -> UUID {
         let attempt = UUID()
         jumpAttempt = attempt
         pendingJump = nil
+        runningJumpCancellation?.cancel()
         clearJumpRecovery()
         preserveFinderOnResign = preserveEditor && ui.finderOpen
         if preserveEditor {
@@ -1543,17 +1553,23 @@ final class IslandController: NSObject {
         return attempt
     }
 
-    /// Finish an already-started activation before issuing a newer one so the older
+    /// Finish or cancel an already-started activation before issuing a newer one so the older
     /// terminal command cannot take focus back. Keep only the latest waiting action.
     private func queueJump(_ attempt: UUID, sessionID: String, isRecent: Bool = false,
                            run: @escaping (@escaping (JumpIssue?) -> Void) -> Void) {
         guard jumpAttempt == attempt else { return }
         let start = { [weak self] in
             guard let self else { return }
+            let cancellation = JumpCancellation()
             self.runningJump = attempt
+            self.runningJumpCancellation = cancellation
+            let previous = self.dispatchingJumpCancellation
+            self.dispatchingJumpCancellation = cancellation
+            defer { self.dispatchingJumpCancellation = previous }
             run { [weak self] issue in
                 guard let self, self.runningJump == attempt else { return }
                 self.runningJump = nil
+                self.runningJumpCancellation = nil
                 if self.jumpAttempt == attempt {
                     self.jumpAttempt = nil
                     self.presentJumpIssue(issue, sessionID: sessionID, isRecent: isRecent)
@@ -1563,7 +1579,12 @@ final class IslandController: NSObject {
                 pending?()
             }
         }
-        if runningJump == nil { start() } else { pendingJump = start }
+        if runningJump == nil {
+            start()
+        } else {
+            pendingJump = start
+            runningJumpCancellation?.cancel()
+        }
     }
 
     private func presentJumpIssue(_ issue: JumpIssue?, sessionID: String, isRecent: Bool) {
