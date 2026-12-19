@@ -3,9 +3,9 @@ import Darwin
 import Foundation
 
 /// `bellhop-hook await` and `bellhop-hook codex-await`: the second, separate PermissionRequest hook
-/// that asks the Bellhop app whether the phone has answered. It never decides anything itself: the
-/// only way it prints a verdict is an exact `{"d":"allow"}` or `{"d":"deny"}` line from a peer
-/// that is this user's own Bellhop executable. Every other path (no app, wrong peer, bad reply,
+/// that asks the Bellhop app whether the island or the phone has answered. It never decides anything
+/// itself: the only way it prints a verdict is an exact `{"d":"allow"}` or `{"d":"deny"}` line from a
+/// peer that is this user's own Bellhop executable. Every other path (no app, wrong peer, bad reply,
 /// timeout, any error) prints nothing and exits 0, so the agent shows its normal prompt.
 enum Await {
     static let allowOutput =
@@ -19,6 +19,13 @@ enum Await {
     static let fieldLimit = 4096
 
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
+
+    /// What the request carries. Codex's also names its transcript, which is how the app tells one Codex
+    /// worker's request from another's: a worker sends the parent's `session_id` and no `agent_id`.
+    /// Claude names a subagent itself, so its request carries no path.
+    static func eventFields(for agent: AgentID) -> [String] {
+        agent == .codex ? eventFields + ["transcript_path"] : eventFields
+    }
 
     private static var isDebugBuild: Bool {
         #if DEBUG
@@ -70,7 +77,7 @@ enum Await {
     static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any]) -> Data? {
         var event: [String: Any] = [:]
         var oversize = false
-        for key in eventFields {
+        for key in eventFields(for: agent) {
             guard let text = payload[key] as? String else { continue }
             if text.count > fieldLimit { oversize = true } else { event[key] = text }
         }

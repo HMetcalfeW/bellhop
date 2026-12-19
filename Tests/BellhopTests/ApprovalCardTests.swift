@@ -802,6 +802,83 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.panel.keyAllowed)
     }
 
+    /// A hover-opened island is the user's for approvals only through a click on the card. The gear, New
+    /// Task and the finder keep it open and give it the keys, and must not make the card answerable.
+    private enum Detour: CaseIterable, CustomTestStringConvertible {
+        case settings, newTask, finder
+        var testDescription: String { "\(self)" }
+
+        @MainActor func enter(_ rig: CardRig) {
+            switch self {
+            case .settings: rig.controller.perform(.settings(.open))
+            case .newTask:
+                rig.ui.taskUsage = rig.controller.taskUsage
+                rig.ui.newTaskModel = rig.controller.newTaskModel
+                rig.controller.perform(.newTask(.open))
+            case .finder: rig.controller.perform(.find)
+            }
+        }
+
+        @MainActor func leave(_ rig: CardRig) {
+            switch self {
+            case .settings: rig.controller.perform(.settings(.back))
+            case .newTask: rig.controller.perform(.newTask(.back))
+            case .finder: rig.controller.perform(.find)
+            }
+        }
+
+        @MainActor func isOpen(_ rig: CardRig) -> Bool {
+            switch self {
+            case .settings: rig.ui.settingsOpen
+            case .newTask: rig.ui.newTaskOpen
+            case .finder: rig.ui.finderOpen
+            }
+        }
+    }
+
+    @Test(arguments: Detour.allCases)
+    private func aDetourThroughAnotherPageNeverMakesAHoverOpenedCardAnswerable(_ detour: Detour) async throws {
+        let rig = try await CardRig.make(one(), opener: .hover)
+        detour.enter(rig)
+        try #require(detour.isOpen(rig), "\(detour) opened")
+        detour.leave(rig)
+        try #require(!detour.isOpen(rig), "\(detour) closed")
+        rig.controller.approvalsChanged()
+        try await rig.settle { rig.frame(.approval(.claim)) != nil || rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
+        #expect(rig.frame(.approval(.claim)) != nil, "the card still reads Click to answer")
+        #expect(rig.frame(.approvalCard) == nil && !rig.ui.approval.userOpened)
+        try await rig.armTheCard(requireArmed: false)
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.ui.hovered = .approvalCard
+        rig.chord()
+        rig.denyChord()
+        rig.controller.performApproval(.allow("r1"), input: .buttonClick)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.decisions.isEmpty, "\(detour): nothing was decided")
+        #expect(rig.panel.keyAllowed, "the island still keeps its keys for the form it opened")
+    }
+
+    @Test(arguments: Detour.allCases)
+    private func aCardAHoverOpenedIslandKeptThroughADetourIsClaimedByAClickOnIt(_ detour: Detour) async throws {
+        let rig = try await CardRig.make(one(), opener: .hover)
+        detour.enter(rig)
+        detour.leave(rig)
+        rig.controller.approvalsChanged()
+        try await rig.settle { rig.frame(.approval(.claim)) != nil }
+        try await rig.settleStable()
+        rig.advance(1)
+        try rig.click(.approval(.claim))
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
+        #expect(rig.ui.approval.userOpened && rig.events.value.isEmpty, "the click claims and decides nothing")
+        try await rig.armTheCard()
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.ui.hovered = .approvalCard
+        rig.chord()
+        #expect(rig.decisions == ["decide r1 allow"], "after the claim, the normal gestures allow")
+    }
+
     @Test func aClaimIsNotATouchForTheChord() async throws {
         let rig = try await CardRig.make(one(), opener: .hover)
         rig.advance(1)

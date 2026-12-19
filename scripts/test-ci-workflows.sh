@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Tests of the GitHub workflows' logic and shape. No network: the re-run workflow's script is
-# extracted from the workflow file and run against fixture API responses through a fake `gh`.
+# Tests of the GitHub workflows. The re-run step uses fixture API responses through a fake gh.
 #   scripts/test-ci-workflows.sh
 set -euo pipefail
 
@@ -420,15 +419,63 @@ check_not "no event field is interpolated into a run block" bash -c "
   awk '/^ +run:/ { r = 1 } r && /\\\$\\{\\{/ { print; bad = 1 } END { exit !bad }' '$RERUN'"
 
 # ---------------------------------------------------------------------------------------------
+# Required checks
+# ---------------------------------------------------------------------------------------------
+for workflow in "$MACOS" "$LINT"; do
+  pr_trigger="$(awk '
+    /^on:$/ { events = 1; next }
+    events && /^[^ #]/ { exit }
+    events && /^  pull_request:/ { pr = 1; print; next }
+    pr && /^  [^ #]/ { exit }
+    pr && /^ +[^ #]/ { print }
+  ' "$workflow")"
+  check "${workflow##*/} runs on every pull request to main" \
+    test "$pr_trigger" = $'  pull_request:\n    branches: [main]'
+  permissions="$(awk '
+    /^permissions:$/ { perms = 1; next }
+    perms && /^[^ #]/ { exit }
+    perms && /^ +[^ #]/ { print }
+  ' "$workflow")"
+  check "${workflow##*/} grants read-only contents and no other permissions" \
+    test "$permissions" = '  contents: read'
+  if [ "$workflow" = "$MACOS" ]; then
+    job_id='test'
+    job_name='Swift and hook tests'
+  else
+    job_id='lint'
+    job_name='Static checks'
+  fi
+  job_keys="$(awk -v header="  $job_id:" '
+    /^jobs:$/ { jobs = 1; next }
+    jobs && /^[^ #]/ { exit }
+    jobs && $0 == header { required = 1; next }
+    required && /^  [^ #]/ { exit }
+    required && /^    [^ #]/ { print }
+  ' "$workflow")"
+  check "${workflow##*/} keeps the required job name '$job_name'" \
+    grep -qxF "    name: $job_name" <<<"$job_keys"
+  check_not "'$job_name' has no job conditions, dependencies, matrix or permission overrides" \
+    grep -Eq '^    (if|needs|strategy|continue-on-error|permissions):' <<<"$job_keys"
+done
+
+if [ "$HAVE_JQ" = 1 ]; then
+  check "required status checks are exactly the two GitHub Actions job names" jq -es '
+    . == [{checks:[
+      {context:"Swift and hook tests", app_id:15368},
+      {context:"Static checks", app_id:15368}
+    ]}]
+  ' "$ROOT/.github/required-status-checks.json"
+else
+  skip "jq is not installed: required status checks JSON was not validated"
+fi
+
+# ---------------------------------------------------------------------------------------------
 # macos-tests.yml
 # ---------------------------------------------------------------------------------------------
-check "job name is still 'Swift and hook tests'" grep -qx '    name: Swift and hook tests' "$MACOS"
-check "job id is still 'test'" grep -qx '  test:' "$MACOS"
 check "job runs on macos-26" grep -qx '    runs-on: macos-26' "$MACOS"
 check "job timeout is still 45 minutes" grep -qx '    timeout-minutes: 45' "$MACOS"
-check "workflow permissions are still contents: read only" bash -c "awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$MACOS' | grep -qx '  contents: read'"
-check "triggers: pull_request and push on main, and a nightly schedule" \
-  bash -c "grep -q '^  pull_request:' '$MACOS' && grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
+check "triggers include push and the nightly schedule" \
+  bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
 check "first step prints swift and Xcode versions" bash -c "
   step_first=\$(awk '/^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
@@ -438,6 +485,10 @@ check "first step prints swift and Xcode versions" bash -c "
   [ -n \"\$swiftv\" ] && [ -n \"\$xcodev\" ] && [ \"\$swiftv\" -lt \"\$checkout\" ] && [ \"\$xcodev\" -lt \"\$checkout\" ] && [ \"\$swiftv\" -gt \"\$step_first\" ]"
 check "checkout still does not persist credentials" grep -qx '          persist-credentials: false' "$MACOS"
 
+for mac_step in "Run tests" "Release build has no warnings"; do
+  check_not "'$mac_step' cannot skip or ignore failures" \
+    grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$MACOS" "$mac_step")"
+done
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' has its 25 minute limit" grep -qx '        timeout-minutes: 25' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
@@ -526,15 +577,20 @@ check_not "no workflow pipes a download into a shell" grep -Eq 'curl[^|]*\|[[:sp
 # ---------------------------------------------------------------------------------------------
 # lint.yml and dependabot.yml
 # ---------------------------------------------------------------------------------------------
-check_not "lint job is not named like the required macOS check" grep -Eq '^ *name: Swift and hook tests' "$LINT"
-check "lint job runs on ubuntu-latest with read-only contents" bash -c "grep -qx '    runs-on: ubuntu-latest' '$LINT' && awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$LINT' | grep -qx '  contents: read'"
-check "lint triggers on pull_request and push to main" bash -c "grep -q '^  pull_request:' '$LINT' && grep -q '^  push:' '$LINT'"
+check "lint job runs on ubuntu-latest" grep -qx '    runs-on: ubuntu-latest' "$LINT"
+check "lint also triggers on push" grep -q '^  push:' "$LINT"
 mac_sha="$(grep -o 'actions/checkout@[0-9a-f]\{40\}' "$MACOS" | head -1)"
 check "lint pins checkout to the same SHA as the macOS workflow" bash -c "[ -n '$mac_sha' ] && grep -q '$mac_sha' '$LINT'"
 check "lint checkout does not persist credentials" grep -qx '          persist-credentials: false' "$LINT"
 check "lint downloads are verified with sha256sum -c" bash -c "[ \"\$(grep -c 'sha256sum -c' '$LINT')\" -eq 2 ]"
 check "lint runs actionlint, check-banned and the new tests" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT' && grep -q 'scripts/test-check-banned.sh' '$LINT' && grep -q 'scripts/test-ci-workflows.sh' '$LINT'"
+for lint_step in "Install shellcheck and actionlint" shellcheck; do
+  check_not "lint step '$lint_step' cannot skip or ignore failures" \
+    grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$LINT" "$lint_step")"
+done
 for lint_step in actionlint "Banned content" "Tests of the checks"; do
+  check_not "lint step '$lint_step' cannot ignore failures" \
+    grep -q '^        continue-on-error:' <<<"$(step_block "$LINT" "$lint_step")"
   check "lint step '$lint_step' runs even if an earlier step failed (so each reports on its own)" bash -c "
     step_block() { awk -v want=\"- name: \$1\" 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$LINT'; }
     step_block \"\$1\" | grep -qxF '        if: \${{ !cancelled() }}'" _ "$lint_step"
