@@ -407,7 +407,7 @@ final class IslandController: NSObject {
     private var claudeEpoch = 0
     /// The same for Antigravity's `agy-status`.
     private var agyEpoch = 0
-    /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
+    /// The one copy of the hook state. Agent connections and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
     /// Whether the user has seen a session, or had hooks when Bellhop first launched. Decided by `startSetup()`.
@@ -556,7 +556,7 @@ final class IslandController: NSObject {
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
-            // A change of the hook entry may already be running (a guide Connect or a menu install ended
+            // A change of the hook entry may already be running (a guide Connect ended
             // before the model existed): its hook row must wait, or a click would strand "Installing…".
             $0.localApproval.syncing = approvalSyncing
             if let version { $0.version = version }
@@ -1843,7 +1843,7 @@ final class IslandController: NSObject {
         }
     }
 
-    /// An install or an uninstall: the Hooks page's switches, the right-click menu and the guide's
+    /// An install or an uninstall: the Agent connections switches and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
     func runHook(_ agent: HookAgent, _ command: HookCommand) {
         // The installers rewrite the same file and take no lock, so not while an approval change does.
@@ -2549,7 +2549,14 @@ final class IslandController: NSObject {
             settingsBack(model)
         case .move(let delta):
             let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
-            let current = isDeletingClip ? model.keyFocus.map(IslandTarget.settings) : ui.hovered
+            let current: IslandTarget?
+            if isDeletingClip {
+                current = model.keyFocus.map(IslandTarget.settings)
+            } else if case .picker = model.route, let focus = highlightedSettingsRow(model) {
+                current = .settings(focus)
+            } else {
+                current = ui.hovered
+            }
             guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if case .settings(let row) = next {
                 keyHighlighted = true
@@ -2774,8 +2781,7 @@ final class IslandController: NSObject {
 
     // MARK: Menu
 
-    /// Right-click and ctrl-click. The gear opens settings instead; this is the way to Quit and the hooks.
-    /// On a live row the menu includes session actions.
+    /// Right-click and ctrl-click show the menu for the session or for Bellhop itself.
     func showMenu(with event: NSEvent, in view: NSView) {
         let id = host.flatMap { shown != .collapsed ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
         present(makeMenu(removing: id), using: presentSettingsMenu ?? { NSMenu.popUpContextMenu($0, with: event, for: view) })
@@ -2795,12 +2801,10 @@ final class IslandController: NSObject {
     }
 
     func makeMenu(removing sessionID: String? = nil) -> NSMenu {
-        // The menu shows cached statuses and refreshes both for the next open.
-        readClaudeStatus(thenEnd: false)
-        codexHooks.refresh()
         let menu = NSMenu()
         menu.autoenablesItems = false
 
+        let connections = "\(SystemRows.agentConnectionsTitle)…"
         if let sessionID, let session = store.sessions[sessionID], let context = store.sessionContext(for: sessionID) {
             let target = SessionMenuTarget(id: sessionID, context: context)
             addSessionActions(for: session, target: target, to: menu)
@@ -2809,6 +2813,11 @@ final class IslandController: NSObject {
             remove.representedObject = target
             menu.addItem(remove)
             menu.addItem(.separator())
+            let item = NSMenuItem(title: connections, action: #selector(menuOpenConnections(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = target
+            menu.addItem(item)
+            return menu
         }
 
         let title = NSMenuItem(title: "Bellhop", action: nil, keyEquivalent: "")
@@ -2816,7 +2825,7 @@ final class IslandController: NSObject {
         menu.addItem(title)
         menu.addItem(.separator())
 
-        func item(_ title: String, _ action: Selector?, on: Bool? = nil, enabled: Bool = true) {
+        func item(_ title: String, _ action: Selector, on: Bool? = nil, enabled: Bool = true) {
             let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
             i.target = self
             i.isEnabled = enabled
@@ -2830,14 +2839,7 @@ final class IslandController: NSObject {
             menu.addItem(.separator())
         }
 
-        let claudeInstalled = (sharedHooks.claude.lastCount ?? 0) > 0
-        item(claudeInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
-        item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: claudeInstalled)
-        menu.addItem(.separator())
-        let codex = codexHooks.state
-        item(codex.menuStatus, nil, enabled: false)
-        item(codex.installTitle, #selector(menuCodexInstall))
-        item("Remove Codex Hooks", #selector(menuCodexUninstall), enabled: codex.installed)
+        item(connections, #selector(menuOpenConnections(_:)))
         menu.addItem(.separator())
         item("Play Sounds", #selector(menuSound), on: soundStore.settings.enabled)
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
@@ -2948,13 +2950,13 @@ final class IslandController: NSObject {
         setFinderOpen(true, query: SessionMatch.followUpFilter + " ", replaceQuery: true)
     }
 
-    @objc private func menuInstall() { runHook(.claude, .installing) }
-
-    @objc private func menuUninstall() { runHook(.claude, .removing) }
-
-    @objc private func menuCodexInstall() { runHook(.codex, .installing) }
-
-    @objc private func menuCodexUninstall() { runHook(.codex, .removing) }
+    @objc private func menuOpenConnections(_ item: NSMenuItem) {
+        if let target = item.representedObject as? SessionMenuTarget,
+           store.sessionContext(for: target.id) != target.context { return }
+        if ui.mode != .expanded { set(.expanded, opener: .click) }
+        leaveHeld = true
+        performSettings(.openHooks)
+    }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
 

@@ -103,7 +103,8 @@ private final class Rig {
     var store: SoundSettingsStore { model.store }
     var previews: URL { dir.appendingPathComponent("previews") }
 
-    init(removeSavedCopy: ((URL) throws -> Void)? = nil, writeSettings: ((Data, URL) throws -> Void)? = nil) {
+    init(removeSavedCopy: ((URL) throws -> Void)? = nil, writeSettings: ((Data, URL) throws -> Void)? = nil,
+         beforeFetch: ((URLRequest) async -> Void)? = nil) {
         let dir = soundTempDir("settings-model")
         self.dir = dir
         let net = self.net
@@ -120,9 +121,14 @@ private final class Rig {
         let store = SoundSettingsStore(file: settingsFile, legacySound: { nil },
                                        removeSavedCopy: removeSavedCopy, writeSettings: writeSettings)
         let log = effects
+        let transport = self.fetch.fetch
+        let search = MusicPreviewSearch { request in
+            await beforeFetch?(request)
+            return try await transport(request)
+        }
         var n = 0
         model = SettingsModel(
-            store: store, tones: tones, player: player, search: fetch.search, libraries: [library],
+            store: store, tones: tones, player: player, search: search, libraries: [library],
             clips: work.clipWork, previewsDir: dir.appendingPathComponent("previews"),
             makeID: { n += 1; return "clip-\(n)" }, now: { Date(timeIntervalSince1970: 786_000_000) },
             effect: { log.list.append($0) })
@@ -279,21 +285,51 @@ private final class Rig {
 // MARK: - Assigning
 
 @Suite struct SettingsAssignTests {
-    @Test func choosingAToneAssignsAndPreviewsOnce() {
-        let rig = Rig()
+    @Test func spaceAndPlayPreviewWithoutWritingAndReturnWritesOnce() {
+        var writes = 0
+        let rig = Rig(writeSettings: { data, url in
+            writes += 1
+            try data.write(to: url, options: .atomic)
+        })
         rig.openPicker()
-        rig.model.perform(.choose(.builtin("system/Pop")))
-        #expect(rig.store.settings.choice(bucket: "codex", moment: .finished) == .builtin("system/Pop"))
-        #expect(rig.player.previews == [.choice(.builtin("system/Pop"), .finished)])
+        let before = writes
+        let choice = SoundChoice.builtin("system/Bottle")
+        let action = SettingsAction.choose(choice)
+        let play = SettingsAction.previewPicker(.choice(choice))
+        rig.model.highlight(action)
+        rig.model.perform(rig.model.spaceAction(of: action))
+        rig.model.perform(play)
+        #expect(rig.player.previews == [.choice(choice, .finished), .choice(choice, .finished)])
+        #expect(writes == before)
+        #expect(rig.model.usesDefault(codexFinished))
+        #expect(!rig.model.isTicked(choice, in: codexFinished))
+        #expect(rig.model.keyFocus == action)
+
+        rig.model.perform(rig.model.activation(of: action))
+        #expect(writes == before + 1)
+        #expect(rig.player.previews.count == 2)
+        #expect(rig.model.isTicked(choice, in: codexFinished))
+        #expect(!rig.model.usesDefault(codexFinished))
     }
 
-    @Test func choosingAClipAssignsAndPreviewsOnce() throws {
-        let rig = Rig()
+    @Test func playingASavedClipKeepsItsAssignmentAndChoosingWritesOnce() throws {
+        var writes = 0
+        let rig = Rig(writeSettings: { data, url in
+            writes += 1
+            try data.write(to: url, options: .atomic)
+        })
         try rig.addClip("c1")
-        rig.openPicker()
-        rig.model.perform(.choose(.clip("c1")))
-        #expect(rig.store.settings.choice(bucket: "codex", moment: .finished) == .clip("c1"))
-        #expect(rig.player.previews == [.choice(.clip("c1"), .finished)])
+        rig.openSavedClips()
+        let choice = SoundChoice.clip("c1")
+        let action = SettingsAction.choose(choice)
+        let before = writes
+        rig.model.perform(.previewPicker(.choice(choice)))
+        #expect(writes == before)
+        #expect(rig.model.usesDefault(codexFinished))
+        rig.model.perform(action)
+        #expect(writes == before + 1)
+        #expect(rig.model.isSelected(choice, in: codexFinished))
+        #expect(rig.player.previews == [.choice(choice, .finished)])
     }
 
     @Test func choosingNoneAssignsSilence() {
@@ -301,19 +337,48 @@ private final class Rig {
         rig.openPicker()
         rig.model.perform(.choose(.none))
         #expect(rig.store.settings.choice(bucket: "codex", moment: .finished) == SoundChoice.none)
-        #expect(rig.player.previews == [.choice(.none, .finished)])
+        #expect(rig.player.previews.isEmpty)
         #expect(rig.model.row(for: codexFinished).sound == "None")
         #expect(rig.model.row(for: codexFinished).detail.isEmpty)
     }
 
-    @Test func resetReturnsToTheDefaultAndPreviewsIt() {
+    @Test func previewingTheDefaultKeepsTheSavedChoiceUntilReset() {
         let rig = Rig()
         rig.openPicker()
         rig.model.perform(.choose(.builtin("system/Glass")))
-        rig.player.calls.removeAll()
+        rig.model.perform(rig.model.spaceAction(of: .resetSlot(codexFinished)))
+        #expect(!rig.model.usesDefault(codexFinished))
+        #expect(rig.player.previews == [.choice(SoundDefaults.choice(bucket: "codex", moment: .finished), .finished)])
         rig.model.perform(.resetSlot(codexFinished))
         #expect(rig.store.settings.choices["codex"] == nil)            // sparse again
-        #expect(rig.player.previews == [.choice(SoundDefaults.choice(bucket: "codex", moment: .finished), .finished)])
+        #expect(rig.player.previews.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func previewingAMissingDefaultUsesTheFirstAvailableTone(hasFallback: Bool) throws {
+        let rig = Rig()
+        rig.openPicker()
+        let tones = rig.model.tones.sections.flatMap(\.tones)
+        for tone in tones where !hasFallback || tone.id == "system/Pop" {
+            try FileManager.default.removeItem(at: tone.url)
+        }
+
+        rig.model.perform(.previewPicker(.defaultSound))
+        let expected: [FakePlayer.Call] = hasFallback ? [.choice(.builtin("system/Basso"), .finished)] : []
+        #expect(rig.player.previews == expected)
+        #expect(rig.model.defaultName(for: codexFinished) == (hasFallback ? "Basso" : "Unavailable"))
+        #expect(rig.model.status.isError == !hasFallback)
+        #expect(rig.model.usesDefault(codexFinished))
+    }
+
+    @Test func anUnavailableSavedClipPreviewKeepsTheDefault() throws {
+        let rig = Rig()
+        try rig.addClip("gone", onDisk: false)
+        rig.openSavedClips()
+        rig.model.perform(.previewPicker(.choice(.clip("gone"))))
+        #expect(rig.model.status.isError)
+        #expect(rig.player.previews.isEmpty)
+        #expect(rig.model.usesDefault(codexFinished))
     }
 
     @Test func choosingOutsideThePickerIsIgnored() {
@@ -824,6 +889,34 @@ private final class Rig {
         #expect(rig.model.tab == .files)
     }
 
+    @Test func backFromClippingAToneRestoresItsFilterAndPosition() async {
+        let rig = Rig()
+        rig.openPicker()
+        rig.model.setQuery("in")
+        let row = SettingsAction.choose(.builtin("system/Ping"))
+        let top = SettingsAction.choose(.builtin("system/Tink"))
+        let before = rig.model.keyRows
+        #expect(before.contains(row) && before.contains(top))
+        rig.model.highlight(row)
+        rig.model.setPickerScrollRow(top, slot: codexFinished, tab: .builtin)
+        rig.model.perform(.clipTone("system/Ping"))
+        await rig.settle()
+        #expect(rig.model.route == .clip(codexFinished))
+        rig.model.perform(.back)
+        #expect(rig.model.route == .picker(codexFinished))
+        #expect(rig.model.query == "in")
+        #expect(rig.model.keyRows == before)
+        #expect(rig.model.pickerScrollRow == top)
+        #expect(rig.model.keyFocus == row)
+        #expect(rig.store.settings.choices.isEmpty)
+
+        rig.model.perform(.editSlot(claudeAttention))
+        rig.model.setPickerScrollRow(top, slot: codexFinished, tab: .builtin)
+        #expect(rig.model.query.isEmpty)
+        #expect(rig.model.pickerScrollRow == nil)
+        #expect(rig.model.keyFocus == nil)
+    }
+
     @Test(arguments: [
         ("Blue in Green", "blue", true), ("Blue in Green", "GREEN", true), ("Beyoncé", "beyonce", true),
         ("Blue", "", true), ("Blue", "  ", true), ("Blue", "red", false),
@@ -836,6 +929,33 @@ private final class Rig {
 // MARK: - Library
 
 @Suite struct SettingsLibraryTests {
+    @Test func playPreviewsALocalSongAndReturnOpensTheFilteredClip() async throws {
+        let rig = Rig()
+        let file = rig.dir.appendingPathComponent("local.wav")
+        let song = rig.song("Local song", "An Artist", local: file)
+        await rig.openLibrary(songs: [song, rig.song()])
+        rig.model.setQuery("local")
+        let row = SettingsAction.librarySong(song.id)
+        rig.model.highlight(row)
+        rig.model.setPickerScrollRow(row, slot: codexFinished, tab: .library("fake"))
+        rig.model.perform(.previewPicker(.song(song.id)))
+        await rig.settle()
+        #expect(rig.model.route == .picker(codexFinished))
+        #expect(rig.player.previews == [.file(file, ClipSpec(start: 0, length: SoundPlayer.maxDuration,
+                                                            fade: ClipSpec.defaultFade), .finished)])
+        #expect(rig.fetch.requests.isEmpty)
+        #expect(rig.store.settings.choices.isEmpty)
+
+        rig.model.perform(rig.model.activation(of: row))
+        await rig.settle()
+        #expect(try #require(rig.model.draft).source == file)
+        rig.model.perform(.back)
+        #expect(rig.model.query == "local")
+        #expect(rig.model.keyRows == [row])
+        #expect(rig.model.pickerScrollRow == row)
+        #expect(rig.model.keyFocus == row)
+        #expect(rig.store.settings.choices.isEmpty)
+    }
     @Test func theLibraryIsAskedOnlyWhenItsTabOpens() async {
         let rig = Rig()
         rig.openPicker()
@@ -947,17 +1067,19 @@ private final class Rig {
         #expect(rig.searchRequests.count == 1)
     }
 
-    @Test func aSongWithoutAMatchStaysInThePickerAndSaysSo() async {
+    @Test(arguments: [false, true])
+    func aSongWithoutAMatchStaysInThePickerAndSaysSo(preview: Bool) async {
         let rig = Rig()
         rig.net.body = Data(PreviewFixtures.empty.utf8)
         let song = rig.song("Nothing Here", "Nobody")
         await rig.openLibrary(songs: [song])
-        rig.model.perform(.librarySong(song.id))
+        rig.model.perform(preview ? .previewPicker(.song(song.id)) : .librarySong(song.id))
         await rig.settle()
         #expect(rig.model.route == .picker(codexFinished))
         #expect(rig.model.draft == nil)
         #expect(rig.model.songNote("fake", song) == "No preview")
         #expect(rig.model.libraryState("fake").findingSong == nil)
+        #expect(rig.player.previews.isEmpty)
     }
 
     @Test func aFetchErrorShowsInTheStatusLine() async {
@@ -1043,6 +1165,75 @@ private final class Rig {
 // MARK: - Search
 
 @Suite struct SettingsSearchTests {
+    @Test func spacePreviewsAResultAndReturnOpensClipWithoutAssigning() async throws {
+        var writes = 0
+        let rig = Rig(writeSettings: { _, _ in writes += 1 })
+        rig.openPicker()
+        let before = writes
+        rig.model.perform(.tab(.search))
+        rig.model.setQuery("come together")
+        rig.model.perform(.submitSearch)
+        await rig.settle()
+        let row = SettingsAction.searchResult(1001)
+        let top = SettingsAction.searchResult(1002)
+        let results = rig.model.search.results
+        rig.model.setPickerScrollRow(top, slot: codexFinished, tab: .search)
+        rig.model.highlight(row)
+        rig.model.perform(rig.model.spaceAction(of: row))
+        await rig.settle()
+        #expect(rig.model.route == .picker(codexFinished))
+        #expect(rig.model.draft == nil)
+        #expect(writes == before)
+        let audio = try #require(rig.work.inspected.last)
+        #expect(rig.player.previews == [.file(audio, ClipSpec(start: 0, length: SoundPlayer.maxDuration,
+                                                             fade: ClipSpec.defaultFade), .finished)])
+
+        rig.model.perform(rig.model.activation(of: row))
+        await rig.settle()
+        #expect(rig.model.route == .clip(codexFinished))
+        #expect(writes == before)
+        #expect(!FileManager.default.fileExists(atPath: audio.path))
+        rig.model.perform(try #require(rig.model.keyBack()))
+        #expect(rig.model.route == .picker(codexFinished))
+        #expect(rig.model.tab == .search)
+        #expect(rig.model.query == "come together")
+        #expect(rig.model.search.results == results)
+        #expect(rig.model.pickerScrollRow == top)
+        #expect(rig.model.keyFocus == row)
+        #expect(rig.searchRequests.count == 1)
+        #expect(writes == before)
+    }
+
+    @Test(arguments: [false, true])
+    func anInFlightSearchCannotPublishForAnOldQueryOrSlot(changeSlot: Bool) async {
+        let (started, didStart) = AsyncStream<Void>.makeStream()
+        let (release, mayFinish) = AsyncStream<Void>.makeStream()
+        let rig = Rig(beforeFetch: { _ in
+            didStart.yield(())
+            var iterator = release.makeAsyncIterator()
+            _ = await iterator.next()
+        })
+        rig.openPicker()
+        rig.model.perform(.tab(.search))
+        rig.model.setQuery("old")
+        rig.model.perform(.submitSearch)
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        if changeSlot {
+            rig.model.perform(.editSlot(claudeAttention))
+            rig.model.perform(.tab(.search))
+        }
+        rig.model.setQuery("new")
+        mayFinish.yield(())
+        await rig.settle()
+        #expect(rig.model.query == "new")
+        #expect(rig.model.search.phase == .idle)
+        #expect(rig.model.search.results.isEmpty)
+        rig.model.perform(.previewPicker(.track(1001)))
+        #expect(rig.player.previews.isEmpty)
+        #expect(rig.fetch.requests.count == 1)
+    }
+
     @Test func aResultOpensTheEditorWithPreviewAttribution() async throws {
         let rig = Rig()
         rig.openPicker()
@@ -1131,7 +1322,8 @@ private final class Rig {
         #expect(rig.model.status.text == SettingsRows.message(for: PreviewError.offline))
     }
 
-    @Test func anUnreadableDownloadIsAnErrorAndLeavesNoFile() async {
+    @Test(arguments: [false, true])
+    func anUnreadableDownloadIsAnErrorAndLeavesNoFile(preview: Bool) async {
         let rig = Rig()
         rig.work.inspectFallback = .failure(.noAudio)
         rig.openPicker()
@@ -1139,12 +1331,13 @@ private final class Rig {
         rig.model.setQuery("x")
         rig.model.perform(.submitSearch)
         await rig.settle()
-        rig.model.perform(.searchResult(1001))
+        rig.model.perform(preview ? .previewPicker(.track(1001)) : .searchResult(1001))
         await rig.settle()
         #expect(rig.model.route == .picker(codexFinished))
         #expect(rig.model.draft == nil)
         #expect(rig.model.status == SettingsStatus(text: ClipError.noAudio.message, isError: true))
         #expect(rig.model.search.downloading == nil)
+        #expect(rig.player.previews.isEmpty)
         #expect(((try? FileManager.default.contentsOfDirectory(atPath: rig.previews.path)) ?? []).isEmpty)
     }
 
