@@ -1125,7 +1125,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 }
 
 enum PhoneSettingsDemoState: String, CaseIterable {
-    case setup, manual, configured, subscription, mixed, paused, disconnect, scan, compare, expired
+    case setup, manual, configured, externalOn = "external-on", subscription, mixed, paused, disconnect, scan, compare, expired
     case equalCounts = "equal-counts"
     case testError = "test-error"
     case rootPaused = "root-phone-paused"
@@ -1134,6 +1134,7 @@ enum PhoneSettingsDemoState: String, CaseIterable {
 
     var hover: SettingsAction? {
         switch self {
+        case .externalOn: return .phone(.toggleExternalAlerts)
         case .mixed: return .phone(.toggleMoment(.claude, .finished))
         case .disconnect: return .phone(.cancelDisconnect)
         default: return nil
@@ -1142,7 +1143,9 @@ enum PhoneSettingsDemoState: String, CaseIterable {
 
     @MainActor
     func makeModel() -> SettingsModel {
-        let phone = PhoneSettingsModel(previewSetup: setupFixture, copy: { _ in false })
+        let phone = PhoneSettingsModel(previewSetup: setupFixture,
+                                       externalAlertsEnabled: self == .externalOn,
+                                       copy: { _ in false })
         phone.notifications = PhoneNotifications(secrets: FixtureStore(data: configFixture),
                                                  presence: FixturePresence(), clock: FixtureClock(),
                                                  makeTransport: { _, _ in FixtureTransport() })

@@ -47,6 +47,7 @@ if args.count > 1 {
     case "codex-await": Await.run(agent: .codex)
     case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
     case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
+    case "notify": exit(ExternalNotify.run(args.dropFirst(2)))
     #if DEBUG
     case "--probe-isolated-test-overrides":
         print("BELLHOP_DEBUG_TEST_OVERRIDES=1")
@@ -103,6 +104,13 @@ if args.count > 1 {
                                         Claude's settings.json is edited as text after a backup;
                                         Codex's config goes through its app-server. Exit 0 written,
                                         1 refused or failed (the result says which), 2 bad arguments
+          bellhop-hook notify --source NAME (--clear | --id ID --kind KIND [--urgency LEVEL] --title TEXT [...]) [--timeout 2]
+                                        publish a single-notice external snapshot to Bellhop's
+                                        external.sock. Each --source owns a level-triggered snapshot
+                                        (1 notice per --source replaces prior notices from that
+                                        source; --clear sends notices: []; --source doorman is
+                                        reserved). Run `bellhop-hook notify --help` for all flags.
+                                        Exit 0 accepted, 1 error or rejected, 124 timeout
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex, with `agy` for Antigravity.
@@ -133,19 +141,22 @@ guard let event = dialect.event(from: payload) else { exit(0) }
 
 // MARK: Which process and terminal is this?
 
-let agent = ProcessTree.firstNonShell(from: getppid())
+let processEnv = ProcessInfo.processInfo.environment
+let walkedAgent = ProcessTree.firstNonShell(from: getppid())
 
-var agentPid = agent?.pid ?? 0
-if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {
-    agentPid = p  // used by scripts/demo.sh
+var agentPid = walkedAgent?.pid ?? 0
+var pidOverridden = false
+if let override = processEnv["BELLHOP_PID"], !override.isEmpty {
+    pidOverridden = true
+    agentPid = Int32(override) ?? 0  // used by scripts/demo.sh
 }
 
-// When that process started: a pid alone is reused, so Bellhop compares this before it trusts the
-// pid is still the same session. Read for the pid actually reported, override included.
-let agentStarted = agentPid > 0 ? ProcessTree.entry(of: agentPid)?.started : nil
+// Read start time and controlling terminal from the reported pid itself so an override never pairs
+// one process's pid with an ancestor's tty, and omit start fields when the pid is gone or a zombie.
+let agentEntry = agentPid > 0 ? ProcessTree.entry(of: agentPid) : nil
 
 var tty = ""
-if let p = agent, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
+if let p = agentEntry, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
     let s = String(cString: name)
     if s != "??" { tty = s }
 }
@@ -155,7 +166,6 @@ let envKeys = [
     "TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR",
     "CLAUDE_CODE_ENTRYPOINT",
 ]
-let processEnv = ProcessInfo.processInfo.environment
 var env: [String: String] = [:]
 for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
 
@@ -163,12 +173,17 @@ var envelope: [String: Any] = [
     "v": 1,
     "agent": hookAgent.rawValue,
     "pid": Int(agentPid),
+    "pid_overridden": pidOverridden,
     "tty": tty,
     "ts": Date().timeIntervalSince1970,
     "env": env,
     "event": event,
 ]
-if let agentStarted { envelope["pid_started"] = agentStarted }
+if let agentEntry {
+    envelope["pid_started"] = agentEntry.started
+    envelope["pid_started_sec"] = NSNumber(value: agentEntry.startedExact.tvSec)
+    envelope["pid_started_usec"] = NSNumber(value: agentEntry.startedExact.tvUsec)
+}
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
 // Set only on the agents Bellhop's own classifier command starts: those sessions are not the user's.
 if processEnv["BELLHOP_CLASSIFIER"] == "1" { envelope["classifier"] = true }

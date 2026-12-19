@@ -144,7 +144,11 @@ private struct CachedIslandField: View {
 
     var body: some View {
         let frame = display.visibleFrame(for: request, preferences: preferences)
-        IslandFieldImage(image: frame?.image, scale: frame?.request.scale ?? request.scale)
+        // Keep the task mounted while the first frame or a new palette is loading.
+        Color.clear
+            .overlay {
+                IslandFieldImage(image: frame?.image, scale: frame?.request.scale ?? request.scale)
+            }
             .task(id: request) {
                 await display.update(request, preferences: preferences)
             }

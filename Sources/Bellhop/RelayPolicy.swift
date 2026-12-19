@@ -1281,6 +1281,9 @@ final class RateLimiter: @unchecked Sendable {
     static let alertKeyInterval: TimeInterval = 30
     static let bucketSize = 10.0
     static let bucketRefill: TimeInterval = 30
+    static let externalBucketSize = 4.0
+    static let externalBucketRefill: TimeInterval = 60
+    static let externalDailyCap = 30
     static let dailyCap = 200
     static let approvalReserve = 50
     static let day: TimeInterval = 86_400
@@ -1297,10 +1300,15 @@ final class RateLimiter: @unchecked Sendable {
     private var tokensAt: TimeInterval
     private var held: Set<String> = []
     private var publishes: [TimeInterval] = []
+    private var externalTokens = RateLimiter.externalBucketSize
+    private var externalTokensAt: TimeInterval
+    private var externalPublishes: [TimeInterval] = []
 
     init(clock: RelayClock) {
         self.clock = clock
-        tokensAt = clock.uptime
+        let start = clock.uptime
+        tokensAt = start
+        externalTokensAt = start
     }
 
     // MARK: approvals
@@ -1370,6 +1378,26 @@ final class RateLimiter: @unchecked Sendable {
         guard tokens >= 1 else { return false }
         tokens -= 1
         record(now)
+        return true
+    }
+
+    /// Admits one external-signal alert under the shared non-approval daily budget (`< 150`),
+    /// the external daily cap (`< 30`), and the external burst bucket (`4`, `60 s` refill).
+    /// Mutates nothing when dropped.
+    func admitExternal() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = clock.uptime
+        let activePublishes = publishes.filter { now - $0 < Self.day }
+        guard activePublishes.count < Self.dailyCap - Self.approvalReserve else { return false }
+        let activeExternal = externalPublishes.filter { now - $0 < Self.day }
+        guard activeExternal.count < Self.externalDailyCap else { return false }
+        let refilled = min(Self.externalBucketSize,
+                           externalTokens + max(0, now - externalTokensAt) / Self.externalBucketRefill)
+        guard refilled >= 1 else { return false }
+        publishes = activePublishes + [now]
+        externalPublishes = activeExternal + [now]
+        externalTokens = refilled - 1
+        externalTokensAt = now
         return true
     }
 

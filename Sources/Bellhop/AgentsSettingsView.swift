@@ -84,11 +84,7 @@ private struct AgentsListFrame<Content: View>: View {
         }
             .frame(maxHeight: .infinity, alignment: .top)
             .clipped()
-            .background(
-                GeometryReader { g in
-                    Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
-                }
-            )
+            .scrollRegionViewport(.subMode)
     }
 }
 

@@ -75,7 +75,7 @@ jobs:
     runs-on: macos-26
     # Generous, because time spent waiting for a macOS runner has cancelled jobs before a
     # single step ran. scripts/test.sh's run guard, and then the step limits below, catch a real hang.
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Toolchain versions
         id: toolchain
@@ -99,12 +99,12 @@ jobs:
           path: ${{ runner.temp }}/swiftpm-cache
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
       - name: Run tests
-        # A hang fails this step and the log is kept. A full run takes up to about 20 minutes on a slow
+        # A hang fails this step and the log is kept. A full run takes roughly 25-28 minutes on a slow
         # hosted runner, and the run guard stops a stage after 300 s of silence and names what hung. The
         # limit covers both, so the guard's report reaches the log before this limit cuts it off. bash
         # runs with pipefail, so the step still fails when scripts/test.sh does, even though its
         # output goes through tee.
-        timeout-minutes: 25
+        timeout-minutes: 40
         shell: bash
         env:
           BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache

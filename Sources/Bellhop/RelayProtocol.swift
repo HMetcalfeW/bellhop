@@ -1,3 +1,4 @@
+import BellhopSupport
 import CryptoKit
 import Foundation
 
@@ -131,17 +132,48 @@ enum NtfyLine {
 // MARK: - Alert (clear text)
 
 struct AlertMessage: Equatable {
-    enum Kind: Equatable { case needsYou, finished, error, needsYouAtMac, coalesced(Int) }
+    enum ExternalSignal: String, Equatable, CaseIterable {
+        case readyToMerge = "Local PR signal \u{00B7} ready to merge"
+        case reviewPassed = "Local PR signal \u{00B7} review passed"
+        case changesRequested = "Local PR signal \u{00B7} review feedback"
+        case ciFailed = "Local PR signal \u{00B7} checks failed"
+        case conflict = "Local PR signal \u{00B7} merge conflict"
+        case merged = "Local PR signal \u{00B7} merged"
+        case mergedDifferentHead = "Local PR signal \u{00B7} merge needs review"
+
+        init?(_ behavior: ExternalNoticeBehavior) {
+            guard let canonical = ExternalWire.behavior(for: behavior.kind, urgency: behavior.urgency),
+                  let message = canonical.ntfyMessage,
+                  let signal = Self(rawValue: message) else { return nil }
+            self = signal
+        }
+
+        var priority: Int {
+            switch self {
+            case .readyToMerge, .changesRequested, .mergedDifferentHead: 4
+            case .reviewPassed, .ciFailed, .conflict, .merged: 3
+            }
+        }
+    }
+
+    enum Kind: Equatable {
+        case needsYou, finished, error, needsYouAtMac, coalesced(Int)
+        case external(ExternalSignal)
+    }
 
     static let title = "Bellhop"
     static let maxSessionTitle = 40
 
     var kind: Kind
-    var agentLabel: String
+    var agentLabel: String = ""
     /// Only when "Session name on lock screen" is on; must already be redacted by the caller.
     var sessionTitle: String?
     /// Present only for approval requests; the click URL carries nothing else.
     var requestId: String?
+
+    static func external(_ signal: ExternalSignal) -> AlertMessage {
+        AlertMessage(kind: .external(signal))
+    }
 
     var text: String {
         let base: String
@@ -151,6 +183,7 @@ struct AlertMessage: Equatable {
         case .error: base = "\(agentLabel) hit an error"
         case .needsYouAtMac: base = "\(agentLabel) needs you at the Mac"
         case .coalesced(let n): return "\(n) sessions need you"
+        case .external(let signal): return signal.rawValue
         }
         guard let sessionTitle, !sessionTitle.isEmpty else { return base }
         return base + " \u{00B7} " + String(sessionTitle.prefix(Self.maxSessionTitle))
@@ -160,12 +193,14 @@ struct AlertMessage: Equatable {
         switch kind {
         case .needsYou, .needsYouAtMac, .coalesced: 4
         case .finished, .error: 3
+        case .external(let signal): signal.priority
         }
     }
 
     /// The body published to the server root; no tags, attachments, actions or icon.
     func json(topic: String, pageURL: String) -> [String: Any] {
         var out: [String: Any] = ["topic": topic, "title": Self.title, "message": text, "priority": priority]
+        if case .external = kind { return out }
         if let requestId { out["click"] = pageURL + "#r=" + requestId }
         return out
     }

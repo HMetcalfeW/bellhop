@@ -3103,4 +3103,89 @@ struct RateLimiterTests {
         let (limiter, _) = make()
         for _ in 1...12 { #expect(limiter.admitAlert(session: "a", moment: "needs", approval: true) == .send) }
     }
+
+    // MARK: external alerts
+
+    @Test("external alerts burst to 4, refill one token per 60 s, and cap at 4")
+    func externalBurstAndRefill() {
+        let (limiter, clock) = make()
+        for i in 1...4 { #expect(limiter.admitExternal(), "burst \(i)") }
+        #expect(!limiter.admitExternal(), "5th in burst")
+        clock.advance(59)
+        #expect(!limiter.admitExternal(), "not yet refilled at 59 s")
+        clock.advance(1)
+        #expect(limiter.admitExternal(), "refilled 1 token at 60 s")
+        #expect(!limiter.admitExternal(), "empty again")
+        clock.advance(100_000)
+        for i in 1...4 { #expect(limiter.admitExternal(), "capped burst \(i)") }
+        #expect(!limiter.admitExternal(), "bucket never holds more than 4")
+    }
+
+    @Test("external alerts cap at 30 per 24 h while leaving remaining session and approval budgets intact")
+    func externalDailyCap() {
+        let (limiter, clock) = make()
+        for i in 1...30 {
+            #expect(limiter.admitExternal(), "external \(i)")
+            clock.advance(60)
+        }
+        #expect(!limiter.admitExternal(), "31st external in 24 h")
+        // Dropped external calls do not consume the shared 150 non-approval budget.
+        for i in 1...120 {
+            #expect(limiter.admitAlert(session: "s\(i)", moment: "m") == .send, "ordinary \(i)")
+            clock.advance(31)
+        }
+        #expect(limiter.admitAlert(session: "s121", moment: "m") == .dropped, "151st non-approval publish")
+        for i in 1...50 {
+            #expect(limiter.admitAlert(session: "r\(i)", moment: "m", approval: true) == .send, "approval \(i)")
+        }
+        #expect(limiter.admitAlert(session: "r51", moment: "m", approval: true) == .dropped, "201st publish")
+        clock.advance(86_400)
+        #expect(limiter.admitExternal(), "external window rolled over")
+    }
+
+    @Test("shared 150 non-approval cap blocks external alerts while preserving the 50 approval reserve")
+    func externalSharesNonApprovalDailyBudget() {
+        let (limiter, clock) = make()
+        for i in 1...148 {
+            #expect(limiter.admitAlert(session: "s\(i)", moment: "m") == .send)
+            clock.advance(31)
+        }
+        #expect(limiter.admitExternal())
+        #expect(limiter.admitExternal())
+        clock.advance(60)
+        #expect(!limiter.admitExternal(), "151st non-approval publish blocked")
+        #expect(limiter.admitAlert(session: "extra", moment: "m") == .dropped)
+        for i in 1...50 {
+            #expect(limiter.admitAlert(session: "a\(i)", moment: "m", approval: true) == .send)
+        }
+        #expect(limiter.admitAlert(session: "a51", moment: "m", approval: true) == .dropped)
+    }
+
+    @Test("dropped external alerts mutate nothing and never disturb held session alerts")
+    func externalDropMutatesNothing() {
+        let (limiter, clock) = make()
+        for i in 1...10 { #expect(limiter.admitAlert(session: "s\(i)", moment: "attention") == .send) }
+        #expect(limiter.admitAlert(session: "held-session", moment: "attention") == .held)
+        // Session bucket exhaustion does not block external tokens, and external admits do not clear `held`.
+        for _ in 1...4 { #expect(limiter.admitExternal()) }
+        #expect(!limiter.admitExternal())
+        clock.advance(30)
+        #expect(limiter.admitAlert(session: "next-session", moment: "attention") == .coalesced(sessions: 2))
+
+        // Verify a daily-cap drop does not consume a remaining external token
+        // when the last external admit is less than 60 s before the first publish expires.
+        let (exactLimiter, exactClock) = make()
+        #expect(exactLimiter.admitAlert(session: "first", moment: "m") == .send)
+        exactClock.advance(86_380 - (145 * 31))
+        for i in 1...146 {
+            #expect(exactLimiter.admitAlert(session: "mid-\(i)", moment: "m") == .send)
+            if i < 146 { exactClock.advance(31) }
+        }
+        // Clock is at 86_380 with 147 session publishes; spend 3 of 4 external tokens to reach 150.
+        for _ in 1...3 { #expect(exactLimiter.admitExternal()) }
+        #expect(!exactLimiter.admitExternal(), "dropped at 150; the 4th external token must survive")
+        exactClock.advance(25) // Clock is 86_405: `first` expired, and only 25 s (< 60 s) elapsed since external admits.
+        #expect(exactLimiter.admitExternal(), "preserved 4th external token admits once 1 daily slot frees")
+        #expect(!exactLimiter.admitExternal(), "no extra token was minted within 25 s")
+    }
 }

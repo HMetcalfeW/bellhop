@@ -3,14 +3,71 @@ import Foundation
 
 /// Reads the process table with `sysctl`. No subprocess, no signal.
 public enum ProcessTree {
+    /// Exact kernel `p_starttime` (`timeval`) of a process, avoiding `Double` rounding and
+    /// sub-second PID-reuse collisions.
+    public struct KernelStartTime: Hashable, Sendable {
+        public let tvSec: Int64
+        public let tvUsec: Int32
+
+        public init(tvSec: Int64, tvUsec: Int32) {
+            self.tvSec = tvSec
+            self.tvUsec = tvUsec
+        }
+
+        public init(_ tv: timeval) {
+            self.tvSec = Int64(tv.tv_sec)
+            self.tvUsec = Int32(tv.tv_usec)
+        }
+
+        /// Converts a `Date` to microsecond fields for test fixtures that construct timestamps as `Date`.
+        public init(approximating date: Date) {
+            let seconds = date.timeIntervalSince1970
+            guard seconds.isFinite,
+                  seconds >= Double(Int64.min / 2),
+                  seconds <= Double(Int64.max / 2) else {
+                self.tvSec = 0
+                self.tvUsec = 0
+                return
+            }
+            let whole = floor(seconds)
+            let roundedUsec = Int64(((seconds - whole) * 1_000_000).rounded())
+            if roundedUsec >= 1_000_000 {
+                self.tvSec = Int64(whole) + 1
+                self.tvUsec = 0
+            } else {
+                self.tvSec = Int64(whole)
+                self.tvUsec = Int32(max(0, roundedUsec))
+            }
+        }
+
+        public var secondsSince1970: Double {
+            Double(tvSec) + Double(tvUsec) / 1_000_000
+        }
+
+        public var date: Date {
+            Date(timeIntervalSince1970: secondsSince1970)
+        }
+    }
+
     /// One process as the hook and the app need it.
-    public struct Entry {
+    public struct Entry: Equatable, Sendable {
         public let pid: pid_t
         public let ppid: pid_t
         public let tdev: dev_t
         public let comm: String
         /// Seconds since 1970 when it started; with the pid it tells a process from a later one that reused the pid.
         public let started: Double
+        /// Exact kernel `p_starttime` (`tv_sec`, `tv_usec`) without floating-point rounding.
+        public let startedExact: KernelStartTime
+
+        public init(pid: pid_t, ppid: pid_t, tdev: dev_t, comm: String, started: Double, startedExact: KernelStartTime) {
+            self.pid = pid
+            self.ppid = ppid
+            self.tdev = tdev
+            self.comm = comm
+            self.started = started
+            self.startedExact = startedExact
+        }
     }
 
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
@@ -91,15 +148,29 @@ public enum ProcessTree {
         return withUnsafeBytes(of: &comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
 
-    /// One process by pid (`KERN_PROC_PID`); nil when it is gone.
+    /// Exact kernel start time of `info`, or `nil` when `info` is a zombie (`SZOMB`) or invalid.
+    public static func kernelStartTime(of info: kinfo_proc) -> KernelStartTime? {
+        guard info.kp_proc.p_pid > 0, info.kp_proc.p_stat != SZOMB else { return nil }
+        return KernelStartTime(info.kp_proc.p_starttime)
+    }
+
+    /// Exact kernel start time of `pid` (`KERN_PROC_PID`); `nil` when gone, non-positive, or `SZOMB`.
+    public static func startTime(of pid: pid_t) -> KernelStartTime? {
+        entry(of: pid)?.startedExact
+    }
+
+    /// One process by pid (`KERN_PROC_PID`); nil when it is gone, non-positive, or a zombie (`SZOMB`).
     public static func entry(of pid: pid_t) -> Entry? {
+        guard pid > 0 else { return nil }
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-        let start = info.kp_proc.p_starttime
-        let started = Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
-        return Entry(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name(of: info), started: started)
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
+              size > 0,
+              info.kp_proc.p_pid == pid,
+              let startedExact = kernelStartTime(of: info) else { return nil }
+        return Entry(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev,
+                     comm: name(of: info), started: startedExact.secondsSince1970, startedExact: startedExact)
     }
 
     /// `pid` itself unless it is a shell, else the first ancestor that is not one: Claude may run

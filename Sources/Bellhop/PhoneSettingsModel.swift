@@ -18,7 +18,7 @@ enum PhoneAlertAgent: String, CaseIterable {
 enum PhoneSettingsAction: Hashable {
     case setup, restart, manual, copyTopic, confirmPairing, cancelPairing, reload, subscription
     case togglePaused, retryPause, toggleAway, decreaseAway, increaseAway
-    case moments(PhoneAlertAgent), toggleMoment(PhoneAlertAgent, SoundMoment)
+    case moments(PhoneAlertAgent), toggleMoment(PhoneAlertAgent, SoundMoment), toggleExternalAlerts
     case sendTest, askDisconnect, cancelDisconnect, confirmDisconnect
 }
 
@@ -33,6 +33,11 @@ final class PhoneSettingsModel {
     private let onComparison: () -> Void
     private let copy: (String) -> Bool
 
+    static let externalProvenanceFooter =
+        "Sends fixed “Local PR signal” text only, never titles, links, or paths. "
+        + "Any process under your Mac user account can post a local signal."
+
+    var externalAlertsEnabled = false
     var confirmingDisconnect = false
     var testResult: TestResult?
     private(set) var notice: SettingsStatus?
@@ -43,6 +48,7 @@ final class PhoneSettingsModel {
     @ObservationIgnored private var testAttempt: UUID?
 
     init(pairing: PhonePairing? = nil, previewSetup: PhonePairing.State? = nil,
+         externalAlertsEnabled: Bool = false,
          onComparison: @escaping () -> Void = {},
          copy: @escaping (String) -> Bool = { topic in
              let pasteboard = NSPasteboard.general
@@ -52,6 +58,7 @@ final class PhoneSettingsModel {
          }) {
         self.pairing = pairing
         self.previewSetup = previewSetup
+        self.externalAlertsEnabled = externalAlertsEnabled
         self.onComparison = onComparison
         self.copy = copy
     }
@@ -172,6 +179,7 @@ final class PhoneSettingsModel {
             if preferences.awayMinutes < Int.max { actions.append(.increaseAway) }
         }
         actions += PhoneAlertAgent.allCases.map { .moments($0) }
+        actions.append(.toggleExternalAlerts)
         if pendingStop == .pause {
             actions.append(.retryPause)
         } else if !preferences.paused, testResult != .sending {
@@ -299,6 +307,7 @@ final class PhoneSettingsModel {
         guard let notifications else { return }
         do {
             try notifications.unpair()
+            externalAlertsEnabled = false
             clearPageFeedback()
         } catch {
             notice = nil

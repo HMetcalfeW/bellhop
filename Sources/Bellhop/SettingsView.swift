@@ -501,8 +501,8 @@ struct SettingsList<Content: View>: View {
             .background {
                 if tracksRegion {
                     GeometryReader { geometry in
-                        Color.clear.preference(key: ListRegionKey.self,
-                                               value: geometry.frame(in: .named(IslandSpace.name)))
+                        Color.clear.preference(key: ScrollRegionsKey.self,
+                                               value: [.subMode: geometry.frame(in: .named(IslandSpace.name))])
                     }
                 }
             }
@@ -811,11 +811,7 @@ struct SettingsPickerPage: View {
                 .id(model.query)
                 .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
                 .clipped()
-                .background(
-                    GeometryReader { g in
-                        Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
-                    }
-                )
+                .scrollRegionViewport(.subMode)
                 .padding(.top, SettingsMetrics.sectionGap)
             Group {
                 if model.status.text.isEmpty, let focus = model.keyFocus, isAssignable(focus) {

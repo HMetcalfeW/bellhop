@@ -99,12 +99,13 @@ final class PhoneNotifications {
     }
 
     private enum Delivery {
-        case event(Event), test
+        case event(Event), test, external(UUID, AlertMessage.ExternalSignal)
 
         var scope: Scope {
             switch self {
             case .event(let event): .session(event.sessionID)
             case .test: .test
+            case .external(let id, _): .external(id)
             }
         }
 
@@ -114,13 +115,14 @@ final class PhoneNotifications {
         }
     }
 
-    private enum Scope: Hashable { case session(String), test }
+    private enum Scope: Hashable { case session(String), test, external(UUID) }
 
     @ObservationIgnored private let secrets: SecretStore
     @ObservationIgnored private let presence: PresenceSource
     @ObservationIgnored private let clock: RelayClock
     @ObservationIgnored private let limiter: RateLimiter
     @ObservationIgnored private let makeTransport: (URL, String?) throws -> AlertTransport
+    @ObservationIgnored var externalAlertsEnabled: () -> Bool
     @ObservationIgnored private let audit: (RelayAuditEntry) -> Void
     @ObservationIgnored private let sleep: (TimeInterval) async throws -> Void
     @ObservationIgnored private var pairing: Pairing?
@@ -153,6 +155,7 @@ final class PhoneNotifications {
 
     init(secrets: SecretStore, presence: PresenceSource, clock: RelayClock,
          makeTransport: @escaping (URL, String?) throws -> AlertTransport,
+         externalAlertsEnabled: @escaping () -> Bool = { false },
          audit: @escaping (RelayAuditEntry) -> Void = { _ in },
          sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.secrets = secrets
@@ -160,6 +163,7 @@ final class PhoneNotifications {
         self.clock = clock
         limiter = RateLimiter(clock: clock)
         self.makeTransport = makeTransport
+        self.externalAlertsEnabled = externalAlertsEnabled
         self.audit = audit
         self.sleep = sleep
         reload()
@@ -371,6 +375,20 @@ final class PhoneNotifications {
                                     waitsForApproval: waits)))
     }
 
+    @discardableResult
+    func externalAlert(_ event: ExternalAlertEvent) -> Task<Result<Void, Failure>, Never>? {
+        guard let message = event.behavior.ntfyMessage else { return nil }
+        guard !event.notice.reconcile,
+              let signal = AlertMessage.ExternalSignal(event.behavior),
+              signal.rawValue == message else {
+            return nil
+        }
+        guard let config = pairing?.config, allowsExternalAlert(config: config) else {
+            return nil
+        }
+        return enqueue(.external(UUID(), signal))
+    }
+
     /// An approval alert went out for this session within `approvalGrace`.
     private func hasRecentClaim(_ sessionID: String) -> Bool {
         guard let at = approvalClaims[sessionID] else { return false }
@@ -422,6 +440,11 @@ final class PhoneNotifications {
     private func allowsAlert(bucket: String, moment: SoundMoment, config: RelayConfig) -> Bool {
         guard pendingStop == nil, !config.paused, AgentID(rawValue: bucket).support(.phoneAlerts).isAvailable,
               config.alertEnabled(bucket: bucket, moment: moment.rawValue) else { return false }
+        return !config.onlyWhenAway || presence.isAway(threshold: TimeInterval(max(1, config.awayMinutes)) * 60)
+    }
+
+    private func allowsExternalAlert(config: RelayConfig) -> Bool {
+        guard externalAlertsEnabled(), pendingStop == nil, !config.paused else { return false }
         return !config.onlyWhenAway || presence.isAway(threshold: TimeInterval(max(1, config.awayMinutes)) * 60)
     }
 
@@ -499,6 +522,15 @@ final class PhoneNotifications {
             let title = pairing.config.sessionNameOnLockScreen ? event.title : nil
             return AlertMessage(kind: kind, agentLabel: SoundAgent.label(event.bucket), sessionTitle: title)
                 .json(topic: topic, pageURL: pairing.config.pageURL)
+        case .external(_, let signal):
+            guard allowsExternalAlert(config: pairing.config) else {
+                throw Failure.cancelled
+            }
+            guard limiter.admitExternal() else {
+                auditRateLimit()
+                throw Failure.rateLimited
+            }
+            return AlertMessage.external(signal).json(topic: topic, pageURL: pairing.config.pageURL)
         }
     }
 

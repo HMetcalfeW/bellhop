@@ -152,6 +152,7 @@ HOOK_MODELS_PINS="${K}(process.processIdentifier, SIGKILL)
 EVENT_PINS="src.suspend()
         src.suspend()
         src.suspend()"
+EXTERNAL_EVENT_PINS="src.suspend()"
 seed_signals() {
   local dir="$1"
   mkdir -p "$dir/Sources/Bellhop" "$dir/Sources/BellhopHook"
@@ -166,6 +167,7 @@ seed_signals() {
   printf '%s\n' "$HOOK_RPC_PINS" > "$dir/Sources/BellhopHook/CodexRPC.swift"
   printf '%s\n' "$HOOK_MODELS_PINS" > "$dir/Sources/BellhopHook/CodexModels.swift"
   printf '%s\n' "$EVENT_PINS" > "$dir/Sources/Bellhop/EventServer.swift"
+  printf '%s\n' "$EXTERNAL_EVENT_PINS" > "$dir/Sources/Bellhop/ExternalEventServer.swift"
 }
 
 # fresh_repo <name>: an empty git work tree with a clean baseline file set.
@@ -723,6 +725,14 @@ expect fail "the pinned suspend text in another file fails" "$(fresh_repo p32)" 
 expect fail "a stale pin fails: one of EventServer's three pinned lines is gone" "$(fresh_repo p33)" Sources/Bellhop/EventServer.swift "src.suspend()
 src.suspend()"
 expect fail "a stale pin fails: EventServer's pinned file is gone" "$(no_file "$(fresh_repo p34)" Sources/Bellhop/EventServer.swift)"
+expect pass "a DispatchSource suspend on the pinned line of ExternalEventServer passes" "$(fresh_repo p35)" Sources/Bellhop/ExternalEventServer.swift "$EXTERNAL_EVENT_PINS
+let ok = 1"
+expect fail "a second suspend in ExternalEventServer fails (the pin is one per call)" "$(fresh_repo p36)" Sources/Bellhop/ExternalEventServer.swift "$EXTERNAL_EVENT_PINS
+src.suspend()"
+expect fail "a suspend on a process in ExternalEventServer fails" "$(fresh_repo p37)" Sources/Bellhop/ExternalEventServer.swift "$EXTERNAL_EVENT_PINS
+child.suspend()"
+expect fail "a stale pin fails: ExternalEventServer's pinned line is gone" "$(fresh_repo p38)" Sources/Bellhop/ExternalEventServer.swift "let ok = 1"
+expect fail "a stale pin fails: ExternalEventServer's pinned file is gone" "$(no_file "$(fresh_repo p39)" Sources/Bellhop/ExternalEventServer.swift)"
 # Built by hand, like the lower-case sources/ case above: fresh_repo's Sources/ would fold the case.
 repo_d10="$TMP/p25"
 mkdir -p "$repo_d10/sources/Bellhop"
