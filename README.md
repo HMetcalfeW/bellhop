@@ -308,8 +308,8 @@ the phone, but you are at the Mac).
 for each agent, and it needs that agent's hooks to be on first. Click the switch, then **Turn On**
 in the question that opens (**Cancel** or a second click closes it and changes nothing). Bellhop
 adds one extra hook to that agent's settings. It applies to sessions started from now on, so
-restart the ones already open. Turning it off takes effect at once, and the hook is removed a
-moment later.
+restart the ones already open. Turning it off takes effect at once. The hook is removed a
+moment later, unless phone approval for that agent still needs it.
 
 **Answer.** The request shows its tool, folder and the whole command or change, up to 20 rows;
 a character that would draw blank, wide, right to left or outside the box shows as a small
@@ -322,7 +322,9 @@ chip with its code. The buttons are dimmed for the first second.
   the island with the hot key and pressing Command-Return at once does nothing, and neither does
   the key while a session row or a notice is highlighted.
 - VoiceOver users press the buttons, which are named for their request.
-- **Answer in Terminal** hands the request back to the agent's own prompt and jumps to it.
+- **Answer in Terminal** hands the request back to the agent's own prompt and jumps to it. So does
+  clicking that session's row, pressing its digit, or Control-Option-J: any way into the session's
+  terminal returns the request to the agent's own prompt, with no answer.
 
 Plain **Return**, **Space**, the digits, hovering, a peek, a double click and a held key never
 answer. A hover or a peek shows **Click to answer** and nothing else; one click takes the card.
@@ -348,6 +350,8 @@ returns the same way.
   card stays until the command ends or 300 seconds pass, because Claude Code sends nothing in
   between. A click then sends an answer Claude Code ignores, and a Deny does not stop the command
   that is already running. **Answer in Terminal** removes the card without an answer.
+- Codex only runs a hook it trusts. Until it does, the row reads "Codex hasn't trusted the hook
+  yet" with a **Repair** button, which runs the change again; nothing waits in the island meanwhile.
 - A session that started before you turned the switch on, or whose hook entry you removed by hand,
   shows no card even though the switch reads On. The terminal still asks, so nothing is lost.
   Turning the switch off and on again puts the hook back.

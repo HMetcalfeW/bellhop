@@ -3,9 +3,9 @@ import Darwin
 import Foundation
 
 /// `bellhop-hook await` and `bellhop-hook codex-await`: the second, separate PermissionRequest hook
-/// that asks the Bellhop app whether the phone has answered. It never decides anything itself: the
-/// only way it prints a verdict is an exact `{"d":"allow"}` or `{"d":"deny"}` line from a peer
-/// that is this user's own Bellhop executable. Every other path (no app, wrong peer, bad reply,
+/// that asks the Bellhop app whether the island or the phone has answered. It never decides anything
+/// itself: the only way it prints a verdict is an exact `{"d":"allow"}` or `{"d":"deny"}` line from a
+/// peer that is this user's own Bellhop executable. Every other path (no app, wrong peer, bad reply,
 /// timeout, any error) prints nothing and exits 0, so the agent shows its normal prompt.
 enum Await {
     static let allowOutput =
