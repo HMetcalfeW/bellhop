@@ -40,12 +40,14 @@ struct ApprovalDetail: Equatable {
 
     // MARK: Constants shared by the measurement and the view
 
-    static let fontSize: CGFloat = 12
+    static let fontSize: CGFloat = 10.5
     /// The mono face and size the view draws every row in. The view uses `Font(ApprovalDetail.font)`.
     static let font: NSFont = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
     /// The widest a row may be: the detail box's inner width inside the 560 pt island.
     static let boxWidth: CGFloat = 464
-    static let maxRows = 20
+    /// As many rows as fit `ApprovalLayout.maxDetailHeight`, so a smaller row gives more rows and
+    /// never a taller card.
+    static let maxRows = Int(ApprovalLayout.maxDetailHeight / ApprovalLayout.rowHeight)
     static let maxDirectoryRows = 2
     /// An escape chip is its code in `font`, `chipInset` of padding inside the cap and `chipGap`
     /// outside it, on each side. `width(of:)` adds them and the view draws with the same two

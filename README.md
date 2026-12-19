@@ -314,9 +314,11 @@ adds one extra hook to that agent's settings. It applies to sessions started fro
 restart the ones already open. Turning it off takes effect at once. The hook is removed a
 moment later, unless phone approval for that agent still needs it.
 
-**Answer.** The request shows its tool, folder and the whole command or change, up to 20 rows;
-a character that would draw blank, wide, right to left or outside the box shows as a small
-chip with its code. The buttons are dimmed for the first second.
+**Answer.** The request shows its tool, folder and the whole command or change in small
+monospaced type (10.5 pt, about 70 characters a row), up to 24 rows; a character that would
+draw blank, wide, right to left or outside the box shows as a small chip with its code. The
+buttons are dimmed for the first second. A request that does not fit says, in one line, that it
+can only be denied or answered in the terminal.
 
 - Click **Allow** or **Deny**.
 - Or, with the card highlighted (move to it with **↓** or **Tab**), press **Command-Return** to

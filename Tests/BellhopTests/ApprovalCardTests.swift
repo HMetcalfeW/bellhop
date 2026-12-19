@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 import SwiftUI
 import Testing
@@ -271,7 +272,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
                                   complete: r.detail.complete)
     }
 
-    @Test(arguments: [1, 3, 20])
+    @Test(arguments: [1, 3, ApprovalDetail.maxRows])
     func theCardIsAsTallAsItsRowsSay(rows: Int) async throws {
         let r = request("r1", session: "a", input: ["command": lines(rows)])
         #expect(r.detail.rows.count == rows)
@@ -284,7 +285,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aRequestTooLongToShowWholeHasItsNoticeLine() async throws {
-        let r = request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(30)])
+        let r = request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
         #expect(!r.canAllow)
         let rig = try await CardRig.make([r])
         let card = try rig.rect(.approvalCard)
@@ -294,6 +295,45 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.frame(.approval(.deny("r1"))) != nil)
         #expect(rig.frame(.approval(.allow("r1"))) == nil, "an incomplete request has no Allow button")
         #expect(rig.frame(.approval(.terminal("a"))) != nil)
+    }
+
+    /// The card of the most rows and the longest directory, as tall as it can be. The sum is the card as it
+    /// was laid out at a 15 pt row: no row size or row count may make the island taller than this.
+    private static let tallestCardBudget: CGFloat = 2 * 10 + 16 + 4 + 15 + 2 * 15 + 6 + (20 * 15 + 2 * 6) + 4 + 15 + 8 + 24
+
+    @Test func theRowBudgetIsWhatFitsTheSameDetailHeight() {
+        let fits = Int((ApprovalLayout.maxDetailHeight / ApprovalLayout.rowHeight).rounded(.down))
+        #expect(ApprovalDetail.maxRows == fits)
+        #expect(CGFloat(ApprovalDetail.maxRows) * ApprovalLayout.rowHeight <= ApprovalLayout.maxDetailHeight)
+        #expect(CGFloat(ApprovalDetail.maxRows + 1) * ApprovalLayout.rowHeight > ApprovalLayout.maxDetailHeight,
+                "one more row would have fitted")
+        #expect(ApprovalLayout.maxDetailHeight == 300, "the box height the card has always been allowed")
+    }
+
+    @Test func theTallestCardIsNoTallerThanItWasAtTheLargerRowSize() {
+        let tallest = ApprovalLayout.cardHeight(directoryRows: ApprovalDetail.maxDirectoryRows,
+                                                detailRows: ApprovalDetail.maxRows, complete: false)
+        #expect(tallest <= Self.tallestCardBudget, "\(tallest) against \(Self.tallestCardBudget)")
+        #expect(ApprovalDetail.fontSize >= 10, "never smaller than 10 pt")
+        let tallGlyphs = NSAttributedString(string: "Aljgpqy|_()[]{}$@\u{C5}\u{E7}", attributes: [.font: ApprovalDetail.font])
+        let ink = CTLineGetImageBounds(CTLineCreateWithAttributedString(tallGlyphs), nil)
+        #expect(ink.height <= ApprovalLayout.rowHeight, "the tallest glyphs (\(ink.height) pt) fit a row")
+    }
+
+    @Test func theTooLongNoticeIsOneRowInTheTextColumn() {
+        let width = NSAttributedString(string: ApprovalCardView.tooLongNotice,
+                                       attributes: [.font: NSFont.systemFont(ofSize: ApprovalLayout.noticeSize)]).size().width
+        #expect(width <= ApprovalLayout.textColumn, "\(width) against \(ApprovalLayout.textColumn)")
+        #expect(ApprovalCardView.tooLongNotice.contains("denied"))
+        #expect(ApprovalCardView.tooLongNotice.contains("terminal"))
+    }
+
+    @Test func voiceOverReadsTheSameNoticeAsTheCardDraws() {
+        let whole = request("r1", session: "a")
+        let cut = request("r2", session: "a", tool: "Write",
+                          input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
+        #expect(!ApprovalCardView.spokenDetail(whole).contains(ApprovalCardView.tooLongNotice))
+        #expect(ApprovalCardView.spokenDetail(cut).hasSuffix(ApprovalCardView.tooLongNotice))
     }
 
     @Test(arguments: [0, 1, 3])
@@ -323,7 +363,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func theTallestBlockFitsTheListAndThePanel() async throws {
-        let list = [request("r0", session: "s0", tool: "Write", input: ["file_path": "f", "content": lines(30)], age: 100)]
+        let list = [request("r0", session: "s0", tool: "Write", input: ["file_path": "f", "content": lines(ApprovalDetail.maxRows + 10)], age: 100)]
             + (1...4).map { request("r\($0)", session: "s\($0)", age: 50) }
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
@@ -658,7 +698,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aChordForAnIncompleteRequestNeverAllows() async throws {
-        let rig = try await CardRig.make([request("r1", session: "a", tool: "Write", input: ["file_path": "f", "content": lines(30)])])
+        let rig = try await CardRig.make([request("r1", session: "a", tool: "Write", input: ["file_path": "f", "content": lines(ApprovalDetail.maxRows + 10)])])
         try await rig.readyForChord()
         rig.chord()
         #expect(rig.decisions.isEmpty)
@@ -695,6 +735,21 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.ui.approval.armed)
         #expect(rig.frame(.approval(.allow("r1"))) != nil)
         #expect(rig.frame(.approval(.deny("r1"))) != nil)
+    }
+
+    @Test func anIncompleteRequestArmsAfterTheSameSecondAndDenyIsALiveTarget() async throws {
+        let r = request("r1", session: "a", tool: "Write",
+                        input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
+        try #require(!r.canAllow)
+        let rig = try await CardRig.make([r])
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.frame(.approval(.deny("r1"))) == nil, "unarmed, Deny is drawn but is not a target yet")
+        #expect(rig.frame(.approval(.terminal("a"))) != nil, "the way to the terminal is open from the start")
+        try await rig.armTheCard()
+        #expect(rig.ui.approval.armed)
+        #expect(rig.frame(.approval(.allow("r1"))) == nil, "an incomplete request has no Allow button")
+        try rig.click(.approval(.deny("r1")))
+        #expect(rig.events.value == ["decide r1 deny"])
     }
 
     @Test func aClickInTheFirstSecondDecidesNothing() async throws {
