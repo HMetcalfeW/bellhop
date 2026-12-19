@@ -29,8 +29,8 @@ jumps to the session's terminal.
         |                               +--> Jumper: osascript, `open`, wezterm / kitty / tmux CLIs
         |                                    -> the session's terminal tab
         |
-        +-- decide.sock <-- `bellhop-hook await` (phone approval, opt-in)
-        |       |
+        +-- decide.sock <-- `bellhop-hook await` / `codex-await` (Allow and Deny in the island,
+        |       |           and phone approval; each opt-in, nothing listens while both are off)
         |       +--> ntfy server (HTTPS) <--> phone page (docs/remote), end-to-end encrypted
         |
    bellhop-hook agy-install / agy-status  (edits ~/.gemini/config/hooks.json only)

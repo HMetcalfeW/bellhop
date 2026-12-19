@@ -337,15 +337,21 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(!SystemRows.hookRow(agent: .claude, partial).offersRepair)
     }
 
-    @Test func aHooksCommandInFlightDimsTheApprovalRow() {
+    @Test func aHooksCommandInFlightLeavesAnOnSwitchFreeToTurnOffAndNothingElse() {
         var state = SystemSettingsState.approval(on: [.claude])
         state.running[.claude] = .removing
-        let dimmed = SystemRows.approvalRow(agent: .claude, state)
-        #expect(dimmed.status == "Waiting for Claude Code hooks…" && dimmed.switchOn)
-        #expect(!dimmed.switchEnabled && !dimmed.offersRepair)
+        let waiting = SystemRows.approvalRow(agent: .claude, state)
+        #expect(waiting.status == "Waiting for Claude Code hooks…" && waiting.switchOn)
+        #expect(waiting.switchEnabled && !waiting.offersRepair, "off saves at once; the entry catches up")
         #expect(SystemRows.approvalRow(agent: .codex, state).switchEnabled, "only that agent")
         state.localApproval.untrusted = [.claude]
         #expect(!SystemRows.approvalRow(agent: .claude, state).offersRepair, "no Repair while the hooks change")
+
+        var off = SystemSettingsState.approval()
+        off.running[.claude] = .removing
+        let blocked = SystemRows.approvalRow(agent: .claude, off)
+        #expect(blocked.status == "Waiting for Claude Code hooks…" && !blocked.switchOn)
+        #expect(!blocked.switchEnabled, "turning on still waits for the hooks command")
     }
 
     /// The page's height is built from line counts. This is the same text in the same font at the
