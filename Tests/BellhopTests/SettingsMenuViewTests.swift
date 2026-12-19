@@ -33,7 +33,7 @@ private final class EffectLog {
 
 private final class SilentPlayer: SoundPreviewing {
     func preview(_ c: SoundChoice, as moment: SoundMoment) {}
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
     func stopPreview() {}
 }
 
@@ -159,7 +159,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theRootFitsEightRowsAndShortMenuPagesStayCompact() {
         #expect(SettingsLayout.height(for: .root) == 376, "8 + 80 + 16 + 120 + 16 + 120 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
-            #expect(SettingsLayout.height(for: route) == 488)
+            let height = route == .clip(slot) ? SettingsMetrics.clipHeight(showsOverview: true) : 488
+            #expect(SettingsLayout.height(for: route) == height)
         }
         for route in [SettingsRoute.phone, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)

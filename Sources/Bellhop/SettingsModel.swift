@@ -14,7 +14,7 @@ import SwiftUI
 /// The part of `SoundPlayer` the settings use.
 protocol SoundPreviewing: AnyObject {
     func preview(_ c: SoundChoice, as moment: SoundMoment)
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment)
+    @discardableResult func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool
     func stopPreview()
 }
 
@@ -48,6 +48,7 @@ struct AgentsSnapshotScroll: Equatable {
 enum SettingsEffect: Equatable {
     case setOpen(Bool)       // the settings view should show / hide
     case chooseFile
+    case clipOpened
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
     case refreshHookStatus   // settings became visible: read every agent's hook status again
@@ -445,7 +446,7 @@ final class SettingsModel {
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
-        case .cancelClipDeletion, .confirmClipDeletion: break
+        case .clipControl, .cancelClipDeletion, .confirmClipDeletion: break
         case .phone(let action):
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
@@ -817,6 +818,22 @@ final class SettingsModel {
         if p == .ended { playDraft() }
     }
 
+    func adjustClip(_ control: ClipAdjustment, _ direction: ClipAdjustmentDirection, large: Bool = false) {
+        guard case .clip = route, var d = draft, d.error == nil, d.duration > 0 else { return }
+        let previous = d.spec
+        let step = (large ? control.largeStep : control.step) * Double(direction.rawValue)
+        switch control {
+        case .start: d.spec.start = Self.step(d.spec.start + step, 0.001)
+        case .length: d.spec.length = Self.step(d.spec.length + step, 0.001)
+        case .fade: d.spec.fade = Self.step(d.spec.fade + step, 0.001)
+        }
+        d.spec = Self.keepFade(d.spec.clamped(to: d.duration))
+        if control != .fade { d.viewportStart = Self.keepVisible(d) }
+        guard d.spec != previous else { return }
+        player.stopPreview()
+        draft = d
+    }
+
     // MARK: Navigation
 
     /// Every route change goes through here: it drops what belonged to the old page.
@@ -1179,11 +1196,17 @@ extension SettingsModel {
 
     // MARK: Keyboard
 
+    var isEditingClip: Bool {
+        if case .clip = route { return true }
+        return false
+    }
+
     /// Every row of the page in layout order, on screen or not: the list is lazy, so rows off
     /// screen register no target and the order cannot come from geometry.
     var keyRows: [SettingsAction] {
         switch route {
-        case nil, .clip: []
+        case nil: []
+        case .clip: clipKeyRows
         case .root: RootRowKind.allCases.map { .openPage($0) }
         case .appearance: appearanceKeyRows.map(SettingsAction.appearance)
         case .main:
@@ -1208,6 +1231,12 @@ extension SettingsModel {
         case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
         }
+    }
+
+    private var clipKeyRows: [SettingsAction] {
+        guard let draft, draft.error == nil, draft.duration > 0 else { return [.back] }
+        let link: [SettingsAction] = draft.isPreview ? draft.storeLink.map { [.openStore($0)] } ?? [] : []
+        return [.back] + link + ClipAdjustment.allCases.map(SettingsAction.clipControl) + [.playDraft, .saveDraft]
     }
 
     /// Whether About's first Updates row offers an action in this phase; false with no updater.
@@ -1568,11 +1597,10 @@ extension SettingsModel {
                 showDraft(slot, source: url, duration: length, origin: origin, title: title,
                           saveName: saveName, disposable: false)
             case .failure(let e):
-                go(.clip(slot))
-                draft = ClipDraft(slot: slot, source: url, duration: 0, origin: origin, title: title,
-                                  saveName: saveName,
-                                  spec: ClipSpec(start: 0, length: ClipSpec.defaultLength, fade: ClipSpec.defaultFade),
-                                  loadingWaveform: false, error: e)
+                presentDraft(ClipDraft(slot: slot, source: url, duration: 0, origin: origin, title: title,
+                                       saveName: saveName,
+                                       spec: ClipSpec(start: 0, length: ClipSpec.defaultLength, fade: ClipSpec.defaultFade),
+                                       loadingWaveform: false, error: e))
             }
         }
     }
@@ -1580,11 +1608,13 @@ extension SettingsModel {
     private func showDraft(_ slot: SoundSlot, source: URL, duration: TimeInterval, origin: ClipOrigin,
                            title: String, saveName: String, disposable: Bool) {
         discardDraft()
-        go(.clip(slot))
+        let canEdit = duration.isFinite && duration > 0
         let spec = Self.keepFade(ClipSpec(start: 0, length: ClipSpec.defaultLength, fade: ClipSpec.defaultFade)
-            .clamped(to: duration))
-        draft = ClipDraft(slot: slot, source: source, duration: duration, origin: origin, title: title,
-                          saveName: saveName, spec: spec, disposable: disposable)
+            .clamped(to: canEdit ? duration : 0))
+        presentDraft(ClipDraft(slot: slot, source: source, duration: duration, origin: origin, title: title,
+                               saveName: saveName, spec: spec, loadingWaveform: canEdit,
+                               error: canEdit ? nil : .tooShort, disposable: disposable))
+        guard canEdit else { return }
         draftToken &+= 1
         let token = draftToken
         spawn { [self] in
@@ -1596,6 +1626,13 @@ extension SettingsModel {
         }
     }
 
+    private func presentDraft(_ d: ClipDraft) {
+        go(.clip(d.slot))
+        draft = d
+        effect(.clipOpened)
+        highlight(d.error == nil ? .clipControl(.start) : .back)
+    }
+
     /// Forgets the draft and deletes a downloaded preview it was holding.
     private func discardDraft() {
         guard let d = draft else { return }
@@ -1605,12 +1642,17 @@ extension SettingsModel {
     }
 
     private func playDraft() {
-        guard let d = draft, d.error == nil else { return }
-        player.preview(file: d.source, spec: d.spec, as: d.slot.moment)
+        guard let d = draft, d.error == nil, d.duration > 0 else { return }
+        let unavailable = SettingsStatus(text: "Couldn’t play this clip.", isError: true)
+        if !player.preview(file: d.source, spec: d.spec, as: d.slot.moment) {
+            notice = unavailable
+        } else if notice == unavailable {
+            notice = nil
+        }
     }
 
     private func saveDraft() {
-        guard let d = draft, d.error == nil else { return }
+        guard let d = draft, d.error == nil, d.duration > 0 else { return }
         let id = makeID()
         let file = "\(id).m4a"
         let dest = store.clipsDir.appendingPathComponent(file)
@@ -1624,9 +1666,12 @@ extension SettingsModel {
         }
         let meta = ClipMeta(id: id, name: "\(d.saveName) (\(SettingsRows.clock(d.spec.start)))", file: file,
                             duration: length, created: now(), origin: d.origin)
-        store.update {
-            $0.clips.append(meta)
-            $0.set(.clip(id), bucket: d.slot.bucket, moment: d.slot.moment)
+        do {
+            try store.saveClip(meta, for: d.slot)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            notice = SettingsStatus(text: ClipError.writeFailed.message, isError: true)
+            return
         }
         go(.main)
     }
@@ -1886,7 +1931,7 @@ enum SettingsMetrics {
     /// What is left for the picker's list under the segmented control and the field, with no status line.
     static var pickerListHeight: CGFloat { SettingsLayout.full - pickerListTop }
 
-    /// The editor's fixed content: the heading, the groups, the status line's room, the buttons and the foot.
+    /// Room for the heading, groups, buttons, status line and foot of the editor.
     static func clipHeight(showsOverview: Bool) -> CGFloat {
         pageInset + titleHeight + sectionGap + (showsOverview ? overviewHeight : 0) + waveformHeight + readoutHeight
             + sectionGap + 2 * stripHeight + statusHeight + sectionGap + buttonRowHeight + pageFoot
@@ -1912,7 +1957,7 @@ extension EnvironmentValues {
 extension SettingsModel {
     private final class SilentPreview: SoundPreviewing {
         func preview(_ c: SoundChoice, as moment: SoundMoment) {}
-        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
         func stopPreview() {}
     }
 
@@ -2158,7 +2203,9 @@ extension SettingsModel {
             m.notice = SettingsStatus(text: SettingsRows.message(for: PreviewError.offline), isError: true)
             return m
         case .clip:
-            return demo(route: .clip(slot))
+            let m = demo(route: .clip(slot))
+            m.highlight(.clipControl(.start))
+            return m
         case .clipLong:
             let m = demo(route: .clip(slot))
             if var d = m.draft {
@@ -2173,6 +2220,7 @@ extension SettingsModel {
                 })
                 m.draft = d
             }
+            m.highlight(.clipControl(.fade))
             return m
         case .clipLoading:
             let m = demo(route: .clip(slot))
@@ -2183,10 +2231,12 @@ extension SettingsModel {
             let m = demo(route: .clip(slot))
             m.draft?.error = .protected
             m.draft?.origin = ClipOrigin(kind: .file, name: "03 So What.m4p", track: "So What", artist: "Miles Davis")
+            m.highlight(.back)
             return m
         case .clipNotice:
             let m = demo(route: .clip(slot))
             m.notice = SettingsStatus(text: ClipError.writeFailed.message, isError: true)
+            m.highlight(.saveDraft)
             return m
         }
     }

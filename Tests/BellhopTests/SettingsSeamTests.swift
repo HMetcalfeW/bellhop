@@ -129,7 +129,7 @@ private let sampleActions: [SettingsAction] = [
             (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
             (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),
             (.picker(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
-            (.clip(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
+            (.clip(SoundSlot(bucket: "claude", moment: .attention)), SettingsMetrics.clipHeight(showsOverview: true)),
         ]
         for n in notches {
             for (route, height) in routes {
