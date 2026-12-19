@@ -1059,8 +1059,43 @@ import Testing
         r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
         #expect(r.fake.calls == [.claude, .claude])
         r.fake.finish(.removed)
-        #expect(r.saved(.claude), "turning the hooks off does not forget the choice")
+        #expect(!r.saved(.claude), "turning the hooks off turns this agent's switch off with them")
         #expect(r.row(.claude).status == "Needs Claude Code hooks" && !r.row(.claude).switchOn)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func turningAnAgentsHooksBackOnNeverBringsTheSwitchBack(agent: HookAgent) {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        let other = LocalApprovalSetting.agents.first { $0 != agent }!
+        r.turnOn(agent)
+        r.fake.finish(.installed)
+        r.turnOn(other)
+        r.fake.finish(.installed)
+        r.c.perform(.settings(.toggleHook(agent)))
+        r.c.perform(.settings(.confirmHookOff(agent)))
+        #expect(!r.saved(agent), "off as soon as the removal starts, so nothing is offered meanwhile")
+        #expect(r.saved(other), "the other agent's switch is left alone")
+        #expect(!r.model.systemState.localApproval.on.contains(agent))
+        #expect(!r.c.localApproval.isOn(agent) && r.c.localApproval.isOn(other))
+    }
+
+    @Test func aHooksRemovalLeavesThePhoneSettingAlone() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.turnOn(.claude)
+        r.fake.finish(.installed)
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.c.perform(.settings(.confirmHookOff(.claude)))
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        r.fake.finish(.removed)
+        r.c.perform(.settings(.toggleHook(.claude)))  // hooks on again
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        r.fake.finish(.removed)
+        #expect(!r.saved(.claude), "hooks on again does not turn Allow and Deny on")
+        #expect(r.row(.claude).status == "Off" && !r.row(.claude).switchOn)
     }
 
     @Test func aFailedRemovalAfterAHooksChangeWritesTheSwitchOffAndSaysSo() {
@@ -1215,7 +1250,7 @@ import Testing
         #expect(r.c.ui.hovered == .settings(.toggleApproval(.claude)))
     }
 
-    @Test func returnOnAKeyHighlightedApprovalSwitchAsksThenConfirmsAndAHeldKeyDoesNot() {
+    @Test func returnOnAKeyHighlightedApprovalSwitchAsksButNeverTurnsItOn() {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         highlightApprovalSwitch(r)
@@ -1226,10 +1261,13 @@ import Testing
         r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", isRepeat: true)
         #expect(r.fake.calls.isEmpty && !r.saved(.claude), "holding Return cannot open and then confirm")
         r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
-        #expect(r.saved(.claude) && r.fake.calls == [.claude], "a second deliberate press confirms")
+        #expect(!r.saved(.claude) && r.fake.calls.isEmpty, "a second press, however quick, is not a confirm")
+        #expect(r.model.confirmingApprovalOn == nil, "it closes the question, as a second click on the switch does")
+        for _ in 0..<4 { r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r") }
+        #expect(!r.saved(.claude) && r.fake.calls.isEmpty, "no number of presses turns it on")
     }
 
-    @Test func spaceOnAKeyHighlightedApprovalSwitchAsksThenConfirmsAndAHeldKeyDoesNot() {
+    @Test func spaceOnAKeyHighlightedApprovalSwitchAsksButNeverTurnsItOn() {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         highlightApprovalSwitch(r)
@@ -1240,7 +1278,9 @@ import Testing
         r.c.key(keyCode: KeyPolicy.space, characters: " ", isRepeat: true)
         #expect(r.fake.calls.isEmpty && !r.saved(.claude))
         r.c.key(keyCode: KeyPolicy.space, characters: " ")
-        #expect(r.saved(.claude) && r.fake.calls == [.claude])
+        #expect(!r.saved(.claude) && r.fake.calls.isEmpty && r.model.confirmingApprovalOn == nil)
+        for _ in 0..<4 { r.c.key(keyCode: KeyPolicy.space, characters: " ") }
+        #expect(!r.saved(.claude) && r.fake.calls.isEmpty)
     }
 
     @Test func aPointerRestingOnAnOffApprovalSwitchWithReturnOrSpaceChangesNothing() {

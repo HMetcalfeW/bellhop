@@ -1036,7 +1036,9 @@ extension SettingsModel {
     /// asking, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
-        if case .toggleApproval(let agent) = row, confirmingApprovalOn == agent { return .confirmApprovalOn(agent) }
+        // Turning Allow and Deny on lets a click run a command, so a key never confirms it: only a click or an
+        // accessibility press of Turn On does, as for a loosening change on the Agents page. A key on the
+        // asking switch is the row's own action, which closes the question.
         // A key confirms an Agents question only when the change does not loosen what the agent asks.
         if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row

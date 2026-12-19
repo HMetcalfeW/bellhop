@@ -419,12 +419,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.confirmingApprovalOn == nil && model.confirmingHookOff == .codex)
     }
 
-    @Test func returnWithTheQuestionOpenIsTurnOnAndSpaceDoesTheSame() {
-        let (model, _) = hooksPage()
+    @Test func aKeyWithTheQuestionOpenNeverConfirmsTurnOn() {
+        let (model, log) = hooksPage()
         #expect(model.activation(of: .toggleApproval(.claude)) == .toggleApproval(.claude))
         model.perform(.toggleApproval(.claude))
-        #expect(model.activation(of: .toggleApproval(.claude)) == .confirmApprovalOn(.claude))
-        #expect(model.spaceAction(of: .toggleApproval(.claude)) == .confirmApprovalOn(.claude))
+        for action in [model.activation(of: .toggleApproval(.claude)), model.spaceAction(of: .toggleApproval(.claude))] {
+            #expect(action == .toggleApproval(.claude), "a key is the row's own action, which closes the question")
+            #expect(action != .confirmApprovalOn(.claude))
+        }
+        model.perform(.confirmApprovalOn(.claude))
+        #expect(log.approvalChanges == [.setLocalApproval(.claude, true)], "a click or an accessibility press still confirms")
     }
 
     @Test func withTheAgentsHooksOffTheSwitchIsNotATargetAndNotAKeyRow() {
