@@ -196,6 +196,7 @@ final class SettingsModel {
     private(set) var isShown = false                // the settings view is on screen
     private(set) var tab: PickerTab = .builtin
     private(set) var query = ""
+    private(set) var pickerScrollRow: SettingsAction?
     private(set) var notice: SettingsStatus?        // an error or a result, until the next navigation
 
     // Holds
@@ -245,7 +246,12 @@ final class SettingsModel {
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
     @ObservationIgnored private var draftToken = 0
     @ObservationIgnored private var libraryEpochs: [String: Int] = [:]
+    @ObservationIgnored private var libraryEpoch = 0
     @ObservationIgnored private var searchEpoch = 0
+    @ObservationIgnored private var pickerReturnFocus: SettingsAction?
+    @ObservationIgnored private var pickerPreviewFile: URL?
+    @ObservationIgnored private var pickerAudioOpensEditor = false
+    @ObservationIgnored private var fileChooserSlot: SoundSlot?
     @ObservationIgnored private var grab: TimeInterval = 0       // where in the window a drag took hold
     @ObservationIgnored private var toneLengths: [String: TimeInterval?] = [:]
     @ObservationIgnored private let lock = NSLock()
@@ -361,8 +367,17 @@ final class SettingsModel {
     var showsFixedRows: Bool { query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     func defaultName(for slot: SoundSlot) -> String {
-        SettingsRows.soundName(SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment),
-                               settings: store.settings, tones: tones)
+        guard let choice = availableDefault(for: slot) else { return "Unavailable" }
+        return SettingsRows.soundName(choice, settings: settings, tones: tones)
+    }
+
+    private func availableDefault(for slot: SoundSlot) -> SoundChoice? {
+        let choice = SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment)
+        guard SettingsRows.isMissing(choice, settings: settings, tones: tones, clipsDir: store.clipsDir) else {
+            return choice
+        }
+        let first = tones.sections.first?.tones.first { FileManager.default.fileExists(atPath: $0.url.path) }
+        return first.map { .builtin($0.id) }
     }
 
     func isSelected(_ c: SoundChoice, in slot: SoundSlot) -> Bool {
@@ -407,6 +422,7 @@ final class SettingsModel {
         }
         switch a {
         case .open, .openHooks, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
+        case .previewPicker(let preview): previewInPicker(preview)
         case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
         case .librarySongs, .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction:
             browse(a)
@@ -470,24 +486,27 @@ final class SettingsModel {
         case .toggleEnabled:
             store.update { $0.enabled.toggle() }
         case .editSlot(let slot):
-            tab = .builtin
+            guard route != .picker(slot) else { return }
             go(.picker(slot))
         case .playSlot(let slot):
             player.preview(audible(slot), as: slot.moment)
         case .resetSlot(let slot):
             guard route == .picker(slot) else { return }
+            stopPickerAudio()
             do {
                 try store.resetSlot(slot)
-                player.preview(audible(slot), as: slot.moment)
             } catch {
                 notice = SettingsStatus(text: "Couldn’t read the saved sound settings. Try again.", isError: true)
             }
         case .tab(let t):
             guard case .picker = route, t != tab else { return }
+            stopPickerAudio()
+            resetSearch()
+            if case .library(let id) = tab { _ = bumpEpoch(id) }
             tab = t
             query = ""
             notice = nil
-            reveal = nil
+            resetPickerPosition()
             if case .library(let id) = t { openLibrary(id) }
         default: break
         }
@@ -497,14 +516,15 @@ final class SettingsModel {
         switch a {
         case .choose(let c):
             guard case .picker(let slot) = route else { return }
+            stopPickerAudio()
             store.update { $0.set(c, bucket: slot.bucket, moment: slot.moment) }
-            player.preview(c, as: slot.moment)
         case .clipTone(let id):
             guard case .picker(let slot) = route, let tone = tones.tone(id) else { return }
             openFile(slot, url: tone.url,
                      origin: ClipOrigin(kind: .tone, name: tone.name), title: tone.name, saveName: tone.name)
         case .chooseFile:
-            guard case .picker = route, !choosingFile else { return }
+            guard case .picker(let slot) = route, !choosingFile else { return }
+            fileChooserSlot = slot
             changeHolds { choosingFile = true }
             effect(.chooseFile)
         case .deleteClip(let id):
@@ -512,12 +532,42 @@ final class SettingsModel {
                   let deletion = store.settings.clipDeletion(id) else { return }
             clipDeletion = deletion
             notice = nil
-            opToken &+= 1
-            player.stopPreview()
+            stopPickerAudio()
             setTextFocused(false)
             highlight(.cancelClipDeletion)
         default: break
         }
+    }
+
+    private func previewInPicker(_ preview: SoundPickerPreview) {
+        guard isShown, case .picker(let slot) = route, !choosingFile else { return }
+        let rows = pickerKeyRows(slot)
+        switch preview {
+        case .choice(let choice):
+            guard rows.contains(.choose(choice)) else { return }
+            playPickerChoice(choice, in: slot)
+        case .defaultSound:
+            guard rows.contains(.resetSlot(slot)) else { return }
+            playPickerChoice(availableDefault(for: slot), in: slot)
+        case .song(let id):
+            guard case .library(let libraryID) = tab, rows.contains(.librarySong(id)),
+                  let song = visibleSongs(libraryID).first(where: { $0.id == id }) else { return }
+            pickSong(song, library: libraryID, opensEditor: false)
+        case .track(let id):
+            guard rows.contains(.searchResult(id)),
+                  let track = search.results.first(where: { $0.id == id }) else { return }
+            pickTrack(track, slot: slot, opensEditor: false)
+        }
+    }
+
+    private func playPickerChoice(_ choice: SoundChoice?, in slot: SoundSlot) {
+        stopPickerAudio()
+        guard let choice, !SettingsRows.isMissing(choice, settings: settings, tones: tones, clipsDir: store.clipsDir) else {
+            notice = SettingsStatus(text: "This sound is unavailable.", isError: true)
+            return
+        }
+        notice = nil
+        if choice != .none { player.preview(choice, as: slot.moment) }
     }
 
     private func confirmClipDeletion(_ deletion: SavedClipDeletion) {
@@ -553,18 +603,24 @@ final class SettingsModel {
         guard case .library(let id) = tab, case .picker = route, let lib = library(id) else { return }
         switch a {
         case .librarySongs:
+            stopPickerAudio()
+            resetPickerPosition()
             update(id) { $0.showsPlaylists = false; $0.openPlaylist = nil }
             loadSongs(id, playlist: nil)
         case .libraryPlaylists:
+            stopPickerAudio()
+            resetPickerPosition()
             update(id) { $0.showsPlaylists = true; $0.openPlaylist = nil }
             loadPlaylists(id)
         case .libraryPlaylist(let pid):
             guard let list = libraryState(id).playlists.first(where: { $0.id == pid }) else { return }
+            stopPickerAudio()
+            resetPickerPosition()
             update(id) { $0.showsPlaylists = false; $0.openPlaylist = list }
             loadSongs(id, playlist: pid)
         case .librarySong(let songID):
-            guard let song = libraryState(id).songs.first(where: { $0.id == songID }) else { return }
-            pickSong(song, library: id)
+            guard let song = visibleSongs(id).first(where: { $0.id == songID }) else { return }
+            pickSong(song, library: id, opensEditor: true)
         case .libraryAction(let actionID):
             runLibraryAction(actionID, on: lib)
         default: break
@@ -577,8 +633,9 @@ final class SettingsModel {
             guard tab == .search, case .picker = route else { return }
             submitSearch()
         case .searchResult(let id):
-            guard case .picker(let slot) = route, let track = search.results.first(where: { $0.id == id }) else { return }
-            pickTrack(track, slot: slot)
+            guard tab == .search, case .picker(let slot) = route, search.phase == .done,
+                  let track = search.results.first(where: { $0.id == id }) else { return }
+            pickTrack(track, slot: slot, opensEditor: true)
         case .openStore(let link):
             guard let url = URL(string: link), url.scheme != nil else { return }
             effect(.openURL(url))
@@ -597,8 +654,24 @@ final class SettingsModel {
     // MARK: Native input
 
     func setQuery(_ s: String) {
+        guard s != query else { return }
         query = s
+        stopPickerAudio()
+        if tab == .search { resetSearch() }
+        resetPickerPosition()
+        notice = nil
+    }
+
+    func setPickerScrollRow(_ row: SettingsAction?, slot: SoundSlot, tab: PickerTab) {
+        guard route == .picker(slot), self.tab == tab, clipDeletion == nil else { return }
+        if let row, !keyRows.contains(row) { return }
+        pickerScrollRow = row
+    }
+
+    private func resetPickerPosition() {
+        pickerScrollRow = nil
         reveal = nil
+        keyFocus = nil
     }
 
     func setTextFocused(_ on: Bool) {
@@ -610,7 +683,7 @@ final class SettingsModel {
 
     /// The island closed: preserve the sound editor draft, discard any unfinished phone setup.
     func islandClosed() {
-        player.stopPreview()
+        if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
         smart.commitDrafts()
         smart.discardDrafts()
         if smart.commandChooserToken != nil { opToken &+= 1 }
@@ -638,8 +711,10 @@ final class SettingsModel {
     /// The file chooser came back. Nil is a cancel: nothing else changes.
     func fileChosen(_ url: URL?) {
         guard choosingFile else { return }
+        let chooserSlot = fileChooserSlot
+        fileChooserSlot = nil
         changeHolds { choosingFile = false }
-        guard let url, case .picker(let slot) = route else { return }
+        guard let url, let slot = chooserSlot, route == .picker(slot) else { return }
         let name = url.lastPathComponent
         openFile(slot, url: url, origin: ClipOrigin(kind: .file, name: name), title: name,
                  saveName: (name as NSString).deletingPathExtension)
@@ -703,6 +778,16 @@ final class SettingsModel {
     /// Every route change goes through here: it drops what belonged to the old page.
     private func go(_ r: SettingsRoute?) {
         let before = pageHeight
+        let oldSlot = currentSlot
+        let returning = oldSlot.map { route == .clip($0) && r == .picker($0) } ?? false
+        let editing = oldSlot.map { route == .picker($0) && r == .clip($0) } ?? false
+        if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
+        if editing {
+            pickerReturnFocus = keyFocus
+        } else if !returning {
+            resetPickerState()
+            fileChooserSlot = nil
+        }
         if case .clip = route {
             if case .clip = r {} else { discardDraft() }
         }
@@ -720,15 +805,43 @@ final class SettingsModel {
         shrinking = pageHeight < before
         if wasPrivate && !isPrivate { effect(.protectPhonePairing(false)) }
         opToken &+= 1
-        query = ""
         notice = nil
         confirmingHookOff = nil
         confirmingApprovalOn = nil
         reveal = nil
         keyFocus = nil
-        player.stopPreview()
+        if returning, let row = pickerReturnFocus, keyRows.contains(row) { keyFocus = row }
+        if returning { pickerReturnFocus = nil }
         changeHolds { textFocused = false; dragging = false }
         volumeDraft = nil
+    }
+
+    private func resetPickerState() {
+        tab = .builtin
+        query = ""
+        resetSearch()
+        libraryStates = [:]
+        libraryEpochs.removeAll()
+        pickerScrollRow = nil
+        pickerReturnFocus = nil
+    }
+
+    private func resetSearch() {
+        searchEpoch &+= 1
+        search = SearchState()
+    }
+
+    private func stopPickerAudio() {
+        opToken &+= 1
+        if search.downloading != nil { search.downloading = nil }
+        if case .library(let id) = tab, libraryState(id).findingSong != nil {
+            update(id) { $0.findingSong = nil }
+        }
+        player.stopPreview()
+        if let file = pickerPreviewFile {
+            try? FileManager.default.removeItem(at: file)
+            pickerPreviewFile = nil
+        }
     }
 
     /// Emits `holdChanged` when any of the three holds flips.
@@ -1117,10 +1230,16 @@ extension SettingsModel {
         return row
     }
 
-    /// What Space does: play a Sounds slot, and on any other row what Return does.
+    /// Space plays sounds in the grid and picker. Return activates the highlighted row.
     func spaceAction(of row: SettingsAction) -> SettingsAction {
-        if case .editSlot(let slot) = row { return .playSlot(slot) }
-        return activation(of: row)
+        switch row {
+        case .editSlot(let slot): .playSlot(slot)
+        case .choose(let choice): .previewPicker(.choice(choice))
+        case .resetSlot: .previewPicker(.defaultSound)
+        case .librarySong(let id): .previewPicker(.song(id))
+        case .searchResult(let id): .previewPicker(.track(id))
+        default: activation(of: row)
+        }
     }
 
     /// Left and Esc close a confirmation, or go back one level.
@@ -1153,9 +1272,9 @@ extension SettingsModel {
     }
 
     private func bumpEpoch(_ id: String) -> Int {
-        let n = (libraryEpochs[id] ?? 0) + 1
-        libraryEpochs[id] = n
-        return n
+        libraryEpoch &+= 1
+        libraryEpochs[id] = libraryEpoch
+        return libraryEpoch
     }
 
     /// Opening the tab is the only thing that asks the library for access (and so reloads it).
@@ -1220,33 +1339,47 @@ extension SettingsModel {
     private func runLibraryAction(_ actionID: String, on lib: SongLibrary) {
         guard case .blocked(_, let a) = libraryState(lib.id).phase, let action = a, action.id == actionID else { return }
         query = ""
+        let epoch = bumpEpoch(lib.id)
         spawn { [self] in
             await lib.perform(action, text: nil)
-            if case .library(lib.id) = tab, case .picker = route { openLibrary(lib.id) }
+            guard libraryEpochs[lib.id] == epoch else { return }
+            openLibrary(lib.id)
         }
     }
 
     /// Song -> its own DRM-free file when it has a readable one, else Apple's preview.
-    private func pickSong(_ song: LibrarySong, library id: String) {
-        guard case .picker(let slot) = route, libraryState(id).findingSong == nil else { return }
+    private func pickSong(_ song: LibrarySong, library id: String, opensEditor: Bool) {
+        guard case .picker(let slot) = route else { return }
+        if libraryState(id).findingSong == song.id, pickerAudioOpensEditor == opensEditor { return }
+        stopPickerAudio()
+        pickerAudioOpensEditor = opensEditor
+        notice = nil
         update(id) { $0.findingSong = song.id; $0.noPreview.remove(song.id) }
-        opToken &+= 1
         let token = opToken
         spawn { [self] in
-            defer { update(id) { if $0.findingSong == song.id { $0.findingSong = nil } } }
-            if let local = song.fileURL, case .success(let length) = await clips.inspect(local) {
+            defer { if opToken == token { update(id) { $0.findingSong = nil } } }
+            if let local = song.fileURL {
+                let inspected = await clips.inspect(local)
                 guard opToken == token else { return }
-                let origin = ClipOrigin(kind: .file, name: local.lastPathComponent, track: song.title, artist: song.artist)
-                showDraft(slot, source: local, duration: length, origin: origin,
-                          title: "\(song.title), \(song.artist)", saveName: song.title, disposable: false)
-                return
+                if case .success(let length) = inspected {
+                    if opensEditor {
+                        let origin = ClipOrigin(kind: .file, name: local.lastPathComponent, track: song.title,
+                                                artist: song.artist)
+                        showDraft(slot, source: local, duration: length, origin: origin,
+                                  title: "\(song.title), \(song.artist)", saveName: song.title, disposable: false)
+                    } else {
+                        previewSource(local, duration: length, slot: slot)
+                    }
+                    return
+                }
             }
             do {
                 guard let track = try await PreviewMatcher.match(song, using: searcher) else {
                     if opToken == token { update(id) { $0.noPreview.insert(song.id) } }
                     return
                 }
-                await fetchPreview(track, slot: slot, token: token)
+                guard opToken == token else { return }
+                await fetchPreview(track, slot: slot, token: token, opensEditor: opensEditor)
             } catch {
                 if opToken == token { fail(error) }
             }
@@ -1260,7 +1393,9 @@ extension SettingsModel {
     private func submitSearch() {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
-        searchEpoch += 1
+        stopPickerAudio()
+        resetSearch()
+        resetPickerPosition()
         let epoch = searchEpoch
         search.phase = .searching
         search.term = term
@@ -1280,20 +1415,21 @@ extension SettingsModel {
         }
     }
 
-    private func pickTrack(_ track: PreviewTrack, slot: SoundSlot) {
-        guard search.downloading == nil else { return }
-        opToken &+= 1
+    private func pickTrack(_ track: PreviewTrack, slot: SoundSlot, opensEditor: Bool) {
+        if search.downloading == track.id, pickerAudioOpensEditor == opensEditor { return }
+        stopPickerAudio()
+        pickerAudioOpensEditor = opensEditor
         let token = opToken
         search.downloading = track.id
         notice = nil
         spawn { [self] in
-            defer { search.downloading = nil }
-            await fetchPreview(track, slot: slot, token: token)
+            defer { if opToken == token { search.downloading = nil } }
+            await fetchPreview(track, slot: slot, token: token, opensEditor: opensEditor)
         }
     }
 
-    /// Downloads a preview, checks it, and opens the editor on it. A stale result is deleted.
-    private func fetchPreview(_ track: PreviewTrack, slot: SoundSlot, token: Int) async {
+    /// Downloads and checks the audio for either playback or editing. A stale result is deleted.
+    private func fetchPreview(_ track: PreviewTrack, slot: SoundSlot, token: Int, opensEditor: Bool) async {
         do {
             let file = try await searcher.download(track, into: previewsDir)
             guard opToken == token else {
@@ -1304,6 +1440,11 @@ extension SettingsModel {
             case .success(let length):
                 guard opToken == token else {
                     try? FileManager.default.removeItem(at: file)
+                    return
+                }
+                if !opensEditor {
+                    pickerPreviewFile = file
+                    previewSource(file, duration: length, slot: slot)
                     return
                 }
                 let origin = ClipOrigin(kind: .preview, track: track.title, artist: track.artist,
@@ -1317,6 +1458,12 @@ extension SettingsModel {
         } catch {
             if opToken == token { fail(error) }
         }
+    }
+
+    private func previewSource(_ url: URL, duration: TimeInterval, slot: SoundSlot) {
+        let spec = ClipSpec(start: 0, length: SoundPlayer.maxDuration, fade: ClipSpec.defaultFade)
+            .clamped(to: duration)
+        player.preview(file: url, spec: spec, as: slot.moment)
     }
 }
 
@@ -1862,7 +2009,9 @@ extension SettingsModel {
             try? Data().write(to: m.store.clipsDir.appendingPathComponent("long.m4a"))
             return m
         case .builtin:
-            return demo(route: .picker(SoundSlot(bucket: "other", moment: .finished)), tab: .builtin)
+            let m = demo(route: .picker(SoundSlot(bucket: "other", moment: .finished)), tab: .builtin)
+            m.highlight(.choose(.builtin("system/Bottle")))
+            return m
         case .builtinNoMatch:
             let m = picker(.builtin)
             m.query = "zz"
