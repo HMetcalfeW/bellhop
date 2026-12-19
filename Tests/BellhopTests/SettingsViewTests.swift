@@ -92,7 +92,7 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
     case .previewPicker(.defaultSound): false
-    case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
+    case .openPage, .appearance, .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
          .libraryAction, .searchResult, .previewPicker, .smart(.chooseModel):
         true
     case .agents(let action):
@@ -100,7 +100,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         action.inList || action == .retry
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-         .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
          .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
@@ -227,10 +227,10 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .previewPicker(.choice(.clip("c"))), .previewPicker(.song("s")), .previewPicker(.track(1)),
             .librarySongs, .libraryPlaylists, .libraryPlaylist("p"), .librarySong("s"),
             .libraryAction("privacy"), .submitSearch, .searchResult(1), .openStore("https://music.apple.com/x"),
-            .playDraft, .saveDraft,
+            .playDraft, .saveDraft, .openPage(.appearance), .appearance(.palette(.iris)),
         ]
         for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 15)
+        #expect(samples.filter(\.inList).count == 17)
     }
 
     // MARK: Pages and Back
@@ -346,8 +346,10 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     private let bottom = SettingsView.bodySize(notch: pxNotch).height
 
     /// The island hosted live with `model`, returned once it has published targets and `ready` holds.
-    /// A test that reads a list region or a native region passes the one it reads.
-    private func controller(for model: SettingsModel, ready: (IslandUI) -> Bool = { _ in true }) async throws -> IslandController {
+    /// A test can wait for a region or run additional checks before the window is released.
+    private func controller(for model: SettingsModel, availableHeight: CGFloat = .infinity,
+                            whileMounted check: ((IslandController, NSView) async throws -> Void)? = nil,
+                            ready: (IslandUI) -> Bool = { _ in true }) async throws -> IslandController {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
@@ -360,6 +362,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         ui.mode = .expanded
         ui.settingsOpen = true
         ui.settingsModel = model
+        ui.availableSettingsHeight = availableHeight
         let size = Metrics.panelSize(notch: ui.notch)
         let root = IslandView(store: c.store, history: c.history, ui: ui).frame(width: size.width, height: size.height)
         let host = NSHostingView(rootView: root)
@@ -368,6 +371,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         try await mainActorWait { !ui.targets.isEmpty && ready(ui) }
+        try await check?(c, host)
         withExtendedLifetime((window, host)) {}
         return c
     }
@@ -376,6 +380,47 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     private static func hasVolume(_ ui: IslandUI) -> Bool { ui.nativeRegions.contains { $0.kind == .drag } }
     private static func hasField(_ ui: IslandUI) -> Bool { ui.nativeRegions.contains { $0.kind == .text } }
     private static func hasBack(_ ui: IslandUI) -> Bool { ui.targets.contains { $0.target == .settings(.back) } }
+
+    @Test func appearanceClassicAndResetScrollIntoViewWithTheBackDiscPinned() async throws {
+        let model = SettingsModel.demo(route: .root)
+        let entry = SettingsAction.openPage(.appearance)
+        model.highlight(entry)
+        model.perform(entry)
+        let classic = SettingsAction.appearance(.palette(.classic))
+        let reset = SettingsAction.appearance(.reset)
+        _ = try await controller(for: model, availableHeight: 180, whileMounted: { c, host in
+            let region = try #require(c.ui.listRegion)
+            let back = try #require(frame(of: .back, in: c))
+            #expect(back.maxY <= region.minY)
+            #expect(c.hit(CGPoint(x: back.midX, y: back.midY)) == .settings(.back))
+            #expect(c.ui.targets.allSatisfy { frame in
+                if case .jump = frame.target { return false }
+                return true
+            }, "sample sessions register no click targets")
+
+            for action in [classic, reset] {
+                #expect(!Self.visible(.settings(action), in: c.ui))
+                model.highlight(action)
+                try await mainActorWait {
+                    host.layoutSubtreeIfNeeded()
+                    return Self.visible(.settings(action), in: c.ui)
+                }
+            }
+            model.perform(model.keyBack()!)
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return Self.visible(.settings(entry), in: c.ui)
+            }
+            #expect(model.keyFocus == entry)
+        }, ready: Self.hasBack)
+    }
+
+    private static func visible(_ target: IslandTarget, in ui: IslandUI) -> Bool {
+        guard let region = ui.listRegion, let frame = ui.targets.first(where: { $0.target == target }) else {
+            return false
+        }
+        return region.contains(CGPoint(x: frame.rect.midX, y: frame.rect.midY))
+    }
 
     @Test func aPointInTheLast4PointsResolvesToTheRowUnderIt() async throws {
         let c = try await controller(for: SettingsModel.demo(route: .picker(slot), tab: .builtin), ready: Self.hasList)
@@ -410,9 +455,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let name = SettingsAction.choose(.builtin("system/Bottle"))
         let play = SettingsAction.previewPicker(.choice(.builtin("system/Bottle")))
         model.highlight(name)
-        let c = try await controller(for: model) { ui in
+        let c = try await controller(for: model, ready: { ui in
             ui.listRegion != nil && ui.targets.contains { $0.target == .settings(play) }
-        }
+        })
         let nameFrame = try #require(frame(of: name, in: c))
         let playFrame = try #require(frame(of: play, in: c))
         let region = try #require(c.ui.listRegion)
@@ -531,9 +576,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test func theClipConfirmationHidesPickerTargetsAndItsControlsAreHittable() async throws {
         let model = SettingsModel.demo(.filesDeleteConfirm)
         let confirm = SettingsAction.confirmClipDeletion("demo-file")
-        let c = try await controller(for: model) { ui in
+        let c = try await controller(for: model, ready: { ui in
             ui.targets.contains { $0.target == .settings(confirm) }
-        }
+        })
         #expect(c.ui.listRegion == nil)
         #expect(!Self.hasField(c.ui))
         #expect(frame(of: .chooseFile, in: c) == nil)

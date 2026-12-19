@@ -4,8 +4,18 @@ import SwiftUI
 final class IslandAppearance {
     var preferences: AppearancePreferences
 
-    init(_ preferences: AppearancePreferences = .classic) {
+    @ObservationIgnored private let save: (AppearancePreferences) throws -> Void
+
+    init(_ preferences: AppearancePreferences = .classic,
+         save: @escaping (AppearancePreferences) throws -> Void = { _ in }) {
         self.preferences = preferences
+        self.save = save
+    }
+
+    func apply(_ updated: AppearancePreferences) throws {
+        guard updated != preferences else { return }
+        try save(updated)
+        preferences = updated
     }
 }
 

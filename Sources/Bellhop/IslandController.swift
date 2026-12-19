@@ -676,14 +676,14 @@ final class IslandController: NSObject {
         centerX = placement.centerX
         screenTop = placement.top
         applyPresentation(placement.presentation)
-        positionPanel()
+        positionPanel(visibleBottom: displays[index].visibleFrame.minY)
         syncFrame(for: ui.mode)
         updatePanelVisibility(for: ui.mode)
         refreshPointer()
     }
 
     /// Where the panel goes: under the menu bar item when there is one, else on the placement.
-    private func positionPanel() {
+    private func positionPanel(visibleBottom: CGFloat? = nil) {
         let size = Metrics.panelSize(notch: ui.notch)
         var frame = NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height)
         if presentation == .statusItem, let anchor = statusItem?.anchorFrame,
@@ -691,6 +691,11 @@ final class IslandController: NSObject {
                                                      bodyWidth: frameSize.width > 0 ? frameSize.width : Metrics.expandedWidth + 2 * Metrics.ear(.expanded),
                                                      displays: layoutScreens()) {
             frame = under
+        }
+        if let bottom = visibleBottom ?? layoutScreens().first(where: { display in
+            display.frame.contains(CGPoint(x: frame.midX, y: frame.maxY - 1))
+        })?.visibleFrame.minY {
+            ui.availableSettingsHeight = max(0, frame.maxY - bottom - ui.notch.height)
         }
         panel.setFrame(frame, display: true)
     }
@@ -2334,6 +2339,8 @@ final class IslandController: NSObject {
         guard let kind = SettingsServices.passThrough(settingsOpen: ui.settingsOpen || ui.newTaskOpen || ui.finderOpen,
                                                        at: p, regions: ui.nativeRegions),
               kind == .text || ui.settingsOpen else { return false }
+        if ui.settingsOpen, settingsModel?.route == .appearance, kind == .drag,
+           let region = ui.listRegion, !region.contains(p) { return false }
         if kind == .text { ensureKeyForTyping() } else { panel?.makeFirstResponder(nil) }
         return true
     }
@@ -2639,7 +2646,8 @@ final class IslandController: NSObject {
             let current: IslandTarget?
             if isDeletingClip {
                 current = model.keyFocus.map(IslandTarget.settings)
-            } else if case .picker = model.route, let focus = highlightedSettingsRow(model) {
+            } else if let focus = highlightedSettingsRow(model),
+                      model.route == .root || model.route == .appearance || model.currentSlot != nil {
                 current = .settings(focus)
             } else {
                 current = ui.hovered

@@ -226,6 +226,20 @@ final class SettingsModel {
     private(set) var agentsScroll = AgentsSnapshotScroll()
     let smart: SmartSettingsModel
     let appearance: IslandAppearance
+    private var lightDraft: AppearancePreferences.Light?
+    private var appearanceReturnFocus = false
+
+    var appearancePreview: AppearancePreferences {
+        var preferences = appearance.preferences
+        if let lightDraft { preferences.light = lightDraft }
+        return preferences
+    }
+
+    var appearancePalettes: [AppearancePreferences.Palette] {
+        let saved = appearance.preferences
+        let hasCustomPalette = saved.palette == .custom || saved.customStops != Theme.initialCustomStops
+        return AppearancePreferences.Palette.allCases.filter { $0 != .custom || hasCustomPalette }
+    }
     var phoneNotifications: PhoneNotifications? {
         get { phone.notifications }
         set { phone.notifications = newValue }
@@ -337,7 +351,7 @@ final class SettingsModel {
         switch route {
         case .picker(let s), .clip(let s): s
         case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
-             .general, .waitingShortcut, .about, .agents, nil: nil
+             .general, .appearance, .waitingShortcut, .about, .agents, nil: nil
         }
     }
 
@@ -437,6 +451,7 @@ final class SettingsModel {
             MainActor.assumeIsolated { performPhoneAction(action) }
         case .agents(let action): performAgents(action)
         case .smart(let action): performSmart(action)
+        case .appearance(let action): performAppearance(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
@@ -481,6 +496,12 @@ final class SettingsModel {
                 let step = backAction
                 if step == .back { go(.main) } else { perform(step) }
             case .waitingShortcut: go(.general)
+            case .appearance:
+                go(.root)
+                let row = SettingsAction.openPage(.appearance)
+                reveal = row
+                if appearanceReturnFocus { keyFocus = row }
+                appearanceReturnFocus = false
             case .main, .hooks, .smart, .general, .about: go(.root)
             case .agents(let page): go(agents.back(from: page).map(SettingsRoute.agents) ?? .root)
             case .root:
@@ -696,6 +717,7 @@ final class SettingsModel {
         textFocused = false
         dragging = false
         volumeDraft = nil
+        lightDraft = nil
         confirmingHookOff = nil
         confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
@@ -724,6 +746,22 @@ final class SettingsModel {
         let name = url.lastPathComponent
         openFile(slot, url: url, origin: ClipOrigin(kind: .file, name: name), title: name,
                  saveName: (name as NSString).deletingPathExtension)
+    }
+
+    func dragAppearanceLight(_ phase: DragPhase, _ fraction: CGFloat) {
+        guard isShown, route == .appearance, appearance.preferences.gradientStops != nil, fraction.isFinite else { return }
+        if phase == .began { trackHold(phase) } else if lightDraft == nil { return }
+        let range = AppearancePreferences.Light.range
+        let step = AppearancePreferences.Light.step
+        let offset = Int((min(max(fraction, 0), 1) * CGFloat((range.upperBound - range.lowerBound) / step)).rounded())
+        let light = AppearancePreferences.Light(rawValue: range.lowerBound + offset * step)!
+        lightDraft = light
+        guard phase == .ended else { return }
+        lightDraft = nil
+        var updated = appearance.preferences
+        updated.light = light
+        applyAppearance(updated)
+        trackHold(phase)
     }
 
     func dragVolume(_ p: DragPhase, _ f: CGFloat) {
@@ -820,6 +858,7 @@ final class SettingsModel {
         if returning { pickerReturnFocus = nil }
         changeHolds { textFocused = false; dragging = false }
         volumeDraft = nil
+        lightDraft = nil
     }
 
     private func resetPickerState() {
@@ -913,6 +952,7 @@ extension SettingsModel {
         switch a {
         case .openPage(let kind):
             guard route == .root else { return }
+            appearanceReturnFocus = kind == .appearance && keyFocus == a
             go(kind.route)
             if kind == .agents { agents.pageDidOpen() }
         case .toggleHook(let agent): toggleHook(agent)
@@ -1101,6 +1141,42 @@ extension SettingsModel {
         effect(.runHook(agent, command))
     }
 
+    private var appearanceKeyRows: [AppearanceAction] {
+        let palettes = appearancePalettes.map(AppearanceAction.palette)
+        let gradientControls: [AppearanceAction] = appearance.preferences.gradientStops == nil
+            ? [] : AppearancePreferences.Finish.allCases.map(AppearanceAction.finish) + [.dim, .brighten]
+        return palettes + gradientControls + [.reset]
+    }
+
+    private func performAppearance(_ action: AppearanceAction) {
+        guard isShown, route == .appearance, !dragging, appearanceKeyRows.contains(action) else { return }
+        var updated = appearance.preferences
+        switch action {
+        case .palette(let palette): updated.palette = palette
+        case .finish(let finish): updated.finish = finish
+        case .dim, .brighten:
+            let step = AppearancePreferences.Light.step
+            let value = updated.light.rawValue + (action == .dim ? -step : step)
+            guard let light = AppearancePreferences.Light(rawValue: value) else { return }
+            updated.light = light
+        case .reset:
+            updated.palette = .classic
+            updated.finish = AppearancePreferences.classic.finish
+            updated.light = AppearancePreferences.classic.light
+        }
+        applyAppearance(updated)
+        if let keyFocus, !keyRows.contains(keyFocus) { clearKeyFocus() }
+    }
+
+    private func applyAppearance(_ preferences: AppearancePreferences) {
+        do {
+            try appearance.apply(preferences)
+            notice = nil
+        } catch {
+            notice = SettingsStatus(text: "Couldn’t save your appearance. Try again.", isError: true)
+        }
+    }
+
     // MARK: Keyboard
 
     /// Every row of the page in layout order, on screen or not: the list is lazy, so rows off
@@ -1109,6 +1185,7 @@ extension SettingsModel {
         switch route {
         case nil, .clip: []
         case .root: RootRowKind.allCases.map { .openPage($0) }
+        case .appearance: appearanceKeyRows.map(SettingsAction.appearance)
         case .main:
             [.toggleEnabled] + SoundAgent.buckets.flatMap { bucket in
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
@@ -1599,7 +1676,7 @@ enum SettingsRows {
         switch route {
         case .picker(let s), .clip(let s): context(s)
         case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
-             .general, .waitingShortcut, .about, .agents, nil: ""
+             .general, .appearance, .waitingShortcut, .about, .agents, nil: ""
         }
     }
 
@@ -1855,6 +1932,7 @@ extension SettingsModel {
                      agents: AgentsSettingsModel = AgentsSettingsModel(),
                      agentsScroll: AgentsSnapshotScroll = AgentsSnapshotScroll(),
                      smart: SmartSettingsModel = SmartSettingsModel(),
+                     appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
                      liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
@@ -1870,7 +1948,8 @@ extension SettingsModel {
             store: store, tones: tones, player: SilentPreview(),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
             libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
-            phone: phone, agents: agents, smart: smart, liveHookAgents: liveHookAgents, effect: { _ in })
+            phone: phone, agents: agents, smart: smart, appearance: appearance,
+            liveHookAgents: liveHookAgents, effect: { _ in })
         model.isShown = true
         model.agentsScroll = agentsScroll
         model.route = route

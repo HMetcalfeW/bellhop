@@ -101,6 +101,18 @@ private let sampleActions: [SettingsAction] = [
         return ui
     }
 
+    @Test func scrollableSettingsPagesFitBelowTheNotchOnShortDisplays() {
+        let ui = ui(notches[0], settings: true)
+        ui.availableSettingsHeight = 200
+        for route in [SettingsRoute.root, .appearance] {
+            let model = SettingsModel.demo(route: route)
+            ui.settingsModel = model
+            #expect(model.pageHeight > 200)
+            #expect(ui.settingsPageHeight(model) == 200)
+            #expect(Metrics.bodySize(.expanded, ui, [], []).height == ui.notch.height + 200)
+        }
+    }
+
     private func sessions(_ n: Int) -> SessionStore {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         for i in 0..<n {
@@ -113,7 +125,7 @@ private let sampleActions: [SettingsAction] = [
     @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
         let routes: [(SettingsRoute?, CGFloat)] = [
             (.root, SettingsLayout.root), (.hooks, SettingsLayout.height(for: .hooks)), (.general, SettingsLayout.general),
-            (.waitingShortcut, SettingsLayout.compact), (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
+            (.appearance, SettingsLayout.appearance), (.waitingShortcut, SettingsLayout.compact), (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
             (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
             (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),
             (.picker(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),

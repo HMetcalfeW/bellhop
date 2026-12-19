@@ -1039,6 +1039,26 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 110)))
     }
 
+    @Test func appearanceClipsTheLightStripWhileFinderKeepsItsTextRegion() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.appearance)))
+        let list = CGRect(x: 300, y: 180, width: 200, height: 80)
+        rig.ui.listRegion = list
+        rig.ui.nativeRegions = [NativeRegion(kind: .drag, rect: CGRect(x: 300, y: 168, width: 200, height: 30))]
+        #expect(rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 190)))
+        #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 175)))
+
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.model.route == .appearance && !rig.ui.settingsOpen)
+        rig.ui.finderOpen = true
+        rig.ui.listRegion = list
+        rig.ui.nativeRegions = [NativeRegion(kind: .text, rect: CGRect(x: 300, y: 100, width: 200, height: 24))]
+        #expect(rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 110)))
+    }
+
     // Holds and the leave timer.
 
     @Test func aHoldThatEndsWithThePointerOutsideCollapsesTheIsland() {

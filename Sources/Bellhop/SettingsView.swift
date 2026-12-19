@@ -100,6 +100,7 @@ extension SettingsModel {
         case .smartModel: return SmartCopy.modelPageTitle
         case .smartSent: return SmartCopy.whatGetsSentLabel
         case .general: return "General"
+        case .appearance: return "Appearance"
         case .waitingShortcut: return "Jump shortcut"
         case .about: return "About"
         case .agents(let page): return agents.title(for: page)
@@ -179,6 +180,7 @@ private struct SettingsContent: View {
         case .smartModel: "smart-model"
         case .smartSent: "smart-sent"
         case .general: "general"
+        case .appearance: "appearance"
         case .waitingShortcut: "waiting-shortcut"
         case .about: "about"
         case .picker: "picker"
@@ -193,7 +195,7 @@ private struct SettingsContent: View {
             page
                 .id(routeKey)
                 .transition(.settingsPage(model.direction, reduceMotion: reduceMotion))
-                .frame(height: model.pageHeight, alignment: .top)
+                .frame(height: ui.settingsPageHeight(model), alignment: .top)
                 .clipped()
         }
         .animation(Motion.contentIn, value: routeKey)
@@ -214,6 +216,7 @@ private struct SettingsContent: View {
         case .smartModel: SmartModelPage(model: model, ui: ui)
         case .smartSent: SmartSentPage()
         case .general: SettingsGeneralPage(model: model, ui: ui)
+        case .appearance: AppearancePage(model: model, ui: ui)
         case .waitingShortcut: SettingsWaitingShortcutPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)
         case .agents(let page):
@@ -449,6 +452,7 @@ struct SettingsDragStrip: View {
 /// end for the last. The pointer never sets `reveal`, so a list does not scroll under a resting one.
 struct SettingsList<Content: View>: View {
     var pickerSlot: SoundSlot? = nil
+    var tracksRegion = false
     @ViewBuilder let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.settingsModel) private var model
@@ -457,6 +461,7 @@ struct SettingsList<Content: View>: View {
     private enum Anchor: Hashable { case top, end }
 
     var body: some View {
+        let revealedRow = model?.reveal
         if snapshot {
             VStack(spacing: 0) { content }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -478,9 +483,26 @@ struct SettingsList<Content: View>: View {
                         list
                     }
                 }
-                .onChange(of: model?.reveal) { _, row in
+                .onChange(of: revealedRow, initial: tracksRegion) { _, row in
                     guard let model, let row else { return }
-                    reveal(row, in: model, with: proxy)
+                    if tracksRegion {
+                        let route = model.route
+                        // A restored highlight can arrive as the new scroll view mounts.
+                        DispatchQueue.main.async {
+                            guard model.route == route, model.reveal == row else { return }
+                            reveal(row, in: model, with: proxy)
+                        }
+                    } else {
+                        reveal(row, in: model, with: proxy)
+                    }
+                }
+            }
+            .background {
+                if tracksRegion {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: ListRegionKey.self,
+                                               value: geometry.frame(in: .named(IslandSpace.name)))
+                    }
                 }
             }
         }
@@ -489,21 +511,29 @@ struct SettingsList<Content: View>: View {
     private var list: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 0) {
-                LazyVStack(spacing: 0) {
+                if tracksRegion {
                     Color.clear.frame(height: 0).id(Anchor.top)
                     content
+                } else {
+                    LazyVStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id(Anchor.top)
+                        content
+                    }
+                    .scrollTargetLayout(isEnabled: pickerSlot != nil)
                 }
-                .scrollTargetLayout(isEnabled: pickerSlot != nil)
                 Color.clear.frame(height: 0).id(Anchor.end)
             }
             .padding(.bottom, SettingsMetrics.pageFoot)
         }
+        .scrollBounceBehavior(.basedOnSize)
     }
 
     private func reveal(_ row: SettingsAction, in model: SettingsModel, with proxy: ScrollViewProxy) {
         let rows = model.keyRows
         let scroll = {
-            if row == rows.first {
+            if case .appearance(let action) = row {
+                proxy.scrollTo(action.scrollAnchor, anchor: .center)
+            } else if row == rows.first {
                 proxy.scrollTo(Anchor.top, anchor: .top)
             } else if row == rows.last {
                 proxy.scrollTo(Anchor.end, anchor: .bottom)
@@ -511,7 +541,7 @@ struct SettingsList<Content: View>: View {
                 proxy.scrollTo(row)
             }
         }
-        if reduceMotion { scroll() } else { withAnimation(Motion.rowHover, scroll) }
+        if tracksRegion || reduceMotion { scroll() } else { withAnimation(Motion.rowHover, scroll) }
     }
 }
 

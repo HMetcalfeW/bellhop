@@ -156,8 +156,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func theRootFitsSevenRowsAndShortMenuPagesStayCompact() {
-        #expect(SettingsLayout.height(for: .root) == 336, "8 + 80 + 16 + 160 + 16 + 40 + 16")
+    @Test func theRootFitsEightRowsAndShortMenuPagesStayCompact() {
+        #expect(SettingsLayout.height(for: .root) == 376, "8 + 80 + 16 + 120 + 16 + 120 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             #expect(SettingsLayout.height(for: route) == 488)
         }
@@ -636,8 +636,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!log.list.contains(.setShowPullRequests(false)))
     }
 
-    @Test func theGeneralPageIsTallerThanTheRootThatLeadsToIt() {
-        #expect(SettingsLayout.general > SettingsLayout.root, "a page is never shorter than its parent")
+    @Test func theGeneralPageFitsItsGroups() {
         #expect(SettingsLayout.general < SettingsLayout.full)
         #expect(SettingsLayout.general == 320 + SettingsMetrics.rowHeight, "the Usage group and the waiting-shortcut row both fit")
     }
@@ -764,10 +763,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
         #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults",
-                                    "Smart Titles", "General", "About"])
+                                    "Smart Titles", "General", "Appearance", "About"])
         #expect(rows[1].value == "Set up")
         #expect(rows[2].value == "Claude Code needs repair" && rows[2].dot == .amber, "before opening Connections")
-        #expect(model.keyRows.count == 7)
+        #expect(model.keyRows.count == 8)
     }
 }
 
@@ -777,7 +776,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
         #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.agents),
-                                  .openPage(.smart), .openPage(.general), .openPage(.about)])
+                                  .openPage(.smart), .openPage(.general), .openPage(.appearance), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
                                   .toggleApproval(.claude), .toggleApproval(.codex)], "no Repair, no Back")
@@ -1075,7 +1074,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.agents))
         #expect(model.pageHeight == 488 && !model.shrinking, "the root grows into Agents")
         model.perform(.back)
-        #expect(model.pageHeight == 336 && model.shrinking)
+        #expect(model.pageHeight == SettingsLayout.root && model.shrinking)
     }
 
     @Test func aKeyRevealsTheAgentsRowAndOtherPagesRevealNothing() {
@@ -1511,6 +1510,24 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.opened.value == [AboutInfo.repositoryURL], "Space is Return there")
     }
 
+    @Test func appearanceKeysSelectAndEscapeReturnsToTheEntry() {
+        let rig = Rig()
+        rig.gear()
+        rig.press(.move(1), times: 7)
+        #expect(rig.model.keyFocus == .openPage(.appearance))
+        rig.press(.right)
+        #expect(rig.model.route == .appearance)
+        rig.press(.move(1), times: 2)
+        #expect(rig.model.keyFocus == .appearance(.palette(.focus)))
+        #expect(rig.ui.appearance.preferences.palette == .classic)
+        rig.press(.activate)
+        #expect(rig.ui.appearance.preferences.palette == .focus)
+        rig.press(.close)
+        #expect(rig.model.route == .root && rig.model.keyFocus == .openPage(.appearance))
+        rig.press(.move(1))
+        #expect(rig.model.keyFocus == .openPage(.about))
+    }
+
     @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
         let rig = Rig()
         rig.gear()
@@ -1652,6 +1669,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
 
         var centre: CGFloat { panel.frame.width / 2 }
+        var belowRoot: CGFloat { ui.notch.height + SettingsLayout.root + 20 }
         func toSounds() {
             controller.perform(.settings(.open))
             controller.perform(.settings(.openPage(.sounds)))
@@ -1661,14 +1679,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func aKeyboardBackFromSoundsWithThePointerBelowTheNewEdgeSchedulesNoClose() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         #expect(rig.ui.hovering)
         rig.controller.handle(.left)
         #expect(rig.model.route == .root)
         #expect(rig.controller.leaveHeld, "the island shrank under a pointer that is now outside")
         #expect(rig.closes.works.isEmpty, "no collapse is scheduled")
-        rig.point(rig.centre, 410)
-        rig.point(rig.centre + 3, 420)
+        rig.point(rig.centre, rig.belowRoot + 10)
+        rig.point(rig.centre + 3, rig.belowRoot + 20)
         #expect(rig.closes.works.isEmpty, "further samples outside schedule none")
         #expect(rig.ui.mode == .expanded)
     }
@@ -1676,18 +1694,18 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func oneSampleInsideClearsItAndTheNextLeaveClosesAfterTheUsualDelay() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         rig.point(rig.centre, 100)
         #expect(!rig.controller.leaveHeld)
-        rig.point(rig.centre, 420)
+        rig.point(rig.centre, rig.belowRoot + 20)
         #expect(rig.closes.delays == [Motion.collapseExpanded])
     }
 
     @Test func aTimerAlreadyRunningDoesNotCloseAHeldIsland() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.point(nil)
         #expect(rig.closes.works.count == 1, "the pointer left the tall island, so a close was scheduled")
         rig.controller.handle(.left)
@@ -1744,7 +1762,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func itDoesNotSurviveACollapse() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         #expect(rig.controller.leaveHeld)
         rig.controller.set(.collapsed)
@@ -1754,7 +1772,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theHotKeyAndAClickOutsideStillCloseAHeldIsland() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         #expect(rig.controller.leaveHeld)
         rig.controller.hotKeyPressed()
@@ -1762,7 +1780,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
         rig.controller.set(.expanded, opener: .click)
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         #expect(rig.controller.leaveHeld)
         let v = rig.panel.contentView!
@@ -1774,7 +1792,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func escOnTheSessionsClosesAHeldIsland() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         rig.controller.handle(.left)
         #expect(!rig.ui.settingsOpen)
