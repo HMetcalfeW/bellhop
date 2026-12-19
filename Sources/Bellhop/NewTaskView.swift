@@ -171,6 +171,8 @@ struct NewTaskView: View {
     static let horizontalInset: CGFloat = 20
     static let tileSpacing: CGFloat = 8
     static let tileInset: CGFloat = 8
+    /// Fixed so the live tiles keep the room their usage lines need.
+    static let dimmedTileWidth: CGFloat = 120
     static let usageSpacing: CGFloat = 8
     static let resetMinimumScale: CGFloat = 0.9
     private static let topInset: CGFloat = 6
@@ -200,7 +202,7 @@ struct NewTaskView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             HStack(spacing: Self.tileSpacing) {
-                ForEach(TaskHarness.allCases, id: \.self) { tile($0) }
+                ForEach(model.tiles) { tile($0) }
             }
             .padding(.top, Self.topInset)
             choiceRow.padding(.top, Self.sectionGap)
@@ -237,7 +239,37 @@ struct NewTaskView: View {
         .frame(height: ui.notch.height)
     }
 
-    private func tile(_ harness: TaskHarness) -> some View {
+    @ViewBuilder
+    private func tile(_ tile: NewTaskTile) -> some View {
+        if let harness = tile.selectable {
+            liveTile(harness)
+        } else {
+            dimmedTile(tile)
+        }
+    }
+
+    /// An agent that cannot launch: its name and the registry's reason, drawn flat and named by no target.
+    private func dimmedTile(_ tile: NewTaskTile) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(tile.listing.descriptor.shortName)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+            if let reason = tile.listing.unavailable {
+                Text(reason).font(.system(size: 10)).lineLimit(3)
+            }
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(Theme.text3)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(Self.tileInset)
+        .frame(width: Self.dimmedTileWidth, height: Self.tileHeight, alignment: .top)
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tile.listing.descriptor.shortName)
+        .accessibilityValue(tile.accessibilityValue ?? "")
+    }
+
+    private func liveTile(_ harness: TaskHarness) -> some View {
         let shown = usage.shows(harness)
         let summary = usage.summary(for: harness, now: now)
         let alternate: TaskHarness = switch harness {

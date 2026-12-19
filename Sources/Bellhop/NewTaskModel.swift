@@ -69,6 +69,21 @@ struct NewTaskListLayout: Equatable {
     }
 }
 
+/// One agent's place in the launcher's row: a live tile when it has a wire case and the registry
+/// says it can launch, otherwise a dimmed box that names no action.
+struct NewTaskTile: Equatable, Identifiable {
+    let listing: AgentListing
+    /// Nil when the agent has no `TaskHarness` case: nothing can name it as a target.
+    let harness: TaskHarness?
+    var id: AgentID { listing.id }
+
+    /// The wire case a click may select; nil for a tile that is drawn dimmed.
+    var selectable: TaskHarness? { listing.isAvailable ? harness : nil }
+
+    /// What VoiceOver reads after the name; nil for a live tile.
+    var accessibilityValue: String? { listing.unavailable.map { "Unavailable. \($0)" } }
+}
+
 @Observable
 final class NewTaskModel {
     static let invalidCustomMessage = "Enter a model ID: no spaces, no leading dash."
@@ -104,6 +119,18 @@ final class NewTaskModel {
     private(set) var codexRevision = 0
     @ObservationIgnored private var sources = NewTaskSources()
     @ObservationIgnored private var seededForOpen = false
+
+    @ObservationIgnored private let roster: [AgentDescriptor]
+
+    init(roster: [AgentDescriptor] = AgentDescriptor.all) {
+        self.roster = roster
+    }
+
+    /// Every roster agent in order, each paired with its wire case by raw value.
+    var tiles: [NewTaskTile] {
+        AgentMenu.listings(.launch, in: roster, built: { TaskHarness(rawValue: $0.rawValue) != nil })
+            .map { NewTaskTile(listing: $0, harness: TaskHarness(rawValue: $0.id.rawValue)) }
+    }
 
     var launching: Bool { launchAttempt != nil }
     var textFocused: Bool { focusedField != nil }
