@@ -1,3 +1,4 @@
+import BellhopSupport
 import SwiftUI
 
 // The settings view that replaces the session list: a per-agent by per-moment grid of sounds, the
@@ -648,6 +649,11 @@ struct SettingsMainPage: View {
     let model: SettingsModel
     let ui: IslandUI
 
+    /// The header over a bucket's rows: the listed agent's own name, else "Other agents".
+    static func sectionTitle(_ bucket: String, roster: [AgentDescriptor]) -> String {
+        SoundAgent.label(bucket, in: roster)
+    }
+
     var body: some View {
         let buckets = SoundAgent.buckets(model.system.roster)
         VStack(spacing: 0) {
@@ -660,7 +666,7 @@ struct SettingsMainPage: View {
             SettingsScrollList(keyRows: { model.slotKeyRows }, reveal: model.reveal, snapshotAtEnd: model.listAtEnd) {
                 VStack(spacing: 0) {
                     ForEach(buckets, id: \.self) { bucket in
-                        SettingsGroupHeader(title: SoundAgent.label(bucket))
+                        SettingsGroupHeader(title: Self.sectionTitle(bucket, roster: model.system.roster))
                         ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
                             SlotRowView(model: model, ui: ui,
                                         row: model.row(for: SoundSlot(bucket: bucket, moment: moment)),

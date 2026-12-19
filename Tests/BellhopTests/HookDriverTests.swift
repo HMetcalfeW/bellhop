@@ -3,9 +3,9 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// The drivers hold what the controller used to hold per agent: the epoch that drops a superseded
-// read and the flag that lets a later read end a command. The runner is a recording fake that
-// answers when the test says so, so nothing here starts a process or reads a real home.
+// A driver holds, per agent, the epoch that drops a superseded read and the flag that lets a later
+// read end a command. The runner is a recording fake that answers when the test says so, so nothing
+// here starts a process or reads a real home.
 
 /// Records every `bellhop-hook` subcommand a driver asks for and holds its answer until the test gives it.
 private final class RecordingRunner {

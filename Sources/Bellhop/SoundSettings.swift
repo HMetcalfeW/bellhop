@@ -64,8 +64,10 @@ enum SoundAgent {
         AgentDescriptor.all.contains { $0.id.rawValue == agent } ? agent : other
     }
 
-    static func label(_ bucket: String) -> String {
-        AgentDescriptor.all.first { $0.id.rawValue == bucket }?.shortName ?? "Other agents"
+    /// A bucket's section name. `roster` is the agents the page lists, so an agent the registry
+    /// has not shipped still reads under its own name.
+    static func label(_ bucket: String, in roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        roster.first { $0.id.rawValue == bucket }?.shortName ?? "Other agents"
     }
 }
 

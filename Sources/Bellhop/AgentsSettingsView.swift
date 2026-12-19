@@ -252,7 +252,7 @@ struct AgentsTabs: View {
                         .opacity(0.4)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(item.title)
-                        .accessibilityValue("Unavailable. \(item.listing.unavailable ?? AgentMenu.notOffered)")
+                        .accessibilityValue(SettingsUnavailable.spoken(item.listing.unavailable ?? AgentMenu.notOffered))
                 }
             }
         }

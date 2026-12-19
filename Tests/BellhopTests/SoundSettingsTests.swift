@@ -1,3 +1,4 @@
+@testable import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -85,13 +86,29 @@ private func unreadable(in dir: URL) -> [URL] {
 
     @Test func bucketsAndLabelsKeepTheirPersistedNamesAndWords() {
         #expect(SoundAgent.buckets() == ["claude", "codex", "agy", "other"])
-        #expect(SoundAgent.buckets().map(SoundAgent.label) == ["Claude", "Codex", "Antigravity", "Other agents"])
+        #expect(SoundAgent.buckets().map { SoundAgent.label($0) } == ["Claude", "Codex", "Antigravity", "Other agents"])
         #expect(SoundAgent.other == "other")
     }
 
     @Test func theBucketsFollowTheRosterAndEndWithOther() {
         #expect(SoundAgent.buckets([.codex]) == ["codex", "other"])
         #expect(SoundAgent.buckets([]) == ["other"])
+    }
+
+    @Test func aLabelReadsTheRostersNameForARosterAgent() {
+        let future = AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                                     processModel: .ownProcess, approvalTiming: nil, support: [:])
+        let roster = AgentDescriptor.all + [future]
+        #expect(SoundAgent.label("future", in: roster) == "Future")
+        #expect(SoundAgent.label("claude", in: roster) == "Claude")
+        #expect(SoundAgent.label("future") == "Other agents", "the default roster is the shipped registry")
+        #expect(SoundAgent.label("claude", in: [.codex]) == "Other agents", "an agent off the roster is unknown")
+    }
+
+    @Test(arguments: ["other", "gemini", "", "Claude"])
+    func aLabelForAnUnknownBucketIsOtherAgentsWhateverTheRoster(_ bucket: String) {
+        #expect(SoundAgent.label(bucket, in: AgentDescriptor.all) == "Other agents")
+        #expect(SoundAgent.label(bucket, in: []) == "Other agents")
     }
 
     @Test(arguments: ["claude", "codex", "agy"])
@@ -209,7 +226,7 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(SoundAgent.bucket("") == "other")
         #expect(SoundAgent.bucket("Claude") == "other")
         #expect(SoundAgent.bucket("agy") == "agy")
-        #expect(SoundAgent.buckets().map(SoundAgent.label) == ["Claude", "Codex", "Antigravity", "Other agents"])
+        #expect(SoundAgent.buckets().map { SoundAgent.label($0) } == ["Claude", "Codex", "Antigravity", "Other agents"])
         #expect(SoundDefaults.choice(bucket: "gemini", moment: .error) == SoundDefaults.choice(bucket: "other", moment: .error))
         #expect(SoundDefaults.own == ["claude", "codex"])
     }

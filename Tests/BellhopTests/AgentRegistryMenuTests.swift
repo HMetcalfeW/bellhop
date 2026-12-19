@@ -526,6 +526,8 @@ private func gateAllows(_ agent: String) -> Bool {
             let sections = slots.map(\.bucket).reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
             #expect(sections == ["claude", "codex", "agy", "future", "other"], "\(variant)")
             #expect(slots.count == 5 * SoundMoment.allCases.count)
+            #expect(SoundAgent.buckets(rig.roster).map { SettingsMainPage.sectionTitle($0, roster: rig.roster) }
+                    == ["Claude", "Codex", "Antigravity", variant.descriptor.shortName, "Other agents"], "\(variant)")
 
             for moment in SoundMoment.allCases {
                 #expect(rig.model.settings.choice(bucket: "future", moment: moment)

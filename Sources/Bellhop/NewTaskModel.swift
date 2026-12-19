@@ -77,7 +77,7 @@ struct NewTaskNote: Equatable, Identifiable {
 
     var text: String { "\(agent) · \(reason)" }
     /// What VoiceOver reads after the agent's name.
-    var accessibilityValue: String { "Unavailable. \(reason)" }
+    var accessibilityValue: String { SettingsUnavailable.spoken(reason) }
 }
 
 @Observable
