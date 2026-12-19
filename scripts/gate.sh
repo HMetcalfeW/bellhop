@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The merge gate as one command, for the checkout it runs in:
+# Local verification for the checkout it runs in:
 #   1. release build from a fresh build path, failing on any compiler warning
 #   2. scripts/test.sh (everything) under throwaway homes, RUNS times; a run whose log has no
 #      "Test run with N tests ... passed" line fails the gate
@@ -15,9 +15,9 @@
 # empty, with or without --post-status: SwiftPM prints a warning only when it compiles a file, so a rerun
 # into an old NEW_DIR (and the release build in it) reports 0 warnings for code that has them.
 #
-# --post-status also records the result on HEAD as the GitHub commit status `local-gate`, the check
-# `main` requires before a merge: `success` once every step passed, or `failure` naming the step that
-# failed (a step cut short by Ctrl-C or SIGTERM, status 130 or 143, posts nothing and exits with it).
+# Use --post-status while live protection requires `local-gate`, during transition or rollback.
+# It records `success` on HEAD once every step passed, or `failure` naming the step that failed.
+# A step cut short by Ctrl-C or SIGTERM, status 130 or 143, posts nothing and exits with it.
 # A status describes one commit, so the run refuses (exit 2, before anything is built) when
 # `git status` prints anything or cannot run, when --out (or TMPDIR, with no --out) is inside the
 # checkout (its logs would count as changes), and when a test seam is set without the fake gh. It posts no `success` (exit 1) when
