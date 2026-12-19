@@ -124,7 +124,8 @@ final class SessionStore {
     /// Open pull requests by head branch, per repository (`Git.Checkout.repository`).
     @ObservationIgnored private var pullRequests: [String: [String: PullRequest]] = [:]
     @ObservationIgnored private var branchRequests: [String: UUID] = [:]
-    @ObservationIgnored private var titleContexts: [String: UUID] = [:]
+    /// Identifies a live row even when its session ID is reused.
+    @ObservationIgnored private var sessionContexts: [String: UUID] = [:]
     @ObservationIgnored private var titleApplied: [String: Int] = [:]
     @ObservationIgnored private var metadataRevision = 0
     @ObservationIgnored private var modelRevision: [String: Int] = [:]
@@ -286,6 +287,18 @@ final class SessionStore {
             return worker.record(activity.name, id: id, sessionID: id, event: activity.fields, meta: nil,
                                  at: activity.time, snapshot: activity.snapshot, after: cutoff)
         }
+    }
+
+    var followUpCount: Int { sessions.values.count(where: \.markedForFollowUp) }
+
+    func sessionContext(for id: String) -> UUID? { sessionContexts[id] }
+
+    @discardableResult
+    func setFollowUp(_ marked: Bool, for id: String, context: UUID) -> Bool {
+        guard sessionContexts[id] == context, var session = sessions[id], session.markedForFollowUp != marked else { return false }
+        session.markedForFollowUp = marked
+        sessions[id] = session
+        return true
     }
 
     func ingest(_ envelope: [String: Any], replay: Bool = false) {
@@ -537,7 +550,7 @@ final class SessionStore {
         applyEnvelope(event.envelope, source: event.source, rolloutUnclassified: rolloutUnclassified,
                       provisionalRoot: provisionalRoot, at: time)
         if let fallbackToken, codexRolloutBatches[id]?.token != fallbackToken { return }
-        guard let context = titleContexts[id], sessions[id]?.agent == "codex",
+        guard let context = sessionContexts[id], sessions[id]?.agent == "codex",
               time > (endedSessions[id]?.at ?? .distantPast),
               !name.isEmpty, AgentSession.agentID(fields) == nil,
               !CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id, lookupPending: true) else { return }
@@ -570,7 +583,7 @@ final class SessionStore {
     }
 
     private func announceProvisionalCodexSession(_ id: String) {
-        guard let provisional = codexProvisionalWorkers[id], titleContexts[id] == provisional.context,
+        guard let provisional = codexProvisionalWorkers[id], sessionContexts[id] == provisional.context,
               !provisional.detached, let row = sessions[id] else { return }
         codexProvisionalWorkers[id]?.announceAdd = false
         codexProvisionalWorkers[id]?.liveReceipt = false
@@ -581,7 +594,7 @@ final class SessionStore {
     private func promoteCodexWorker(_ id: String, sessionID: String, inferred: CodexRollout.SubagentMeta?,
                                     provisional: ProvisionalCodexWorker) {
         let row = sessions[id]
-        let visible = row?.agent == "codex" && titleContexts[id] == provisional.context
+        let visible = row?.agent == "codex" && sessionContexts[id] == provisional.context
         let detached = row == nil && provisional.detached && codexProvisionalWorkers[id]?.context == provisional.context
         guard visible || detached, !codexSubagents.knows(id) else { return }
         let roots = codexRootsWithCutoffs.subtracting([id])
@@ -725,9 +738,10 @@ final class SessionStore {
             dismissedProcess[id] = nil
         }
 
-        let isNew = sessions[id] == nil
+        let previous = sessions[id]
+        let isNew = previous == nil
         let advancedCodexCutoff = advanceCodexCutoffs(envelope, id: id)
-        var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        var s = previous ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
         if let mainThreadPath { s.noteCodexMainThread(mainThreadPath) }
         // Sticky: a session the classifier command started stays one, whichever event says so first.
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
@@ -756,6 +770,7 @@ final class SessionStore {
         let revision = metadataRevision
         let old = s.phase
         let oldCwd = s.cwd
+        let oldProcessStart = pidStarts[id]
 
         if Self.applyHookIdentity(envelope, to: &s) { pidStarts[id] = Self.pidStart(envelope) }
 
@@ -773,8 +788,11 @@ final class SessionStore {
         }
         let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
         let refreshTitle = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
-        if sessions[id]?.agent != s.agent || titleContexts[id] == nil {
-            titleContexts[id] = UUID()
+        let processReplaced = (name == "SessionStart" || name == "UserPromptSubmit") && AgentSession.agentID(ev) == nil &&
+            replacesClaudeProcess(previous, with: s, event: name, previousStart: oldProcessStart)
+        if previous?.agent != s.agent || sessionContexts[id] == nil || processReplaced {
+            s.markedForFollowUp = false
+            sessionContexts[id] = UUID()
             titleApplied[id] = nil
             modelRevision[id] = nil
             originatorRevision[id] = nil
@@ -807,6 +825,20 @@ final class SessionStore {
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
         if !replay { onLiveEvent?(s, name) }
+    }
+
+    private func replacesClaudeProcess(_ previous: AgentSession?, with session: AgentSession,
+                                       event: String, previousStart: Double?) -> Bool {
+        guard let previous, previous.agent == "claude", session.agent == "claude",
+              previous.pid > 0, session.pid > 0 else { return false }
+        let newSessionStart = event == "SessionStart" && session.lastSessionStartAt > previous.lastSessionStartAt
+        if newSessionStart, session.pid != previous.pid { return true }
+        guard let previousStart, let currentStart = pidStarts[session.id] else { return false }
+        if newSessionStart { return abs(currentStart - previousStart) > Liveness.startTolerance }
+        // The first main prompt can arrive before SessionStart. A newer recorded process start
+        // distinguishes that case from an ordinary update from the same Claude process.
+        guard event == "UserPromptSubmit", currentStart > previousStart else { return false }
+        return session.pid != previous.pid || currentStart - previousStart > Liveness.startTolerance
     }
 
     /// A permission was answered in Bellhop: the row stops asking now, not at the session's next event.
@@ -976,7 +1008,7 @@ final class SessionStore {
             guard time > boundary,
                   childID != id || !CodexRollout.blocksUnclassifiedRootEvent(ev, sessionID: id, lookupPending: true)
             else { return false }
-            var candidate = provisional ?? ProvisionalCodexWorker(context: titleContexts[childID] ?? UUID())
+            var candidate = provisional ?? ProvisionalCodexWorker(context: sessionContexts[childID] ?? UUID())
             let hint = childID == id ? snapshotHost : id
             if meta != nil || hint != nil, candidate.ancestry?.rollout == nil || meta != nil {
                 candidate.ancestry = ProvisionalCodexWorker.Ancestry(sessionHint: hint, rollout: meta)
@@ -1070,7 +1102,7 @@ final class SessionStore {
             if previous != nil { removeSession(id, deleteSpool: false, preserveDetachedWorker: true) }
             return
         }
-        titleContexts[id] = worker.context
+        sessionContexts[id] = worker.context
         sessions[id] = row
         if notify, previous?.phase != .attention { onTransition?(row, previous?.phase ?? .idle) }
     }
@@ -1183,7 +1215,7 @@ final class SessionStore {
     private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
         let id = session.id, cwd = session.cwd, agent = session.agent
         let branchToken = branch ? branchRequests[id] : nil
-        let titleContext = titleContexts[id]
+        let titleContext = sessionContexts[id]
         let lookup = title ? titleLookup : nil
         let generatedLookup = title ? generatedTitleLookup : nil
         let details = title ? detailsLookup : nil
@@ -1199,7 +1231,7 @@ final class SessionStore {
             let foundDetails = details?(agent, id, transcriptPath)
             deliver { [weak self] in
                 guard let self, var current = self.sessions[id] else { return }
-                if self.titleContexts[id] == titleContext, self.pendingDetails[id] == revision {
+                if self.sessionContexts[id] == titleContext, self.pendingDetails[id] == revision {
                     self.pendingDetails[id] = nil
                 }
                 var applyBranch = false
@@ -1210,7 +1242,7 @@ final class SessionStore {
                 // An unrelated hook must not throw away a useful title. A newer nil or
                 // empty lookup also leaves the last successful lookup intact. Both titles are judged
                 // against the revision applied before this reply, so neither hides the other.
-                if self.titleContexts[id] == titleContext, revision > (self.titleApplied[id] ?? 0) {
+                if self.sessionContexts[id] == titleContext, revision > (self.titleApplied[id] ?? 0) {
                     var applied = false
                     if lookup != nil, let foundTitle, !foundTitle.isEmpty {
                         current.foundTitle = foundTitle
@@ -1222,7 +1254,7 @@ final class SessionStore {
                     }
                     if applied { self.titleApplied[id] = revision }
                 }
-                if self.titleContexts[id] == titleContext, let foundDetails {
+                if self.sessionContexts[id] == titleContext, let foundDetails {
                     if let model = foundDetails.model, !model.isEmpty,
                        revision > (self.modelRevision[id] ?? 0) {
                         current.model = model
@@ -1267,13 +1299,13 @@ final class SessionStore {
     /// what is known, so a click is never swallowed by a slow lookup.
     func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
         if let session = sessions[id] { rereadMissingOriginator(session) }
-        guard let session = sessions[id], needsJumpMetadata(session), let context = titleContexts[id] else { return false }
+        guard let session = sessions[id], needsJumpMetadata(session), let context = sessionContexts[id] else { return false }
         let deliver = metadataDelivery
         let settled = Flag()
         let finish: (SessionStore?) -> Void = { store in
             guard !settled.value else { return }
             settled.value = true
-            guard let store, store.titleContexts[id] == context, let current = store.sessionForJump(id) else { return }
+            guard let store, store.sessionContexts[id] == context, let current = store.sessionForJump(id) else { return }
             completion(current)
         }
         metadataWork { [weak self] in
@@ -1629,7 +1661,7 @@ final class SessionStore {
             tuiPins[id] = proc.identity
             tuiSwept.insert(id)
             discovered.insert(proc.identity)
-            titleContexts[id] = UUID()
+            sessionContexts[id] = UUID()
             branchRequests[id] = UUID()
             refreshMetadata(s, revision: metadataRevision, branch: true, title: true, transcriptPath: nil)
         }
@@ -1922,7 +1954,7 @@ final class SessionStore {
         tuiSwept.remove(id)
         shellMisses[id] = nil
         branchRequests[id] = nil
-        titleContexts[id] = nil
+        sessionContexts[id] = nil
         titleApplied[id] = nil
         modelRevision[id] = nil
         originatorRevision[id] = nil

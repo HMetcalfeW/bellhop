@@ -4,7 +4,7 @@ import Observation
 
 enum NewTaskAction: Hashable {
     case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), launch
-    case modelList, effortList, pickModel(Int), pickEffort(Int), commitCustom, retryModels
+    case modelList, effortList, pickChoice(NewTaskListLayout.Row.Kind), commitCustom, retryModels
 }
 
 /// The list that is open in place of the folder rows.
@@ -26,10 +26,11 @@ struct NewTaskSources {
 /// How the open list is laid out: up to three columns of six lines, a status line taking the sixth.
 struct NewTaskListLayout: Equatable {
     struct Row: Equatable {
-        enum Kind: Equatable { case model(String?), remembered, custom, effort(String?) }
+        enum Kind: Hashable { case model(String?), remembered, custom, effort(String?) }
         let kind: Kind
         let name: String
         let selected: Bool
+        var target: IslandTarget { .newTask(.pickChoice(kind)) }
     }
 
     struct Status: Equatable {
@@ -328,7 +329,9 @@ final class NewTaskModel {
     /// The efforts the current model lists; none disables the Effort button.
     var effortValues: [String] {
         let current = choice
-        return modelOptions.first { $0.id == current.model }?.efforts ?? []
+        let efforts = modelOptions.first { $0.id == current.model }?.efforts ?? []
+        var seen = Set<String>()
+        return efforts.filter { seen.insert($0).inserted }
     }
 
     var effortTitle: String { effortTitle(choice.effort) }
@@ -365,7 +368,7 @@ final class NewTaskModel {
         if wasCustom { cancelCustom() }
         if list == .effort, !effortEnabled { return }
         openList = openList == list ? nil : list
-        // Async results can change eligibility while the keyboard highlight still points to a row index.
+        // Last used stays visible for this opening of the list. Picking it still checks current settings.
         rememberedForList = openList == .model ? rememberedChoiceForList : nil
         message = nil
     }
@@ -425,16 +428,14 @@ final class NewTaskModel {
         }
     }
 
-    /// The click targets of the open list, in list order, for the arrow keys.
+    /// The click targets in list order. A highlight follows its choice when rows move.
     var listTargets: [IslandTarget] {
-        guard let openList, let layout = listLayout else { return [] }
-        let build = { (index: Int) -> IslandTarget in .newTask(openList == .model ? .pickModel(index) : .pickEffort(index)) }
-        return (0..<layout.rows.count).map(build)
+        listLayout?.rows.map(\.target) ?? []
     }
 
-    func pickModel(_ index: Int) {
-        guard openList == .model, let layout = listLayout, layout.rows.indices.contains(index) else { return }
-        switch layout.rows[index].kind {
+    func pick(_ kind: NewTaskListLayout.Row.Kind) {
+        guard listLayout?.rows.contains(where: { $0.kind == kind }) == true else { return }
+        switch kind {
         case .model(let id): setModel(id)
         case .remembered:
             if let saved = rememberedForList, effective(harness, stored: saved) == saved {
@@ -444,17 +445,11 @@ final class NewTaskModel {
                 message = Self.choiceRefusedMessage
             }
         case .custom: beginCustom()
-        case .effort: return
+        case .effort(let value):
+            choices[harness] = TaskChoice(model: choice.model, effort: value)
+            message = nil
         }
         openList = nil
-    }
-
-    func pickEffort(_ index: Int) {
-        guard openList == .effort, let layout = listLayout, layout.rows.indices.contains(index),
-              case .effort(let value) = layout.rows[index].kind else { return }
-        choices[harness] = TaskChoice(model: choice.model, effort: value)
-        openList = nil
-        message = nil
     }
 
     /// The effort stays when the new model lists it, otherwise it returns to Default.
@@ -603,7 +598,7 @@ enum NewTaskDemo: CaseIterable {
     }
 
     /// The row the pointer is on, for the shots that show a hover.
-    var hover: IslandTarget? { self == .modelList ? .newTask(.pickModel(2)) : nil }
+    var hover: IslandTarget? { self == .modelList ? .newTask(.pickChoice(.model("sonnet"))) : nil }
 }
 
 extension NewTaskModel {

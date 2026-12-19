@@ -186,6 +186,7 @@ struct AgentSession: Identifiable, Equatable {
 
     let id: String
     var agent = "claude"
+    var markedForFollowUp = false
     var cwd = ""
     var title: String?
     /// A title looked up outside the hook stream (transcript ai-title, Codex thread name).

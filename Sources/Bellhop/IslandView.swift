@@ -69,11 +69,15 @@ final class IslandUI {
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
     var finderOpen = false
+    /// The live-filter result initially highlighted by this query.
+    var finderInitialSelection: IslandTarget?
+    @ObservationIgnored var resolveFinderSelection: ((String) -> IslandTarget?)?
     var finderQuery = "" {
         didSet {
             if oldValue != finderQuery {
                 hovered = nil
                 scrollRequest = nil
+                finderInitialSelection = resolveFinderSelection?(finderQuery)
             }
         }
     }
