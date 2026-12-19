@@ -1,3 +1,4 @@
+import BellhopSupport
 import CryptoKit
 import Foundation
 import Testing
@@ -280,6 +281,36 @@ private enum Fix {
         #expect(AlertMessage(kind: .error, agentLabel: "A").priority == 3)
         #expect(AlertMessage(kind: .coalesced(4), agentLabel: "A").priority == 4)
         #expect(AlertMessage(kind: .needsYouAtMac, agentLabel: "A").priority == 4)
+    }
+
+    @Test func externalAlertMessagesMatchCanonicalWireVocabularyAndOmitSessionAndClickFields() throws {
+        var matchedSignals: [AlertMessage.ExternalSignal] = []
+        for (kind, urgency) in ExternalWire.legalPairs {
+            let behavior = try #require(ExternalWire.behavior(for: kind, urgency: urgency))
+            let signal = AlertMessage.ExternalSignal(behavior)
+            if let expected = behavior.ntfyMessage {
+                let unwrapped = try #require(signal, Comment(rawValue: "\(kind.rawValue)/\(urgency.rawValue)"))
+                #expect(unwrapped.rawValue == expected)
+                let expectedPriority = urgency == .attention ? 4 : 3
+                #expect(unwrapped.priority == expectedPriority)
+                var msg = AlertMessage.external(unwrapped)
+                msg.agentLabel = "LeakedAgent"
+                msg.sessionTitle = "LeakedTitle"
+                msg.requestId = "LeakedRID"
+                #expect(msg.text == expected)
+                let json = msg.json(topic: "bhtopic", pageURL: "https://example.test/remote/")
+                #expect(Set(json.keys) == ["topic", "title", "message", "priority"])
+                #expect(json["topic"] as? String == "bhtopic")
+                #expect(json["title"] as? String == "Bellhop")
+                #expect(json["message"] as? String == expected)
+                #expect(json["priority"] as? Int == expectedPriority)
+                matchedSignals.append(unwrapped)
+            } else {
+                #expect(signal == nil, Comment(rawValue: "\(kind.rawValue)/\(urgency.rawValue) must not emit ntfy"))
+            }
+        }
+        #expect(Set(matchedSignals) == Set(AlertMessage.ExternalSignal.allCases))
+        #expect(matchedSignals.count == 7)
     }
 
     // MARK: request detail

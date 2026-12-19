@@ -16,6 +16,7 @@ struct PhoneSettingsPage: View {
             case .paired(let preferences):
                 delivery(preferences)
                 moments(preferences)
+                externalSignals
                 device(preferences)
                 if let status = model.phone.deliveryStatus { PhoneStatusLine(status: status) }
             }
@@ -89,6 +90,15 @@ struct PhoneSettingsPage: View {
                         enabled: browsing)
             }
         }
+    }
+
+    private var externalSignals: some View {
+        VStack(spacing: 0) {
+            PhoneSwitchRow(title: "External signals", on: model.phone.externalAlertsEnabled,
+                           action: .toggleExternalAlerts, ui: ui, place: .only, enabled: browsing)
+            SettingsGroupFooter(text: PhoneSettingsModel.externalProvenanceFooter)
+        }
+        .padding(.top, 16)
     }
 
     private func device(_ preferences: PhoneNotifications.Preferences) -> some View {

@@ -460,5 +460,88 @@ import Testing
         let image = try #require(renderer.cgImage)
         #expect(CGFloat(image.height) == ui.notch.height + model.pageHeight)
         if state == .configured { #expect(model.phone.rootValue == "On") }
+        if state == .externalOn { #expect(model.phone.externalAlertsEnabled) }
+    }
+
+    @Test func externalSignalsSwitchDefaultsOffEmitsEffectWithoutKeychainWriteAndDimsOnDisconnect() throws {
+        let rig = try Rig(paired: true)
+        #expect(!rig.phone.externalAlertsEnabled)
+        #expect(rig.model.keyRows.contains(.phone(.toggleExternalAlerts)))
+        let savesBefore = rig.secret.saveCount
+
+        rig.act(.toggleExternalAlerts)
+        #expect(rig.phone.externalAlertsEnabled)
+        #expect(rig.effects.last == .setExternalPhoneAlerts(true))
+        #expect(rig.secret.saveCount == savesBefore)
+
+        rig.act(.askDisconnect)
+        #expect(rig.model.keyRows == [.phone(.cancelDisconnect), .phone(.confirmDisconnect)])
+        rig.act(.toggleExternalAlerts)
+        #expect(rig.phone.externalAlertsEnabled, "ignored while confirming disconnect")
+
+        rig.act(.cancelDisconnect)
+        #expect(rig.model.keyRows.contains(.phone(.toggleExternalAlerts)))
+        rig.act(.toggleExternalAlerts)
+        #expect(!rig.phone.externalAlertsEnabled)
+        #expect(rig.effects.suffix(2) == [.setExternalPhoneAlerts(true), .setExternalPhoneAlerts(false)])
+        #expect(rig.secret.saveCount == savesBefore)
+    }
+
+    @Test func configuredPhonePageFitsWithinPhoneConfiguredHeightAcrossStatusAndDisconnectStates() throws {
+        #expect(SettingsLayout.phoneConfigured <= SettingsLayout.full)
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        ui.mode = .expanded
+
+        func fittingHeight(_ model: SettingsModel) -> CGFloat {
+            let host = NSHostingView(
+                rootView: PhoneSettingsPage(model: model, ui: ui)
+                    .frame(width: Metrics.expandedWidth)
+                    .environment(\.bellhopSnapshot, true)
+            )
+            return host.fittingSize.height
+        }
+
+        for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .disconnect, .testError] {
+            let model = demo.makeModel()
+            let height = fittingHeight(model)
+            #expect(height <= SettingsLayout.phoneConfigured, "\(demo): \(height) > \(SettingsLayout.phoneConfigured)")
+        }
+
+        let rig = try Rig(paired: true)
+        rig.phone.testResult = .sent
+        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+
+        rig.act(.askDisconnect)
+        #expect(rig.phone.confirmingDisconnect && rig.phone.deliveryStatus != nil)
+        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+        rig.act(.cancelDisconnect)
+
+        rig.secret.failSave = true
+        rig.act(.togglePaused)
+        #expect(rig.phone.pendingStop == .pause)
+        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+
+        rig.secret.failDelete = true
+        rig.act(.askDisconnect)
+        rig.act(.confirmDisconnect)
+        #expect(rig.phone.confirmingDisconnect && rig.phone.pendingStop == .disconnect && rig.phone.deliveryStatus != nil)
+        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+
+        // Verify zero colour decoration on the configured and externalOn Phone Settings pages.
+        for demo in [PhoneSettingsDemoState.configured, .externalOn] {
+            let model = demo.makeModel()
+            ui.hovered = demo.hover.map { .settings($0) }
+            let renderer = ImageRenderer(
+                content: SettingsIslandFrame(model: model, ui: ui)
+                    .environment(\.colorScheme, .dark)
+                    .environment(\.bellhopSnapshot, true)
+            )
+            renderer.scale = 1
+            let shot = Shot(try #require(renderer.cgImage))
+            let body = CGRect(x: Metrics.ear(.expanded), y: 0, width: Metrics.expandedWidth,
+                              height: ui.notch.height + model.pageHeight)
+            #expect(shot.chroma(in: body, over: 24).isEmpty, "\(demo) must have zero colour decoration")
+        }
     }
 }
