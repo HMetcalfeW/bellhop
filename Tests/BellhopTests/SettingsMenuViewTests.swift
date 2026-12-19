@@ -159,7 +159,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theRootFitsSevenRowsAndShortMenuPagesStayCompact() {
         #expect(SettingsLayout.height(for: .root) == 336, "8 + 80 + 16 + 160 + 16 + 40 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
-            #expect(SettingsLayout.height(for: route) == 488)
+            let height = route == .clip(slot) ? SettingsMetrics.clipHeight(showsOverview: true) : 488
+            #expect(SettingsLayout.height(for: route) == height)
         }
         for route in [SettingsRoute.phone, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
