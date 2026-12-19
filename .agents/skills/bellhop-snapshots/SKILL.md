@@ -1,6 +1,6 @@
 ---
 name: bellhop-snapshots
-description: Render Bellhop's UI snapshots, find the images that changed, and inspect them by eye before calling UI work done. Use for any change that alters what the island, its rows, peeks or settings pages show, when grading a UI PR, after merging main into a UI branch, or when updating docs/screens.
+description: Render Bellhop's UI snapshots locally and inspect changed images before calling UI work done. Use for any change that alters what the island, its rows, peeks or settings pages show, when grading a UI PR, after merging main into a UI branch, or when updating docs/screens.
 ---
 
 # Render and look at Bellhop's UI
@@ -19,22 +19,33 @@ saw in it.
 
 ## 1. Render
 
+For a UI PR grade, render locally from the pinned PR head in the grading checkout.
+
 ```sh
 swift build -c release $BELLHOP_SWIFTPM_FLAGS     # the flags matter only in a sandbox
 bin="$(swift build -c release --show-bin-path)"
-shots="<scratch>/shots"
-"$bin/Bellhop" --snapshot "$shots"
+scratch="$(mktemp -d)"
+shots="$scratch/shots"
+mkdir "$scratch/bellhop-home" "$scratch/codex-home"
+BELLHOP_HOME="$scratch/bellhop-home" CODEX_HOME="$scratch/codex-home" "$bin/Bellhop" --snapshot "$shots"
 ```
 
-`scripts/gate.sh` does the same from a fresh build and prints the NEW (no committed PNG) and STALE
-(committed, no longer rendered) names. Reuse its `<out>/snapshots` instead of rendering twice.
+If you already ran `scripts/gate.sh`, reuse its `<out>/snapshots` for local inspection. The script
+prints the NEW (no committed PNG) and STALE (committed, no longer rendered) names.
 
-Which images CHANGED is not automatic yet, so do not trust a byte compare against `docs/screens`.
-Renders may carry random film grain, and byte-identical renders wait on seeding the snapshot grain
-(a later change). Once that lands, `cmp "$shots/<name>.png" docs/screens/<name>.png` becomes the
-CHANGED test. Until then, pick the images to open from the change:
-`git diff origin/main --stat -- Sources/Bellhop` shows which views and `Theme` values moved, and
-`rg '<view name>' Sources/Bellhop/Snapshot.swift` shows which shots use them.
+To find NEW and STALE names without a local gate, compare the rendered PNG names against
+`docs/screens` in the checkout of the graded head.
+
+```sh
+find "$shots" -type f -name '*.png' -exec basename {} \; | LC_ALL=C sort > "$scratch/rendered.txt"
+find docs/screens -type f -name '*.png' -exec basename {} \; | LC_ALL=C sort > "$scratch/committed.txt"
+LC_ALL=C comm -23 "$scratch/rendered.txt" "$scratch/committed.txt"  # NEW
+LC_ALL=C comm -13 "$scratch/rendered.txt" "$scratch/committed.txt"  # STALE
+```
+
+Random film grain can change PNG bytes. Identify affected shots from the UI diff.
+`git diff origin/main --stat -- Sources/Bellhop` shows which files changed, and
+`rg '<view name>' Sources/Bellhop/Snapshot.swift` shows which shots use the changed views.
 
 ## 2. Look
 
@@ -64,6 +75,6 @@ image path. If you could not view images, say so. Do not say the UI was checked.
 - A new shot in `Snapshot.swift` commits its PNG in the same PR: copy that one file from `$shots`
   into `docs/screens`, then stage it. Copy a changed shot the same way. Never copy the whole
   directory, because grain would rewrite every committed image.
-- A STALE image (no longer rendered) is deleted in the same PR.
+- Delete intentionally retired shots from `docs/screens/` in the same UI PR.
 - Merging main into a UI branch: render again after the merge. Shots added on both sides must both
   appear.
