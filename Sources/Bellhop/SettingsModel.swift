@@ -434,7 +434,10 @@ final class SettingsModel {
     private func navigate(_ a: SettingsAction) {
         switch a {
         case .open, .openHooks:
-            guard !isShown else { return }
+            if isShown {
+                if a == .openHooks, route != .hooks { go(.hooks) }
+                return
+            }
             isShown = true
             if a == .openHooks { go(.hooks) } else if route == nil { go(.root) }
             effect(.setOpen(true))
@@ -800,6 +803,8 @@ extension SettingsModel {
         case .confirmHookOff(let agent):
             guard route == .hooks, confirmingHookOff == agent else { return }
             confirmingHookOff = nil
+            let row = SystemRows.hookRow(agent: agent, systemState)
+            guard row.switchOn, row.switchEnabled else { return }
             startHook(agent, .removing)
         case .cancelHookOff: confirmingHookOff = nil
         case .toggleApproval(let agent): toggleApproval(agent)

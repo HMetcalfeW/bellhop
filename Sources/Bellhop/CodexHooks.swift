@@ -28,30 +28,13 @@ enum CodexHookState: Equatable {
         }
     }
 
-    /// The disabled status line at the top of the Codex block of the menu.
-    var menuStatus: String {
-        let detail: String
-        switch self {
-        case .unknown: detail = "checking..."
-        case .notInstalled: detail = "not installed"
-        case .active: detail = "active"
-        case .untrusted: detail = "untrusted - reinstall"
-        case .needsReload: detail = "restart Codex"
-        case .trustUnknown: detail = "trust unknown"
-        case .error: detail = "error"
-        }
-        return "Codex hooks: \(detail)"
-    }
-
-    /// Whether Bellhop's entries are in hooks.json, so "Remove" makes sense and "Install" reads "Reinstall".
+    /// Whether Bellhop's entries are in hooks.json.
     var installed: Bool {
         switch self {
         case .active, .untrusted, .needsReload, .trustUnknown: true
         case .unknown, .notInstalled, .error: false
         }
     }
-
-    var installTitle: String { installed ? "Reinstall Codex Hooks" : "Install Codex Hooks" }
 }
 
 /// Runs the hook binary's Codex subcommands off the main thread and keeps the last result.
