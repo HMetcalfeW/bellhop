@@ -47,6 +47,7 @@ if args.count > 1 {
     case "codex-await": Await.run(agent: .codex)
     case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
     case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
+    case "notify": exit(ExternalNotify.run(args.dropFirst(2)))
     #if DEBUG
     case "--probe-isolated-test-overrides":
         print("BELLHOP_DEBUG_TEST_OVERRIDES=1")
@@ -103,6 +104,13 @@ if args.count > 1 {
                                         Claude's settings.json is edited as text after a backup;
                                         Codex's config goes through its app-server. Exit 0 written,
                                         1 refused or failed (the result says which), 2 bad arguments
+          bellhop-hook notify --source NAME (--clear | --id ID --kind KIND [--urgency LEVEL] --title TEXT [...]) [--timeout 2]
+                                        publish a single-notice external snapshot to Bellhop's
+                                        external.sock. Each --source owns a level-triggered snapshot
+                                        (1 notice per --source replaces prior notices from that
+                                        source; --clear sends notices: []; --source doorman is
+                                        reserved). Run `bellhop-hook notify --help` for all flags.
+                                        Exit 0 accepted, 1 error or rejected, 124 timeout
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex, with `agy` for Antigravity.
