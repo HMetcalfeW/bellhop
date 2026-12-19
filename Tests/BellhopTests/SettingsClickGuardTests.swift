@@ -94,7 +94,7 @@ import Testing
         #expect(rig.runs.value == ["status"])
         #expect(!rig.codexRuns.value.contains("codex-install"))
 
-        let agent: HookAgent = useKeyboard ? .codex : .claude
+        let agent: AgentID = useKeyboard ? .codex : .claude
         rig.completions.value.removeFirst()(useKeyboard ? 1 : 0,
                                              "Bellhop hooks: \(useKeyboard ? 0 : 13)/13 events installed")
         if useKeyboard { model.updateSystem { $0.hooks[.codex] = .installed } }
@@ -114,32 +114,32 @@ import Testing
         case success, eventDuringUpdate, failure
     }
 
-    @Test(arguments: HookAgent.allCases, [HookCommand.installing, .removing])
+    @Test(arguments: AgentID.shipped, [HookCommand.installing, .removing])
     func changingHooksResetsOnlyItsHarnessUnlessAnEventArrivedOrTheCommandFailed(
-        agent: HookAgent, command: HookCommand
+        agent: AgentID, command: HookCommand
     ) throws {
-        let siblings = Set(HookAgent.allCases).subtracting([agent])
+        let siblings = Set(AgentID.shipped).subtracting([agent])
         for outcome in HookConfigurationOutcome.allCases {
             let rig = Rig(holdCodex: true)
-            func deliver(_ harness: HookAgent, at ts: Double) {
+            func deliver(_ harness: AgentID, at ts: Double) {
                 var value = envelope("SessionStart", session: harness.rawValue, ts: ts)
                 value["agent"] = harness.rawValue
                 rig.c.store.ingest(value)
             }
-            for harness in HookAgent.allCases { deliver(harness, at: 1) }
+            for harness in AgentID.shipped { deliver(harness, at: 1) }
             rig.c.runSettingsEffect(.runHook(agent, command))
             if outcome == .eventDuringUpdate { deliver(agent, at: 2) }
 
             switch agent {
-            case .claude, .agy:
-                let finish = try #require(rig.completions.value.first)
-                finish(outcome == .failure ? 1 : 0, "")
             case .codex:
                 let finish = try #require(rig.codexDone.value)
                 finish(outcome == .failure ? 5 : 0, "")
+            default:
+                let finish = try #require(rig.completions.value.first)
+                finish(outcome == .failure ? 1 : 0, "")
             }
 
-            let expected: Set<HookAgent> = outcome == .success ? siblings : siblings.union([agent])
+            let expected: Set<AgentID> = outcome == .success ? siblings : siblings.union([agent])
             #expect(rig.c.store.liveHookAgents == expected, "\(outcome)")
         }
     }
@@ -243,8 +243,8 @@ import Testing
         func delete() throws { saved = nil }
     }
 
-    @Test(arguments: HookAgent.allCases)
-    func theTurnOffQuestionIgnoresAClickAimedAtWhatWasThereBefore(agent: HookAgent) throws {
+    @Test(arguments: AgentID.shipped)
+    func theTurnOffQuestionIgnoresAClickAimedAtWhatWasThereBefore(agent: AgentID) throws {
         let rig = Rig()
         let clock = Box<TimeInterval>(1000)
         rig.c.uptime = { clock.value }
@@ -885,11 +885,11 @@ import Testing
         clock.value += Motion.rowClickGuard * 4  // the page itself is old enough
     }
 
-    func saved(_ agent: HookAgent) -> Bool { LocalApprovalSetting.isOn(agent, in: suite.defaults) }
-    func row(_ agent: HookAgent) -> HookRowModel { SystemRows.approvalRow(agent: agent, model.systemState) }
+    func saved(_ agent: AgentID) -> Bool { LocalApprovalSetting.isOn(agent, in: suite.defaults) }
+    func row(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, model.systemState) }
 
     /// Asks and confirms, as the keyboard or a click after the guard does.
-    func turnOn(_ agent: HookAgent) {
+    func turnOn(_ agent: AgentID) {
         c.perform(.settings(.toggleApproval(agent)))
         c.perform(.settings(.confirmApprovalOn(agent)))
     }
@@ -915,7 +915,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func onConfirmsThenSavesThenSyncsAndTheRowReadsOnWhenTheEntryIsIn(agent: HookAgent) {
+    func onConfirmsThenSavesThenSyncsAndTheRowReadsOnWhenTheEntryIsIn(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.c.perform(.settings(.toggleApproval(agent)))
@@ -931,7 +931,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func aNonZeroExitWritesItBackOffAndShowsTheFailedRow(agent: HookAgent) {
+    func aNonZeroExitWritesItBackOffAndShowsTheFailedRow(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(agent)
@@ -939,7 +939,7 @@ import Testing
         r.fake.finish(.failed(1, installing: true))
         #expect(!r.saved(agent), "written back off")
         let row = r.row(agent)
-        #expect(row.status == "Couldn’t update \(agent.name)’s settings" && row.dot == .red)
+        #expect(row.status == "Couldn’t update \(SystemRows.name(agent))’s settings" && row.dot == .red)
         #expect(!row.switchOn && row.switchEnabled)
         r.turnOn(agent)
         #expect(r.row(agent).status == "Turning on…", "the next try clears the failure")
@@ -999,7 +999,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func offIsSavedBeforeTheEntryChanges(agent: HookAgent) {
+    func offIsSavedBeforeTheEntryChanges(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(agent)
@@ -1064,7 +1064,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func turningAnAgentsHooksBackOnNeverBringsTheSwitchBack(agent: HookAgent) {
+    func turningAnAgentsHooksBackOnNeverBringsTheSwitchBack(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         let other = LocalApprovalSetting.agents.first { $0 != agent }!

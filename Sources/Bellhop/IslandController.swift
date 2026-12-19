@@ -212,12 +212,12 @@ final class IslandController: NSObject {
     lazy var approvalHooks: ApprovalHooking = makeApprovalHooks(run: ApprovalHooks.runner())
     /// Agents with a hook entry change running, and those that must run once more when it ends
     /// because a switch moved meanwhile.
-    private var approvalSyncing: Set<HookAgent> = []
-    private var approvalResync: Set<HookAgent> = []
+    private var approvalSyncing: Set<AgentID> = []
+    private var approvalResync: Set<AgentID> = []
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
-    var detectAgents: () -> Set<HookAgent> = { AgentDetection.found() }
+    var detectAgents: () -> Set<AgentID> = { AgentDetection.found() }
     /// The stored `setupDone` flag.
     var setupStore = SetupStore.live
     /// The Codex hooks path the guide shows, with the home directory written as `~`.
@@ -396,8 +396,8 @@ final class IslandController: NSObject {
     /// key still close it.
     private(set) var leaveHeld = false
     /// What runs and reads each agent's hooks. An agent with none can be listed but never driven.
-    /// `setHookDriver` adds one and wires it; a test removes one to see what an agent without a driver does.
-    var hookDrivers: [HookAgent: HookDriving] = [:]
+    /// `setHookDriver` adds one and wires it.
+    private(set) var hookDrivers: [AgentID: HookDriving] = [:]
     /// The one copy of the hook state. Agent connections and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
@@ -408,7 +408,7 @@ final class IslandController: NSObject {
     private(set) var login = SetupLogin()
     /// False until `startSetup()`: a controller that never showed does no first-run work.
     private var setupStarted = false
-    private var foundAgents: Set<HookAgent> = []
+    private var foundAgents: Set<AgentID> = []
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
          taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil,
@@ -1820,13 +1820,15 @@ final class IslandController: NSObject {
         refreshHooks(force: true)
     }
 
-    /// Every driver reads its agent's hooks again, in the roster's order.
+    /// Every driver reads its agent's hooks again: the registry's agents in its order, then any other.
     private func refreshHooks(force: Bool) {
-        for agent in HookAgent.allCases { hookDrivers[agent]?.refresh(force: force) }
+        let known = AgentDescriptor.all.map(\.id)
+        let others = hookDrivers.keys.filter { !known.contains($0) }.sorted { $0.rawValue < $1.rawValue }
+        for agent in known + others { hookDrivers[agent]?.refresh(force: force) }
     }
 
     /// Installs and wires one agent's driver: its state and the end of its commands join the shared state.
-    func setHookDriver(_ driver: HookDriving, for agent: HookAgent) {
+    func setHookDriver(_ driver: HookDriving, for agent: AgentID) {
         hookDrivers[agent] = driver
         sharedHooks.states[agent] = driver.state
         driver.onChange = { [weak self, weak driver] in
@@ -1840,7 +1842,7 @@ final class IslandController: NSObject {
 
     /// An install or an uninstall: the Agent connections switches and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
-    func runHook(_ agent: HookAgent, _ command: HookCommand) {
+    func runHook(_ agent: AgentID, _ command: HookCommand) {
         guard let driver = hookDrivers[agent] else { return }
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
@@ -1853,7 +1855,7 @@ final class IslandController: NSObject {
     /// Allow and Deny rides on the agent's hooks. When the user removes them the saved switch goes off
     /// too, so putting the hooks back never turns it on without a new confirmation. Only this agent's
     /// local switch: phone approval is a different setting.
-    private func turnApprovalOffWithHooks(_ agent: HookAgent) {
+    private func turnApprovalOffWithHooks(_ agent: AgentID) {
         guard LocalApprovalSetting.agents.contains(agent), localApproval.isOn(agent) else { return }
         localApproval.set(false, agent)
         changeApproval {
@@ -1876,9 +1878,9 @@ final class IslandController: NSObject {
     }
 
     /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
-    private func hooksAreOn(_ agent: HookAgent) -> Bool { hooksStatus(agent) ?? false }
+    private func hooksAreOn(_ agent: AgentID) -> Bool { hooksStatus(agent) ?? false }
 
-    private func hooksStatus(_ agent: HookAgent) -> Bool? {
+    private func hooksStatus(_ agent: AgentID) -> Bool? {
         var state = SystemSettingsState()
         state.hooks = sharedHooks.states
         return SystemRows.hooksAreOn(agent: agent, state)
@@ -1887,7 +1889,7 @@ final class IslandController: NSObject {
     /// Phone approval is on for the agent, in a pairing that can approve. The entry stays while it is.
     /// Nil when the pairing cannot be read (the Keychain is locked or the record is unusable): the
     /// entry may still be the phone's, so nothing is removed on a guess.
-    func phoneApprovalIsOn(_ agent: HookAgent) -> Bool? {
+    func phoneApprovalIsOn(_ agent: AgentID) -> Bool? {
         guard let phone = phoneNotifications else { return false }
         return MainActor.assumeIsolated {
             switch phone.state {
@@ -1901,7 +1903,7 @@ final class IslandController: NSObject {
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
     /// While a hooks command rewrites the same file only the save happens: the entry is synced when
     /// that command ends, and by then it reads the saved switch.
-    private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
+    private func setLocalApproval(_ agent: AgentID, _ on: Bool) {
         localApproval.set(on, agent)
         guard sharedHooks.running[agent] == nil else { return }
         syncApproval(agent, shows: true)
@@ -1910,7 +1912,7 @@ final class IslandController: NSObject {
     /// Brings the agent's entry in line, one change at a time: one asked for while another runs is
     /// run again when that ends, so the entry follows the latest switches. `shows` puts the row in
     /// its running state until the last change ends.
-    private func syncApproval(_ agent: HookAgent, shows: Bool) {
+    private func syncApproval(_ agent: AgentID, shows: Bool) {
         guard LocalApprovalSetting.agents.contains(agent) else { return }
         changeApproval {
             $0.syncing.insert(agent)
@@ -1923,7 +1925,7 @@ final class IslandController: NSObject {
         approvalHooks.sync(agent) { [weak self] result in self?.approvalSynced(agent, result) }
     }
 
-    private func approvalSynced(_ agent: HookAgent, _ result: ApprovalSyncResult) {
+    private func approvalSynced(_ agent: AgentID, _ result: ApprovalSyncResult) {
         approvalSyncing.remove(agent)
         if approvalResync.remove(agent) != nil {
             syncApproval(agent, shows: false)
@@ -1962,7 +1964,7 @@ final class IslandController: NSObject {
 
     /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
     /// once the hooks' state is known, since an unread state would read as off and remove the entry.
-    private func syncApprovalAfterHooks(_ agent: HookAgent) {
+    private func syncApprovalAfterHooks(_ agent: AgentID) {
         guard let hooksOn = hooksStatus(agent) else { return }
         syncApproval(agent, shows: hooksOn && localApproval.isOn(agent))
     }
@@ -2040,7 +2042,7 @@ final class IslandController: NSObject {
     /// absent in the status; the status wins.
     private func exactPresence(_ text: HookPresence) -> HookPresence {
         var present = text
-        func exact(_ agent: HookAgent, _ text: Bool) -> Bool {
+        func exact(_ agent: AgentID, _ text: Bool) -> Bool {
             switch sharedHooks.states[agent]?.condition ?? .unknown {
             case .notInstalled: false
             case .unknown, .failed, .nameTaken: text
@@ -2075,7 +2077,7 @@ final class IslandController: NSObject {
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
         if readStatus {
-            for agent in HookAgent.guided where sharedHooks.running[agent] == nil {
+            for agent in SetupGuide.guided where sharedHooks.running[agent] == nil {
                 hookDrivers[agent]?.refresh(force: false)
             }
         }

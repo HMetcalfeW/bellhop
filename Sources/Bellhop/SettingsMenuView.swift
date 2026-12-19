@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import SwiftUI
 
 // The settings menu's pages: the root, Hooks, General and About, built from the kit
@@ -117,13 +118,13 @@ struct SettingsHooksPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Item: Hashable {
-        case row(HookAgent), question(HookAgent), pad(HookAgent)
+        case row(AgentID), question(AgentID), pad(AgentID)
     }
 
     /// The group's lines top to bottom: each agent's row, and under the asking one its question
     /// and the 8 pt that closes it.
     private var items: [Item] {
-        HookAgent.allCases.flatMap { agent -> [Item] in
+        SystemRows.hookAgents(in: model.systemState.roster).flatMap { agent -> [Item] in
             model.confirmingHookOff == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
         }
     }
@@ -149,7 +150,7 @@ struct SettingsHooksPage: View {
             HookRowView(agent: agent, model: model, ui: ui, icons: icons, place: place,
                         asking: model.confirmingHookOff == agent)
         case .question(let agent):
-            HookQuestionView(prompt: SystemRows.turnOffPrompt(agent: agent), ui: ui, place: place,
+            HookQuestionView(prompt: SystemRows.turnOffPrompt(agent: agent, in: model.systemState.roster), ui: ui, place: place,
                              indent: SettingsGrid.tileEdge - SettingsGrid.marginEdge,
                              cancel: .cancelHookOff, confirm: .confirmHookOff(agent))
         case .pad:
@@ -159,13 +160,15 @@ struct SettingsHooksPage: View {
 }
 
 private struct HookRowView: View {
-    let agent: HookAgent
+    let agent: AgentID
     let model: SettingsModel
     let ui: IslandUI
     let icons: AgentIcons
     let place: RowPlace
     /// The question is open under this row: the hairline waits for the end of it.
     let asking: Bool
+
+    private var name: String { SystemRows.name(agent, in: model.systemState.roster) }
 
     var body: some View {
         let state = SystemRows.connectionRow(agent: agent, model.systemState,
@@ -175,7 +178,7 @@ private struct HookRowView: View {
         SettingsRow(height: 48, place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.tileEdge) {
             icon
             VStack(alignment: .leading, spacing: 2) {
-                Text(agent.name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Text(name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
                 status(state, hot: hot)
                 if let detail = state.detail {
                     Text(detail).font(.system(size: 10)).foregroundStyle(Theme.text3).lineLimit(1)
@@ -210,7 +213,7 @@ private struct HookRowView: View {
     /// "Repair", or "Update" for hooks that work but are in 0.1.0's form. One action behind both.
     private func repair(update: Bool) -> some View {
         SettingsGroupButton(label: update ? "Update" : "Repair", hot: ui.isHot(.repairHook(agent)))
-            .accessibilityLabel("\(update ? "Update" : "Repair") \(agent.name) hooks")
+            .accessibilityLabel("\(update ? "Update" : "Repair") \(name) hooks")
             .settingsTarget(.repairHook(agent))
             .padding(.trailing, 6)
     }
@@ -222,7 +225,7 @@ private struct HookRowView: View {
         let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
             .frame(width: 44, height: 32)
             .contentShape(Rectangle())
-            .accessibilityLabel("\(agent.name) hooks")
+            .accessibilityLabel("\(name) hooks")
             .accessibilityValue(([state.switchOn ? "on" : "off", state.status] + [state.detail].compactMap { $0 })
                 .joined(separator: ", "))
             .accessibilityAddTraits(.isToggle)
@@ -292,11 +295,11 @@ private struct ApprovalGroup: View {
     let ui: IslandUI
 
     private enum Item: Hashable {
-        case row(HookAgent), question(HookAgent), pad(HookAgent)
+        case row(AgentID), question(AgentID), pad(AgentID)
     }
 
     private var items: [Item] {
-        LocalApprovalSetting.agents.flatMap { agent -> [Item] in
+        SystemRows.approvalAgents(in: model.systemState.roster).flatMap { agent -> [Item] in
             model.confirmingApprovalOn == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
         }
     }
@@ -323,7 +326,7 @@ private struct ApprovalGroup: View {
             ApprovalSwitchRow(agent: agent, model: model, ui: ui, place: place,
                             asking: model.confirmingApprovalOn == agent)
         case .question(let agent):
-            HookQuestionView(prompt: SystemRows.turnOnPrompt(agent: agent), ui: ui, place: place, indent: 0,
+            HookQuestionView(prompt: SystemRows.turnOnPrompt(agent: agent, in: model.systemState.roster), ui: ui, place: place, indent: 0,
                              height: SettingsLayout.approvalQuestionRow, lines: 2,
                              cancel: .cancelApprovalOn, confirm: .confirmApprovalOn(agent))
         case .pad:
@@ -333,12 +336,14 @@ private struct ApprovalGroup: View {
 }
 
 private struct ApprovalSwitchRow: View {
-    let agent: HookAgent
+    let agent: AgentID
     let model: SettingsModel
     let ui: IslandUI
     let place: RowPlace
     /// The question is open under this row: the hairline waits for the end of it.
     let asking: Bool
+
+    private var name: String { SystemRows.name(agent, in: model.systemState.roster) }
 
     var body: some View {
         let state = SystemRows.approvalRow(agent: agent, model.systemState)
@@ -346,7 +351,7 @@ private struct ApprovalSwitchRow: View {
         SettingsRow(height: SettingsLayout.hookRowHeight, place: place, hot: hot,
                     ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(agent.name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Text(name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
                 HStack(spacing: 6) {
                     if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
                     Text(state.status)
@@ -358,7 +363,7 @@ private struct ApprovalSwitchRow: View {
             Spacer(minLength: 12)
             if state.offersRepair {
                 SettingsGroupButton(label: "Repair", hot: ui.isHot(.repairApproval(agent)))
-                    .accessibilityLabel("Repair \(agent.name) approval hook")
+                    .accessibilityLabel("Repair \(name) approval hook")
                     .settingsTarget(.repairApproval(agent))
                     .padding(.trailing, 6)
             }
@@ -372,7 +377,7 @@ private struct ApprovalSwitchRow: View {
         let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
             .frame(width: 44, height: 32)
             .contentShape(Rectangle())
-            .accessibilityLabel("Allow and Deny in Bellhop for \(agent.name)")
+            .accessibilityLabel("Allow and Deny in Bellhop for \(name)")
             .accessibilityValue("\(state.switchOn ? "on" : "off"), \(state.status)")
             .accessibilityAddTraits(.isToggle)
         Group {

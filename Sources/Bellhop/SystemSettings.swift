@@ -7,27 +7,6 @@ import Foundation
 
 // MARK: - Agents and their hook status
 
-/// The agents whose hooks Bellhop installs. The raw value is the harness name `AgentIcon` uses.
-enum HookAgent: String, CaseIterable, Equatable, Hashable {
-    case claude, codex, agy
-
-    /// The agents the first-run guide offers. Antigravity is switched on from Settings → Hooks only.
-    static let guided: [HookAgent] = [.claude, .codex]
-
-    var descriptor: AgentDescriptor {
-        switch self {
-        case .claude: .claude
-        case .codex: .codex
-        case .agy: .agy
-        }
-    }
-
-    var name: String { descriptor.name }
-
-    /// The words a hook row needs; nil for an agent with no hook driver.
-    var words: HookWords? { HookWords.all[descriptor.id] }
-}
-
 /// A hook command in flight for one agent.
 enum HookCommand: Equatable {
     case installing, removing
@@ -39,10 +18,14 @@ enum HookCommand: Equatable {
 
 /// Everything the Hooks, General and About pages and the root need to say what they say.
 struct SystemSettingsState: Equatable {
+    /// The agents the lists on these pages are drawn from, in order. A test passes its own.
+    var roster: [AgentDescriptor] = AgentDescriptor.all
+    /// The words of each agent that has a hook driver. An agent with no entry has none to drive.
+    var hookWords: [AgentID: HookWords] = HookWords.all
     /// What each agent's hooks are; an agent with no entry has not answered yet.
-    var hooks: [HookAgent: HookState] = [:]
+    var hooks: [AgentID: HookState] = [:]
     /// The agents with a command running, and which. Normally at most one.
-    var running: [HookAgent: HookCommand] = [:]
+    var running: [AgentID: HookCommand] = [:]
     var soundsOn = true
     var openAtLogin = false
     /// Why the last Open at Login change did not take, shown under the first group on General.
@@ -105,9 +88,9 @@ struct SystemSettingsState: Equatable {
         agyUsage = status
     }
 
-    func command(for agent: HookAgent) -> HookCommand? { running[agent] }
+    func command(for agent: AgentID) -> HookCommand? { running[agent] }
 
-    func hook(_ agent: HookAgent) -> HookState { hooks[agent] ?? HookState() }
+    func hook(_ agent: AgentID) -> HookState { hooks[agent] ?? HookState() }
 }
 
 // MARK: - Row types
@@ -265,9 +248,9 @@ enum SystemRows {
     /// First match wins, over the agents that can install hooks and have a driver, in roster order.
     /// `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
-        let entries = HookAgent.allCases.compactMap { agent -> HookSummaryEntry? in
-            guard agent.descriptor.support[.hookInstall]?.isAvailable == true, agent.words != nil else { return nil }
-            return HookSummaryEntry(name: agent.name, shortName: agent.descriptor.shortName, state: state.hook(agent))
+        let entries = state.roster.compactMap { descriptor -> HookSummaryEntry? in
+            guard descriptor.support[.hookInstall]?.isAvailable == true, state.hookWords[descriptor.id] != nil else { return nil }
+            return HookSummaryEntry(name: descriptor.name, shortName: descriptor.shortName, state: state.hook(descriptor.id))
         }
         return hooksSummary(entries)
     }
@@ -309,7 +292,26 @@ enum SystemRows {
 
     static let agentConnectionsTitle = "Agent connections"
 
-    static func connectionRow(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> HookRowModel {
+    /// The agents that get a row on the Hooks page, in roster order.
+    static func hookAgents(in roster: [AgentDescriptor]) -> [AgentID] {
+        roster.filter { $0.support[.hookInstall]?.isAvailable == true }.map(\.id)
+    }
+
+    /// The agents that get a switch under Allow and Deny in Bellhop, in roster order.
+    static func approvalAgents(in roster: [AgentDescriptor]) -> [AgentID] {
+        roster.filter { $0.support[.localApproval]?.isAvailable == true }.map(\.id)
+    }
+
+    /// An agent's name as the roster gives it; the raw name for one the roster does not list.
+    static func name(_ agent: AgentID, in roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        roster.first { $0.id == agent }?.name ?? agent.rawValue
+    }
+
+    static func shortName(_ agent: AgentID, in roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        roster.first { $0.id == agent }?.shortName ?? agent.rawValue
+    }
+
+    static func connectionRow(agent: AgentID, _ state: SystemSettingsState, received: Bool) -> HookRowModel {
         var row = hookRow(agent: agent, state)
         if let activity = hookActivity(agent: agent, state, received: received) {
             if row.level == .secondary {
@@ -328,7 +330,7 @@ enum SystemRows {
 
     /// A running command wins over the status it will replace. While an approval change rewrites the
     /// agent's config the row keeps its words and waits: dimmed, with no Repair or Update.
-    static func hookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+    static func hookRow(agent: AgentID, _ state: SystemSettingsState) -> HookRowModel {
         if let command = state.command(for: agent) {
             return HookRowModel(status: command.statusText, dot: nil, level: .tertiary,
                                 switchOn: command == .installing, switchEnabled: false, offersRepair: false)
@@ -341,9 +343,9 @@ enum SystemRows {
         return row
     }
 
-    private static func settledHookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+    private static func settledHookRow(agent: AgentID, _ state: SystemSettingsState) -> HookRowModel {
         let hook = state.hook(agent)
-        guard let words = agent.words else { return checkingRow }
+        guard let words = state.hookWords[agent] else { return checkingRow }
         func make(_ status: String, dot: StatusDot? = nil, on: Bool = true, repair: Bool = false) -> HookRowModel {
             HookRowModel(status: status, dot: dot, level: dot == nil ? .tertiary : .secondary,
                          switchOn: on, switchEnabled: true, offersRepair: repair)
@@ -366,7 +368,7 @@ enum SystemRows {
         case .untrusted:
             return make("Not trusted", dot: .amber, repair: true)
         case .needsReload:
-            return make("Restart \(agent.descriptor.shortName) to load hooks", dot: .amber)
+            return make("Restart \(shortName(agent, in: state.roster)) to load hooks", dot: .amber)
         case .trustUnknown:
             return make("Installed · trust not confirmed", repair: true)
         case .failed(let failure):
@@ -380,9 +382,9 @@ enum SystemRows {
 
     static let outdatedStatus = "Update available: protects against a deleted Bellhop"
 
-    static func hookActivity(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> String? {
+    static func hookActivity(agent: AgentID, _ state: SystemSettingsState, received: Bool) -> String? {
         guard state.command(for: agent) == nil, state.hook(agent).condition == .installed else { return nil }
-        return received ? "Receiving events" : "Start or restart \(agent.name) to send the first event."
+        return received ? "Receiving events" : "Start or restart \(name(agent, in: state.roster)) to send the first event."
     }
 
     private static let checkingRow = HookRowModel(
@@ -391,9 +393,9 @@ enum SystemRows {
     private static let notInstalledRow = HookRowModel(
         status: "Not installed", dot: nil, level: .tertiary, switchOn: false, switchEnabled: true, offersRepair: false)
 
-    static func turnOffPrompt(agent: HookAgent) -> TurnOffPrompt {
-        TurnOffPrompt(question: "Turn off \(agent.name) hooks?",
-                      consequence: "Bellhop will stop seeing \(agent.descriptor.shortName) sessions.")
+    static func turnOffPrompt(agent: AgentID, in roster: [AgentDescriptor] = AgentDescriptor.all) -> TurnOffPrompt {
+        TurnOffPrompt(question: "Turn off \(name(agent, in: roster)) hooks?",
+                      consequence: "Bellhop will stop seeing \(shortName(agent, in: roster)) sessions.")
     }
 
     // MARK: Allow and Deny in Bellhop
@@ -417,14 +419,15 @@ enum SystemRows {
 
     /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not
     /// arrived. False for an agent that cannot be answered in the island, whatever its hooks say.
-    static func hooksAreOn(agent: HookAgent, _ state: SystemSettingsState) -> Bool? {
-        guard agent.descriptor.support[.localApproval]?.isAvailable == true else { return false }
+    static func hooksAreOn(agent: AgentID, _ state: SystemSettingsState) -> Bool? {
+        guard agent.support(.localApproval).isAvailable else { return false }
         return state.hook(agent).entriesPresent
     }
 
     /// One agent's row in the group. A running change wins over what it will replace, as on the hook rows.
-    static func approvalRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+    static func approvalRow(agent: AgentID, _ state: SystemSettingsState) -> HookRowModel {
         let local = state.localApproval
+        let agentName = name(agent, in: state.roster)
         let on = local.on.contains(agent)
         if local.running.contains(agent) {
             return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
@@ -434,36 +437,37 @@ enum SystemRows {
         // follows it. A switch that is on can still be turned off, because that is only a saved
         // setting and the island must stop offering at once; the entry catches up when the command ends.
         if state.command(for: agent) != nil {
-            return HookRowModel(status: "Waiting for \(agent.name) hooks…", dot: nil, level: .tertiary,
+            return HookRowModel(status: "Waiting for \(agentName) hooks…", dot: nil, level: .tertiary,
                                 switchOn: on, switchEnabled: on, offersRepair: false)
         }
         switch hooksAreOn(agent: agent, state) {
         case nil:
             return checkingRow
         case false?:
-            return HookRowModel(status: "Needs \(agent.name) hooks", dot: nil, level: .tertiary,
+            return HookRowModel(status: "Needs \(agentName) hooks", dot: nil, level: .tertiary,
                                 switchOn: false, switchEnabled: false, offersRepair: false)
         case true?:
             break
         }
         if local.failed.contains(agent) {
-            return HookRowModel(status: "Couldn’t update \(agent.name)’s settings", dot: .red, level: .secondary,
+            return HookRowModel(status: "Couldn’t update \(agentName)’s settings", dot: .red, level: .secondary,
                                 switchOn: false, switchEnabled: true, offersRepair: false)
         }
         guard on else { return HookRowModel(status: "Off", dot: nil, level: .tertiary,
                                             switchOn: false, switchEnabled: true, offersRepair: false) }
         if local.untrusted.contains(agent) {
-            return HookRowModel(status: "\(agent.name) hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+            return HookRowModel(status: "\(agentName) hasn’t trusted the hook yet", dot: .amber, level: .secondary,
                                 switchOn: true, switchEnabled: true, offersRepair: true)
         }
         return HookRowModel(status: "On", dot: nil, level: .tertiary,
                             switchOn: true, switchEnabled: true, offersRepair: false)
     }
 
-    static func turnOnPrompt(agent: HookAgent) -> TurnOffPrompt {
-        TurnOffPrompt(question: "Answer \(agent.name)’s permission requests in Bellhop?",
-                      consequence: "Adds a hook to \(agent.name)’s settings. Nothing is ever allowed for you.",
-                      confirm: "Turn On")
+    static func turnOnPrompt(agent: AgentID, in roster: [AgentDescriptor] = AgentDescriptor.all) -> TurnOffPrompt {
+        let agentName = name(agent, in: roster)
+        return TurnOffPrompt(question: "Answer \(agentName)’s permission requests in Bellhop?",
+                             consequence: "Adds a hook to \(agentName)’s settings. Nothing is ever allowed for you.",
+                             confirm: "Turn On")
     }
 
     // MARK: About and General
@@ -579,9 +583,9 @@ extension SystemSettingsState {
         hooks: [.claude: HookState(condition: .failed(.update), lastCount: 13), .codex: installed, .agy: notInstalled])
 
     /// The hooks as `base` has them (Claude and Codex fine unless said), with the Allow and Deny switches as given.
-    static func approval(base: SystemSettingsState = .healthy, on: Set<HookAgent> = [], running: Set<HookAgent> = [],
-                         syncing: Set<HookAgent> = [], failed: Set<HookAgent> = [],
-                         untrusted: Set<HookAgent> = []) -> SystemSettingsState {
+    static func approval(base: SystemSettingsState = .healthy, on: Set<AgentID> = [], running: Set<AgentID> = [],
+                         syncing: Set<AgentID> = [], failed: Set<AgentID> = [],
+                         untrusted: Set<AgentID> = []) -> SystemSettingsState {
         var state = base
         state.localApproval = LocalApprovalState(on: on, running: running, syncing: syncing, failed: failed,
                                                  untrusted: untrusted)

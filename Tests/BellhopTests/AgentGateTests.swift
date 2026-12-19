@@ -171,10 +171,10 @@ struct AgentGateAuditTests {
 /// `SoundAgent.bucket(` decides which sound section an agent plays. It is looked for in `Sources/Bellhop`
 /// so that no other code uses it to decide who may be approved or alerted.
 private enum BucketScan {
-    /// The sources that may call it; `App.swift` is listed until its own call moves to the agent's name.
+    /// The sources that may call it.
     static let allowed: Set<String> = [
         "SoundSettings.swift", "SoundPlayer.swift", "SoundLibrary.swift", "SettingsView.swift",
-        "SettingsModel.swift", "App.swift",
+        "SettingsModel.swift",
     ]
 
     static let needle = "SoundAgent." + "bucket("

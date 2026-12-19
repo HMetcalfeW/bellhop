@@ -280,7 +280,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
 
     @Test func theHooksPageListsAntigravityLastAndTheKeyboardReachesIt() {
         let rig = Rig()
-        #expect(HookAgent.allCases == [.claude, .codex, .agy])
+        #expect(AgentID.shipped == [.claude, .codex, .agy])
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.hooks)))
         #expect(rig.c.settingsModel?.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy)])
@@ -312,7 +312,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
 
 @Suite struct AgyGuideAndIslandTests {
     @Test func theGuideOffersClaudeAndCodexInEveryDemoAndNeverAntigravity() {
-        #expect(HookAgent.guided == [.claude, .codex])
+        #expect(SetupGuide.guided == [.claude, .codex])
         for demo in SetupDemo.allCases {
             let guide = SetupGuide(demo.inputs)
             #expect(guide.rows.map(\.agent) == [.claude, .codex], "\(demo)")

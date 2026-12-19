@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -14,7 +15,7 @@ private final class Rig {
     let c: IslandController
     let presence: Box<HookPresence>
     let stored: Box<Bool?>
-    let found = Box<Set<HookAgent>>([.claude, .codex])
+    let found = Box<Set<AgentID>>([.claude, .codex])
     /// Every `bellhop-hook` command asked of the runner, in order, and the answers still owed.
     let runs = Box<[String]>([])
     private let pending = Box<[(String, (Int32, String) -> Void)]>([])
@@ -119,7 +120,7 @@ private final class Rig {
 
     var guide: SetupGuide? { ui.setup }
 
-    func row(_ agent: HookAgent) -> SetupRow? { guide?.rows.first { $0.agent == agent } }
+    func row(_ agent: AgentID) -> SetupRow? { guide?.rows.first { $0.agent == agent } }
 
     func count(_ command: String) -> Int { runs.value.filter { $0 == command }.count }
 
@@ -145,7 +146,7 @@ private final class Rig {
 
     static func status(_ n: Int) -> String { "Bellhop hooks: \(n)/13 events installed" }
 
-    func connect(_ agent: HookAgent) { c.perform(.setup(.connect(agent))) }
+    func connect(_ agent: AgentID) { c.perform(.setup(.connect(agent))) }
 
     /// A live SessionStart, as the hook binary delivers it.
     func liveSession(_ id: String, ts: Double = 1, agent: String = "claude") {

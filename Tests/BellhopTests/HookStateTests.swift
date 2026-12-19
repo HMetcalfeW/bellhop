@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -7,6 +8,11 @@ import Testing
 // 0 to 5 that `HookState.codex(exitCode:output:)` reads.
 
 private let claudeOutput: (Int) -> String = { "Bellhop hooks: \($0)/13 events installed\n" }
+
+extension AgentID {
+    /// The agents this build ships, in the registry's order.
+    static let shipped: [AgentID] = AgentDescriptor.all.map(\.id)
+}
 
 /// Short names for the states the tests of other suites build by hand.
 extension HookState {
@@ -248,11 +254,11 @@ extension HookState {
 
     // MARK: Words
 
-    @Test func everyShippedHookAgentHasWordsAndTheyAreTheOnesTheRowsUse() {
+    @Test func everyShippedAgentHasWordsAndTheyAreTheOnesTheRowsUse() {
         #expect(HookWords.all.count == 3)
-        #expect(HookAgent.allCases.allSatisfy { $0.words != nil })
-        #expect(HookAgent.claude.words == HookWords(file: "settings.json", installed: "Installed"))
-        #expect(HookAgent.codex.words == HookWords(file: "hooks.json", installed: "Trusted"))
-        #expect(HookAgent.agy.words == HookWords(file: "hooks.json", installed: "Installed"))
+        #expect(AgentID.shipped.allSatisfy { HookWords.all[$0] != nil })
+        #expect(HookWords.all[.claude] == HookWords(file: "settings.json", installed: "Installed"))
+        #expect(HookWords.all[.codex] == HookWords(file: "hooks.json", installed: "Trusted"))
+        #expect(HookWords.all[.agy] == HookWords(file: "hooks.json", installed: "Installed"))
     }
 }

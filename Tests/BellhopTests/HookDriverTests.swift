@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -355,22 +356,23 @@ private final class FakeDriver: HookDriving {
 }
 
 @MainActor @Suite(.serialized) struct HookDriverControllerTests {
-    private func sessionStart(_ agent: HookAgent) -> [String: Any] {
+    private func sessionStart(_ agent: AgentID) -> [String: Any] {
         agentEnvelope("SessionStart", session: "s-\(agent.rawValue)", agent: agent.rawValue)
     }
 
     @Test func runHookForAnAgentWithNoDriverRunsNothing() {
         let rig = AgyAppTests.Rig()
-        rig.c.hookDrivers[.agy] = nil
-        rig.c.runHook(.agy, .installing)
+        let future = AgentID(rawValue: "future")
+        #expect(rig.c.hookDrivers[future] == nil)
+        rig.c.runHook(future, .installing)
         #expect(rig.runs.value.isEmpty)
         #expect(rig.hooks.running.isEmpty)
         #expect(rig.settings.running.isEmpty)
     }
 
-    @Test func theMissingDriverIsOnlyThatAgents() {
+    @Test func anAgentWithNoDriverDoesNotStopTheOthers() {
         let rig = AgyAppTests.Rig()
-        rig.c.hookDrivers[.agy] = nil
+        rig.c.runHook(AgentID(rawValue: "future"), .installing)
         rig.c.runHook(.claude, .installing)
         #expect(rig.runs.value == ["install"])
         #expect(rig.hooks.running == [.claude: .installing])
@@ -378,7 +380,7 @@ private final class FakeDriver: HookDriving {
 
     @Test func everyShippedAgentGetsADriverAtInit() {
         let rig = AgyAppTests.Rig()
-        #expect(Set(rig.c.hookDrivers.keys) == Set(HookAgent.allCases))
+        #expect(Set(rig.c.hookDrivers.keys) == Set(AgentID.shipped))
         #expect(rig.c.hookDrivers[.codex] === rig.c.codexHooks)
     }
 
@@ -413,10 +415,10 @@ private final class FakeDriver: HookDriving {
 
     @Test func openingSettingsRefreshesEveryDriverWithForce() {
         let rig = AgyAppTests.Rig()
-        let fakes = Dictionary(uniqueKeysWithValues: HookAgent.allCases.map { ($0, FakeDriver()) })
+        let fakes = Dictionary(uniqueKeysWithValues: AgentID.shipped.map { ($0, FakeDriver()) })
         for (agent, fake) in fakes { rig.c.setHookDriver(fake, for: agent) }
         rig.c.runSettingsEffect(.refreshHookStatus)
-        for agent in HookAgent.allCases { #expect(fakes[agent]?.refreshes == [true], "\(agent)") }
+        for agent in AgentID.shipped { #expect(fakes[agent]?.refreshes == [true], "\(agent)") }
     }
 
     @Test func theReceiptResetsWhenTheCommandChangedTheFileAndNothingElseConfirmedSince() {

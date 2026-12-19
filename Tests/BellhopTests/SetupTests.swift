@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -10,9 +11,9 @@ private let full = HookState.counted(13, of: 13)
 private let none = HookState.counted(0, of: 13)
 
 private func inputs(claude: HookState = none, codex: HookState = .notInstalled,
-                    running: [HookAgent: HookCommand] = [:], failure: ConnectFailure? = nil,
-                    found: Set<HookAgent> = [.claude, .codex], done: Bool = false,
-                    codexPath: String = SetupInputs.defaultCodexPath, received: Set<HookAgent> = [],
+                    running: [AgentID: HookCommand] = [:], failure: ConnectFailure? = nil,
+                    found: Set<AgentID> = [.claude, .codex], done: Bool = false,
+                    codexPath: String = SetupInputs.defaultCodexPath, received: Set<AgentID> = [],
                     login: SetupLogin? = nil) -> SetupInputs {
     var claude = claude
     claude.connectFailure = failure
@@ -61,12 +62,12 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test(arguments: [
-        ([HookAgent.claude, .codex], "Found Claude Code and Codex on this Mac. Connect the ones you use."),
-        ([HookAgent.claude], "Found Claude Code on this Mac. Connect it to see its sessions here."),
-        ([HookAgent.codex], "Found Codex on this Mac. Connect it to see its sessions here."),
+        ([AgentID.claude, .codex], "Found Claude Code and Codex on this Mac. Connect the ones you use."),
+        ([AgentID.claude], "Found Claude Code on this Mac. Connect it to see its sessions here."),
+        ([AgentID.codex], "Found Codex on this Mac. Connect it to see its sessions here."),
         ([], "No agent found on this Mac. Install Claude Code or Codex, then connect it."),
     ])
-    func detectionLeads(found: [HookAgent], expected: String) {
+    func detectionLeads(found: [AgentID], expected: String) {
         #expect(lead(inputs(found: Set(found))) == expected)
     }
 
@@ -125,7 +126,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 // MARK: - Rows
 
 @Suite struct SetupRowTests {
-    private func row(_ agent: HookAgent, _ i: SetupInputs) -> SetupRow {
+    private func row(_ agent: AgentID, _ i: SetupInputs) -> SetupRow {
         guide(i).rows.first { $0.agent == agent }!
     }
 
@@ -140,7 +141,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func anUndetectedAgentStillHasAConnectButton() {
-        for agent in HookAgent.guided {
+        for agent in SetupGuide.guided {
             let r = row(agent, inputs(found: []))
             #expect(r.status == "Not found on this Mac")
             #expect(r.control == .button(.connect, .group, live: true), "detection is a hint, never a gate")
@@ -230,14 +231,14 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
     // Commands in flight
 
-    @Test(arguments: HookAgent.guided)
-    func aRunningInstallDimsTheButtonAndLeavesNoLiveControl(agent: HookAgent) {
+    @Test(arguments: SetupGuide.guided)
+    func aRunningInstallDimsTheButtonAndLeavesNoLiveControl(agent: AgentID) {
         let r = row(agent, inputs(running: [agent: .installing]))
         #expect(r.status == "Connecting…")
         #expect(r.control == .button(.connect, .primary, live: false))
         #expect(r.action == nil, "a running command is not a target, so a second Connect starts nothing")
         // The other agent's row is untouched.
-        let other = HookAgent.guided.first { $0 != agent }!
+        let other = SetupGuide.guided.first { $0 != agent }!
         #expect(row(other, inputs(running: [agent: .installing])).action == .connect(other))
     }
 
@@ -404,7 +405,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         var guides: [SetupGuide] = []
         for claude in claudes {
             for codex in codexes {
-                for found in [Set<HookAgent>(), [.claude], [.codex], [.claude, .codex]] {
+                for found in [Set<AgentID>(), [.claude], [.codex], [.claude, .codex]] {
                     for done in [false, true] {
                         for failure in [ConnectFailure?.none, .invalidFile, .notWritable, .other] {
                             guides.append(guide(inputs(claude: claude, codex: codex, failure: failure, found: found, done: done)))
@@ -417,7 +418,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
             }
         }
         for command in [HookCommand.installing, .removing] {
-            for agent in HookAgent.guided { guides.append(guide(inputs(running: [agent: command]))) }
+            for agent in SetupGuide.guided { guides.append(guide(inputs(running: [agent: command]))) }
         }
         return guides
     }
@@ -550,7 +551,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
             }
         }
 
-        func found(environment: [String: String] = [:]) -> Set<HookAgent> {
+        func found(environment: [String: String] = [:]) -> Set<AgentID> {
             AgentDetection.found(home: url, environment: environment, systemBinDirs: [url.appendingPathComponent("no-such-bin").path])
         }
     }

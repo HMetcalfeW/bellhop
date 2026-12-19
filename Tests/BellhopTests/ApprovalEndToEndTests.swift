@@ -53,7 +53,7 @@ enum LocalAgent: CaseIterable, CustomTestStringConvertible {
 
     var arguments: [String] { self == .claude ? ["await"] : ["codex-await"] }
     var bucket: String { self == .claude ? "claude" : "codex" }
-    var hookAgent: HookAgent { self == .claude ? .claude : .codex }
+    var hookAgent: AgentID { self == .claude ? .claude : .codex }
     var sessionID: String { self == .claude ? "session-1" : codexSessionID }
     /// Seconds the request waits for an answer.
     var expiry: TimeInterval { TimeInterval((self == .claude ? DecisionWire.claude : DecisionWire.codex).expiry) }
@@ -173,7 +173,7 @@ private final class Harness {
     }
 
     init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true],
-         local: Set<HookAgent> = []) throws {
+         local: Set<AgentID> = []) throws {
         _ = TestEnv.support
         var template = Array(Self.homeTemplate().utf8CString)
         guard mkdtemp(&template) != nil else { throw FixtureFailure.refused }

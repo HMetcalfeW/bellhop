@@ -11,7 +11,7 @@ import Foundation
 /// What a click in the guide asks for. A target in the island's table, so `Hashable`.
 enum SetupAction: Hashable {
     /// The row's button: Connect, Try Again and Repair all run the install command.
-    case connect(HookAgent)
+    case connect(AgentID)
     /// Opens the README's "What Connect changes".
     case openDetails
     /// Opens the README's "Nothing showing?".
@@ -45,9 +45,9 @@ enum ConnectFailure: Equatable {
 /// The controller's one copy of the hook state. Settings → Hooks, the right-click menu and the
 /// guide all read it, and one function changes it.
 struct SharedHooks: Equatable {
-    var states: [HookAgent: HookState] = [:]
+    var states: [AgentID: HookState] = [:]
     /// The command running for each agent.
-    var running: [HookAgent: HookCommand] = [:]
+    var running: [AgentID: HookCommand] = [:]
 }
 
 /// Whether each agent's file mentions `bellhop-hook`: the free check, no process started.
@@ -71,20 +71,20 @@ struct SetupInputs: Equatable {
     static let claudePath = "~/.claude/settings.json"
     static let defaultCodexPath = "~/.codex/hooks.json"
 
-    var hooks: [HookAgent: HookState] = [:]
-    var running: [HookAgent: HookCommand] = [:]
+    var hooks: [AgentID: HookState] = [:]
+    var running: [AgentID: HookCommand] = [:]
     /// The agents detection found on this Mac. A hint, never a gate.
-    var found: Set<HookAgent> = []
+    var found: Set<AgentID> = []
     /// The user has seen a session, or had hooks when Bellhop first launched.
     var setupDone = false
     /// `CodexHooks.defaultHooksURL()` with the home directory written as `~`.
     var codexPath = SetupInputs.defaultCodexPath
     /// The agents that have sent a live hook event since they were last connected.
-    var received: Set<HookAgent> = []
+    var received: Set<AgentID> = []
     /// The Open at Login row; nil leaves it out (it shows only once an agent is connected).
     var login: SetupLogin?
 
-    func hook(_ agent: HookAgent) -> HookState { hooks[agent] ?? HookState() }
+    func hook(_ agent: AgentID) -> HookState { hooks[agent] ?? HookState() }
 
     /// Every event installed, by `bellhop-hook status`'s exact count. A partial install is Repair, not Connected.
     var claudeConnected: Bool { hook(.claude).condition == .installed }
@@ -155,7 +155,7 @@ enum SetupControl: Equatable {
 }
 
 struct SetupRow: Equatable {
-    var agent: HookAgent
+    var agent: AgentID
     var name: String
     var status: String
     var dot: StatusDot?
@@ -207,10 +207,13 @@ struct SetupGuide: Equatable {
 
     static let welcome = "Welcome to Bellhop"
 
+    /// The agents the first-run guide offers. Antigravity is switched on from Settings → Hooks only.
+    static let guided: [AgentID] = [.claude, .codex]
+
     init(_ inputs: SetupInputs) {
         header = inputs.setupDone ? nil : Self.welcome
         lead = Self.lead(inputs)
-        rows = HookAgent.guided.map { Self.row($0, inputs) }
+        rows = Self.guided.map { Self.row($0, inputs) }
         let footer = Self.footer(inputs)
         self.footer = footer.text
         footerIsProblem = footer.problem
@@ -272,7 +275,7 @@ struct SetupGuide: Equatable {
 
     // MARK: Rows
 
-    private static func row(_ agent: HookAgent, _ i: SetupInputs) -> SetupRow {
+    private static func row(_ agent: AgentID, _ i: SetupInputs) -> SetupRow {
         let style: SetupButtonStyle = i.found.contains(agent) ? .primary : .group
         if let command = i.running[agent] {
             switch command {
@@ -285,17 +288,17 @@ struct SetupGuide: Equatable {
         switch agent {
         case .claude: return claudeRow(i, style: style)
         case .codex: return codexRow(i, style: style)
-        case .agy: return make(.agy, "Connect in Settings", .none)
+        default: return make(agent, "Connect in Settings", .none)
         }
     }
 
-    private static func make(_ agent: HookAgent, _ status: String, _ control: SetupControl,
+    private static func make(_ agent: AgentID, _ status: String, _ control: SetupControl,
                              dot: StatusDot? = nil) -> SetupRow {
-        SetupRow(agent: agent, name: agent.name, status: status, dot: dot,
+        SetupRow(agent: agent, name: SystemRows.name(agent), status: status, dot: dot,
                  level: dot == nil ? .tertiary : .secondary, control: control)
     }
 
-    private static func notConnected(_ agent: HookAgent, _ adds: String, style: SetupButtonStyle) -> SetupRow {
+    private static func notConnected(_ agent: AgentID, _ adds: String, style: SetupButtonStyle) -> SetupRow {
         make(agent, style == .primary ? adds : "Not found on this Mac", .button(.connect, style, live: true))
     }
 
@@ -317,7 +320,7 @@ struct SetupGuide: Equatable {
     }
 
     /// What a connected row says: the hooks are in and trusted, and the receipt says whether an event came.
-    private static func receipt(_ agent: HookAgent, _ i: SetupInputs) -> String {
+    private static func receipt(_ agent: AgentID, _ i: SetupInputs) -> String {
         i.received.contains(agent) ? "Receiving events" : "Waiting for the first event…"
     }
 
@@ -377,7 +380,7 @@ struct SetupGuide: Equatable {
 
     private static func state(_ i: SetupInputs, rows: [SetupRow]) -> SetupState {
         // Antigravity's switch lives in Settings, so its command is not the guide's to show.
-        if i.running.keys.contains(where: HookAgent.guided.contains) { return .connecting }
+        if i.running.keys.contains(where: SetupGuide.guided.contains) { return .connecting }
         let failed = rows.contains { row in
             if case .button(let kind, _, _) = row.control { return kind == .tryAgain }
             return false
@@ -427,8 +430,8 @@ enum AgentDetection {
         systemBinDirs: [String] = CodexLocator.systemBinDirs,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> Set<HookAgent> {
-        var agents: Set<HookAgent> = []
+    ) -> Set<AgentID> {
+        var agents: Set<AgentID> = []
         let binDirs = systemBinDirs + CodexLocator.homeBinDirs.map { home.appendingPathComponent($0).path }
         let claudeBinary = binDirs.contains { isExecutable(($0 as NSString).appendingPathComponent("claude")) }
         if claudeBinary || fileExists(home.appendingPathComponent(".claude").path) { agents.insert(.claude) }
@@ -502,7 +505,7 @@ enum SetupDemo: String, CaseIterable {
     }
 
     var inputs: SetupInputs {
-        let both: Set<HookAgent> = [.claude, .codex]
+        let both: Set<AgentID> = [.claude, .codex]
         let none = HookState.counted(0, of: SetupInputs.eventTotal)
         let full = HookState.counted(SetupInputs.eventTotal, of: SetupInputs.eventTotal)
         let codexNone = HookState(condition: .notInstalled)

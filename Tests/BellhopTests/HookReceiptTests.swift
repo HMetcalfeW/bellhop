@@ -1,18 +1,19 @@
+import BellhopSupport
 import Testing
 @testable import Bellhop
 
 @Suite struct HookReceiptTests {
     init() { _ = TestEnv.support }
 
-    private func event(_ name: String, agent: HookAgent, ts: Double = 1,
+    private func event(_ name: String, agent: AgentID, ts: Double = 1,
                        extra: [String: Any] = [:]) -> [String: Any] {
         var value = envelope(name, session: agent.rawValue, ts: ts, extra: extra)
         value["agent"] = agent.rawValue
         return value
     }
 
-    @Test(arguments: HookAgent.allCases)
-    func liveSessionStartConfirmsItsHarnessWithoutAPhaseChange(agent: HookAgent) {
+    @Test(arguments: AgentID.shipped)
+    func liveSessionStartConfirmsItsHarnessWithoutAPhaseChange(agent: AgentID) {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var transitions = 0
         store.onTransition = { _, _ in transitions += 1 }

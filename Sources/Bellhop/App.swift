@@ -184,14 +184,15 @@ extension LocalApprovalControls {
         })
     }
 
-    /// The coordinator's question is about a bucket name ("claude", "codex"), not a `HookAgent`.
-    func bucketIsOn(_ bucket: String) -> Bool { HookAgent(rawValue: bucket).map(isOn) ?? false }
+    /// The coordinator asks with the agent's name ("claude", "codex"), which may be one nothing knows;
+    /// `isOn` is false for any agent without a switch.
+    func bucketIsOn(_ bucket: String) -> Bool { isOn(AgentID(rawValue: bucket)) }
 }
 
 extension SessionStore {
     /// A request is offered only for a session of that agent that the store already shows.
     func shows(agent: String, sessionID: String) -> Bool {
-        sessions[sessionID].map { SoundAgent.bucket($0.agent) == agent } ?? false
+        sessions[sessionID].map { $0.agent == agent } ?? false
     }
 
     /// The request was answered in Bellhop: its row stops asking.

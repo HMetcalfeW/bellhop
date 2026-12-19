@@ -1,3 +1,4 @@
+import BellhopSupport
 import Carbon.HIToolbox
 import Foundation
 import Testing
@@ -5,7 +6,7 @@ import Testing
 
 /// Antigravity is off unless a test says otherwise, as it is on a Mac that never switched it on.
 private func state(_ claude: HookState, _ codex: HookState, agy: HookState = .notInstalled,
-                   running: [HookAgent: HookCommand] = [:]) -> SystemSettingsState {
+                   running: [AgentID: HookCommand] = [:]) -> SystemSettingsState {
     SystemSettingsState(hooks: [.claude: claude, .codex: codex, .agy: agy], running: running)
 }
 
@@ -179,7 +180,7 @@ private let updateFailed = HookState.updateFailed
 }
 
 @Suite struct AgyHookRowTests {
-    private func row(_ agy: HookState, running: [HookAgent: HookCommand] = [:]) -> HookRowModel {
+    private func row(_ agy: HookState, running: [AgentID: HookCommand] = [:]) -> HookRowModel {
         SystemRows.hookRow(agent: .agy, state(claudeAll, .installed, agy: agy, running: running))
     }
 
@@ -220,7 +221,7 @@ private let updateFailed = HookState.updateFailed
     }
 
     @Test func theActivityLineWaitsOnlyForAnInstalledHook() {
-        func activity(_ agy: HookState, received: Bool, running: [HookAgent: HookCommand] = [:]) -> String? {
+        func activity(_ agy: HookState, received: Bool, running: [AgentID: HookCommand] = [:]) -> String? {
             SystemRows.hookActivity(agent: .agy, state(claudeAll, .installed, agy: agy, running: running), received: received)
         }
         #expect(activity(.installed, received: false) == "Start or restart Antigravity CLI to send the first event.")
@@ -249,8 +250,8 @@ private let updateFailed = HookState.updateFailed
 
 
 @Suite struct HookRowTests {
-    private func row(_ agent: HookAgent, _ claude: HookState, _ codex: HookState,
-                     running: [HookAgent: HookCommand] = [:]) -> HookRowModel {
+    private func row(_ agent: AgentID, _ claude: HookState, _ codex: HookState,
+                     running: [AgentID: HookCommand] = [:]) -> HookRowModel {
         SystemRows.hookRow(agent: agent, state(claude, codex, running: running))
     }
 
@@ -318,7 +319,7 @@ private let updateFailed = HookState.updateFailed
     }
 
     @Test func aCommandRunningShowsInstallingOrRemoving() {
-        for agent in HookAgent.allCases {
+        for agent in AgentID.shipped {
             let installing = row(agent, claudeNine, .untrusted, running: [agent: .installing])
             #expect(installing == HookRowModel(status: "Installing…", dot: nil, level: .tertiary,
                                                switchOn: true, switchEnabled: false, offersRepair: false))
@@ -377,7 +378,7 @@ private let updateFailed = HookState.updateFailed
         return state
     }
 
-    private static let table: [(String, HookAgent, HookState, HookRowModel)] = [
+    private static let table: [(String, AgentID, HookState, HookRowModel)] = [
         ("claude unknown", .claude, HookState(), settled("Checking…", level: .tertiary, on: false, enabled: false)),
         ("claude 0 of 13", .claude, .counted(0, of: 13), settled("Not installed", level: .tertiary, on: false)),
         ("claude 13 of 13", .claude, .counted(13, of: 13), settled("13 of 13 events", level: .tertiary, on: true)),
@@ -488,7 +489,7 @@ private let updateFailed = HookState.updateFailed
         var s = SystemSettingsState()
         s.hooks = [.claude: .counted(13, of: 13), .codex: HookState(condition: .installed),
                    .agy: HookState(condition: .installed)]
-        let waiting = [(HookAgent.claude, "Claude Code", "13 of 13 events"), (.codex, "Codex", "Trusted"),
+        let waiting = [(AgentID.claude, "Claude Code", "13 of 13 events"), (.codex, "Codex", "Trusted"),
                        (.agy, "Antigravity CLI", "Installed")]
         for (agent, name, below) in waiting {
             let quiet = SystemRows.connectionRow(agent: agent, s, received: false)
@@ -540,7 +541,7 @@ private let updateFailed = HookState.updateFailed
 
     @Test func aRunningCommandDisablesTheSwitchAndHidesRepair() {
         // Rows that would otherwise offer Repair.
-        let repairable: [(HookAgent, HookState, HookState)] = [
+        let repairable: [(AgentID, HookState, HookState)] = [
             (.claude, claudeNine, .installed), (.claude, updateFailed, .installed), (.claude, readFailed, .installed),
             (.codex, claudeAll, .untrusted), (.codex, claudeAll, .trustUnknown), (.codex, claudeAll, readFailed),
         ]
@@ -581,7 +582,7 @@ private let updateFailed = HookState.updateFailed
         for claude in Self.claudeStates {
             for codex in Self.codexStates {
                 let s = state(claude, codex)
-                for agent in HookAgent.allCases {
+                for agent in AgentID.shipped {
                     let r = SystemRows.hookRow(agent: agent, s)
                     #expect(!r.status.isEmpty)
                     // Repair needs a live switch, a dot is a problem and so is drawn in secondary,
@@ -600,7 +601,7 @@ private let updateFailed = HookState.updateFailed
     @Test func everyAgentTimesEveryCommandIsDisabled() {
         for claude in Self.claudeStates {
             for codex in Self.codexStates {
-                for agent in HookAgent.allCases {
+                for agent in AgentID.shipped {
                     for command in [HookCommand.installing, .removing] {
                         let r = SystemRows.hookRow(agent: agent, state(claude, codex, running: [agent: command]))
                         #expect(!r.switchEnabled && !r.offersRepair && r.dot == nil)
@@ -899,15 +900,15 @@ private let updateFailed = HookState.updateFailed
     @Test func aFreshStateIsCheckingWithNothingRunning() {
         let s = SystemSettingsState()
         #expect(s.hooks.isEmpty)
-        #expect(HookAgent.allCases.allSatisfy { s.hook($0) == HookState() })
+        #expect(AgentID.shipped.allSatisfy { s.hook($0) == HookState() })
         #expect(s.running.isEmpty)
         #expect(s.command(for: .claude) == nil)
         #expect(SystemRows.hooksSummary(s).text == "Checking…")
     }
 
     @Test func theAgentsCarryTheirHarnessNames() {
-        #expect(HookAgent.claude.rawValue == "claude" && HookAgent.claude.name == "Claude Code")
-        #expect(HookAgent.codex.rawValue == "codex" && HookAgent.codex.name == "Codex")
-        #expect(HookAgent.agy.rawValue == "agy" && HookAgent.agy.name == "Antigravity CLI")
+        #expect(AgentID.claude.rawValue == "claude" && SystemRows.name(.claude) == "Claude Code")
+        #expect(AgentID.codex.rawValue == "codex" && SystemRows.name(.codex) == "Codex")
+        #expect(AgentID.agy.rawValue == "agy" && SystemRows.name(.agy) == "Antigravity CLI")
     }
 }

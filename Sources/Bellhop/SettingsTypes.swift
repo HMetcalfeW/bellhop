@@ -1,3 +1,4 @@
+import BellhopSupport
 import CoreGraphics
 
 /// One cell of the agent-by-moment grid.
@@ -114,8 +115,8 @@ enum SettingsAction: Hashable {
     case agents(AgentsAction)
     case smart(SmartAction)
     case appearance(AppearanceAction)
-    case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
-    case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
+    case toggleHook(AgentID), confirmHookOff(AgentID), cancelHookOff, repairHook(AgentID)
+    case toggleApproval(AgentID), confirmApprovalOn(AgentID), cancelApprovalOn, repairApproval(AgentID)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
@@ -209,13 +210,15 @@ enum SettingsLayout {
     }
     /// How many lines the standing footer under the Allow and Deny group takes at the page's width.
     static let approvalFooterLines = 2
-    /// The Hooks page: a row for each of the three agents, the Allow and Deny group (its header and two
-    /// rows), the room of an open question, and a footer paragraph of the given line counts, each 6 pt
-    /// under the one before. A line is the footer's 11 pt text and its 2 pt spacing.
-    static func hooks(question: CGFloat, footerLines: [Int]) -> CGFloat {
-        let hookRows = CGFloat(HookAgent.allCases.count) * hookRowHeight
+    /// The Hooks page: a row for each agent that installs hooks, the Allow and Deny group (its header and
+    /// a row for each agent that can answer in the island), the room of an open question, and a footer
+    /// paragraph of the given line counts, each 6 pt under the one before. A line is the footer's 11 pt
+    /// text and its 2 pt spacing.
+    static func hooks(question: CGFloat, footerLines: [Int],
+                      roster: [AgentDescriptor] = AgentDescriptor.all) -> CGFloat {
+        let hookRows = CGFloat(SystemRows.hookAgents(in: roster).count) * hookRowHeight
         let group = SettingsMetrics.sectionGap + SettingsMetrics.sectionHeaderHeight
-            + CGFloat(LocalApprovalSetting.agents.count) * hookRowHeight
+            + CGFloat(SystemRows.approvalAgents(in: roster).count) * hookRowHeight
         let footers = footerLines.reduce(CGFloat(0)) { $0 + footerGap + CGFloat($1) * footerLineHeight }
         return SettingsMetrics.pageInset + hookRows + group + question + footers + SettingsMetrics.pageFoot
     }

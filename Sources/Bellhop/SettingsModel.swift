@@ -1,4 +1,5 @@
 import AVFoundation
+import BellhopSupport
 import CoreGraphics
 import Foundation
 import Observation
@@ -52,8 +53,8 @@ enum SettingsEffect: Equatable {
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
     case refreshHookStatus   // settings became visible: read every agent's hook status again
-    case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
-    case setLocalApproval(HookAgent, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
+    case runHook(AgentID, HookCommand)   // the Hooks page asked for an install or an uninstall
+    case setLocalApproval(AgentID, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
@@ -215,8 +216,8 @@ final class SettingsModel {
 
     // The menu
     private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
-    private(set) var confirmingHookOff: HookAgent?   // the Hooks page's open "Turn off ...?" line
-    private(set) var confirmingApprovalOn: HookAgent? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
+    private(set) var confirmingHookOff: AgentID?   // the Hooks page's open "Turn off ...?" line
+    private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
     private(set) var shrinking = false               // the last page change made the island shorter
@@ -257,7 +258,7 @@ final class SettingsModel {
     @ObservationIgnored private let previewsDir: URL
     @ObservationIgnored private let makeID: () -> String
     @ObservationIgnored private let now: () -> Date
-    @ObservationIgnored let liveHookAgents: () -> Set<HookAgent>
+    @ObservationIgnored let liveHookAgents: () -> Set<AgentID>
 
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
     @ObservationIgnored private var draftToken = 0
@@ -282,7 +283,8 @@ final class SettingsModel {
          agents: AgentsSettingsModel = AgentsSettingsModel(),
          smart: SmartSettingsModel = SmartSettingsModel(),
          appearance: IslandAppearance = IslandAppearance(),
-         liveHookAgents: @escaping () -> Set<HookAgent> = { [] },
+         liveHookAgents: @escaping () -> Set<AgentID> = { [] },
+         roster: [AgentDescriptor] = AgentDescriptor.all,
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
         self.tones = tones
@@ -299,6 +301,7 @@ final class SettingsModel {
         self.appearance = appearance
         self.liveHookAgents = liveHookAgents
         self.effect = effect
+        system.roster = roster
     }
 
     /// What the Antigravity row adds to General: the row, and the room for what sits under the group, which
@@ -316,7 +319,8 @@ final class SettingsModel {
         if route == .hooks {
             let question = confirmingApprovalOn != nil ? SettingsLayout.approvalQuestion
                 : confirmingHookOff != nil ? SettingsLayout.hookQuestion : 0
-            return SettingsLayout.hooks(question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines))
+            return SettingsLayout.hooks(question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines),
+                                        roster: system.roster)
         }
         return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
@@ -1111,7 +1115,7 @@ extension SettingsModel {
 
     /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
     /// a switch that is asking closes the question. A switch that is dimmed is not a target.
-    private func toggleHook(_ agent: HookAgent) {
+    private func toggleHook(_ agent: AgentID) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, row.switchEnabled else { return }
         confirmingApprovalOn = nil
@@ -1122,12 +1126,12 @@ extension SettingsModel {
         }
     }
 
-    private func approvalRow(_ agent: HookAgent) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
+    private func approvalRow(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
 
     /// A click on an Allow and Deny switch. Off asks first, because on changes the user's config and
     /// lets a click run a command; on needs no question, since turning it off only removes that. A
     /// switch that is dimmed (hooks off, or a change running) is not a target.
-    private func toggleApproval(_ agent: HookAgent) {
+    private func toggleApproval(_ agent: AgentID) {
         let row = approvalRow(agent)
         guard route == .hooks, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
         confirmingHookOff = nil
@@ -1143,7 +1147,7 @@ extension SettingsModel {
     /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
     /// while a hooks command runs is only saved: the row shows no change of its own, because the
     /// entry is brought in line when that command ends.
-    private func startApproval(_ agent: HookAgent, on: Bool) {
+    private func startApproval(_ agent: AgentID, on: Bool) {
         guard !system.localApproval.busy(agent) else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
         if on || system.command(for: agent) == nil { system.localApproval.running.insert(agent) }
@@ -1152,7 +1156,7 @@ extension SettingsModel {
         effect(.setLocalApproval(agent, on))
     }
 
-    private func startHook(_ agent: HookAgent, _ command: HookCommand) {
+    private func startHook(_ agent: AgentID, _ command: HookCommand) {
         guard system.running[agent] == nil, !system.localApproval.busy(agent) else { return }
         system.running[agent] = command
         effect(.runHook(agent, command))
@@ -1214,8 +1218,8 @@ extension SettingsModel {
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
             }
         case .hooks:
-            HookAgent.allCases.filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
-                + LocalApprovalSetting.agents.filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
+            SystemRows.hookAgents(in: system.roster).filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
+                + SystemRows.approvalAgents(in: system.roster).filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
@@ -1979,7 +1983,7 @@ extension SettingsModel {
                      smart: SmartSettingsModel = SmartSettingsModel(),
                      appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
-                     liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
+                     liveHookAgents: @escaping () -> Set<AgentID> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
@@ -2362,10 +2366,10 @@ enum SettingsMenuDemoState: String, CaseIterable {
     }
 
     /// The Hooks question open in the shot.
-    var confirming: HookAgent? { self == .hooksConfirm ? .claude : nil }
+    var confirming: AgentID? { self == .hooksConfirm ? .claude : nil }
 
     /// The Allow and Deny question open in the shot.
-    var confirmingApproval: HookAgent? { self == .hooksApprovalAsking ? .claude : nil }
+    var confirmingApproval: AgentID? { self == .hooksApprovalAsking ? .claude : nil }
 
     /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {

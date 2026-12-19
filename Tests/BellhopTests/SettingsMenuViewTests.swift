@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import SwiftUI
 import Testing
@@ -56,7 +57,8 @@ private final class FakeLibrary: SongLibrary {
 
 /// A model on fakes, with the effects it asks for recorded.
 private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2,
-                       agents: AgentsSettingsModel = AgentsSettingsModel()) -> SettingsModel {
+                       agents: AgentsSettingsModel = AgentsSettingsModel(),
+                       roster: [AgentDescriptor] = AgentDescriptor.all) -> SettingsModel {
     let dir = soundTempDir("settings-menu")
     let names = (0..<tones).map { String(format: "Tone%02d.aiff", $0) }
     let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(names))])
@@ -65,15 +67,16 @@ private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2,
         store: store, tones: library, player: SilentPlayer(),
         search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
         libraries: [FakeLibrary(playlists: playlists)], previewsDir: dir.appendingPathComponent("previews"),
-        agents: agents, effect: { log.list.append($0) })
+        agents: agents, roster: roster, effect: { log.list.append($0) })
 }
 
 /// The model with settings open and the controller's reads answered.
 private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, tones: Int = 3,
-                    playlists: Int = 2, agents: AgentsSettingsModel = AgentsSettingsModel()) -> SettingsModel {
-    let model = menuModel(log, tones: tones, playlists: playlists, agents: agents)
+                    playlists: Int = 2, agents: AgentsSettingsModel = AgentsSettingsModel(),
+                    roster: [AgentDescriptor] = AgentDescriptor.all) -> SettingsModel {
+    let model = menuModel(log, tones: tones, playlists: playlists, agents: agents, roster: roster)
     model.perform(.open)
-    model.updateSystem { $0 = state }
+    model.updateSystem { var next = state; next.roster = $0.roster; $0 = next }
     return model
 }
 
@@ -202,6 +205,31 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(log, state)
         model.perform(.openPage(.hooks))
         return (model, log)
+    }
+
+    @Test func aModelGivenTheRegistryRosterDrawsWhatTheDefaultModelDraws() {
+        let states: [SystemSettingsState] = [.healthy, .allInstalled, .codexUntrusted, .nothingInstalled, .checking,
+                                             .approval(on: [.claude, .codex])]
+        for state in states {
+            let given = opened(EffectLog(), state, roster: AgentDescriptor.all)
+            let standard = opened(EffectLog(), state)
+            for model in [given, standard] { model.perform(.openPage(.hooks)) }
+            let (a, b) = (given.systemState, standard.systemState)
+            #expect(a.roster == AgentDescriptor.all && b.roster == AgentDescriptor.all)
+            #expect(SystemRows.hooksSummary(a) == SystemRows.hooksSummary(b))
+            #expect(SystemRows.rootRows(a) == SystemRows.rootRows(b))
+            #expect(SystemRows.approvalFooters(a) == SystemRows.approvalFooters(b))
+            #expect(SystemRows.hookAgents(in: a.roster) == [.claude, .codex, .agy])
+            #expect(SystemRows.approvalAgents(in: a.roster) == [.claude, .codex])
+            for agent in SystemRows.hookAgents(in: a.roster) {
+                #expect(SystemRows.hookRow(agent: agent, a) == SystemRows.hookRow(agent: agent, b))
+                #expect(SystemRows.connectionRow(agent: agent, a, received: true) == SystemRows.connectionRow(agent: agent, b, received: true))
+                #expect(SystemRows.approvalRow(agent: agent, a) == SystemRows.approvalRow(agent: agent, b))
+                #expect(SystemRows.turnOffPrompt(agent: agent, in: a.roster) == SystemRows.turnOffPrompt(agent: agent))
+            }
+            #expect(given.keyRows == standard.keyRows)
+            #expect(given.pageHeight == standard.pageHeight)
+        }
     }
 
     @Test func aSwitchThatIsOffRunsTheInstallAndReadsInstallingUntilItReturns() {
@@ -373,7 +401,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func aSwitchThatIsOffAsksFirstAndSavesNothingUntilTurnOn(agent: HookAgent) {
+    func aSwitchThatIsOffAsksFirstAndSavesNothingUntilTurnOn(agent: AgentID) {
         let (model, log) = hooksPage()
         model.perform(.toggleApproval(agent))
         #expect(model.confirmingApprovalOn == agent)
@@ -1325,7 +1353,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.system.hook(.claude).events == .init(count: 13, total: 13))
         #expect(rig.model.system.hook(.codex).condition == .installed)
         #expect(rig.model.system.hook(.claude).outdated && rig.model.system.hook(.codex).outdated)
-        for agent in [HookAgent.claude, .codex] {
+        for agent in [AgentID.claude, .codex] {
             let row = SystemRows.hookRow(agent: agent, rig.model.systemState)
             #expect(row.status == "Update available: protects against a deleted Bellhop")
             #expect(row.level == .secondary && row.dot == nil, "quiet: no hue")
@@ -1341,7 +1369,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.gear()
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
         #expect(!rig.model.system.hook(.claude).outdated && !rig.model.system.hook(.codex).outdated)
-        for agent in HookAgent.allCases { #expect(!SystemRows.hookRow(agent: agent, rig.model.systemState).offersUpdate) }
+        for agent in AgentID.shipped { #expect(!SystemRows.hookRow(agent: agent, rig.model.systemState).offersUpdate) }
     }
 
     @Test func updateRunsTheInstallPathAndTheNextStatusClearsTheLine() {
@@ -1997,7 +2025,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         // A cache miss would look the app up on this Mac, so every other row is resolved against a
         // lookup that finds nothing: it shows the glyph tile, which adds no hue of its own.
         let nothing = AgentIcon.Lookup(app: { _ in nil }, extensionIcon: { _ in nil })
-        for agent in HookAgent.allCases where agent != .claude {
+        for agent in AgentID.shipped where agent != .claude {
             icons.resolveNow(agent: agent.rawValue, lookup: nothing)
         }
         let model = SettingsModel.demo(.hooks)
