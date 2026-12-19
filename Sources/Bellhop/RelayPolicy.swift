@@ -36,7 +36,7 @@ enum Eligibility: Equatable {
 struct ApprovalPolicyConfig: Equatable {
     var hasPhoneKey = false
     var paused = false
-    /// `SoundAgent` buckets (`claude`, `codex`) that have remote approval switched on.
+    /// Agent names (`claude`, `codex`) that have remote approval switched on.
     var approvalAgents: Set<String> = []
     var edits = true
     var reads = true
@@ -197,7 +197,8 @@ enum ApprovalPolicy {
     private static func gate(_ r: ApprovalRequest, _ c: ApprovalPolicyConfig, _ away: Bool) -> IneligibleReason? {
         if !c.hasPhoneKey { return .notPaired }
         if c.paused { return .paused }
-        if !c.approvalAgents.contains(SoundAgent.bucket(r.agent)) { return .approvalOff }
+        let agent = AgentID(rawValue: r.agent)
+        if !agent.support(.phoneApprovals).isAvailable || !c.approvalAgents.contains(r.agent) { return .approvalOff }
         if !away { return .notAway }
         if !allowedModes.contains(r.permissionMode) { return .mode }
         return nil

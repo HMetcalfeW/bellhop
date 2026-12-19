@@ -420,7 +420,7 @@ final class PhoneNotifications {
     }
 
     private func allowsAlert(bucket: String, moment: SoundMoment, config: RelayConfig) -> Bool {
-        guard pendingStop == nil, !config.paused, PhoneAlertAgent(rawValue: bucket) != nil,
+        guard pendingStop == nil, !config.paused, AgentID(rawValue: bucket).support(.phoneAlerts).isAvailable,
               config.alertEnabled(bucket: bucket, moment: moment.rawValue) else { return false }
         return !config.onlyWhenAway || presence.isAway(threshold: TimeInterval(max(1, config.awayMinutes)) * 60)
     }
