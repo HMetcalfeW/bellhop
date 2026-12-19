@@ -1,3 +1,5 @@
+import BellhopSupport
+import Darwin
 import Foundation
 
 /// What the app knows about Bellhop's Codex hooks, from the exit code of `bellhop-hook codex-status`.
@@ -60,6 +62,42 @@ final class CodexHooks {
     /// `codex-status` starts `codex app-server`, so a result is reused for this long.
     static let refreshInterval: TimeInterval = 5 * 60
 
+    /// Outer deadline for `bellhop-hook codex-*`: exceeds `codex app-server`'s 20 s RPC deadline
+    /// plus its close grace so the helper can close its child cleanly before being stopped.
+    static let commandTimeout: TimeInterval = 25
+
+    /// The parent environment keys `bellhop-hook codex-*` reads directly or forwards to `codex app-server`.
+    static let childEnvironmentKeys = ChildEnvironment.codexAppServerKeys + [
+        "BELLHOP_HOME", "CODEX_HOME", "BELLHOP_CODEX",
+    ]
+
+    static func childEnvironment(from parent: [String: String]) -> [String: String] {
+        var env: [String: String] = [:]
+        for key in childEnvironmentKeys {
+            if let value = parent[key] { env[key] = value }
+        }
+        return env
+    }
+
+    /// Reads only the allowlisted keys through `getenv`, never copying unrelated environment values.
+    static func childEnvironment() -> [String: String] {
+        var env: [String: String] = [:]
+        for key in childEnvironmentKeys {
+            if let value = getenv(key) { env[key] = String(cString: value) }
+        }
+        return env
+    }
+
+    static func liveRunner(timeout: TimeInterval = commandTimeout,
+                           killGrace: TimeInterval = Run.defaultKillGrace,
+                           schedule: Run.Schedule? = nil,
+                           environment: @escaping () -> [String: String] = { childEnvironment() }) -> Runner {
+        { executable, args, completion in
+            Run.detached(executable, args, environment: environment(), timeout: timeout, killGrace: killGrace,
+                         schedule: schedule, completion: completion)
+        }
+    }
+
     private(set) var state: CodexHookState = .unknown
     /// The last status said the hooks are in 0.1.0's form. They count as installed; this only lets
     /// Settings offer an Update.
@@ -84,7 +122,7 @@ final class CodexHooks {
 
     init(binary: String = Paths.hookBinary.path,
          hooksURL: @escaping () -> URL = { CodexHooks.defaultHooksURL() },
-         runner: @escaping Runner = { Run.detached($0, $1, completion: $2) },
+         runner: @escaping Runner = CodexHooks.liveRunner(),
          now: @escaping () -> Date = Date.init) {
         self.binary = binary
         self.hooksURL = hooksURL
