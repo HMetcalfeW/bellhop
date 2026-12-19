@@ -239,6 +239,8 @@ final class IslandController: NSObject {
     var restartApp: (() -> Void)?
     /// Tries to bind the event socket again. Nil until `App` wires it.
     var retryEventSocket: (() -> Void)?
+    /// Tries to bind the external signals socket again. Nil until `App` wires it.
+    var retryExternalSocket: (() -> Void)?
     /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
     var updateWatch: UpdateWatch?
     /// Bellhop's own updater. Nil in a source build and in tests until one is set: About then has no
@@ -1327,6 +1329,13 @@ final class IslandController: NSObject {
         raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
     }
 
+    /// The outcome of binding the external signals socket: nil clears the notice, a failure raises it.
+    func externalSocketResult(_ failure: Error?) {
+        guard let failure else { return clearNotice(.externalSocketFailed) }
+        NSLog("Bellhop: could not listen on external socket: \(failure)")
+        raiseNotice(.externalSocketFailed(reason: StatusNotice.socketReason(failure)))
+    }
+
     /// The three buttons of the update notice are one target, so a highlight on one would carry over
     /// to the next stage (a pre-lit Restart). It is dropped whenever the stage changes.
     private func dropUpdateHighlight() {
@@ -1379,6 +1388,9 @@ final class IslandController: NSObject {
         case .retrySocket:
             guard ui.notices.contains(.eventSocketFailed) else { return }
             retryEventSocket?()
+        case .retryExternalSocket:
+            guard ui.notices.contains(.externalSocketFailed) else { return }
+            retryExternalSocket?()
         case .update:
             // A step in progress has no button, so a stale press (a key held down) finds nothing to do.
             guard ui.notices.items.contains(where: { $0.kind == .appUpdate && $0.button != nil }) else { return }
@@ -2934,6 +2946,22 @@ enum Prefs {
 
     static func codexUsageShown(in defaults: UserDefaults) -> Bool {
         defaults.object(forKey: "showCodexUsage") as? Bool ?? true
+    }
+
+    static let showExternalSignalsKey = "showExternalSignals"
+
+    /// Whether Bellhop listens on `external.sock` for local external signals. Off unless switched on.
+    static var showExternalSignals: Bool {
+        get { showExternalSignals(in: .standard) }
+        set { setShowExternalSignals(newValue, in: .standard) }
+    }
+
+    static func showExternalSignals(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: showExternalSignalsKey) as? Bool ?? false
+    }
+
+    static func setShowExternalSignals(_ value: Bool, in defaults: UserDefaults) {
+        defaults.set(value, forKey: showExternalSignalsKey)
     }
 }
 
