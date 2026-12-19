@@ -128,6 +128,43 @@ final class Occurrence: @unchecked Sendable {
     func wait(closedBy client: Int32) throws {
         try waitForDelivery(cond, peers: [client]) { happened }
     }
+
+    /// Blocks until `happen()` has been called.
+    func wait() {
+        cond.lock()
+        defer { cond.unlock() }
+        while !happened { cond.wait() }
+    }
+}
+
+/// Records each write retry scheduled on `ENOBUFS` and each one cancelled, and fires one when told to.
+private final class HeldRetry: @unchecked Sendable {
+    struct Arm {
+        let delayMs: Int32
+        let fire: () -> Void
+        var cancelled = false
+    }
+
+    private let lock = NSLock()
+    private var recorded: [Arm] = []
+
+    var arms: [Arm] { lock.withLock { recorded } }
+
+    func install(on limits: inout DecisionServer.Limits) {
+        limits.retryWrite = { [self] delayMs, _, fire in
+            let index = lock.withLock { () -> Int in
+                recorded.append(Arm(delayMs: delayMs, fire: fire))
+                return recorded.count - 1
+            }
+            return { [self] in lock.withLock { recorded[index].cancelled = true } }
+        }
+    }
+
+    /// Runs arm `index`'s `fire` on the server's queue, cancelled or not.
+    func fire(_ index: Int, on queue: DispatchQueue) {
+        let fire = lock.withLock { recorded[index].fire }
+        queue.sync { fire() }
+    }
 }
 
 /// Records each deadline the server arms and each one it cancels, and fires one when told to.
@@ -145,6 +182,7 @@ private final class HeldDeadline: @unchecked Sendable {
 
     func limits(_ edit: (inout DecisionServer.Limits) -> Void = { _ in }) -> DecisionServer.Limits {
         var limits = DecisionServer.Limits()
+        limits.now = { 0 }
         limits.deadline = { [self] delay, _, fire in
             let index = lock.withLock { () -> Int in
                 recorded.append(Arm(delay: delay, fire: fire))
@@ -240,7 +278,7 @@ private final class Box<Value>: @unchecked Sendable {
 
 /// A plain blocking client.
 private final class Client {
-    let fd: Int32
+    private(set) var fd: Int32
 
     init?(path: String) {
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -263,7 +301,13 @@ private final class Client {
         guard ok == 0 else { close(fd); return nil }
     }
 
-    deinit { close(fd) }
+    deinit { if fd >= 0 { close(fd) } }
+
+    func closeNow() {
+        guard fd >= 0 else { return }
+        close(fd)
+        fd = -1
+    }
 
     @discardableResult
     func send(_ text: String) -> Bool { send(Data(text.utf8)) }
@@ -283,6 +327,25 @@ private final class Client {
     }
 
     func halfClose() { shutdown(fd, SHUT_WR) }
+
+    /// Reads `count` bytes, returning nil if EOF or an error arrives sooner.
+    func readExact(_ count: Int) -> Data? {
+        var data = Data()
+        data.reserveCapacity(count)
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while data.count < count {
+            let ready = poll(&pfd, 1, -1)
+            if ready < 0 && errno == EINTR { continue }
+            if ready < 0 { return nil }
+            let want = min(chunk.count, count - data.count)
+            let n = read(fd, &chunk, want)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return nil }
+            data.append(contentsOf: chunk[0..<n])
+        }
+        return data
+    }
 
     /// Reads until EOF (a reset counts as one) or a read error.
     func readToEnd() -> (bytes: Data, eof: Bool) {
@@ -315,6 +378,25 @@ private func drainMain() {
     let done = DispatchSemaphore(value: 0)
     DispatchQueue.main.async { done.signal() }
     done.wait()
+}
+
+/// Fills a non-blocking socket's send buffer until `write(2)` returns `EAGAIN`/`EWOULDBLOCK`,
+/// returning the exact number of filler bytes written so the peer can drain them later.
+private func fillSocketBuffer(_ fd: Int32) -> Int {
+    let chunk = [UInt8](repeating: 0x58, count: 4096)
+    var total = 0
+    for step in [chunk.count, 1] {
+        while true {
+            let n = chunk.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, step) }
+            if n > 0 {
+                total += n
+                continue
+            }
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+    }
+    return total
 }
 
 @Suite(.serialized) struct DecisionServerTests {
@@ -1238,7 +1320,12 @@ private func drainMain() {
         var limits = undated()
         limits.writeTimeout = 1
         limits.now = { clock() }
-        limits.pause = { ms in pauses.set((pauses.value ?? []) + [ms]) }
+        limits.retryWrite = { ms, queue, fire in
+            pauses.set((pauses.value ?? []) + [ms])
+            let item = DispatchWorkItem(block: fire)
+            queue.async(execute: item)
+            return item.cancel
+        }
         limits.write = { stuck($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
@@ -1250,7 +1337,7 @@ private func drainMain() {
         #expect(bytes.isEmpty)
         #expect(eof)
         // The clock reads 0 (deadline 1 s), then 0.3, 0.6, 0.9 s: three retries, each after a 10 ms
-        // pause, and the fourth reading at 1.2 s ends the wait. A spin would make calls with no pause.
+        // delay, and the fourth reading at 1.2 s ends the wait. A spin would make calls with no delay.
         #expect(stuck.calls == 4)
         #expect(pauses.value == [10, 10, 10])
     }
@@ -1290,6 +1377,427 @@ private func drainMain() {
         #expect(bytes.isEmpty)
         #expect(eof)
         #expect(flaky.calls == 1)
+    }
+
+    // MARK: Non-blocking replies off the caller's thread
+
+    @Test func finishReturnsBeforeWritingAndDeliversOffMainThread() throws {
+        let writeStarted = DispatchSemaphore(value: 0)
+        let allowWrite = DispatchSemaphore(value: 0)
+        let ranOnMain = Box<Bool>()
+        var limits = undated()
+        limits.write = { fd, bytes, count in
+            ranOnMain.set(Thread.isMainThread)
+            writeStarted.signal()
+            allowWrite.wait()
+            return Darwin.write(fd, bytes, count)
+        }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        var releasedGate = false
+        defer { if !releasedGate { allowWrite.signal() } }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+
+        // Calling finish on the main queue must return immediately even though `allowWrite` is not
+        // signalled until after this block finishes.
+        DispatchQueue.main.sync {
+            #expect(Thread.isMainThread)
+            connection.finish(.allow)
+            connection.finish(.deny)
+        }
+        writeStarted.wait()
+        #expect(ranOnMain.value == false)
+        // A concurrent finish and descriptor read must not block while `write` is executing.
+        DispatchQueue.main.sync {
+            #expect(connection.descriptor >= 0)
+            connection.finish(.deny)
+        }
+        releasedGate = true
+        allowWrite.signal()
+
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(eof)
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test func finishOnFullSocketReturnsImmediatelyAndDeliversOnceWritable() throws {
+        let held = HeldDeadline()
+        let r = try rig(limits: held.limits { $0.writeTimeout = 5 })
+        defer { cleanUp(r) }
+        let first = try #require(Client(path: r.path))
+        try #require(first.send(line("{\"n\":1}")))
+        try r.seen.wait(lines: 1, from: [first])
+        let firstConnection = r.seen.connection(0)
+        let filled = fillSocketBuffer(firstConnection.descriptor)
+        try #require(filled > 0)
+
+        DispatchQueue.main.sync {
+            firstConnection.finish(.allow)
+            firstConnection.finish(.deny)
+        }
+        r.server.queue.sync {}
+        try #require(held.arms.count == 2)
+        #expect(held.arms[1].delay == 5)
+        #expect(!held.arms[1].cancelled)
+        #expect(!firstConnection.descriptorReleased)
+        #expect(firstConnection.descriptor >= 0)
+
+        // A second connection completes end to end while the first is paused waiting for writability.
+        let second = try #require(Client(path: r.path))
+        try #require(second.send(line("{\"n\":2}")))
+        try r.seen.wait(lines: 2, from: [second])
+        DispatchQueue.main.sync { r.seen.connection(1).finish(.deny) }
+        #expect(second.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
+
+        // Draining the filler frees the kernel buffer and lets the write source deliver the reply.
+        let drainedFiller = try #require(first.readExact(filled))
+        #expect(drainedFiller.count == filled)
+        let (bytes, eof) = first.readToEnd()
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(eof)
+        firstConnection.waitUntilReleased()
+        #expect(firstConnection.descriptorReleased)
+        #expect(firstConnection.descriptor == -1)
+        #expect(held.arms[1].cancelled)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test func finishOnFullSocketTimesOutViaWriteDeadlineWithoutStarvingOtherConnections() throws {
+        let held = HeldDeadline()
+        let r = try rig(limits: held.limits { $0.writeTimeout = 5 })
+        defer { cleanUp(r) }
+        let first = try #require(Client(path: r.path))
+        try #require(first.send(line("{\"n\":1}")))
+        try r.seen.wait(lines: 1, from: [first])
+        let firstConnection = r.seen.connection(0)
+        let filled = fillSocketBuffer(firstConnection.descriptor)
+        try #require(filled > 0)
+
+        DispatchQueue.main.sync { firstConnection.finish(.allow) }
+        r.server.queue.sync {}
+        try #require(held.arms.count == 2)
+        #expect(!firstConnection.descriptorReleased)
+
+        let second = try #require(Client(path: r.path))
+        try #require(second.send(line("{\"n\":2}")))
+        try r.seen.wait(lines: 2, from: [second])
+        DispatchQueue.main.sync { r.seen.connection(1).finish(.deny) }
+        #expect(second.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
+
+        held.fire(1, on: r.server.queue)
+        firstConnection.waitUntilReleased()
+        #expect(firstConnection.descriptorReleased)
+        #expect(firstConnection.descriptor == -1)
+        let (bytes, eof) = first.readToEnd()
+        #expect(bytes == Data(repeating: 0x58, count: filled))
+        #expect(eof)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test func finishOnENOBUFSTimesOutViaWriteDeadlineWithoutStarvingOtherConnections() throws {
+        let heldDeadline = HeldDeadline()
+        let heldRetry = HeldRetry()
+        let stalledFD = Box<Int32>()
+        var limits = heldDeadline.limits { $0.writeTimeout = 5 }
+        heldRetry.install(on: &limits)
+        limits.write = { fd, bytes, count in
+            if stalledFD.value == fd {
+                errno = ENOBUFS
+                return -1
+            }
+            return Darwin.write(fd, bytes, count)
+        }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let first = try #require(Client(path: r.path))
+        try #require(first.send(line("{\"n\":1}")))
+        try r.seen.wait(lines: 1, from: [first])
+        let firstConnection = r.seen.connection(0)
+        stalledFD.set(firstConnection.descriptor)
+
+        DispatchQueue.main.sync { firstConnection.finish(.allow) }
+        r.server.queue.sync {}
+        try #require(heldRetry.arms.count == 1)
+        #expect(heldRetry.arms[0].delayMs == 10)
+        #expect(!heldRetry.arms[0].cancelled)
+        try #require(heldDeadline.arms.count == 2)
+        #expect(!firstConnection.descriptorReleased)
+
+        let second = try #require(Client(path: r.path))
+        try #require(second.send(line("{\"n\":2}")))
+        try r.seen.wait(lines: 2, from: [second])
+        DispatchQueue.main.sync { r.seen.connection(1).finish(.deny) }
+        #expect(second.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
+
+        heldDeadline.fire(1, on: r.server.queue)
+        firstConnection.waitUntilReleased()
+        #expect(heldRetry.arms[0].cancelled)
+        #expect(firstConnection.descriptorReleased)
+        #expect(firstConnection.descriptor == -1)
+        // A retry block already queued when cancelled is a safe no-op.
+        heldRetry.fire(0, on: r.server.queue)
+        let (bytes, eof) = first.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test func eagainThenENOBUFSCancelsWriteSourceUntilRetryFires() throws {
+        let heldDeadline = HeldDeadline()
+        let heldRetry = HeldRetry()
+        let flaky = FlakyWrite(errors: [EAGAIN, ENOBUFS])
+        let retryScheduled = Occurrence()
+        var limits = heldDeadline.limits { $0.writeTimeout = 5 }
+        heldRetry.install(on: &limits)
+        let scheduleRetry = limits.retryWrite
+        limits.retryWrite = { delayMs, queue, fire in
+            let cancel = scheduleRetry(delayMs, queue, fire)
+            retryScheduled.happen()
+            return cancel
+        }
+        limits.write = { flaky($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+
+        DispatchQueue.main.sync { connection.finish(.allow) }
+        // Call 1 returns EAGAIN (arms write source); write source fires call 2 returning ENOBUFS,
+        // cancelling the write source and scheduling a retry without spinning.
+        retryScheduled.wait()
+        r.server.queue.sync {}
+        #expect(heldRetry.arms.count == 1)
+        #expect(heldRetry.arms[0].delayMs == 10)
+        #expect(!heldRetry.arms[0].cancelled)
+        #expect(flaky.calls == 2)
+        #expect(!connection.descriptorReleased)
+
+        heldRetry.fire(0, on: r.server.queue)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(eof)
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        #expect(flaky.calls == 3)
+        #expect(heldDeadline.arms[1].cancelled)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test func stopWhileReplyWriteIsWaitingOnEAGAINCancelsAndReleasesDescriptor() throws {
+        let held = HeldDeadline()
+        let r = try rig(limits: held.limits { $0.writeTimeout = 5 })
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+        let filled = fillSocketBuffer(connection.descriptor)
+        try #require(filled > 0)
+
+        DispatchQueue.main.sync { connection.finish(.allow) }
+        r.server.queue.sync {}
+        try #require(held.arms.count == 2)
+        #expect(!connection.descriptorReleased)
+
+        r.server.stop()
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        #expect(held.arms[1].cancelled)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(repeating: 0x58, count: filled))
+        #expect(eof)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test func peerDisconnectWhileReplyIsDrainingDoesNotFireGone() throws {
+        let held = HeldDeadline()
+        let writeFailed = Occurrence()
+        var limits = held.limits { $0.writeTimeout = 5 }
+        limits.write = { fd, bytes, count in
+            let n = Darwin.write(fd, bytes, count)
+            let code = errno
+            if n < 0 && code != EINTR && code != EAGAIN && code != EWOULDBLOCK && code != ENOBUFS {
+                writeFailed.happen()
+            }
+            errno = code
+            return n
+        }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+        let filled = fillSocketBuffer(connection.descriptor)
+        try #require(filled > 0)
+
+        DispatchQueue.main.sync { connection.finish(.allow) }
+        r.server.queue.sync {}
+        try #require(held.arms.count == 2)
+        #expect(!connection.descriptorReleased)
+
+        client.closeNow()
+        writeFailed.wait()
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        #expect(held.arms[1].cancelled)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test(arguments: [0.0, -1.0])
+    func nonPositiveWriteTimeoutClosesImmediatelyWhenWriteWouldBlock(timeout: TimeInterval) throws {
+        let held = HeldDeadline()
+        let flaky = FlakyWrite(alwaysFailingWith: EAGAIN)
+        var limits = held.limits { $0.writeTimeout = timeout }
+        limits.write = { flaky($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+
+        DispatchQueue.main.sync { connection.finish(.allow) }
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(flaky.calls == 1)
+        #expect(held.arms.count == 1)
+    }
+
+    @Test(arguments: [0.0, -1.0])
+    func nonPositiveWriteTimeoutStillDeliversWhenWriteSucceedsImmediately(timeout: TimeInterval) throws {
+        let held = HeldDeadline()
+        let r = try rig(limits: held.limits { $0.writeTimeout = timeout })
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+
+        DispatchQueue.main.sync { connection.finish(.allow) }
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(eof)
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(held.arms.count == 1)
+    }
+
+    @Test func theDefaultWriteDeadlineClosesAStalledFullSocket() throws {
+        var limits = DecisionServer.Limits()
+        let defaultDeadline = limits.deadline
+        let writeDeadlineFired = Occurrence()
+        let armLock = NSLock()
+        nonisolated(unsafe) var armCount = 0
+        limits.now = { 0 }
+        limits.deadline = { delay, queue, fire in
+            let index = armLock.withLock { () -> Int in
+                defer { armCount += 1 }
+                return armCount
+            }
+            if index == 0 { return {} }
+            return defaultDeadline(delay, queue) {
+                fire()
+                if index == 1 { writeDeadlineFired.happen() }
+            }
+        }
+        limits.writeTimeout = 0.05
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+        let filled = fillSocketBuffer(connection.descriptor)
+        try #require(filled > 0)
+
+        DispatchQueue.main.sync { connection.finish(.allow) }
+        // Wait for the real write deadline timer before reading from `client`, because reading
+        // drains the kernel buffer and would allow the write to succeed.
+        writeDeadlineFired.wait()
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(repeating: 0x58, count: filled))
+        #expect(eof)
+        drainMain()
+        #expect(r.seen.gone == 0)
+    }
+
+    @Test(arguments: [ReplyDecision?.some(.allow), nil])
+    func finishBeforeStartDeliversAndReleasesDescriptor(decision: ReplyDecision?) throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let seen = Seen()
+        let server = DecisionServer(path: path, limits: undated()) { line, connection in
+            seen.record(line, connection, onGone: true)
+        }
+        defer { server.stop() }
+        let caught = Box<DecisionServer.Connection>()
+        server.beforeStart = { connection in
+            caught.set(connection)
+            connection.finish(decision)
+            connection.finish(.deny)
+        }
+        try server.start()
+        let client = try #require(Client(path: path))
+        let (bytes, eof) = client.readToEnd()
+        let expected = decision == .allow ? Data(DecisionWire.allowLine.utf8) : Data()
+        #expect(bytes == expected)
+        #expect(eof)
+        let connection = try #require(caught.value)
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        drainMain()
+        #expect(seen.count == 0)
+        #expect(seen.gone == 0)
+    }
+
+    @Test func finishWithNilAndDuplicateFinishFromMainActorCloseCleanlyWithoutGone() throws {
+        let r = try rig()
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        try #require(client.send(line()))
+        try r.seen.wait(lines: 1, from: [client])
+        let connection = r.seen.connection(0)
+
+        DispatchQueue.main.sync {
+            connection.finish(nil)
+            connection.finish(.allow)
+        }
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        connection.waitUntilReleased()
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        drainMain()
+        #expect(r.seen.gone == 0)
     }
 }
 

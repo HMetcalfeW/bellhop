@@ -63,6 +63,7 @@ final class ApprovalCoordinator {
         let timing: DecisionWire.Timing
         let sessionID: String
         let agentID: String?
+        let transcriptPath: String?
         let cwd: String
         let mode: String
         let tool: String
@@ -410,7 +411,7 @@ final class ApprovalCoordinator {
         guard waiters[facts.rid] == nil, table.request(facts.rid) == nil else { return false }
         waiter.local = LocalRequest(
             id: facts.rid, agent: facts.agent, sessionID: facts.sessionID, agentID: facts.agentID,
-            tool: facts.tool, cwd: parsed.cwd,
+            transcriptPath: parsed.transcriptPath, tool: facts.tool, cwd: parsed.cwd,
             detail: ApprovalDetail.render(tool: parsed.tool, input: parsed.toolInput, cwd: parsed.cwd,
                                           oversize: parsed.oversize),
             offeredAt: clock.uptime)
@@ -835,11 +836,12 @@ final class ApprovalCoordinator {
               let mode = event["permission_mode"] as? String, !mode.isEmpty,
               let tool = event["tool_name"] as? String, !tool.isEmpty else { return nil }
         let agentID = (event["agent_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let transcriptPath = (event["transcript_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let oversize = boolean(event["oversize"]) == true
         let input = event["tool_input"] as? [String: Any]
         guard oversize || input != nil else { return nil }
-        return Parsed(agent: agent, timing: timing, sessionID: sid, agentID: agentID, cwd: cwd, mode: mode, tool: tool,
-                      toolInput: oversize ? nil : input, oversize: oversize)
+        return Parsed(agent: agent, timing: timing, sessionID: sid, agentID: agentID, transcriptPath: transcriptPath,
+                      cwd: cwd, mode: mode, tool: tool, toolInput: oversize ? nil : input, oversize: oversize)
     }
 
     /// It goes into the text the phone signs, one field per line, and a session id is
