@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 /// Antigravity is off unless a test says otherwise, as it is on a Mac that never switched it on.
 private func state(_ claude: HookState, _ codex: HookState, agy: HookState = .notInstalled,
@@ -910,5 +911,177 @@ private let updateFailed = HookState.updateFailed
         #expect(AgentID.claude.rawValue == "claude" && SystemRows.name(.claude) == "Claude Code")
         #expect(AgentID.codex.rawValue == "codex" && SystemRows.name(.codex) == "Codex")
         #expect(AgentID.agy.rawValue == "agy" && SystemRows.name(.agy) == "Antigravity CLI")
+    }
+}
+
+
+// MARK: - Every agent of the roster is listed
+
+/// A descriptor for a later agent, as its author would declare it: Claude's features with `edits` applied.
+private func futureAgent(_ edits: [AgentDescriptor.Feature: AgentDescriptor.Support?] = [:]) -> AgentDescriptor {
+    var support = AgentDescriptor.claude.support
+    for (feature, value) in edits { support[feature] = value }
+    return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                           processModel: .ownProcess, approvalTiming: nil, support: support)
+}
+
+private func stateWith(_ extra: AgentDescriptor, hookWords: Bool = true) -> SystemSettingsState {
+    var state = SystemSettingsState.healthy
+    state.roster = AgentDescriptor.all + [extra]
+    if hookWords { state.hookWords[extra.id] = HookWords(file: "hooks.json", installed: "Installed") }
+    return state
+}
+
+@Suite struct HookRowListingTests {
+    private let agyReason = "Antigravity sends no event while it waits for approval"
+    private let dimmed = { (reason: String) in
+        HookRowModel(status: reason, dot: nil, level: .tertiary, switchOn: false, switchEnabled: false,
+                     offersRepair: false, unavailable: true)
+    }
+
+    @Test func theHookRowsListEveryAgentAndAllThreeAreLive() {
+        let listings = SystemRows.hookListings(.healthy)
+        #expect(listings.map(\.id) == [.claude, .codex, .agy])
+        #expect(listings.allSatisfy { $0.isAvailable })
+        #expect(SystemRows.hookRow(agent: .agy, .healthy).unavailable == false)
+    }
+
+    @Test func allowAndDenyListsClaudeAndCodexLiveAndAntigravityDimmedWithItsReason() {
+        let listings = SystemRows.approvalListings(.healthy)
+        #expect(listings.map(\.id) == [.claude, .codex, .agy], "the old list stopped at Codex")
+        #expect(listings.filter(\.isAvailable).map(\.id) == [.claude, .codex])
+        #expect(listings.last?.unavailable == agyReason)
+        #expect(SystemRows.approvalRow(agent: .agy, .healthy) == dimmed(agyReason))
+        #expect(SystemRows.approvalRow(agent: .claude, .healthy).unavailable == false)
+    }
+
+    @Test func aSavedOnForAnAgentThatCannotBeAnsweredNeverLightsItsRow() {
+        var state = SystemSettingsState.approval(on: [.agy])
+        state.hooks[.agy] = .installed
+        #expect(SystemRows.approvalRow(agent: .agy, state) == dimmed(agyReason))
+        #expect(SystemRows.approvalFooters(state).count == 1, "no line for a switch that cannot be on")
+    }
+
+    @Test func aDimmedRowOffersNothingWhateverTheAgentsStateIs() {
+        var state = SystemSettingsState.approval(on: [.agy], failed: [.agy], untrusted: [.agy])
+        state.running[.agy] = .installing
+        let row = SystemRows.approvalRow(agent: .agy, state)
+        #expect(row == dimmed(agyReason))
+        #expect(!row.switchOn && !row.switchEnabled && !row.offersRepair && !row.offersUpdate && row.dot == nil)
+        #expect(row.level == .tertiary, "a grey, never a state hue")
+    }
+
+    @Test func anAgentThatDeclaresHooksWithNoDriverIsADimmedNotBuiltRow() {
+        let state = stateWith(futureAgent(), hookWords: false)
+        let future = AgentID(rawValue: "future")
+        let listing = SystemRows.hookListings(state).first { $0.id == future }
+        #expect(listing?.unavailable == AgentMenu.notBuilt)
+        let row = SystemRows.hookRow(agent: future, state)
+        #expect(row == dimmed(AgentMenu.notBuilt))
+        #expect(SystemRows.connectionRow(agent: future, state, received: true) == row, "no activity line on a row with no driver")
+        var running = state
+        running.hooks[future] = .installed
+        running.running[future] = .installing
+        #expect(SystemRows.hookRow(agent: future, running) == dimmed(AgentMenu.notBuilt), "even with a command recorded")
+    }
+
+    @Test func anAgentWithoutHookInstallShowsItsRegistryReason() {
+        let state = stateWith(futureAgent([.hookInstall: .unsupported("not offered for Future yet")]))
+        let row = SystemRows.hookRow(agent: AgentID(rawValue: "future"), state)
+        #expect(row == dimmed("Not offered for Future yet"))
+        #expect(SystemRows.hooksSummary(state) == SystemRows.hooksSummary(.healthy), "the summary ignores it")
+    }
+
+    @Test func theSummaryIgnoresADimmedAgentWhateverItsHookStateSays() {
+        var state = stateWith(futureAgent([.hookInstall: nil]))
+        state.hooks[AgentID(rawValue: "future")] = HookState(condition: .failed(.update))
+        #expect(SystemRows.hooksSummary(state) == SystemRows.hooksSummary(.healthy))
+        var undriven = stateWith(futureAgent(), hookWords: false)
+        undriven.hooks[AgentID(rawValue: "future")] = HookState(condition: .failed(.update))
+        #expect(SystemRows.hooksSummary(undriven) == SystemRows.hooksSummary(.healthy))
+        #expect(SystemRows.hooksSummary(stateWith(futureAgent())) != SystemRows.hooksSummary(.healthy),
+                "a live agent with no answer yet does count: it is still being checked")
+    }
+
+    @Test func aLaterAgentThatDeclaresApprovalGetsASwitchThatStartsOff() {
+        let state = stateWith(futureAgent())
+        let future = AgentID(rawValue: "future")
+        #expect(SystemRows.approvalListings(state).last?.isAvailable == true)
+        #expect(!SystemRows.approvalRow(agent: future, state).switchOn, "being listed switches nothing on")
+        #expect(state.localApproval.on.isEmpty)
+    }
+}
+
+// MARK: - General's Usage rows
+
+@Suite struct UsageSettingsRowsTests {
+    /// What General drew before the rows came from the roster: Claude, Codex, then Antigravity once it has something to switch.
+    private func today(_ state: SystemSettingsState) -> [UsageRow] {
+        var rows = [
+            UsageRow(agent: .claude, title: "Show Claude usage", on: state.claudeUsageOn,
+                     enabled: state.claudeUsage != nil && !state.claudeUsageBusy, action: .toggleClaudeUsage, unavailable: nil),
+            UsageRow(agent: .codex, title: "Show Codex usage", on: state.showCodexUsage, enabled: true,
+                     action: .toggleCodexUsage, unavailable: nil),
+        ]
+        if state.showsAgyUsage {
+            rows.append(UsageRow(agent: .agy, title: "Show Antigravity usage", on: state.agyUsageOn,
+                                 enabled: !state.agyUsageBusy, action: .toggleAgyUsage, unavailable: nil))
+        }
+        return rows
+    }
+
+    @Test(arguments: SettingsMenuDemoState.allCases.filter { $0.route == .general })
+    func theRowsAreTodaysForEveryGeneralDemoState(demo: SettingsMenuDemoState) {
+        #expect(SystemRows.usageRows(demo.system) == today(demo.system), "\(demo)")
+        #expect(SystemRows.usageNotes(demo.system).isEmpty, "\(demo)")
+    }
+
+    @Test func busyAndUnknownStatesKeepTheirDimming() {
+        var state = SystemSettingsState.allInstalled
+        state.agyUsage = .installed
+        state.claudeUsage = nil
+        #expect(SystemRows.usageRows(state) == today(state))
+        #expect(SystemRows.usageRows(state).first?.enabled == false, "Claude waits for its first answer")
+        state.claudeUsage = .installed
+        state.claudeUsageBusy = true
+        state.agyUsageBusy = true
+        let rows = SystemRows.usageRows(state)
+        #expect(rows == today(state))
+        #expect(rows.map(\.enabled) == [false, true, false])
+    }
+
+    @Test func antigravityAppearsOnlyOnceThereIsSomethingToSwitch() {
+        #expect(SystemRows.usageRows(.healthy).map(\.agent) == [.claude, .codex])
+        var state = SystemSettingsState.allInstalled
+        state.agyUsage = .absent
+        #expect(SystemRows.usageRows(state).map(\.agent) == [.claude, .codex, .agy])
+    }
+
+    @Test func anAgentWithoutUsageIsADimmedRowWithOneMoreNote() {
+        let future = futureAgent([.usage: .unsupported("not offered for Future yet")])
+        var state = stateWith(future)
+        state.agyUsage = .installed
+        state.hooks[.agy] = .installed
+        let rows = SystemRows.usageRows(state)
+        #expect(rows.map(\.agent) == [.claude, .codex, .agy, future.id])
+        #expect(rows.last == UsageRow(agent: future.id, title: "Show Future usage", on: false, enabled: false,
+                                      action: nil, unavailable: "Not offered for Future yet"))
+        #expect(rows.dropLast().allSatisfy { $0.unavailable == nil && $0.action != nil })
+        #expect(SystemRows.usageNotes(state) == ["Future Agent: Not offered for Future yet"])
+        let plain = SystemRows.usageNotes(.allInstalled)
+        #expect(plain.isEmpty)
+    }
+
+    @Test func anAgentThatDoesNotMentionUsageSaysNotOffered() {
+        let rows = SystemRows.usageRows(stateWith(futureAgent([.usage: nil])))
+        #expect(rows.last?.unavailable == AgentMenu.notOffered && rows.last?.action == nil)
+    }
+
+    @Test func anAgentThatDeclaresUsageButHasNoReaderIsNotBuilt() {
+        let rows = SystemRows.usageRows(stateWith(futureAgent()))
+        #expect(rows.last?.agent.rawValue == "future")
+        #expect(rows.last?.unavailable == AgentMenu.notBuilt)
+        #expect(rows.last?.action == nil && rows.last?.enabled == false && rows.last?.on == false)
+        #expect(SystemRows.usageNotes(stateWith(futureAgent())) == ["Future Agent: \(AgentMenu.notBuilt)"])
     }
 }

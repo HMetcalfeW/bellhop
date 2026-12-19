@@ -141,6 +141,20 @@ struct HookRowModel: Equatable {
     /// Outdated but working: the quiet "Update" button, in the place Repair takes.
     var offersUpdate = false
     var detail: String? = nil
+    /// The agent lacks what the row switches: the row says why, is drawn dimmed and is neither a
+    /// target nor a key stop.
+    var unavailable = false
+}
+
+/// One agent's switch in General's Usage group. `unavailable` is the reason the agent cannot be switched,
+/// and then the row is dimmed and carries no action.
+struct UsageRow: Equatable {
+    var agent: AgentID
+    var title: String
+    var on: Bool
+    var enabled: Bool
+    var action: SettingsAction?
+    var unavailable: String?
 }
 
 /// A paragraph under the Allow and Deny group, and how many lines it takes at the page's width,
@@ -245,12 +259,12 @@ enum SystemRows {
         var state: HookState
     }
 
-    /// First match wins, over the agents that can install hooks and have a driver, in roster order.
+    /// First match wins, over the agents that can install hooks and have a driver, in roster order. An
+    /// agent that is listed dimmed adds nothing.
     /// `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
-        let entries = state.roster.compactMap { descriptor -> HookSummaryEntry? in
-            guard descriptor.support[.hookInstall]?.isAvailable == true, state.hookWords[descriptor.id] != nil else { return nil }
-            return HookSummaryEntry(name: descriptor.name, shortName: descriptor.shortName, state: state.hook(descriptor.id))
+        let entries = hookListings(state).filter(\.isAvailable).map {
+            HookSummaryEntry(name: $0.descriptor.name, shortName: $0.descriptor.shortName, state: state.hook($0.id))
         }
         return hooksSummary(entries)
     }
@@ -292,14 +306,25 @@ enum SystemRows {
 
     static let agentConnectionsTitle = "Agent connections"
 
-    /// The agents that get a row on the Hooks page, in roster order.
-    static func hookAgents(in roster: [AgentDescriptor]) -> [AgentID] {
-        roster.filter { $0.support[.hookInstall]?.isAvailable == true }.map(\.id)
+    /// Every agent of the roster, for the Hooks page's rows: one that cannot install hooks, or that this
+    /// build has no driver for, is listed dimmed with its reason.
+    static func hookListings(_ state: SystemSettingsState) -> [AgentListing] {
+        AgentMenu.listings(.hookInstall, in: state.roster, built: { state.hookWords[$0] != nil })
     }
 
-    /// The agents that get a switch under Allow and Deny in Bellhop, in roster order.
-    static func approvalAgents(in roster: [AgentDescriptor]) -> [AgentID] {
-        roster.filter { $0.support[.localApproval]?.isAvailable == true }.map(\.id)
+    /// Every agent of the roster, for the switches under Allow and Deny in Bellhop.
+    static func approvalListings(_ state: SystemSettingsState) -> [AgentListing] {
+        AgentMenu.listings(.localApproval, in: state.roster)
+    }
+
+    /// The row an agent gets when it lacks the feature: its reason as the status, nothing to press.
+    private static func unavailableRow(_ reason: String) -> HookRowModel {
+        HookRowModel(status: reason, dot: nil, level: .tertiary, switchOn: false, switchEnabled: false,
+                     offersRepair: false, unavailable: true)
+    }
+
+    private static func reason(_ agent: AgentID, in listings: [AgentListing]) -> String? {
+        listings.first { $0.id == agent }?.unavailable
     }
 
     /// An agent's name as the roster gives it; the raw name for one the roster does not list.
@@ -313,6 +338,7 @@ enum SystemRows {
 
     static func connectionRow(agent: AgentID, _ state: SystemSettingsState, received: Bool) -> HookRowModel {
         var row = hookRow(agent: agent, state)
+        if row.unavailable { return row }
         if let activity = hookActivity(agent: agent, state, received: received) {
             if row.level == .secondary {
                 row.detail = activity
@@ -331,6 +357,7 @@ enum SystemRows {
     /// A running command wins over the status it will replace. While an approval change rewrites the
     /// agent's config the row keeps its words and waits: dimmed, with no Repair or Update.
     static func hookRow(agent: AgentID, _ state: SystemSettingsState) -> HookRowModel {
+        if let reason = reason(agent, in: hookListings(state)) { return unavailableRow(reason) }
         if let command = state.command(for: agent) {
             return HookRowModel(status: command.statusText, dot: nil, level: .tertiary,
                                 switchOn: command == .installing, switchEnabled: false, offersRepair: false)
@@ -409,7 +436,8 @@ enum SystemRows {
     /// switches that are on add to it.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
         // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
-        let on = state.localApproval.on.intersection(LocalApprovalSetting.agents)
+        let available = Set(approvalListings(state).filter(\.isAvailable).map(\.id))
+        let on = state.localApproval.on.intersection(available)
             .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
         if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
@@ -426,6 +454,7 @@ enum SystemRows {
 
     /// One agent's row in the group. A running change wins over what it will replace, as on the hook rows.
     static func approvalRow(agent: AgentID, _ state: SystemSettingsState) -> HookRowModel {
+        if let reason = reason(agent, in: approvalListings(state)) { return unavailableRow(reason) }
         let local = state.localApproval
         let agentName = name(agent, in: state.roster)
         let on = local.on.contains(agent)
@@ -468,6 +497,45 @@ enum SystemRows {
         return TurnOffPrompt(question: "Answer \(agentName)’s permission requests in Bellhop?",
                              consequence: "Adds a hook to \(agentName)’s settings. Nothing is ever allowed for you.",
                              confirm: "Turn On")
+    }
+
+    // MARK: General's Usage group
+
+    /// The Usage group's rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
+    /// carry their own switch (Antigravity's only once there is something to switch); an agent without
+    /// usage, or one this build cannot read, is a dimmed row with its reason.
+    static func usageRows(_ state: SystemSettingsState) -> [UsageRow] {
+        let listings = AgentMenu.listings(.usage, in: state.roster, built: { UsageSource(rawValue: $0.rawValue) != nil })
+        return listings.compactMap { listing -> UsageRow? in
+            let agent = listing.id
+            let title = "Show \(listing.descriptor.shortName) usage"
+            if let reason = listing.unavailable {
+                return UsageRow(agent: agent, title: title, on: false, enabled: false, action: nil, unavailable: reason)
+            }
+            switch UsageSource(rawValue: agent.rawValue) {
+            case .claude:
+                return UsageRow(agent: agent, title: title, on: state.claudeUsageOn,
+                                enabled: state.claudeUsage != nil && !state.claudeUsageBusy,
+                                action: .toggleClaudeUsage, unavailable: nil)
+            case .codex:
+                return UsageRow(agent: agent, title: title, on: state.showCodexUsage, enabled: true,
+                                action: .toggleCodexUsage, unavailable: nil)
+            case .agy:
+                guard state.showsAgyUsage else { return nil }
+                return UsageRow(agent: agent, title: title, on: state.agyUsageOn, enabled: !state.agyUsageBusy,
+                                action: .toggleAgyUsage, unavailable: nil)
+            case nil:
+                return UsageRow(agent: agent, title: title, on: false, enabled: false, action: nil,
+                                unavailable: AgentMenu.notBuilt)
+            }
+        }
+    }
+
+    /// The line under the Usage group for each dimmed row: the agent's name and why.
+    static func usageNotes(_ state: SystemSettingsState) -> [String] {
+        usageRows(state).compactMap { row in
+            row.unavailable.map { "\(name(row.agent, in: state.roster)): \($0)" }
+        }
     }
 
     // MARK: About and General

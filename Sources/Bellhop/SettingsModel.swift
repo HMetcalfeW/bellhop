@@ -226,6 +226,8 @@ final class SettingsModel {
     let agents: AgentsSettingsModel
     /// A snapshot cannot scroll: how far down the Agents list is drawn. Only `demo` sets it; a live list ignores it.
     private(set) var agentsScroll = AgentsSnapshotScroll()
+    /// A snapshot cannot scroll: the Hooks list is drawn from its end. Only `demo` sets it.
+    private(set) var listAtEnd = false
     let smart: SmartSettingsModel
     let appearance: IslandAppearance
     private var lightDraft: AppearancePreferences.Light?
@@ -304,13 +306,17 @@ final class SettingsModel {
         system.roster = roster
     }
 
-    /// What the Antigravity row adds to General: the row, and the room for what sits under the group, which
-    /// is a two-line footnote, one error line, or two error lines when both agents were refused.
+    /// What the Usage group adds to General: Antigravity's row when it shows, the room for what sits under
+    /// the group (a two-line footnote, one error line, or two error lines when both agents were refused),
+    /// and a row and a note line for each dimmed agent.
     private var usageGroupExtraHeight: CGFloat {
-        guard system.showsAgyUsage else { return 0 }
+        let rows = SystemRows.usageRows(systemState)
+        let dimmed = CGFloat(rows.filter { $0.unavailable != nil }.count)
+        let notes = dimmed * (SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        guard rows.contains(where: { $0.agent == .agy && $0.unavailable == nil }) else { return notes }
         let errors = [system.claudeUsageError, system.shownAgyUsageError].compactMap { $0 }.count
         let under: CGFloat = errors == 0 ? SettingsLayout.usageFootnoteLine : errors == 2 ? SettingsLayout.loginError : 0
-        return SettingsLayout.agyUsageRow + under
+        return SettingsLayout.agyUsageRow + under + notes
     }
 
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
@@ -319,8 +325,11 @@ final class SettingsModel {
         if route == .hooks {
             let question = confirmingApprovalOn != nil ? SettingsLayout.approvalQuestion
                 : confirmingHookOff != nil ? SettingsLayout.hookQuestion : 0
-            return SettingsLayout.hooks(question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines),
-                                        roster: system.roster)
+            let content = SettingsLayout.hooks(
+                question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines),
+                hookRows: SystemRows.hookListings(systemState).count,
+                approvalRows: SystemRows.approvalListings(systemState).count)
+            return min(content, SettingsLayout.full)
         }
         return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
@@ -981,23 +990,25 @@ extension SettingsModel {
             guard route == .hooks, confirmingHookOff == agent else { return }
             confirmingHookOff = nil
             let row = SystemRows.hookRow(agent: agent, systemState)
-            guard row.switchOn, row.switchEnabled else { return }
+            guard !row.unavailable, row.switchOn, row.switchEnabled else { return }
             startHook(agent, .removing)
         case .cancelHookOff: confirmingHookOff = nil
         case .toggleApproval(let agent): toggleApproval(agent)
         case .confirmApprovalOn(let agent):
-            guard route == .hooks, confirmingApprovalOn == agent, approvalRow(agent).switchEnabled else { return }
+            let row = approvalRow(agent)
+            guard route == .hooks, !row.unavailable, confirmingApprovalOn == agent, row.switchEnabled else { return }
             confirmingApprovalOn = nil
             startApproval(agent, on: true)
         case .cancelApprovalOn: confirmingApprovalOn = nil
         case .repairApproval(let agent):
-            guard route == .hooks, approvalRow(agent).offersRepair else { return }
+            let row = approvalRow(agent)
+            guard route == .hooks, !row.unavailable, row.offersRepair else { return }
             confirmingApprovalOn = nil
             startApproval(agent, on: true)
         case .repairHook(let agent):
             // The same install runs for Repair and for Update; both are this action.
             let row = SystemRows.hookRow(agent: agent, systemState)
-            guard route == .hooks, row.offersRepair || row.offersUpdate else { return }
+            guard route == .hooks, !row.unavailable, row.offersRepair || row.offersUpdate else { return }
             confirmingHookOff = nil
             confirmingApprovalOn = nil
             startHook(agent, .installing)
@@ -1117,7 +1128,7 @@ extension SettingsModel {
     /// a switch that is asking closes the question. A switch that is dimmed is not a target.
     private func toggleHook(_ agent: AgentID) {
         let row = SystemRows.hookRow(agent: agent, systemState)
-        guard route == .hooks, row.switchEnabled else { return }
+        guard route == .hooks, !row.unavailable, row.switchEnabled else { return }
         confirmingApprovalOn = nil
         if row.switchOn {
             confirmingHookOff = confirmingHookOff == agent ? nil : agent
@@ -1133,7 +1144,7 @@ extension SettingsModel {
     /// switch that is dimmed (hooks off, or a change running) is not a target.
     private func toggleApproval(_ agent: AgentID) {
         let row = approvalRow(agent)
-        guard route == .hooks, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
+        guard route == .hooks, !row.unavailable, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
         confirmingHookOff = nil
         if row.switchOn {
             confirmingApprovalOn = nil
@@ -1218,8 +1229,10 @@ extension SettingsModel {
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
             }
         case .hooks:
-            SystemRows.hookAgents(in: system.roster).filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
-                + SystemRows.approvalAgents(in: system.roster).filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
+            SystemRows.hookListings(systemState).filter(\.isAvailable).map(\.id)
+                .filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
+                + SystemRows.approvalListings(systemState).filter(\.isAvailable).map(\.id)
+                .filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
@@ -1331,6 +1344,14 @@ extension SettingsModel {
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
         if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
+    }
+
+    /// What the Hooks list scrolls into view: the open question's confirm button, so a question that opens
+    /// below the fold shows, and otherwise the row a key moved to.
+    var hooksReveal: SettingsAction? {
+        if let agent = confirmingHookOff { return .confirmHookOff(agent) }
+        if let agent = confirmingApprovalOn { return .confirmApprovalOn(agent) }
+        return reveal
     }
 
     /// The pointer moved: the keyboard highlight is gone.
@@ -1980,6 +2001,7 @@ extension SettingsModel {
                      phone: PhoneSettingsModel = PhoneSettingsModel(),
                      agents: AgentsSettingsModel = AgentsSettingsModel(),
                      agentsScroll: AgentsSnapshotScroll = AgentsSnapshotScroll(),
+                     listAtEnd: Bool = false,
                      smart: SmartSettingsModel = SmartSettingsModel(),
                      appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
@@ -2001,6 +2023,7 @@ extension SettingsModel {
             liveHookAgents: liveHookAgents, effect: { _ in })
         model.isShown = true
         model.agentsScroll = agentsScroll
+        model.listAtEnd = listAtEnd
         model.route = route
         model.tab = tab
         let slot = model.currentSlot

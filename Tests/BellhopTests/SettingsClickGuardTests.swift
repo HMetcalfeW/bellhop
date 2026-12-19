@@ -1352,6 +1352,60 @@ import Testing
         #expect(confirm.maxY <= toggle.minY, "the question sits above the second row")
         #expect(toggle.maxY <= r.c.ui.notch.height + r.model.pageHeight, "the group ends inside the island")
     }
+
+    // MARK: A dimmed row and a row out of view
+
+    private func targets(_ r: ApprovalSwitchRig, _ matches: (SettingsAction) -> Bool) -> [TargetFrame] {
+        r.c.ui.targets.filter { if case .settings(let a) = $0.target { matches(a) } else { false } }
+    }
+
+    @Test func theDimmedAgentHasNoTargetAndEachLiveSwitchHasExactlyOne() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil && r.rig.rect(.toggleHook(.codex)) != nil }
+        func count(_ action: SettingsAction) -> Int { targets(r) { $0 == action }.count }
+        #expect(count(.toggleApproval(.claude)) == 1 && count(.toggleApproval(.codex)) == 1)
+        #expect(count(.toggleHook(.claude)) == 1 && count(.toggleHook(.codex)) == 1)
+        #expect(targets(r) { if case .toggleApproval = $0 { true } else { false } }.count == 2, "none for Antigravity")
+        #expect(targets(r) { if case .repairApproval = $0 { true } else { false } }.isEmpty)
+        #expect(targets(r) { if case .confirmApprovalOn = $0 { true } else { false } }.isEmpty)
+        #expect(!r.model.keyRows.contains(.toggleApproval(.agy)))
+        r.c.perform(.settings(.toggleApproval(.agy)))
+        r.c.perform(.settings(.confirmApprovalOn(.agy)))
+        r.c.perform(.settings(.repairApproval(.agy)))
+        #expect(r.model.confirmingApprovalOn == nil && r.fake.calls.isEmpty && !r.saved(.agy), "no click does anything")
+    }
+
+    @Test func aHooksSwitchOutsideTheListRegionIsNotHit() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil && r.c.ui.listRegion?.height == r.model.pageHeight }
+        let region = try #require(r.c.ui.listRegion)
+        #expect(region.height == r.model.pageHeight, "the list is the whole page")
+        let hook = try #require(r.rig.rect(.toggleHook(.claude)))
+        let approval = try #require(r.rig.rect(.toggleApproval(.codex)))
+        let centre = { (rect: CGRect) in CGPoint(x: rect.midX, y: rect.midY) }
+        #expect(region.contains(centre(hook)) && region.contains(centre(approval)), "at rest everything is in view")
+        #expect(r.c.hit(centre(approval)) == .settings(.toggleApproval(.codex)))
+        // The list scrolled so that the Allow and Deny rows are below its bottom edge.
+        r.c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width, height: approval.minY - region.minY - 1)
+        #expect(r.c.hit(centre(approval)) == nil, "a row scrolled out of view is not a target")
+        #expect(r.c.hit(centre(hook)) == .settings(.toggleHook(.claude)), "a row still in view is")
+        let click = ClickInput(shown: .expanded, target: r.c.hit(centre(approval)), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .none)
+    }
+
+    @Test func aQuestionThatOpensIsTheListsRevealSoItScrollsIntoView() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil }
+        r.c.perform(.settings(.toggleApproval(.codex)))
+        #expect(r.model.hooksReveal == .confirmApprovalOn(.codex))
+        try await r.rig.settle { r.rig.rect(.confirmApprovalOn(.codex)) != nil }
+        let confirm = try #require(r.rig.rect(.confirmApprovalOn(.codex)))
+        let region = try #require(r.c.ui.listRegion)
+        #expect(region.contains(CGPoint(x: confirm.midX, y: confirm.midY)), "the confirm button is a target in view")
+    }
 }
 
 // MARK: - The phone's side of the entry, through the controller

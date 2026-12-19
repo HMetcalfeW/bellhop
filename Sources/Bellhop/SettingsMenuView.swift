@@ -108,9 +108,11 @@ extension EnvironmentValues {
     }
 }
 
-/// One switch per agent, then the Allow and Deny group under them. Only the switch and "Repair" are
-/// targets: the row itself is not, so a stray click cannot edit `~/.claude/settings.json`. Turning a
-/// hook off asks first, in a line under its row, and so does turning Allow and Deny on.
+/// One switch per agent, then the Allow and Deny group under them, in a list that scrolls when the
+/// page is taller than the island. Only the switch and "Repair" are targets: the row itself is not, so
+/// a stray click cannot edit `~/.claude/settings.json`. Turning a hook off asks first, in a line under
+/// its row, and so does turning Allow and Deny on. An agent that lacks the feature is listed dimmed with
+/// its reason and is not a target.
 struct SettingsHooksPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -124,20 +126,25 @@ struct SettingsHooksPage: View {
     /// The group's lines top to bottom: each agent's row, and under the asking one its question
     /// and the 8 pt that closes it.
     private var items: [Item] {
-        SystemRows.hookAgents(in: model.systemState.roster).flatMap { agent -> [Item] in
-            model.confirmingHookOff == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
+        SystemRows.hookListings(model.systemState).flatMap { listing -> [Item] in
+            let agent = listing.id
+            return model.confirmingHookOff == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
         }
     }
 
     var body: some View {
         let lines = items
-        MenuPage {
+        SettingsScrollList(keyRows: { model.keyRows }, reveal: model.hooksReveal, snapshotAtEnd: model.listAtEnd) {
             VStack(spacing: 0) {
-                ForEach(Array(lines.enumerated()), id: \.element) { index, item in
-                    line(item, place: RowPlace(index, of: lines.count))
+                VStack(spacing: 0) {
+                    ForEach(Array(lines.enumerated()), id: \.element) { index, item in
+                        line(item, place: RowPlace(index, of: lines.count))
+                    }
                 }
+                ApprovalGroup(model: model, ui: ui)
             }
-            ApprovalGroup(model: model, ui: ui)
+            .padding(.top, SettingsMetrics.pageInset)
+            .padding(.horizontal, SettingsGrid.inset)
         }
         .animation(reduceMotion ? nil : Motion.rowHover, value: model.confirmingHookOff)
         .animation(reduceMotion ? nil : Motion.rowHover, value: model.confirmingApprovalOn)
@@ -175,10 +182,10 @@ private struct HookRowView: View {
                                              received: model.liveHookAgents().contains(agent))
         // The pointer never lights a Hooks row; only the keyboard's highlight does.
         let hot = model.keyFocus == .toggleHook(agent)
-        SettingsRow(height: 48, place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.tileEdge) {
-            icon
+        let row = SettingsRow(height: 48, place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.tileEdge) {
+            icon.opacity(state.unavailable ? 0.4 : 1)
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Text(name).font(.system(size: 13)).foregroundStyle(state.unavailable ? Theme.text3 : Theme.text1).lineLimit(1)
                 status(state, hot: hot)
                 if let detail = state.detail {
                     Text(detail).font(.system(size: 10)).foregroundStyle(Theme.text3).lineLimit(1)
@@ -188,6 +195,13 @@ private struct HookRowView: View {
             Spacer(minLength: 12)
             if state.offersRepair || state.offersUpdate { repair(update: state.offersUpdate) }
             hookSwitch(state)
+        }
+        if state.unavailable {
+            row.accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(name) hooks")
+                .accessibilityValue(SettingsUnavailable.spoken(state.status))
+        } else {
+            row
         }
     }
 
@@ -230,7 +244,7 @@ private struct HookRowView: View {
                 .joined(separator: ", "))
             .accessibilityAddTraits(.isToggle)
         Group {
-            if state.switchEnabled { drawn.settingsTarget(.toggleHook(agent)) } else { drawn }
+            if state.switchEnabled && !state.unavailable { drawn.settingsTarget(.toggleHook(agent)) } else { drawn }
         }
         .padding(.trailing, -6)
     }
@@ -287,9 +301,9 @@ private struct HookQuestionView: View {
 
 // MARK: - Allow and Deny in Bellhop
 
-/// The second group on the Hooks page: one switch for each agent that can answer in the island. It
-/// reuses the hook rows' states, its confirm line and its click guard; a switch whose agent has
-/// no hooks is dimmed and is not a target.
+/// The second group on the Hooks page: one switch for each agent, those that can answer in the island
+/// live and the rest dimmed with their reason. It reuses the hook rows' states, its confirm line and its
+/// click guard; a switch whose agent has no hooks is dimmed and is not a target.
 private struct ApprovalGroup: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -299,8 +313,9 @@ private struct ApprovalGroup: View {
     }
 
     private var items: [Item] {
-        SystemRows.approvalAgents(in: model.systemState.roster).flatMap { agent -> [Item] in
-            model.confirmingApprovalOn == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
+        SystemRows.approvalListings(model.systemState).flatMap { listing -> [Item] in
+            let agent = listing.id
+            return model.confirmingApprovalOn == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
         }
     }
 
@@ -348,10 +363,10 @@ private struct ApprovalSwitchRow: View {
     var body: some View {
         let state = SystemRows.approvalRow(agent: agent, model.systemState)
         let hot = model.keyFocus == .toggleApproval(agent)
-        SettingsRow(height: SettingsLayout.hookRowHeight, place: place, hot: hot,
-                    ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
+        let row = SettingsRow(height: SettingsLayout.hookRowHeight, place: place, hot: hot,
+                              ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Text(name).font(.system(size: 13)).foregroundStyle(state.unavailable ? Theme.text3 : Theme.text1).lineLimit(1)
                 HStack(spacing: 6) {
                     if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
                     Text(state.status)
@@ -369,6 +384,13 @@ private struct ApprovalSwitchRow: View {
             }
             approvalSwitch(state)
         }
+        if state.unavailable {
+            row.accessibilityElement(children: .ignore)
+                .accessibilityLabel("Allow and Deny in Bellhop for \(name)")
+                .accessibilityValue(SettingsUnavailable.spoken(state.status))
+        } else {
+            row
+        }
     }
 
     /// The switch in a 44 x 32 target, as on the hook rows. A dimmed switch is not a target.
@@ -381,7 +403,7 @@ private struct ApprovalSwitchRow: View {
             .accessibilityValue("\(state.switchOn ? "on" : "off"), \(state.status)")
             .accessibilityAddTraits(.isToggle)
         Group {
-            if state.switchEnabled { drawn.settingsTarget(.toggleApproval(agent)) } else { drawn }
+            if state.switchEnabled && !state.unavailable { drawn.settingsTarget(.toggleApproval(agent)) } else { drawn }
         }
         .padding(.trailing, -6)
     }
@@ -419,17 +441,14 @@ struct SettingsGeneralPage: View {
 
     /// Which agents' limits the island shows, in the strip's order. Claude's and Antigravity's switches are
     /// their installed status lines, so each waits while its file is being read or written. A refusal
-    /// replaces the footnote, in the same line.
+    /// replaces the footnote, in the same line. An agent without usage is a dimmed row, and a line under
+    /// the group says why.
     private func usageGroup(_ state: SystemSettingsState) -> some View {
-        let agyRow = state.showsAgyUsage
+        let rows = SystemRows.usageRows(state)
+        let agyRow = rows.contains { $0.agent == .agy && $0.unavailable == nil }
         return VStack(spacing: 0) {
-            switchRow("Show Claude usage", on: state.claudeUsageOn, action: .toggleClaudeUsage, place: .first,
-                      enabled: state.claudeUsage != nil && !state.claudeUsageBusy)
-            switchRow("Show Codex usage", on: state.showCodexUsage, action: .toggleCodexUsage,
-                      place: agyRow ? .middle : .last)
-            if agyRow {
-                switchRow("Show Antigravity usage", on: state.agyUsageOn, action: .toggleAgyUsage, place: .last,
-                          enabled: !state.agyUsageBusy)
+            ForEach(Array(rows.enumerated()), id: \.element.agent) { index, row in
+                usageRow(row, place: RowPlace(index, of: rows.count))
             }
             if state.claudeUsageError != nil || state.shownAgyUsageError != nil {
                 if let error = state.claudeUsageError { errorLine(error) }
@@ -437,6 +456,24 @@ struct SettingsGeneralPage: View {
             } else {
                 SettingsGroupFooter(text: agyRow ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote)
             }
+            ForEach(SystemRows.usageNotes(state), id: \.self) { note in
+                Text(note)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text3)
+                    .lineLimit(1)
+                    .padding(.horizontal, SettingsGrid.pad)
+                    .padding(.top, SettingsLayout.footerGap)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func usageRow(_ row: UsageRow, place: RowPlace) -> some View {
+        if let reason = row.unavailable {
+            SettingsSwitchRow(title: row.title, on: false, place: place, unavailable: reason)
+        } else if let action = row.action {
+            switchRow(row.title, on: row.on, action: action, place: place, enabled: row.enabled)
         }
     }
 

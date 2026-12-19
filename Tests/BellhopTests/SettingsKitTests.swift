@@ -202,3 +202,49 @@ private func whiteContrast(on hex: String) -> Double {
         #expect(px.darkest(in: CGRect(x: ear + 100, y: 100, width: 40, height: 40)) < 40)
     }
 }
+
+
+// MARK: - The scrolling list and the dimmed switch row
+
+@MainActor @Suite struct SettingsKitScrollListTests {
+    init() { _ = TestEnv.support }
+
+    private static let red = Color(red: 1, green: 0, blue: 0)
+    private static let green = Color(red: 0, green: 1, blue: 0)
+    private static let blue = Color(red: 0, green: 0, blue: 1)
+
+    /// Three 100 pt blocks (red, green, blue) in a 200 pt page: 316 pt with the 16 pt foot, so 116 do not fit.
+    private func render(atEnd: Bool, blocks: [Color]? = nil) throws -> Shot {
+        let blocks = blocks ?? [Self.red, Self.green, Self.blue]
+        let list = SettingsScrollList(keyRows: { [1, 2] }, reveal: Int?.none, snapshotAtEnd: atEnd) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, color in color.frame(height: 100) }
+        }
+        let renderer = ImageRenderer(content: list.frame(width: 100, height: 200).environment(\.bellhopSnapshot, true))
+        renderer.scale = 1
+        return Shot(try #require(renderer.cgImage, "the list did not render"))
+    }
+
+    @Test func aSnapshotDrawsTheTopOfALongList() throws {
+        let px = try render(atEnd: false)
+        #expect(px.isColour(50, 50, "FF0000"), "the first block at the top: \(px.at(50, 50))")
+        #expect(px.isColour(50, 150, "00FF00"), "then the second: \(px.at(50, 150))")
+    }
+
+    @Test func aSnapshotAtTheEndDrawsTheLastBlockAboveTheFoot() throws {
+        let px = try render(atEnd: true)
+        #expect(px.isColour(50, 150, "0000FF"), "the last block ends 16 pt above the bottom: \(px.at(50, 150))")
+        #expect(!px.isColour(50, 195, "0000FF"), "the foot is empty")
+        #expect(px.isColour(50, 50, "00FF00"), "the one before it above: \(px.at(50, 50))")
+    }
+
+    @Test func aShortListFillsFromTheTopWhicheverEndIsAsked() throws {
+        let short = try render(atEnd: false, blocks: [Self.red])
+        #expect(short.isColour(50, 50, "FF0000") && !short.isColour(50, 150, "FF0000"))
+    }
+
+    @Test func anUnavailableSwitchRowKeepsItsHeightAndSpeaksItsReason() {
+        func height(_ view: some View) -> CGFloat { NSHostingView(rootView: view.frame(width: 540)).fittingSize.height }
+        #expect(height(SettingsSwitchRow(title: "Show Future usage", on: false, unavailable: "Not offered")) == 32)
+        #expect(SettingsUnavailable.spoken("Not offered") == "Unavailable. Not offered")
+    }
+}

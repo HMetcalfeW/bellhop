@@ -4,6 +4,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // The settings menu: its model (pages, Hooks, General, About, the keyboard), the controller that
 // runs what it asks for, and the pages as drawn. Everything is faked: no hook binary runs, no login
@@ -168,8 +169,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         for route in [SettingsRoute.phone, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
         }
-        #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2]),
+        #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 3, approvalRows: 3),
                 "Hooks holds the Allow and Deny group under its rows")
+        #expect(SettingsLayout.height(for: .hooks) == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
         #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General holds the Usage group too")
     }
 
@@ -219,9 +221,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             #expect(SystemRows.hooksSummary(a) == SystemRows.hooksSummary(b))
             #expect(SystemRows.rootRows(a) == SystemRows.rootRows(b))
             #expect(SystemRows.approvalFooters(a) == SystemRows.approvalFooters(b))
-            #expect(SystemRows.hookAgents(in: a.roster) == [.claude, .codex, .agy])
-            #expect(SystemRows.approvalAgents(in: a.roster) == [.claude, .codex])
-            for agent in SystemRows.hookAgents(in: a.roster) {
+            #expect(SystemRows.hookListings(a).map(\.id) == [.claude, .codex, .agy])
+            #expect(SystemRows.hookListings(a).allSatisfy { $0.isAvailable })
+            #expect(SystemRows.approvalListings(a).map(\.id) == [.claude, .codex, .agy])
+            #expect(SystemRows.approvalListings(a).filter(\.isAvailable).map(\.id) == [.claude, .codex])
+            for agent in SystemRows.hookListings(a).map(\.id) {
                 #expect(SystemRows.hookRow(agent: agent, a) == SystemRows.hookRow(agent: agent, b))
                 #expect(SystemRows.connectionRow(agent: agent, a, received: true) == SystemRows.connectionRow(agent: agent, b, received: true))
                 #expect(SystemRows.approvalRow(agent: agent, a) == SystemRows.approvalRow(agent: agent, b))
@@ -600,19 +604,146 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.pageHeight == off + SettingsLayout.hookQuestion)
         model.perform(.cancelHookOff)
         model.updateSystem { $0.localApproval.on = [.claude, .codex] }
-        #expect(model.pageHeight == SettingsLayout.hooks(question: 0, footerLines: [2, 1, 2]))
+        #expect(model.pageHeight == SettingsLayout.hooks(question: 0, footerLines: [2, 1, 2], hookRows: 3, approvalRows: 3))
         #expect(model.pageHeight > off && model.pageHeight <= SettingsLayout.full)
     }
 
-    @Test func everyApprovalActionIsAClickTargetNotAListRowAndOnlyTheSwitchIsAKeyRow() {
+    @Test func everyApprovalActionIsAListedClickTargetAndOnlyTheSwitchIsAKeyRow() {
         for action in [SettingsAction.toggleApproval(.claude), .confirmApprovalOn(.claude), .cancelApprovalOn,
                        .repairApproval(.codex)] {
-            #expect(!action.inList, "\(action)")
+            #expect(action.inList, "scrolled out of view it cannot be clicked: \(action)")
         }
         #expect(SettingsAction.toggleApproval(.claude).isRow)
         for action in [SettingsAction.confirmApprovalOn(.claude), .cancelApprovalOn, .repairApproval(.codex)] {
             #expect(!action.isRow, "\(action)")
         }
+    }
+}
+
+// MARK: - The Hooks list: every agent, scrolling, and what a dimmed row refuses
+
+@Suite struct SettingsHooksListTests {
+    private static let future = AgentID(rawValue: "future")
+
+    /// A later agent that declares hooks and Allow and Deny, with no hook driver in this build.
+    private static var futureDescriptor: AgentDescriptor {
+        AgentDescriptor(id: future, name: "Future Agent", shortName: "Future", processModel: .ownProcess,
+                        approvalTiming: nil, support: AgentDescriptor.claude.support)
+    }
+
+    private func hooksPage(_ state: SystemSettingsState = .healthy,
+                           roster: [AgentDescriptor] = AgentDescriptor.all) -> (SettingsModel, EffectLog) {
+        let log = EffectLog()
+        let model = opened(log, state, roster: roster)
+        model.perform(.openPage(.hooks))
+        return (model, log)
+    }
+
+    @Test func theKeyRowsAreTheLiveSwitchesAndLeaveOutTheDimmedOne() {
+        let (model, _) = hooksPage()
+        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
+                                  .toggleApproval(.claude), .toggleApproval(.codex)])
+        #expect(!model.keyRows.contains(.toggleApproval(.agy)))
+    }
+
+    @Test(arguments: [SettingsAction.toggleApproval(.agy), .confirmApprovalOn(.agy), .repairApproval(.agy)])
+    func aDimmedApprovalRowDoesNothingEvenWithItsHooksInstalled(action: SettingsAction) {
+        var state = SystemSettingsState.allInstalled
+        state.localApproval.on = [.agy]
+        state.localApproval.untrusted = [.agy]
+        let (model, log) = hooksPage(state)
+        let before = log.list
+        model.perform(action)
+        #expect(log.list == before, "no effect: \(log.list)")
+        #expect(model.confirmingApprovalOn == nil && model.confirmingHookOff == nil, "no question")
+        #expect(model.systemState.localApproval.on == [.agy], "nothing saved or cleared")
+        #expect(model.systemState.localApproval.running.isEmpty)
+    }
+
+    @Test func anAgentWithNoHookDriverIsNeitherAKeyRowNorSwitchable() {
+        let roster = AgentDescriptor.all + [Self.futureDescriptor]
+        var state = SystemSettingsState.healthy
+        state.hooks[Self.future] = .installed
+        let (model, log) = hooksPage(state, roster: roster)
+        let before = log.list
+        for action in [SettingsAction.toggleHook(Self.future), .confirmHookOff(Self.future), .repairHook(Self.future),
+                       .toggleApproval(Self.future), .confirmApprovalOn(Self.future), .repairApproval(Self.future)] {
+            model.perform(action)
+        }
+        #expect(log.list == before)
+        #expect(model.confirmingHookOff == nil && model.confirmingApprovalOn == nil)
+        #expect(!model.keyRows.contains(.toggleHook(Self.future)))
+        #expect(SystemRows.hookRow(agent: Self.future, model.systemState).status == AgentMenu.notBuilt)
+        #expect(model.keyRows.contains(.toggleApproval(Self.future)) == false, "its hooks are not on in a way that matters")
+    }
+
+    @Test func theTopRowsKeepTheirHeightsWhateverFollowsThem() {
+        #expect(SettingsLayout.hookRowHeight == 48)
+        let (model, _) = hooksPage()
+        #expect(model.pageHeight == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
+        #expect(SettingsLayout.height(for: .hooks) == 380)
+    }
+
+    @Test func aFourthAgentGrowsTheContentByTwoRowsAndAFifthOutgrowsThePanel() {
+        let roster = AgentDescriptor.all + [Self.futureDescriptor]
+        let (model, _) = hooksPage(.healthy, roster: roster)
+        #expect(model.pageHeight == 380 + 2 * SettingsLayout.hookRowHeight, "a row in each group")
+        #expect(SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 4, approvalRows: 4) == 476)
+        #expect(SettingsLayout.height(for: .hooks, roster: roster) == 476)
+        let five = roster + [Self.futureDescriptor]
+        #expect(SettingsLayout.height(for: .hooks, roster: five) == SettingsLayout.full, "the page never outgrows the panel")
+    }
+
+    @Test func theTwoOverflowStatesAreClampedToThePanel() {
+        func content(question: CGFloat) -> CGFloat {
+            SettingsLayout.hooks(question: question, footerLines: [2, 1, 2], hookRows: 3, approvalRows: 3)
+        }
+        #expect(content(question: SettingsLayout.approvalQuestion) == 505)
+        #expect(content(question: SettingsLayout.hookQuestion) == 493)
+
+        let (codexOn, _) = hooksPage()
+        codexOn.updateSystem { $0.localApproval.on = [.codex] }
+        codexOn.perform(.toggleApproval(.claude))
+        #expect(codexOn.confirmingApprovalOn == .claude)
+        #expect(codexOn.pageHeight == SettingsLayout.full, "505 of content, 488 of page")
+
+        let (bothOn, _) = hooksPage()
+        bothOn.updateSystem { $0.localApproval.on = [.claude, .codex] }
+        bothOn.perform(.toggleHook(.claude))
+        #expect(bothOn.confirmingHookOff == .claude)
+        #expect(bothOn.pageHeight == SettingsLayout.full, "493 of content, 488 of page")
+    }
+
+    @Test func aQuestionThatOpensIsTheListsRevealAndAKeysRowIsOtherwise() {
+        let (model, _) = hooksPage()
+        #expect(model.hooksReveal == nil)
+        model.highlight(.toggleApproval(.codex))
+        #expect(model.hooksReveal == .toggleApproval(.codex), "the row a key moved to")
+        model.perform(.toggleApproval(.claude))
+        #expect(model.hooksReveal == .confirmApprovalOn(.claude), "the open question's confirm button")
+        model.perform(.cancelApprovalOn)
+        #expect(model.hooksReveal == .toggleApproval(.codex))
+        model.perform(.toggleHook(.claude))
+        #expect(model.hooksReveal == .confirmHookOff(.claude))
+    }
+
+    @Test(arguments: [SettingsAction.toggleHook(.claude), .repairHook(.codex), .confirmHookOff(.claude), .cancelHookOff,
+                      .toggleApproval(.claude), .confirmApprovalOn(.claude), .cancelApprovalOn, .repairApproval(.codex)])
+    func everyHooksControlIsAListRowSoOneScrolledOutOfViewCannotBeClicked(action: SettingsAction) {
+        #expect(action.inList)
+        #expect(IslandTarget.settings(action).inList)
+    }
+
+    @Test func theOtherMenuControlsAreNotListRows() {
+        for action in [SettingsAction.toggleLogin, .toggleCodexUsage, .toggleAgyUsage, .quit, .updatePrimary, .back] {
+            #expect(!action.inList, "\(action)")
+        }
+    }
+
+    @Test func aSnapshotCannotScrollSoOnlyTheDemoDrawsTheEnd() {
+        #expect(!SettingsModel.demo(route: .hooks).listAtEnd)
+        #expect(SettingsModel.demo(route: .hooks, listAtEnd: true).listAtEnd)
+        #expect(!hooksPage().0.listAtEnd)
     }
 }
 

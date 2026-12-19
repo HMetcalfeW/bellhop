@@ -390,11 +390,15 @@ func fakeLocalApproval() -> LocalApprovalControls {
     }
 
     @Test func theHooksPageGrowsForEachFooterAndEachQuestionAndFitsTheTallestPage() {
-        let off = SettingsLayout.hooks(question: 0, footerLines: [2])
+        func hooks(question: CGFloat, footerLines: [Int]) -> CGFloat {
+            SettingsLayout.hooks(question: question, footerLines: footerLines, hookRows: 3, approvalRows: 3)
+        }
+        let off = hooks(question: 0, footerLines: [2])
         #expect(SettingsLayout.height(for: .hooks) == off)
-        #expect(SettingsLayout.hooks(question: 0, footerLines: [2, 1]) > off)
-        #expect(SettingsLayout.hooks(question: SettingsLayout.approvalQuestion, footerLines: [2]) > off)
-        let tallest = SettingsLayout.hooks(question: SettingsLayout.approvalQuestion, footerLines: [2, 1, 2])
-        #expect(tallest <= SettingsLayout.full, "the panel is made as tall as the tallest page")
+        #expect(hooks(question: 0, footerLines: [2, 1]) > off)
+        #expect(hooks(question: SettingsLayout.approvalQuestion, footerLines: [2]) > off)
+        let tallest = hooks(question: SettingsLayout.approvalQuestion, footerLines: [2, 1, 2])
+        #expect(tallest > SettingsLayout.full, "the content outgrows the panel, which is made as tall as the tallest page")
+        #expect(SettingsLayout.height(for: .hooks) <= SettingsLayout.full)
     }
 }

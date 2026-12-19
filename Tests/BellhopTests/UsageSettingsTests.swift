@@ -1,7 +1,10 @@
+import AppKit
 import BellhopSupport
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // Usage display lives in Settings → General: "Show Claude usage" installs or removes Claude Code's
 // status line, "Show Codex usage" is a display preference, and the island's strip draws only the
@@ -693,6 +696,39 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine)
         model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(model.pageHeight == SettingsLayout.general)
+    }
+
+    /// A later agent that declares no usage, so General lists it dimmed.
+    private static var withoutUsage: AgentDescriptor {
+        var support = AgentDescriptor.claude.support
+        support[.usage] = .unsupported("not offered for Future yet")
+        return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                               processModel: .ownProcess, approvalTiming: nil, support: support)
+    }
+
+    @Test func aDimmedAgentAddsItsRowAndOneNoteLineToGeneralAndNothingElseMoves() {
+        let model = general(Log(), agy: .absent, agyHooks: .notInstalled)
+        let keys = model.keyRows
+        #expect(model.pageHeight == SettingsLayout.general)
+        model.updateSystem { $0.roster = AgentDescriptor.all + [Self.withoutUsage] }
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        #expect(model.keyRows == keys, "a dimmed row is no key stop")
+        model.updateSystem { $0.hooks[.agy] = .installed }
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine
+                + SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        model.updateSystem { $0.loginError = "refused" }
+        #expect(model.pageHeight <= SettingsLayout.height, "room for the login line too")
+        model.perform(.back)
+        #expect(model.pageHeight == SettingsLayout.root, "only General grows")
+    }
+
+    @MainActor @Test func theGeneralPageStaysInsideItsHeightWithADimmedRow() {
+        let model = general(Log(), claude: .installed, agy: .installed, agyHooks: .installed)
+        model.updateSystem { $0.roster = AgentDescriptor.all + [Self.withoutUsage] }
+        let page = SettingsGeneralPage(model: model, ui: IslandUI()).environment(\.bellhopSnapshot, true)
+        let content = NSHostingView(rootView: page.frame(width: Metrics.expandedWidth)).fittingSize.height
+        #expect(content <= model.pageHeight, "\(content) of \(model.pageHeight)")
+        #expect(content > SettingsLayout.general, "the extra rows are drawn")
     }
 
     @Test func theFootnoteKeepsItsWordsWhileTheRowIsHiddenAndNamesAntigravityWhenItShows() {
