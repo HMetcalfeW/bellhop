@@ -428,6 +428,15 @@ final class SessionStore {
         return codexWorkerRollouts[id]?[path]
     }
 
+    /// The Codex worker the request's own thread names, when the store holds it as one of this session's
+    /// workers: by the `agent_id` the hook sent, else by the rollout its events were read from.
+    private func classifiedCodexWorker(of sessionID: String, agentID: String?, transcriptPath: String?) -> String? {
+        let worker = agentID ?? transcriptPath.flatMap { codexWorkerRollouts[sessionID]?[$0]?.id }
+        guard let worker, codexSubagents.knows(worker),
+              codexSubagents.root(for: worker, among: codexRoots) == sessionID else { return nil }
+        return worker
+    }
+
     /// The event comes from a rollout already read as this session's main thread.
     private func isCodexMainThread(_ event: [String: Any], of id: String) -> Bool {
         guard AgentSession.agentID(event) == nil, let path = CodexRollout.transcriptPath(in: event) else { return false }
@@ -806,6 +815,14 @@ final class SessionStore {
     /// its `permission_prompt` notification raises the row again. A change of phase is reported so the
     /// phone and peek follow it; leaving attention for working is no moment that sounds or peeks.
     func permissionAnswered(sessionID: String, agentID: String?, transcriptPath: String?, tool: String) {
+        guard sessions[sessionID] != nil else { return }
+        if let worker = classifiedCodexWorker(of: sessionID, agentID: agentID, transcriptPath: transcriptPath) {
+            // The worker's request lives in its own entry and reaches the row only through the sync,
+            // so a worker that is known never falls back to the row's own requests.
+            guard codexSubagents.dropAnsweredPermission(worker, tool: tool, at: clock()) else { return }
+            syncCodexSubagents(at: clock(), notifying: sessionID)
+            return
+        }
         guard var s = sessions[sessionID] else { return }
         let old = s.phase
         guard s.dropAnsweredPermission(from: agentID, transcriptPath: transcriptPath, tool: tool, at: clock())

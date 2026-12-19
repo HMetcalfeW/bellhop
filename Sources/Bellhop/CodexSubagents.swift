@@ -192,6 +192,17 @@ struct CodexSubagents {
                       after: .distantPast)
     }
 
+    /// A permission the worker's own thread raised was answered in Bellhop: drops its oldest one for
+    /// `tool` (see `AgentSession.dropAnsweredPermission`). Only this worker's entry is looked at.
+    mutating func dropAnsweredPermission(_ id: String, tool: String, at time: Date) -> Bool {
+        guard var entry = entries[id],
+              entry.attention.dropAnsweredPermission(from: nil, transcriptPath: nil, tool: tool, at: time)
+        else { return false }
+        entry.transferredApprovals.formIntersection(entry.attention.workerApprovalKeys)
+        entries[id] = entry
+        return true
+    }
+
     mutating func endWorkerApprovals(_ id: String, through cutoff: Date) {
         guard var entry = entries[id] else { return }
         entry.attention.endWorkerApprovals(through: cutoff)
