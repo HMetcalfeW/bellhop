@@ -454,7 +454,12 @@ for workflow in "$MACOS" "$LINT"; do
   ' "$workflow")"
   check "${workflow##*/} keeps the required job name '$job_name'" \
     grep -qxF "    name: $job_name" <<<"$job_keys"
-  check_not "'$job_name' has no job conditions, dependencies, matrix or permission overrides" \
+  # The one exception is the docs-only path: 'Swift and hook tests' alone may carry `needs: changes`
+  # and a single-line `if:`, whose behaviour the table further down pins.
+  if [ "$workflow" = "$MACOS" ]; then
+    job_keys="$(grep -vxE '    needs: changes|    if: \$\{\{ .* \}\}' <<<"$job_keys")"
+  fi
+  check_not "'$job_name' has no job conditions, dependencies, matrix or permission overrides beyond the documented ones" \
     grep -Eq '^    (if|needs|strategy|continue-on-error|permissions):' <<<"$job_keys"
 done
 
@@ -478,17 +483,186 @@ check "triggers include push and the nightly schedule" \
   bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
 check "first step prints swift and Xcode versions" bash -c "
-  step_first=\$(awk '/^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
-  checkout=\$(grep -n 'actions/checkout@' '$MACOS' | head -1 | cut -d: -f1)
-  swiftv=\$(grep -n 'swift --version' '$MACOS' | head -1 | cut -d: -f1)
-  xcodev=\$(grep -n 'xcodebuild -version' '$MACOS' | head -1 | cut -d: -f1)
+  step_first=\$(awk '/^  test:/ { t = 1 } t && /^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
+  checkout=\$(awk '/^  test:/ { t = 1 } t && /actions\/checkout@/ { print NR; exit }' '$MACOS')
+  swiftv=\$(awk '/^  test:/ { t = 1 } t && /swift --version/ { print NR; exit }' '$MACOS')
+  xcodev=\$(awk '/^  test:/ { t = 1 } t && /xcodebuild -version/ { print NR; exit }' '$MACOS')
   [ -n \"\$swiftv\" ] && [ -n \"\$xcodev\" ] && [ \"\$swiftv\" -lt \"\$checkout\" ] && [ \"\$xcodev\" -lt \"\$checkout\" ] && [ \"\$swiftv\" -gt \"\$step_first\" ]"
 check "checkout still does not persist credentials" grep -qx '          persist-credentials: false' "$MACOS"
+
+# The docs-only fast path. The suite job is skipped, never removed, so the required check name still
+# reports; it must also run whenever the decision job did not succeed.
+check "the suite job needs the 'changes' job" grep -qx '    needs: changes' "$MACOS"
+# The evaluator knows only the names the real expression uses, and rejects any other function (for
+# example success()) instead of guessing its meaning. A rewrite that uses another status function
+# must extend the evaluator and the table together.
+# Evaluate the suite job's real `if:` against a table. The expression is translated to Python with a
+# fixed set of names, so any name or function it does not know fails the run instead of passing.
+if_line="$(sed -n 's/^    if: \${{ \(.*\) }}$/\1/p' "$MACOS")"
+check "the suite job has one 'if:' expression" test -n "$if_line"
+# cond_runs RESULT CODE EVENT CANCELLED: prints 1 when the suite job would run.
+cond_runs() {
+  python3 -I -c '
+import re, sys
+expr, result, code, event, cancelled = sys.argv[1:6]
+py = expr.replace("&&", " and ").replace("||", " or ")
+py = py.replace("!cancelled()", "(not cancelled)")
+py = re.sub(r"!(?!=)", " not ", py)
+py = py.replace("github.event_name", "event").replace("needs.changes.result", "result").replace("needs.changes.outputs.code", "code")
+left = re.sub(r"\x27[^\x27]*\x27|\b(and|or|not|result|code|event|cancelled)\b|!=|==|[()\s]", "", py)
+if left:
+    sys.exit("unknown token " + left + " in: " + py)
+print(1 if eval(py, {"__builtins__": {}}, {"result": result, "code": code, "event": event, "cancelled": cancelled == "1"}) else 0)
+' "$if_line" "$1" "$2" "$3" "$4"
+}
+# result code event cancelled expected description
+while IFS='|' read -r r c e x want desc; do
+  got="$(cond_runs "$r" "$c" "$e" "$x" 2>&1)" || got="error: $got"
+  if [ "$got" = "$want" ]; then ok "suite job condition: $desc"; else bad "suite job condition: $desc (wanted $want, got: $got)"; fi
+done <<'TABLE'
+success|true|pull_request|0|1|a PR with code=true runs
+success|false|pull_request|0|0|a docs-only PR skips
+success||pull_request|0|1|a PR whose 'changes' gave an empty output runs
+failure||pull_request|0|1|a PR whose 'changes' failed runs
+failure|false|pull_request|0|1|a PR whose 'changes' failed runs even if a stale output says code=false
+cancelled||pull_request|0|1|a PR whose 'changes' was cancelled runs
+skipped||pull_request|0|1|a PR whose 'changes' was skipped runs
+success|false|push|0|1|a push with code=false still runs
+success|true|push|0|1|a push with code=true runs
+failure||push|0|1|a push whose 'changes' failed runs
+success|false|schedule|0|1|the nightly run with code=false still runs
+success|true|pull_request|1|0|a cancelled workflow does not start the suite
+TABLE
+check_not "the trigger has no paths filter (a filtered-out required check stays pending)" \
+  grep -Eq '^ +(paths|paths-ignore):' "$MACOS"
+check "'changes' runs on Linux, not a macOS runner" bash -c "awk '/^  changes:/ { c = 1 } c && /runs-on:/ { print; exit }' '$MACOS' | grep -qx '    runs-on: ubuntu-latest'"
+check "there is no merge_group trigger (the merge queue is not available)" bash -c "! grep -q 'merge_group' '$MACOS'"
+
+# Run the real 'Decide' step as GitHub runs it, in throwaway repos.
+extract_run "$MACOS" "Decide" > "$TMP/decide.sh"
+check "the 'Decide' step has a script" test -s "$TMP/decide.sh"
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+# decide_in DIR EVENT: leaves the step's exit code in decide_rc and its output file in decide_out.
+decide_in() {
+  decide_rc=0
+  : > "$TMP/decide.out"
+  (cd "$1" && EVENT_NAME="$2" GITHUB_OUTPUT="$TMP/decide.out" bash --noprofile --norc -eo pipefail "$TMP/decide.sh") >/dev/null 2>&1 || decide_rc=$?
+  decide_out="$(cat "$TMP/decide.out")"
+}
+pr="$TMP/decide-repo"
+git init -q -b main "$pr"
+mkdir -p "$pr/scripts" "$pr/Sources" "$pr/docs"
+cp "$ROOT/scripts/ci-changes.sh" "$pr/scripts/ci-changes.sh"
+echo a > "$pr/Sources/a.swift"; echo d > "$pr/docs/TODO.md"; echo r > "$pr/README.md"
+git -C "$pr" add -A
+git -C "$pr" commit -q -m base
+# make_merge FILE: a PR branch that edits FILE, merged into main with a merge commit, as the
+# pull_request checkout is.
+make_merge() {
+  git -C "$pr" checkout -q -B main "$base_sha"
+  git -C "$pr" checkout -q -B pr
+  mkdir -p "$(dirname "$pr/$1")"
+  if [ -n "${lie_script:-}" ]; then
+    printf '#!/usr/bin/env bash\necho code=false\n' > "$pr/$1"
+  else
+    echo change >> "$pr/$1"
+  fi
+  git -C "$pr" add -A
+  git -C "$pr" commit -q -m pr
+  git -C "$pr" checkout -q main
+  git -C "$pr" commit -q --allow-empty -m "main moved"
+  git -C "$pr" merge -q --no-ff -m merge pr
+}
+base_sha="$(git -C "$pr" rev-parse HEAD)"
+make_merge docs/TODO.md
+decide_in "$pr" pull_request
+check "Decide: a docs-only PR merge commit gives code=false" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=false' ]"
+make_merge README.md
+decide_in "$pr" pull_request
+check "Decide: a README PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+make_merge Sources/a.swift
+decide_in "$pr" pull_request
+check "Decide: a code PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+# The PR's own copy of the script decides, so a PR that rewrites it to print code=false must still run
+# the suite, as must a PR that changes anything under .github/.
+for guarded in scripts/ci-changes.sh scripts/test-ci-changes.sh; do
+  lie_script=1 make_merge "$guarded"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that replaces $guarded with a script printing code=false gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
+for guarded in .github/CODEOWNERS .github/pull_request_template.md .github/ISSUE_TEMPLATE/bug_report.yml .github/workflows/macos-tests.yml; do
+  make_merge "$guarded"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that changes $guarded gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
+# Each clause of the guard on its own: the base's script is a stub that always prints code=false and
+# the PR changes only the one guarded file, so only the guard can say code=true.
+for guarded in .github/CODEOWNERS scripts/test-ci-changes.sh; do
+  stub="$TMP/decide-stub"
+  rm -rf "$stub"
+  cp -R "$pr" "$stub"
+  git -C "$stub" checkout -q -B main "$base_sha"
+  printf '#!/usr/bin/env bash\necho code=false\n' > "$stub/scripts/ci-changes.sh"
+  git -C "$stub" commit -q -am "stub script"
+  git -C "$stub" checkout -q -B pr
+  mkdir -p "$(dirname "$stub/$guarded")"; echo change >> "$stub/$guarded"
+  git -C "$stub" add -A
+  git -C "$stub" commit -q -m pr
+  git -C "$stub" checkout -q main
+  git -C "$stub" commit -q --allow-empty -m "main moved"
+  git -C "$stub" merge -q --no-ff -m merge pr
+  decide_in "$stub" pull_request
+  check "Decide: a PR that changes only $guarded gives code=true even when the script prints code=false" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
+for ev in push schedule; do
+  make_merge docs/TODO.md
+  decide_in "$pr" "$ev"
+  check "Decide: a docs-only change on a $ev event still gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
+git -C "$pr" checkout -q -B main "$base_sha"
+echo more >> "$pr/docs/TODO.md"; git -C "$pr" commit -q -am "plain commit"
+decide_in "$pr" pull_request
+check "Decide: a checkout that is not a merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+nogit="$TMP/decide-nogit"
+mkdir -p "$nogit"
+decide_in "$nogit" pull_request
+check "Decide: no git checkout gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+broken="$TMP/decide-broken"
+make_merge docs/TODO.md
+cp -R "$pr" "$broken"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$broken/scripts/ci-changes.sh"
+decide_in "$broken" pull_request
+check "Decide: a failing ci-changes.sh fails the step with no output, so the suite job runs" bash -c "[ '$decide_rc' != 0 ] && [ -z '$decide_out' ]"
+
 
 for mac_step in "Run tests" "Release build has no warnings"; do
   check_not "'$mac_step' cannot skip or ignore failures" \
     grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$MACOS" "$mac_step")"
 done
+
+# The SwiftPM download cache. Only that directory is cached: .build is never restored, a key that
+# changes with the toolchain and the pinned dependencies is the only way an entry is found, and both
+# swift invocations read and write the same directory.
+cache_block="$(step_block "$MACOS" "Cache SwiftPM downloads")"
+check "the SwiftPM cache step exists" test -n "$cache_block"
+check "the cache action is pinned by a full commit SHA" \
+  grep -Eq '^        uses: actions/cache@[0-9a-f]{40}( |$)' <<<"$cache_block"
+cache_path="$(sed -n 's/^          path: //p' <<<"$cache_block")"
+check "the cache path is one line under the runner temp directory" \
+  test "$cache_path" = '${{ runner.temp }}/swiftpm-cache'
+check_not "the cache path is never .build" grep -Fq '.build' <<<"$cache_path"
+check_not "the cache has no restore-keys fallback to an older entry" grep -Eq '^ +restore-keys:' <<<"$cache_block"
+cache_key="$(sed -n 's/^          key: //p' <<<"$cache_block")"
+check "the cache key has the toolchain id" grep -Fq '${{ steps.toolchain.outputs.id }}' <<<"$cache_key"
+check "the cache key hashes Package.swift and Package.resolved" \
+  grep -Fq "hashFiles('Package.swift', 'Package.resolved')" <<<"$cache_key"
+check "the toolchain step that feeds the key writes the id output" \
+  grep -Fq 'echo "id=$(' <<<"$(step_block "$MACOS" "Toolchain versions")"
+check "'Run tests' passes the same directory as --cache-path" \
+  grep -Fqx '          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache' <<<"$(step_block "$MACOS" "Run tests")"
+check "the release build passes --cache-path with the same directory" \
+  grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' has its 25 minute limit" grep -qx '        timeout-minutes: 25' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
