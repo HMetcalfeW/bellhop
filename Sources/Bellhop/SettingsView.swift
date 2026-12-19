@@ -732,9 +732,28 @@ struct SettingsPickerPage: View {
     let slot: SoundSlot
 
     var body: some View {
+        Group {
+            if let deletion = model.clipDeletion {
+                ClipDeletionView(ui: ui, model: model, deletion: deletion)
+            } else {
+                picker
+            }
+        }
+        .padding(.top, SettingsMetrics.pageInset)
+        .padding(.horizontal, SettingsGrid.inset)
+    }
+
+    private var picker: some View {
         VStack(spacing: 0) {
             if model.showsSegments { PickerTabsRow(model: model, ui: ui, slot: slot) }
             FilterFieldRow(model: model, ui: ui).padding(.top, model.showsSegments ? SettingsMetrics.sectionGap : 0)
+            if model.tab == .files, model.canResetSavedClip(in: slot) {
+                let reset = SettingsAction.resetSlot(slot)
+                ChoiceRow(ui: ui, title: "Reset this alert to default", selected: false, action: reset) {
+                    EmptyView()
+                }
+                .padding(.top, SettingsMetrics.sectionGap)
+            }
             PickerList(model: model, ui: ui, slot: slot)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .clipped()
@@ -747,8 +766,82 @@ struct SettingsPickerPage: View {
             SettingsStatusLine(model: model)
                 .padding(.bottom, SettingsMetrics.pageFoot)
         }
-        .padding(.top, SettingsMetrics.pageInset)
-        .padding(.horizontal, SettingsGrid.inset)
+    }
+}
+
+private struct ClipDeletionView: View {
+    let ui: IslandUI
+    let model: SettingsModel
+    let deletion: SavedClipDeletion
+
+    private var assignments: [String] { deletion.assignments.map(SettingsRows.clipAssignment) }
+
+    var body: some View {
+        let cancel = SettingsAction.cancelClipDeletion
+        let confirm = SettingsAction.confirmClipDeletion(deletion.clip.id)
+        let retry = model.clipDeletionFailure?.isRetry == true
+        VStack(alignment: .leading, spacing: 16) {
+            ViewThatFits(in: .vertical) {
+                details.fixedSize(horizontal: false, vertical: true)
+                ScrollView { details }
+            }
+            if let failure = model.clipDeletionFailure {
+                Text(failure.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.text1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                SettingsSmallPrimaryButton(label: "Cancel", hot: ui.isHot(cancel) || model.keyFocus == cancel)
+                    .settingsTarget(cancel)
+                    .modifier(MovesVoiceOverHere())
+                SettingsGroupButton(label: retry ? "Retry Delete" : "Delete Clip", hot: ui.isHot(confirm))
+                    .overlay {
+                        if model.keyFocus == confirm {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Theme.text2, lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .accessibilityLabel(retry
+                        ? "Retry deleting Bellhop’s copy of \(deletion.clip.name)"
+                        : "Delete Bellhop’s copy of \(deletion.clip.name)")
+                    .accessibilityHint(assignments.isEmpty
+                        ? "No alerts use this clip."
+                        : "Returns these alerts to their defaults. \(assignments.joined(separator: ", "))")
+                    .settingsTarget(confirm)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.fillRaised))
+        .padding(.bottom, SettingsMetrics.pageFoot)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Delete saved clip?")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+                .accessibilityAddTraits(.isHeader)
+            Text(deletion.clip.name)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.text1)
+            Text("This deletes Bellhop’s saved copy and keeps the original source.")
+                .foregroundStyle(Theme.text2)
+            if deletion.assignments.isEmpty {
+                Text("No alerts use this clip.").foregroundStyle(Theme.text2)
+            } else {
+                Text("These alerts will return to their defaults.").foregroundStyle(Theme.text2)
+                ForEach(deletion.assignments, id: \.self) { slot in
+                    Text(SettingsRows.clipAssignment(slot))
+                        .foregroundStyle(Theme.text1)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -980,6 +1073,7 @@ private struct SavedClipRow: View {
     let slot: SoundSlot
     let meta: ClipMeta
     let place: RowPlace
+    @Environment(\.islandPerform) private var perform
 
     private var store: String? { meta.origin.kind == .preview ? meta.origin.store : nil }
 
@@ -1006,6 +1100,9 @@ private struct SavedClipRow: View {
             .accessibilityLabel("\(meta.name), \(SettingsRows.sourceDetail(meta.origin))")
             .accessibilityAddTraits(selected ? .isSelected : [])
             .settingsTarget(.choose(choice))
+            .accessibilityAction(named: Text("Delete saved clip…")) {
+                perform?(.settings(.deleteClip(meta.id)))
+            }
             if hot { links(live: true).padding(.trailing, 4) }
         }
     }
@@ -1016,8 +1113,13 @@ private struct SavedClipRow: View {
                 let label = LinkLabel(text: "Listen on Apple Music", hot: live && ui.isHot(.openStore(store)))
                 if live { label.settingsTarget(.openStore(store)) } else { label }
             }
-            let delete = LinkLabel(text: "Delete", hot: live && ui.isHot(.deleteClip(meta.id)))
-            if live { delete.settingsTarget(.deleteClip(meta.id)) } else { delete }
+            let delete = LinkLabel(text: "Delete Clip…", hot: live && ui.isHot(.deleteClip(meta.id)))
+            if live {
+                delete.accessibilityLabel("Delete saved clip \(meta.name)")
+                    .settingsTarget(.deleteClip(meta.id))
+            } else {
+                delete
+            }
         }
     }
 }

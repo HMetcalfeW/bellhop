@@ -309,26 +309,29 @@ struct SmartSettingsCopyTests {
     @Test func theOffRowNeverChanges() {
         for provider in SmartProvider.allCases {
             let off = rows(state(provider, key: true, command: .chosen(fileName: "x")))[.off]
-            #expect(off?.detail == SmartLine("Titles come from the agent or your first prompt"))
-            #expect(off?.button == nil)
+            #expect(off?.disclosure == "Uses the agent’s title or your first prompt.")
+            #expect(off?.setup == nil)
         }
     }
 
     @Test func theClaudeAPIRowForEveryKeyState() {
         let claude: (SmartSettingsState) -> SmartProviderRow? = { rows($0)[.claudeAPI] }
         #expect(claude(state(.off))?.detail == SmartLine("No API key"))
-        #expect(claude(state(.off))?.button == "Paste Key")
+        #expect(claude(state(.off))?.setup?.label == "Paste Key")
+        #expect(claude(state(.off))?.activation == nil)
         #expect(claude(state(.claudeAPI))?.detail == SmartLine("Needs an API key", .warning))
-        #expect(claude(state(.claudeAPI))?.button == "Paste Key")
+        #expect(claude(state(.claudeAPI))?.setup?.label == "Paste Key")
         #expect(claude(state(.claudeAPI, key: true))?.detail == SmartLine("Key ends in 3kQA"))
-        #expect(claude(state(.claudeAPI, key: true))?.button == "Remove")
-        #expect(claude(state(.off, key: true))?.detail == SmartLine("Key ends in 3kQA"))
+        #expect(claude(state(.claudeAPI, key: true))?.setup?.label == "Remove Key")
+        #expect(claude(state(.off, key: true))?.detail == SmartLine("Key saved · ends in 3kQA"))
+        #expect(claude(state(.off, key: true))?.activation?.action == .select(.claudeAPI))
         #expect(claude(state(.claudeAPI, key: true, problem: .keyRejected))?.detail == SmartLine("Key rejected", .error))
         #expect(claude(state(.claudeAPI, key: true, problem: .modelNotFound))?.detail == SmartLine("Key ends in 3kQA"))
         var pasted = state(.claudeAPI)
         pasted.clipboardHadNoKey = true
         #expect(claude(pasted)?.detail == SmartLine("No key on the clipboard", .warning))
-        #expect(claude(pasted)?.button == "Paste Key")
+        #expect(claude(pasted)?.setup?.label == "Paste Key")
+        pasted.clipboardHadNoKey = false
         pasted.keyStatus = .stored(hint: "3kQA")
         #expect(claude(pasted)?.detail == SmartLine("Key ends in 3kQA"))
     }
@@ -336,36 +339,45 @@ struct SmartSettingsCopyTests {
     @Test func theCommandRowForEveryCommandState() {
         let command: (SmartSettingsState) -> SmartProviderRow? = { rows($0)[.command] }
         #expect(command(state(.off))?.detail == SmartLine("None chosen"))
-        #expect(command(state(.off))?.button == "Choose…")
+        #expect(command(state(.off))?.setup?.label == "Choose…")
+        #expect(command(state(.off))?.activation == nil)
         #expect(command(state(.command))?.detail == SmartLine("Needs a command", .warning))
-        #expect(command(state(.command))?.button == "Choose…")
+        #expect(command(state(.command))?.setup?.label == "Choose…")
         #expect(command(state(.command, command: .chosen(fileName: "classify.sh")))?.detail == SmartLine("classify.sh"))
-        #expect(command(state(.command, command: .chosen(fileName: "classify.sh")))?.button == "Change…")
+        #expect(command(state(.command, command: .chosen(fileName: "classify.sh")))?.setup?.label == "Change…")
         #expect(command(state(.command, command: .notFound(fileName: "x")))?.detail == SmartLine("Not found", .error))
-        #expect(command(state(.command, command: .notFound(fileName: "x")))?.button == "Change…")
+        #expect(command(state(.command, command: .notFound(fileName: "x")))?.setup?.label == "Change…")
         #expect(command(state(.off, command: .notExecutable(fileName: "x")))?.detail == SmartLine("Not executable", .error))
+    }
+
+    @Test func aPausedCommandShowsWhichProgramWillResumeWhileAReplacementIsSaved() {
+        var value = state(.command, command: .chosen(fileName: "title-writer"), today: SmartSettingsState.dailyCap)
+        value.pendingCommandStatus = .chosen(fileName: "new-writer")
+        #expect(SmartCopy.activeSource(value) == "Paused · Daily limit reached · title-writer")
+        #expect(rows(value)[.command]?.detail == SmartLine("Saved: new-writer"))
+        value.problem = .notResponding
+        #expect(SmartCopy.activeSource(value) == "Paused · Not responding · title-writer")
     }
 
     @Test func theModelRowIsAPickerForClaudeAndAFieldForACommand() {
         #expect(SmartCopy.modelRow(state(.claudeAPI, key: true)) ==
-                SmartModelFieldRow(label: "Model", kind: .picker(value: "Haiku 5.5"), dimmed: false, problem: nil))
-        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, model: "claude-next-6")).kind == .picker(value: "claude-next-6"))
-        #expect(SmartCopy.modelRow(state(.off)).dimmed)
-        #expect(SmartCopy.modelRow(state(.off)).kind == .picker(value: "Haiku 5.5"))
+                SmartModelFieldRow(label: "Model", kind: .picker(value: "Haiku 5.5"), problem: nil))
+        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, model: "claude-next-6"))?.kind == .picker(value: "claude-next-6"))
+        #expect(SmartCopy.modelRow(state(.off)) == nil)
+        #expect(SmartCopy.modelRow(state(.claudeAPI)) == nil)
         var command = state(.command, command: .chosen(fileName: "x"))
         command.commandModel = "llama3.2"
         #expect(SmartCopy.modelRow(command) ==
-                SmartModelFieldRow(label: "Model", kind: .field(placeholder: "Optional", text: "llama3.2"), dimmed: false, problem: nil))
+                SmartModelFieldRow(label: "Model", kind: .field(placeholder: "Optional", text: "llama3.2"), problem: nil))
         command.provider = .off
-        #expect(SmartCopy.modelRow(command).dimmed)
-        #expect(SmartCopy.modelRow(command).kind == .picker(value: "Haiku 5.5"))
+        #expect(SmartCopy.modelRow(command) == nil)
     }
 
     @Test func aModelTheAPIRefusedShowsOnTheModelRowOnlyForClaude() {
-        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, problem: .modelNotFound)).problem == SmartLine("Model not found", .error))
-        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, problem: .modelRejected)).problem == SmartLine("Model can't take this request", .error))
-        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, problem: .keyRejected)).problem == nil)
-        #expect(SmartCopy.modelRow(state(.command, command: .chosen(fileName: "x"), problem: .modelNotFound)).problem == nil)
+        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, problem: .modelNotFound))?.problem == SmartLine("Model not found", .error))
+        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, problem: .modelRejected))?.problem == SmartLine("Model can't take this request", .error))
+        #expect(SmartCopy.modelRow(state(.claudeAPI, key: true, problem: .keyRejected))?.problem == nil)
+        #expect(SmartCopy.modelRow(state(.command, command: .chosen(fileName: "x"), problem: .modelNotFound))?.problem == nil)
     }
 
     @Test func theTestRowForEveryProviderAndTestState() {
@@ -467,31 +479,30 @@ struct SmartSettingsCopyTests {
     }
 
     @Test func whatGetsSentListsTheLastMessageAndWhatNeverLeaves() {
-        #expect(SmartCopy.sent.map(\.title) == ["Your first prompt, to name a Codex session", "Your latest prompt, to rename one",
-                                                "The agent's last message when it stops"])
-        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300", "up to 1,200, code removed · not On-Device"])
-        #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, plans, and code blocks in the agent's messages",
-                                                     "Text that looks like a secret", "Protected paths (.env, .ssh, keys)"])
+        #expect(SmartCopy.sent.map(\.title) == ["First Codex prompt", "Latest Codex prompt", "Current Smart Title", "Agent’s last message"])
+        #expect(SmartCopy.sent.map(\.detail) == ["Up to 600 characters for a title.", "Up to 300 characters to update a title.",
+                                                "Up to 60 characters with Claude API or Custom Command.",
+                                                "1,200 characters max for Claude API or Custom Command turn lines."])
+        #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, plans and code blocks in agent messages",
+                                                     "Text that looks like a secret", "Protected paths"])
         #expect(SmartCopy.neverSent[0].detail.isEmpty)
-        #expect(SmartCopy.neverSent[1].detail == "the request is skipped")
-        #expect(SmartCopy.neverSent[2].detail == "replaced with [path]")
-        #expect(SmartCopy.sentFooter.contains("api.anthropic.com"))
+        #expect(SmartCopy.neverSent[1].detail == "Bellhop skips the request.")
+        #expect(SmartCopy.neverSent[2].detail == "Bellhop replaces them with [path].")
     }
 
     @Test func whatGetsSentSaysThatCodeInPromptsAndInlineCodeCanBeSent() {
-        #expect(SmartCopy.sentFooter.hasPrefix("Code in your prompts, and inline code in the agent's messages, can be sent."))
-        #expect(SmartCopy.sentFooter.contains("Custom Command: given to the program you chose, on this Mac."))
-        // Questions are shown word for word, so no copy offers to sum them up.
-        #expect(!SmartCopy.providerFooter.contains("question"))
+        #expect(SmartCopy.sentFooter.contains(
+            "Bellhop may send code from your prompts and inline code from agent replies."
+        ))
+        #expect(SmartCopy.sentFooter.contains("Model lists use your key without session text."))
         #expect(!SmartCopy.sent.contains { $0.title.contains("question") })
-        #expect(SmartCopy.providerFooter.contains("Claude API and Custom Command also write a line when an agent stops."))
     }
 
     @Test func noStringOnAnyPageCanHoldTheKeyOrMoreThanItsHint() {
         let key = fakeKey()
         var value = state(.claudeAPI, key: true)
         value.keyStatus = .stored(hint: SmartKey.hint(key))
-        let lines = SmartCopy.providerRows(value).map(\.detail.text) + [SmartCopy.rootValue(value).text]
+        let lines = SmartCopy.providerRows(value).compactMap { $0.detail?.text } + [SmartCopy.rootValue(value).text]
         #expect(!lines.contains { $0.contains(String(key.dropLast(4))) })
     }
 
@@ -500,7 +511,7 @@ struct SmartSettingsCopyTests {
         controls.select(.command)
         controls.pasteKey()
         controls.removeKey()
-        controls.chooseCommand()
+        controls.chooseCommand { _ in }
         controls.setModel("x")
         controls.setCommandModel("y")
         controls.sendTest()

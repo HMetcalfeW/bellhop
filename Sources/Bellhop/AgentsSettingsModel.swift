@@ -171,10 +171,17 @@ struct AgentSource: Equatable {
     let note: String?
 }
 
+struct AgentChoiceOverride: Equatable {
+    let effectiveValue: String
+    let savedValue: String
+    let savedFile: String
+}
+
 struct AgentChoicePage: Equatable {
     let id: HarnessRowID
     let title: String
     let rows: [AgentChoiceRow]
+    let projectOverride: AgentChoiceOverride?
     let sources: [AgentSource]
     let footer: String
     /// A managed layer pins the row: nothing on the page is a target.
@@ -788,11 +795,28 @@ enum AgentRows {
                                         note: "Set by hand", ticked: true)
             rows.insert(byHand, at: options.first?.value == nil && !options.isEmpty ? 1 : 0)
         }
+        let projectOverride = Self.projectOverride(setting, reading: reading, user: user, in: snapshot)
         var footer = appliesText(setting.applies)
         if followedModel(write) != nil, followed == nil { footer += " " + unlistedModelNote }
-        return AgentChoicePage(id: id, title: rowLabel(setting, id.instance), rows: rows,
+        return AgentChoicePage(id: id, title: rowLabel(setting, id.instance), rows: rows, projectOverride: projectOverride,
                                sources: sources(setting, reading, in: snapshot), footer: footer,
                                locked: reading?.locked ?? false)
+    }
+
+    private static func projectOverride(_ setting: HarnessSetting, reading: HarnessReading?, user: HarnessValue?,
+                                        in snapshot: HarnessSnapshot) -> AgentChoiceOverride? {
+        guard let reading, let effective = reading.value, reading.origin == .project || reading.origin == .local,
+              effective != user, !isCurrent(effective, user) else { return nil }
+
+        var effectiveValue = valueText(setting, effective, in: snapshot)
+        var savedValue = user.map { valueText(setting, $0, in: snapshot) } ?? "Not set"
+        // Model names can omit a release date or context suffix that distinguishes the two IDs.
+        if effectiveValue == savedValue, let effectiveKey = choiceKey(effective), let savedKey = choiceKey(user) {
+            effectiveValue = clean(effectiveKey)
+            savedValue = clean(savedKey)
+        }
+        return AgentChoiceOverride(effectiveValue: effectiveValue, savedValue: savedValue,
+                                   savedFile: userFileName(setting.harness))
     }
 
     /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the first one the

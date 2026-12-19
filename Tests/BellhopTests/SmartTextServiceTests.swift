@@ -330,6 +330,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         // The key arrives: the next prompt is still a first attempt.
         h.clipboardText = fakeKey()
         #expect(h.service.pasteKey())
+        h.service.select(.claudeAPI)
         h.transport.use { _ in (500, Data()) }
         await h.service.settled()
         await h.prompt("the island takes a moment to open when I hover again")
@@ -1187,7 +1188,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.classifier.requests.count == 1)
     }
 
-    @Test func aNewKeyClearsAHardStop() async {
+    @Test func activatingANewKeyClearsAHardStop() async {
         let h = Harness()
         failing(h, .keyRejected)
         h.start()
@@ -1195,6 +1196,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.settingsState.problem == .keyRejected)
         h.clipboardText = fakeKey()
         #expect(h.service.pasteKey())
+        h.service.select(.claudeAPI)
         await h.service.settled()
         #expect(h.service.settingsState.problem == nil)
         h.classifier.respond { _ in .reply("Speed up island hover") }
@@ -1251,6 +1253,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         let h = Harness(provider: .command, key: false)
         h.service.setCommand(script)
+        h.service.select(.command)
         failing(h, .commandMissing)
         h.start()
         try FileManager.default.removeItem(at: script)
@@ -1367,6 +1370,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         try? "#!/bin/sh\nexit 0\n".write(to: script, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         h.service.setCommand(script)
+        h.service.select(.command)
         h.classifier.respond { _ in .fail(.timedOut) }
         #expect(await h.service.sendTest() == .failed(reason: "Timed out after 20 s"))
     }
@@ -1419,7 +1423,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.prefs.keyHint == "Qw7_")
         let stored = h.defaults.defaults.dictionaryRepresentation().values.map { "\($0)" }.joined(separator: " ")
         #expect(!stored.contains(fakeKey()))
-        #expect(h.prefs.provider == .claudeAPI)
+        #expect(h.prefs.provider == .off)
         // The clipboard no longer holds it.
         #expect(h.clipboardText == nil)
         #expect(h.clipboardCleared.count == 1)
@@ -1450,6 +1454,8 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(!h.service.pasteKey())
         #expect(h.prefs.keyHint == nil)
         #expect(h.clipboardText == fakeKey())
+        #expect(h.service.settingsState.keySaveFailed)
+        #expect(h.transport.requests.isEmpty && h.classifier.requests.isEmpty)
     }
 
     @Test func removeDeletesTheKeyAndTheHint() async {
@@ -1460,6 +1466,84 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.settingsState.keyStatus == .none)
         #expect(!h.service.settingsState.isReady)
         #expect(h.prefs.provider == .claudeAPI)
+    }
+
+    @Test func aFailedKeyRemovalPausesTheAPIAndCanBeRetriedAfterRestart() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.secrets.failDelete = true
+        h.service.removeKey()
+        let service = h.rebuild(makeClassifier: SmartTextService.liveClassifier)
+        let state = service.settingsState
+        let row = SmartCopy.providerRows(state).first { $0.provider == .claudeAPI }
+        #expect(state.hasKey && !state.isReady)
+        #expect(row?.detail == SmartLine("Key still saved", .error))
+        #expect(row?.setup?.action == .removeKey && row?.activation == nil)
+        #expect(h.secrets.data != nil)
+        service.select(.claudeAPI)
+        await service.sendTest()
+        await service.loadModels()
+        #expect(h.transport.requests.isEmpty)
+
+        h.secrets.failDelete = false
+        service.removeKey()
+        #expect(h.secrets.data == nil)
+        #expect(!service.settingsState.hasKey && service.settingsState.keyUse == .allowed)
+        #expect(h.prefs.provider == .claudeAPI)
+    }
+
+    @Test func aReplacementKeyStaysPausedAcrossRestartUntilExplicitlyActivated() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.service.removeKey()
+        h.clipboardText = fakeKey()
+        #expect(h.service.pasteKey())
+        #expect(h.prefs.provider == .claudeAPI)
+        let service = h.rebuild(makeClassifier: SmartTextService.liveClassifier)
+        #expect(service.settingsState.hasKey && !service.settingsState.isReady)
+        service.startTest()
+        await service.loadModels()
+        await service.settled()
+        #expect(h.transport.requests.isEmpty)
+
+        service.select(.claudeAPI)
+        #expect(service.settingsState.isReady)
+        #expect(h.transport.requests.isEmpty)
+        await service.sendTest()
+        #expect(h.transport.requests.map(\.httpMethod) == ["POST"])
+    }
+
+    @Test func aSupersededClassifierCannotReadTheReplacementKey() async throws {
+        var captured: SmartClassifier?
+        let h = Harness(makeClassifier: { config in
+            let classifier = SmartTextService.liveClassifier(config)
+            if captured == nil {
+                // Hold the first classifier before it can acquire a key.
+                captured = classifier
+                return nil
+            }
+            return classifier
+        })
+        var readsOnMainThread: [Bool] = []
+        h.secrets.onLoad = { readsOnMainThread.append(Thread.isMainThread) }
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        let stale = try #require(captured)
+        #expect(readsOnMainThread.isEmpty)
+
+        let replacement = fakeKey() + "x"
+        h.clipboardText = replacement
+        #expect(h.service.pasteKey())
+        h.service.select(.claudeAPI)
+
+        #expect(await stale.classify(SmartText.testRequest) == .failure(.keyRejected))
+        #expect(readsOnMainThread.isEmpty)
+        #expect(h.transport.requests.isEmpty)
+
+        #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(readsOnMainThread == [true])
+        #expect(h.transport.requests.count == 1)
+        #expect(h.transport.requests.first?.value(forHTTPHeaderField: "x-api-key") == replacement)
     }
 
     @Test func theKeyIsReadOnlyWhenARequestIsBuilt() async {
@@ -1539,12 +1623,18 @@ private func titleOf(_ request: SmartRequest) -> String {
         }
     }
 
-    @Test func aPastedKeyLoadsTheListOnce() async {
+    @Test func theModelListRequiresActivationAndAnExplicitLoad() async {
         let h = Harness(provider: .off, key: false)
         h.transport.use { [self] _ in list(["claude-next-1"]) }
         h.clipboardText = fakeKey()
         #expect(h.service.pasteKey())
         await h.service.settled()
+        await h.service.loadModels()
+        #expect(h.transport.requests.isEmpty)
+        h.service.select(.claudeAPI)
+        await h.service.settled()
+        #expect(h.transport.requests.isEmpty)
+        await h.service.loadModels()
         #expect(h.transport.requests.count == 1)
         #expect(h.service.settingsState.otherModels.map(\.id) == ["claude-next-1"])
     }
@@ -1561,6 +1651,100 @@ private func titleOf(_ request: SmartRequest) -> String {
 // MARK: - Every output path, end to end
 
 @Suite(.serialized) @MainActor struct SmartServiceProviderTests {
+    private func executable(in directory: URL, named name: String) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try Data().write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    @Test func savingACommandNeverStartsItAndAReplacementNeedsItsOwnActivation() async throws {
+        let runner = FakeRunner()
+        runner.use(commandReply("Speed up island hover"))
+        let classifier: (SmartClassifierConfig) -> SmartClassifier? = { config in
+            guard config.provider == .command, let file = config.commandPath else { return nil }
+            return CommandClassifier(executable: URL(fileURLWithPath: file), model: nil, runner: runner, parentEnvironment: [:])
+        }
+        let h = Harness(provider: .off, key: false, makeClassifier: classifier)
+        let original = try executable(in: h.directory, named: "original")
+        let replacement = try executable(in: h.directory, named: "replacement")
+        #expect(!h.service.setCommand(nil))
+        #expect(h.prefs.commandPath == nil)
+        #expect(h.service.setCommand(original))
+        h.start()
+        await h.prompt(firstPrompt)
+        await h.service.sendTest()
+        #expect(h.prefs.provider == .off && runner.started.isEmpty)
+        let missing = h.directory.appendingPathComponent("missing")
+        #expect(!h.service.setCommand(missing))
+        h.service.select(.command)
+        #expect(h.prefs.provider == .off && h.prefs.commandPath == original.path)
+        #expect(h.service.setCommand(original))
+
+        h.service.select(.command)
+        #expect(runner.started.isEmpty)
+        #expect(h.service.setCommand(replacement))
+        #expect(h.prefs.provider == .command && runner.started.isEmpty)
+        #expect(h.service.settingsState.pendingCommandStatus == .chosen(fileName: "replacement"))
+        #expect(!h.service.setCommand(missing))
+        #expect(h.service.settingsState.commandSetupFailure == .notFound(fileName: "missing"))
+        h.service.select(.command)
+        #expect(h.prefs.commandPath == original.path && h.prefs.pendingCommandPath == replacement.path)
+        #expect(h.service.setCommand(replacement))
+        let restarted = h.rebuild(makeClassifier: classifier)
+        await restarted.sendTest()
+        #expect(runner.started.map(\.executable) == [original])
+        restarted.select(.command)
+        #expect(runner.started.count == 1)
+        await restarted.sendTest()
+        #expect(runner.started.map(\.executable) == [original, replacement])
+        #expect(restarted.settingsState.pendingCommandStatus == nil)
+    }
+
+    @Test func aSourceSwitchDropsOldResultsAndUnstartedTests() async {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        h.service.startTest()
+        h.service.startLoadingModels()
+        h.service.select(.onDevice)
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.prefs.provider == .onDevice)
+        #expect(h.title() == nil && h.service.test == .idle)
+        #expect(h.classifier.requests.count == 1 && h.transport.requests.isEmpty)
+    }
+
+    @Test func savingClaudeSetupKeepsAnActiveOnDeviceRequest() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        h.service.setModel("claude-opus-5-5")
+        h.clipboardText = fakeKey()
+        #expect(h.service.pasteKey())
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.prefs.provider == .onDevice)
+        #expect(h.title() == "Speed up island hover")
+        #expect(h.classifier.requests.count == 1 && h.transport.requests.isEmpty)
+    }
+
+    @Test(arguments: [OnDeviceStatus.notEligible, .needsMacOS26, .notInBuild])
+    func anUnsupportedDeviceCannotActivateOnDevice(_ status: OnDeviceStatus) async {
+        let model = FakeSystemModel(status: status)
+        let h = Harness(provider: .off, key: false, makeClassifier: SmartTextService.liveClassifier, systemModel: model)
+        h.service.select(.onDevice)
+        h.start()
+        await h.prompt(firstPrompt)
+        await h.service.sendTest()
+        #expect(h.prefs.provider == .off && model.calls.isEmpty)
+        #expect(h.service.settingsState.onDeviceStatus == status)
+    }
+
     private struct Route: CustomTestStringConvertible, Sendable {
         let name: String
         let provider: SmartProvider
@@ -1599,6 +1783,7 @@ private func titleOf(_ request: SmartRequest) -> String {
             try "#!/bin/sh\nexit 0\n".write(to: file, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
             h.service.setCommand(file)
+            h.service.select(.command)
             script = file
             if let commandModel = route.commandModel { h.service.setCommandModel(commandModel) }
         } else if let model = route.model {
@@ -1910,8 +2095,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         }
         #expect(h.classifier.requests.count == 3)
         #expect(h.service.status == SmartLine("Not responding", .error))
-        #expect(SmartCopy.providerRows(h.service.settingsState).first { $0.provider == .onDevice }?.detail
-                == SmartLine(SmartCopy.onDeviceReady))
+        #expect(SmartCopy.activeSource(h.service.settingsState) == "On-Device is paused · Not responding")
         h.start("d")
         await h.prompt("prompt for session d about the island hover", session: "d")
         #expect(h.classifier.requests.count == 3, "paused")
@@ -1954,8 +2138,8 @@ private func titleOf(_ request: SmartRequest) -> String {
         h.service.startTest()
         while h.service.test != .running { await Task.yield() }
         #expect(h.service.testWaitsForSlot)
-        h.service.setModel("claude-opus-5-5")
-        #expect(h.service.test == .idle, "a settings change voids the test")
+        h.service.select(.off)
+        #expect(h.service.test == .idle, "switching the source voids the test")
         h.classifier.releaseOldest(.success("Speed up island hover"))
         await h.service.settled()
         #expect(h.classifier.requests.count == 1, "the test was never sent")
@@ -2047,7 +2231,10 @@ private func titleOf(_ request: SmartRequest) -> String {
             file = directory.appendingPathComponent("classify-link")
             try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
         }
-        if provider == .command { h.service.setCommand(file) }
+        if provider == .command {
+            h.service.setCommand(file)
+            h.service.select(.command)
+        }
         return Rig(h: h, file: file, target: target, script: script)
     }
 
@@ -2123,9 +2310,11 @@ private func titleOf(_ request: SmartRequest) -> String {
         await refuseTurnLines(r)
         switch change {
         case "the command's model text": r.h.service.setCommandModel("llama3.2")
-        case "choosing the same file again": r.h.service.setCommand(r.file)
+        case "choosing the same file again":
+            r.h.service.setCommand(r.file)
+            r.h.service.select(.command)
         default:
-            r.h.service.select(.claudeAPI)
+            r.h.service.select(.off)
             r.h.service.select(.command)
         }
         #expect(r.refused == nil, "\(change)")

@@ -175,6 +175,20 @@ struct ClipDraft: Equatable {
 
 // MARK: - The model
 
+enum ClipDeletionFailure: Equatable {
+    case settingsChanged, saveFailed, removeFailed, restoreFailed
+
+    var isRetry: Bool { self != .settingsChanged }
+
+    var message: String {
+        switch self {
+        case .settingsChanged: "Sound settings changed. Review the assignments before deleting."
+        case .saveFailed: "Couldn’t save the updated sound settings. The clip and its assignments are still saved."
+        case .removeFailed, .restoreFailed: "Couldn’t delete Bellhop’s copy. The clip and its assignments are still saved."
+        }
+    }
+}
+
 @Observable
 final class SettingsModel {
     // Route and picker
@@ -193,6 +207,8 @@ final class SettingsModel {
     private(set) var libraryStates: [String: LibraryState] = [:]
     private(set) var search = SearchState()
     private(set) var draft: ClipDraft?
+    private(set) var clipDeletion: SavedClipDeletion?
+    private(set) var clipDeletionFailure: ClipDeletionFailure?
     private(set) var volumeDraft: Double?           // the volume while its strip is being dragged
 
     // The menu
@@ -336,6 +352,11 @@ final class SettingsModel {
         store.settings.clips.filter { SettingsRows.matches($0.name + " " + SettingsRows.sourceDetail($0.origin), query) }
     }
 
+    func canResetSavedClip(in slot: SoundSlot) -> Bool {
+        if case .clip = store.settings.choice(bucket: slot.bucket, moment: slot.moment) { return true }
+        return false
+    }
+
     /// The "None" and "Default (...)" rows are hidden while the field filters.
     var showsFixedRows: Bool { query.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -376,6 +397,14 @@ final class SettingsModel {
     // MARK: Actions
 
     func perform(_ a: SettingsAction) {
+        if let deletion = clipDeletion {
+            switch a {
+            case .back, .cancelClipDeletion: dismissClipDeletion()
+            case .confirmClipDeletion(let id) where id == deletion.clip.id: confirmClipDeletion(deletion)
+            default: break
+            }
+            return
+        }
         switch a {
         case .open, .openHooks, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
         case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
@@ -383,6 +412,7 @@ final class SettingsModel {
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
+        case .cancelClipDeletion, .confirmClipDeletion: break
         case .phone(let action):
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
@@ -445,8 +475,13 @@ final class SettingsModel {
         case .playSlot(let slot):
             player.preview(audible(slot), as: slot.moment)
         case .resetSlot(let slot):
-            store.update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
-            player.preview(audible(slot), as: slot.moment)
+            guard route == .picker(slot) else { return }
+            do {
+                try store.resetSlot(slot)
+                player.preview(audible(slot), as: slot.moment)
+            } catch {
+                notice = SettingsStatus(text: "Couldn’t read the saved sound settings. Try again.", isError: true)
+            }
         case .tab(let t):
             guard case .picker = route, t != tab else { return }
             tab = t
@@ -473,13 +508,45 @@ final class SettingsModel {
             changeHolds { choosingFile = true }
             effect(.chooseFile)
         case .deleteClip(let id):
-            guard let meta = store.settings.clips.first(where: { $0.id == id }) else { return }
-            if SettingsRows.isPlainFileName(meta.file) {
-                try? FileManager.default.removeItem(at: store.clipsDir.appendingPathComponent(meta.file))
-            }
-            store.update { $0.removeClip(id) }
+            guard isShown, case .picker = route, tab == .files, !choosingFile,
+                  let deletion = store.settings.clipDeletion(id) else { return }
+            clipDeletion = deletion
+            notice = nil
+            opToken &+= 1
+            player.stopPreview()
+            setTextFocused(false)
+            highlight(.cancelClipDeletion)
         default: break
         }
+    }
+
+    private func confirmClipDeletion(_ deletion: SavedClipDeletion) {
+        do {
+            try store.deleteClip(deletion)
+            dismissClipDeletion()
+        } catch SavedClipDeletionError.changed {
+            if let current = store.settings.clipDeletion(deletion.clip.id), current.clip == deletion.clip {
+                clipDeletion = current
+                clipDeletionFailure = .settingsChanged
+            } else {
+                dismissClipDeletion()
+                notice = SettingsStatus(text: "The saved clip changed. Review it before deleting.", isError: true)
+            }
+        } catch SavedClipDeletionError.saveFailed {
+            clipDeletionFailure = .saveFailed
+        } catch SavedClipDeletionError.restoreFailed {
+            clipDeletionFailure = .restoreFailed
+        } catch {
+            clipDeletionFailure = .removeFailed
+        }
+        if clipDeletion != nil { highlight(.cancelClipDeletion) }
+    }
+
+    private func dismissClipDeletion() {
+        clipDeletion = nil
+        clipDeletionFailure = nil
+        reveal = nil
+        keyFocus = nil
     }
 
     private func browse(_ a: SettingsAction) {
@@ -546,6 +613,7 @@ final class SettingsModel {
         player.stopPreview()
         smart.commitDrafts()
         smart.discardDrafts()
+        if smart.commandChooserToken != nil { opToken &+= 1 }
         textFocused = false
         dragging = false
         volumeDraft = nil
@@ -553,17 +621,18 @@ final class SettingsModel {
         confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
         _ = agents.closeQuestion()
-        reveal = nil
-        keyFocus = nil
+        dismissClipDeletion()
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
         isShown = false
     }
 
-    /// The command chooser came back, with its choice already handed to the service, or a cancel.
-    func commandChosen() {
-        guard choosingFile else { return }
+    private func commandChosen(_ url: URL?, token: Int) {
+        guard smart.commandChooserToken == token else { return }
+        smart.commandChooserToken = nil
         changeHolds { choosingFile = false }
+        guard opToken == token, isShown, route == .smart, let url else { return }
+        smart.controls.setCommand(url)
     }
 
     /// The file chooser came back. Nil is a cancel: nothing else changes.
@@ -956,18 +1025,17 @@ extension SettingsModel {
         return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
     }
 
-    /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
     private var smartKeyRows: [SettingsAction] {
         let state = smart.state
-        var rows = SmartProvider.allCases.filter(state.canSelect).map { SettingsAction.smart(.select($0)) }
-        if state.provider == .claudeAPI { rows.append(.smart(.openModel)) }
+        var rows: [SettingsAction] = SmartCopy.providerRows(state).flatMap {
+            [$0.setup, $0.activation].compactMap { $0.map { .smart($0.action) } }
+        }
+        if state.provider == .claudeAPI, state.isReady { rows.append(.smart(.openModel)) }
         if SmartCopy.sendTestRow(state).enabled { rows.append(.smart(.sendTest)) }
         rows.append(.smart(.openSent))
         return rows
     }
 
-    /// What a key does on the Smart Titles pages. The trailing buttons are reached by pointer and by
-    /// accessibility actions, as on the Phone page.
     private func performSmart(_ action: SmartAction) {
         guard isShown else { return }
         let state = smart.state
@@ -976,20 +1044,23 @@ extension SettingsModel {
             guard route == .smart, state.canSelect(provider) else { return }
             smart.controls.select(provider)
         case .pasteKey:
-            guard route == .smart else { return }
+            guard route == .smart, !state.hasKey else { return }
             smart.controls.pasteKey()
         case .removeKey:
             guard route == .smart, state.hasKey else { return }
             smart.controls.removeKey()
         case .chooseCommand:
             guard route == .smart, !choosingFile else { return }
+            opToken &+= 1
+            let token = opToken
+            smart.commandChooserToken = token
             changeHolds { choosingFile = true }
-            smart.controls.chooseCommand()
+            smart.controls.chooseCommand { [weak self] url in self?.commandChosen(url, token: token) }
         case .sendTest:
             guard route == .smart, SmartCopy.sendTestRow(state).enabled else { return }
             smart.controls.sendTest()
         case .openModel:
-            guard route == .smart, state.provider == .claudeAPI else { return }
+            guard route == .smart, state.provider == .claudeAPI, state.isReady else { return }
             go(.smartModel)
         case .openSent:
             guard route == .smart else { return }
@@ -1001,12 +1072,14 @@ extension SettingsModel {
     }
 
     private func pickerKeyRows(_ slot: SoundSlot) -> [SettingsAction] {
+        if let deletion = clipDeletion { return [.cancelClipDeletion, .confirmClipDeletion(deletion.clip.id)] }
         switch tab {
         case .builtin:
             let fixed: [SettingsAction] = showsFixedRows ? [.choose(.none), .resetSlot(slot)] : []
             return fixed + toneSections().flatMap { $0.tones.map { SettingsAction.choose(.builtin($0.id)) } }
         case .files:
-            return [.chooseFile] + savedClips().map { .choose(.clip($0.id)) }
+            let reset: [SettingsAction] = canResetSavedClip(in: slot) ? [.resetSlot(slot)] : []
+            return reset + [.chooseFile] + savedClips().map { .choose(.clip($0.id)) }
         case .library(let id):
             let state = libraryState(id)
             guard state.phase == .ready else { return [] }
@@ -1050,9 +1123,10 @@ extension SettingsModel {
         return activation(of: row)
     }
 
-    /// Left and Esc: close an open Hooks question and nothing else, or else go back one level.
+    /// Left and Esc close a confirmation, or go back one level.
     /// Returns the action to perform, nil when the question closed.
     func keyBack() -> SettingsAction? {
+        if clipDeletion != nil { return .cancelClipDeletion }
         if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }
         if confirmingHookOff != nil {
             confirmingHookOff = nil
@@ -1441,9 +1515,9 @@ enum SettingsRows {
         return q.isEmpty || text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
     }
 
-    /// Clip metadata is editable JSON: a file name that climbs out of the Sounds folder is not followed.
-    static func isPlainFileName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+    static func clipAssignment(_ slot: SoundSlot) -> String {
+        let agent = SoundAgent.buckets.contains(slot.bucket) ? SoundAgent.label(slot.bucket) : slot.bucket
+        return "\(agent) · \(slot.moment.label)"
     }
 
     static func message(for error: Error) -> String {
@@ -1473,6 +1547,7 @@ final class SmartSettingsModel {
     @ObservationIgnored var controls = SmartControls()
     /// The Smart Titles page opened: the service looks at the command file again.
     @ObservationIgnored var onPageOpened: () -> Void = {}
+    @ObservationIgnored var commandChooserToken: Int?
 
     private(set) var modelIDDraft: String?
     private(set) var commandModelDraft: String?
@@ -1625,11 +1700,13 @@ extension SettingsModel {
                      agents: AgentsSettingsModel = AgentsSettingsModel(),
                      agentsScroll: AgentsSnapshotScroll = AgentsSnapshotScroll(),
                      smart: SmartSettingsModel = SmartSettingsModel(),
+                     removeSavedCopy: ((URL) throws -> Void)? = nil,
                      liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
-        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
+        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil },
+                                       removeSavedCopy: removeSavedCopy)
         let seeded = demoSettings()
         for clip in seeded.clips { try? Data().write(to: store.clipsDir.appendingPathComponent(clip.file)) }
         store.update { $0 = seeded }
@@ -1796,6 +1873,18 @@ extension SettingsModel {
             let m = picker(.files)
             m.store.update { $0 = SoundSettings() }
             return m
+        case .filesDeleteConfirm, .filesDeleteFailure:
+            let m = demo(route: .picker(slot), tab: .files,
+                         removeSavedCopy: { _ in throw CocoaError(.fileWriteNoPermission) })
+            let id = "demo-file"
+            m.store.update {
+                $0.set(.clip(id), bucket: slot.bucket, moment: slot.moment)
+                $0.set(.clip(id), bucket: "other", moment: .error)
+                $0.set(.clip(id), bucket: "legacy-agent", moment: .finished)
+            }
+            m.perform(.deleteClip(id))
+            if state == .filesDeleteFailure { m.perform(.confirmClipDeletion(id)) }
+            return m
         case .library:
             return picker(.library(lib))
         case .libraryPlaylists:
@@ -1872,6 +1961,7 @@ enum SettingsDemoState: String, CaseIterable {
     case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long"
     case builtin, builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"
+    case filesDeleteConfirm = "files-delete-confirm", filesDeleteFailure = "files-delete-failure"
     case library, libraryPlaylists = "library-playlists", libraryOpen = "library-open"
     case libraryLoading = "library-loading", libraryBlocked = "library-blocked"
     case search, searchIdle = "search-idle", searchNone = "search-none", searchError = "search-error"

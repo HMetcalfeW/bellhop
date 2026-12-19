@@ -1,4 +1,5 @@
 import BellhopSupport
+import Darwin
 import Foundation
 import Observation
 
@@ -120,6 +121,22 @@ struct ClipMeta: Codable, Identifiable, Equatable {
     var duration: TimeInterval
     var created: Date
     var origin: ClipOrigin
+
+    static func isPlainFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+    }
+}
+
+struct SavedClipDeletion: Equatable {
+    let clip: ClipMeta
+    let assignments: [SoundSlot]
+}
+
+enum SavedClipDeletionError: Error, Equatable {
+    case changed
+    case saveFailed
+    case removeFailed
+    case restoreFailed
 }
 
 // MARK: - Settings
@@ -133,6 +150,7 @@ struct SoundSettings: Codable, Equatable {
     /// bucket -> moment raw value -> choice. Sparse: only slots the user changed are stored.
     var choices: [String: [String: SoundChoice]] = [:]
     var clips: [ClipMeta] = []
+    fileprivate var pendingClipDeletionID: String?
 
     init() {}
 
@@ -157,21 +175,34 @@ struct SoundSettings: Codable, Equatable {
         if choices[bucket]?.isEmpty == true { choices[bucket] = nil }
     }
 
-    /// Drops the clip's metadata and puts every slot that used it back on its default. The
-    /// file on disk is the caller's business.
+    func clipDeletion(_ id: String) -> SavedClipDeletion? {
+        let matches = clips.filter { $0.id == id }
+        guard matches.count == 1, let clip = matches.first else { return nil }
+        return SavedClipDeletion(clip: clip, assignments: assignments(forClip: id))
+    }
+
+    /// Keep hidden buckets in the same list that drives both the warning and the reset.
+    private func assignments(forClip id: String) -> [SoundSlot] {
+        let hidden = choices.keys.filter { !SoundAgent.buckets.contains($0) }.sorted()
+        return (SoundAgent.buckets + hidden).flatMap { bucket in
+            SoundMoment.allCases.compactMap { moment in
+                guard choices[bucket]?[moment.rawValue] == .clip(id) else { return nil }
+                return SoundSlot(bucket: bucket, moment: moment)
+            }
+        }
+    }
+
+    /// Drops the clip's metadata and puts every slot that used it back on its default.
     mutating func removeClip(_ id: String) {
         clips.removeAll { $0.id == id }
-        for (bucket, slots) in choices {
-            for (moment, choice) in slots where choice == .clip(id) {
-                choices[bucket]?[moment] = nil
-            }
-            if choices[bucket]?.isEmpty == true { choices[bucket] = nil }
+        for slot in assignments(forClip: id) {
+            set(nil, bucket: slot.bucket, moment: slot.moment)
         }
     }
 
     // MARK: Tolerant decoding
 
-    private enum Key: String, CodingKey { case version, enabled, volume, choices, clips }
+    private enum CodingKeys: String, CodingKey { case version, enabled, volume, choices, clips, pendingClipDeletionID }
 
     /// Decodes one element and turns a failure into nil, so one bad entry costs only itself.
     private struct Lossy<T: Decodable>: Decodable {
@@ -182,7 +213,7 @@ struct SoundSettings: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Key.self)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
         version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? Self.currentVersion
         enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
         let v = (try? c.decodeIfPresent(Double.self, forKey: .volume)) ?? 0.35
@@ -197,6 +228,7 @@ struct SoundSettings: Codable, Equatable {
         }
         let rawClips = (try? c.decodeIfPresent([Lossy<ClipMeta>].self, forKey: .clips)) ?? []
         clips = rawClips.compactMap(\.value)
+        pendingClipDeletionID = try? c.decodeIfPresent(String.self, forKey: .pendingClipDeletionID)
     }
 }
 
@@ -227,19 +259,28 @@ final class SoundSettingsStore {
     private(set) var settings: SoundSettings
 
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private let removeSavedCopy: ((URL) throws -> Void)?
+    @ObservationIgnored private let writeSettings: (Data, URL) throws -> Void
+    @ObservationIgnored private var diskRevision: Data?
     @ObservationIgnored private var clipsDirMade = false
 
     init(file: URL = Paths.support.appendingPathComponent("sound-settings.json"),
-         legacySound: () -> Bool? = { UserDefaults.standard.object(forKey: "sound") as? Bool }) {
+         legacySound: () -> Bool? = { UserDefaults.standard.object(forKey: "sound") as? Bool },
+         removeSavedCopy: ((URL) throws -> Void)? = nil,
+         writeSettings: ((Data, URL) throws -> Void)? = nil) {
         self.file = file
+        self.removeSavedCopy = removeSavedCopy
+        self.writeSettings = writeSettings ?? { try $0.write(to: $1, options: .atomic) }
         let fm = FileManager.default
         guard fm.fileExists(atPath: file.path) else {
             settings = .initial(legacySound: legacySound())
             write()
             return
         }
-        if let loaded = Self.load(file) {
-            settings = loaded
+        if let data = try? Data(contentsOf: file), let loaded = Self.load(data, from: file) {
+            settings = loaded.settings
+            diskRevision = data
+            if loaded.recovered, (try? Data(contentsOf: file)) == data { write() }
             return
         }
         Self.setAside(file)
@@ -249,7 +290,7 @@ final class SoundSettingsStore {
 
     /// Where clip files live, next to the settings file. Created on first use.
     var clipsDir: URL {
-        let dir = file.deletingLastPathComponent().appendingPathComponent("Sounds", isDirectory: true)
+        let dir = Self.clipsDirectory(beside: file)
         if !clipsDirMade {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             clipsDirMade = true
@@ -267,15 +308,167 @@ final class SoundSettingsStore {
         write()
     }
 
+    func resetSlot(_ slot: SoundSlot) throws {
+        try refreshFromDisk()
+        update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
+    }
+
+    func deleteClip(_ deletion: SavedClipDeletion) throws {
+        if try refreshFromDisk() { throw SavedClipDeletionError.changed }
+        let clip = deletion.clip
+        guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
+        let name = clip.file
+        // An edited settings file can point outside Sounds or make two clips share one saved copy.
+        guard ClipMeta.isPlainFileName(name),
+              !settings.clips.contains(where: {
+                  $0.id != clip.id && $0.file.compare(name, options: .caseInsensitive) == .orderedSame
+              }) else { throw SavedClipDeletionError.removeFailed }
+        let previous = settings
+        var next = previous
+        next.removeClip(clip.id)
+        next.version = SoundSettings.currentVersion
+        let copy = clipsDir.appendingPathComponent(name, isDirectory: false)
+        let needsRemoval = Self.savedCopyIsMissing(copy) != true
+        // Keep the previous assignments in the same atomic write as the pending deletion. A
+        // fresh store can finish it if the copy is gone or keep the assignments if unlink failed.
+        var staged = needsRemoval ? previous : next
+        if needsRemoval { staged.pendingClipDeletionID = clip.id }
+        do {
+            try persist(staged)
+        } catch {
+            NSLog("Bellhop: could not save sound settings: \(error)")
+            throw SavedClipDeletionError.saveFailed
+        }
+        guard needsRemoval else {
+            settings = next
+            return
+        }
+        do {
+            try Self.withRecoverableCopy(copy) { dir in
+                if let dir {
+                    do { try unlinkSavedCopy(copy, in: dir) }
+                    catch { throw SavedClipDeletionError.removeFailed }
+                }
+                if try refreshFromDisk() {
+                    guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
+                    next = settings
+                    next.removeClip(clip.id)
+                    next.version = SoundSettings.currentVersion
+                }
+                settings = next
+                write()
+            }
+        } catch SavedClipDeletionError.removeFailed {
+            try rollBackClipDeletion(deletion)
+            throw SavedClipDeletionError.removeFailed
+        }
+    }
+
+    private func rollBackClipDeletion(_ deletion: SavedClipDeletion) throws {
+        let refreshed: Bool
+        do {
+            refreshed = try refreshFromDisk()
+            if !refreshed { try persist(settings) }
+        } catch {
+            NSLog("Bellhop: could not restore sound settings after a failed deletion: \(error)")
+            throw SavedClipDeletionError.restoreFailed
+        }
+        if refreshed, settings.clipDeletion(deletion.clip.id) != deletion {
+            throw SavedClipDeletionError.changed
+        }
+    }
+
+    @discardableResult
+    private func refreshFromDisk() throws -> Bool {
+        guard let data = try? Data(contentsOf: file) else { throw SavedClipDeletionError.saveFailed }
+        guard data != diskRevision else { return false }
+        guard let loaded = Self.load(data, from: file) else { throw SavedClipDeletionError.saveFailed }
+        settings = loaded.settings
+        diskRevision = data
+        return true
+    }
+
+    private static func clipsDirectory(beside file: URL) -> URL {
+        file.deletingLastPathComponent().appendingPathComponent("Sounds", isDirectory: true)
+    }
+
+    private static func openClipsDirectory(for copy: URL) -> Int32 {
+        open(copy.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    }
+
+    /// Nil when the copy cannot be checked, so recovery leaves the pending record in place.
+    private static func savedCopyIsMissing(_ url: URL) -> Bool? {
+        let dir = openClipsDirectory(for: url)
+        if dir < 0 { return errno == ENOENT ? true : nil }
+        defer { close(dir) }
+        var entry = stat()
+        if fstatat(dir, url.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0 { return false }
+        return errno == ENOENT ? true : nil
+    }
+
+    private static func withRecoverableCopy(_ url: URL, finish: (Int32?) throws -> Void) throws {
+        // Keep the inode until the latest assignments are checked, using only entries in the
+        // pinned Sounds directory. A replacement at the original name belongs to its writer.
+        let dir = openClipsDirectory(for: url)
+        if dir < 0 {
+            guard errno == ENOENT else { throw SavedClipDeletionError.removeFailed }
+            try finish(nil)
+            return
+        }
+        defer { close(dir) }
+        let name = url.lastPathComponent
+        let backup = ".bellhop-deletion-\(UUID().uuidString)"
+        if linkat(dir, name, dir, backup, AT_SYMLINK_NOFOLLOW_ANY) != 0 {
+            guard errno == ENOENT else { throw SavedClipDeletionError.removeFailed }
+            try finish(nil)
+            return
+        }
+        var keepBackup = false
+        defer {
+            if !keepBackup, unlinkat(dir, backup, 0) != 0, errno != ENOENT {
+                NSLog("Bellhop: could not clear the saved clip’s recovery link")
+            }
+        }
+        do {
+            try finish(dir)
+        } catch {
+            if linkat(dir, backup, dir, name, AT_SYMLINK_NOFOLLOW_ANY) != 0, errno != EEXIST {
+                keepBackup = true
+                NSLog("Bellhop: could not restore the saved clip from its recovery link")
+                throw SavedClipDeletionError.restoreFailed
+            }
+            throw error
+        }
+    }
+
+    private func unlinkSavedCopy(_ url: URL, in dir: Int32) throws {
+        if let removeSavedCopy {
+            try removeSavedCopy(url)
+            return
+        }
+        if unlinkat(dir, url.lastPathComponent, 0) != 0, errno != ENOENT {
+            throw SavedClipDeletionError.removeFailed
+        }
+    }
+
     // MARK: Disk
 
     /// Nil when the file cannot be used: empty, garbage, or written by a newer Bellhop.
-    private static func load(_ file: URL) -> SoundSettings? {
-        guard let data = try? Data(contentsOf: file),
-              let loaded = try? JSONDecoder().decode(SoundSettings.self, from: data),
+    private static func load(_ data: Data, from file: URL) -> (settings: SoundSettings, recovered: Bool)? {
+        guard var loaded = try? JSONDecoder().decode(SoundSettings.self, from: data),
               loaded.version <= SoundSettings.currentVersion
         else { return nil }
-        return loaded
+        let pending = loaded.pendingClipDeletionID
+        loaded.pendingClipDeletionID = nil
+        guard let id = pending else { return (loaded, false) }
+        guard let clip = loaded.clipDeletion(id)?.clip, ClipMeta.isPlainFileName(clip.file) else { return (loaded, true) }
+        let copy = clipsDirectory(beside: file).appendingPathComponent(clip.file, isDirectory: false)
+        guard let missing = savedCopyIsMissing(copy) else { return (loaded, false) }
+        if missing {
+            loaded.removeClip(id)
+            loaded.version = SoundSettings.currentVersion
+        }
+        return (loaded, true)
     }
 
     /// Renames an unusable file out of the way so nothing the user wrote is lost.
@@ -295,14 +488,20 @@ final class SoundSettingsStore {
     }
 
     private func write() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
-            try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try encoder.encode(settings).write(to: file, options: .atomic)
+            try persist(settings)
         } catch {
             NSLog("Bellhop: could not save sound settings: \(error)")
         }
+    }
+
+    private func persist(_ settings: SoundSettings) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try encoder.encode(settings)
+        try writeSettings(data, file)
+        diskRevision = data
     }
 }
