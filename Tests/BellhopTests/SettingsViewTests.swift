@@ -57,7 +57,7 @@ private let sentinel = CGRect(x: 0, y: 0, width: 1, height: 1)
 
 private final class SilentPlayer: SoundPreviewing {
     func preview(_ c: SoundChoice, as moment: SoundMoment) {}
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
     func stopPreview() {}
 }
 
@@ -98,7 +98,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
         action.inList || action == .retry
-    case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
+    case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs, .clipControl,
          .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
          .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
@@ -119,7 +119,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test func eachRouteRendersAnImageAtTheIslandSize() throws {
         let ui = notchUI()
         let body = SettingsView.bodySize(notch: ui.notch)
-        let expected = CGSize(width: body.width + 2 * Metrics.ear(.expanded), height: ui.notch.height + SettingsLayout.full)
         let routes: [(String, SettingsRoute, PickerTab)] = [
             ("main", .main, .builtin),
             ("builtin", .picker(slot), .builtin),
@@ -132,8 +131,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             let renderer = ImageRenderer(content: frame(SettingsModel.demo(route: route, tab: tab), ui))
             renderer.scale = 1
             let image = try #require(renderer.cgImage, "\(name) did not render")
-            #expect(CGFloat(image.width) == expected.width, "\(name) width")
-            #expect(CGFloat(image.height) == expected.height, "\(name) height")
+            #expect(CGFloat(image.width) == body.width + 2 * Metrics.ear(.expanded), "\(name) width")
+            #expect(CGFloat(image.height) == ui.notch.height + SettingsLayout.height(for: route), "\(name) height")
         }
     }
 
@@ -141,8 +140,12 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     func everyDemoStateRendersAtTheIslandSize(state: SettingsDemoState) throws {
         let body = SettingsView.bodySize(notch: notchUI().notch)
         let px = try shot(state)
+        let height = switch state {
+        case .clip, .clipLong, .clipLoading, .clipError, .clipNotice: SettingsMetrics.clipHeight(showsOverview: true)
+        default: SettingsLayout.full
+        }
         #expect(CGFloat(px.width) == body.width + 2 * Metrics.ear(.expanded), "\(state) width")
-        #expect(CGFloat(px.height) == pxNotch.height + SettingsLayout.full, "\(state) height")
+        #expect(CGFloat(px.height) == pxNotch.height + height, "\(state) height")
     }
 
     @Test func theSettingsBodyIsTheExpandedWidthByTheSettingsHeight() {
@@ -151,16 +154,16 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(SettingsView.bodySize(notch: CGSize(width: 200, height: 32)).height == 32 + SettingsLayout.full)
     }
 
-    @Test func everyRouteLaysOutAtTheSameHeight() {
+    @Test func everyRouteLaysOutAtItsPageHeight() {
         let ui = notchUI()
-        let want = ui.notch.height + SettingsLayout.full
         let states: [(SettingsRoute, PickerTab)] = [
             (.main, .builtin), (.picker(slot), .builtin), (.picker(slot), .files),
             (.picker(slot), .library("appleMusic")), (.picker(slot), .search), (.clip(slot), .builtin),
         ]
         for (route, tab) in states {
             let view = SettingsView(ui: ui).environment(\.settingsModel, SettingsModel.demo(route: route, tab: tab))
-            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == want, "\(route) \(tab)")
+            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.height(for: route),
+                    "\(route) \(tab)")
         }
     }
 
@@ -211,7 +214,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             renderer.scale = 1
             #expect(renderer.cgImage != nil)
             let view = SettingsView(ui: ui).environment(\.settingsModel, model)
-            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.full)
+            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.height(for: model.route))
         }
     }
 
@@ -963,21 +966,22 @@ struct Shot: Sendable, CustomStringConvertible {
     }
 
     @Test(arguments: [SettingsDemoState.clip, .clipLong, .clipLoading, .clipNotice])
-    func theEditorsButtonsAreAtY444To472InEveryState(state: SettingsDemoState) async throws {
+    func theEditorsButtonsSitBelowTheStrips(state: SettingsDemoState) async throws {
         let px = try shot(state)
-        let notch = Int(pxNotch.height)
+        let top = Int(pxNotch.height) + (state == .clipLong ? 296 : 272)
+        let rows = top..<(top + 28)
+        try #require(rows.upperBound <= px.height)
         let column = Int(ear) + 540
-        let span = await px.scan { $0.litSpan(column: column, rows: (notch + 380)..<(notch + 488), over: 150) }
-        #expect(span == (notch + 444)...(notch + 471), "\(state): Use is 28 pt tall, 16 pt above the island's edge, \(String(describing: span))")
-        // Play, in the same row, on black.
-        #expect(px.isColour(ear + 16, pxNotch.height + 458, group), "\(state): Play")
+        let span = await px.scan { $0.litSpan(column: column, rows: rows, over: 150) }
+        #expect(span == top...(top + 27), "\(state): Use fills the action row")
+        #expect(px.isColour(ear + 16, CGFloat(top + 14), group), "\(state): Play shares the action row")
     }
 
-    @Test func aFailedExportShowsItsLineAboveTheButtonsAndMovesNothing() async throws {
+    @Test func aFailedExportShowsItsLineBelowTheButtonsAndMovesNothing() async throws {
         let noted = try shot(.clipNotice), bare = try shot(.clip)
-        let line = CGRect(x: ear + 20, y: pxNotch.height + 408, width: 300, height: 28)
+        let line = CGRect(x: ear + 20, y: pxNotch.height + 300, width: 300, height: 28)
         let (a, b) = await (noted.scan { $0.brightest(in: line) }, bare.scan { $0.brightest(in: line) })
-        #expect(a > 150 && b == 0, "the status line is at y 408 to 436 and only after the failure")
+        #expect(a > 150 && b == 0, "only an export failure draws text in the status line")
     }
 
     @Test func aLoadingWaveformHasNoBarsAndNoFrame() async throws {
@@ -1009,8 +1013,9 @@ struct Shot: Sendable, CustomStringConvertible {
         for state in [SettingsDemoState.main, .clip] {
             let px = try shot(state)
             // Both side strips, clear of the content and of the rounded foot.
+            let height = min(400, CGFloat(px.height) - pxNotch.height - 24)
             for x in [ear + 2, ear + 556] {
-                let strip = CGRect(x: x, y: pxNotch.height, width: 2, height: 400)
+                let strip = CGRect(x: x, y: pxNotch.height, width: 2, height: height)
                 let brightest = await px.scan { $0.brightest(in: strip) }
                 #expect(brightest == 0, "\(state) x \(x)")
             }

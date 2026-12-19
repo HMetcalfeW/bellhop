@@ -33,7 +33,7 @@ private final class EffectLog {
 
 private final class SilentPlayer: SoundPreviewing {
     func preview(_ c: SoundChoice, as moment: SoundMoment) {}
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
     func stopPreview() {}
 }
 

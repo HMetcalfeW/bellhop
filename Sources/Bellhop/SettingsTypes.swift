@@ -86,7 +86,7 @@ enum SettingsAction: Hashable {
     case librarySongs, libraryPlaylists, libraryPlaylist(String)
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
-    case playDraft, saveDraft
+    case clipControl(ClipAdjustment), playDraft, saveDraft
     // The menu.
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
@@ -115,7 +115,7 @@ enum SettingsAction: Hashable {
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
-             .librarySongs,
+             .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
@@ -151,7 +151,7 @@ enum SettingsAction: Hashable {
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
             false
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction, .previewPicker,
-             .submitSearch, .openStore, .playDraft, .saveDraft,
+             .submitSearch, .openStore, .clipControl, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook,
              .confirmApprovalOn, .cancelApprovalOn, .repairApproval:
             false
@@ -211,7 +211,7 @@ enum SettingsLayout {
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
     static let phoneConfigured: CGFloat = 384
-    /// The settings body under the notch for Sounds, the picker and the editor.
+    /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
     static var height: CGFloat { full }
@@ -226,7 +226,8 @@ enum SettingsLayout {
         case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
-        case .main, .picker, .clip, .agents: full
+        case .main, .picker, .agents: full
+        case .clip: SettingsMetrics.clipHeight(showsOverview: true)
         }
     }
 }

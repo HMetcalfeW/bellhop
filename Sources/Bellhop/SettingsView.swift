@@ -283,6 +283,7 @@ struct SettingsHeader: View {
     var body: some View {
         HStack(spacing: 0) {
             SettingsBackDisc(hot: ui.isHot(.back))
+                .clipFocusRing(model.isEditingClip && model.keyFocus == .back, inset: 0, radius: 14)
                 .accessibilityLabel("Back")
                 .settingsTarget(.back)
             Text(model.pageTitle)
