@@ -176,13 +176,15 @@ struct HarnessMark: View {
     let phase: Phase
     let agent: String
     var size: CGFloat = 32
+    @Environment(\.islandFullStateColors) private var fullStateColors
 
     var body: some View {
         HarnessIcon(agent: agent, size: size)
             .overlay(alignment: .bottomTrailing) {
                 ZStack {
                     Circle().fill(Theme.surface).frame(width: 12, height: 12)
-                    Circle().fill(phase.tint).frame(width: 8, height: 8)
+                    Circle().fill(Color(hex: phase.islandTintHex(fullStateColors: fullStateColors)))
+                        .frame(width: 8, height: 8)
                 }
                 .offset(x: 3, y: 3)
             }
@@ -226,13 +228,15 @@ struct StateDot: View {
     var pulses = false
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.bellhopAnimate) private var animate
+    @Environment(\.islandFullStateColors) private var fullStateColors
 
     var body: some View {
+        let tint = phase.islandTintHex(fullStateColors: fullStateColors)
         Group {
             if snapshot || !pulses {
-                Circle().fill(phase.tint)
+                Circle().fill(Color(hex: tint))
             } else {
-                SignalDot(hex: phase.tintHex, diameter: diameter, pulses: true, animating: animate)
+                SignalDot(hex: tint, diameter: diameter, pulses: true, animating: animate)
             }
         }
         .frame(width: diameter, height: diameter)

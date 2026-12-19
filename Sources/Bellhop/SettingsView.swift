@@ -1337,16 +1337,9 @@ struct SettingsIslandFrame<Content: View>: View {
 
     var body: some View {
         let size = SettingsView.bodySize(notch: ui.notch, pageHeight: pageHeight ?? SettingsLayout.height(for: route))
-        let ear = Metrics.ear(.expanded)
-        let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(.expanded))
         content
-            .frame(width: size.width, height: size.height, alignment: .top)
-            .padding(.horizontal, ear)
-            .background(Theme.surface)
-            .clipShape(shape)
-            .background(shape.fill(Theme.surface))
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
+            .modifier(IslandSurface(size: size, mode: .expanded, housing: ui.cameraHousing,
+                                    preferences: ui.appearance.preferences))
             .coordinateSpace(name: IslandSpace.name)
     }
 }

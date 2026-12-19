@@ -69,6 +69,7 @@ struct SettingsRow<Content: View>: View {
     /// False for content that runs edge to edge (the waveform).
     var padded = true
     @ViewBuilder let content: Content
+    @Environment(\.islandGradientActive) private var gradientActive
 
     var body: some View {
         let top = place.roundsTop ? SettingsGrid.radius : 0
@@ -79,7 +80,7 @@ struct SettingsRow<Content: View>: View {
             .padding(.horizontal, padded ? SettingsGrid.pad : 0)
             .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
             .background {
-                shape.fill(Theme.fillRaised)
+                shape.fill(gradientActive ? Theme.islandGradientSettingsGroup : Theme.fillRaised)
                 shape.fill(Theme.fillHover).opacity(hot ? 1 : 0)
             }
             .overlay(alignment: .bottom) {
