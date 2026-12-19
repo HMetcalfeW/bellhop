@@ -71,6 +71,7 @@ Only the live events of a session trigger work; restoring sessions at launch nev
 |---|---|
 | Your first prompt, to name a Codex session | up to 600 characters |
 | Your latest prompt, to rename one | up to 300 |
+| The current Smart Title, when updating it with Claude API or Custom Command | up to 60 characters |
 | The agent's last message when it stops, to summarise it (Claude API and Custom Command; never On-Device) | up to 1,200, code blocks removed |
 
 Never sent: tool output, files, plans, and code blocks in the agent's messages. Code in your prompts,
