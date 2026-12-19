@@ -12,15 +12,15 @@
 #
 # Keep a file OUT of the allowlist when a test or script reads it. README.md is read by
 # SetupFlowTests, docs/screens holds renders that scripts/gate.sh compares, and AGENTS.md,
-# ARCHITECTURE.md, .agents/ and .github/workflows/ describe or drive the checks themselves.
+# ARCHITECTURE.md, .agents/ and everything under .github/ describe or drive the checks themselves,
+# and so do scripts/ci-changes.sh and scripts/test-ci-changes.sh (the workflow also forces the suite
+# for a diff that touches them or .github/, without asking this script).
 set -euo pipefail
 
 is_docs() { # PATH
   local p="$1" rest
   case "$p" in
     CONTRIBUTING.md|CODE_OF_CONDUCT.md|SECURITY.md|MAINTAINERS.md) return 0 ;;
-    .github/CODEOWNERS|.github/pull_request_template.md) return 0 ;;
-    .github/ISSUE_TEMPLATE/*.yml) rest="${p#.github/ISSUE_TEMPLATE/}"; [[ "$rest" != */* ]] && return 0 ;;
     docs/remote/PROTOCOL.md) return 0 ;;
     docs/*.md) rest="${p#docs/}"; [[ "$rest" != */* ]] && return 0 ;;
   esac

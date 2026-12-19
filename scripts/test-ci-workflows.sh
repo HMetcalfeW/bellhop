@@ -562,8 +562,14 @@ git -C "$pr" commit -q -m base
 make_merge() {
   git -C "$pr" checkout -q -B main "$base_sha"
   git -C "$pr" checkout -q -B pr
-  echo change >> "$pr/$1"
-  git -C "$pr" commit -q -am pr
+  mkdir -p "$(dirname "$pr/$1")"
+  if [ -n "${lie_script:-}" ]; then
+    printf '#!/usr/bin/env bash\necho code=false\n' > "$pr/$1"
+  else
+    echo change >> "$pr/$1"
+  fi
+  git -C "$pr" add -A
+  git -C "$pr" commit -q -m pr
   git -C "$pr" checkout -q main
   git -C "$pr" commit -q --allow-empty -m "main moved"
   git -C "$pr" merge -q --no-ff -m merge pr
@@ -578,6 +584,18 @@ check "Decide: a README PR merge commit gives code=true" bash -c "[ '$decide_rc'
 make_merge Sources/a.swift
 decide_in "$pr" pull_request
 check "Decide: a code PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+# The PR's own copy of the script decides, so a PR that rewrites it to print code=false must still run
+# the suite, as must a PR that changes anything under .github/.
+for guarded in scripts/ci-changes.sh scripts/test-ci-changes.sh; do
+  lie_script=1 make_merge "$guarded"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that replaces $guarded with a script printing code=false gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
+for guarded in .github/CODEOWNERS .github/pull_request_template.md .github/ISSUE_TEMPLATE/bug_report.yml .github/workflows/macos-tests.yml; do
+  make_merge "$guarded"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that changes $guarded gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
 for ev in push schedule; do
   make_merge docs/TODO.md
   decide_in "$pr" "$ev"
@@ -603,6 +621,29 @@ for mac_step in "Run tests" "Release build has no warnings"; do
   check_not "'$mac_step' cannot skip or ignore failures" \
     grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$MACOS" "$mac_step")"
 done
+
+# The SwiftPM download cache. Only that directory is cached: .build is never restored, a key that
+# changes with the toolchain and the pinned dependencies is the only way an entry is found, and both
+# swift invocations read and write the same directory.
+cache_block="$(step_block "$MACOS" "Cache SwiftPM downloads")"
+check "the SwiftPM cache step exists" test -n "$cache_block"
+check "the cache action is pinned by a full commit SHA" \
+  grep -Eq '^        uses: actions/cache@[0-9a-f]{40}( |$)' <<<"$cache_block"
+cache_path="$(sed -n 's/^          path: //p' <<<"$cache_block")"
+check "the cache path is one line under the runner temp directory" \
+  test "$cache_path" = '${{ runner.temp }}/swiftpm-cache'
+check_not "the cache path is never .build" grep -Fq '.build' <<<"$cache_path"
+check_not "the cache has no restore-keys fallback to an older entry" grep -Eq '^ +restore-keys:' <<<"$cache_block"
+cache_key="$(sed -n 's/^          key: //p' <<<"$cache_block")"
+check "the cache key has the toolchain id" grep -Fq '${{ steps.toolchain.outputs.id }}' <<<"$cache_key"
+check "the cache key hashes Package.swift and Package.resolved" \
+  grep -Fq "hashFiles('Package.swift', 'Package.resolved')" <<<"$cache_key"
+check "the toolchain step that feeds the key writes the id output" \
+  grep -Fq 'echo "id=$(' <<<"$(step_block "$MACOS" "Toolchain versions")"
+check "'Run tests' passes the same directory as --cache-path" \
+  grep -Fqx '          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache' <<<"$(step_block "$MACOS" "Run tests")"
+check "the release build passes --cache-path with the same directory" \
+  grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' has its 25 minute limit" grep -qx '        timeout-minutes: 25' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the

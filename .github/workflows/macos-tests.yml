@@ -54,6 +54,14 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # This step runs the PR's own copy of scripts/ci-changes.sh, so a PR could edit it to
+          # print code=false. A change to the decision scripts or to anything under .github/ is code
+          # whatever the script would say, and this check does not read the script. A `git diff`
+          # that fails also counts as a change.
+          if ! git diff --quiet 'HEAD^1' HEAD -- scripts/ci-changes.sh scripts/test-ci-changes.sh .github; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # A failure here fails the job with no output, and the suite job runs on a failed `changes`.
           scripts/ci-changes.sh --diff 'HEAD^1' HEAD | tee -a "$GITHUB_OUTPUT"
 

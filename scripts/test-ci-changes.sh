@@ -28,7 +28,6 @@ expect() {
 expect false "a docs-only PR (one markdown file under docs/)" docs/smart-titles.md
 expect false "docs-only: several allowlisted files" docs/TODO.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md MAINTAINERS.md
 expect false "docs-only: the wire protocol text" docs/remote/PROTOCOL.md
-expect false "docs-only: issue templates, PR template and CODEOWNERS" .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/config.yml .github/pull_request_template.md .github/CODEOWNERS
 
 # Code, and anything that is not on the allowlist: the suite runs.
 expect true "a code PR (Swift source)" Sources/Bellhop/App.swift
@@ -38,6 +37,13 @@ expect true "Package.swift" Package.swift
 expect true "Package.resolved" Package.resolved
 expect true "a Resources file" Resources/Info.plist
 expect true "a workflow change" .github/workflows/macos-tests.yml
+# The decision scripts and everything under .github/ are never docs, so a PR that edits them runs the suite.
+for guarded in scripts/ci-changes.sh scripts/test-ci-changes.sh scripts/test-ci-workflows.sh \
+  .github/workflows/lint.yml .github/required-status-checks.json .github/CODEOWNERS \
+  .github/pull_request_template.md .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/config.yml; do
+  expect true "$guarded is code" "$guarded"
+  expect true "$guarded next to a docs path is code" docs/TODO.md "$guarded"
+done
 expect true "a repo skill" .agents/skills/bellhop-grade-pr/SKILL.md
 expect true "AGENTS.md" AGENTS.md
 expect true "CLAUDE.md" CLAUDE.md
