@@ -218,6 +218,7 @@ enum Snapshot {
             writeSettingsShots(out)
             writeStatusItemShots(out, full: full, recent: recent)
             writeApprovalStatusItemShot(out)
+            writeAppearanceShots(out)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -238,9 +239,9 @@ enum Snapshot {
         writeCG(img, url)
     }
 
-    @MainActor static func render(_ view: some View) -> CGImage? {
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2
+    @MainActor static func render(_ view: some View, scale: CGFloat = 2) -> CGImage? {
+        let renderer = ImageRenderer(content: view.environment(\.displayScale, scale))
+        renderer.scale = scale
         return renderer.cgImage
     }
 
@@ -302,13 +303,14 @@ enum Snapshot {
         var readings: [UsageSource] { self == .waitingAgy ? [.claude, .codex] : sources }
     }
 
-    private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
+    private static func demoUsage(_ demo: UsageDemo, now: Date, nearLimit: Bool = false,
+                                  omitting: UsageSource? = nil) -> TaskUsage {
         let on = demo.sources
         let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
                               claudeStatus: on.contains(.claude) ? .installed : .absent,
                               agyStatus: on.contains(.agy) ? .installed : .absent, showCodex: on.contains(.codex))
-        let used: [UsageSource: Double] = [.claude: 78, .codex: 36, .agy: 52]
-        for source in demo.readings {
+        let used: [UsageSource: Double] = [.claude: nearLimit ? 92 : 78, .codex: 36, .agy: 52]
+        for source in demo.readings where source != omitting {
             let stale = demo == .stale || (demo == .staleAgy && source == .agy)
             let seenAt = now.addingTimeInterval(stale ? -3600 : -120)
             let limits = [
@@ -318,6 +320,82 @@ enum Snapshot {
             usage.record(UsageReading(windows: limits, seenAt: seenAt), for: source)
         }
         return usage
+    }
+
+    @MainActor private static func writeAppearanceShots(_ out: URL) {
+        let now = Date()
+        let demo = ApprovalDemo.realNotch
+        let store = demo.store
+        for index in 0..<10 {
+            let event: [String: Any] = ["session_id": "surface-\(index)", "hook_event_name": "SessionStart",
+                                        "cwd": demoRoot.appendingPathComponent("Projects/relay").path,
+                                        "source": "startup", "session_title": "Review the progress of the snapshot fixture \(index + 1)"]
+            store.ingest(["ts": now.timeIntervalSince1970 - 30 * Double(index + 1), "event": event], replay: true)
+        }
+        let history = HistoryStore(preview: [])
+        let ui = IslandUI()
+        ui.notch = demo.notch ?? ui.notch
+        ui.mode = .expanded
+        func capture(_ name: String, contrast: Bool = false, comparison: SessionStore? = nil) {
+            let fixture = comparison ?? store
+            let sessions = fixture.ordered
+            let mode = Metrics.mode(ui, sessions)
+            let height = max(90, Metrics.bodySize(mode, ui, sessions, [], now: now).height + 60)
+            let view = ZStack(alignment: .top) {
+                Backdrop().frame(width: 760, height: height)
+                IslandView(store: fixture, history: history, ui: ui, referenceDate: now)
+                    .frame(width: 760, height: height, alignment: .top)
+            }
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.bellhopSnapshotContrast, contrast)
+            write(view, out.appendingPathComponent("18-appearance-\(name).png"))
+        }
+
+        let comparison = demoStore()
+        for palette in [AppearancePreferences.Palette.glacier, .ember] {
+            ui.appearance.preferences = AppearancePreferences(palette: palette)
+            capture("\(palette.rawValue)-sessions", comparison: comparison)
+        }
+
+        ui.approval = demo.display(sessions: store.ordered, at: now)
+        ui.taskUsage = demoUsage(.staleAgy, now: now, nearLimit: true)
+        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember] {
+            ui.appearance.preferences = AppearancePreferences(palette: palette)
+            capture(palette.rawValue)
+        }
+        ui.appearance.preferences = .preview
+        capture("increase-contrast", contrast: true)
+        ui.appearance.preferences = AppearancePreferences(palette: .custom, light: .init(rawValue: 100)!,
+            customStops: .init(base: "FFFFFF", light: "FFFFFF", shadow: "FFFFFF")!)
+        capture("custom-white")
+        ui.appearance.preferences.customStops = .init(base: "000000", light: "000000", shadow: "000000")!
+        capture("custom-black")
+
+        ui.newTaskOpen = true
+        ui.newTaskModel = .demo(.codexDefault)
+        ui.taskUsage = demoUsage(.stale, now: now, nearLimit: true, omitting: .codex)
+        ui.appearance.preferences = AppearancePreferences(palette: .ember)
+        capture("ember-new-task")
+        ui.newTaskOpen = false
+
+        ui.mode = .peek
+        ui.peekID = store.ordered.first(where: { ui.approval.waiting.contains($0.id) })?.id
+        ui.appearance.preferences = AppearancePreferences(palette: .glacier, finish: .mist)
+        capture("mist-peek")
+
+        ui.mode = .expanded
+        let flat = DisplayInfo(frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                               visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 958), safeAreaTop: 0)
+        let placement = DisplayGeometry.placement(on: flat)
+        ui.notch = placement.notch
+        ui.hasNotch = placement.hasNotch
+        ui.appearance.preferences = AppearancePreferences(palette: .ember, finish: .rim)
+        capture("rim-no-notch")
+
+        let settings = SettingsModel.demo(route: .root)
+        settings.appearance.preferences = .preview
+        writeSettingsShot(settings, hover: nil, to: out.appendingPathComponent("18-appearance-settings.png"))
     }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
@@ -807,7 +885,7 @@ extension Snapshot {
 
     /// One settings page in the island's surface at its own height, over the fake menu bar.
     @MainActor private static func writeSettingsShot(_ model: SettingsModel, hover: SettingsAction?, to url: URL) {
-        let ui = IslandUI()
+        let ui = IslandUI(appearance: model.appearance)
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
         ui.hovered = hover.map { .settings($0) }

@@ -1,0 +1,155 @@
+import SwiftUI
+
+@Observable
+final class IslandAppearance {
+    var preferences: AppearancePreferences
+
+    init(_ preferences: AppearancePreferences = .classic) {
+        self.preferences = preferences
+    }
+}
+
+private struct IslandGradientActiveKey: EnvironmentKey { static let defaultValue = false }
+private struct IslandFullStateColorsKey: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+    var islandGradientActive: Bool {
+        get { self[IslandGradientActiveKey.self] }
+        set { self[IslandGradientActiveKey.self] = newValue }
+    }
+
+    var islandFullStateColors: Bool {
+        get { self[IslandFullStateColorsKey.self] }
+        set { self[IslandFullStateColorsKey.self] = newValue }
+    }
+}
+
+struct IslandSurface: ViewModifier {
+    let size: CGSize
+    let mode: IslandMode
+    let housing: CGSize
+    let preferences: AppearancePreferences
+    var bleed: CGFloat = 0
+    @Environment(\.displayScale) private var scale
+    @Environment(\.bellhopSnapshot) private var snapshot
+    @Environment(\.contrastIncreased) private var increasedContrast
+
+    static func request(size: CGSize, mode: IslandMode, housing: CGSize, preferences: AppearancePreferences,
+                        scale: CGFloat, increasedContrast: Bool) -> IslandGradient.Request? {
+        guard !increasedContrast else { return nil }
+        let kind: IslandGradient.Kind = switch mode {
+        case .collapsed: .notch
+        case .peek: .peek
+        case .expanded: .list
+        }
+        return IslandGradient.Request(appearance: preferences, size: size, scale: scale, kind: kind,
+                                      bottomRadius: Metrics.bottomRadius(mode), cameraHalfWidth: housing.width / 2,
+                                      protectsText: true)
+    }
+
+    func body(content: Content) -> some View {
+        let ear = Metrics.ear(mode)
+        let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(mode))
+        let request = Self.request(size: size, mode: mode, housing: housing, preferences: preferences,
+                                   scale: scale, increasedContrast: increasedContrast)
+        content
+            .environment(\.islandGradientActive, request != nil)
+            .environment(\.islandFullStateColors, preferences.usesFullStateColors)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .padding(.horizontal, ear)
+            .background {
+                ZStack(alignment: .top) {
+                    Theme.surface
+                    if let request {
+                        field(request)
+                            .frame(width: size.width, height: size.height)
+                        if housing.width > 0, housing.height > 0 {
+                            Theme.surface.frame(width: housing.width, height: housing.height)
+                        }
+                    }
+                }
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+            }
+            .clipShape(shape)
+            .background(shape.fill(Theme.surface).padding(.horizontal, -bleed))
+            .compositingGroup()
+            .shadow(color: .black.opacity(mode == .collapsed ? 0 : 0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
+    }
+
+    @ViewBuilder
+    private func field(_ request: IslandGradient.Request) -> some View {
+        if snapshot {
+            IslandFieldImage(image: IslandGradient.render(request), scale: request.scale)
+        } else {
+            CachedIslandField(request: request, preferences: preferences)
+        }
+    }
+}
+
+@Observable
+final class IslandGradientDisplay {
+    struct Frame {
+        let request: IslandGradient.Request
+        let preferences: AppearancePreferences
+        let image: CGImage
+    }
+
+    private var frame: Frame?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private let load: @MainActor (IslandGradient.Request) async -> CGImage?
+
+    convenience init() {
+        self.init(load: Self.cachedImage)
+    }
+
+    init(load: @escaping @MainActor (IslandGradient.Request) async -> CGImage?) {
+        self.load = load
+    }
+
+    private static func cachedImage(_ request: IslandGradient.Request) async -> CGImage? {
+        await IslandGradientCache.shared.image(for: request)
+    }
+
+    @MainActor func visibleFrame(for request: IslandGradient.Request, preferences: AppearancePreferences) -> Frame? {
+        // The current clip and camera mask already protect the housing while the new field draws.
+        guard let frame, frame.request == request || frame.preferences == preferences else { return nil }
+        return frame
+    }
+
+    @MainActor func update(_ request: IslandGradient.Request, preferences: AppearancePreferences) async {
+        guard !Task.isCancelled else { return }
+        generation &+= 1
+        let current = generation
+        let image = await load(request)
+        guard generation == current, !Task.isCancelled else { return }
+        frame = image.map { Frame(request: request, preferences: preferences, image: $0) }
+    }
+}
+
+private struct CachedIslandField: View {
+    let request: IslandGradient.Request
+    let preferences: AppearancePreferences
+    @State private var display = IslandGradientDisplay()
+
+    var body: some View {
+        let frame = display.visibleFrame(for: request, preferences: preferences)
+        IslandFieldImage(image: frame?.image, scale: frame?.request.scale ?? request.scale)
+            .task(id: request) {
+                await display.update(request, preferences: preferences)
+            }
+    }
+}
+
+private struct IslandFieldImage: View {
+    let image: CGImage?
+    let scale: CGFloat
+
+    var body: some View {
+        if let image {
+            Image(decorative: image, scale: scale)
+                .resizable()
+                .interpolation(.none)
+        }
+    }
+}
