@@ -1,0 +1,299 @@
+import AppKit
+import BellhopSupport
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+@MainActor @Suite struct IslandSurfaceTests {
+    private let bounds = CGSize(width: 560, height: 419)
+    private let housing = CGSize(width: 200, height: 37)
+
+    private final class Defaults: AppearanceDefaults {
+        var value: Any?
+        var writes = 0
+        func object(forKey key: String) -> Any? { value }
+        func set(_ value: Any?, forKey key: String) { self.value = value; writes += 1 }
+        func removeObject(forKey key: String) { value = nil; writes += 1 }
+    }
+
+    @Test func loadsBeforeTheFirstGearPressAndSharesAnInstanceWithSettings() throws {
+        _ = TestEnv.support
+        let defaults = Defaults()
+        try AppearancePreferences.Store(defaults: defaults).save(.preview)
+        let directory = soundTempDir("appearance-controller")
+        let controller = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
+                                          codexHooks: fakeCodexHooks(),
+                                          taskUsage: TaskUsage(codexRoot: directory, support: directory,
+                                                               hook: directory.appendingPathComponent("unused")),
+                                          appearance: SettingsServices.appearance(defaults: defaults))
+        controller.general = fakeGeneralControls()
+        let sound = SoundSettingsStore(file: directory.appendingPathComponent("sound.json"), legacySound: { nil })
+        let library = SoundLibrary(roots: [])
+        controller.soundStore = sound
+        controller.soundLibrary = library
+        controller.sounds = SoundPlayer(store: sound, library: library, output: RecordingOutput())
+
+        #expect(controller.settingsModel == nil)
+        #expect(controller.ui.appearance.preferences == .preview)
+        controller.wireSettings()
+        let settings = try #require(controller.settingsModel)
+        #expect(settings.appearance === controller.ui.appearance)
+        settings.appearance.preferences = AppearancePreferences(palette: .ember)
+        #expect(controller.ui.appearance.preferences.palette == .ember)
+        #expect(defaults.writes == 1)
+    }
+
+    @Test func requestUsesPointBoundsAndDisplayScaleAndFallsBackForBlackModes() throws {
+        let silk = AppearancePreferences.preview
+        func request(_ appearance: AppearancePreferences, scale: CGFloat = 2, contrast: Bool = false) -> IslandGradient.Request? {
+            IslandSurface.request(size: bounds, mode: .expanded, housing: housing, preferences: appearance,
+                                  scale: scale, increasedContrast: contrast)
+        }
+        let one = try #require(request(silk, scale: 1))
+        let two = try #require(request(silk))
+        #expect(one.width == two.width && one.height == two.height)
+        #expect(one.pixelWidth == 560 && two.pixelWidth == 1120)
+        #expect(one != two)
+        #expect(request(.classic) == nil)
+        #expect(request(AppearancePreferences(palette: .focus)) == nil)
+        #expect(request(silk, contrast: true) == nil)
+        #expect(request(silk, scale: 0) == nil)
+    }
+
+    @Test func layoutRetainsTheSurfaceIdentityWhenOnlyAgeChanges() async throws {
+        let date = Date()
+        let store = Snapshot.demoStore()
+        let sessions = store.ordered
+        let ui = IslandUI(appearance: IslandAppearance(.preview))
+        let before = Metrics.bodySize(.expanded, ui, sessions, [], now: date)
+        let after = Metrics.bodySize(.expanded, ui, sessions, [], now: date.addingTimeInterval(1))
+        let first = try #require(IslandSurface.request(size: before, mode: .expanded, housing: ui.cameraHousing,
+                                                       preferences: ui.appearance.preferences, scale: 2, increasedContrast: false))
+        let second = try #require(IslandSurface.request(size: after, mode: .expanded, housing: ui.cameraHousing,
+                                                        preferences: ui.appearance.preferences, scale: 2, increasedContrast: false))
+        let cache = IslandGradientCache()
+        let frame = try #require(await cache.image(for: first))
+        #expect(first == second)
+        #expect(await cache.image(for: second) === frame)
+    }
+
+    @Test func liveFieldBridgesModeAndDisplayChangesWhileDiscardingSupersededResults() async throws {
+        let appearance = AppearancePreferences.preview
+        let peek = try #require(IslandSurface.request(size: CGSize(width: 180, height: 60), mode: .peek,
+                                                       housing: housing, preferences: appearance, scale: 2, increasedContrast: false))
+        let expanded = try #require(IslandSurface.request(size: bounds, mode: .expanded, housing: housing,
+                                                           preferences: appearance, scale: 2, increasedContrast: false))
+        let external = try #require(IslandSurface.request(size: bounds, mode: .expanded, housing: .zero,
+                                                           preferences: appearance, scale: 1, increasedContrast: false))
+        let ember = AppearancePreferences(palette: .ember)
+        let changedPalette = try #require(IslandSurface.request(size: bounds, mode: .expanded, housing: .zero,
+                                                                 preferences: ember, scale: 1, increasedContrast: false))
+        let oldImage = try #require(IslandGradient.render(peek))
+        let externalImage = try #require(IslandGradient.render(external))
+        let requests = AsyncStream.makeStream(of: IslandGradient.Request.self)
+        var requestsIterator = requests.stream.makeAsyncIterator()
+        var pending: [IslandGradient.Request: CheckedContinuation<CGImage?, Never>] = [:]
+        let display = IslandGradientDisplay { request in
+            if request == peek { return oldImage }
+            return await withCheckedContinuation {
+                pending[request] = $0
+                requests.continuation.yield(request)
+            }
+        }
+        await display.update(peek, preferences: appearance)
+
+        let expanding = Task { await display.update(expanded, preferences: appearance) }
+        #expect(await requestsIterator.next() == expanded)
+        #expect(display.visibleFrame(for: expanded, preferences: appearance)?.image === oldImage)
+
+        let moving = Task { await display.update(external, preferences: appearance) }
+        #expect(await requestsIterator.next() == external)
+        pending.removeValue(forKey: expanded)?.resume(returning: nil)
+        await expanding.value
+        #expect(display.visibleFrame(for: external, preferences: appearance)?.image === oldImage)
+        pending.removeValue(forKey: external)?.resume(returning: externalImage)
+        await moving.value
+        #expect(display.visibleFrame(for: external, preferences: appearance)?.image === externalImage)
+        #expect(display.visibleFrame(for: changedPalette, preferences: ember) == nil)
+
+        let failing = Task { await display.update(expanded, preferences: appearance) }
+        #expect(await requestsIterator.next() == expanded)
+        #expect(display.visibleFrame(for: expanded, preferences: appearance)?.image === externalImage)
+        pending.removeValue(forKey: expanded)?.resume(returning: nil)
+        await failing.value
+        #expect(display.visibleFrame(for: expanded, preferences: appearance) == nil)
+    }
+
+    @Test func renderedFieldRespectsContrastAndHasNoPhantomCameraMask() throws {
+        let flat = try surface(.preview, camera: .zero)
+        let notched = try surface(.preview, camera: CGSize(width: 430, height: 50))
+        let increased = try surface(.preview, camera: housing, contrast: true)
+        let classic = try surface(.classic, camera: housing)
+        let focus = try surface(AppearancePreferences(palette: .focus), camera: housing)
+        let ear = Int(Metrics.ear(.expanded))
+
+        #expect(flat.rgb(ear + 100, 27) != [0, 0, 0])
+        #expect(notched.rgb(ear + 100, 27) == [0, 0, 0])
+        #expect(notched.rgb(ear + 510, 200) != [0, 0, 0])
+        #expect(increased.rgb(ear + 510, 200) == [0, 0, 0])
+        #expect(increased.bytes == classic.bytes)
+        #expect(focus.bytes == classic.bytes)
+    }
+
+    @Test func standaloneSettingsSharesTheFieldThroughItsGroupsAtBothScales() throws {
+        let ui = IslandUI(appearance: IslandAppearance(.preview))
+        ui.notch = housing
+        let view = SettingsIslandFrame(ui: ui, pageHeight: 250) {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: 130)
+                SettingsRow(height: 60) { Color.clear }
+                    .padding(.horizontal, SettingsGrid.inset)
+            }
+        }
+        .environment(\.bellhopSnapshot, true)
+        let one = Pixels(try #require(Snapshot.render(view, scale: 1)))
+        let two = Pixels(try #require(Snapshot.render(view, scale: 2)))
+        let black = Pixels(try #require(Snapshot.render(view.environment(\.bellhopSnapshotContrast, true))))
+        let x = Int(Metrics.ear(.expanded)) + 430
+        let y = 165
+        let group = two.rgb(x * 2, y * 2)
+
+        #expect(two.width == one.width * 2)
+        #expect(group[2] > group[0])
+        #expect(group != black.rgb(x * 2, y * 2))
+        #expect(zip(group, one.rgb(x, y)).allSatisfy { abs(Int($0) - Int($1)) <= 3 })
+    }
+
+    @Test(arguments: Phase.allCases)
+    func focusQuietsRoutineMarksAndPreservesDecisionsAndFailures(phase: Phase) {
+        #expect(phase.islandTintHex(fullStateColors: true) == phase.tintHex)
+        let expected = phase == .attention || phase == .error ? phase.tintHex : Theme.readyHex
+        #expect(phase.islandTintHex(fullStateColors: false) == expected)
+    }
+
+    @Test(arguments: [AppearancePreferences.Palette.glacier, .ember, .custom])
+    func gradientTextMeetsContrastTargetOverHover(palette: AppearancePreferences.Palette) throws {
+        let white = try #require(AppearancePreferences.GradientStops(base: "FFFFFF", light: "FFFFFF", shadow: "FFFFFF"))
+        let light = try #require(AppearancePreferences.Light(rawValue: 100))
+        let appearance = AppearancePreferences(palette: palette, light: light, customStops: white)
+        let pixels = try surface(appearance, camera: housing, scale: 2)
+        let ear = Int(Metrics.ear(.expanded)) * 2
+        // The neutral row backing and header content sit inside the rim, with a 20 pt inset.
+        let horizontal = (ear + 40)..<(ear + Int(bounds.width * 2) - 40)
+        let vertical = 38 * 2..<(Int(bounds.height) - 10) * 2
+        let alpha = Theme.islandGradientTextOpacity
+        let hover = (0...255).map { Double($0) / 255 * 0.94 + 0.06 }
+        let background = hover.map(ColorMath.linear)
+        let foreground = hover.map { ColorMath.linear(alpha + (1 - alpha) * $0) }
+        var minimum = Double.infinity
+        for y in vertical {
+            for x in horizontal {
+                let i = (y * pixels.width + x) * 4
+                let r = Int(pixels.bytes[i]), g = Int(pixels.bytes[i + 1]), b = Int(pixels.bytes[i + 2])
+                let bg = 0.2126 * background[r] + 0.7152 * background[g] + 0.0722 * background[b]
+                let fg = 0.2126 * foreground[r] + 0.7152 * foreground[g] + 0.0722 * foreground[b]
+                minimum = min(minimum, (fg + 0.05) / (bg + 0.05))
+            }
+        }
+        #expect(minimum >= 4.5, "Contrast over the brightest sampled \(palette.rawValue) region was \(minimum)")
+    }
+
+    @Test(arguments: [0, 1, 2, 3])
+    func fullListWithApprovalReservesOnlyTheMeasuredUsageHeight(count: Int) throws {
+        let approval = ApprovalDemo.realNotch
+        let store = approval.store
+        let now = Date()
+        for index in 0..<12 {
+            store.ingest(envelope("SessionStart", session: "surface-fixture-\(index)",
+                                  ts: now.timeIntervalSince1970 - Double(index)), replay: true)
+        }
+        let sessions = store.ordered
+        let ui = IslandUI(appearance: IslandAppearance(.preview))
+        ui.approval = approval.display(sessions: sessions, at: now)
+        #expect(ui.approval.open != nil)
+        #expect(Metrics.contentHeight(sessions, [], historyOpen: false, historyExpanded: false,
+                                      frozen: nil, setup: nil) >= Metrics.maxList)
+        let before = Metrics.bodySize(.expanded, ui, sessions, [], now: now)
+        let directory = TestEnv.temporaryDirectory
+        let usage = TaskUsage(codexRoot: directory, support: directory, hook: directory.appendingPathComponent("unused"),
+                              claudeStatus: count > 0 ? .installed : .absent,
+                              agyStatus: count > 2 ? .installed : .absent, showCodex: count > 1)
+        let short = try #require(LimitWindow(minutes: 300, used: 92, reset: now.timeIntervalSince1970 + 3630))
+        let week = try #require(LimitWindow(minutes: 10_080, used: 54, reset: now.timeIntervalSince1970 + 172_830))
+        for source in UsageSource.allCases where usage.shows(source) {
+            let readAt = source == .agy ? now.addingTimeInterval(-3600) : now
+            usage.record(UsageReading(windows: [short, week], seenAt: readAt), for: source)
+        }
+        ui.taskUsage = usage
+        #expect(usage.stripLines(now: now).count == count)
+        #expect(Metrics.bodySize(.expanded, ui, sessions, [], now: now).height == before.height + UsageStrip.height(lines: count))
+        for source in usage.stripLines(now: now) {
+            let summary = usage.summary(for: source, now: now)
+            let labels = UsageStrip.windows(summary, now: now)
+            #expect(labels.map(\.remaining) == ["5h 8% left", "Week 46% left"])
+            #expect(labels.map(\.reset) == ["resets in 1h", "resets in 2d"])
+            #expect(labels.map(\.isLow) == [true, false])
+            #expect(UsageLabel.detail(summary, now: now).hasPrefix(source == .agy ? "Stale" : "Read"))
+        }
+    }
+
+    @Test func usageBackingPreservesTheRimOnBothSides() throws {
+        let now = Date()
+        let directory = TestEnv.temporaryDirectory
+        let usage = TaskUsage(codexRoot: directory, support: directory, hook: directory.appendingPathComponent("unused"),
+                              claudeStatus: .installed, agyStatus: .absent, showCodex: false)
+        let window = try #require(LimitWindow(minutes: 300, used: 92, reset: now.timeIntervalSince1970 + 3630))
+        usage.record(UsageReading(windows: [window], seenAt: now), for: UsageSource.claude)
+        let appearance = AppearancePreferences(palette: .ember, finish: .rim)
+        let plain = try surface(appearance, camera: .zero)
+        let view = VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            UsageStrip(usage: usage, now: now)
+            Color.clear.frame(height: Metrics.footer)
+        }
+        .modifier(IslandSurface(size: bounds, mode: .expanded, housing: .zero, preferences: appearance))
+        .environment(\.bellhopSnapshot, true)
+        let withUsage = Pixels(try #require(Snapshot.render(view, scale: 1)))
+        let ear = Int(Metrics.ear(.expanded))
+        let bottom = Int(bounds.height - Metrics.footer)
+        let band = (bottom - Int(UsageStrip.height(lines: 1)))..<bottom
+
+        for x in [ear + 2, ear + Int(bounds.width) - 3] {
+            #expect(band.allSatisfy { withUsage.rgb(x, $0) == plain.rgb(x, $0) })
+        }
+        let middle = bottom - Int(UsageStrip.lineHeight / 2)
+        let interior = ear + 500
+        #expect(withUsage.rgb(interior, middle).max()! < plain.rgb(interior, middle).max()!)
+    }
+
+    private func surface(_ appearance: AppearancePreferences, camera: CGSize,
+                         contrast: Bool = false, scale: CGFloat = 1) throws -> Pixels {
+        let view = Color.clear.modifier(IslandSurface(size: bounds, mode: .expanded, housing: camera, preferences: appearance))
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.bellhopSnapshotContrast, contrast)
+        return Pixels(try #require(Snapshot.render(view, scale: scale)))
+    }
+
+    private struct Pixels {
+        let width: Int
+        let bytes: [UInt8]
+
+        init(_ image: CGImage) {
+            width = image.width
+            var raw = [UInt8](repeating: 0, count: image.width * image.height * 4)
+            raw.withUnsafeMutableBytes { bytes in
+                let context = CGContext(data: bytes.baseAddress, width: image.width, height: image.height,
+                                        bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            }
+            bytes = raw
+        }
+
+        func rgb(_ x: Int, _ y: Int) -> [UInt8] {
+            let offset = (y * width + x) * 4
+            return Array(bytes[offset..<offset + 3])
+        }
+    }
+}

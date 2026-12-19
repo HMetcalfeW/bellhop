@@ -173,7 +173,7 @@ private struct WeakController: @unchecked Sendable {
 final class IslandController: NSObject {
     let store: SessionStore
     let history: HistoryStore
-    let ui = IslandUI()
+    let ui: IslandUI
     let codexHooks: CodexHooks
     let taskUsage: TaskUsage
     let phoneNotifications: PhoneNotifications?
@@ -417,9 +417,11 @@ final class IslandController: NSObject {
     private var foundAgents: Set<HookAgent> = []
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
-         taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil) {
+         taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil,
+         appearance: IslandAppearance = IslandAppearance()) {
         self.store = store
         self.history = history
+        self.ui = IslandUI(appearance: appearance)
         self.codexHooks = codexHooks
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
@@ -534,6 +536,7 @@ final class IslandController: NSObject {
                 folders: { [store] in store.sessions.values.sorted { $0.updatedAt > $1.updatedAt }.map(\.cwd) },
                 reveal: { [weak self] in self?.revealInFinder($0) },
                 restart: restartModel()),
+            appearance: ui.appearance,
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications

@@ -52,6 +52,12 @@ struct IslandScrollRequest: Equatable {
 
 @Observable
 final class IslandUI {
+    let appearance: IslandAppearance
+
+    init(appearance: IslandAppearance = IslandAppearance()) {
+        self.appearance = appearance
+    }
+
     var mode: IslandMode = .collapsed
     var hovering = false
     var hovered: IslandTarget?
@@ -97,6 +103,7 @@ final class IslandUI {
     var editorOpen: Bool { finderOpen || newTaskOpen || settingsOpen }
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
+    var cameraHousing: CGSize { hasNotch ? notch : .zero }
     /// The first-run guide the empty list shows, or nil for the ordinary empty line. The controller is its only writer.
     var setup: SetupGuide?
     /// The window is hidden: every animation stops.
@@ -472,8 +479,6 @@ struct IslandView: View {
         let mode = Metrics.mode(ui, sessions)
         let size = Metrics.bodySize(mode, ui, sessions, hist, now: now)
         let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now)
-        let ear = Metrics.ear(mode)
-        let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(mode))
         // The island closes as it shrinks: Back from a tall settings page.
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
         let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
@@ -485,14 +490,8 @@ struct IslandView: View {
         let quiet = RowText.isQuiet(sessions, now: now)
 
         return content(mode, sessions, hist, quiet: quiet, now: now)
-            .frame(width: size.width, height: size.height, alignment: .top)
-            .padding(.horizontal, ear)
-            .background(Theme.surface)
-            .clipShape(shape)
-            .background(shape.fill(Theme.surface).padding(.horizontal, -grow))
-            // The shadow is drawn on the flattened island, so a white tile is not shadowed under its own glyph.
-            .compositingGroup()
-            .shadow(color: .black.opacity(mode == .collapsed ? 0 : 0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
+            .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
+                                    preferences: ui.appearance.preferences, bleed: grow))
             .animation(spring, value: mode)
             .animation(spring, value: size)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -624,6 +623,7 @@ struct NoticeMark: View {
 
 struct RightWing: View {
     let sessions: [AgentSession]
+    @Environment(\.islandFullStateColors) private var fullStateColors
 
     var body: some View {
         if let c = RowText.wingCount(sessions) {
@@ -631,7 +631,7 @@ struct RightWing: View {
                 StateDot(phase: c.phase, diameter: 6, pulses: c.pulses)
                 Text("\(c.count)")
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(c.phase.tint)
+                    .foregroundStyle(Color(hex: c.phase.islandTintHex(fullStateColors: fullStateColors)))
             }
         }
     }

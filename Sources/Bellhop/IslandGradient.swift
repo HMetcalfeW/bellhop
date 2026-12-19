@@ -18,12 +18,13 @@ enum IslandGradient {
         fileprivate let radius: Double
         fileprivate let cameraHalfWidth: Double
         fileprivate let corridor: Double
+        fileprivate let protectsText: Bool
         fileprivate let finish: AppearancePreferences.Finish
         fileprivate let strength: Double
         fileprivate let stops: [String]
 
         init?(appearance: AppearancePreferences, size: CGSize, scale: CGFloat, kind: Kind,
-              bottomRadius: CGFloat? = nil, cameraHalfWidth: CGFloat? = nil) {
+              bottomRadius: CGFloat? = nil, cameraHalfWidth: CGFloat? = nil, protectsText: Bool = false) {
             guard let stops = appearance.gradientStops else { return nil }
             let width = Double(size.width)
             let height = Double(size.height)
@@ -46,6 +47,7 @@ enum IslandGradient {
             self.radius = min(radius, width / 2, height / 2)
             self.cameraHalfWidth = min(camera, width / 2)
             self.corridor = kind == .list && appearance.detail != .detailed ? smooth((width - 460) / 85) : 0
+            self.protectsText = protectsText
             self.finish = appearance.finish
             self.strength = Double(appearance.light.rawValue) / 100
             self.stops = [stops.base, stops.light, stops.shadow]
@@ -86,6 +88,8 @@ enum IslandGradient {
 
     // Interpolating before quantizing preserves the subtle transitions in dark sRGB colors.
     private static let linear = (0...256).map { ColorMath.linear(Double($0) / 255) }
+    private static let labelKnee = 0.080
+    private static let labelKneeSRGB = ColorMath.gamma(labelKnee) * 255
 
     private static func linearChannel(_ channel: Double) -> Double {
         let lo = Int(channel)
@@ -238,7 +242,8 @@ enum IslandGradient {
             let limit = (notch ? 0.022 : 0.063) + y.open * x.glare * x.corridor + 0.31 * bell(edge / 5)
             let line = (rim ? 0.94 : 0.56) * bell(edge / (rim ? 1.9 : 1.12)) * request.strength
             let reflection = (base * (1 - u) + light * u + 65) * line
-            return (dim(color, limit: limit) + (dither + sheen) + reflection) * fade
+            let field = (dim(color, limit: limit) + (dither + sheen) + reflection) * fade
+            return request.protectsText ? protectLabels(field, edge: edge) : field
         }
 
         private func silk(_ x: Column, _ y: Row, p: Double, q: Double, r: Double)
@@ -269,9 +274,27 @@ enum IslandGradient {
         private func dim(_ color: SIMD3<Double>, limit: Double) -> SIMD3<Double> {
             let peak = max(color.x, color.y, color.z)
             let rgb = color * (peak > 254 ? 254 / peak : 1)
-            let luminance = 0.2126 * linearChannel(rgb.x) + 0.7152 * linearChannel(rgb.y) + 0.0722 * linearChannel(rgb.z)
-            guard luminance >= 0.5 * limit else { return rgb }
-            return rgb * pow((1 - 0.25 * limit / luminance) * limit / luminance, 0.495)
+            let luma = luminance(rgb)
+            guard luma >= 0.5 * limit else { return rgb }
+            return rgb * pow((1 - 0.25 * limit / luma) * limit / luma, 0.495)
+        }
+
+        private func protectLabels(_ field: SIMD3<Double>, edge: Double) -> SIMD3<Double> {
+            guard max(field.x, field.y, field.z) > labelKneeSRGB, edge > 0 else { return field }
+            let rgb = SIMD3(min(max(field.x, 0), 255), min(max(field.y, 0), 255), min(max(field.z, 0), 255))
+            let light = luminance(rgb)
+            let excess = light - labelKnee
+            guard excess > 0 else { return rgb }
+            // Preserve dark gradients and ease bright spill below the contrast ceiling for text
+            // and hover fills. The thin reflection along the perimeter remains outside the text.
+            let range = 0.044
+            let target = labelKnee + range * excess / (range + excess)
+            let factor = pow(target / light, 1 / 2.2)
+            return rgb * (1 - (1 - factor) * smooth(edge / 8))
+        }
+
+        private func luminance(_ rgb: SIMD3<Double>) -> Double {
+            0.2126 * linearChannel(rgb.x) + 0.7152 * linearChannel(rgb.y) + 0.0722 * linearChannel(rgb.z)
         }
     }
 }
