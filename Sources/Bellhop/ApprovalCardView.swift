@@ -44,6 +44,8 @@ enum ApprovalLayout {
     static let noticeSize: CGFloat = 11
     static let footGap: CGFloat = 8
     static let buttonHeight: CGFloat = 24
+    /// How far the "Answer in Terminal" target reaches past its label.
+    static let linkSlop: CGFloat = 8
     /// The width the card gives its text: the card less the list's inset, its own inset, the mark
     /// and the gap after it. The detail box fills it, and its inner width is `ApprovalDetail.boxWidth`.
     static let textColumn: CGFloat = Metrics.expandedWidth - 2 * 10 - 2 * cardInset - Metrics.markColumn - 12
@@ -375,9 +377,15 @@ struct ApprovalCardView: View {
             .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .lineLimit(1)
             .fixedSize()
+        // The target is as tall as a button and reaches `ApprovalLayout.linkSlop` past the label, because a
+        // click must land inside the target's exact frame.
+        let hit = label
+            .padding(.trailing, ApprovalLayout.linkSlop)
+            .frame(height: ApprovalLayout.buttonHeight, alignment: .leading)
+            .contentShape(Rectangle())
         return Group {
             if live {
-                label.islandTarget(target).modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
+                hit.islandTarget(target).modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
             } else {
                 label
             }
@@ -470,7 +478,7 @@ struct ApprovalButton: View {
     private var fill: AnyShapeStyle {
         switch style {
         case .allow: hot ? AnyShapeStyle(Theme.knob) : AnyShapeStyle(Theme.text1)
-        case .deny: AnyShapeStyle(Theme.fillTile)
+        case .deny: AnyShapeStyle(Theme.fillDeny)
         }
     }
 }

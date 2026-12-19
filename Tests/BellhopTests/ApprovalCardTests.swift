@@ -297,33 +297,72 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.frame(.approval(.terminal("a"))) != nil)
     }
 
-    /// The card of the most rows and the longest directory, as tall as it can be. The sum is the card as it
-    /// was laid out at a 15 pt row: no row size or row count may make the island taller than this.
-    private static let tallestCardBudget: CGFloat = 2 * 10 + 16 + 4 + 15 + 2 * 15 + 6 + (20 * 15 + 2 * 6) + 4 + 15 + 8 + 24
-
-    @Test func theRowBudgetIsWhatFitsTheSameDetailHeight() {
-        let fits = Int((ApprovalLayout.maxDetailHeight / ApprovalLayout.rowHeight).rounded(.down))
-        #expect(ApprovalDetail.maxRows == fits)
-        #expect(CGFloat(ApprovalDetail.maxRows) * ApprovalLayout.rowHeight <= ApprovalLayout.maxDetailHeight)
-        #expect(CGFloat(ApprovalDetail.maxRows + 1) * ApprovalLayout.rowHeight > ApprovalLayout.maxDetailHeight,
-                "one more row would have fitted")
-        #expect(ApprovalLayout.maxDetailHeight == 300, "the box height the card has always been allowed")
+    @Test(arguments: [false, true])
+    func theTerminalTargetIsAsTallAsAButtonAndAClickOnItAnswersInTheTerminal(incomplete: Bool) async throws {
+        let r = incomplete
+            ? request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
+            : request("r1", session: "a")
+        try #require(r.canAllow != incomplete)
+        let rig = try await CardRig.make([r])
+        try await rig.armTheCard()
+        let link = try rig.rect(.approval(.terminal("a")))
+        let deny = try rig.rect(.approval(.deny("r1")))
+        #expect(link.height >= ApprovalLayout.buttonHeight, "the link is \(link.height) pt tall")
+        #expect(link.width >= 100 + ApprovalLayout.linkSlop, "and \(link.width) pt wide")
+        #expect(!link.intersects(deny), "it does not overlap Deny")
+        if let allow = rig.frame(.approval(.allow("r1"))) { #expect(!link.intersects(allow)) }
+        // A click just inside the bottom corner of the target, outside the label's own text line.
+        let v = try #require(rig.panel.contentView)
+        let inside = CGPoint(x: link.maxX - 2, y: link.maxY - 2)
+        rig.pointer.value = NSPoint(x: rig.panel.frame.minX + inside.x, y: rig.panel.frame.maxY - inside.y)
+        rig.controller.refreshPointer()
+        rig.controller.click(inWindow: v.convert(CGPoint(x: inside.x, y: v.isFlipped ? inside.y : v.bounds.height - inside.y), to: nil),
+                             timestamp: rig.clock.value, clickCount: 1)
+        await rig.turn()
+        #expect(rig.events.value == ["handBack a", "jump a"], "\(rig.events.value)")
     }
 
-    @Test func theTallestCardIsNoTallerThanItWasAtTheLargerRowSize() {
+    /// The tallest card (most detail rows, two directory rows, the notice) stays at or under this many points, so
+    /// raising the row count or the row height can never make the island taller than the cap allows.
+    private static let tallestCardCap: CGFloat = 2 * 10 + 16 + 4 + 15 + 2 * 15 + 6 + (20 * 15 + 2 * 6) + 4 + 15 + 8 + 24
+
+    @Test func theDetailBoxHoldsExactlyTheRowsThatFitItsMaximumHeight() {
+        #expect(ApprovalDetail.maxRows == 24)
+        #expect(ApprovalLayout.rowHeight == 12.5)
+        #expect(24 * ApprovalLayout.rowHeight == ApprovalLayout.maxDetailHeight)
+        #expect(25 * ApprovalLayout.rowHeight > ApprovalLayout.maxDetailHeight)
+        #expect(ApprovalLayout.maxDetailHeight == 300)
+    }
+
+    @Test func theTallestCardStaysUnderTheCapAndTheDetailBoxUnderItsMaximum() {
         let tallest = ApprovalLayout.cardHeight(directoryRows: ApprovalDetail.maxDirectoryRows,
                                                 detailRows: ApprovalDetail.maxRows, complete: false)
-        #expect(tallest <= Self.tallestCardBudget, "\(tallest) against \(Self.tallestCardBudget)")
+        #expect(Self.tallestCardCap == 454)
+        #expect(tallest <= Self.tallestCardCap, "\(tallest) against \(Self.tallestCardCap)")
+        #expect((444...446).contains(tallest), "the tallest card is \(tallest) pt")
+        #expect(CGFloat(ApprovalDetail.maxRows) * ApprovalLayout.rowHeight <= ApprovalLayout.maxDetailHeight)
         #expect(ApprovalDetail.fontSize >= 10, "never smaller than 10 pt")
         let tallGlyphs = NSAttributedString(string: "Aljgpqy|_()[]{}$@\u{C5}\u{E7}", attributes: [.font: ApprovalDetail.font])
         let ink = CTLineGetImageBounds(CTLineCreateWithAttributedString(tallGlyphs), nil)
         #expect(ink.height <= ApprovalLayout.rowHeight, "the tallest glyphs (\(ink.height) pt) fit a row")
     }
 
+    private final class IdealWidth { var value: CGFloat = 0 }
+
     @Test func theTooLongNoticeIsOneRowInTheTextColumn() {
         let width = NSAttributedString(string: ApprovalCardView.tooLongNotice,
                                        attributes: [.font: NSFont.systemFont(ofSize: ApprovalLayout.noticeSize)]).size().width
-        #expect(width <= ApprovalLayout.textColumn, "\(width) against \(ApprovalLayout.textColumn)")
+        #expect(width <= ApprovalLayout.textColumn - 8, "\(width) against \(ApprovalLayout.textColumn)")
+        // The width SwiftUI's own Text asks for, which is what lineLimit(1) would truncate.
+        let ideal = IdealWidth()
+        let view = Text(ApprovalCardView.tooLongNotice).font(.system(size: ApprovalLayout.noticeSize)).fixedSize()
+            .background(GeometryReader { proxy in
+                ideal.value = proxy.size.width
+                return Color.clear
+            })
+        _ = ImageRenderer(content: view).cgImage
+        #expect(ideal.value > 0)
+        #expect(ideal.value <= ApprovalLayout.textColumn - 8, "drawn \(ideal.value) against \(ApprovalLayout.textColumn)")
         #expect(ApprovalCardView.tooLongNotice.contains("denied"))
         #expect(ApprovalCardView.tooLongNotice.contains("terminal"))
     }
@@ -1228,6 +1267,25 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(abs(text3.1 - text2.0) <= 1, "text3 lifted \(text3.1), text2 \(text2.0)")
         let fill = (try level(Theme.fillControl, false), try level(Theme.fillControl, true))
         #expect(fill.1 > fill.0, "fillControl \(fill)")
+    }
+
+    private func denyPixel(increased: Bool) throws -> Double {
+        let button = ApprovalButton(label: "Deny", key: "\u{2318}D", style: .deny)
+            .background(Color.black)
+            .environment(\.bellhopSnapshotContrast, increased)
+        // 4 pt in from the left edge at 2x, mid height: inside the fill, left of the label.
+        return try red(button, x: 8, y: Int(ApprovalLayout.buttonHeight))
+    }
+
+    @Test func denyIsALiveGreyThatStepsUpUnderIncreaseContrast() throws {
+        let normal = try denyPixel(increased: false)
+        let increased = try denyPixel(increased: true)
+        let control = try red(Rectangle().fill(Theme.fillControl).frame(width: 20, height: 20).background(Color.black), x: 10, y: 10)
+        let link = try red(Rectangle().fill(Color.clear).frame(width: 20, height: 20).background(Color.black), x: 10, y: 10)
+        #expect(increased - normal >= 8, "Deny \(normal) normal, \(increased) with Increase Contrast")
+        #expect(normal > control, "Deny \(normal) is brighter than the flat control fill \(control)")
+        #expect(normal - link >= 60, "Deny \(normal) is a filled button; the terminal link has no fill (\(link))")
+        #expect(Theme.fillDeny.color(increased: true) != Theme.fillDeny.color(increased: false))
     }
 
     /// The header band of a 2x render as ink runs: a run is columns with any pixel lighter than the
