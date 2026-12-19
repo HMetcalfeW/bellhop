@@ -822,6 +822,7 @@ extension Snapshot {
 enum SmartSettingsDemoState: String, CaseIterable {
     case off, needsKey = "needs-key", ready, tested, rejected, command, commandMissing = "command-missing"
     case commandTestFailed = "command-test-failed"
+    case keySaved = "key-saved", commandReplacement = "command-replacement"
     case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
     case modelNotFound = "model-not-found"
     case rootReady = "root-ready", rootRejected = "root-rejected"
@@ -851,7 +852,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
     var hover: SettingsAction? {
         switch self {
-        case .ready: .smart(.select(.claudeAPI))
+        case .keySaved: .smart(.select(.claudeAPI))
         case .modelList: .smart(.chooseModel("claude-opus-4-1-20250805"))
         case .rootReady: .openPage(.smart)
         default: nil
@@ -864,6 +865,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
         switch self {
         case .off: break
         case .needsKey: s.provider = .claudeAPI
+        case .keySaved: s.keyStatus = key
         case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelBadID:
             s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 37
         case .tested:
@@ -874,6 +876,9 @@ enum SmartSettingsDemoState: String, CaseIterable {
         case .command:
             s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.commandModel = "haiku"
             s.requestsToday = 9
+        case .commandReplacement:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer")
+            s.pendingCommandStatus = .chosen(fileName: "my-local-title-writer")
         case .commandMissing:
             s.provider = .command; s.commandStatus = .notFound(fileName: "title-writer")
         case .commandTestFailed:

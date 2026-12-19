@@ -193,7 +193,6 @@ enum SettingsLayout {
     static let footerLineHeight: CGFloat = 15
 
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
-    /// Four 48 pt provider rows, the footer and the four rows under it.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.

@@ -16,7 +16,7 @@ struct SmartClassifierConfig {
     let model: String
     let commandPath: String?
     let commandModel: String
-    let key: () -> String?
+    let key: @MainActor () -> String?
     let http: SmartHTTP
     let onDeviceModel: OnDeviceModel
 }
@@ -192,7 +192,10 @@ final class SmartTextService {
     private(set) var modelList: SmartModelListState = .notLoaded
     private var modelListAskedAt: Date?
     private var clipboardHadNoKey = false
+    private var keySaveFailed = false
     private var commandStatus: SmartCommandStatus = .none
+    private var pendingCommandStatus: SmartCommandStatus?
+    private var commandSetupFailure: SmartCommandStatus?
 
     init(store: SessionStore, prefs: SmartPrefs, secrets: SecretStore, http: SmartHTTP, cacheURL: URL,
          clock: @escaping () -> Date, calendar: Calendar = .current, clipboard: SmartClipboard = .live,
@@ -242,6 +245,9 @@ final class SmartTextService {
         state.requestsToday = requestsToday
         state.modelList = modelList
         state.clipboardHadNoKey = clipboardHadNoKey
+        state.keySaveFailed = keySaveFailed
+        state.pendingCommandStatus = pendingCommandStatus
+        state.commandSetupFailure = commandSetupFailure
         state.onDeviceStatus = onDeviceStatus
         state.refusedTask = refusal?.task
         return state
@@ -300,7 +306,17 @@ final class SmartTextService {
     // MARK: Settings changes
 
     func select(_ provider: SmartProvider) {
-        guard provider != prefs.provider else { return }
+        if provider == .onDevice { refreshOnDevice() }
+        if provider == .command {
+            refreshCommandStatus()
+            onChange?()
+        }
+        guard settingsState.canSelect(provider) else { return }
+        if provider == .claudeAPI { prefs.keyUse = .allowed }
+        if provider == .command, let pending = prefs.pendingCommandPath {
+            prefs.commandPath = pending
+            prefs.pendingCommandPath = nil
+        }
         prefs.provider = provider
         settingsChanged()
     }
@@ -308,26 +324,41 @@ final class SmartTextService {
     func setModel(_ id: String) {
         guard SmartModels.isValidID(id), id != prefs.model else { return }
         prefs.model = id
-        settingsChanged()
+        if prefs.provider == .claudeAPI { settingsChanged() } else { onChange?() }
     }
 
     func setCommandModel(_ text: String) {
         let before = prefs.commandModel
         prefs.commandModel = text
         guard prefs.commandModel != before else { return }
-        settingsChanged()
+        if prefs.provider == .command { settingsChanged() } else { onChange?() }
     }
 
-    /// The file the user chose. Choosing one also picks Custom Command.
-    func setCommand(_ url: URL) {
-        prefs.commandPath = url.path
-        prefs.provider = .command
-        settingsChanged()
+    /// Replacing an active program keeps the current one running until the replacement is activated.
+    @discardableResult
+    func setCommand(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        let status = SmartSettingsState.checkCommand(url.path)
+        guard case .chosen = status else {
+            commandSetupFailure = status
+            onChange?()
+            return false
+        }
+        commandSetupFailure = nil
+        if prefs.provider == .command {
+            prefs.pendingCommandPath = url.path
+        } else {
+            prefs.commandPath = url.path
+            prefs.pendingCommandPath = nil
+        }
+        refreshCommandStatus()
+        onChange?()
+        return true
     }
 
     /// Re-reads the preferences after any of them changed: a new key, model, command or provider
     /// clears every stop and every in-flight request. Off also clears the smart text.
-    func settingsChanged() {
+    private func settingsChanged() {
         epoch += 1
         hardStop = nil
         consecutiveFailures = 0
@@ -336,8 +367,8 @@ final class SmartTextService {
         taskRuns = [:]
         waiting.removeAll()
         test = .idle
+        if modelList == .notLoaded { modelListAskedAt = nil }
         refreshCommandStatus()
-        onDeviceStatus = onDeviceModel.status()
         if prefs.provider == .off { clearEverything() }
         onChange?()
     }
@@ -362,6 +393,7 @@ final class SmartTextService {
 
     private func refreshCommandStatus() {
         commandStatus = prefs.commandPath.map(SmartSettingsState.checkCommand) ?? .none
+        pendingCommandStatus = prefs.pendingCommandPath.map(SmartSettingsState.checkCommand)
     }
 
     private func clearEverything() {
@@ -383,45 +415,55 @@ final class SmartTextService {
     /// only its last four characters in the preferences and clears the clipboard if it still holds it.
     @discardableResult
     func pasteKey() -> Bool {
+        guard prefs.keyUse != .removalFailed else { return false }
         let raw = clipboard.read() ?? ""
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SmartKey.isPlausible(key), ClaudeAPI.isHeaderSafe(key) else {
-            noKeyOnClipboard()
+            showKeySetupFailure(saveFailed: false)
             return false
         }
+        let previous = prefs.keyUse
+        if prefs.provider == .claudeAPI { prefs.keyUse = .pendingActivation }
         do {
             try secrets.save(Data(key.utf8))
         } catch {
-            noKeyOnClipboard()
+            prefs.keyUse = previous
+            showKeySetupFailure(saveFailed: true)
             return false
         }
         prefs.keyHint = key
         clipboard.clearIfHolding(raw)
         clipboardHadNoKey = false
+        keySaveFailed = false
         modelList = .notLoaded
         modelListAskedAt = nil
-        prefs.provider = .claudeAPI
-        settingsChanged()
-        track { [self] in await loadModels(force: true) }
+        if prefs.provider == .claudeAPI { settingsChanged() } else { onChange?() }
         return true
     }
 
-    private func noKeyOnClipboard() {
-        clipboardHadNoKey = true
+    private func showKeySetupFailure(saveFailed: Bool) {
+        clipboardHadNoKey = !saveFailed
+        keySaveFailed = saveFailed
         onChange?()
         schedule(Self.noticeSeconds) { [weak self] in
-            guard let self, self.clipboardHadNoKey else { return }
+            guard let self, self.clipboardHadNoKey || self.keySaveFailed else { return }
             self.clipboardHadNoKey = false
+            self.keySaveFailed = false
             self.onChange?()
         }
     }
 
     func removeKey() {
-        try? secrets.delete()
-        prefs.keyHint = nil
+        do {
+            try secrets.delete()
+            prefs.keyHint = nil
+            prefs.keyUse = .allowed
+        } catch {
+            prefs.keyUse = .removalFailed
+        }
         modelList = .notLoaded
         modelListAskedAt = nil
-        settingsChanged()
+        if prefs.provider == .claudeAPI { settingsChanged() } else { onChange?() }
     }
 
     private func storedKey() -> String? {
@@ -590,15 +632,16 @@ final class SmartTextService {
     private func pump() {
         while runningCount < Self.concurrency(for: prefs.provider), !waiting.isEmpty {
             let job = waiting.removeFirst()
-            guard job.epoch == epoch, canSend(job.request.task), let classifier = makeClassifier(classifierConfig()),
-                  countRequest() else { continue }
+            guard job.epoch == epoch, canSend(job.request.task), requestsToday < Self.dailyCap,
+                  let classifier = makeClassifier(classifierConfig()) else { continue }
             runningCount += 1
             // The version of the command this request runs: a file edited meanwhile makes its result stale.
             let command = commandStamp()
             track { [self] in
+                defer { releaseSlot() }
+                guard job.epoch == epoch, countRequest() else { return }
                 let result = await classifier.classify(job.request)
                 finish(job, result, command: command)
-                releaseSlot()
             }
         }
     }
@@ -721,9 +764,13 @@ final class SmartTextService {
     }
 
     private func classifierConfig() -> SmartClassifierConfig {
-        SmartClassifierConfig(provider: prefs.provider, model: prefs.model, commandPath: prefs.commandPath,
-                              commandModel: prefs.commandModel, key: { [weak self] in self?.storedKey() }, http: http,
-                              onDeviceModel: onDeviceModel)
+        let before = epoch
+        return SmartClassifierConfig(
+            provider: prefs.provider, model: prefs.model, commandPath: prefs.commandPath, commandModel: prefs.commandModel,
+            key: { [weak self] in
+                guard let self, self.epoch == before else { return nil }
+                return self.storedKey()
+            }, http: http, onDeviceModel: onDeviceModel)
     }
 
     private func track(_ body: @escaping @MainActor () async -> Void) {
@@ -781,7 +828,11 @@ final class SmartTextService {
 
     /// Starts the test and returns at once; the page watches `test`.
     func startTest() {
-        track { [self] in await sendTest() }
+        let before = epoch
+        track { [self] in
+            guard before == epoch else { return }
+            await sendTest()
+        }
     }
 
     // MARK: The model list
@@ -789,7 +840,7 @@ final class SmartTextService {
     /// `GET /v1/models` with the user's key, only while Claude API is the source and not more than
     /// once in ten minutes unless `force`. It sends no session data and does not count toward today.
     func loadModels(force: Bool = false) async {
-        guard prefs.provider == .claudeAPI, prefs.keyHint != nil, let key = storedKey() else { return }
+        guard prefs.provider == .claudeAPI, settingsState.isReady, let key = storedKey() else { return }
         if !force, let asked = modelListAskedAt, clock().timeIntervalSince(asked) < Self.modelListInterval { return }
         modelListAskedAt = clock()
         let before = epoch
@@ -806,7 +857,11 @@ final class SmartTextService {
     }
 
     func startLoadingModels() {
-        track { [self] in await loadModels() }
+        let before = epoch
+        track { [self] in
+            guard before == epoch else { return }
+            await loadModels()
+        }
     }
 
     // MARK: The day
