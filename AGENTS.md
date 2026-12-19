@@ -16,7 +16,7 @@ Each rule gives its reason, which usually comes from a real incident.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`. It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
+- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`. It is advisory: the merge gate is the `local-gate` status (see Git and PRs). The nightly run (05:17 UTC on `main`) reports a failure by opening or updating one issue titled `Nightly macOS tests failed on main`; the next green nightly comments on it and closes it.
 
 ## Commands
 
