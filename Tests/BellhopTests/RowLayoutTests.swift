@@ -251,13 +251,19 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(Metrics.rowHeight(s) == Metrics.rowBase, "without labels the height is the old one")
     }
 
-    @Test func theListHeightCountsTheExtraLine() {
-        let s = long()
-        var quiet = long()
-        quiet.title = "Fix the parser"
-        let tall = Metrics.contentHeight([s], [])
-        let flat = Metrics.contentHeight([quiet], [])
-        #expect(tall - flat == Metrics.metaLine)
+    @Test func liveListHeightCountsTheChildLineAtTheDensitiesThatShowIt() {
+        let longTitle = long()
+        var shortTitle = longTitle
+        shortTitle.title = "Fix the parser"
+        var withChild = shortTitle
+        withChild.shells = [BackgroundShell(id: "shell", command: "swift build", startedAt: t0)]
+
+        for density in AppearancePreferences.Detail.allCases {
+            let base = Metrics.contentHeight([shortTitle], [], detail: density)
+            #expect(Metrics.contentHeight([longTitle], [], detail: density) == base)
+            let withChildHeight = Metrics.contentHeight([withChild], [], detail: density)
+            #expect(withChildHeight - base == (density == .brief ? 0 : SessionRowLayout.line))
+        }
     }
 
     @Test func aRowWithoutChildrenDrawsNoChildLine() {
@@ -446,6 +452,24 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         let sessions = store.ordered
         let s = try #require(sessions.first { $0.id == id })
         return RowMeasure.plan(s, labels: RowLabels(sessions), peek: peek)
+    }
+
+    @Test func liveReadoutsRetainOpenPullRequestLabelsUntilTheStoreClearsThem() throws {
+        let rows = SessionReadout.make(store.ordered, now: at(10), home: "/")
+        let draft = try #require(rows.first { $0.id == "g1" })
+        let open = try #require(rows.first { $0.id == "g4" })
+        let detached = try #require(rows.first { $0.id == "g2" })
+        #expect(draft.pullRequest == "#27 draft")
+        #expect(open.pullRequest == "#131")
+        #expect(detached.pullRequest == nil)
+        #expect(RowText.sessionContext(draft)?.hasSuffix(" · #27 draft") == true)
+        #expect(RowText.sessionContext(draft, includesPullRequest: false)?.contains("#27") == false)
+        #expect(RowText.sessionContext(open)?.hasSuffix(" · #131") == true)
+
+        let repository = try #require(store.sessions[draft.id]?.checkout?.repository)
+        store.setPullRequests(nil, forRepository: repository)
+        let cleared = SessionReadout.make(store.ordered, now: at(10), home: "/")
+        #expect(cleared.allSatisfy { $0.pullRequest == nil })
     }
 
     @Test func theDemoStoreCarriesTheCheckoutsBranchesAndPullRequestsTheShotsNeed() throws {

@@ -135,7 +135,7 @@ struct SessionListRow: View {
                         ChildLine(session: session).frame(height: layout.lineHeight)
                     }
                 }
-                if layout.showsMetadata, let context = RowText.sessionContext(readout) {
+                if layout.showsMetadata, let context = RowText.sessionContext(readout, includesPullRequest: false) {
                     MetaText(text: context, spokenText: context, keepsEnd: true).frame(height: layout.lineHeight)
                 }
             }
@@ -151,18 +151,17 @@ struct SessionListRow: View {
     }
 
     private var headline: some View {
-        let title = readout.task ?? "New session"
-        let tag = labels.tags[session.id].flatMap { SmartText.sanitize($0, limit: 24) }
-        let project = [readout.project, tag].compactMap { $0 }.joined(separator: RowText.metaSeparator)
+        let title = readout.task ?? SessionLabels.placeholder
+        let project = RowText.sessionProject(readout, tag: labels.tags[session.id])
         return HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(readout.task == nil ? Theme.text2 : Theme.text1)
                 .lineLimit(1)
-                .truncationMode(labels.disambiguated.contains(session.id) ? .middle : .tail)
+                .truncationMode(readout.taskIsDisambiguated ? .middle : .tail)
                 .layoutPriority(1)
                 .help(title)
-            if !project.isEmpty {
+            if let project {
                 Text(project)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text3)
@@ -171,6 +170,13 @@ struct SessionListRow: View {
                     .frame(width: min(110, RowMeasure.meta(project)), alignment: .leading)
                     .fixedSize(horizontal: true, vertical: false)
                     .help(project)
+            }
+            if let pullRequest = readout.pullRequest {
+                Text(pullRequest)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text3)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("Pull request \(pullRequest)")
             }
         }
         .frame(height: layout.lineHeight)

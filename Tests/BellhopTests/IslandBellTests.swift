@@ -33,10 +33,12 @@ import Testing
         #expect(peek.asker == "Review · Claude Code")
         #expect(peek.request == "Use the release fixture?")
         #expect(peek.destination == "Answer in terminal")
+        #expect(peek.target == .jump("parent"))
         #expect(peek.spokenValue.contains("Use the release fixture?"))
         #expect(peek.spokenValue.contains("Release") && peek.spokenValue.contains("Debug"))
         let local = try #require(DecisionPeekContent(parent, localWaiting: ["parent"]))
-        #expect(local.destination == "Open session")
+        #expect(local.destination == "Open in Bellhop")
+        #expect(local.target == .reviewPeek("parent"))
         #expect(local.spokenValue.contains("Click to answer"))
     }
 
@@ -58,6 +60,7 @@ import Testing
         #expect(DecisionPeekContent(stale, localWaiting: [])?.spokenValue.contains("Possibly stale") == true)
         let live = DecisionPeekContent(stale, localWaiting: ["stale"])
         #expect(live?.destination == "Review in Bellhop")
+        #expect(live?.target == .reviewPeek("stale"))
         #expect(live?.spokenValue.contains("Click to answer") == true)
         #expect(live?.spokenValue.contains("Possibly stale") == false)
 

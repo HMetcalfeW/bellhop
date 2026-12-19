@@ -30,6 +30,36 @@ import Testing
         #expect(RowText.headerRight([session], now: at(305)) == nil)
     }
 
+    @Test func aDisambiguatedTitleReplacesItsSeparateFolderTag() throws {
+        var first = AgentSession(id: "one-1", at: at(1))
+        var second = AgentSession(id: "two-2", at: at(1))
+        first.cwd = "/Projects/bellhop"
+        second.cwd = first.cwd
+        let sessions = [first, second]
+        let tags = RowLabels(sessions).tags
+        let row = try #require(SessionReadout.make(sessions, now: at(2), home: "/").first)
+        let tag = try #require(tags[first.id])
+        #expect(row.task == "New session · one-")
+        #expect(RowText.sessionProject(row, tag: tag) == "bellhop")
+
+        first.title = "Review the list"
+        let named = try #require(SessionReadout.make([first, second], now: at(2), home: "/").first)
+        #expect(RowText.sessionProject(named, tag: tag) == "bellhop · id one-")
+    }
+
+    @Test func folderTagsDoNotExposePrefixesOfRejectedIDs() throws {
+        var first = AgentSession(id: "password=example-only-value", at: at(1))
+        var second = AgentSession(id: "safe-2", at: at(1))
+        first.cwd = "/Projects/bellhop"
+        second.cwd = first.cwd
+        let sessions = [first, second]
+        let tag = try #require(RowLabels(sessions).tags[first.id])
+        let row = try #require(SessionReadout.make(sessions, now: at(2), home: "/").first)
+
+        #expect(row.task == nil)
+        #expect(RowText.sessionProject(row, tag: tag) == "bellhop")
+    }
+
     @Test func childQuestionKeepsItsSourceOriginalWordingAndOptionsAtEveryDensity() throws {
         var session = AgentSession(id: "parent", at: at(1))
         session.apply("SessionStart", ["session_title": "Check fixtures"], at: at(2))

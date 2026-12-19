@@ -65,10 +65,12 @@ struct SessionReadout: Identifiable, Equatable {
 
     let id: String
     let task: String?
+    let taskIsDisambiguated: Bool
     let project: String?
     let agent: String?
     let model: String?
     let branch: String?
+    let pullRequest: String?
     let state: State
     /// The last known tool observation or a session-level work summary.
     let lastAction: Action?
@@ -88,10 +90,13 @@ struct SessionReadout: Identifiable, Equatable {
             let freshness = freshness(at: session.updatedAt, now: now)
             let state = state(for: session, freshness: freshness)
             let folder = meta[session.id]?.folder ?? (session.cwd.isEmpty ? nil : session.location(home: home))
+            let title = titles[session.id]
             return SessionReadout(
-                id: session.id, task: titles[session.id], project: safeLine(folder),
+                id: session.id, task: title?.text, taskIsDisambiguated: title?.isDisambiguated == true,
+                project: safeLine(folder),
                 agent: session.agent.isEmpty ? nil : safeLine(session.harnessLabel), model: safeLine(session.modelLabel),
-                branch: safeLine(session.checkout?.head.label ?? session.branch), state: state,
+                branch: safeLine(session.checkout?.head.label ?? session.branch),
+                pullRequest: safeLine(meta[session.id]?.pullRequest), state: state,
                 lastAction: state == .working ? action(for: session) : nil,
                 freshness: freshness, recentEvents: recentEvents(for: session, now: now)
             )
@@ -171,7 +176,7 @@ struct SessionReadout: Identifiable, Equatable {
         return Array(events.sorted { $0.at > $1.at }.prefix(2))
     }
 
-    private static func taskTitles(_ sessions: [AgentSession]) -> [String: String] {
+    private static func taskTitles(_ sessions: [AgentSession]) -> [String: (text: String, isDisambiguated: Bool)] {
         // The title projection can silently cut text in the middle of a secret. Clean its inputs
         // first, preserving the existing precedence and disambiguation of the resulting labels.
         let candidates = sessions.map { session in
@@ -184,11 +189,12 @@ struct SessionReadout: Identifiable, Equatable {
                 ? nil : safeLine(session.firstPrompt)
             copy.tty = safeLine(session.tty)
             return copy
-        }.filter { $0.displayTitle != nil }
+        }
         let labels = SessionLabels.titles(candidates)
         return candidates.reduce(into: [:]) { result, candidate in
-            guard let title = candidate.displayTitle else { return }
-            result[candidate.id] = title
+            let observed = candidate.displayTitle
+            if let observed { result[candidate.id] = (observed, false) }
+            let title = observed ?? SessionLabels.placeholder
             let prefix = title + RowText.metaSeparator
             guard let label = labels[candidate.id], label.hasPrefix(prefix) else { return }
             // The headline may end in a display ellipsis. The remaining untrusted source is the
@@ -198,7 +204,7 @@ struct SessionReadout: Identifiable, Equatable {
             let ending = String((RowText.metaSeparator + suffix).prefix(lineLimit / 2))
             let available = lineLimit - ending.count
             let heading = title.count <= available ? title : String(title.prefix(available - 1)) + "…"
-            result[candidate.id] = heading + ending
+            result[candidate.id] = (heading + ending, true)
         }
     }
 

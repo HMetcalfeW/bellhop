@@ -589,4 +589,16 @@ extension ClickPolicyTests {
         let click = ClickInput(shown: .collapsed, target: .approval(.allow("r1")), clickCount: 1, sinceOpen: 5)
         #expect(InteractionPolicy.click(click) == .expand)
     }
+
+    @Test func aPeekChangingDestinationsRequiresANewAimEvenForTheSameSession() {
+        let review = IslandTarget.reviewPeek("b")
+        let jump = IslandTarget.jump("b")
+        var click = ClickInput(shown: .peek, target: jump, clickCount: 1, sinceOpen: 5, highlighted: review)
+        #expect(InteractionPolicy.click(click) == .none)
+        click.target = review
+        click.highlighted = jump
+        #expect(InteractionPolicy.click(click) == .none)
+        click.pointerMoved = true
+        #expect(InteractionPolicy.click(click) == .perform(review))
+    }
 }

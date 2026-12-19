@@ -96,11 +96,13 @@ struct DecisionPeekContent: Equatable {
     let asker: String
     let request: String
     let destination: String
+    let target: IslandTarget
     let spokenValue: String
 
     init?(_ session: AgentSession, localWaiting: Set<String>) {
         let local = localWaiting.contains(session.id)
         guard session.phase == .attention || (local && session.phase != .error) else { return nil }
+        target = local ? .reviewPeek(session.id) : .jump(session.id)
 
         let attention = session.attention
         kind = switch attention?.kind {
@@ -133,9 +135,7 @@ struct DecisionPeekContent: Equatable {
         spokenValue = spoken.joined(separator: ", ")
 
         if local {
-            // Clicking a local waiter in a peek opens the island, even if a second kind of request
-            // is the latest observed event for that session.
-            destination = attention == nil || attention?.kind == .permission ? "Review in Bellhop" : "Open session"
+            destination = attention == nil || attention?.kind == .permission ? "Review in Bellhop" : "Open in Bellhop"
         } else if session.agent == CodexHistory.agent && session.origin == .vscode {
             destination = "Answer in VS Code"
         } else if session.hasTerminal || session.tuiBound {
@@ -190,7 +190,7 @@ struct DecisionPeekRow: View {
                 .fill(hot ? Theme.fillWindow : Theme.fillHover)
                 .allowsHitTesting(false)
         }
-        .islandTarget(.jump(session.id))
+        .islandTarget(content.target)
         .accessibilityValue(content.spokenValue)
     }
 }

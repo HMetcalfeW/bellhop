@@ -1427,6 +1427,69 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.ui.mode == .expanded)
     }
 
+    @Test func clickingALocalReviewPeekOpensThatSessionsOldestRequestAndStartsArmingAfresh() async throws {
+        let older = request("a1", session: "a", age: 30)
+        let head = request("b1", session: "b", age: 20)
+        let newer = request("b2", session: "b", age: 10)
+        let rig = try await CardRig.make([older, newer, head], opener: nil)
+        rig.ui.peekID = "b"
+        rig.controller.set(.peek, opener: .peek)
+        #expect(rig.ui.approval.open?.id == older.id)
+        let target = IslandTarget.reviewPeek("b")
+        try await rig.settle { rig.frame(target) != nil }
+        try await rig.settleStable()
+        rig.advance(Motion.targetSettle + Motion.rowClickGuard)
+        try rig.click(target)
+
+        try #require(rig.ui.mode == .expanded)
+        #expect(rig.ui.approval.open?.id == head.id)
+        #expect(rig.ui.approval.stubs.map(\.id) == [older.id])
+        #expect(rig.ui.approval.position?.count == 2)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.performApproval(.allow(head.id), input: .buttonClick)
+        await rig.turn()
+        #expect(rig.events.value.isEmpty)
+
+        try await rig.armTheCard()
+        rig.controller.voiceOverArmsChord = true
+        rig.controller.voiceOverMoved(onCard: true, byUser: false)
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the opening click is not a touch after opening")
+    }
+
+    @Test func aStaleLocalReviewTargetDoesNotJumpOrOpenAnUnrelatedRequest() async throws {
+        let older = request("a1", session: "a", age: 20)
+        let head = request("b1", session: "b", age: 10)
+        let rig = try await CardRig.make([older, head], opener: nil)
+        rig.ui.peekID = "b"
+        rig.controller.set(.peek, opener: .peek)
+
+        rig.requests.value = [older]
+        rig.controller.perform(.reviewPeek("b"))
+        await rig.turn()
+        #expect(rig.ui.mode == .peek)
+        #expect(rig.ui.approval.waiting == ["a"])
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func aLocalReviewTargetForAMissingSessionOrReplacedPeekDoesNothing() async throws {
+        let older = request("a1", session: "a", age: 20)
+        let head = request("b1", session: "b", age: 10)
+        let rig = try await CardRig.make([older, head], sessions: ["a"], opener: nil)
+        rig.ui.peekID = "b"
+        rig.controller.set(.peek, opener: .peek)
+        rig.controller.perform(.reviewPeek("b"))
+        #expect(rig.ui.mode == .peek)
+        #expect(rig.ui.approval.open?.id == older.id)
+
+        rig.controller.store.ingest(envelope("SessionStart", session: "b", ts: 3, cwd: "\(home)/Projects/site"))
+        rig.ui.peekID = "a"
+        rig.controller.perform(.reviewPeek("b"))
+        #expect(rig.ui.mode == .peek)
+        #expect(rig.ui.approval.open?.id == older.id)
+        #expect(rig.events.value.isEmpty)
+    }
+
     @Test func anEmptyCoordinatorChangesNothing() async throws {
         let rig = try await CardRig.make([], sessions: ["a"])
         rig.controller.approvals = .none

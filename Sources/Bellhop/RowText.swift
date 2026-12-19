@@ -66,8 +66,17 @@ enum RowText {
         }
     }
 
-    static func sessionContext(_ readout: SessionReadout) -> String? {
-        let parts = [readout.agent, readout.branch, readout.model].compactMap { $0 }
+    static func sessionProject(_ readout: SessionReadout, tag: String?) -> String? {
+        guard !readout.taskIsDisambiguated, let tag,
+              !tag.hasPrefix("id ") || SmartText.sanitize(readout.id, limit: readout.id.count) == readout.id,
+              let safeTag = SmartText.sanitize(tag, limit: 24), !safeTag.isEmpty
+        else { return readout.project }
+        return [readout.project, safeTag].compactMap { $0 }.joined(separator: metaSeparator)
+    }
+
+    static func sessionContext(_ readout: SessionReadout, includesPullRequest: Bool = true) -> String? {
+        let parts = [readout.agent, readout.branch, readout.model, includesPullRequest ? readout.pullRequest : nil]
+            .compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: metaSeparator)
     }
 

@@ -8,6 +8,7 @@ import SwiftUI
 enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
     case jump(String)      // live session id
+    case reviewPeek(String) // opens the peeked session's local approval
     case sessionDetails(String)
     case agentTree(String)
     case agentNode(session: String, agent: String)
@@ -49,7 +50,8 @@ enum IslandTarget: Hashable {
     /// The live session a row or a pinned session control stands for.
     var sessionID: String? {
         switch self {
-        case .jump(let id), .dismiss(let id), .approvalSessionDetails(let id), .approvalSessionDismiss(let id): id
+        case .jump(let id), .reviewPeek(let id), .dismiss(let id), .approvalSessionDetails(let id),
+             .approvalSessionDismiss(let id): id
         default: nil
         }
     }
@@ -80,7 +82,7 @@ enum IslandTarget: Hashable {
     /// must land on the row the pointer was aimed at (`InteractionPolicy.click`).
     var namesSession: Bool {
         switch self {
-        case .jump, .resume, .dismiss, .sessionDetails, .approvalSessionDetails, .approvalSessionDismiss: true
+        case .jump, .reviewPeek, .resume, .dismiss, .sessionDetails, .approvalSessionDetails, .approvalSessionDismiss: true
         default: false
         }
     }
@@ -94,6 +96,9 @@ enum IslandTarget: Hashable {
     /// The same row, whether the pointer is on the row or on its × / detail toggle.
     func isSameRow(as other: IslandTarget) -> Bool {
         if self == other { return true }
+        // A peek may switch between local review and an external jump without changing sessions.
+        if case .reviewPeek = self { return false }
+        if case .reviewPeek = other { return false }
         if let ext = externalNoticeKey { return ext == other.externalNoticeKey }
         guard let id = sessionID else { return false }
         return id == other.sessionID
@@ -104,7 +109,7 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
-        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
+        case .open, .reviewPeek, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
         case .settings(let action): action.inList
         }
@@ -119,7 +124,7 @@ enum IslandTarget: Hashable {
             .externalSignals
         case .settings(let action):
             action.inList ? .subMode : nil
-        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
+        case .open, .reviewPeek, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
              .newTask, .notice, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil
         }

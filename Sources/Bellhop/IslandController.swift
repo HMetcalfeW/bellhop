@@ -999,14 +999,18 @@ final class IslandController: NSObject {
         switch t {
         case .open:
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
+        case .reviewPeek(let id):
+            guard ui.mode == .peek, ui.peekID == id, store.sessions[id] != nil else { return }
+            guard chooseCard(of: id) else { return approvalsChanged() }
+            set(.expanded, opener: .click)
         case .jump(let id):
             guard let s = store.sessions[id] else {
                 JumpLog.notice("jump session=\(id): no such live session")
                 return
             }
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
-            // A peek's click opens the island so the request can be read; the click never jumps past it.
-            if hasWaitingRequest(id), ui.mode == .peek {
+            // A local request can arrive before the peek reflects its new destination.
+            if ui.mode == .peek, chooseCard(of: id) {
                 set(.expanded, opener: .click)
                 return
             }
@@ -3606,7 +3610,8 @@ final class IslandController: NSObject {
         case .allow(let id): decide(id, .allow, input: input)
         case .deny(let id): decide(id, .deny, input: input)
         case .claim: claimIsland()
-        case .show(let sessionID): showCard(of: sessionID)
+        case .show(let sessionID):
+            if chooseCard(of: sessionID) { approvalsChanged() }
         case .terminal(let sessionID): answerInTerminal(sessionID)
         }
     }
@@ -3636,12 +3641,12 @@ final class IslandController: NSObject {
         approvalsChanged()
     }
 
-    /// A stub: its session's oldest request becomes the open card, and arms afresh.
-    private func showCard(of sessionID: String) {
+    /// Records the queue head before the island updates the visible card and its arming state.
+    private func chooseCard(of sessionID: String) -> Bool {
         let head = approvals.requests().filter { $0.sessionID == sessionID }.min { $0.offeredAt < $1.offeredAt }
-        guard let head else { return }
+        guard let head else { return false }
         chosenCard = head.id
-        approvalsChanged()
+        return true
     }
 
     /// "Answer in Terminal": the session's requests go back to the agent's own prompt, then the jump.

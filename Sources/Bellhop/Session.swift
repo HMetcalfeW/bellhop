@@ -1776,7 +1776,7 @@ enum SessionLabels {
         var parts: [String] { [folder, branch, pullRequest, agent].compactMap { $0 } }
     }
 
-    private static let placeholder = "New session"
+    static let placeholder = "New session"
 
     /// id -> title. Untitled rows have no entry (the view shows "New session"), unless they
     /// collide, in which case they are told apart like titled ones.

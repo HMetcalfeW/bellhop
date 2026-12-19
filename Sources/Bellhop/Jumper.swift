@@ -18,6 +18,7 @@ enum JumpLog {
         case nil: "none"
         case .open?: "open"
         case .jump(let id)?: "jump(\(id))"
+        case .reviewPeek(let id)?: "reviewPeek(\(id))"
         case .sessionDetails?: "sessionDetails"
         case .agentTree?: "agentTree"
         case .agentNode?: "agentNode"

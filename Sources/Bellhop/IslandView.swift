@@ -874,7 +874,7 @@ struct PeekView: View {
             .frame(height: ui.notch.height)
             if let decision {
                 DecisionPeekRow(session: s, content: decision, title: RowLabels(sessions).titles[s.id] ?? "New session",
-                                hot: ui.hovered == .jump(s.id))
+                                hot: ui.hovered == decision.target)
                     .padding(.horizontal, 10)
             } else {
                 SessionRow(session: s, ui: ui, labels: RowLabels(sessions), animateIn: false, inPeek: true)
