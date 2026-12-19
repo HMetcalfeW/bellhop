@@ -478,7 +478,7 @@ fi
 # macos-tests.yml
 # ---------------------------------------------------------------------------------------------
 check "job runs on macos-26" grep -qx '    runs-on: macos-26' "$MACOS"
-check "job timeout is still 45 minutes" grep -qx '    timeout-minutes: 45' "$MACOS"
+check "job timeout is 60 minutes" grep -qx '    timeout-minutes: 60' "$MACOS"
 check "triggers include push and the nightly schedule" \
   bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
@@ -664,20 +664,20 @@ check "'Run tests' passes the same directory as --cache-path" \
 check "the release build passes --cache-path with the same directory" \
   grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
 run_block="$(step_block "$MACOS" "Run tests")"
-check "'Run tests' has its 25 minute limit" grep -qx '        timeout-minutes: 25' <<<"$run_block"
+check "'Run tests' has its 40 minute limit" grep -qx '        timeout-minutes: 40' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
-# log: the limit leaves 20 minutes of run plus the guard's default silence limit.
+# log: the limit leaves 30 minutes of run plus the guard's default silence limit.
 # outlasts_guard STEP_BLOCK GUARD_SCRIPT
 outlasts_guard() {
   local step_min guard_s
   step_min="$(sed -n 's/^        timeout-minutes: \([0-9][0-9]*\)$/\1/p' <<<"$1")"
   guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$2")"
-  [ -n "$step_min" ] && [ -n "$guard_s" ] && [ $((step_min * 60)) -ge $((20 * 60 + guard_s)) ]
+  [ -n "$step_min" ] && [ -n "$guard_s" ] && [ $((step_min * 60)) -ge $((30 * 60 + guard_s)) ]
 }
-check "'Run tests' outlasts a 20 minute run plus the run guard's silence limit" \
+check "'Run tests' outlasts a 30 minute run plus the run guard's silence limit" \
   outlasts_guard "$run_block" "$ROOT/scripts/hang-guard.sh"
-check_not "a 15 minute 'Run tests' limit would cut off the run guard's report" \
-  outlasts_guard "$(sed 's/^        timeout-minutes: 25$/        timeout-minutes: 15/' <<<"$run_block")" "$ROOT/scripts/hang-guard.sh"
+check_not "a 25 minute 'Run tests' limit would cut off the run guard's report" \
+  outlasts_guard "$(sed 's/^        timeout-minutes: 40$/        timeout-minutes: 25/' <<<"$run_block")" "$ROOT/scripts/hang-guard.sh"
 check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" grep -qx '        shell: bash' <<<"$run_block"
 check "'Release build has no warnings' keeps its limit and command" bash -c "
   step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }
