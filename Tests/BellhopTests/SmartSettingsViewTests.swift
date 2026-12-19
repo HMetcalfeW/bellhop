@@ -9,6 +9,7 @@ import Testing
 
 private final class Calls {
     var list: [String] = []
+    var choose: ((URL?) -> Void)?
 }
 
 private let notch = CGSize(width: 200, height: 37)
@@ -35,7 +36,8 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         select: { calls.list.append("select \($0.rawValue)") },
         pasteKey: { calls.list.append("pasteKey") },
         removeKey: { calls.list.append("removeKey") },
-        chooseCommand: { calls.list.append("chooseCommand") },
+        chooseCommand: { calls.list.append("chooseCommand"); calls.choose = $0 },
+        setCommand: { calls.list.append("setCommand \($0.lastPathComponent)") },
         setModel: { calls.list.append("setModel \($0)") },
         setCommandModel: { calls.list.append("setCommandModel \($0)") },
         sendTest: { calls.list.append("sendTest") },
@@ -48,12 +50,16 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
 
     @Test func eachActionCallsItsControlOnceOnTheSmartPage() {
         let calls = Calls()
-        let m = model(state(), calls)
+        let m = model(state(command: true), calls)
         m.perform(.smart(.select(.command)))
         m.perform(.smart(.pasteKey))
         m.perform(.smart(.removeKey))
         m.perform(.smart(.sendTest))
-        #expect(calls.list == ["select command", "pasteKey", "removeKey", "sendTest"])
+        #expect(calls.list == ["select command", "removeKey", "sendTest"])
+        let off = model(state(.off, key: false), calls)
+        off.perform(.smart(.select(.claudeAPI)))
+        off.perform(.smart(.pasteKey))
+        #expect(calls.list.last == "pasteKey" && calls.list.count == 4)
     }
 
     @Test func removingAKeyThatIsNotThereAndTestingAnUnreadyProviderDoNothing() {
@@ -136,10 +142,26 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(calls.list == ["chooseCommand"] && m.choosingFile, "the panel opening must not close the island")
         m.perform(.smart(.chooseCommand))
         #expect(calls.list.count == 1, "a second press while the chooser is up is ignored")
-        m.commandChosen()
+        calls.choose?(nil)
+        #expect(calls.list == ["chooseCommand"], "cancelling leaves the saved configuration alone")
         #expect(!m.choosingFile)
-        m.commandChosen()
+        calls.choose?(URL(fileURLWithPath: "/tmp/title-writer"))
         #expect(!m.choosingFile, "a stray answer changes nothing")
+        #expect(calls.list == ["chooseCommand"])
+        m.perform(.smart(.chooseCommand))
+        calls.choose?(URL(fileURLWithPath: "/tmp/title-writer"))
+        #expect(calls.list.suffix(2) == ["chooseCommand", "setCommand title-writer"])
+        #expect(!calls.list.contains { $0.hasPrefix("select") })
+    }
+
+    @Test func aChooserAnswerAfterNavigationDoesNotSaveTheProgram() {
+        let calls = Calls()
+        let m = model(state(.off, key: false), calls)
+        m.perform(.smart(.chooseCommand))
+        m.perform(.smart(.openSent))
+        m.perform(.back)
+        calls.choose?(URL(fileURLWithPath: "/tmp/title-writer"))
+        #expect(!m.choosingFile && calls.list == ["chooseCommand"])
     }
 }
 
@@ -148,16 +170,16 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
 
     @Test func theKeyboardReachesTheProvidersThenModelTestAndWhatGetsSent() {
         let ready = model(state())
-        #expect(ready.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
-                                  .smart(.select(.command)), .smart(.openModel), .smart(.sendTest), .smart(.openSent)])
+        #expect(ready.keyRows == [.smart(.select(.off)), .smart(.removeKey), .smart(.select(.onDevice)),
+                                  .smart(.chooseCommand), .smart(.openModel), .smart(.sendTest), .smart(.openSent)])
         let noKey = model(state(.claudeAPI, key: false))
-        #expect(noKey.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
-                                  .smart(.select(.command)), .smart(.openModel), .smart(.openSent)], "no test without a key")
+        #expect(noKey.keyRows == [.smart(.select(.off)), .smart(.pasteKey), .smart(.select(.onDevice)),
+                                  .smart(.chooseCommand), .smart(.openSent)], "no model or test without a key")
         let command = model(state(.command, key: false, command: true))
         #expect(command.keyRows.contains(.smart(.sendTest)) && !command.keyRows.contains(.smart(.openModel)))
         let off = model(state(.off, key: true))
-        #expect(off.keyRows == [.smart(.select(.off)), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
-                               .smart(.select(.command)), .smart(.openSent)])
+        #expect(off.keyRows == [.smart(.removeKey), .smart(.select(.claudeAPI)), .smart(.select(.onDevice)),
+                               .smart(.chooseCommand), .smart(.openSent)])
     }
 
     @Test func theModelPageListsTheBuiltInsThenWhatTheKeyOffers() {
@@ -284,6 +306,31 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
 @MainActor @Suite struct SmartSettingsDrawingTests {
     init() { _ = TestEnv.support }
     private let ear = Metrics.ear(.expanded)
+
+    @Test func consentAndPrivacyCopyFitsAtTheExpandedWidth() throws {
+        func width(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
+            let font = NSFont.systemFont(ofSize: size, weight: weight)
+            return ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        }
+        let rows = SmartCopy.providerRows(SmartSettingsDemoState.commandReplacement.state)
+        let replacement = try #require(rows.first { $0.provider == .command })
+        let setup = try #require(replacement.setup)
+        let activation = try #require(replacement.activation)
+        let buttonsWidth = width(setup.label, size: 12, weight: .semibold)
+            + width(activation.label, size: 12, weight: .semibold) + 2 * 24 + 6
+        let disclosureWidth = Metrics.expandedWidth - SettingsGrid.markEdge - SettingsGrid.marginEdge - 8 - buttonsWidth
+        #expect(width(replacement.disclosure, size: 11) <= disclosureWidth)
+
+        let privacyWidth = Metrics.expandedWidth - 2 * SettingsGrid.marginEdge
+        for row in SmartCopy.sent {
+            #expect(width(row.title, size: 13) + 12 + width(row.detail, size: 11) <= privacyWidth, "\(row.title)")
+        }
+        for line in SmartCopy.sentFooter.split(separator: "\n") {
+            #expect(width(String(line), size: 11) <= privacyWidth, "\(line)")
+        }
+        let privacyPage = SmartSentPage().frame(width: Metrics.expandedWidth).environment(\.bellhopSnapshot, true)
+        #expect(NSHostingView(rootView: privacyPage).fittingSize.height <= SettingsLayout.smart)
+    }
 
     @Test(arguments: SmartSettingsDemoState.allCases)
     func everyStateRendersAtItsPagesHeight(state: SmartSettingsDemoState) throws {

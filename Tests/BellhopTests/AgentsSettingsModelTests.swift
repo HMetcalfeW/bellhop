@@ -1341,6 +1341,7 @@ private let openModel = HarnessRowID("claude.model")
         let page = try #require(model.choicePage(openModel))
         #expect(page.title == "Model")
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Fable"])
+        #expect(page.projectOverride == nil)
         #expect(page.rows.first?.name == "Default", "the entry that removes the key comes first")
         #expect(page.footer.contains("new sessions"))
     }
@@ -1354,9 +1355,60 @@ private let openModel = HarnessRowID("claude.model")
         model.perform(.open(openModel))
         let page = try #require(model.choicePage(openModel))
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"], "the tick is what the user's file holds")
+        #expect(page.projectOverride == AgentChoiceOverride(effectiveValue: "Sonnet", savedValue: "Opus",
+                                                           savedFile: "settings.json"))
         #expect(page.sources.map(\.layer).count == 2)
         #expect(page.sources.first?.note == "In effect")
         #expect(page.sources.last?.note == nil)
+    }
+
+    @Test(arguments: ["[1m]", "-20250929"])
+    func aProjectOverrideWithTheSameDisplayNameShowsTheDistinctModelIDs(suffix: String) throws {
+        let savedID = "claude-sonnet-4-5"
+        let effectiveID = savedID + suffix
+        let layered = reading("claude.model", .string(effectiveID), origin: .project, layers: [
+            HarnessLayerValue(layer: .project, value: .string(effectiveID)),
+            HarnessLayerValue(layer: .user, value: .string(savedID)),
+        ])
+        let snapshot = snap(.claude, [layered])
+        let page = try #require(AgentRows.choicePage(openModel, .claude, in: snapshot))
+        #expect(page.projectOverride == AgentChoiceOverride(effectiveValue: effectiveID, savedValue: savedID,
+                                                           savedFile: "settings.json"))
+    }
+
+    @Test(arguments: [true, false])
+    func aProjectSummaryRequiresADifferentEffectiveValue(projectIgnored: Bool) throws {
+        let layered = reading("claude.model", .string("opus"), origin: projectIgnored ? .user : .project, layers: [
+            HarnessLayerValue(layer: .project, value: .string(projectIgnored ? "sonnet" : "opus"),
+                              ignored: projectIgnored),
+            HarnessLayerValue(layer: .user, value: .string("opus")),
+        ])
+        let snapshot = snap(.claude, [layered])
+        let page = try #require(AgentRows.choicePage(openModel, .claude, in: snapshot))
+        #expect(page.projectOverride == nil)
+        #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"])
+    }
+
+    @Test func aLocalProjectOverrideKeepsTheFullValueAndIdentifiesAnUnsetDefault() throws {
+        let longModel = "custom-provider/" + String(repeating: "model-variant-", count: 8) + "latest"
+        let layered = reading("claude.model", .string(longModel), origin: .local)
+        let snapshot = snap(.claude, [layered])
+        let page = try #require(AgentRows.choicePage(openModel, .claude, in: snapshot))
+        #expect(page.projectOverride == AgentChoiceOverride(effectiveValue: longModel, savedValue: "Not set",
+                                                           savedFile: "settings.json"))
+        #expect(page.rows.filter(\.ticked).map(\.name) == ["Default"])
+    }
+
+    @Test func aNumericProjectValueMatchesTheSameSavedNumberWrittenAsText() throws {
+        let id = HarnessRowID("codex.compactAt")
+        let layered = reading(id.setting, .int(350_000), origin: .project, layers: [
+            HarnessLayerValue(layer: .project, value: .int(350_000)),
+            HarnessLayerValue(layer: .user, value: .string("350000")),
+        ])
+        let snapshot = snap(.codex, [layered])
+        let page = try #require(AgentRows.choicePage(id, .codex, in: snapshot))
+        #expect(page.projectOverride == nil)
+        #expect(page.rows.filter(\.ticked).count == 1)
     }
 
     @Test func aModelSetByHandIsKeptAtTheEndTickedAndPickingItAsksNothing() throws {

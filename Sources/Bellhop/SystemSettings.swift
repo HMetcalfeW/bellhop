@@ -215,7 +215,7 @@ enum SettingsTileKind: Equatable {
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, agents, hooks, smart, general, about
+    case sounds, phone, hooks, agents, smart, general, about
 }
 
 struct RootRow: Equatable {
@@ -244,6 +244,7 @@ struct HookRowModel: Equatable {
     var offersRepair: Bool
     /// Outdated but working: the quiet "Update" button, in the place Repair takes.
     var offersUpdate = false
+    var detail: String? = nil
 }
 
 /// A paragraph under the Allow and Deny group, and how many lines it takes at the page's width,
@@ -316,10 +317,10 @@ enum SystemRows {
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
                     value: state.soundsOn ? "On" : "Off", dot: nil),
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
-            RootRow(kind: .agents, title: "Agents", symbol: "slider.horizontal.3", tile: .agents,
-                    value: agentsValue.isEmpty ? nil : agentsValue, dot: agentsValue.isEmpty ? nil : .amber),
-            RootRow(kind: .hooks, title: "Hooks", symbol: "link", tile: .hooks,
+            RootRow(kind: .hooks, title: agentConnectionsTitle, symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),
+            RootRow(kind: .agents, title: "Agent defaults", symbol: "slider.horizontal.3", tile: .agents,
+                    value: agentsValue.isEmpty ? "Models & permissions" : agentsValue, dot: agentsValue.isEmpty ? nil : .amber),
             RootRow(kind: .smart, title: "Smart Titles", symbol: "textformat", tile: .smart,
                     value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
@@ -340,9 +341,6 @@ enum SystemRows {
 
     /// First match wins. `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
-        if state.claude == .unknown || state.codex == .unknown || state.agy == .unknown {
-            return HooksSummary(text: "Checking…", dot: nil)
-        }
         let failed = failedAgents(state)
         if !failed.isEmpty {
             let text = failed.count == 1 ? "\(failed[0].name) failed" : "\(failed.count) failed"
@@ -355,6 +353,9 @@ enum SystemRows {
         if !repair.isEmpty {
             let text = repair.count == 1 ? "\(repair[0].name) needs repair" : "\(repair.count) need repair"
             return HooksSummary(text: text, dot: .amber)
+        }
+        if state.claude == .unknown || state.codex == .unknown || state.agy == .unknown {
+            return HooksSummary(text: "Checking…", dot: nil)
         }
         let installed = installedAgents(state)
         if installed.isEmpty {
@@ -392,6 +393,25 @@ enum SystemRows {
     }
 
     // MARK: Hooks page
+
+    static let agentConnectionsTitle = "Agent connections"
+
+    static func connectionRow(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> HookRowModel {
+        var row = hookRow(agent: agent, state)
+        if let activity = hookActivity(agent: agent, state, received: received) {
+            if row.level == .secondary {
+                row.detail = activity
+            } else {
+                row.detail = row.status
+                row.status = activity
+                row.level = .secondary
+            }
+        } else if agent == .claude, state.claude.isPartial, state.command(for: agent) == nil {
+            row.detail = row.status
+            row.status = "Some hooks are missing"
+        }
+        return row
+    }
 
     /// A running command wins over the status it will replace. While an approval change rewrites the
     /// agent's config the row keeps its words and waits: dimmed, with no Repair or Update.
@@ -438,12 +458,11 @@ enum SystemRows {
         case .claude:
             guard state.claude.isComplete else { return nil }
         case .codex:
-            guard state.codex.installed, state.codex != .untrusted else { return nil }
-            if state.codex == .needsReload, !received { return "Awaiting first event" }
+            guard state.codex == .active else { return nil }
         case .agy:
             guard state.agy == .installed else { return nil }
         }
-        return received ? "Receiving events" : "Awaiting first event · Start or restart \(agent.name)"
+        return received ? "Receiving events" : "Start or restart \(agent.name) to send the first event."
     }
 
     private static func claudeRow(_ status: ClaudeHookStatus) -> HookRowModel {
@@ -478,7 +497,7 @@ enum SystemRows {
             return HookRowModel(status: "Not trusted", dot: .amber, level: .secondary,
                                 switchOn: true, switchEnabled: true, offersRepair: true)
         case .needsReload:
-            return HookRowModel(status: "Restart Codex to load them", dot: .amber, level: .secondary,
+            return HookRowModel(status: "Restart Codex to load hooks", dot: .amber, level: .secondary,
                                 switchOn: true, switchEnabled: true, offersRepair: false)
         case .trustUnknown:
             return HookRowModel(status: "Installed · trust not confirmed", dot: nil, level: .tertiary,

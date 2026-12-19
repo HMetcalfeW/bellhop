@@ -81,29 +81,14 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         #expect(CodexHookState(exitCode: code) == .error)
     }
 
-    @Test func menuStatusForEveryState() {
-        let expected: [(CodexHookState, String)] = [
-            (.unknown, "Codex hooks: checking..."),
-            (.notInstalled, "Codex hooks: not installed"),
-            (.active, "Codex hooks: active"),
-            (.untrusted, "Codex hooks: untrusted - reinstall"),
-            (.needsReload, "Codex hooks: restart Codex"),
-            (.trustUnknown, "Codex hooks: trust unknown"),
-            (.error, "Codex hooks: error"),
-        ]
-        for (state, text) in expected { #expect(state.menuStatus == text) }
-    }
-
-    @Test func installedAndInstallTitleForEveryState() {
+    @Test func installedForEveryState() {
         let installed: [CodexHookState] = [.active, .untrusted, .needsReload, .trustUnknown]
         let absent: [CodexHookState] = [.unknown, .notInstalled, .error]
         for s in installed {
             #expect(s.installed)
-            #expect(s.installTitle == "Reinstall Codex Hooks")
         }
         for s in absent {
             #expect(!s.installed)
-            #expect(s.installTitle == "Install Codex Hooks")
         }
     }
 }

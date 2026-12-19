@@ -95,7 +95,7 @@ extension SettingsModel {
         case .phonePairing: return "Set up phone"
         case .phoneSubscription: return "Subscription"
         case .phoneAlerts(let agent): return agent.label
-        case .hooks: return "Hooks"
+        case .hooks: return "Connections"
         case .smart: return SmartCopy.pageTitle
         case .smartModel: return SmartCopy.modelPageTitle
         case .smartSent: return SmartCopy.whatGetsSentLabel
@@ -448,6 +448,7 @@ struct SettingsDragStrip: View {
 /// shows that row, to its top for the first row (so the group's header comes with it) and to its
 /// end for the last. The pointer never sets `reveal`, so a list does not scroll under a resting one.
 struct SettingsList<Content: View>: View {
+    var pickerSlot: SoundSlot? = nil
     @ViewBuilder let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.settingsModel) private var model
@@ -462,21 +463,40 @@ struct SettingsList<Content: View>: View {
                 .clipped()
         } else {
             ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        LazyVStack(spacing: 0) {
-                            Color.clear.frame(height: 0).id(Anchor.top)
-                            content
-                        }
-                        Color.clear.frame(height: 0).id(Anchor.end)
+                Group {
+                    if let model, let pickerSlot {
+                        let tab = model.tab
+                        let query = model.query
+                        list.scrollPosition(id: Binding(
+                            get: { model.pickerScrollRow },
+                            set: {
+                                guard model.query == query else { return }
+                                model.setPickerScrollRow($0, slot: pickerSlot, tab: tab)
+                            }
+                        ), anchor: .top)
+                    } else {
+                        list
                     }
-                    .padding(.bottom, SettingsMetrics.pageFoot)
                 }
                 .onChange(of: model?.reveal) { _, row in
                     guard let model, let row else { return }
                     reveal(row, in: model, with: proxy)
                 }
             }
+        }
+    }
+
+    private var list: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id(Anchor.top)
+                    content
+                }
+                .scrollTargetLayout(isEnabled: pickerSlot != nil)
+                Color.clear.frame(height: 0).id(Anchor.end)
+            }
+            .padding(.bottom, SettingsMetrics.pageFoot)
         }
     }
 
@@ -732,19 +752,136 @@ struct SettingsPickerPage: View {
     let slot: SoundSlot
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.showsSegments { PickerTabsRow(model: model, ui: ui, slot: slot) }
-            FilterFieldRow(model: model, ui: ui).padding(.top, model.showsSegments ? SettingsMetrics.sectionGap : 0)
-            PickerList(model: model, ui: ui, slot: slot)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .clipped()
-                .scrollRegionViewport(.subMode)
-                .padding(.top, SettingsMetrics.sectionGap)
-            SettingsStatusLine(model: model)
-                .padding(.bottom, SettingsMetrics.pageFoot)
+        Group {
+            if let deletion = model.clipDeletion {
+                ClipDeletionView(ui: ui, model: model, deletion: deletion)
+            } else {
+                picker
+            }
         }
         .padding(.top, SettingsMetrics.pageInset)
         .padding(.horizontal, SettingsGrid.inset)
+    }
+
+    private var picker: some View {
+        VStack(spacing: 0) {
+            if model.showsSegments { PickerTabsRow(model: model, ui: ui, slot: slot) }
+            FilterFieldRow(model: model, ui: ui).padding(.top, model.showsSegments ? SettingsMetrics.sectionGap : 0)
+            if model.tab == .files, model.canResetSavedClip(in: slot) {
+                let reset = SettingsAction.resetSlot(slot)
+                ChoiceRow(ui: ui, title: "Reset this alert to default", selected: false, action: reset,
+                          focused: model.keyFocus == reset, preview: .defaultSound) {
+                    EmptyView()
+                }
+                .padding(.top, SettingsMetrics.sectionGap)
+            }
+            PickerList(model: model, ui: ui, slot: slot)
+                .id(slot)
+                .id(model.query)
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                .clipped()
+                .scrollRegionViewport(.subMode)
+                .padding(.top, SettingsMetrics.sectionGap)
+            Group {
+                if model.status.text.isEmpty, let focus = model.keyFocus, isAssignable(focus) {
+                    HStack {
+                        Text("Space  Preview")
+                        Spacer()
+                        Text("Return  Use for \(SettingsRows.context(slot))")
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text3)
+                    .padding(.horizontal, SettingsGrid.pad)
+                } else {
+                    SettingsStatusLine(model: model)
+                }
+            }
+            .padding(.bottom, SettingsMetrics.pageFoot)
+            .layoutPriority(1)
+        }
+    }
+
+    private func isAssignable(_ action: SettingsAction) -> Bool {
+        switch action {
+        case .choose, .resetSlot: true
+        default: false
+        }
+    }
+}
+
+private struct ClipDeletionView: View {
+    let ui: IslandUI
+    let model: SettingsModel
+    let deletion: SavedClipDeletion
+
+    private var assignments: [String] { deletion.assignments.map(SettingsRows.clipAssignment) }
+
+    var body: some View {
+        let cancel = SettingsAction.cancelClipDeletion
+        let confirm = SettingsAction.confirmClipDeletion(deletion.clip.id)
+        let retry = model.clipDeletionFailure?.isRetry == true
+        VStack(alignment: .leading, spacing: 16) {
+            ViewThatFits(in: .vertical) {
+                details.fixedSize(horizontal: false, vertical: true)
+                ScrollView { details }
+            }
+            if let failure = model.clipDeletionFailure {
+                Text(failure.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.text1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                SettingsSmallPrimaryButton(label: "Cancel", hot: ui.isHot(cancel) || model.keyFocus == cancel)
+                    .settingsTarget(cancel)
+                    .modifier(MovesVoiceOverHere())
+                SettingsGroupButton(label: retry ? "Retry Delete" : "Delete Clip", hot: ui.isHot(confirm))
+                    .overlay {
+                        if model.keyFocus == confirm {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Theme.text2, lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .accessibilityLabel(retry
+                        ? "Retry deleting Bellhop’s copy of \(deletion.clip.name)"
+                        : "Delete Bellhop’s copy of \(deletion.clip.name)")
+                    .accessibilityHint(assignments.isEmpty
+                        ? "No alerts use this clip."
+                        : "Returns these alerts to their defaults. \(assignments.joined(separator: ", "))")
+                    .settingsTarget(confirm)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.fillRaised))
+        .padding(.bottom, SettingsMetrics.pageFoot)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Delete saved clip?")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+                .accessibilityAddTraits(.isHeader)
+            Text(deletion.clip.name)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.text1)
+            Text("This deletes Bellhop’s saved copy and keeps the original source.")
+                .foregroundStyle(Theme.text2)
+            if deletion.assignments.isEmpty {
+                Text("No alerts use this clip.").foregroundStyle(Theme.text2)
+            } else {
+                Text("These alerts will return to their defaults.").foregroundStyle(Theme.text2)
+                ForEach(deletion.assignments, id: \.self) { slot in
+                    Text(SettingsRows.clipAssignment(slot))
+                        .foregroundStyle(Theme.text1)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -846,42 +983,81 @@ private struct PickerList: View {
         switch model.tab {
         case .builtin: BuiltinList(model: model, ui: ui, slot: slot)
         case .files: FilesList(model: model, ui: ui, slot: slot)
-        case .library(let id): LibraryList(model: model, ui: ui, libraryID: id)
-        case .search: SearchResultsList(model: model, ui: ui)
+        case .library(let id): LibraryList(model: model, ui: ui, slot: slot, libraryID: id)
+        case .search: SearchResultsList(model: model, ui: ui, slot: slot)
         }
     }
 }
 
 // MARK: Built-in
 
-/// A row that assigns a choice. `trailing` is drawn over the row's right edge and is its own target.
+/// The name, Play and any trailing controls each have their own target.
 private struct ChoiceRow<Trailing: View>: View {
     let ui: IslandUI
     let title: String
     var meta: String = ""
-    let selected: Bool
+    var selected: Bool?
     let action: SettingsAction
+    var focused = false
+    var preview: SoundPickerPreview?
+    var muted = false
     var extraHot: [SettingsAction] = []
     var note: String?
     var place: RowPlace = .only
+    var accessibilityDetail: String = ""
     @ViewBuilder var trailing: Trailing
+    @Environment(\.islandPerform) private var perform
 
     var body: some View {
-        let hot = ui.isHot(action) || extraHot.contains { ui.isHot($0) }
-        ZStack(alignment: .trailing) {
-            SettingsRow(place: place, hot: hot, ruleFrom: SettingsGrid.markEdge) {
-                CheckMark(shown: selected)
-                TitleMeta(title: title, meta: meta, metaStyle: SettingsText.tertiary(hot: hot))
-                    .padding(.leading, SettingsGrid.gap)
+        let play = preview.map(SettingsAction.previewPicker)
+        let playHot = play.map { ui.isHot($0) } ?? false
+        let hot = focused || ui.isHot(action) || playHot || extraHot.contains { ui.isHot($0) }
+        SettingsRow(place: place, hot: hot, ruleFrom: selected == nil ? SettingsGrid.marginEdge : SettingsGrid.markEdge) {
+            HStack(spacing: 0) {
+                if let selected {
+                    CheckMark(shown: selected).padding(.trailing, SettingsGrid.gap)
+                }
+                TitleMeta(title: title, meta: meta, titleStyle: muted ? Theme.text2 : Theme.text1,
+                          metaStyle: SettingsText.tertiary(hot: hot))
                 Spacer(minLength: 8)
                 if let note { TrailingNote(text: note, hot: hot) }
             }
+            .frame(height: SettingsMetrics.rowHeight)
             .contentShape(Rectangle())
-            .accessibilityLabel(meta.isEmpty ? title : "\(title), \(meta)")
-            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityLabel([title, meta, accessibilityDetail].filter { !$0.isEmpty }.joined(separator: ", "))
+            .accessibilityAddTraits(selected == true ? .isSelected : [])
             .settingsTarget(action)
-            trailing.padding(.trailing, 4)
+            .accessibilityActions {
+                if let play { Button("Preview \(title)") { perform?(.settings(play)) } }
+                if case .choose(.clip(let id)) = action {
+                    Button("Delete saved clip…") { perform?(.settings(.deleteClip(id))) }
+                }
+            }
+            if hot, let play {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+                    .frame(width: 22, height: 22)
+                    .background {
+                        Circle().fill(Theme.fillControl)
+                        HoverDisc(hot: playHot)
+                    }
+                    .frame(width: 28, height: SettingsMetrics.rowHeight)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("Preview \(title)")
+                    .settingsTarget(play)
+            }
+            trailing
         }
+        .overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: SettingsGrid.radius, style: .continuous)
+                    .strokeBorder(Theme.text3, lineWidth: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .id(action)
     }
 }
 
@@ -896,11 +1072,12 @@ private struct BuiltinList: View {
         VStack(spacing: 0) {
             if model.showsFixedRows {
                 ChoiceRow(ui: ui, title: "None", selected: model.isTicked(.none, in: slot),
-                          action: .choose(.none), place: .first) { EmptyView() }
+                          action: .choose(.none), focused: model.keyFocus == .choose(.none), place: .first) { EmptyView() }
                 ChoiceRow(ui: ui, title: "Default", meta: model.defaultName(for: slot),
-                          selected: usesDefault, action: .resetSlot(slot), place: .last) { EmptyView() }
+                          selected: usesDefault, action: .resetSlot(slot), focused: model.keyFocus == .resetSlot(slot),
+                          preview: .defaultSound, place: .last) { EmptyView() }
             }
-            SettingsList {
+            SettingsList(pickerSlot: slot) {
                 let sections = model.toneSections()
                 ForEach(sections) { section in
                     SettingsGroupHeader(title: section.title)
@@ -922,11 +1099,15 @@ private struct ToneRow: View {
     let place: RowPlace
 
     var body: some View {
-        let hot = ui.isHot(.choose(.builtin(tone.id))) || ui.isHot(.clipTone(tone.id))
-        // Reading the length opens the file, so only the row under the pointer asks.
+        let choice = SoundChoice.builtin(tone.id)
+        let action = SettingsAction.choose(choice)
+        let preview = SoundPickerPreview.choice(choice)
+        let focused = model.keyFocus == action
+        let hot = focused || ui.isHot(action) || ui.isHot(.previewPicker(preview)) || ui.isHot(.clipTone(tone.id))
+        // Reading the length opens the file, so only the highlighted row asks.
         let offersClip = hot && model.isLong(tone)
-        ChoiceRow(ui: ui, title: tone.name, selected: model.isTicked(.builtin(tone.id), in: slot),
-                  action: .choose(.builtin(tone.id)), extraHot: [.clipTone(tone.id)],
+        ChoiceRow(ui: ui, title: tone.name, selected: model.isTicked(choice, in: slot),
+                  action: action, focused: focused, preview: preview, extraHot: [.clipTone(tone.id)],
                   note: offersClip || tone.group.isEmpty ? nil : tone.group, place: place) {
             if offersClip {
                 LinkLabel(text: "Clip…", hot: ui.isHot(.clipTone(tone.id)))
@@ -944,7 +1125,7 @@ private struct FilesList: View {
     let slot: SoundSlot
 
     var body: some View {
-        SettingsList {
+        SettingsList(pickerSlot: slot) {
             let hot = ui.isHot(.chooseFile)
             SettingsRow(hot: hot, ruleFrom: SettingsGrid.markEdge) {
                 Image(systemName: "folder")
@@ -976,44 +1157,27 @@ private struct SavedClipRow: View {
     let slot: SoundSlot
     let meta: ClipMeta
     let place: RowPlace
-
     private var store: String? { meta.origin.kind == .preview ? meta.origin.store : nil }
 
     var body: some View {
         let choice = SoundChoice.clip(meta.id)
-        let hot = ui.isHot(.choose(choice)) || ui.isHot(.deleteClip(meta.id))
-            || store.map { ui.isHot(.openStore($0)) } == true
-        let selected = model.isSelected(choice, in: slot)
-        ZStack(alignment: .trailing) {
-            SettingsRow(place: place, hot: hot, ruleFrom: SettingsGrid.markEdge) {
-                CheckMark(shown: selected)
-                TitleMeta(title: meta.name, meta: SettingsRows.sourceDetail(meta.origin),
-                          metaStyle: SettingsText.tertiary(hot: hot))
-                    .padding(.leading, SettingsGrid.gap)
-                Spacer(minLength: 8)
-                // Hovered, the links take the length's place, as Resume takes a history row's meta.
-                if hot {
-                    links(live: false).hidden().padding(.trailing, -6)
-                } else {
-                    TrailingNote(text: String(format: "%.1f s", meta.duration))
+        let action = SettingsAction.choose(choice)
+        let preview = SoundPickerPreview.choice(choice)
+        let focused = model.keyFocus == action
+        let extraHot = [.deleteClip(meta.id)] + (store.map { [SettingsAction.openStore($0)] } ?? [])
+        let hot = focused || ui.isHot(action) || ui.isHot(.previewPicker(preview)) || extraHot.contains { ui.isHot($0) }
+        ChoiceRow(ui: ui, title: meta.name, meta: SettingsRows.sourceDetail(meta.origin),
+                  selected: model.isSelected(choice, in: slot), action: action, focused: focused, preview: preview,
+                  extraHot: extraHot, note: hot ? nil : String(format: "%.1f s", meta.duration), place: place) {
+            if hot {
+                if let store {
+                    LinkLabel(text: "Listen on Apple Music", hot: ui.isHot(.openStore(store)))
+                        .settingsTarget(.openStore(store))
                 }
+                LinkLabel(text: "Delete Clip…", hot: ui.isHot(.deleteClip(meta.id)))
+                    .accessibilityLabel("Delete saved clip \(meta.name)")
+                    .settingsTarget(.deleteClip(meta.id))
             }
-            .contentShape(Rectangle())
-            .accessibilityLabel("\(meta.name), \(SettingsRows.sourceDetail(meta.origin))")
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .settingsTarget(.choose(choice))
-            if hot { links(live: true).padding(.trailing, 4) }
-        }
-    }
-
-    private func links(live: Bool) -> some View {
-        HStack(spacing: 0) {
-            if let store {
-                let label = LinkLabel(text: "Listen on Apple Music", hot: live && ui.isHot(.openStore(store)))
-                if live { label.settingsTarget(.openStore(store)) } else { label }
-            }
-            let delete = LinkLabel(text: "Delete", hot: live && ui.isHot(.deleteClip(meta.id)))
-            if live { delete.settingsTarget(.deleteClip(meta.id)) } else { delete }
         }
     }
 }
@@ -1023,6 +1187,7 @@ private struct SavedClipRow: View {
 private struct LibraryList: View {
     let model: SettingsModel
     let ui: IslandUI
+    let slot: SoundSlot
     let libraryID: String
 
     var body: some View {
@@ -1033,7 +1198,9 @@ private struct LibraryList: View {
         case .blocked(let why, let action):
             BlockedLibrary(ui: ui, why: why, action: action)
         case .ready:
-            SettingsList { libraryRows(state) }
+            SettingsList(pickerSlot: slot) { libraryRows(state) }
+                .id(state.showsPlaylists)
+                .id(state.openPlaylist?.id)
         }
     }
 
@@ -1053,8 +1220,11 @@ private struct LibraryList: View {
                 SettingsGroupHeader(title: "Songs")
             }
             ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
-                SongRow(ui: ui, song: song, note: model.songNote(libraryID, song),
-                        unavailable: state.noPreview.contains(song.id), place: RowPlace(index, of: songs.count))
+                let action = SettingsAction.librarySong(song.id)
+                ChoiceRow(ui: ui, title: song.title, meta: song.artist, action: action,
+                          focused: model.keyFocus == action, preview: .song(song.id),
+                          muted: state.noPreview.contains(song.id), note: model.songNote(libraryID, song),
+                          place: RowPlace(index, of: songs.count)) { EmptyView() }
             }
             emptyNote(count: songs.count, state)
         }
@@ -1112,27 +1282,6 @@ private struct BlockedLibrary: View {
     }
 }
 
-private struct SongRow: View {
-    let ui: IslandUI
-    let song: LibrarySong
-    let note: String?
-    let unavailable: Bool
-    let place: RowPlace
-
-    var body: some View {
-        let hot = ui.isHot(.librarySong(song.id))
-        SettingsRow(place: place, hot: hot) {
-            TitleMeta(title: song.title, meta: song.artist, titleStyle: unavailable ? Theme.text2 : Theme.text1,
-                      metaStyle: SettingsText.tertiary(hot: hot))
-            Spacer(minLength: 8)
-            if let note { TrailingNote(text: note, hot: hot) }
-        }
-        .contentShape(Rectangle())
-        .accessibilityLabel("\(song.title), \(song.artist)")
-        .settingsTarget(.librarySong(song.id))
-    }
-}
-
 private struct PlaylistRow: View {
     let ui: IslandUI
     let list: LibraryPlaylist
@@ -1158,10 +1307,11 @@ private struct PlaylistRow: View {
 private struct SearchResultsList: View {
     let model: SettingsModel
     let ui: IslandUI
+    let slot: SoundSlot
 
     var body: some View {
         let search = model.search
-        SettingsList {
+        SettingsList(pickerSlot: slot) {
             switch search.phase {
             case .idle:
                 SettingsParagraph(text: SettingsRows.searchHint)
@@ -1175,35 +1325,17 @@ private struct SearchResultsList: View {
                 } else {
                     SettingsGroupHeader(title: "Apple Music previews")
                     ForEach(Array(search.results.enumerated()), id: \.element.id) { index, track in
-                        SearchResultRow(ui: ui, track: track, downloading: search.downloading == track.id,
-                                        place: RowPlace(index, of: search.results.count))
+                        let action = SettingsAction.searchResult(track.id)
+                        let meta = [track.artist, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                        ChoiceRow(ui: ui, title: track.title, meta: meta, action: action,
+                                  focused: model.keyFocus == action, preview: .track(track.id),
+                                  note: search.downloading == track.id ? "Downloading…" : nil,
+                                  place: RowPlace(index, of: search.results.count),
+                                  accessibilityDetail: "Apple Music preview") { EmptyView() }
                     }
                 }
             }
         }
-    }
-}
-
-private struct SearchResultRow: View {
-    let ui: IslandUI
-    let track: PreviewTrack
-    let downloading: Bool
-    let place: RowPlace
-
-    private var meta: String {
-        [track.artist, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    var body: some View {
-        let hot = ui.isHot(.searchResult(track.id))
-        SettingsRow(place: place, hot: hot) {
-            TitleMeta(title: track.title, meta: meta, metaStyle: SettingsText.tertiary(hot: hot))
-            Spacer(minLength: 8)
-            if downloading { TrailingNote(text: "Downloading…", hot: hot) }
-        }
-        .contentShape(Rectangle())
-        .accessibilityLabel([track.title, meta, "Apple Music preview"].filter { !$0.isEmpty }.joined(separator: ", "))
-        .settingsTarget(.searchResult(track.id))
     }
 }
 
@@ -1231,16 +1363,9 @@ struct SettingsIslandFrame<Content: View>: View {
 
     var body: some View {
         let size = SettingsView.bodySize(notch: ui.notch, pageHeight: pageHeight ?? SettingsLayout.height(for: route))
-        let ear = Metrics.ear(.expanded)
-        let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(.expanded))
         content
-            .frame(width: size.width, height: size.height, alignment: .top)
-            .padding(.horizontal, ear)
-            .background(Theme.surface)
-            .clipShape(shape)
-            .background(shape.fill(Theme.surface))
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
+            .modifier(IslandSurface(size: size, mode: .expanded, housing: ui.cameraHousing,
+                                    preferences: ui.appearance.preferences))
             .coordinateSpace(name: IslandSpace.name)
     }
 }

@@ -9,10 +9,14 @@ struct SessionFinderView: View {
     private let placeholder = "Title, project, worktree, branch, or harness"
 
     var selection: IslandTarget? {
+        let liveFilter = SessionMatch.liveFilterActive(ui.finderQuery)
         if let hover = ui.hovered {
             if hover.isJumpRecoveryAction { return nil }
             if results.contains(where: { $0.target == hover }) { return hover }
-            if case .jump = hover, SessionMatch.questionsOnly(ui.finderQuery) { return nil }
+            if case .jump = hover, liveFilter { return nil }
+        }
+        if liveFilter, let initial = ui.finderInitialSelection {
+            return results.first { $0.target == initial }?.target
         }
         return results.first?.target
     }
@@ -58,6 +62,11 @@ struct SessionFinderView: View {
         }
         .padding(.top, 6)
         .frame(height: Metrics.finderHeight, alignment: .top)
+        .onChange(of: results.first?.target, initial: true) { _, first in
+            if let first, ui.finderInitialSelection == nil, SessionMatch.liveFilterActive(ui.finderQuery) {
+                ui.finderInitialSelection = first
+            }
+        }
     }
 
     private func row(_ result: SessionMatch, hot: Bool) -> some View {
@@ -75,6 +84,12 @@ struct SessionFinderView: View {
                 if let questions = result.openQuestions { questionLine(questions) }
             }
             Spacer(minLength: 8)
+            if result.markedForFollowUp {
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.text2)
+                    .accessibilityLabel("Marked for follow-up")
+            }
             Text(result.target.sessionID == nil ? "Resume" : "Jump")
                 .font(.system(size: 11))
                 .foregroundStyle(hot ? Theme.text1 : Theme.text2)

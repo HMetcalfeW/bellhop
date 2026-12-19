@@ -779,6 +779,15 @@ struct AgentsChoicePageView: View {
             if let page {
                 let lines = lines(of: page)
                 let targetsOn = model.choicesAreTargets(page)
+                if let projectOverride = page.projectOverride {
+                    VStack(spacing: 0) {
+                        AgentsValueRow(label: "In effect for this folder", value: projectOverride.effectiveValue,
+                                       place: .first, ui: ui, targets: targets)
+                        AgentsValueRow(label: "Saved in \(projectOverride.savedFile)", value: projectOverride.savedValue,
+                                       place: .last, ui: ui, targets: targets)
+                    }
+                    .padding(.bottom, SettingsMetrics.sectionGap)
+                }
                 ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
                     let place = RowPlace(index, of: lines.count)
                     switch line {

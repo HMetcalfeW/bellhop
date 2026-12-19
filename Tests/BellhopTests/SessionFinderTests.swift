@@ -63,6 +63,53 @@ import Testing
         #expect(SessionMatch.find("now", live: [], history: [entry]).isEmpty)
     }
 
+    @Test func followUpFilterCombinesWithQuestionsAndWords() {
+        var marked = session("marked")
+        marked.title = "Café portal"
+        marked.markedForFollowUp = true
+        marked.apply("PreToolUse", askQuestion, at: at(1))
+        var unmarked = session("unmarked")
+        unmarked.title = "Café portal"
+        unmarked.apply("PreToolUse", askQuestion, at: at(1))
+        var quiet = session("quiet")
+        quiet.title = "Café portal"
+        quiet.markedForFollowUp = true
+        let live = [quiet, unmarked, marked]
+        let history = [HistoryEntry(id: "past", cwd: "/past", title: "Café portal", lastActive: t0)]
+
+        let results = SessionMatch.find("IS:FOLLOW-UP cafe", live: live, history: history)
+        #expect(results.map(\.target) == [.jump("quiet"), .jump("marked")])
+        #expect(results.allSatisfy { $0.markedForFollowUp })
+        #expect(results.allSatisfy { $0.openQuestions == nil })
+
+        let questions = SessionMatch.find("cafe is:question IS:FOLLOW-UP database", live: live, history: history)
+        #expect(questions.map(\.target) == [.jump("marked")])
+        #expect(questions.first?.openQuestions != nil)
+        #expect(SessionMatch.find("is:follow-up absent", live: live, history: history).isEmpty)
+
+        let ordinary = SessionMatch.find("cafe", live: live, history: history)
+        #expect(ordinary.map(\.target) == [.jump("quiet"), .jump("unmarked"), .jump("marked"), .resume("past")])
+        #expect(ordinary.map(\.markedForFollowUp) == [true, false, true, false])
+    }
+
+    @MainActor @Test func followUpHighlightKeepsItsInitialTargetAcrossResultChanges() {
+        var first = session("first")
+        first.markedForFollowUp = true
+        var second = session("second")
+        second.markedForFollowUp = true
+        let ui = IslandUI()
+        ui.finderQuery = "is:follow-up"
+
+        let reordered = SessionMatch.find(ui.finderQuery, live: [second, first], history: [])
+        let finder = SessionFinderView(ui: ui, results: reordered, now: t0)
+        #expect(finder.selection == .jump("second"))
+
+        ui.finderInitialSelection = .jump("first")
+        #expect(finder.selection == .jump("first"))
+        let remaining = SessionMatch.find(ui.finderQuery, live: [second], history: [])
+        #expect(SessionFinderView(ui: ui, results: remaining, now: t0).selection == nil)
+    }
+
     // MARK: Pull requests and detached heads
 
     private func livePullRequest(draft: Bool = true) -> AgentSession {

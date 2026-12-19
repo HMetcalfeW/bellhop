@@ -363,7 +363,7 @@ import Testing
     @Test func repeatedArrowsStillMove() {
         let rig = Rig()
         rig.c.perform(.settings(.open))
-        for kind in [RootRowKind.sounds, .phone, .agents, .hooks] {
+        for kind in [RootRowKind.sounds, .phone, .hooks, .agents] {
             rig.c.key(keyCode: KeyPolicy.down, characters: nil, isRepeat: true)
             #expect(rig.c.ui.hovered == .settings(.openPage(kind)))
             #expect(rig.c.settingsModel?.keyFocus == .openPage(kind))
