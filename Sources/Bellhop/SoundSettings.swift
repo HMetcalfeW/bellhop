@@ -259,7 +259,7 @@ final class SoundSettingsStore {
     private(set) var settings: SoundSettings
 
     @ObservationIgnored private let file: URL
-    @ObservationIgnored private let removeSavedCopy: (URL) throws -> Void
+    @ObservationIgnored private let removeSavedCopy: ((URL) throws -> Void)?
     @ObservationIgnored private let writeSettings: (Data, URL) throws -> Void
     @ObservationIgnored private var diskRevision: Data?
     @ObservationIgnored private var clipsDirMade = false
@@ -269,7 +269,7 @@ final class SoundSettingsStore {
          removeSavedCopy: ((URL) throws -> Void)? = nil,
          writeSettings: ((Data, URL) throws -> Void)? = nil) {
         self.file = file
-        self.removeSavedCopy = removeSavedCopy ?? Self.unlinkSavedCopy
+        self.removeSavedCopy = removeSavedCopy
         self.writeSettings = writeSettings ?? { try $0.write(to: $1, options: .atomic) }
         let fm = FileManager.default
         guard fm.fileExists(atPath: file.path) else {
@@ -344,19 +344,24 @@ final class SoundSettingsStore {
             return
         }
         do {
-            try removeSavedCopy(copy)
-        } catch {
+            try Self.withRecoverableCopy(copy) { dir in
+                if let dir {
+                    do { try unlinkSavedCopy(copy, in: dir) }
+                    catch { throw SavedClipDeletionError.removeFailed }
+                }
+                if try refreshFromDisk() {
+                    guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
+                    next = settings
+                    next.removeClip(clip.id)
+                    next.version = SoundSettings.currentVersion
+                }
+                settings = next
+                write()
+            }
+        } catch SavedClipDeletionError.removeFailed {
             try rollBackClipDeletion(deletion)
             throw SavedClipDeletionError.removeFailed
         }
-        if try refreshFromDisk() {
-            guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
-            next = settings
-            next.removeClip(clip.id)
-            next.version = SoundSettings.currentVersion
-        }
-        settings = next
-        write()
     }
 
     private func rollBackClipDeletion(_ deletion: SavedClipDeletion) throws {
@@ -401,15 +406,46 @@ final class SoundSettingsStore {
         return errno == ENOENT ? true : nil
     }
 
-    private static func unlinkSavedCopy(_ url: URL) throws {
-        // Pin the Sounds directory and unlink only its entry. A symlink or directory must never
-        // turn removal of one saved copy into deletion of a source file or a whole folder.
+    private static func withRecoverableCopy(_ url: URL, finish: (Int32?) throws -> Void) throws {
+        // Keep the inode until the latest assignments are checked, using only entries in the
+        // pinned Sounds directory. A replacement at the original name belongs to its writer.
         let dir = openClipsDirectory(for: url)
         if dir < 0 {
-            if errno == ENOENT { return }
-            throw SavedClipDeletionError.removeFailed
+            guard errno == ENOENT else { throw SavedClipDeletionError.removeFailed }
+            try finish(nil)
+            return
         }
         defer { close(dir) }
+        let name = url.lastPathComponent
+        let backup = ".bellhop-deletion-\(UUID().uuidString)"
+        if linkat(dir, name, dir, backup, AT_SYMLINK_NOFOLLOW_ANY) != 0 {
+            guard errno == ENOENT else { throw SavedClipDeletionError.removeFailed }
+            try finish(nil)
+            return
+        }
+        var keepBackup = false
+        defer {
+            if !keepBackup, unlinkat(dir, backup, 0) != 0, errno != ENOENT {
+                NSLog("Bellhop: could not clear the saved clip’s recovery link")
+            }
+        }
+        do {
+            try finish(dir)
+        } catch {
+            if linkat(dir, backup, dir, name, AT_SYMLINK_NOFOLLOW_ANY) != 0, errno != EEXIST {
+                keepBackup = true
+                NSLog("Bellhop: could not restore the saved clip from its recovery link")
+                throw SavedClipDeletionError.restoreFailed
+            }
+            throw error
+        }
+    }
+
+    private func unlinkSavedCopy(_ url: URL, in dir: Int32) throws {
+        if let removeSavedCopy {
+            try removeSavedCopy(url)
+            return
+        }
         if unlinkat(dir, url.lastPathComponent, 0) != 0, errno != ENOENT {
             throw SavedClipDeletionError.removeFailed
         }

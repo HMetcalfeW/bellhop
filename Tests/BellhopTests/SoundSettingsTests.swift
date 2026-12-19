@@ -395,6 +395,29 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(try Data(contentsOf: shared) == Data("other clip".utf8))
     }
 
+    @Test func rejectingDeletionDoesNotOverwriteAReplacementCopy() throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        let clip = sampleClip("A")
+        let replacement = Data("replacement copy".utf8)
+        var addAssignment: () -> Void = {}
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, removeSavedCopy: { url in
+            try FileManager.default.removeItem(at: url)
+            try replacement.write(to: url)
+            addAssignment()
+        })
+        let copy = store.clipsDir.appendingPathComponent(clip.file)
+        try Data("old copy".utf8).write(to: copy)
+        store.update { $0.clips = [clip] }
+        let otherStore = SoundSettingsStore(file: file, legacySound: { nil })
+        addAssignment = { otherStore.update { $0.set(.clip(clip.id), bucket: "codex", moment: .finished) } }
+        let deletion = try #require(store.settings.clipDeletion(clip.id))
+
+        #expect(throws: SavedClipDeletionError.changed) { try store.deleteClip(deletion) }
+        #expect(try Data(contentsOf: copy) == replacement)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.clipsDir.path) == [clip.file])
+        #expect(SoundSettingsStore(file: file, legacySound: { nil }).settings == otherStore.settings)
+    }
+
     @Test func deletingCannotFollowASymlinkedSoundsFolder() throws {
         let dir = soundTempDir()
         let sourceDir = soundTempDir()

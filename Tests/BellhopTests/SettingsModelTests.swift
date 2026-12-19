@@ -577,17 +577,24 @@ private final class Rig {
         #expect(reloaded == rig.store.settings)
         #expect(reloaded.volume == 0.8)
         #expect(reloaded.choices["other"]?["error"] == .builtin("system/Glass"))
-        #expect(FileManager.default.fileExists(atPath: copy.path) == !removed)
+        let files = try FileManager.default.contentsOfDirectory(atPath: rig.store.clipsDir.path)
         if removed && !addAssignment {
             #expect(rig.model.clipDeletion == nil)
             #expect(reloaded.clips.isEmpty)
             #expect(reloaded.choices["codex"] == nil)
+            #expect(files.isEmpty)
         } else {
             let assignments = addAssignment ? [claudeAttention, codexFinished] : [codexFinished]
             #expect(rig.model.clipDeletion?.assignments == assignments)
             #expect(rig.model.clipDeletionFailure == (addAssignment ? .settingsChanged : .removeFailed))
             #expect(rig.model.keyFocus == .cancelClipDeletion)
-            #expect(reloaded == otherStore.settings)
+            rig.model.perform(.cancelClipDeletion)
+            #expect(rig.model.clipDeletion == nil)
+            #expect(files == [copy.lastPathComponent])
+            #expect(try Data(contentsOf: copy) == Data("x".utf8))
+            let cancelled = SoundSettingsStore(file: settingsFile, legacySound: { nil }).settings
+            #expect(cancelled == otherStore.settings)
+            #expect(cancelled.clipDeletion("c1")?.assignments == assignments)
         }
     }
 
