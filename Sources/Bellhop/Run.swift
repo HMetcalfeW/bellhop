@@ -30,28 +30,40 @@ enum Run {
         process.standardInput = FileHandle.nullDevice
         if let environment { process.environment = environment }
         if let directory { process.currentDirectoryURL = directory }
-        let deadline = timeout == nil ? nil : DispatchWorkItem { stop(process, grace: killGrace) }
+        let deadline = timeout == nil ? nil : DispatchWorkItem { [weak process] in
+            if let process { stop(process, grace: killGrace) }
+        }
 
+        var capture: (reader: FileHandle, writer: FileHandle)?
         do {
-            let capture = try makeCapture()
-            process.standardOutput = capture.writer
-            process.standardError = discardStderr ? FileHandle.nullDevice : capture.writer
+            let pipes = try makeCapture()
+            capture = pipes
+            process.standardOutput = pipes.writer
+            process.standardError = discardStderr ? FileHandle.nullDevice : pipes.writer
             process.terminationHandler = { finished in
                 deadline?.cancel()
-                let captured = capturedText(from: capture.reader, limit: outputLimit)
+                handle?.finish()
+                let captured = capturedText(from: pipes.reader, limit: outputLimit)
                 let exit = finished.terminationStatus
                 let status = captured.overLimit && exit == 0 ? outputTooLarge : exit
                 queue.async { completion?(status, captured.text) }
             }
             try process.run()
+            try? pipes.writer.close()
             handle?.attach(process, grace: killGrace)
-            try? capture.writer.close()
             if let deadline, let timeout {
                 if let schedule { schedule.arm(timeout, deadline) }
                 else { watchdog.asyncAfter(deadline: .now() + timeout, execute: deadline) }
             }
             return true
         } catch {
+            deadline?.cancel()
+            process.terminationHandler = nil
+            if let capture {
+                try? capture.writer.close()
+                try? capture.reader.close()
+            }
+            handle?.finish()
             NSLog("Bellhop: could not start \(executable): \(error)")
             queue.async { completion?(-1, "") }
             return false
@@ -73,26 +85,45 @@ enum Run {
     /// never a shared global one, so a stuck process is ended on time however busy the app is.
     private static let watchdog = DispatchQueue(label: "bellhop.run.watchdog", qos: .userInitiated)
 
-    /// Lets a caller end a process it started with `detached`: SIGTERM now, SIGKILL after the grace
-    /// if the process ignored it. Safe from any thread, and a no-op once the process has exited.
-    final class Handle {
+    /// Lets a caller end a process it started with `detached`: SIGTERM first, then SIGKILL after the
+    /// grace if the process ignored it. Safe from any thread, before attachment, and after exit.
+    final class Handle: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
         private var grace = Run.defaultKillGrace
+        private var cancelled = false
+        private var finished = false
 
-        func terminate() {
-            lock.lock()
-            let target = process
-            let wait = grace
-            lock.unlock()
-            if let target { Run.stop(target, grace: wait) }
+        var hasAttachedProcess: Bool { lock.withLock { process != nil } }
+
+        func terminate() { cancel() }
+
+        func cancel() {
+            let target: (Process, TimeInterval)? = lock.withLock {
+                cancelled = true
+                guard !finished, let current = process else { return nil }
+                process = nil
+                return (current, grace)
+            }
+            if let (current, wait) = target { Run.stop(current, grace: wait) }
         }
 
         fileprivate func attach(_ started: Process, grace seconds: TimeInterval) {
-            lock.lock()
-            process = started
-            grace = seconds
-            lock.unlock()
+            let stopImmediately: Bool = lock.withLock {
+                guard !finished else { return false }
+                if cancelled { return true }
+                process = started
+                grace = seconds
+                return false
+            }
+            if stopImmediately { Run.stop(started, grace: seconds) }
+        }
+
+        fileprivate func finish() {
+            lock.withLock {
+                finished = true
+                process = nil
+            }
         }
     }
 
@@ -114,17 +145,22 @@ enum Run {
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let writer = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         let url = URL(fileURLWithPath: String(cString: path))
+        var reader: FileHandle?
         do {
-            let reader = try FileHandle(forReadingFrom: url)
+            let opened = try FileHandle(forReadingFrom: url)
+            reader = opened
             try FileManager.default.removeItem(at: url)
-            return (reader, writer)
+            return (opened, writer)
         } catch {
+            try? reader?.close()
+            try? writer.close()
             try? FileManager.default.removeItem(at: url)
             throw error
         }
     }
 
-    private static func capturedText(from reader: FileHandle, limit: Int?) -> (text: String, overLimit: Bool) {
+    static func capturedText(from reader: FileHandle, limit: Int?) -> (text: String, overLimit: Bool) {
+        defer { try? reader.close() }
         do {
             // Snapshot the size before reading, in case a descendant is still writing.
             let size = try reader.seekToEnd()
