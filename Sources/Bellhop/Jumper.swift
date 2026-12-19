@@ -1,5 +1,6 @@
 import AppKit
 import BellhopSupport
+import Darwin
 import os
 
 /// The jump's diagnostic trail: `.notice`, so it persists and `log show` finds it later. Session
@@ -45,6 +46,36 @@ enum JumpLog {
     }
 }
 
+/// Tracks the subprocess handles of one jump attempt so a newer jump can cancel them without
+/// affecting concurrent sibling commands of the same jump.
+final class JumpCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handles: [Run.Handle] = []
+    private var cancelled = false
+
+    var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func track(_ handle: Run.Handle) {
+        let stopImmediately: Bool = lock.withLock {
+            if cancelled { return true }
+            handles.append(handle)
+            return false
+        }
+        if stopImmediately { handle.cancel() }
+    }
+
+    func cancel() {
+        let active: [Run.Handle] = lock.withLock {
+            guard !cancelled else { return [] }
+            cancelled = true
+            let current = handles
+            handles = []
+            return current
+        }
+        for handle in active { handle.cancel() }
+    }
+}
+
 /// Everything Jumper does to the outside world, so tests can record it instead of doing it.
 /// None of these calls may block the caller: the close animation runs on the same thread.
 struct JumpIO {
@@ -70,63 +101,105 @@ struct JumpIO {
                                   _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void)?
     /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
+    /// When set, runs a command with a `Run.Handle` so a superseded jump can end it early.
+    /// Unset, `run` is used directly.
+    var runWithHandle: ((_ executable: String, _ args: [String], _ handle: Run.Handle?,
+                         _ completion: ((Int32, String) -> Void)?) -> Void)?
+    /// Cancellation scope for one jump attempt; nil when unscoped.
+    var cancellation: JumpCancellation?
 
-    static let live = JumpIO(
-        run: { Run.detached($0, $1, completion: $2) },
-        isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
-        openURL: { url, completion in
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.open(url, configuration: config) { _, error in
-                DispatchQueue.main.async { completion(error == nil) }
-            }
-        },
-        openApp: { bundle, urls, completion in
-            let workspace = NSWorkspace.shared
-            guard let app = workspace.urlForApplication(withBundleIdentifier: bundle) else {
-                completion?(false)
-                return
-            }
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            let finish: (NSRunningApplication?, Error?) -> Void = { _, error in
-                DispatchQueue.main.async { completion?(error == nil) }
-            }
-            if urls.isEmpty {
-                workspace.openApplication(at: app, configuration: config, completionHandler: finish)
-            } else {
-                workspace.open(urls, withApplicationAt: app, configuration: config, completionHandler: finish)
-            }
-        },
-        terminalRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty },
-        codexBinary: { Jumper.liveCodexBinary() },
-        gitRoot: { Git.root(for: $0) },
-        log: { NSLog("Bellhop: %@", $0) },
-        findLiveCodex: { session, completion in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.jumpMatch(for: session)
-                DispatchQueue.main.async { completion(found) }
-            }
-        },
-        findCodexByProof: { id, completion in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.proofMatch(threadID: id)
-                DispatchQueue.main.async { completion(found) }
-            }
-        },
-        findLiveCodexHinted: { session, hints, completion in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.jumpMatch(for: session, hints: hints)
-                DispatchQueue.main.async { completion(found) }
-            }
-        },
-        findCodexByProofHinted: { id, hints, completion in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.proofMatch(threadID: id, hints: hints)
-                DispatchQueue.main.async { completion(found) }
-            }
+    static func live(timeout: TimeInterval = Jumper.commandTimeout,
+                     killGrace: TimeInterval = Run.defaultKillGrace,
+                     schedule: Run.Schedule? = nil,
+                     environment: @escaping () -> [String: String] = { Jumper.childEnvironment() }) -> JumpIO {
+        let runCommand: (String, [String], Run.Handle?, ((Int32, String) -> Void)?) -> Void = { exe, args, handle, done in
+            Run.detached(exe, args, environment: environment(), timeout: timeout, killGrace: killGrace,
+                         handle: handle, schedule: schedule, completion: done)
         }
-    )
+        return JumpIO(
+            run: { runCommand($0, $1, nil, $2) },
+            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
+            openURL: { url, completion in
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.open(url, configuration: config) { _, error in
+                    DispatchQueue.main.async { completion(error == nil) }
+                }
+            },
+            openApp: { bundle, urls, completion in
+                let workspace = NSWorkspace.shared
+                guard let app = workspace.urlForApplication(withBundleIdentifier: bundle) else {
+                    completion?(false)
+                    return
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                let finish: (NSRunningApplication?, Error?) -> Void = { _, error in
+                    DispatchQueue.main.async { completion?(error == nil) }
+                }
+                if urls.isEmpty {
+                    workspace.openApplication(at: app, configuration: config, completionHandler: finish)
+                } else {
+                    workspace.open(urls, withApplicationAt: app, configuration: config, completionHandler: finish)
+                }
+            },
+            terminalRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty },
+            codexBinary: { Jumper.liveCodexBinary() },
+            gitRoot: { Git.root(for: $0) },
+            log: { NSLog("Bellhop: %@", $0) },
+            findLiveCodex: { session, completion in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let found = CodexTerminals.jumpMatch(for: session)
+                    DispatchQueue.main.async { completion(found) }
+                }
+            },
+            findCodexByProof: { id, completion in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let found = CodexTerminals.proofMatch(threadID: id)
+                    DispatchQueue.main.async { completion(found) }
+                }
+            },
+            findLiveCodexHinted: { session, hints, completion in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let found = CodexTerminals.jumpMatch(for: session, hints: hints)
+                    DispatchQueue.main.async { completion(found) }
+                }
+            },
+            findCodexByProofHinted: { id, hints, completion in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let found = CodexTerminals.proofMatch(threadID: id, hints: hints)
+                    DispatchQueue.main.async { completion(found) }
+                }
+            },
+            runWithHandle: runCommand
+        )
+    }
+
+    static let live = JumpIO.live()
+
+    /// Returns a copy whose subprocesses register with `scope` so cancelling `scope` stops them.
+    func scoped(to scope: JumpCancellation) -> JumpIO {
+        var copy = self
+        copy.cancellation = scope
+        return copy
+    }
+
+    func execute(_ executable: String, _ args: [String], completion: ((Int32, String) -> Void)?) {
+        if cancellation?.isCancelled == true {
+            DispatchQueue.main.async { completion?(-1, "") }
+            return
+        }
+        guard let runWithHandle else {
+            run(executable, args, completion)
+            return
+        }
+        let handle = cancellation.map { scope -> Run.Handle in
+            let h = Run.Handle()
+            scope.track(h)
+            return h
+        }
+        runWithHandle(executable, args, handle, completion)
+    }
 
     func lookUpLiveCodex(_ session: AgentSession, hints: CodexTerminals.JumpHints,
                          _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) {
@@ -188,6 +261,14 @@ enum ResumePlan: Equatable {
 enum Jumper {
     static let terminalBundle = "com.apple.Terminal"
     static let osascript = "/usr/bin/osascript"
+    /// How long a jump helper (`osascript`, `tmux`, `wezterm`, `kitty`) may run before being stopped.
+    static let commandTimeout: TimeInterval = 10
+    /// The only parent environment keys jump helpers receive; secrets in the app's environment are dropped.
+    static let childEnvironmentKeys = [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR",
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+        "TMUX", "TMUX_TMPDIR", "WEZTERM_UNIX_SOCKET", "KITTY_LISTEN_ON", "XDG_RUNTIME_DIR",
+    ]
     static let editors: Set<String> = [
         "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium",
         "com.todesktop.230313mzl4w4u92",  // Cursor
@@ -196,6 +277,23 @@ enum Jumper {
     static let weztermPaths = ["/opt/homebrew/bin/wezterm", "/usr/local/bin/wezterm", "/Applications/WezTerm.app/Contents/MacOS/wezterm"]
     static let kittyPaths = ["/Applications/kitty.app/Contents/MacOS/kitty", "/opt/homebrew/bin/kitty"]
     static let tmuxPaths = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+
+    static func childEnvironment(from parent: [String: String]) -> [String: String] {
+        var env: [String: String] = [:]
+        for key in childEnvironmentKeys {
+            if let value = parent[key] { env[key] = value }
+        }
+        return env
+    }
+
+    /// Reads only the allowlisted keys through `getenv`, never copying unrelated environment values.
+    static func childEnvironment() -> [String: String] {
+        var env: [String: String] = [:]
+        for key in childEnvironmentKeys {
+            if let value = getenv(key) { env[key] = String(cString: value) }
+        }
+        return env
+    }
 
     static var defaultExtensions: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".vscode/extensions", isDirectory: true)
@@ -213,6 +311,7 @@ enum Jumper {
         // the TUI is looked up first; the envelope is only a fallback.
         io.trace("jump session=\(s.id) agent=codex origin=\(s.origin): looking for its TUI")
         io.lookUpLiveCodex(s, hints: hints) { match in
+            guard io.cancellation?.isCancelled != true else { completion(nil); return }
             switch match {
             case .found(let found, let evidence):
                 io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none") match=\(evidence.rawValue)")
@@ -246,6 +345,7 @@ enum Jumper {
             return completion(.invalidSessionID)
         }
         io.lookUpLiveCodex(s, hints: hints) { match in
+            guard io.cancellation?.isCancelled != true else { completion(nil); return }
             switch match {
             case .found(let found, _):
                 io.trace("resume session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
@@ -357,6 +457,7 @@ enum Jumper {
             let route = terminal ? "terminal-script" : "iterm-script"
             runScript(script, route: route, session: s.id, io: io) { issue in
                 guard let issue else { return completion(nil) }
+                guard io.cancellation?.isCancelled != true else { return completion(issue) }
                 // The tab was not selected; the app still comes forward, and the notice reports the miss.
                 fallback { _ in completion(issue) }
             }
@@ -383,13 +484,14 @@ enum Jumper {
     private static func focusHostPane(of s: AgentSession, bundle: String?, executables: [String], args: [String]?,
                                       io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
         bringAppForward(of: s, bundle: bundle, io: io) { opened in
+            guard io.cancellation?.isCancelled != true else { return completion(nil) }
             // Try the pane even if app activation failed: its CLI can still select an open pane.
             guard let args, let bin = executables.first(where: io.isExecutable) else {
                 io.trace("jump session=\(s.id): pane CLI unavailable, app opened=\(opened)")
                 completion(opened ? nil : .appUnavailable)
                 return
             }
-            io.run(bin, args) { code, _ in
+            io.execute(bin, args) { code, _ in
                 io.trace("jump session=\(s.id): pane CLI exit=\(code) app opened=\(opened)")
                 completion(opened || code == 0 ? nil : .appUnavailable)
             }
@@ -465,6 +567,7 @@ enum Jumper {
         // A thread that is still open in a terminal is focused, not resumed a second time, but only
         // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
         io.lookUpCodexProof(h.id, hints: hints) { match in
+            guard io.cancellation?.isCancelled != true else { completion(nil); return }
             switch match {
             case .missing:
                 io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
@@ -513,7 +616,7 @@ enum Jumper {
         }
         let plan = resumePlan(terminalRunning: io.terminalRunning())
         io.trace("resume: route=terminal-window plan=\(plan)")
-        io.run(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
+        io.execute(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
             // Terminal reports delivery of the command, before the interactive shell runs it.
             guard code != 0 else { return completion(nil) }
             io.log("Terminal resume failed (\(code)): \(output)")
@@ -608,7 +711,10 @@ enum Jumper {
             thread()
             return
         }
-        io.openURL(folder) { _ in thread() }
+        io.openURL(folder) { _ in
+            guard io.cancellation?.isCancelled != true else { completion(false); return }
+            thread()
+        }
     }
 
     /// The shared lookup, logging which rule found the binary.
@@ -687,7 +793,7 @@ enum Jumper {
     /// an error can quote part of it.
     static func runScript(_ source: String, route: String, session: String, io: JumpIO,
                           completion: @escaping (JumpIssue?) -> Void) {
-        io.run(osascript, ["-e", source]) { code, output in
+        io.execute(osascript, ["-e", source]) { code, output in
             let found = scriptFound(code: code, output: output)
             io.trace("jump session=\(session): route=\(route) exit=\(code) output=\"\(traceText(output))\" found=\(found) fallback=\(!found)")
             if found { completion(nil); return }
@@ -724,8 +830,9 @@ enum Jumper {
     /// Each command starts when the one before it has finished, without waiting on any thread.
     private static func runInOrder(_ bin: String, _ commands: ArraySlice<[String]>, session: String, io: JumpIO,
                                    succeeded: Bool = true, completion: @escaping (Bool) -> Void) {
+        guard io.cancellation?.isCancelled != true else { completion(false); return }
         guard let next = commands.first else { completion(succeeded); return }
-        io.run(bin, next) { code, _ in
+        io.execute(bin, next) { code, _ in
             // The tmux subcommand follows the `-S <socket>` pair.
             io.trace("jump session=\(session): tmux \(next.dropFirst(2).first ?? "?") exit=\(code)")
             runInOrder(bin, commands.dropFirst(), session: session, io: io,
