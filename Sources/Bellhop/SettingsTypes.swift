@@ -78,6 +78,7 @@ enum SettingsAction: Hashable {
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
     case tab(PickerTab)
     case choose(SoundChoice), clipTone(String), chooseFile, deleteClip(String)
+    case cancelClipDeletion, confirmClipDeletion(String)
     case librarySongs, libraryPlaylists, libraryPlaylist(String)
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
@@ -110,7 +111,7 @@ enum SettingsAction: Hashable {
         case .agents(let action): action.inList || action == .retry
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
-             .submitSearch, .openStore, .playDraft, .saveDraft,
+             .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
@@ -134,6 +135,7 @@ enum SettingsAction: Hashable {
     var isRow: Bool {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
+             .cancelClipDeletion, .confirmClipDeletion,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,

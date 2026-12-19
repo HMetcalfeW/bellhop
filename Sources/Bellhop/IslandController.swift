@@ -1603,6 +1603,8 @@ final class IslandController: NSObject {
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
         let before = model.route
+        let clipDeletion = model.clipDeletion
+        let clipDeletionFailure = model.clipDeletionFailure
         let asking = model.confirmingHookOff
         let askingApproval = model.confirmingApprovalOn
         let disconnecting = model.phone.confirmingDisconnect
@@ -1615,6 +1617,10 @@ final class IslandController: NSObject {
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
         if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
         if model.agents.restart.confirmingID != restartAsking { agentsRestartQuestionChangedAt = now }
+        if model.clipDeletion != clipDeletion || model.clipDeletionFailure != clipDeletionFailure {
+            settingsRouteChangedAt = now
+            panel?.makeFirstResponder(nil)
+        }
         // Another app may have let go of the shortcut since launch.
         if model.route == .general, before != .general, let retry = general.retryShortcuts {
             let shortcuts = retry()
@@ -2510,12 +2516,14 @@ final class IslandController: NSObject {
             if action == .close { set(.collapsed) }
             return
         }
+        let isDeletingClip = model.clipDeletion != nil
+        let recovery = isDeletingClip ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny, .tab:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
-            if model.textFocused {
+            if model.textFocused && !isDeletingClip {
                 panel?.makeFirstResponder(nil)
                 model.setTextFocused(false)
             } else {
@@ -2524,8 +2532,9 @@ final class IslandController: NSObject {
         case .left:
             settingsBack(model)
         case .move(let delta):
-            let order = model.keyRows.map(IslandTarget.settings) + recoveryKeys
-            guard let next = KeyPolicy.next(current: ui.hovered, order: order, delta: delta) else { return }
+            let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
+            let current = isDeletingClip ? model.keyFocus.map(IslandTarget.settings) : ui.hovered
+            guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if case .settings(let row) = next {
                 keyHighlighted = true
                 ui.hovered = next
@@ -2535,10 +2544,10 @@ final class IslandController: NSObject {
                 selectWithKeyboard(next)
             }
         case .activate:
-            if let target = highlightedRecovery { perform(target) }
+            if let target = recovery { perform(target) }
             else if let row = highlightedSettingsRow(model) { performSettings(model.activation(of: row)) }
         case .space:
-            if let target = highlightedRecovery { perform(target) }
+            if let target = recovery { perform(target) }
             else if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
         case .right:
             if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
