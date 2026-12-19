@@ -981,6 +981,20 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
         #expect(decided.agent == "claude" && decided.tool == "Bash" && decided.sid == "session-")
     }
 
+    @Test(arguments: [("a rollout path", "/h/.codex/sessions/rollout-1.jsonl" as Any, "/h/.codex/sessions/rollout-1.jsonl" as String?),
+                      ("an empty string", "" as Any, nil), ("a number", 5 as Any, nil),
+                      ("a list", ["x"] as Any, nil), ("null", NSNull() as Any, nil)])
+    func aRequestCarriesItsTranscriptPathOnlyWhenItIsAText(_ name: String, _ sent: Any, _ expected: String?) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        let event: [String: Any] = [
+            "session_id": "session-1", "cwd": rig.project, "permission_mode": "default", "tool_name": "Bash",
+            "tool_input": ["command": "ls"], "transcript_path": sent]
+        let probe = rig.send(ApprovalLines.waiter(["v": 1, "agent": "codex", "pid": 1, "tty": "", "event": event]))
+        let offered = try #require(rig.coordinator.localRequests.first, "\(name): the request is still offered")
+        #expect(offered.transcriptPath == expected, "\(name)")
+        #expect(probe.finishes.isEmpty)
+    }
+
     @Test func anUnknownIdAndAnAllowOnARequestThatCannotBeAllowedAreRefusedAndNothingFinishes() async throws {
         let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
         #expect(!rig.coordinator.decideLocally("no-such-id", .deny))

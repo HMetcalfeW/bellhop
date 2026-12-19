@@ -658,6 +658,10 @@ struct LocalRequest: Identifiable, Equatable {
     let agent: String
     let sessionID: String
     let agentID: String?
+    /// The agent's own transcript for the request, which only Codex's hook sends. A Codex worker sends
+    /// no `agent_id`, so this is what tells the store whose request it was. It defaults to nil: a
+    /// request without a transcript is built without naming one.
+    private(set) var transcriptPath: String? = nil
     let tool: String
     let cwd: String
     let detail: ApprovalDetail
@@ -744,10 +748,15 @@ struct ApprovalArming: Equatable {
         hasBaseline = pointerOnScreen != nil
     }
 
+    /// The island grew, shrank or moved: it may now cover a pointer that moved outside it, and that is
+    /// the island moving under the pointer, not the pointer moving. The next sample is the baseline.
+    mutating func islandResized() { hasBaseline = false }
+
     /// A pointer sample. A touch only when it is inside the island at a screen position other than
     /// the one kept at the open: the island opening, growing or moving under a still pointer
     /// changes the position in its own coordinates, never on screen. With no position kept, the
-    /// first sample is the baseline and is no touch.
+    /// first sample is the baseline and is no touch, and neither is the first one after the island
+    /// changed size (`islandResized`).
     mutating func pointer(onScreen point: CGPoint, insideIsland: Bool) {
         guard hasBaseline else {
             keptPointer = point

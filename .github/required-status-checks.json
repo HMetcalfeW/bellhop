@@ -1,0 +1,6 @@
+{
+  "checks": [
+    { "context": "Swift and hook tests", "app_id": 15368 },
+    { "context": "Static checks", "app_id": 15368 }
+  ]
+}
