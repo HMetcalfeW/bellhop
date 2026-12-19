@@ -124,6 +124,19 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .hooks, "a stray openPage from another page does nothing")
     }
 
+    @Test func theExplicitConnectionsRouteWorksWhileSettingsIsOpen() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.about))
+        model.highlight(.openRepository)
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.pageTitle == "Connections")
+        #expect(model.keyFocus == nil && model.confirmingHookOff == nil)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus])
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
     @Test func backFromTheSoundsPagesWalksUpOneLevelAtATime() async {
         let model = opened(EffectLog())
         model.perform(.openPage(.sounds))
@@ -230,6 +243,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.hookRuns.isEmpty, "a Turn Off with no question for its agent runs nothing")
     }
 
+    @Test func turnOffIgnoresAQuestionForAHookThatIsAlreadyOff() {
+        let (model, log) = hooksPage()
+        model.perform(.toggleHook(.codex))
+        model.updateSystem { $0.codex = .notInstalled }
+        model.perform(.confirmHookOff(.codex))
+        #expect(model.confirmingHookOff == nil && log.hookRuns.isEmpty)
+    }
+
     @Test func cancelASecondClickMovingTheHighlightAndBackEachCloseItWithNoCommand() {
         let (model, log) = hooksPage()
         let closers: [(String, () -> Void)] = [
@@ -297,6 +318,22 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let row = SystemRows.hookRow(agent: .claude, model.systemState)
         #expect(row.status == "Couldn’t update settings.json" && row.offersRepair && row.switchOn)
         #expect(SystemRows.rootRows(model.systemState).first { $0.kind == .hooks }?.value == "Claude Code failed")
+    }
+
+    @Test func theConnectionLeadsWithTheNextStepAndKeepsSetupDetails() {
+        let waiting = SystemRows.connectionRow(agent: .claude, .healthy, received: false)
+        let receiving = SystemRows.connectionRow(agent: .claude, .healthy, received: true)
+        #expect(waiting.status == "Start or restart Claude Code to send the first event.")
+        #expect(receiving.status == "Receiving events")
+        #expect(waiting.detail == "13 of 13 events" && receiving.detail == waiting.detail)
+        let partial = SystemRows.connectionRow(agent: .claude, .claudePartial, received: true)
+        #expect(partial.status == "Some hooks are missing" && partial.detail == "9 of 13 events" && partial.offersRepair)
+        let untrusted = SystemRows.connectionRow(agent: .codex, .codexUntrusted, received: true)
+        #expect(untrusted.status == "Not trusted" && untrusted.detail == nil && untrusted.offersRepair)
+        var reloading = SystemSettingsState.healthy
+        reloading.codex = .needsReload
+        let restart = SystemRows.connectionRow(agent: .codex, reloading, received: true)
+        #expect(restart.status == "Restart Codex to load hooks" && !restart.offersRepair)
     }
 
     @Test func theHooksActionsDoNothingOffThePage() {
@@ -738,7 +775,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @Suite struct SettingsKeyRowsTests {
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
-        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
+        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.agents),
                                   .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
@@ -1253,6 +1290,26 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
     }
 
+    @Test func cancelLeavesTheConnectionOnAndFailedTurnOffShowsRepair() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.openHooks))
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")
+        rig.press(.move(1))
+        #expect(rig.model.keyFocus == .toggleHook(.claude))
+        rig.press(.activate)
+        #expect(rig.model.confirmingHookOff == .claude && rig.runs.value == ["status"])
+        rig.controller.perform(.settings(.cancelHookOff))
+        #expect(rig.model.confirmingHookOff == nil && rig.runs.value == ["status"])
+        rig.light(.toggleHook(.claude))
+        rig.press(.activate)
+        rig.press(.activate)
+        #expect(rig.runs.value == ["status", "uninstall"])
+        rig.answer(1)
+        let row = SystemRows.connectionRow(agent: .claude, rig.model.systemState, received: true)
+        #expect(row.status == "Couldn’t update settings.json" && row.switchOn && row.offersRepair)
+        #expect(rig.model.route == .hooks && rig.model.confirmingHookOff == nil)
+    }
+
     // MARK: Hooks in 0.1.0's form: connected, with a quiet Update
 
     private static let outdatedClaude = "Bellhop hooks: 13/13 events installed\nBellhop hooks: outdated (the entries still work; bellhop-hook install updates them)"
@@ -1410,10 +1467,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.quits.value == 1)
     }
 
-    @Test func theRightClickMenuStillHasQuitAndTheHooks() {
+    @Test func theRightClickMenuStillHasQuitAndOpensConnections() {
         let rig = Rig()
         let titles = rig.controller.makeMenu().items.map(\.title)
-        #expect(titles.contains("Quit Bellhop") && titles.contains("Remove Claude Code Hooks"))
+        #expect(titles.contains("Quit Bellhop") && titles.contains("Agent connections…"))
     }
 
     // MARK: Keys
@@ -1426,15 +1483,17 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.phone)))
         rig.press(.move(1))
-        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
-        rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.smart)))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.general)))
         rig.press(.move(-1))
         #expect(rig.ui.hovered == .settings(.openPage(.smart)))
+        rig.press(.move(-1))
+        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
         rig.press(.move(-1))
         #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
         rig.press(.activate)

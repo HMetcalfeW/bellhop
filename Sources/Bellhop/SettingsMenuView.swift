@@ -48,8 +48,7 @@ private let groupGap: CGFloat = 16
 
 // MARK: - Root
 
-/// Seven rows in three groups: Sounds and Phone; Agents, Hooks, Smart Titles and General; About. Each row shows
-/// its value, so the root doubles as a status page.
+/// Three groups for alerts, agent settings and app preferences.
 struct SettingsRootPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -58,7 +57,7 @@ struct SettingsRootPage: View {
         let rows = SystemRows.rootRows(model.systemState, phoneValue: model.phone.rootValue,
                                        agentsValue: model.agents.rootValue,
                                        smart: SmartCopy.rootValue(model.smart.state))
-        let groups = [[RootRowKind.sounds, .phone], [.agents, .hooks, .smart, .general], [.about]]
+        let groups = [[RootRowKind.sounds, .phone], [.hooks, .agents, .smart], [.general, .about]]
         MenuPage {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, kinds in
                 VStack(spacing: 0) {
@@ -153,9 +152,8 @@ private struct HookRowView: View {
     let asking: Bool
 
     var body: some View {
-        let system = model.systemState
-        let state = SystemRows.hookRow(agent: agent, system)
-        let activity = SystemRows.hookActivity(agent: agent, system, received: model.liveHookAgents().contains(agent))
+        let state = SystemRows.connectionRow(agent: agent, model.systemState,
+                                             received: model.liveHookAgents().contains(agent))
         // The pointer never lights a Hooks row; only the keyboard's highlight does.
         let hot = model.keyFocus == .toggleHook(agent)
         SettingsRow(height: 48, place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.tileEdge) {
@@ -163,8 +161,8 @@ private struct HookRowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(agent.name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
                 status(state, hot: hot)
-                if let activity {
-                    Text(activity).font(.system(size: 10)).foregroundStyle(Theme.text3).lineLimit(1)
+                if let detail = state.detail {
+                    Text(detail).font(.system(size: 10)).foregroundStyle(Theme.text3).lineLimit(1)
                 }
             }
             .padding(.leading, 12)
@@ -209,7 +207,8 @@ private struct HookRowView: View {
             .frame(width: 44, height: 32)
             .contentShape(Rectangle())
             .accessibilityLabel("\(agent.name) hooks")
-            .accessibilityValue("\(state.switchOn ? "on" : "off"), \(state.status)")
+            .accessibilityValue(([state.switchOn ? "on" : "off", state.status] + [state.detail].compactMap { $0 })
+                .joined(separator: ", "))
             .accessibilityAddTraits(.isToggle)
         Group {
             if state.switchEnabled { drawn.settingsTarget(.toggleHook(agent)) } else { drawn }
