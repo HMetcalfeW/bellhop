@@ -2546,7 +2546,14 @@ final class IslandController: NSObject {
             settingsBack(model)
         case .move(let delta):
             let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
-            let current = isDeletingClip ? model.keyFocus.map(IslandTarget.settings) : ui.hovered
+            let current: IslandTarget?
+            if isDeletingClip {
+                current = model.keyFocus.map(IslandTarget.settings)
+            } else if case .picker = model.route, let focus = highlightedSettingsRow(model) {
+                current = .settings(focus)
+            } else {
+                current = ui.hovered
+            }
             guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if case .settings(let row) = next {
                 keyHighlighted = true
