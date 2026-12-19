@@ -140,6 +140,60 @@ import Testing
         #expect(focus.bytes == classic.bytes)
     }
 
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                   "The live surface disables gradients while Increase Contrast is on"))
+    func mountedSurfaceDrawsAndUpdatesTheLiveGradient() async throws {
+        let size = CGSize(width: 160, height: 100)
+        let appearance = IslandAppearance(AppearancePreferences(palette: .glacier, finish: .mist))
+        let host = NSHostingView(rootView: LiveSurface(size: size, appearance: appearance))
+        host.frame = CGRect(origin: .zero, size: CGSize(width: size.width + 2 * Metrics.ear(.expanded),
+                                                       height: size.height))
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = host
+        defer { withExtendedLifetime(window) {} }
+
+        func sample() throws -> NSColor {
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return try #require(bitmap.colorAt(x: bitmap.pixelsWide / 4, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+        }
+
+        func sample(until matches: (NSColor) -> Bool) async throws -> NSColor {
+            var color = try sample()
+            // The live frame is published asynchronously. Allow a bounded number of display passes.
+            for _ in 0..<400 {
+                if matches(color) { return color }
+                try await Task.sleep(for: .milliseconds(5))
+                color = try sample()
+            }
+            return color
+        }
+
+        let glacier = try await sample { $0.blueComponent > $0.redComponent }
+        try #require(glacier.blueComponent > glacier.redComponent)
+
+        try appearance.apply(AppearancePreferences(palette: .ember, finish: .mist))
+        let ember = try await sample { $0.redComponent > $0.blueComponent }
+        try #require(ember.redComponent > ember.blueComponent)
+
+        try appearance.apply(.classic)
+        let classic = try await sample { $0.redComponent == 0 && $0.greenComponent == 0 && $0.blueComponent == 0 }
+        #expect(classic.redComponent == 0 && classic.greenComponent == 0 && classic.blueComponent == 0)
+        #expect(classic.alphaComponent == 1)
+    }
+
+    private struct LiveSurface: View {
+        let size: CGSize
+        let appearance: IslandAppearance
+
+        var body: some View {
+            Color.clear.modifier(IslandSurface(size: size, mode: .expanded, housing: CGSize(width: 60, height: 24),
+                                               preferences: appearance.preferences))
+        }
+    }
+
     @Test func standaloneSettingsSharesTheFieldThroughItsGroupsAtBothScales() throws {
         let ui = IslandUI(appearance: IslandAppearance(.preview))
         ui.notch = housing
