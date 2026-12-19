@@ -183,6 +183,12 @@ struct AgentsHomePage: View {
     private var content: some View {
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
                        action: .openFolder, ui: ui, targets: targets)
+        pageContent
+        notes
+    }
+
+    @ViewBuilder
+    private var pageContent: some View {
         switch model.pageState {
         case .loading:
             SettingsNote(text: model.readingText)
@@ -220,9 +226,16 @@ struct AgentsHomePage: View {
         }
         SettingsGroupFooter(text: model.footer)
     }
+
+    /// Why each dimmed tab is dimmed, at the end of the list in every state of the page.
+    @ViewBuilder
+    private var notes: some View {
+        ForEach(model.unavailableNotes, id: \.self) { SettingsGroupFooter(text: $0) }
+    }
 }
 
-/// "Claude Code" and "Codex": 28 pt track, 24 pt segments. Reached by the pointer and by accessibility.
+/// One segment per agent of the registry: 28 pt track, 24 pt segments. A live one is reached by the pointer
+/// and by accessibility; one the page cannot serve is dimmed and is neither.
 struct AgentsTabs: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -230,12 +243,21 @@ struct AgentsTabs: View {
 
     var body: some View {
         SettingsSegmentedTrack {
-            ForEach(model.tabTitles, id: \.harness) { item in
-                let action = AgentsAction.tab(item.harness)
-                let selected = item.harness == model.tab
-                SettingsSegment(title: item.title, selected: selected, hot: targets.isHot(action, in: ui))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .agentsTarget(action, targets)
+            ForEach(model.tabs) { item in
+                if let harness = item.harness, item.listing.isAvailable {
+                    let action = AgentsAction.tab(harness)
+                    let selected = harness == model.tab
+                    SettingsSegment(title: item.title, selected: selected, hot: targets.isHot(action, in: ui))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .agentsTarget(action, targets)
+                } else {
+                    // No target and no action: VoiceOver reads the reason where a sighted reader sees the note below.
+                    SettingsSegment(title: item.title, selected: false)
+                        .opacity(0.4)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(item.title)
+                        .accessibilityValue("Unavailable. \(item.listing.unavailable ?? AgentMenu.notOffered)")
+                }
             }
         }
     }
