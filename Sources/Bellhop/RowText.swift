@@ -86,7 +86,32 @@ enum RowText {
     /// "1 agent", "3 agents".
     static func agentCount(_ n: Int) -> String { n == 1 ? "1 agent" : "\(n) agents" }
 
-    // MARK: Option hints (line three of a needs-you row)
+    // MARK: Action details (line three of a needs-you row)
+
+    static func approvalReference(_ s: AgentSession, visibleApproval: ApprovalDisplay?) -> String? {
+        guard s.phase == .attention, let attention = s.attention, attention.kind == .permission,
+              let detail = attention.detail, !detail.isEmpty,
+              visibleApproval?.position?.count == 1, let request = visibleApproval?.open,
+              request.sessionID == s.id, request.agent == s.agent,
+              request.cwd.utf8.elementsEqual(s.cwd.utf8),
+              s.matchesPermissionRequest(tool: request.tool, digest: request.inputDigest,
+                                         cwd: request.cwd, agentID: request.agentID)
+        else { return nil }
+
+        // The card and row update independently. Only replace text the card shows whole.
+        let card = request.detail
+        guard card.complete, let question = plainText(card.question),
+              card.directory.count == 1, let directory = card.directory.first, plainText(directory) != nil,
+              card.rows.count == 1, let row = card.rows.first, let text = plainText(row),
+              question.utf8.elementsEqual(attention.title.utf8), text.utf8.elementsEqual(detail.utf8)
+        else { return nil }
+        return "Review above or jump to session ↗"
+    }
+
+    private static func plainText(_ runs: [ApprovalDetail.Run]) -> String? {
+        guard runs.count == 1, case .text(let text)? = runs.first else { return nil }
+        return text
+    }
 
     /// Plain labels: number keys select live rows, never answers to a question.
     static func optionHintsText(_ options: [String]) -> String {

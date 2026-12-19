@@ -142,12 +142,20 @@ enum FixtureFailure: Error { case refused }
 final class MemorySecretStore: SecretStore {
     var data: Data?
     var failSave = false
-    func load() throws -> Data? { data }
+    var failDelete = false
+    var onLoad: (() -> Void)?
+    func load() throws -> Data? {
+        onLoad?()
+        return data
+    }
     func save(_ data: Data) throws {
         if failSave { throw FixtureFailure.refused }
         self.data = data
     }
-    func delete() throws { data = nil }
+    func delete() throws {
+        if failDelete { throw FixtureFailure.refused }
+        data = nil
+    }
 }
 
 final class SettablePresence: PresenceSource {

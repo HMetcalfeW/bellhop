@@ -13,13 +13,13 @@ package struct AttentionTool: Hashable, Codable {
 
     package var id: String?
     package let name: String
-    let inputDigest: String?
+    package let inputDigest: String?
     /// The input without `requestOnlyKeys`.
     let coreDigest: String?
     /// The input itself carries a request-only key. Claude's tool events do (Bash, Agent), so its
     /// requests compare whole; only a tool event without the key lets the request's copy be ignored.
     let hasRequestOnlyKeys: Bool
-    let isRequest: Bool
+    package let isRequest: Bool
 
     package init(_ event: [String: Any], isRequest: Bool = false) {
         id = (event["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -71,15 +71,18 @@ package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
     package var possibleToolIDs: Set<String>?
     /// The confirmed Codex thread that raised the request.
     package var thread: String?
+    /// The directory of the permission hook, even if a later hook moves the session.
+    package var permissionCwd: String?
 
     package init(agentID: String?, tool: AttentionTool? = nil, attention: Content, at: Date = .distantPast,
-                 possibleToolIDs: Set<String>? = nil, thread: String? = nil) {
+                 possibleToolIDs: Set<String>? = nil, thread: String? = nil, permissionCwd: String? = nil) {
         self.agentID = agentID
         self.tool = tool
         self.attention = attention
         self.at = at
         self.possibleToolIDs = possibleToolIDs
         self.thread = thread
+        self.permissionCwd = permissionCwd
     }
 }
 
@@ -104,7 +107,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     package init() {}
 
     package mutating func apply(_ name: String, tool: AttentionTool, attention: Content?,
-                                from agentID: String?, thread: String? = nil, at ts: Date) -> Bool {
+                                from agentID: String?, thread: String? = nil, permissionCwd: String? = nil,
+                                at ts: Date) -> Bool {
         // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
         guard ts >= resetTime(for: agentID) else { return false }
         if name == "PreToolUse", let thread {
@@ -122,10 +126,11 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             if let attention { raise(attention, for: tool, from: agentID, thread: thread, at: ts) }
         } else if let attention {
             if tool.id == nil, attention.isPermission {
-                noteAnonymousPermission(attention, for: tool, from: agentID, thread: thread, at: ts)
+                noteAnonymousPermission(attention, for: tool, from: agentID, thread: thread,
+                                        permissionCwd: permissionCwd, at: ts)
             } else {
                 guard !wasFinished(tool, from: agentID, after: ts) else { return false }
-                raise(attention, for: tool, from: agentID, thread: thread, at: ts)
+                raise(attention, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
             }
             if let thread, let start = threadStarts?[thread]?.first(where: { $0.agentID == agentID }) {
                 clearAnsweredRequests(movedOnBy: start.tool, from: agentID, thread: thread, at: start.at)
@@ -158,7 +163,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 
     private mutating func noteAnonymousPermission(_ a: Content, for tool: AttentionTool, from agentID: String?,
-                                                 thread: String?, at ts: Date) {
+                                                 thread: String?, permissionCwd: String?, at ts: Date) {
         let possibleIDs = Set(active.compactMap { active -> String? in
             guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
                   tool.matchesInput(of: active.tool) else { return nil }
@@ -167,7 +172,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         })
         if possibleIDs.isEmpty {
             if !wasFinished(tool, from: agentID, after: ts) {
-                raise(a, for: tool, from: agentID, thread: thread, at: ts)
+                raise(a, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
             }
             return
         }
@@ -176,7 +181,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         guard existing.count < allPossibleIDs.count else { return }
         removePermissionNotification(from: agentID, at: ts)
         addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs,
-                                    thread: thread))
+                                    thread: thread, permissionCwd: permissionCwd))
     }
 
     package mutating func addRequest(_ request: PendingAttention<Content>) {
@@ -207,7 +212,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 
     private mutating func raise(_ a: Content, for tool: AttentionTool, from agentID: String?,
-                                thread: String?, at ts: Date) {
+                                thread: String?, permissionCwd: String? = nil, at ts: Date) {
         removePermissionNotification(from: agentID, at: ts)
         if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
             if tool.id != nil { pending[index].tool?.id = tool.id }
@@ -218,7 +223,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         if tool.id == nil, pending.contains(where: {
                $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
            }) { return }
-        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, thread: thread))
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts,
+                                    thread: thread, permissionCwd: permissionCwd))
     }
 
     package mutating func finishRequest(_ eventTool: AttentionTool, from agentID: String?, at ts: Date) {
@@ -352,7 +358,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         moved.resetByOrigin[nil] = resetByOrigin.removeValue(forKey: agentID)
         moved.pending = pending.filter { $0.agentID == agentID }.map { request in
             PendingAttention(agentID: nil, tool: request.tool, attention: request.attention, at: request.at,
-                             possibleToolIDs: request.possibleToolIDs, thread: request.thread == agentID ? thread : nil)
+                             possibleToolIDs: request.possibleToolIDs, thread: request.thread == agentID ? thread : nil,
+                             permissionCwd: request.permissionCwd)
         }
         func takeEvents(_ events: [AttentionToolEvent]) -> [AttentionToolEvent] {
             events.filter { $0.agentID == agentID }.map { AttentionToolEvent(agentID: nil, tool: $0.tool, at: $0.at) }
@@ -400,7 +407,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             if request.possibleToolIDs == nil,
                matchingRequest(tool, from: nil, through: .distantFuture) != nil { continue }
             addRequest(PendingAttention(agentID: nil, tool: tool, attention: attention, at: request.at,
-                                        possibleToolIDs: request.possibleToolIDs, thread: request.thread))
+                                        possibleToolIDs: request.possibleToolIDs, thread: request.thread,
+                                        permissionCwd: request.permissionCwd))
         }
     }
 

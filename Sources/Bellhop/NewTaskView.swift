@@ -5,6 +5,7 @@ enum UsageLabel {
     struct Window {
         let remaining: String
         let reset: String
+        let isLow: Bool
 
         var full: String { "\(remaining) · \(reset)" }
     }
@@ -13,7 +14,8 @@ enum UsageLabel {
         let remaining = max(0, 100 - min(max(limit.used, 0), 100))
         let percent = remaining > 0 && remaining < 1 ? "<1%" : "\(Int(remaining))%"
         let reset = limit.resetsAt.map { "resets in \(duration($0.timeIntervalSince(now)))" } ?? "reset unknown"
-        return Window(remaining: "\(durationLabel(limit.minutes)) \(percent) left", reset: reset)
+        return Window(remaining: "\(durationLabel(limit.minutes)) \(percent) left", reset: reset,
+                      isLow: limit.used >= 80)
     }
 
     /// Whether a tile says "More headroom": this agent has at least 15 points more left than the other.
@@ -23,30 +25,24 @@ enum UsageLabel {
         return own - other >= 15
     }
 
-    static func detail(_ summary: UsageSummary, now: Date) -> String {
+    static func detail(_ summary: UsageSummary, now: Date, compact: Bool = false) -> String {
         let age = summary.seenAt.map { duration(now.timeIntervalSince($0)) + " ago" } ?? ""
         switch summary.status {
         case .missing: return "No usage reading"
-        case .reset: return "Reset · reading \(age)"
+        case .reset: return compact ? "Reset · \(age)" : "Reset · reading \(age)"
         case .fresh: return "Read \(age)"
         case .stale: return "Stale · \(age)"
         }
     }
 
-    /// What an enabled line says while it has no reading: the left text, the right-hand detail, and the
-    /// one sentence VoiceOver reads for both. The detail is an instruction, so it stays true for every account.
     struct WaitingLine: Equatable {
         let text: String
         let detail: String
-        var accessibility: String { "\(text). \(detail)." }
+
+        func accessibility(source: UsageSource) -> String { "\(source.name). \(text). \(detail)." }
     }
 
     static let waitingLine = WaitingLine(text: "No reading yet", detail: "Start a new Antigravity session to read it")
-
-    /// The right-hand detail of a line: the waiting instruction, or the reading's own age and state.
-    static func detail(_ summary: UsageSummary, waiting: Bool, now: Date) -> String {
-        waiting ? waitingLine.detail : detail(summary, now: now)
-    }
 
     private static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }
@@ -67,13 +63,19 @@ struct UsageStrip: View {
     static let lineHeight: CGFloat = 28
     /// The tallest strip: a hairline and one line for each source.
     static let height = height(lines: UsageSource.allCases.count)
-    /// Wide enough for the longest source name at 11 pt semibold, so every line's windows start in one column.
-    static let nameWidth: CGFloat = 68
+    static let horizontalInset: CGFloat = 20
+    static let columnSpacing: CGFloat = 8
+    static let nameWidth: CGFloat = 140
+    static let windowWidth: CGFloat = 128
     let usage: TaskUsage
     let now: Date
 
     /// The strip's height for that many lines; no lines, no strip.
     static func height(lines: Int) -> CGFloat { lines == 0 ? 0 : 1 + CGFloat(lines) * lineHeight }
+
+    static func windows(_ summary: UsageSummary, now: Date) -> [UsageLabel.Window] {
+        summary.windows.prefix(2).map { UsageLabel.window($0, now: now) }
+    }
 
     var body: some View {
         let lines = usage.stripLines(now: now)
@@ -82,7 +84,7 @@ struct UsageStrip: View {
                 Hairline(leading: 0, trailing: 0)
                 ForEach(lines, id: \.self) { line($0) }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, Self.horizontalInset)
             .frame(height: Self.height(lines: lines.count))
         }
     }
@@ -90,45 +92,55 @@ struct UsageStrip: View {
     private func line(_ source: UsageSource) -> some View {
         let summary = usage.summary(for: source, now: now)
         let waiting = usage.isWaiting(source, now: now)
-        return HStack(spacing: 8) {
-            Text(source.name)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.text1)
-                .frame(width: Self.nameWidth, alignment: .leading)
+        return HStack(alignment: .firstTextBaseline, spacing: Self.columnSpacing) {
+            provider(source, summary: summary, waiting: waiting)
             if waiting {
-                Text(UsageLabel.waitingLine.text).foregroundStyle(Theme.text2)
+                Text(UsageLabel.waitingLine.detail).foregroundStyle(Theme.text2)
             } else if summary.reportedLimit {
-                Text("Rate limit reported").foregroundStyle(Phase.error.tint)
+                Text("Rate limit reported").fontWeight(.semibold).foregroundStyle(Theme.text1)
             } else {
-                ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
-                    let label = UsageLabel.window(limit, now: now)
+                ForEach(Array(Self.windows(summary, now: now).enumerated()), id: \.offset) { _, label in
                     VStack(alignment: .leading, spacing: 0) {
                         Text(label.remaining)
-                            .foregroundStyle(limit.used >= 100 ? Phase.error.tint : limit.used >= 80 ? Phase.attention.tint
-                                             : Theme.text2.color(increased: false))
+                            .fontWeight(label.isLow ? .semibold : .regular)
+                            .foregroundStyle(label.isLow ? Theme.text1 : Theme.text2)
                         Text(label.reset).foregroundStyle(Theme.text3)
                     }
+                    .frame(width: Self.windowWidth, alignment: .leading)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(label.full)
                 }
             }
-            Spacer(minLength: 0)
-            Text(UsageLabel.detail(summary, waiting: waiting, now: now)).foregroundStyle(Theme.text3)
         }
         .font(Theme.mono(10))
         .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: Self.lineHeight)
-        .modifier(WaitingLabel(waiting: waiting))
+        .modifier(WaitingLabel(source: waiting ? source : nil))
+    }
+
+    private func provider(_ source: UsageSource, summary: UsageSummary, waiting: Bool) -> some View {
+        let outdated = summary.status == .stale || summary.status == .reset
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(source.name)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+            Text(waiting ? UsageLabel.waitingLine.text : UsageLabel.detail(summary, now: now, compact: true))
+                .fontWeight(outdated ? .semibold : .regular)
+                .foregroundStyle(outdated ? Theme.text1 : Theme.text2)
+        }
+        .frame(width: Self.nameWidth, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(source.name). \(UsageLabel.detail(summary, now: now)).")
     }
 }
 
-/// Reads the waiting line as one sentence instead of its two fragments.
 private struct WaitingLabel: ViewModifier {
-    let waiting: Bool
+    let source: UsageSource?
 
     func body(content: Content) -> some View {
-        if waiting {
-            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingLine.accessibility)
+        if let source {
+            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingLine.accessibility(source: source))
         } else {
             content
         }

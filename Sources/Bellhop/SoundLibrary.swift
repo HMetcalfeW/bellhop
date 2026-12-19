@@ -141,16 +141,10 @@ enum SoundResolver {
             return .file(tone.url)
         case .clip(let id):
             guard let meta = settings.clips.first(where: { $0.id == id }),
-                  Self.isPlainFileName(meta.file)
+                  ClipMeta.isPlainFileName(meta.file)
             else { return .missing }
             let url = clipsDir.appendingPathComponent(meta.file)
             return exists(url) ? .file(url) : .missing
         }
-    }
-
-    /// Clip metadata is user-editable JSON; a "file" that climbs out of the Sounds directory
-    /// is treated as missing rather than followed.
-    private static func isPlainFileName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
     }
 }

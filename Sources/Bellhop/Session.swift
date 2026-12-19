@@ -252,6 +252,22 @@ struct AgentSession: Identifiable, Equatable {
         return codexSubagentRequest?.possiblyStale == true
     }
 
+    func matchesPermissionRequest(tool: String, digest: String?, cwd: String, agentID: String?) -> Bool {
+        // Multiple pending permissions can share the same tool, input, and folder.
+        guard let pending = pendingAttention.last, pending.attention.kind == .permission,
+              !pendingAttention.dropLast().contains(where: { $0.attention.kind == .permission }),
+              let digest, let request = pending.tool, request.isRequest,
+              let permissionCwd = pending.permissionCwd, !permissionCwd.isEmpty,
+              permissionCwd.utf8.elementsEqual(cwd.utf8)
+        else { return false }
+        let sameAgent = switch (agentID, pending.agentID) {
+        case (nil, nil): true
+        case (let id?, let origin?): id.utf8.elementsEqual(origin.utf8)
+        default: false
+        }
+        return sameAgent && request.inputDigest == digest && request.name.utf8.elementsEqual(tool.utf8)
+    }
+
     /// A newer permission may be on top of a question that still needs an answer. Codex workers' questions
     /// count too; a worker request already held as a pending one is counted once.
     var openQuestions: OpenQuestions? {
@@ -1009,14 +1025,15 @@ extension AgentSession {
             return false
         }
         let attention = name == "PermissionRequest" ? blocking ?? Self.permissionAttention(tool.name, input) : blocking
+        let permissionCwd = name == "PermissionRequest" && attention?.kind == .permission ? event["cwd"] as? String : nil
         return toolRequests.apply(name, tool: tool, attention: attention, from: agentID,
-                                  thread: isWorkerState ? CodexWorkerAttention.legacyThread(in: event) : codexThread(event), at: ts)
+                                  thread: isWorkerState ? CodexWorkerAttention.legacyThread(in: event) : codexThread(event),
+                                  permissionCwd: permissionCwd, at: ts)
     }
 
     private static func permissionAttention(_ tool: String, _ input: [String: Any]?) -> Attention {
         Attention(kind: .permission, title: "Allow \(toolLabel(tool))?", detail: input.map { summarize(tool, $0) })
     }
-
 
     private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any], at ts: Date) {
         pendingAttention.removeAll { $0.agentID == agentID && $0.tool == nil && $0.attention.kind == a.kind }

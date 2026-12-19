@@ -95,8 +95,10 @@ struct SmartPrefs {
     static let providerKey = "smart.provider"
     static let modelKey = "smart.model"
     static let commandPathKey = "smart.commandPath"
+    static let pendingCommandPathKey = "smart.pendingCommandPath"
     static let commandModelKey = "smart.commandModel"
     static let keyHintKey = "smart.keyHint"
+    static let keyUseKey = "smart.keyUse"
     static let commandModelLimit = 80
 
     let defaults: UserDefaults
@@ -131,6 +133,16 @@ struct SmartPrefs {
         }
     }
 
+    var pendingCommandPath: String? {
+        get { defaults.string(forKey: Self.pendingCommandPathKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.pendingCommandPathKey) }
+    }
+
+    var keyUse: SmartKeyUse {
+        get { defaults.string(forKey: Self.keyUseKey).flatMap(SmartKeyUse.init(rawValue:)) ?? .allowed }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: Self.keyUseKey) }
+    }
+
     /// The free text passed to the command as `model`: trimmed, one line, at most 80 characters.
     var commandModel: String {
         get { defaults.string(forKey: Self.commandModelKey) ?? "" }
@@ -156,6 +168,10 @@ struct SmartPrefs {
 enum SmartKeyStatus: Equatable {
     case none
     case stored(hint: String)
+}
+
+enum SmartKeyUse: String {
+    case allowed, pendingActivation, removalFailed
 }
 
 enum SmartCommandStatus: Equatable {
@@ -191,13 +207,17 @@ struct SmartSettingsState: Equatable {
     var model: String = SmartModels.defaultID
     var commandModel: String = ""
     var keyStatus: SmartKeyStatus = .none
+    var keyUse: SmartKeyUse = .allowed
     var commandStatus: SmartCommandStatus = .none
+    var pendingCommandStatus: SmartCommandStatus?
+    var commandSetupFailure: SmartCommandStatus?
     var problem: SmartProblem?
     var test: SmartTestState = .idle
     var requestsToday: Int = 0
     var modelList: SmartModelListState = .notLoaded
     /// True for a few seconds after "Paste Key" found no key on the clipboard.
     var clipboardHadNoKey = false
+    var keySaveFailed = false
     /// What the system model said when the service last looked. It changes on its own (a download
     /// finishes, the user turns Apple Intelligence on), so it is read again at every send.
     var onDeviceStatus: OnDeviceStatus = .available
@@ -212,6 +232,7 @@ struct SmartSettingsState: Equatable {
         model = prefs.model
         commandModel = prefs.commandModel
         keyStatus = prefs.keyHint.map { .stored(hint: $0) } ?? .none
+        keyUse = prefs.keyUse
         self.commandStatus = prefs.commandPath.map(commandStatus) ?? .none
     }
 
@@ -233,17 +254,24 @@ struct SmartSettingsState: Equatable {
     var isReady: Bool {
         switch provider {
         case .off: return false
-        case .claudeAPI: return hasKey
+        case .claudeAPI: return hasKey && keyUse == .allowed
         case .onDevice: return onDeviceStatus == .available
         case .command: return hasUsableCommand
         }
     }
 
-    /// A row the user may pick. An On-Device row that this Mac or build can never run is dimmed and
-    /// skipped, unless settings carried from another Mac already selected it: then it stays reachable
-    /// so it can be left.
+    /// Sources that can be activated, including a replacement for the selected source.
     func canSelect(_ choice: SmartProvider) -> Bool {
-        choice != .onDevice || provider == .onDevice || !onDeviceStatus.isUnsupported
+        switch choice {
+        case .off: return provider != .off
+        case .claudeAPI: return hasKey && keyUse != .removalFailed && (provider != .claudeAPI || keyUse == .pendingActivation)
+        case .onDevice: return provider != .onDevice && !onDeviceStatus.isUnsupported
+        case .command:
+            guard commandSetupFailure == nil else { return false }
+            guard provider != .command || pendingCommandStatus != nil else { return false }
+            if case .chosen = pendingCommandStatus ?? commandStatus { return true }
+            return false
+        }
     }
 
     /// The service's problem, or the daily cap once it is reached.
@@ -291,12 +319,17 @@ struct SmartLine: Equatable {
 struct SmartProviderRow: Equatable {
     let provider: SmartProvider
     let title: String
-    let detail: SmartLine
+    let disclosure: String
+    let detail: SmartLine?
     let selected: Bool
-    /// The trailing button's label; nil when the row has none.
-    let button: String?
-    /// Drawn grey and never a target: the provider cannot run here.
-    let dimmed: Bool
+    let setup: SmartProviderButton?
+    let activation: SmartProviderButton?
+}
+
+struct SmartProviderButton: Equatable {
+    let label: String
+    let accessibilityLabel: String
+    let action: SmartAction
 }
 
 enum SmartModelFieldKind: Equatable {
@@ -311,7 +344,6 @@ enum SmartModelFieldKind: Equatable {
 struct SmartModelFieldRow: Equatable {
     let label: String
     let kind: SmartModelFieldKind
-    let dimmed: Bool
     /// Set when the API refused the model: shown beside the value.
     let problem: SmartLine?
 }
@@ -345,33 +377,33 @@ struct SmartSentRow: Equatable {
 /// Every string on the root row and the three pages, derived from one state.
 enum SmartCopy {
     static let pageTitle = "Smart Titles"
-    static let providerFooter = "Names Codex sessions; Claude API and Custom Command also write a line when an agent stops. Bellhop sends prompts and the agent's last message, never tool output or files."
-    static let claudeFooter = "Sent to api.anthropic.com with your key."
-    static let onDeviceFooter = "Names sessions only, on this Mac, with Apple's model: no key and no network. The model changes with macOS updates."
-    static let commandFooter = "Given to the program you chose, on this Mac."
     static let onDeviceModelName = "Apple on-device model"
-    static let onDeviceReady = "Apple Intelligence · titles only · stays on this Mac"
     static let todayLabel = "Today"
-    static let whatGetsSentLabel = "What Gets Sent"
+    static let whatGetsSentLabel = "Data & Privacy"
     static let modelPageTitle = "Model"
     static let otherModelsHeader = "Other models"
     static let modelFooter = "Costs are rough, at list prices. Other models are billed at their own rates, which Bellhop doesn't know."
     static let modelListFailedFooter = "Couldn't load the models for your key. The three above still work, or enter a model ID."
     static let noKeyOnClipboard = "No key on the clipboard"
-    static let sentHeader = "Sent"
+    static let sentHeader = "Text used by Smart Titles"
     static let neverSentHeader = "Never sent"
-    static let sentFooter = "Code in your prompts, and inline code in the agent's messages, can be sent. Claude API: sent to api.anthropic.com with your key and the model you pick. On-Device: runs on this Mac and sends nothing. Custom Command: given to the program you chose, on this Mac."
+    static let sentFooter = """
+        Bellhop may send code from your prompts and inline code from agent replies.
+        Tests use samples. Model lists use your key without session text.
+        """
 
     static let sent: [SmartSentRow] = [
-        SmartSentRow(title: "Your first prompt, to name a Codex session", detail: "up to 600 characters"),
-        SmartSentRow(title: "Your latest prompt, to rename one", detail: "up to 300"),
-        SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200, code removed · not On-Device"),
+        SmartSentRow(title: "First Codex prompt", detail: "Up to \(SmartText.firstPromptLimit) characters for a title."),
+        SmartSentRow(title: "Latest Codex prompt", detail: "Up to \(SmartText.latestPromptLimit) characters to update a title."),
+        SmartSentRow(title: "Current Smart Title",
+                     detail: "Up to \(SmartText.currentTitleLimit) characters with Claude API or Custom Command."),
+        SmartSentRow(title: "Agent’s last message", detail: "1,200 characters max for Claude API or Custom Command turn lines."),
     ]
 
     static let neverSent: [SmartSentRow] = [
-        SmartSentRow(title: "Tool output, files, plans, and code blocks in the agent's messages", detail: ""),
-        SmartSentRow(title: "Text that looks like a secret", detail: "the request is skipped"),
-        SmartSentRow(title: "Protected paths (.env, .ssh, keys)", detail: "replaced with [path]"),
+        SmartSentRow(title: "Tool output, files, plans and code blocks in agent messages", detail: ""),
+        SmartSentRow(title: "Text that looks like a secret", detail: "Bellhop skips the request."),
+        SmartSentRow(title: "Protected paths", detail: "Bellhop replaces them with [path]."),
     ]
 
     // MARK: Root row
@@ -383,6 +415,8 @@ enum SmartCopy {
             return SmartLine("Off")
         case .claudeAPI:
             guard state.hasKey else { return SmartLine("Needs a key", .warning) }
+            if state.keyUse == .pendingActivation { return SmartLine("Key ready to use", .warning) }
+            if state.keyUse == .removalFailed { return SmartLine("Key removal failed", .error) }
             if let problem = state.effectiveProblem { return SmartLine(problemText(problem), .error) }
             return SmartLine(SmartModels.shortName(state.model))
         case .onDevice:
@@ -425,84 +459,162 @@ enum SmartCopy {
 
     // MARK: The page
 
+    static func sourceName(_ provider: SmartProvider) -> String {
+        switch provider {
+        case .off: "Off"
+        case .claudeAPI: "Claude API"
+        case .onDevice: "On-Device"
+        case .command: "Custom Command"
+        }
+    }
+
+    static func disclosure(_ provider: SmartProvider) -> String {
+        switch provider {
+        case .off: "Uses the agent’s title or your first prompt."
+        case .claudeAPI: "Sends session text to Anthropic with your key."
+        case .onDevice: "Apple Intelligence · titles only · stays on this Mac"
+        case .command: "Your program can share session text."
+        }
+    }
+
+    static func privacyDetail(_ provider: SmartProvider) -> String {
+        switch provider {
+        case .off: "Bellhop makes no Smart Titles requests."
+        case .claudeAPI: "Text goes to api.anthropic.com with your API key and model, and can incur charges."
+        case .onDevice: "Apple’s on-device model uses prompts to write titles. Inference stays on this Mac."
+        case .command: "Your program gets text and the agent name. It can send that data elsewhere."
+        }
+    }
+
+    static func activeSource(_ state: SmartSettingsState) -> String {
+        if state.provider == .off { return "Smart Titles is off" }
+        let name = sourceName(state.provider)
+        let activeCommand: String?
+        if state.provider == .command, state.pendingCommandStatus != nil,
+           case .chosen(let filename) = state.commandStatus {
+            activeCommand = filename
+        } else {
+            activeCommand = nil
+        }
+        let problem = state.effectiveProblem
+        if state.isReady, let problem, problem == .notResponding || problem == .dailyLimit {
+            if let activeCommand { return "Paused · \(problemText(problem)) · \(activeCommand)" }
+            return "\(name) is paused · \(problemText(problem))"
+        }
+        if let activeCommand { return "Active command · \(activeCommand)" }
+        return state.isReady && problem == nil ? name + " is on" : name + " is paused"
+    }
+
     static func providerRows(_ state: SmartSettingsState) -> [SmartProviderRow] {
         SmartProvider.allCases.map { provider in
             let selected = state.provider == provider
+            let title = sourceName(provider)
+            let detail: SmartLine?
+            let setup: SmartProviderButton?
             switch provider {
             case .off:
-                return SmartProviderRow(
-                    provider: provider, title: "Off",
-                    detail: SmartLine("Titles come from the agent or your first prompt"),
-                    selected: selected, button: nil, dimmed: false)
+                detail = nil
+                setup = nil
             case .claudeAPI:
-                return SmartProviderRow(provider: provider, title: "Claude API", detail: claudeDetail(state, selected: selected),
-                                        selected: selected, button: state.hasKey ? "Remove" : "Paste Key", dimmed: false)
+                detail = claudeDetail(state, selected: selected)
+                setup = keySetupButton(state)
             case .onDevice:
-                return SmartProviderRow(provider: provider, title: "On-Device", detail: onDeviceDetail(state, selected: selected),
-                                        selected: selected, button: nil, dimmed: !state.canSelect(.onDevice))
+                detail = onDeviceWords(state.onDeviceStatus).map { SmartLine($0, selected ? .warning : .neutral) }
+                setup = nil
             case .command:
-                return SmartProviderRow(provider: provider, title: "Custom Command", detail: commandDetail(state, selected: selected),
-                                        selected: selected, button: state.commandStatus == .none ? "Choose…" : "Change…", dimmed: false)
+                detail = commandDetail(state, selected: selected)
+                let choosing = state.commandStatus == .none && state.pendingCommandStatus == nil
+                setup = SmartProviderButton(label: choosing ? "Choose…" : "Change…",
+                                            accessibilityLabel: choosing ? "Choose command" : "Change command",
+                                            action: .chooseCommand)
             }
+            return SmartProviderRow(provider: provider, title: title, disclosure: disclosure(provider),
+                                    detail: detail, selected: selected, setup: setup,
+                                    activation: activationButton(provider, state: state))
         }
+    }
+
+    private static func activationButton(_ provider: SmartProvider, state: SmartSettingsState) -> SmartProviderButton? {
+        guard state.canSelect(provider) else { return nil }
+        let label: String
+        let name: String
+        switch provider {
+        case .off:
+            label = "Turn Off"
+            name = "Turn off Smart Titles"
+        case .claudeAPI where state.keyUse == .pendingActivation && state.provider == .claudeAPI:
+            label = "Use Key"
+            name = "Activate the saved API key"
+        case .command where state.provider == .command:
+            label = "Use New Command"
+            if case .chosen(let program)? = state.pendingCommandStatus { name = "Activate \(program)" }
+            else { name = "Activate the new command" }
+        default:
+            label = "Turn On"
+            name = "Activate \(sourceName(provider))"
+        }
+        return SmartProviderButton(label: label, accessibilityLabel: name, action: .select(provider))
+    }
+
+    private static func keySetupButton(_ state: SmartSettingsState) -> SmartProviderButton {
+        if state.keyUse == .removalFailed {
+            return SmartProviderButton(label: "Retry Removal", accessibilityLabel: "Retry removing API key", action: .removeKey)
+        }
+        return state.hasKey
+            ? SmartProviderButton(label: "Remove Key", accessibilityLabel: "Remove API key", action: .removeKey)
+            : SmartProviderButton(label: "Paste Key", accessibilityLabel: "Paste API key", action: .pasteKey)
     }
 
     private static func claudeDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
+        if state.keyUse == .removalFailed { return SmartLine("Key still saved", .error) }
+        if state.clipboardHadNoKey { return SmartLine(noKeyOnClipboard, .warning) }
+        if state.keySaveFailed { return SmartLine("Couldn’t save API key", .error) }
         guard case .stored(let hint) = state.keyStatus else {
-            if state.clipboardHadNoKey { return SmartLine(noKeyOnClipboard, .warning) }
             return selected ? SmartLine("Needs an API key", .warning) : SmartLine("No API key")
         }
-        if state.problem == .keyRejected { return SmartLine("Key rejected", .error) }
-        return SmartLine("Key ends in \(hint)")
-    }
-
-    private static func onDeviceDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
-        guard let words = onDeviceWords(state.onDeviceStatus) else { return SmartLine(onDeviceReady) }
-        return SmartLine(words, selected ? .warning : .neutral)
+        if selected, state.problem == .keyRejected { return SmartLine("Key rejected", .error) }
+        return SmartLine(selected && state.keyUse == .allowed ? "Key ends in \(hint)" : "Key saved · ends in \(hint)")
     }
 
     private static func commandDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
+        switch state.commandSetupFailure ?? state.pendingCommandStatus {
+        case .chosen(let name)?: return SmartLine("Saved: \(name)")
+        case .notFound?: return SmartLine("New program not found", .error)
+        case .notExecutable?: return SmartLine("New program isn’t executable", .error)
+        default: break
+        }
         switch state.commandStatus {
         case .none: return selected ? SmartLine("Needs a command", .warning) : SmartLine("None chosen")
         case .chosen(let name):
             switch state.refusedTask {
             case .turnSummary?: return SmartLine("\(name) · titles only")
             case .title?: return SmartLine("\(name) · turn lines only")
-            case nil: return SmartLine(name)
+            case nil: return SmartLine(selected ? name : "Saved: \(name)")
             }
         case .notFound: return SmartLine("Not found", .error)
         case .notExecutable: return SmartLine("Not executable", .error)
         }
     }
 
-    /// The "Model" row of group 2. Dimmed when the provider is Off.
-    static func modelRow(_ state: SmartSettingsState) -> SmartModelFieldRow {
-        let dimmed = state.provider == .off
+    static func modelRow(_ state: SmartSettingsState) -> SmartModelFieldRow? {
+        guard state.isReady else { return nil }
         switch state.provider {
         case .command:
             return SmartModelFieldRow(label: "Model", kind: .field(placeholder: "Optional", text: state.commandModel),
-                                      dimmed: dimmed, problem: nil)
+                                      problem: nil)
         case .onDevice:
-            return SmartModelFieldRow(label: "Model", kind: .fixed(value: onDeviceModelName), dimmed: false, problem: nil)
-        case .off, .claudeAPI:
+            return SmartModelFieldRow(label: "Model", kind: .fixed(value: onDeviceModelName), problem: nil)
+        case .off:
+            return nil
+        case .claudeAPI:
             let problem: SmartLine?
             switch state.problem {
             case .modelNotFound?, .modelRejected?:
-                problem = state.provider == .claudeAPI ? SmartLine(problemText(state.problem ?? .modelNotFound), .error) : nil
+                problem = state.problem.map { SmartLine(problemText($0), .error) }
             default: problem = nil
             }
             return SmartModelFieldRow(label: "Model", kind: .picker(value: SmartModels.shortName(state.model)),
-                                      dimmed: dimmed, problem: problem)
-        }
-    }
-
-    /// The words under the provider rows: the general line while Off, then one line for the chosen provider.
-    static func providerFooter(_ state: SmartSettingsState) -> String {
-        switch state.provider {
-        case .off: return providerFooter
-        case .claudeAPI: return claudeFooter
-        case .onDevice: return onDeviceFooter
-        case .command: return commandFooter
+                                      problem: problem)
         }
     }
 
@@ -600,7 +712,8 @@ struct SmartControls {
     var select: (SmartProvider) -> Void = { _ in }
     var pasteKey: () -> Void = {}
     var removeKey: () -> Void = {}
-    var chooseCommand: () -> Void = {}
+    var chooseCommand: (@escaping (URL?) -> Void) -> Void = { $0(nil) }
+    var setCommand: (URL) -> Void = { _ in }
     var setModel: (String) -> Void = { _ in }
     var setCommandModel: (String) -> Void = { _ in }
     var sendTest: () -> Void = {}
