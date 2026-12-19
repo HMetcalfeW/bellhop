@@ -4,7 +4,7 @@ import Observation
 
 enum NewTaskAction: Hashable {
     case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), launch
-    case modelList, effortList, pickModel(Int), pickEffort(Int), commitCustom, retryModels
+    case modelList, effortList, pickChoice(NewTaskListLayout.Row.Kind), commitCustom, retryModels
 }
 
 /// The list that is open in place of the folder rows.
@@ -26,10 +26,11 @@ struct NewTaskSources {
 /// How the open list is laid out: up to three columns of six lines, a status line taking the sixth.
 struct NewTaskListLayout: Equatable {
     struct Row: Equatable {
-        enum Kind: Equatable { case model(String?), remembered, custom, effort(String?) }
+        enum Kind: Hashable { case model(String?), remembered, custom, effort(String?) }
         let kind: Kind
         let name: String
         let selected: Bool
+        var target: IslandTarget { .newTask(.pickChoice(kind)) }
     }
 
     struct Status: Equatable {
@@ -95,6 +96,7 @@ final class NewTaskModel {
     var choices: [TaskHarness: TaskChoice] = [:]
     private(set) var remembered: [TaskHarness: TaskChoice] = [:]
     private(set) var openList: NewTaskList?
+    private var rememberedForList: TaskChoice?
     private(set) var customEditing = false
     var customDraft = ""
     private(set) var claudeSettings = ClaudeModelSettings()
@@ -133,17 +135,20 @@ final class NewTaskModel {
         let needsRefresh = !seededForOpen
         closeTransients()
         guard needsRefresh else { return }
-        refreshDefaults()
+        refreshDefaults(opening: true)
         if harness == .codex { sources.codex?.refresh() }
     }
 
-    private func refreshDefaults() {
+    private func refreshDefaults(opening: Bool = false) {
         switch harness {
         case .claude:
             claudeSettings = sources.claudeSettings(folder)
             reconcileChoice()
         case .codex:
-            sources.codexSettings?.refresh(.codex, cwd: folder)
+            // Read fresh defaults at opening, sharing an existing read for this folder.
+            if let settings = sources.codexSettings, !settings.hasPendingRead(.codex, cwd: folder) {
+                settings.refresh(.codex, cwd: folder, force: opening)
+            }
             reconcileCodexChoice()
         }
     }
@@ -152,7 +157,7 @@ final class NewTaskModel {
     func seedTask(folder: String, harness: TaskHarness) {
         guard TaskLaunch.existingDirectory(folder), !launching, !choosing else { return }
         self.folder = folder
-        select(harness)
+        select(harness, opening: true)
         seededForOpen = true
     }
 
@@ -169,11 +174,11 @@ final class NewTaskModel {
         return paths
     }
 
-    func select(_ harness: TaskHarness) {
+    func select(_ harness: TaskHarness, opening: Bool = false) {
         closeTransients()
         self.harness = harness
         message = nil
-        refreshDefaults()
+        refreshDefaults(opening: opening)
         if harness == .codex { sources.codex?.refresh() }
     }
 
@@ -225,8 +230,11 @@ final class NewTaskModel {
     }
 
     private func effective(_ harness: TaskHarness, stored: TaskChoice) -> TaskChoice {
-        let available = options(for: harness, stored: stored).models
-        let option = available.first { $0.id == stored.model } ?? available[0]
+        effective(stored, using: options(for: harness, stored: stored).models)
+    }
+
+    private func effective(_ stored: TaskChoice, using models: [TaskModelOption]) -> TaskChoice {
+        let option = models.first { $0.id == stored.model } ?? models[0]
         let effort = stored.effort.flatMap { option.efforts.contains($0) ? $0 : nil }
         return TaskChoice(model: option.id, effort: effort)
     }
@@ -268,13 +276,13 @@ final class NewTaskModel {
             return (options.models, options.offersCustom)
         case .codex:
             _ = codexRevision
-            return (codexOptions(stored: stored), true)
+            return (codexOptions(stored: stored, snapshot: codexSnapshot), true)
         }
     }
 
     /// Default, the valid catalog entries, then an explicit custom ID the catalog lacks.
-    private func codexOptions(stored: TaskChoice) -> [TaskModelOption] {
-        let defaultID = codexDefaultID
+    private func codexOptions(stored: TaskChoice, snapshot: HarnessSnapshot?) -> [TaskModelOption] {
+        let defaultID = codexDefaultID(in: snapshot)
         let inherited = codexModel(defaultID)
         var options = [TaskModelOption(id: nil, name: TaskModelOption.defaultName(inherited?.name ?? defaultID),
                                        efforts: inherited?.efforts ?? [])]
@@ -298,13 +306,15 @@ final class NewTaskModel {
         return snapshot
     }
 
-    private var codexDefaultID: String? {
+    private var codexDefaultID: String? { codexDefaultID(in: codexSnapshot) }
+
+    private func codexDefaultID(in snapshot: HarnessSnapshot?) -> String? {
         // Use the account's default only after a folder-aware read confirms no configured model.
-        if let value = codexSnapshot?.readings.first(where: { $0.id == "codex.model" })?.value {
+        if let value = snapshot?.readings.first(where: { $0.id == "codex.model" })?.value {
             guard case .string(let id) = value, TaskLaunch.isModelID(id) else { return nil }
             return id
         }
-        guard sources.codexSettings == nil || codexSnapshot != nil,
+        guard sources.codexSettings == nil || snapshot != nil,
               let advertised = sources.codex?.defaultModel, advertised.launchable else { return nil }
         return advertised.id
     }
@@ -319,7 +329,9 @@ final class NewTaskModel {
     /// The efforts the current model lists; none disables the Effort button.
     var effortValues: [String] {
         let current = choice
-        return modelOptions.first { $0.id == current.model }?.efforts ?? []
+        let efforts = modelOptions.first { $0.id == current.model }?.efforts ?? []
+        var seen = Set<String>()
+        return efforts.filter { seen.insert($0).inserted }
     }
 
     var effortTitle: String { effortTitle(choice.effort) }
@@ -356,6 +368,8 @@ final class NewTaskModel {
         if wasCustom { cancelCustom() }
         if list == .effort, !effortEnabled { return }
         openList = openList == list ? nil : list
+        // Last used stays visible for this opening of the list. Picking it still checks current settings.
+        rememberedForList = openList == .model ? rememberedChoiceForList : nil
         message = nil
     }
 
@@ -381,7 +395,7 @@ final class NewTaskModel {
         var rows = available.models.map {
             NewTaskListLayout.Row(kind: .model($0.id), name: $0.name, selected: $0.id == current.model)
         }
-        if let saved = rememberedChoice {
+        if let saved = rememberedForList {
             let name = options(for: harness, stored: saved).models.first { $0.id == saved.model }?.name
             let parts = [saved.model == nil ? nil : name, saved.effort.map(Self.effortName)].compactMap { $0 }
             rows.insert(.init(kind: .remembered, name: (["Last used"] + parts).joined(separator: " · "), selected: false), at: 1)
@@ -390,10 +404,17 @@ final class NewTaskModel {
         return rows
     }
 
-    private var rememberedChoice: TaskChoice? {
-        guard let saved = remembered[harness], saved.model != nil || saved.effort != nil,
-              effective(harness, stored: saved) == saved else { return nil }
-        return saved
+    private var rememberedChoiceForList: TaskChoice? {
+        guard let saved = remembered[harness], saved.model != nil || saved.effort != nil else { return nil }
+        let models: [TaskModelOption]
+        // A same-folder refresh keeps the familiar row visible. Picking it still checks current settings.
+        if harness == .codex, let reader = sources.codexSettings, reader.hasPendingRead(.codex, cwd: folder),
+           let snapshot = reader.snapshot(.codex, cwd: folder), snapshot.cwd == folder {
+            models = codexOptions(stored: saved, snapshot: snapshot)
+        } else {
+            models = options(for: harness, stored: saved).models
+        }
+        return effective(saved, using: models) == saved ? saved : nil
     }
 
     /// The loading, failed or built-in-list line of the Codex model list.
@@ -407,32 +428,28 @@ final class NewTaskModel {
         }
     }
 
-    /// The click targets of the open list, in list order, for the arrow keys.
+    /// The click targets in list order. A highlight follows its choice when rows move.
     var listTargets: [IslandTarget] {
-        guard let openList, let layout = listLayout else { return [] }
-        let build = { (index: Int) -> IslandTarget in .newTask(openList == .model ? .pickModel(index) : .pickEffort(index)) }
-        return (0..<layout.rows.count).map(build)
+        listLayout?.rows.map(\.target) ?? []
     }
 
-    func pickModel(_ index: Int) {
-        guard openList == .model, let layout = listLayout, layout.rows.indices.contains(index) else { return }
-        switch layout.rows[index].kind {
+    func pick(_ kind: NewTaskListLayout.Row.Kind) {
+        guard listLayout?.rows.contains(where: { $0.kind == kind }) == true else { return }
+        switch kind {
         case .model(let id): setModel(id)
         case .remembered:
-            choices[harness] = rememberedChoice
-            message = nil
+            if let saved = rememberedForList, effective(harness, stored: saved) == saved {
+                choices[harness] = saved
+                message = nil
+            } else {
+                message = Self.choiceRefusedMessage
+            }
         case .custom: beginCustom()
-        case .effort: return
+        case .effort(let value):
+            choices[harness] = TaskChoice(model: choice.model, effort: value)
+            message = nil
         }
         openList = nil
-    }
-
-    func pickEffort(_ index: Int) {
-        guard openList == .effort, let layout = listLayout, layout.rows.indices.contains(index),
-              case .effort(let value) = layout.rows[index].kind else { return }
-        choices[harness] = TaskChoice(model: choice.model, effort: value)
-        openList = nil
-        message = nil
     }
 
     /// The effort stays when the new model lists it, otherwise it returns to Default.
@@ -581,7 +598,7 @@ enum NewTaskDemo: CaseIterable {
     }
 
     /// The row the pointer is on, for the shots that show a hover.
-    var hover: IslandTarget? { self == .modelList ? .newTask(.pickModel(2)) : nil }
+    var hover: IslandTarget? { self == .modelList ? .newTask(.pickChoice(.model("sonnet"))) : nil }
 }
 
 extension NewTaskModel {

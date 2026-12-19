@@ -51,21 +51,21 @@ import Testing
         state.codex = .active
         #expect(SystemRows.hookRow(agent: .claude, state).status == "Not installed")
         #expect(SystemRows.hookActivity(agent: .codex, state, received: false) ==
-                "Awaiting first event · Start or restart Codex")
+                "Start or restart Codex to send the first event.")
         #expect(SystemRows.hookActivity(agent: .codex, state, received: true) == "Receiving events")
 
         state.codex = .notInstalled
         state.claude = .installed(count: 13, total: 13)
         #expect(SystemRows.hookRow(agent: .codex, state).status == "Not installed")
         #expect(SystemRows.hookActivity(agent: .claude, state, received: false) ==
-                "Awaiting first event · Start or restart Claude Code")
+                "Start or restart Claude Code to send the first event.")
         #expect(SystemRows.hookActivity(agent: .claude, state, received: true) == "Receiving events")
 
         state.running[.claude] = .removing
         state.codex = .needsReload
         #expect(SystemRows.hookActivity(agent: .claude, state, received: true) == nil)
-        #expect(SystemRows.hookRow(agent: .codex, state).status == "Restart Codex to load them")
-        #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == "Awaiting first event")
+        #expect(SystemRows.hookRow(agent: .codex, state).status == "Restart Codex to load hooks")
+        #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == nil)
     }
 
     @Test func anOvertakenSubagentStopConfirmsReceiptWhenItChangesTheSession() {

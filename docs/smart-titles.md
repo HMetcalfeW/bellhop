@@ -12,7 +12,8 @@ wrote reaches your phone or sits beside Allow or Deny.
 
 ## Turning it on
 
-Open **Settings → Smart Titles** and pick where the text is written:
+Open **Settings → Smart Titles**. To switch sources, press **Turn On** on the source you want to use.
+Press **Turn Off** to return to Off. The **Data & Privacy** page explains what each source receives.
 
 - **Off**: nothing is sent anywhere. Titles come from the agent or your first prompt.
 - **Claude API**: Bellhop sends the text below to `api.anthropic.com` with your own API key.
@@ -23,10 +24,14 @@ Open **Settings → Smart Titles** and pick where the text is written:
 For **Claude API**, copy an Anthropic API key and press **Paste Key**. Bellhop reads the clipboard
 once, keeps the key in its own Keychain item (service `dev.bellhop.app.smart`) and shows only its
 last four characters. It never reads a key from the environment, another app's Keychain item,
-Claude Code's login or an `ant` profile. **Remove** deletes the item. The **Model** page lists
-Haiku 5.5 (recommended), Sonnet 5.5 and Opus 5.5 with a rough cost per 1,000 titles, the models your
-key can use, and a Model ID field. **Send Test Request** writes one title from a made-up prompt and
-shows it with the time it took, so you can see the setup works before a real session needs it.
+Claude Code's login or an `ant` profile. **Remove Key** deletes the item.
+
+With another source selected, press **Turn On** in the Claude API row to use the saved key. If
+Claude API is already selected, saving a key pauses requests until you press **Use Key**. The
+**Model** page lists Haiku 5.5 (recommended), Sonnet 5.5 and Opus 5.5 with a rough cost per 1,000
+titles, the models your key can use, and a Model ID field. **Send Test Request** writes one title
+from a made-up prompt and shows it with the time it took, so you can see the setup works before a
+real session needs it.
 
 Bellhop calls only `POST /v1/messages` and `GET /v1/models`, and only while Claude API is on. The
 model list is asked for when you open the Model page and sends the key and nothing else.
@@ -66,12 +71,13 @@ Only the live events of a session trigger work; restoring sessions at launch nev
 |---|---|
 | Your first prompt, to name a Codex session | up to 600 characters |
 | Your latest prompt, to rename one | up to 300 |
-| The agent's last message when it stops, to summarise it (Claude API and Custom Command; never On-Device) | up to 1,200, code removed |
+| The current Smart Title, when updating it with Claude API or Custom Command | up to 60 characters |
+| The agent's last message when it stops, to summarise it (Claude API and Custom Command; never On-Device) | up to 1,200, code blocks removed |
 
 Never sent: tool output, files, plans, and code blocks in the agent's messages. Code in your prompts,
-and inline code in the agent's messages, can be sent. Text that looks like a secret (an API key, a
-token, a private key) is not sent at all and the request is skipped. Protected paths (`.env`,
-`.ssh`, keys) are replaced with `[path]`. After that, the provider's own terms apply to what it
+including fenced blocks, and inline code in the agent's messages can be sent. Text that looks like a
+secret (an API key, a token, a private key) is not sent at all and the request is skipped. Protected
+paths (`.env`, `.ssh`, keys) are replaced with `[path]`. After that, the provider's own terms apply to what it
 receives: Bellhop cannot control retention at Anthropic, and text sent to a command is handled by
 that command. With On-Device the text stays on this Mac.
 
@@ -112,8 +118,12 @@ every smart title and summary and deletes the file. Summaries are kept in memory
 
 ## Custom command
 
-Choose any executable file. Bellhop runs it directly: an absolute path, no shell, no arguments, a
-fresh temporary working directory, and an environment of only `PATH` (`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`),
+Use **Choose…** to save an executable file, then press **Turn On** to activate it. To replace an
+active command, use **Change…** to save its replacement. The current command stays active until
+you press **Use New Command**.
+
+Bellhop runs the executable directly by absolute path, with no shell or arguments, a fresh temporary
+working directory, and an environment of only `PATH` (`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`),
 `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE` (the last three when set) and `BELLHOP_CLASSIFIER=1`.
 The file is checked at every run. It runs as you, so only choose a program you trust. The **Model**
 field is optional text passed to it as `model`.

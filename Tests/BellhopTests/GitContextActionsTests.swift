@@ -91,10 +91,10 @@ import Testing
         let rig = Rig()
         let repo = rig.session("a")
         rig.pull(repository: repo)
-        #expect(rig.titles("a").prefix(5) == ["Open Pull Request #27", "Copy PR Link", "Copy Branch Name",
-                                             "Copy Worktree Path", "Remove session"])
+        #expect(rig.titles("a").prefix(6) == ["Open Pull Request #27", "Copy PR Link", "Copy Branch Name",
+                                             "Copy Worktree Path", "Mark for Follow-up", "Remove session"])
         let menu = rig.controller.makeMenu(removing: "a")
-        #expect(menu.items[5].isSeparatorItem, "the separator still follows Remove session")
+        #expect(menu.items[6].isSeparatorItem, "the separator still follows Remove session")
     }
 
     @Test func aDraftsTitleHasNoDraftInIt() {
@@ -140,7 +140,7 @@ import Testing
     @Test func aRowOnMainOffersTheCopyAndNoOpenItemWithoutAPullRequest() throws {
         let rig = Rig()
         rig.session("a", head: "ref: refs/heads/main\n")
-        #expect(rig.titles("a").prefix(3) == ["Copy Branch Name", "Copy Worktree Path", "Remove session"])
+        #expect(rig.titles("a").prefix(4) == ["Copy Branch Name", "Copy Worktree Path", "Mark for Follow-up", "Remove session"])
         try rig.choose("Copy Branch Name", removing: "a")
         #expect(rig.copied.value == ["main"])
     }
@@ -156,7 +156,7 @@ import Testing
         let rig = Rig()
         let repo = rig.session("a", head: String(repeating: "1a2b3c4d", count: 5) + "\n")
         #expect(rig.store.sessions["a"]?.checkout?.head == .detached("1a2b3c4"))
-        #expect(rig.titles("a").prefix(2) == ["Copy Worktree Path", "Remove session"])
+        #expect(rig.titles("a").prefix(3) == ["Copy Worktree Path", "Mark for Follow-up", "Remove session"])
         #expect(!rig.titles("a").contains("Copy Branch Name"))
         try rig.choose("Copy Worktree Path", removing: "a")
         #expect(rig.copied.value == [repo.path])
@@ -165,7 +165,7 @@ import Testing
     @Test func aRowWithNoCheckoutOmitsTheCopyActions() {
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "a"))
-        #expect(rig.titles("a").first == "Remove session")
+        #expect(rig.titles("a").prefix(2) == ["Mark for Follow-up", "Remove session"])
         #expect(!rig.titles("a").contains { $0.hasPrefix("Copy ") })
     }
 
@@ -226,6 +226,134 @@ import Testing
         #expect(rig.copied.value.isEmpty)
     }
 
+    @Test func followUpMenuMarksACurrentSessionAndShowsTheLiveCount() throws {
+        let rig = Rig()
+        rig.session("a")
+        rig.session("b")
+        #expect(!rig.titles(nil).contains { $0.hasPrefix("Show Follow-ups") })
+        #expect(!rig.titles("history-only").contains("Mark for Follow-up"))
+        try rig.choose("Mark for Follow-up", removing: "a")
+        try rig.choose("Mark for Follow-up", removing: "b")
+        let activity = "A new prompt changed the session"
+        rig.store.ingest(envelope("UserPromptSubmit", session: "a", ts: 3, extra: ["prompt": activity]))
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == true)
+        #expect(rig.titles("a").contains("Clear Follow-up"))
+        #expect(!rig.titles("a").contains("Mark for Follow-up"))
+        #expect(rig.titles(nil).contains("Show Follow-ups (2)"))
+        try rig.choose("Clear Follow-up", removing: "a")
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == false)
+        #expect(rig.titles(nil).contains("Show Follow-ups (1)"))
+        rig.store.ingest(envelope("SessionEnd", session: "b", ts: 4))
+        #expect(!rig.titles(nil).contains { $0.hasPrefix("Show Follow-ups") })
+    }
+
+    @Test func followUpAndRemoveCommandsFromAnOldMenuIgnoreAReplacement() throws {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        let menu = rig.controller.makeMenu(removing: "a")
+        let mark = try #require(menu.item(withTitle: "Mark for Follow-up"))
+        let remove = try #require(menu.item(withTitle: "Remove session"))
+        rig.store.remove("a")
+        _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
+        #expect(rig.store.followUpCount == 0)
+
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
+        _ = (remove.target as AnyObject).perform(remove.action!, with: remove)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == false)
+        try rig.choose("Mark for Follow-up", removing: "a")
+        let clear = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Clear Follow-up"))
+        var replacement = envelope("SessionStart", session: "a", ts: 2)
+        replacement["agent"] = "codex"
+        rig.store.ingest(replacement)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == false)
+        try rig.choose("Mark for Follow-up", removing: "a")
+        _ = (clear.target as AnyObject).perform(clear.action!, with: clear)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == true)
+    }
+
+    @Test(arguments: [100, 101])
+    func aNewClaudeProcessClearsFollowUpAndInvalidatesItsMenu(_ nextPID: Int) throws {
+        let rig = Rig()
+        var first = envelope("SessionStart", session: "a", pid: 100)
+        first["pid_started"] = 20
+        rig.store.ingest(first)
+        try rig.choose("Mark for Follow-up", removing: "a")
+        let clear = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Clear Follow-up"))
+
+        var next = envelope("SessionStart", session: "a", ts: 2, pid: nextPID, extra: ["source": "resume"])
+        next["pid_started"] = nextPID == 100 ? 25 : 20
+        rig.store.ingest(next)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == false)
+        try rig.choose("Mark for Follow-up", removing: "a")
+        _ = (clear.target as AnyObject).perform(clear.action!, with: clear)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == true)
+    }
+
+    @Test func aNewClaudeProcessClearsFollowUpWhenItsPromptOvertakesSessionStart() throws {
+        let rig = Rig()
+        var first = envelope("SessionStart", session: "a", pid: 100)
+        first["pid_started"] = 20
+        rig.store.ingest(first)
+        let mark = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Mark for Follow-up"))
+        try rig.choose("Mark for Follow-up", removing: "a")
+
+        var prompt = envelope("UserPromptSubmit", session: "a", ts: 3, pid: 101, extra: ["prompt": "Continue"])
+        prompt["pid_started"] = 25
+        rig.store.ingest(prompt)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == false)
+        _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == false)
+        try rig.choose("Mark for Follow-up", removing: "a")
+
+        var start = envelope("SessionStart", session: "a", ts: 2, pid: 101, extra: ["source": "resume"])
+        start["pid_started"] = 25
+        rig.store.ingest(start)
+        #expect(rig.store.sessions["a"]?.markedForFollowUp == true)
+    }
+
+    @Test func claudeActivityKeepsTheFollowUp() throws {
+        let events = [
+            envelope("SessionStart", session: "a", pid: 101),
+            envelope("SessionStart", session: "a", ts: 2, pid: 101, extra: ["source": "compact"]),
+            envelope("SessionStart", session: "a", ts: 2, pid: 101, extra: ["agent_id": "worker"]),
+            envelope("PostToolUse", session: "a", ts: 2, pid: 101),
+            envelope("SessionStart", session: "a", ts: 2, pid: 100),
+        ]
+        for next in events {
+            let rig = Rig()
+            var first = envelope("SessionStart", session: "a", pid: 100)
+            first["pid_started"] = 20
+            rig.store.ingest(first)
+            try rig.choose("Mark for Follow-up", removing: "a")
+            rig.store.ingest(next)
+            #expect(rig.store.sessions["a"]?.markedForFollowUp == true)
+        }
+    }
+
+    @Test func showFollowUpsOpensFinderAndCanReplaceAnExistingQuery() throws {
+        let rig = Rig()
+        rig.session("a")
+        rig.session("b")
+        try rig.choose("Mark for Follow-up", removing: "a")
+        let controller = rig.controller
+        #expect(controller.ui.mode == .collapsed)
+        let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+        _ = (show.target as AnyObject).perform(show.action!)
+        #expect(controller.ui.mode == .expanded && controller.ui.finderOpen)
+        #expect(!controller.userOpened)
+        #expect(controller.ui.finderQuery == "is:follow-up ")
+        #expect(controller.keyRows() == [.jump("a")])
+
+        controller.ui.finderQuery = "other"
+        _ = (show.target as AnyObject).perform(show.action!)
+        #expect(controller.ui.finderQuery == "is:follow-up ")
+        try rig.choose("Clear Follow-up", removing: "a")
+        controller.perform(.find)
+        _ = (show.target as AnyObject).perform(show.action!)
+        #expect(!controller.ui.finderOpen)
+    }
+
     @Test func newTaskHereUsesTheSessionsWorkingDirectoryAndPreservesTheDraft() throws {
         let rig = Rig()
         let main = rig.fixture.repo("repo")
@@ -251,6 +379,38 @@ import Testing
         #expect(launches.count == 1)
         #expect(launches.first?.cwd == cwd.path && launches.first?.harness == .codex)
         #expect(launches.first?.prompt == "Keep this draft")
+    }
+
+    @Test func newTaskHereHoldsTheIslandUntilThePointerReturns() throws {
+        let rig = Rig()
+        rig.session("a")
+        let controller = rig.controller
+        let outside = NSPoint(x: -5000, y: -5000)
+        var pointer = outside
+        controller.pointerLocation = { pointer }
+        controller.buildWindow()
+        let panel = try #require(controller.islandPanel)
+        panel.ordersFront = false
+        rig.enableComposer()
+        let item = try #require(controller.makeMenu(removing: "a").item(withTitle: "New Task Here…"))
+        var close: DispatchWorkItem?
+        controller.scheduleClose = { _, work in close = work }
+        controller.presentSettingsMenu = { _ in
+            _ = (item.target as AnyObject).perform(item.action!, with: item)
+        }
+
+        controller.statusItemClicked(secondary: true)
+        try #require(close).perform()
+        try #require(controller.ui.mode == .expanded && controller.ui.newTaskOpen)
+
+        pointer = NSPoint(x: panel.frame.midX, y: panel.frame.maxY - 8)
+        controller.refreshPointer()
+        try #require(controller.ui.hovering)
+        close = nil
+        pointer = outside
+        controller.refreshPointer()
+        try #require(close).perform()
+        #expect(controller.ui.mode == .collapsed && !controller.ui.newTaskOpen)
     }
 
     @Test func newTaskHereIsOnlyOfferedForASupportedAgentWithAnAvailableFolder() {

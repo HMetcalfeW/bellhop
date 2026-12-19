@@ -20,21 +20,84 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether the macOS suite is needed. The suite job below is skipped, not removed, for a
+  # docs-only PR: a job skipped by its `if:` reports success, so a required check with that name
+  # still passes, which a `paths-ignore` filter on the trigger would not do (the check would stay
+  # pending). Everything that is not a PR (a push to main, the nightly run) always runs the suite.
+  changes:
+    name: Which checks apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - name: Check out the merge commit
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Two commits are enough to diff a PR's merge commit against its first parent, the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Without a second parent HEAD is not the merge commit, and HEAD^1..HEAD would show only
+          # the last commit of the PR, so treat that as code.
+          if ! git rev-parse --verify -q 'HEAD^2' >/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # This step runs the PR's own copy of scripts/ci-changes.sh, so a PR could edit it to
+          # print code=false. A change to the decision scripts or to anything under .github/ is code
+          # whatever the script would say, and this check does not read the script. A `git diff`
+          # that fails also counts as a change.
+          if ! git diff --quiet 'HEAD^1' HEAD -- scripts/ci-changes.sh scripts/test-ci-changes.sh .github; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A failure here fails the job with no output, and the suite job runs on a failed `changes`.
+          scripts/ci-changes.sh --diff 'HEAD^1' HEAD | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Swift and hook tests
+    needs: changes
+    # !cancelled() instead of success(): the suite also runs when `changes` failed, so a broken
+    # decision can never skip it. Only a successful `changes` that said code=false skips it, on a
+    # pull request: an empty output, and every event other than a pull request, run the suite.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: macos-26
     # Generous, because time spent waiting for a macOS runner has cancelled jobs before a
     # single step ran. scripts/test.sh's run guard, and then the step limits below, catch a real hang.
     timeout-minutes: 45
     steps:
       - name: Toolchain versions
+        id: toolchain
         shell: bash
         run: |
           swift --version
           xcodebuild -version
+          echo "id=$({ swift --version; xcodebuild -version; } 2>&1 | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache SwiftPM downloads
+        # Only SwiftPM's shared download cache (the Sparkle source clone and its binary artifact),
+        # moved out of HOME with --cache-path because scripts/test.sh runs under a throwaway HOME.
+        # SwiftPM checks a cached binary artifact against the checksum in Sparkle's manifest, and
+        # this cache holds no build products: .build is never cached, so a stale binary cannot come
+        # from it. The key changes with the Swift and Xcode versions and with the pinned
+        # dependencies; there is no restore-keys fallback to an older entry.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/swiftpm-cache
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
       - name: Run tests
         # A hang fails this step and the log is kept. A full run takes up to about 20 minutes on a slow
         # hosted runner, and the run guard stops a stage after 300 s of silence and names what hung. The
@@ -43,12 +106,14 @@ jobs:
         # output goes through tee.
         timeout-minutes: 25
         shell: bash
+        env:
+          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache
         run: scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build has no warnings
         timeout-minutes: 10
         shell: bash
         run: |
-          swift build -c release 2>&1 | tee "$RUNNER_TEMP/release-build.log"
+          swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache" 2>&1 | tee "$RUNNER_TEMP/release-build.log"
           if grep -E 'warning: ' "$RUNNER_TEMP/release-build.log"; then
             echo "::error::swift build -c release printed warnings; fix them"
             exit 1
@@ -77,3 +142,81 @@ jobs:
             ${{ runner.temp }}/release-build.log
           if-no-files-found: ignore
           retention-days: 14
+
+  # One GitHub issue per ongoing nightly failure: the first failed nightly opens it, later failed
+  # nightlies comment on it, and the next green nightly comments and closes it. It runs on Linux, so a
+  # macOS runner shortage never blocks the report, and it keys off the test job's result directly: the
+  # re-run workflow only retries runs where no runner was assigned, never one that ran steps and failed.
+  # actions: read lets it read the run's jobs to name the failing step; issues: write is the one write
+  # scope. No checkout and no third-party action: bash, gh and jq only, with context passed through env.
+  nightly-report:
+    name: Nightly failure report
+    needs: [test]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - name: Open, update or close the nightly issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HEAD_SHA: ${{ github.sha }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          set -euo pipefail
+          TITLE='Nightly macOS tests failed on main'
+          case "$TEST_RESULT" in
+            failure | success) ;;
+            *)
+              echo "The nightly test job ended as '$TEST_RESULT'; no issue is touched."
+              exit 0
+              ;;
+          esac
+
+          # No --search: the search index can lag and hide the issue, which would open a duplicate.
+          # Only the Actions bot's own issue counts: a public repo lets anyone open an issue with this
+          # title, and the nightly must not comment on, or close, that one. gh prints the bot as
+          # app/github-actions, github-actions[bot] or github-actions, depending on its version. A
+          # failing gh fails the step (pipefail), so a lookup error never opens a duplicate.
+          # shellcheck disable=SC2016 # `$t` is a jq variable
+          open_issue="$(gh issue list --state open --limit 100 --json number,title,author \
+            | jq -r --arg t "$TITLE" '.[] | select(.title == $t and .author.is_bot == true and (.author.login | test("^(app/)?github-actions(\\[bot\\])?$"))) | .number' \
+            | sed -n 1p)"
+
+          if [ "$TEST_RESULT" = success ]; then
+            if [ -z "$open_issue" ]; then
+              echo "The nightly passed and no issue is open."
+              exit 0
+            fi
+            gh issue comment "$open_issue" --body "The nightly passed again: $RUN_URL"
+            gh issue close "$open_issue"
+            exit 0
+          fi
+
+          # Jobs and steps that failed, timed out or were cancelled. A failed job with no such step is
+          # named with "unknown". This job is still in progress (null conclusion) and skipped or
+          # successful steps have nothing to report. Naming the step is a convenience: a lookup that
+          # fails must not stop the report.
+          # shellcheck disable=SC2016 # `$job` and `$steps` are jq variables
+          failing="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" 2>/dev/null | jq -r '
+            .jobs[] | select(.conclusion | IN("failure", "timed_out", "cancelled")) | .name as $job
+            | ((.steps // []) | map(select(.conclusion | IN("failure", "timed_out", "cancelled")) | .name)) as $steps
+            | if ($steps | length) == 0 then "\($job) / unknown" else $steps[] | "\($job) / \(.)" end
+          ' 2>/dev/null || true)"
+          if [ -z "$failing" ]; then
+            failing="unknown"
+          fi
+          body="$(printf 'Run: %s\nCommit: %s\nFailing job / step:\n%s\n\nThe failure summary is on the run page. The full logs are in the artifact ci-logs-attempt-%s of the run (kept 14 days; it exists only if the job got far enough to write logs).\n' \
+            "$RUN_URL" "${HEAD_SHA:0:7}" "$(printf '%s\n' "$failing" | sed 's/^/- /')" "$RUN_ATTEMPT")"
+
+          if [ -n "$open_issue" ]; then
+            gh issue comment "$open_issue" --body "$body"
+          else
+            gh issue create --title "$TITLE" --body "$body"
+          fi

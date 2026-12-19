@@ -485,7 +485,7 @@ private final class Rig {
         #expect(rig.count("install") == 2)
     }
 
-    // The entry points: the Hooks page, the right-click menu and opening the island.
+    // The entry points: Agent connections and opening the island.
 
     @Test func theHooksPagesSwitchAndTheGuideShareOneState() throws {
         let rig = Rig()
@@ -499,25 +499,26 @@ private final class Rig {
         #expect(rig.c.settingsModel?.systemState.claude.isComplete == true)
     }
 
-    @Test func theRightClickInstallChangesTheGuideTheNextTimeTheListShows() throws {
+    @Test func installingInAgentConnectionsChangesTheGuide() throws {
         let rig = Rig()
         rig.start()
-        let menu = rig.c.makeMenu()
-        let install = try #require(menu.item(withTitle: "Install Claude Code Hooks"))
-        _ = (install.target as AnyObject).perform(install.action!, with: install)
+        let item = try #require(rig.c.makeMenu().item(withTitle: "Agent connections…"))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.c.settingsModel?.route == .hooks)
+        #expect(rig.count("install") == 0)
+        rig.answer("status", code: 1, output: Rig.status(0))
+        rig.c.perform(.settings(.toggleHook(.claude)))
         #expect(rig.row(.claude)?.status == "Connecting…")
         rig.answer("install")
-        rig.answer("status", output: Rig.status(13))  // the menu's own refresh, now stale
-        rig.answer("status", output: Rig.status(13))  // the one the install asked for
+        rig.answer("status", output: Rig.status(13))
         #expect(rig.row(.claude)?.control == .connected)
     }
 
-    @Test func theRightClickCodexInstallIsTheSameFunction() throws {
+    @Test func installingCodexInAgentConnectionsChangesTheGuide() {
         let rig = Rig()
         rig.start()
-        let menu = rig.c.makeMenu()
-        let install = try #require(menu.item(withTitle: "Install Codex Hooks"))
-        _ = (install.target as AnyObject).perform(install.action!, with: install)
+        rig.c.perform(.settings(.openHooks))
+        rig.c.perform(.settings(.toggleHook(.codex)))
         #expect(rig.row(.codex)?.status == "Connecting…")
         rig.answerCodex(0)
         #expect(rig.row(.codex)?.control == .connected)

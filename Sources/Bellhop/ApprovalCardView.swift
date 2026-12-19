@@ -28,7 +28,10 @@ struct ApprovalDisplay: Equatable {
 /// by the view, the panel's frame and the list's maximum.
 enum ApprovalLayout {
     /// One row of drawn text: the detail box, the question and the directory all use it.
-    static let rowHeight: CGFloat = 15
+    static let rowHeight: CGFloat = 12.5
+    /// The most height the detail box's rows may take. `ApprovalDetail.maxRows` is the number of
+    /// `rowHeight` rows inside it.
+    static let maxDetailHeight: CGFloat = 300
     static let cardInset: CGFloat = 12
     static let cardVertical: CGFloat = 10
     static let headLine: CGFloat = 16
@@ -37,8 +40,12 @@ enum ApprovalLayout {
     static let boxVertical: CGFloat = 6
     static let boxHorizontal: CGFloat = 4
     static let noticeGap: CGFloat = 4
+    /// The size of the line that says why a request cannot be allowed.
+    static let noticeSize: CGFloat = 11
     static let footGap: CGFloat = 8
     static let buttonHeight: CGFloat = 24
+    /// How far the "Answer in Terminal" target reaches past its label.
+    static let linkSlop: CGFloat = 8
     /// The width the card gives its text: the card less the list's inset, its own inset, the mark
     /// and the gap after it. The detail box fills it, and its inner width is `ApprovalDetail.boxWidth`.
     static let textColumn: CGFloat = Metrics.expandedWidth - 2 * 10 - 2 * cardInset - Metrics.markColumn - 12
@@ -224,7 +231,7 @@ struct ApprovalCardView: View {
                 textBlock
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(summary)
-                    .accessibilityValue(detailSpoken)
+                    .accessibilityValue(Self.spokenDetail(request))
                     .modifier(VoiceOverFocus(focus: $focus, element: .text, live: !snapshot))
                 foot(user: user, armed: display.armed)
             }
@@ -266,9 +273,10 @@ struct ApprovalCardView: View {
             detailBox
                 .padding(.top, ApprovalLayout.boxGap)
             if !request.detail.complete {
-                Text("Too long to show here in full.")
-                    .font(.system(size: 12))
+                Text(Self.tooLongNotice)
+                    .font(.system(size: ApprovalLayout.noticeSize))
                     .foregroundStyle(Theme.text2)
+                    .lineLimit(1)
                     .frame(height: ApprovalLayout.rowHeight, alignment: .leading)
                     .padding(.top, ApprovalLayout.noticeGap)
             }
@@ -296,6 +304,10 @@ struct ApprovalCardView: View {
     }
 
     static let metaWidth: CGFloat = 230
+
+    /// Why Allow is missing, in plain words and on one row (`ApprovalLayout.noticeSize` in the text
+    /// column). VoiceOver says the same words.
+    static let tooLongNotice = "Too long to show in full, so it can only be denied or answered in the terminal"
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -340,14 +352,10 @@ struct ApprovalCardView: View {
     @ViewBuilder
     private func foot(user: Bool, armed: Bool) -> some View {
         HStack(spacing: 8) {
-            if user, request.canAllow {
+            if user {
                 terminalLink(live: true)
                 Spacer(minLength: 8)
                 buttons(armed: armed)
-            } else if user {
-                Spacer(minLength: 8)
-                buttons(armed: armed)
-                terminalButton
             } else {
                 terminalLink(live: false)
                 Spacer(minLength: 8)
@@ -369,20 +377,19 @@ struct ApprovalCardView: View {
             .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .lineLimit(1)
             .fixedSize()
+        // The target is as tall as a button and reaches `ApprovalLayout.linkSlop` past the label, because a
+        // click must land inside the target's exact frame.
+        let hit = label
+            .padding(.trailing, ApprovalLayout.linkSlop)
+            .frame(height: ApprovalLayout.buttonHeight, alignment: .leading)
+            .contentShape(Rectangle())
         return Group {
             if live {
-                label.islandTarget(target).modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
+                hit.islandTarget(target).modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
             } else {
                 label
             }
         }
-    }
-
-    private var terminalButton: some View {
-        let target = IslandTarget.approval(.terminal(request.sessionID))
-        return ApprovalButton(label: "Answer in Terminal ↗", style: .plain, hot: ui.hovered == target)
-            .islandTarget(target)
-            .modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
     }
 
     @ViewBuilder
@@ -434,16 +441,16 @@ struct ApprovalCardView: View {
         return "Permission request. \(title), \(harness). \(ApprovalDetail.spoken(request.detail.question)) \(directory)."
     }
 
-    private var detailSpoken: String {
+    static func spokenDetail(_ request: LocalRequest) -> String {
         let rows = request.detail.rows.map(ApprovalDetail.spoken).joined(separator: ". ")
-        return request.detail.complete ? rows : rows + ". Too long to show here in full."
+        return request.detail.complete ? rows : rows + ". " + Self.tooLongNotice
     }
 }
 
 // MARK: - Buttons
 
 struct ApprovalButton: View {
-    enum Style { case deny, allow, plain }
+    enum Style { case deny, allow }
     let label: String
     var key: String?
     var style: Style
@@ -454,7 +461,7 @@ struct ApprovalButton: View {
             Text(label).font(.system(size: 12, weight: .semibold))
             if let key {
                 Text(key).font(.system(size: 11))
-                    .foregroundStyle(style == .allow ? AnyShapeStyle(Theme.surface.opacity(0.6)) : AnyShapeStyle(Theme.text2))
+                    .foregroundStyle(style == .allow ? AnyShapeStyle(Theme.surface.opacity(0.6)) : AnyShapeStyle(Theme.text1))
             }
         }
         .foregroundStyle(style == .allow ? AnyShapeStyle(Theme.surface) : AnyShapeStyle(Theme.text1))
@@ -471,7 +478,7 @@ struct ApprovalButton: View {
     private var fill: AnyShapeStyle {
         switch style {
         case .allow: hot ? AnyShapeStyle(Theme.knob) : AnyShapeStyle(Theme.text1)
-        case .deny, .plain: AnyShapeStyle(Theme.fillControl)
+        case .deny: AnyShapeStyle(Theme.fillDeny)
         }
     }
 }

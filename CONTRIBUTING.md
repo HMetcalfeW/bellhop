@@ -50,6 +50,8 @@ GitHub Actions runs **Swift and hook tests** and **Static checks** on every pull
 The macOS job runs `scripts/test.sh` and requires a zero-warning release build. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
+A documentation-only pull request skips the macOS job; see
+[Pull requests](#pull-requests).
 
 Do not run many builds at once. Several parallel builds and test runs can exhaust the per-user
 process limit ("fork failed: resource temporarily unavailable"). Two at a time is a sensible cap.
@@ -158,6 +160,12 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
    clean checkout of that exact commit. Use a fresh output directory for every run, including
    retries, or use the script's default temp directory. Post the status through the script and rerun
    the gate after any change to the PR head.
+   A documentation-only change is the one exception: when the **Which checks apply** job reports it,
+   **Swift and hook tests** is skipped by design and that skip counts as a pass. **Static checks** must
+   still be green, and every other missing, pending, skipped, neutral, cancelled or failed check blocks.
+   Only the documentation paths on the allowlist in [`scripts/ci-changes.sh`](scripts/ci-changes.sh)
+   count as docs. `README.md`, `AGENTS.md`, `docs/screens/`, anything under `.github/` and every other
+   path count as code, and a decision that fails or is empty runs the suite.
 8. A maintainer reviews every pull request. Code-owner approval will be enforced via
    [CODEOWNERS](.github/CODEOWNERS). A maintainer squash-merges the reviewed revision.
 

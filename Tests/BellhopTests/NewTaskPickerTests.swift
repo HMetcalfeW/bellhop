@@ -37,10 +37,11 @@ private let bundledList = answerJSON(source: "bundled", [
 private final class ConfigRunner {
     var calls: [[String]] = []
     var pending: [(Int32, String) -> Void] = []
-    lazy var store = HarnessSettingsStore(binary: "/fake/bellhop-hook") { [unowned self] _, args, done in
+    var now = Date(timeIntervalSinceReferenceDate: 0)
+    lazy var store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: { [unowned self] _, args, done in
         calls.append(args)
         pending.append(done)
-    }
+    }, now: { [unowned self] in now })
 
     func answer(cwd: String, model: HarnessValue?, effort: HarnessValue?, first: Bool = true) throws {
         let snapshot = HarnessSnapshot(harness: .codex, cwd: cwd, readings: [
@@ -90,11 +91,11 @@ private final class Form {
     func choose(_ name: String, in list: NewTaskList = .model) {
         if model.openList != list { model.toggleList(list) }
         let rows = model.listLayout?.rows ?? []
-        guard let index = rows.firstIndex(where: { $0.name == name }) else {
+        guard let row = rows.first(where: { $0.name == name }) else {
             Issue.record("no row named \(name) in \(rows.map(\.name))")
             return
         }
-        if list == .model { model.pickModel(index) } else { model.pickEffort(index) }
+        model.pick(row.kind)
     }
 
     /// Launches and returns the request the form built, with the reply for the launcher.
@@ -164,6 +165,99 @@ private let forbiddenFlags: Set<String> = [
                                                     "model_reasoning_effort=\"medium\"", "hello there"])
         #expect(config.calls.count == 1)
         #expect(form.runner.calls == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func reopeningReadsCodexDefaultsWithoutReloadingTheCatalog(seeded: Bool) throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        #expect(form.model.modelTitle == "Default · GPT-6.2-Sol")
+
+        form.model.closeTransients()
+        if seeded { form.model.seedTask(folder: form.dir.path, harness: .codex) }
+        form.model.opened(sessions: [], history: [])
+        try #require(config.calls.count == 2)
+
+        form.model.closeTransients()
+        config.now += HarnessSettingsStore.refreshInterval + 1
+        if seeded { form.model.seedTask(folder: form.dir.path, harness: .codex) }
+        form.model.opened(sessions: [], history: [])
+        try #require(config.calls.count == 2, "Reopening shares the same pending read")
+
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6-luna"), effort: .string("ultra"))
+        #expect(form.model.modelTitle == "Default · GPT-6-Luna")
+        #expect(form.model.effortTitle == "Default · Ultra")
+        #expect(form.runner.calls == 1)
+    }
+
+    @Test func lateDefaultsDoNotInsertLastUsedAboveTheHighlightedModel() throws {
+        let config = ConfigRunner()
+        let form = try Form(remembered: [.codex: TaskChoice(effort: "high")],
+                            codexAnswer: (0, accountList), codexSettings: config.store)
+        form.model.toggleList(.model)
+        let highlighted = try #require(form.names().firstIndex(of: "GPT-6.2-Sol"))
+        #expect(highlighted == 1)
+        #expect(form.model.listTargets[highlighted] == .newTask(.pickChoice(.model("gpt-6.2-sol"))))
+
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        #expect(form.names()[highlighted] == "GPT-6.2-Sol")
+        form.model.pick(.model("gpt-6.2-sol"))
+        #expect(form.model.choice == TaskChoice(model: "gpt-6.2-sol"))
+
+        form.model.toggleList(.model)
+        #expect(form.names()[highlighted] == "Last used · High")
+        form.model.pick(.remembered)
+        #expect(form.model.choice == TaskChoice(effort: "high"))
+    }
+
+    @Test func invalidatedLastUsedKeepsItsRowUntilTheModelListReopens() throws {
+        let config = ConfigRunner()
+        let form = try Form(remembered: [.codex: TaskChoice(effort: "high")],
+                            codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        form.choose("GPT-6-Luna")
+        form.model.toggleList(.model)
+        let highlighted = try #require(form.names().firstIndex(of: "Last used · High"))
+
+        let project = form.dir.appendingPathComponent("worktree")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.model.finishChoosing(project)
+        try config.answer(cwd: project.path, model: .string("gpt-6-luna"), effort: .string("low"))
+        #expect(form.names()[highlighted] == "Last used · High")
+        form.model.pick(.remembered)
+        #expect(form.model.choice == TaskChoice(model: "gpt-6-luna"))
+
+        form.model.toggleList(.model)
+        #expect(form.names()[highlighted] == "GPT-6.2-Sol")
+    }
+
+    @Test(arguments: [false, true])
+    func sameFolderRefreshKeepsLastUsedVisibleAndChecksTheNewDefault(supportsHigh: Bool) throws {
+        let config = ConfigRunner()
+        let form = try Form(remembered: [.codex: TaskChoice(effort: "high")],
+                            codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        form.choose("GPT-6-Luna")
+        form.model.opened(sessions: [], history: [])
+        try #require(config.calls.count == 2)
+        #expect(form.model.modelOptions.first?.name == "Agent default")
+
+        form.model.toggleList(.model)
+        let highlighted = try #require(form.names().firstIndex(of: "Last used · High"))
+        form.model.pick(.remembered)
+        #expect(form.model.choice == TaskChoice(model: "gpt-6-luna"), "A pending read cannot apply remembered effort")
+
+        form.model.toggleList(.model)
+        let freshModel = supportsHigh ? "gpt-6.2-sol" : "gpt-6-luna"
+        try config.answer(cwd: form.dir.path, model: .string(freshModel), effort: .string("low"))
+        #expect(form.names()[highlighted] == "Last used · High")
+        form.model.pick(.remembered)
+        let choice = supportsHigh ? TaskChoice(effort: "high") : TaskChoice(model: "gpt-6-luna")
+        #expect(form.model.choice == choice)
+
+        form.model.toggleList(.model)
+        #expect(form.names().contains("Last used · High") == supportsHigh)
     }
 
     @Test func aLateCodexReadCannotReplaceTheSeededFoldersDefaults() throws {
@@ -477,13 +571,13 @@ private let forbiddenFlags: Set<String> = [
 
     @Test func aPickOnlyActsOnTheListThatIsOpen() throws {
         let form = try Form()
-        form.model.pickModel(1)
-        form.model.pickEffort(1)
+        form.model.pick(.model("opus"))
+        form.model.pick(.effort("low"))
         #expect(form.model.choice == TaskChoice())
         form.model.toggleList(.effort)
-        form.model.pickModel(1)
+        form.model.pick(.model("opus"))
         #expect(form.model.choice == TaskChoice(), "a model pick needs the model list")
-        form.model.pickEffort(2)
+        form.model.pick(.effort("medium"))
         #expect(form.model.choice.effort == "medium")
     }
 
@@ -701,18 +795,17 @@ private let forbiddenFlags: Set<String> = [
             let form = try Form(codexAnswer: (0, accountList))
             form.model.select(harness)
             form.model.toggleList(.model)
-            let count = form.model.listLayout?.rows.count ?? 0
-            for index in 0..<count {
-                form.model.toggleList(.model)
+            let rows = try #require(form.model.listLayout?.rows)
+            for row in rows {
                 if form.model.openList == nil { form.model.toggleList(.model) }
-                form.model.pickModel(index)
+                form.model.pick(row.kind)
                 if form.model.customEditing {
                     form.model.customDraft = "custom-model"
                     form.model.commitCustom()
                 }
                 for effort in form.model.effortValues {
                     form.model.toggleList(.effort)
-                    if let at = form.model.listLayout?.rows.firstIndex(where: { $0.kind == .effort(effort) }) { form.model.pickEffort(at) }
+                    form.model.pick(.effort(effort))
                     let (spec, reply) = form.launch()
                     reply("stop here")  // ends the launch so the next combination can start
                     let arguments = try #require(spec?.arguments)
@@ -773,7 +866,7 @@ private let forbiddenFlags: Set<String> = [
         let c: IslandController
         let form: Form
 
-        init() throws {
+        init(useCatalog: Bool = false) throws {
             _ = TestEnv.support
             form = try Form(codexAnswer: nil)
             let usage = TaskUsage(codexRoot: form.dir, support: form.dir)
@@ -787,7 +880,8 @@ private let forbiddenFlags: Set<String> = [
             c.ui.newTaskModel = c.newTaskModel
             c.ui.mode = .expanded
             c.scheduleClose = { _, _ in }
-            c.newTaskModel.use(NewTaskSources(memory: TaskChoiceMemory(file: form.memoryFile)))
+            c.newTaskModel.use(NewTaskSources(codex: useCatalog ? form.catalog : nil,
+                                              memory: TaskChoiceMemory(file: form.memoryFile)))
             c.perform(.newTask(.open))
             c.newTaskModel.finishChoosing(form.dir)
         }
@@ -801,23 +895,104 @@ private let forbiddenFlags: Set<String> = [
         rig.c.perform(.newTask(.modelList))
         #expect(rig.model.openList == .model)
         rig.key(KeyPolicy.down)
-        #expect(rig.c.ui.hovered == .newTask(.pickModel(0)), "nothing highlighted: the first row")
+        #expect(rig.c.ui.hovered == .newTask(.pickChoice(.model(nil))), "nothing highlighted: the first row")
         rig.key(KeyPolicy.down)
-        #expect(rig.c.ui.hovered == .newTask(.pickModel(1)))
+        #expect(rig.c.ui.hovered == .newTask(.pickChoice(.model("opus"))))
         rig.key(KeyPolicy.down)
         rig.key(KeyPolicy.up)
-        #expect(rig.c.ui.hovered == .newTask(.pickModel(1)))
+        #expect(rig.c.ui.hovered == .newTask(.pickChoice(.model("opus"))))
         rig.key(KeyPolicy.returnKey)
         #expect(rig.model.choice.model == "opus" && rig.model.openList == nil)
+    }
+
+    @Test func returnStillOpensCustomWhenTheCatalogArrivesAfterHighlightingIt() throws {
+        let rig = try Rig(useCatalog: true)
+        rig.c.perform(.newTask(.selectHarness(.codex)))
+        rig.c.perform(.newTask(.modelList))
+        try #require(rig.form.catalog.state == .loading)
+        try #require(rig.model.listLayout?.rows.map(\.kind) == [.model(nil), .custom])
+        rig.key(KeyPolicy.down)
+        rig.key(KeyPolicy.down)
+        try #require(rig.c.ui.hovered == rig.model.listTargets.last)
+
+        rig.form.runner.answer(0, accountList)
+        try #require(rig.form.catalog.state == .loaded)
+        try #require(rig.model.listLayout?.rows.map(\.kind) == [.model(nil), .model("gpt-6.2-sol"), .model("gpt-6-luna"), .custom])
+        rig.key(KeyPolicy.returnKey)
+
+        #expect(rig.model.customEditing && rig.model.openList == nil)
+        #expect(rig.model.choice == TaskChoice())
+    }
+
+    @Test func spaceStillChoosesTheSameModelAfterTheCatalogReordersIt() throws {
+        let rig = try Rig(useCatalog: true)
+        rig.c.perform(.newTask(.selectHarness(.codex)))
+        rig.form.runner.answer(0, accountList)
+        rig.c.perform(.newTask(.modelList))
+        for _ in 0..<3 { rig.key(KeyPolicy.down) }
+        try #require(rig.model.listLayout?.rows.firstIndex(where: { $0.kind == .model("gpt-6-luna") }) == 2)
+        try #require(rig.c.ui.hovered == rig.model.listTargets[2])
+
+        rig.c.perform(.newTask(.retryModels))
+        rig.form.runner.answer(0, answerJSON(source: "account", [
+            ("gpt-6-luna", "GPT-6-Luna", ["low", "ultra"], false),
+            ("gpt-6.2-sol", "GPT-6.2-Sol", ["low", "medium", "high"], true),
+        ]))
+        try #require(rig.model.listLayout?.rows.firstIndex(where: { $0.kind == .model("gpt-6-luna") }) == 1)
+        #expect(rig.c.ui.hovered == rig.model.listTargets[1])
+        rig.key(KeyPolicy.space)
+
+        #expect(rig.model.choice == TaskChoice(model: "gpt-6-luna") && rig.model.openList == nil)
+    }
+
+    @Test func aRemovedHighlightCannotChooseItsReplacement() throws {
+        let rig = try Rig(useCatalog: true)
+        rig.c.perform(.newTask(.selectHarness(.codex)))
+        rig.form.runner.answer(0, accountList)
+        rig.c.perform(.newTask(.modelList))
+        rig.key(KeyPolicy.down)
+        rig.key(KeyPolicy.down)
+        let removed = try #require(rig.c.ui.hovered)
+        try #require(rig.model.listLayout?.rows.firstIndex(where: { $0.kind == .model("gpt-6.2-sol") }) == 1)
+        try #require(removed == rig.model.listTargets[1])
+
+        rig.c.perform(.newTask(.retryModels))
+        rig.form.runner.answer(0, answerJSON(source: "account", [
+            ("gpt-6-luna", "GPT-6-Luna", ["low", "ultra"], true),
+        ]))
+        try #require(rig.model.listLayout?.rows.firstIndex(where: { $0.kind == .model("gpt-6-luna") }) == 1)
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.choice == TaskChoice() && rig.model.openList == .model)
+        rig.c.perform(removed)
+        #expect(rig.model.choice == TaskChoice() && rig.model.openList == .model)
+
+        rig.key(KeyPolicy.down)
+        #expect(rig.c.ui.hovered == rig.model.listTargets.first)
+        rig.key(KeyPolicy.down)
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.choice == TaskChoice(model: "gpt-6-luna") && rig.model.openList == nil)
     }
 
     @Test func spaceChoosesTheHighlightedEffortAndTheListEndsDoNotWrap() throws {
         let rig = try Rig()
         rig.c.perform(.newTask(.effortList))
         for _ in 0..<20 { rig.key(KeyPolicy.down) }
-        #expect(rig.c.ui.hovered == .newTask(.pickEffort(5)), "Max is last")
+        #expect(rig.c.ui.hovered == .newTask(.pickChoice(.effort("max"))), "Max is last")
         rig.key(KeyPolicy.space)
         #expect(rig.model.choice.effort == "max" && rig.model.openList == nil)
+    }
+
+    @Test func duplicateEffortsDoNotTrapArrowNavigation() throws {
+        let rig = try Rig(useCatalog: true)
+        rig.c.perform(.newTask(.selectHarness(.codex)))
+        rig.form.runner.answer(0, answerJSON(source: "account", [
+            ("gpt-6.2-sol", "GPT-6.2-Sol", ["low", "low", "medium"], true),
+        ]))
+        rig.c.perform(.newTask(.effortList))
+        for _ in 0..<4 { rig.key(KeyPolicy.down) }
+        rig.key(KeyPolicy.space)
+
+        #expect(rig.model.choice.effort == "medium" && rig.model.openList == nil)
     }
 
     @Test func returnWithNothingHighlightedChoosesNothing() throws {
@@ -842,7 +1017,7 @@ private let forbiddenFlags: Set<String> = [
         rig.key(KeyPolicy.escape)
         #expect(rig.model.openList == nil && rig.c.ui.newTaskOpen && rig.c.ui.mode == .expanded)
         rig.c.perform(.newTask(.modelList))
-        rig.c.perform(.newTask(.pickModel(5)))  // Custom…
+        rig.c.perform(.newTask(.pickChoice(.custom)))
         #expect(rig.model.customEditing)
         rig.key(KeyPolicy.escape)
         #expect(!rig.model.customEditing && rig.c.ui.newTaskOpen)
@@ -860,7 +1035,7 @@ private let forbiddenFlags: Set<String> = [
         rig.c.perform(.newTask(.selectHarness(.codex)))
         #expect(rig.model.openList == nil && rig.form.runner.calls == 0, "this rig's sources have no catalog")
         rig.c.perform(.newTask(.modelList))
-        rig.c.perform(.newTask(.pickModel(1)))  // Custom… after Default, on the empty Codex list
+        rig.c.perform(.newTask(.pickChoice(.custom)))
         rig.model.customDraft = "gpt-x"
         rig.c.perform(.newTask(.commitCustom))
         #expect(!rig.model.customEditing && rig.model.choice.model == "gpt-x")
@@ -874,7 +1049,7 @@ private let forbiddenFlags: Set<String> = [
         #expect(rig.model.openList == nil)
         rig.c.perform(.newTask(.open))
         rig.c.perform(.newTask(.modelList))
-        rig.c.perform(.newTask(.pickModel(5)))
+        rig.c.perform(.newTask(.pickChoice(.custom)))
         rig.model.focus(true, in: .custom)
         rig.c.perform(.newTask(.back))
         #expect(!rig.model.customEditing && !rig.model.textFocused)
@@ -883,9 +1058,9 @@ private let forbiddenFlags: Set<String> = [
     @Test func opusAndHighThroughTheControllerLaunchTheExpectedCommand() throws {
         let rig = try Rig()
         rig.c.perform(.newTask(.modelList))
-        rig.c.perform(.newTask(.pickModel(1)))
+        rig.c.perform(.newTask(.pickChoice(.model("opus"))))
         rig.c.perform(.newTask(.effortList))
-        rig.c.perform(.newTask(.pickEffort(3)))
+        rig.c.perform(.newTask(.pickChoice(.effort("high"))))
         rig.model.prompt = "Fix the mobile pricing table."
         var request: TaskLaunch?
         rig.c.startTask = { spec, done in

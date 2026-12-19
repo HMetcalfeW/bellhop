@@ -529,32 +529,33 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
 
     // MARK: Row and directory limits
 
-    @Test func twentyRowsAreCompleteAndTwentyOneAreNot() {
-        let twenty = bash((1...20).map { "line \($0)" }.joined(separator: "\n"))
-        #expect(twenty.rows.count == 20)
-        #expect(twenty.complete)
-        let twentyOne = bash((1...21).map { "line \($0)" }.joined(separator: "\n"))
-        #expect(twentyOne.rows.count == 20, "the first 20 rows are kept")
-        #expect(flat(twentyOne.rows).first == "line 1")
-        #expect(twentyOne.complete == false)
+    @Test func theMostRowsAreCompleteAndOneMoreIsNot() {
+        let most = ApprovalDetail.maxRows
+        let full = bash((1...most).map { "line \($0)" }.joined(separator: "\n"))
+        #expect(full.rows.count == most)
+        #expect(full.complete)
+        let over = bash((1...(most + 1)).map { "line \($0)" }.joined(separator: "\n"))
+        #expect(over.rows.count == most, "the first \(most) rows are kept")
+        #expect(flat(over.rows).first == "line 1")
+        #expect(over.complete == false)
     }
 
     @Test func wrappedRowsCountTowardTheLimit() {
         let fit = Int(box / cell)
         // The first row holds `fit` cells; each continuation row loses room for its wrap mark.
         let more = Int((box - ApprovalDetail.wrapWidth) / cell)
-        let twenty = fit + 19 * more
-        #expect(bash(String(repeating: "x", count: twenty)).rows.count == 20)
-        #expect(bash(String(repeating: "x", count: twenty)).complete)
-        #expect(bash(String(repeating: "x", count: twenty + 1)).complete == false)
+        let full = fit + (ApprovalDetail.maxRows - 1) * more
+        #expect(bash(String(repeating: "x", count: full)).rows.count == ApprovalDetail.maxRows)
+        #expect(bash(String(repeating: "x", count: full)).complete)
+        #expect(bash(String(repeating: "x", count: full + 1)).complete == false)
     }
 
     @Test func unusedKeysCountTowardTheLimit() {
-        var input: [String: Any] = ["command": (1...19).map { "l\($0)" }.joined(separator: "\n")]
+        var input: [String: Any] = ["command": (1..<ApprovalDetail.maxRows).map { "l\($0)" }.joined(separator: "\n")]
         #expect(render("Bash", input).complete)
         input["extra"] = 1
-        let twenty = render("Bash", input)
-        #expect(twenty.rows.count == 20 && twenty.complete)
+        let full = render("Bash", input)
+        #expect(full.rows.count == ApprovalDetail.maxRows && full.complete)
         input["extra2"] = 2
         #expect(render("Bash", input).complete == false)
     }
@@ -661,7 +662,7 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         }
         #expect(request(bash("ls")).canAllow)
         #expect(request(render("Bash", nil, oversize: true)).canAllow == false)
-        #expect(request(bash((1...21).map(String.init).joined(separator: "\n"))).canAllow == false)
+        #expect(request(bash((1...(ApprovalDetail.maxRows + 1)).map(String.init).joined(separator: "\n"))).canAllow == false)
     }
 }
 
