@@ -33,7 +33,7 @@ private final class EffectLog {
 
 private final class SilentPlayer: SoundPreviewing {
     func preview(_ c: SoundChoice, as moment: SoundMoment) {}
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
     func stopPreview() {}
 }
 
@@ -156,10 +156,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func theRootFitsSevenRowsAndShortMenuPagesStayCompact() {
-        #expect(SettingsLayout.height(for: .root) == 336, "8 + 80 + 16 + 160 + 16 + 40 + 16")
+    @Test func theRootFitsEightRowsAndShortMenuPagesStayCompact() {
+        #expect(SettingsLayout.height(for: .root) == 376, "8 + 80 + 16 + 120 + 16 + 120 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
-            #expect(SettingsLayout.height(for: route) == 488)
+            let height = route == .clip(slot) ? SettingsMetrics.clipHeight(showsOverview: true) : 488
+            #expect(SettingsLayout.height(for: route) == height)
         }
         for route in [SettingsRoute.phone, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
@@ -636,8 +637,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!log.list.contains(.setShowPullRequests(false)))
     }
 
-    @Test func theGeneralPageIsTallerThanTheRootThatLeadsToIt() {
-        #expect(SettingsLayout.general > SettingsLayout.root, "a page is never shorter than its parent")
+    @Test func theGeneralPageFitsItsGroups() {
         #expect(SettingsLayout.general < SettingsLayout.full)
         #expect(SettingsLayout.general == 320 + SettingsMetrics.rowHeight, "the Usage group and the waiting-shortcut row both fit")
     }
@@ -764,10 +764,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
         #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults",
-                                    "Smart Titles", "General", "About"])
+                                    "Smart Titles", "General", "Appearance", "About"])
         #expect(rows[1].value == "Set up")
         #expect(rows[2].value == "Claude Code needs repair" && rows[2].dot == .amber, "before opening Connections")
-        #expect(model.keyRows.count == 7)
+        #expect(model.keyRows.count == 8)
     }
 }
 
@@ -777,7 +777,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
         #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.agents),
-                                  .openPage(.smart), .openPage(.general), .openPage(.about)])
+                                  .openPage(.smart), .openPage(.general), .openPage(.appearance), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
                                   .toggleApproval(.claude), .toggleApproval(.codex)], "no Repair, no Back")
@@ -1075,7 +1075,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.agents))
         #expect(model.pageHeight == 488 && !model.shrinking, "the root grows into Agents")
         model.perform(.back)
-        #expect(model.pageHeight == 336 && model.shrinking)
+        #expect(model.pageHeight == SettingsLayout.root && model.shrinking)
     }
 
     @Test func aKeyRevealsTheAgentsRowAndOtherPagesRevealNothing() {
@@ -1511,6 +1511,24 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.opened.value == [AboutInfo.repositoryURL], "Space is Return there")
     }
 
+    @Test func appearanceKeysSelectAndEscapeReturnsToTheEntry() {
+        let rig = Rig()
+        rig.gear()
+        rig.press(.move(1), times: 7)
+        #expect(rig.model.keyFocus == .openPage(.appearance))
+        rig.press(.right)
+        #expect(rig.model.route == .appearance)
+        rig.press(.move(1), times: 2)
+        #expect(rig.model.keyFocus == .appearance(.palette(.focus)))
+        #expect(rig.ui.appearance.preferences.palette == .classic)
+        rig.press(.activate)
+        #expect(rig.ui.appearance.preferences.palette == .focus)
+        rig.press(.close)
+        #expect(rig.model.route == .root && rig.model.keyFocus == .openPage(.appearance))
+        rig.press(.move(1))
+        #expect(rig.model.keyFocus == .openPage(.about))
+    }
+
     @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
         let rig = Rig()
         rig.gear()
@@ -1652,6 +1670,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
 
         var centre: CGFloat { panel.frame.width / 2 }
+        var belowRoot: CGFloat { ui.notch.height + SettingsLayout.root + 20 }
         func toSounds() {
             controller.perform(.settings(.open))
             controller.perform(.settings(.openPage(.sounds)))
@@ -1661,14 +1680,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func aKeyboardBackFromSoundsWithThePointerBelowTheNewEdgeSchedulesNoClose() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         #expect(rig.ui.hovering)
         rig.controller.handle(.left)
         #expect(rig.model.route == .root)
         #expect(rig.controller.leaveHeld, "the island shrank under a pointer that is now outside")
         #expect(rig.closes.works.isEmpty, "no collapse is scheduled")
-        rig.point(rig.centre, 410)
-        rig.point(rig.centre + 3, 420)
+        rig.point(rig.centre, rig.belowRoot + 10)
+        rig.point(rig.centre + 3, rig.belowRoot + 20)
         #expect(rig.closes.works.isEmpty, "further samples outside schedule none")
         #expect(rig.ui.mode == .expanded)
     }
@@ -1676,18 +1695,18 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func oneSampleInsideClearsItAndTheNextLeaveClosesAfterTheUsualDelay() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         rig.point(rig.centre, 100)
         #expect(!rig.controller.leaveHeld)
-        rig.point(rig.centre, 420)
+        rig.point(rig.centre, rig.belowRoot + 20)
         #expect(rig.closes.delays == [Motion.collapseExpanded])
     }
 
     @Test func aTimerAlreadyRunningDoesNotCloseAHeldIsland() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.point(nil)
         #expect(rig.closes.works.count == 1, "the pointer left the tall island, so a close was scheduled")
         rig.controller.handle(.left)
@@ -1744,7 +1763,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func itDoesNotSurviveACollapse() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         #expect(rig.controller.leaveHeld)
         rig.controller.set(.collapsed)
@@ -1754,7 +1773,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theHotKeyAndAClickOutsideStillCloseAHeldIsland() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         #expect(rig.controller.leaveHeld)
         rig.controller.hotKeyPressed()
@@ -1762,7 +1781,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
         rig.controller.set(.expanded, opener: .click)
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         #expect(rig.controller.leaveHeld)
         let v = rig.panel.contentView!
@@ -1774,7 +1793,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func escOnTheSessionsClosesAHeldIsland() {
         let rig = Rig()
         rig.toSounds()
-        rig.point(rig.centre, 400)
+        rig.point(rig.centre, rig.belowRoot)
         rig.controller.handle(.left)
         rig.controller.handle(.left)
         #expect(!rig.ui.settingsOpen)
@@ -1805,12 +1824,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
 // MARK: - Drawing
 
-@MainActor private func render(_ model: SettingsModel, hover: SettingsAction? = nil, scale: CGFloat = 1) throws -> Shot {
+@MainActor private func render(_ model: SettingsModel, hover: SettingsAction? = nil, scale: CGFloat = 1,
+                               icons: AgentIcons? = nil) throws -> Shot {
+    let renderIcons = icons ?? AgentIcons()
+    if icons == nil { renderIcons.enabled = false }
     let ui = IslandUI()
     ui.notch = notch
     ui.mode = .expanded
     ui.hovered = hover.map { .settings($0) }
     let view = SettingsIslandFrame(model: model, ui: ui)
+        .environment(\.agentIcons, renderIcons)
         .environment(\.bellhopSnapshot, true)
         .environment(\.colorScheme, .dark)
     let renderer = ImageRenderer(content: view)
@@ -1963,41 +1986,36 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func aRealProviderIconIsDrawnUnchangedAndEverythingElseStaysFree() async throws {
         let icons = AgentIcons()
-        icons.enabled = true
         let orange = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
-            NSColor(red: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
+            NSColor(srgbRed: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
             rect.fill()
             return true
         }
         icons.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
-        // A cache miss would look the app up on this Mac, and `inject(nil)` is a miss. Every other
-        // row gets a grey stand-in so nothing is looked up; it adds no hue of its own.
-        let grey = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
-            NSColor(white: 0.5, alpha: 1).setFill()
-            rect.fill()
-            return true
-        }
+        // A cache miss would look the app up on this Mac, so every other row is resolved against a
+        // lookup that finds nothing: it shows the glyph tile, which adds no hue of its own.
+        let nothing = AgentIcon.Lookup(app: { _ in nil }, extensionIcon: { _ in nil })
         for agent in HookAgent.allCases where agent != .claude {
-            icons.inject(AgentIcon.Found(image: grey, fullBleed: true), agent: agent.rawValue)
+            icons.resolveNow(agent: agent.rawValue, lookup: nothing)
         }
-        let ui = IslandUI()
-        ui.notch = notch
-        ui.mode = .expanded
         let model = SettingsModel.demo(.hooks)
-        let view = SettingsIslandFrame(ui: ui, route: .hooks) { SettingsHooksPage(model: model, ui: ui, icons: icons) }
-            .environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark)
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 1
-        let px = Shot(try #require(renderer.cgImage))
-        let ear = ear
-        #expect(px.chroma(in: CGRect(x: ear + 28, y: 28, width: 8, height: 8), over: 24).count == 64,
+        let px = try render(model, icons: icons)
+        let icon = CGRect(x: ear + 20, y: notch.height + 20, width: 24, height: 24)
+        #expect(px.isColour(icon.midX, icon.midY, "D9734D", tolerance: 4), "the provider icon keeps its original hue")
+        #expect(px.chroma(in: icon.insetBy(dx: 8, dy: 8), over: 24).count == 64,
                 "chroma above 24 across the icon")
-        let icon = CGRect(x: ear + 20, y: 20, width: 24, height: 24)
+        #expect(px.isColour(ear + 22, notch.height + 80, "636366", tolerance: 3), "Codex shows a glyph tile")
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { !icon.insetBy(dx: -1, dy: -1).contains($0) }
         }
-        #expect(stray.isEmpty, "only the provider icon carries hue \(stray.prefix(3))")
+        #expect(stray.isEmpty, "only the icon carries hue: \(stray.prefix(3))")
+
+        icons.enabled = false
+        let fallback = try render(model, icons: icons)
+        #expect(fallback.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3),
+                "disabling installed icons restores the glyph even when an icon is cached")
+        #expect(fallback.chroma(in: icon, over: 24).isEmpty)
     }
 
     @Test func aRenderNeverDrawsAnIconTheSharedStoreHoldsWhileIconsAreOff() throws {

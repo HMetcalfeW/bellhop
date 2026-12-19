@@ -16,7 +16,11 @@ private final class FakePlayer: SoundPreviewing {
     var previews: [Call] { calls.filter { $0 != .stop } }
 
     func preview(_ c: SoundChoice, as moment: SoundMoment) { calls.append(.choice(c, moment)) }
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) { calls.append(.file(file, spec, moment)) }
+    var canPreview = true
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool {
+        calls.append(.file(file, spec, moment))
+        return canPreview
+    }
     func stopPreview() { calls.append(.stop) }
 }
 
@@ -1192,6 +1196,7 @@ private final class Rig {
         await rig.settle()
         #expect(rig.model.route == .clip(codexFinished))
         #expect(writes == before)
+        #expect(rig.effects.count(.clipOpened) == 1)
         #expect(!FileManager.default.fileExists(atPath: audio.path))
         rig.model.perform(try #require(rig.model.keyBack()))
         #expect(rig.model.route == .picker(codexFinished))
@@ -1379,8 +1384,8 @@ private final class Rig {
 
 @Suite struct SettingsDraftTests {
     /// The editor on a source of `seconds`, reached through "Choose a file…".
-    private func editor(seconds: Double = 30, work: ((FakeWork) -> Void)? = nil) async throws -> Rig {
-        let rig = Rig()
+    private func editor(seconds: Double = 30, rig: Rig = Rig(),
+                        work: ((FakeWork) -> Void)? = nil) async throws -> Rig {
         rig.work.duration = seconds
         work?(rig.work)
         rig.openPicker()
@@ -1411,6 +1416,80 @@ private final class Rig {
         let d = try #require(rig.model.draft)
         #expect(d.spec.length == 0.8)
         #expect(d.spec.fade == 0.08)
+    }
+
+    @Test func clipEditorAdjustmentsKeepShortSourcesAndFadesInBounds() async throws {
+        let rig = try await editor(seconds: 0.38)
+        rig.model.adjustClip(.length, .increase, large: true)
+        rig.model.adjustClip(.start, .increase, large: true)
+        rig.model.adjustClip(.fade, .increase, large: true)
+        #expect(rig.model.draft?.spec == ClipSpec(start: 0, length: 0.38, fade: 0.13))
+        for _ in 0..<10 { rig.model.adjustClip(.fade, .increase, large: true) }
+        #expect(rig.model.draft?.spec.fade == 0.19)
+        rig.model.adjustClip(.length, .decrease)
+        rig.model.adjustClip(.start, .increase)
+        #expect(abs((try #require(rig.model.draft)).spec.start - 0.08) < 1e-9)
+        #expect(rig.model.draft?.spec.length == 0.3)
+        #expect(rig.model.draft?.spec.fade == 0.15)
+        #expect(rig.player.previews.isEmpty)
+        #expect(rig.work.exports.isEmpty)
+    }
+
+    @Test func clipEditorStartAdjustmentsScrollTheWaveformAndClampBothEnds() async throws {
+        let rig = try await editor(seconds: 40)
+        for _ in 0..<10 { rig.model.adjustClip(.start, .increase, large: true) }
+        #expect(rig.model.draft?.spec.start == 38.5)
+        #expect(rig.model.draft?.viewportStart == 10)
+        for _ in 0..<10 { rig.model.adjustClip(.start, .decrease, large: true) }
+        #expect(rig.model.draft?.spec.start == 0)
+        #expect(rig.model.draft?.viewportStart == 0)
+        #expect(rig.store.settings.clips.isEmpty)
+    }
+
+    @Test func clipEditorWithAZeroDurationOnlyOffersBack() async throws {
+        let rig = try await editor(seconds: 0)
+        #expect(rig.model.keyRows == [.back])
+        #expect(rig.model.keyFocus == .back)
+        #expect(rig.model.draft?.error == .tooShort)
+        rig.model.perform(.saveDraft)
+        rig.model.perform(.playDraft)
+        #expect(rig.work.exports.isEmpty)
+        #expect(rig.player.previews.isEmpty)
+    }
+
+    @Test func clipEditorKeepsTheDraftWhenPlaybackIsUnavailable() async throws {
+        let rig = try await editor()
+        let draft = rig.model.draft
+        rig.player.canPreview = false
+        rig.model.perform(.playDraft)
+        #expect(rig.model.status.isError)
+        #expect(rig.model.draft == draft)
+        #expect(rig.store.settings.choices.isEmpty)
+        rig.player.canPreview = true
+        rig.model.perform(.playDraft)
+        #expect(rig.model.status.text.isEmpty)
+        #expect(rig.work.exports.isEmpty)
+    }
+
+    @Test func clipEditorUseCanRetryAfterSettingsCouldNotBeWritten() async throws {
+        var failWrite = false
+        let rig = Rig(writeSettings: { data, file in
+            if failWrite { throw ClipError.writeFailed }
+            try data.write(to: file, options: .atomic)
+        })
+        _ = try await editor(rig: rig)
+        let draft = rig.model.draft
+        failWrite = true
+        rig.model.perform(.saveDraft)
+        let failedExport = try #require(rig.work.exports.first)
+        #expect(!FileManager.default.fileExists(atPath: failedExport.dest.path))
+        #expect(rig.model.status.isError)
+        #expect(rig.model.draft == draft)
+        #expect(rig.model.settings.clips.isEmpty && rig.model.settings.choices.isEmpty)
+        failWrite = false
+        rig.model.perform(.saveDraft)
+        #expect(rig.model.route == .main)
+        #expect(rig.model.settings.choice(bucket: "codex", moment: .finished) == .clip("clip-2"))
     }
 
     @Test func aWaveformFailureLeavesTheEditorUsable() async throws {

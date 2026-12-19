@@ -1,0 +1,687 @@
+import AppKit
+import Foundation
+import SwiftUI
+import Testing
+@testable import Bellhop
+@testable import BellhopSupport
+
+@Suite struct CodexWorkerApprovalTests {
+    enum Approval: CaseIterable {
+        case question, plan, permission
+
+        var kind: AttentionKind {
+            switch self {
+            case .question: .question
+            case .plan: .plan
+            case .permission: .permission
+            }
+        }
+
+        var name: String {
+            switch self {
+            case .question: "AskUserQuestion"
+            case .plan: "ExitPlanMode"
+            case .permission: "Bash"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .question: "Which fixture should the tests use?"
+            case .plan: "Update the fixture"
+            case .permission: "echo fixture-approval"
+            }
+        }
+
+        var options: [String] { self == .question ? ["Quick fixture", "Full fixture"] : [] }
+
+        var tool: [String: Any] {
+            let input: [String: Any]
+            switch self {
+            case .question:
+                input = ["questions": [["question": detail, "options": options.map { ["label": $0] }]]]
+            case .plan:
+                input = ["plan": "## \(detail)\nRun the fixtures."]
+            case .permission:
+                input = ["command": detail]
+            }
+            return ["tool_name": name, "tool_use_id": "request", "tool_input": input]
+        }
+    }
+
+    private struct Harness {
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let time = Date().timeIntervalSince(t0)
+        var spool: URL { home.appendingPathComponent("spool") }
+
+        init() throws {
+            _ = TestEnv.support
+            try save(event("SessionStart", 0, worker: nil))
+        }
+
+        func clean() { try? FileManager.default.removeItem(at: home) }
+
+        func event(_ name: String, _ offset: Double, worker: String? = "worker", turn: String = "turn",
+                   tool: [String: Any] = [:]) -> [String: Any] {
+            var fields = tool
+            fields["agent_id"] = worker
+            fields["turn_id"] = turn
+            return agentEnvelope(name, session: "root", agent: "codex", ts: time + offset, extra: fields)
+        }
+
+        func save(_ envelope: [String: Any]) throws {
+            try CodexSpool.save(envelope, in: spool, home: home)
+        }
+
+        func restart() -> SessionStore {
+            let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+            store.codexHome = home
+            store.loadSpool(at: spool)
+            return store
+        }
+
+        func rollout(for worker: String, filenamePrefix: String = "rollout") throws -> URL {
+            let sessions = home.appendingPathComponent("sessions")
+            try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+            let file = sessions.appendingPathComponent("\(filenamePrefix)-\(worker).jsonl")
+            let header: [String: Any] = ["type": "session_meta",
+                                         "payload": ["id": worker, "session_id": "root", "parent_thread_id": "root"]]
+            var bytes = try JSONSerialization.data(withJSONObject: header)
+            bytes.append(UInt8(ascii: "\n"))
+            try bytes.write(to: file)
+            return file
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func unrelatedActivityKeepsBothApprovalsAcrossRestart(reverse: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let first: [String: Any] = ["tool_name": "Bash", "tool_use_id": "bash",
+                                    "tool_input": ["command": "echo fixture-command"]]
+        let second = ["tool_name": "Read", "tool_use_id": "read"]
+        let third = ["tool_name": "Write", "tool_use_id": "write"]
+        let events = [h.event("PermissionRequest", 1, tool: first), h.event("PermissionRequest", 2, tool: second),
+                      h.event("PreToolUse", 3, tool: third), h.event("PostToolUse", 4, tool: third)]
+        for event in reverse ? Array(events.reversed()) : events { try h.save(event) }
+
+        let restored = h.restart()
+        #expect(restored.sessions["root"]?.attention?.title == "Allow Read?")
+        #expect(restored.sessions["root"]?.attentionFrom == "worker")
+        #expect(restored.sessions["root"]?.waitingSubagentIDs == ["worker"])
+        #expect(restored.sessions["root"]?.subagents.first?.tool?.name == "Write")
+        let file = h.spool.appendingPathComponent("worker.json")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("fixture-command"))
+
+        let finishedSecond = h.event("PostToolUse", 3, tool: second)
+        restored.ingest(finishedSecond)
+        #expect(restored.sessions["root"]?.attention?.title == "Allow Bash?")
+        restored.loadSpool(at: h.spool)
+        #expect(restored.sessions["root"]?.attention?.title == "Allow Bash?")
+        try h.save(finishedSecond)
+        try h.save(events[1])
+        #expect(h.restart().sessions["root"]?.attention?.title == "Allow Bash?")
+
+        try h.save(h.event("PostToolUseFailure", 5, tool: first))
+        try h.save(h.event("PreToolUse", 6, tool: third))
+        try h.save(events[0])
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func legacyThreadProgressAndTaggedWorkerCompletionsStayIndependent() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        func send(_ name: String, _ offset: Double, _ fields: [String: Any], worker: String? = nil) {
+            var payload = fields
+            payload["agent_id"] = worker
+            store.ingest(agentEnvelope(name, session: codexSessionID, agent: "codex", ts: h.time + offset, extra: payload))
+        }
+
+        send("SessionStart", 0, ["transcript_path": codexMainThread])
+        send("PermissionRequest", 1, codexRequest("make root"))
+        send("PermissionRequest", 2, codexRequest("make legacy", thread: codexWorkerThread))
+        let tagged = codexTool("make tagged", id: "tagged-call", thread: codexOtherWorker)
+        send("PermissionRequest", 3, tagged, worker: "tagged")
+        #expect(store.sessions[codexSessionID]?.attention?.detail == "make legacy")
+        #expect(store.sessions[codexSessionID]?.waitingSubagentIDs.contains("tagged") == true)
+
+        send("PreToolUse", 4, codexTool("make next-root", id: "next-root"))
+        send("PreToolUse", 5, codexTool("make next-tagged", id: "next-tagged", thread: codexOtherWorker),
+             worker: "tagged")
+        #expect(store.sessions[codexSessionID]?.attention?.detail == "make legacy")
+
+        send("PreToolUse", 6, codexTool("make next-legacy", id: "next-legacy", thread: codexWorkerThread))
+        #expect(store.sessions[codexSessionID]?.attentionFrom == "tagged")
+        #expect(store.sessions[codexSessionID]?.attention?.detail == "make tagged")
+        send("PostToolUse", 7, tagged, worker: "tagged")
+        #expect(store.sessions[codexSessionID]?.attention == nil)
+    }
+
+    enum LegacyProgress: CaseIterable {
+        case sameThread, sameCall, sameTimestamp, otherPath, missingPath, tagged
+    }
+
+    @Test(arguments: LegacyProgress.allCases, [false, true])
+    func verifiedLegacyWorkerProgressNeedsLaterSameThreadEvidence(progress: LegacyProgress, reverse: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = "11111111-1111-1111-1111-111111111111"
+        let path = try h.rollout(for: worker).path
+        let request = h.event("PermissionRequest", 1, worker: nil,
+                              tool: ["tool_name": "Bash", "tool_use_id": "asked", "transcript_path": path])
+        var next: [String: Any] = ["tool_name": "Read", "tool_use_id": "later", "transcript_path": path]
+        if progress == .sameCall {
+            next["tool_name"] = "Bash"
+            next["tool_use_id"] = "asked"
+        }
+        if progress == .otherPath { next["transcript_path"] = try h.rollout(for: worker, filenamePrefix: "rollout-other").path }
+        if progress == .missingPath { next["transcript_path"] = nil }
+        let advance = h.event("PreToolUse", progress == .sameTimestamp ? 1 : 2,
+                              worker: progress == .tagged ? worker : nil, tool: next)
+        let live = h.restart()
+        let clears = progress == .sameThread
+        let expected: Set<String> = clears ? [] : [worker]
+        if reverse {
+            live.ingest(advance)
+            live.ingest(request)
+            try h.save(advance)
+            try h.save(request)
+        } else {
+            live.ingest(request)
+            try h.save(request)
+            #expect(live.sessions["root"]?.waitingSubagentIDs == [worker])
+            let warm = h.restart()
+            live.ingest(advance)
+            live.loadSpool(at: h.spool)
+            #expect(live.sessions["root"]?.waitingSubagentIDs == expected)
+            try h.save(advance)
+            warm.loadSpool(at: h.spool)
+            #expect(warm.sessions["root"]?.waitingSubagentIDs == expected)
+        }
+        #expect(live.sessions["root"]?.waitingSubagentIDs == expected)
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs == expected)
+    }
+
+    @Test func oldCanonicalWorkerApprovalIsKeptWithoutOriginalThreadProvenance() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = "11111111-1111-1111-1111-111111111111"
+        let path = try h.rollout(for: worker).path
+        var old = h.event("PermissionRequest", 1, worker: worker,
+                          tool: ["tool_name": "Bash", "tool_use_id": "asked", "transcript_path": path])
+        old["codex_spooled_worker"] = worker
+        try CodexSpool.write(old, to: h.spool.appendingPathComponent("\(worker).json"))
+
+        let live = h.restart()
+        let advance = h.event("PreToolUse", 2, worker: nil, tool: ["tool_name": "Read", "transcript_path": path])
+        live.ingest(advance)
+        try h.save(advance)
+        #expect(live.sessions["root"]?.waitingSubagentIDs == [worker])
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs == [worker])
+    }
+
+    @Test(arguments: Approval.allCases)
+    func olderWorkerApprovalsHaveAVisibleActionLine(approval: Approval) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("PermissionRequest", 1, tool: approval.tool))
+        try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Read", "tool_use_id": "other"]))
+
+        let session = try #require(h.restart().sessions["root"])
+        let attention = try #require(session.attention)
+        #expect(attention.kind == approval.kind)
+        #expect(attention.detail == nil)
+        #expect(attention.options.isEmpty)
+        #expect(attention.restartDetailsNotice == "Details unavailable after restart. Jump to Codex.")
+        #expect(attention.hasAction)
+        #expect(Metrics.rowHeight(session) == Metrics.rowAttention)
+        #expect(Metrics.rowHeight(session, peek: true) == Metrics.rowAttention)
+        let bytes = try String(contentsOf: h.spool.appendingPathComponent("worker.json"), encoding: .utf8)
+        #expect(!bytes.contains(approval.detail))
+        #expect(approval.options.allSatisfy { !bytes.contains($0) })
+    }
+
+    @Test(arguments: Approval.allCases)
+    func latestSpoolAndLiveApprovalsKeepDetailsThroughReplay(approval: Approval) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let live = h.restart()
+        let request = h.event("PermissionRequest", 1, tool: approval.tool)
+        live.ingest(request)
+        try h.save(request)
+
+        let latest = try #require(h.restart().sessions["root"]?.attention)
+        #expect(latest.detail == approval.detail)
+        #expect(latest.options == approval.options)
+        #expect(latest.restartDetailsNotice == nil)
+
+        let next = h.event("PreToolUse", 2, tool: ["tool_name": "Read", "tool_use_id": "other"])
+        live.ingest(next)
+        try h.save(next)
+        live.loadSpool(at: h.spool)
+        #expect(live.sessions["root"]?.attention == latest)
+    }
+
+    @Test func latestApprovalDetailsMatchTheOriginalPreToolRequest() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let question = Approval.question
+        try h.save(h.event("PreToolUse", 1, tool: question.tool))
+        var request = question.tool
+        request["tool_use_id"] = nil
+        var input = try #require(request["tool_input"] as? [String: Any])
+        input["description"] = "Fixture selection"
+        request["tool_input"] = input
+        try h.save(h.event("PermissionRequest", 2, tool: request))
+
+        let att = try #require(h.restart().sessions["root"]?.attention)
+        #expect(att.detail == question.detail)
+        #expect(att.options == question.options)
+        #expect(att.restartDetailsNotice == nil)
+    }
+
+    @Test func aSparseLatestCallbackStillOffersTheOriginalConversation() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let question = Approval.question
+        try h.save(h.event("PreToolUse", 1, tool: question.tool))
+        try h.save(h.event("PermissionRequest", 2, tool: ["tool_name": question.name, "tool_use_id": "request"]))
+        let attention = try #require(h.restart().sessions["root"]?.attention)
+        #expect(attention.detail == nil)
+        #expect(attention.options.isEmpty)
+        #expect(attention.detailsUnavailableAfterRestart)
+    }
+
+    @Test(arguments: Approval.allCases)
+    func aSparseLiveCallbackKeepsRestartGuidanceUntilDetailsArrive(approval: Approval) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("PermissionRequest", 1, tool: approval.tool))
+        try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Read", "tool_use_id": "other"]))
+        let store = h.restart()
+        let restored = try #require(store.sessions["root"]?.attention)
+        #expect(restored.detailsUnavailableAfterRestart)
+
+        let sparse = ["tool_name": approval.name, "tool_use_id": "request"]
+        store.ingest(h.event("PermissionRequest", 3, tool: sparse))
+        #expect(store.sessions["root"]?.attention == restored)
+
+        store.ingest(h.event("PermissionRequest", 4, tool: approval.tool))
+        let enriched = try #require(store.sessions["root"]?.attention)
+        #expect(enriched.detail == approval.detail)
+        #expect(enriched.options == approval.options)
+        #expect(enriched.restartDetailsNotice == nil)
+        store.ingest(h.event("PostToolUse", 5, tool: sparse))
+        #expect(store.sessions["root"]?.attention == nil)
+    }
+
+    @Test func aMatchingSpoolCallbackCanRestoreMissingDetailsOnWarmReplay() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let question = Approval.question
+        try h.save(h.event("PreToolUse", 1, tool: question.tool))
+        try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Read", "tool_use_id": "other"]))
+        let store = h.restart()
+        #expect(store.sessions["root"]?.attention?.detailsUnavailableAfterRestart == true)
+
+        try h.save(h.event("PermissionRequest", 3, tool: question.tool))
+        store.loadSpool(at: h.spool)
+        #expect(store.sessions["root"]?.attention?.detail == question.detail)
+        #expect(store.sessions["root"]?.attention?.options == question.options)
+        #expect(store.sessions["root"]?.attention?.restartDetailsNotice == nil)
+        store.ingest(h.event("PostToolUse", 4, tool: question.tool))
+        #expect(store.sessions["root"]?.attention == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func overlappingQuestionsOnlyUseUnambiguousDetails(ambiguous: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let question = Approval.question
+        var next = question.tool
+        next["tool_use_id"] = "another-question"
+        if !ambiguous {
+            next["tool_input"] = ["questions": [["question": "Which suite should run?",
+                                                 "options": [["label": "Unit tests"]]]]]
+        }
+        try h.save(h.event("PreToolUse", 1, tool: question.tool))
+        try h.save(h.event("PreToolUse", 2, tool: next))
+        var request = next
+        if ambiguous { request["tool_use_id"] = nil }
+        try h.save(h.event("PermissionRequest", 3, tool: request))
+
+        let store = h.restart()
+        let latest = try #require(store.sessions["root"]?.attention)
+        #expect(latest.detail == (ambiguous ? nil : "Which suite should run?"))
+        #expect(latest.options == (ambiguous ? [] : ["Unit tests"]))
+        #expect(latest.detailsUnavailableAfterRestart == ambiguous)
+
+        store.ingest(h.event("PostToolUse", 4, tool: next))
+        let older = try #require(store.sessions["root"]?.attention)
+        #expect(older.detail == nil)
+        #expect(older.options.isEmpty)
+        #expect(older.detailsUnavailableAfterRestart)
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func restoredQuestionGuidanceUsesTheContainingCodexSession(inPeek: Bool) async throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("SessionStart", 0, worker: nil, tool: ["session_title": "Review fixture changes"]))
+        try h.save(h.event("PermissionRequest", 1, tool: Approval.question.tool))
+        try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Read", "tool_use_id": "other"]))
+        let store = h.restart()
+        let history = HistoryStore(preview: [])
+        let controller = IslandController(store: store, history: history, codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
+        let mode: IslandMode = inPeek ? .peek : .expanded
+        controller.ui.peekID = inPeek ? "root" : nil
+        controller.set(mode, opener: inPeek ? .peek : .click)
+
+        let target = IslandTarget.jump("root")
+        let size = Metrics.panelSize(notch: controller.ui.notch)
+        let view = IslandView(store: store, history: history, ui: controller.ui, referenceDate: at(h.time + 3))
+            .frame(width: size.width, height: size.height)
+            .environment(\.bellhopSnapshot, true)
+        let hosting = NSHostingView(rootView: view)
+        let panel = IslandPanel(frame: CGRect(origin: .zero, size: size))
+        panel.contentView = hosting
+        defer { panel.contentView = nil }
+        hosting.layoutSubtreeIfNeeded()
+        try await mainActorWait { controller.ui.targets.contains { $0.target == target } }
+        let row = try #require(controller.ui.targets.first { $0.target == target }).rect
+        let noticePoint = CGPoint(x: row.minX + Metrics.textInset + 20, y: row.maxY - 16)
+        let hit = controller.hit(noticePoint)
+        #expect(hit == target)
+        let action = InteractionPolicy.click(ClickInput(shown: mode, target: hit, clickCount: 1, sinceOpen: nil))
+        guard case .perform(let clicked) = action else {
+            Issue.record("The restored request's guidance should be inside the session jump target.")
+            return
+        }
+
+        var jumped: [String] = []
+        controller.runJump = { session, finish in
+            jumped.append(session.id)
+            finish(nil)
+        }
+        controller.perform(clicked)
+        try await mainActorWait { !jumped.isEmpty }
+        #expect(jumped == ["root"])
+        #expect(controller.ui.mode == .collapsed)
+    }
+
+    private func ask(_ text: String) -> [String: Any] {
+        ["tool_name": "AskUserQuestion", "tool_use_id": "ask-\(text)",
+         "tool_input": ["questions": [["question": text]]]]
+    }
+
+    @Test func aCodexWorkersQuestionIsAnOpenQuestionAndFindsWithIsQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        store.ingest(h.event("PermissionRequest", 1, tool: ask("Which fixture?")))
+        let root = try #require(store.sessions["root"])
+        #expect(root.attention?.kind == .question && root.attentionFrom == "worker")
+        #expect(root.openQuestions?.count == 1)
+        #expect(root.openQuestions?.preview == "Which fixture?")
+        #expect(SessionMatch.find("is:question ", live: [root], history: []).map(\.target) == [.jump("root")])
+    }
+
+    @Test func aCodexWorkersPermissionIsNotAnOpenQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        store.ingest(h.event("PermissionRequest", 1, tool: Approval.permission.tool))
+        let root = try #require(store.sessions["root"])
+        #expect(root.waitingSubagentIDs == ["worker"])
+        #expect(root.openQuestions == nil)
+        #expect(SessionMatch.find("is:question ", live: [root], history: []).isEmpty)
+    }
+
+    @Test(arguments: ["PostToolUse", "SubagentStop"])
+    func anAnsweredOrEndedCodexWorkerQuestionLeavesTheCount(closing: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        let question = ask("Which fixture?")
+        store.ingest(h.event("PermissionRequest", 1, tool: question))
+        try #require(store.sessions["root"]?.openQuestions?.count == 1)
+        store.ingest(h.event(closing, 2, tool: closing == "PostToolUse" ? question : [:]))
+        #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+        #expect(store.sessions["root"]?.openQuestions == nil)
+    }
+
+    @Test func everyCodexWorkersQuestionCountsOldestFirstAndANewerPermissionDoesNotHideThem() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        store.ingest(h.event("PermissionRequest", 1, worker: "first", turn: "t1", tool: ask("Older question?")))
+        store.ingest(h.event("PermissionRequest", 2, worker: "second", turn: "t2", tool: ask("Newer question?")))
+        store.ingest(h.event("PermissionRequest", 3, worker: "third", turn: "t3", tool: Approval.permission.tool))
+        let root = try #require(store.sessions["root"])
+        #expect(root.attention?.kind == .permission)
+        #expect(root.waitingSubagentIDs == ["first", "second", "third"])
+        let open = try #require(root.openQuestions)
+        #expect(open.count == 2)
+        #expect(open.preview == "Older question?")
+        #expect(open.since == root.subagents.first { $0.id == "first" }?.lastSeenAt)
+
+        store.ingest(h.event("PostToolUse", 4, worker: "first", turn: "t1", tool: ask("Older question?")))
+        #expect(store.sessions["root"]?.openQuestions?.count == 1)
+        #expect(store.sessions["root"]?.openQuestions?.preview == "Newer question?")
+    }
+
+    @Test func anonymousApprovalsRemainMatchedByInputAcrossRestart() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let first: [String: Any] = ["tool_name": "Bash", "tool_use_id": "first",
+                                    "tool_input": ["command": "echo first-fixture"]]
+        let second: [String: Any] = ["tool_name": "Bash", "tool_use_id": "second",
+                                     "tool_input": ["command": "echo second-fixture"]]
+        let firstRequest: [String: Any] = ["tool_name": "Bash",
+                                           "tool_input": ["command": "echo first-fixture", "description": "First action"]]
+        let secondRequest: [String: Any] = ["tool_name": "Bash",
+                                            "tool_input": ["command": "echo second-fixture", "description": "Second action"]]
+        try h.save(h.event("PreToolUse", 1, tool: first))
+        try h.save(h.event("PreToolUse", 2, tool: second))
+        try h.save(h.event("PermissionRequest", 3, tool: firstRequest))
+        try h.save(h.event("PostToolUse", 5, tool: second))
+        try h.save(h.event("PermissionRequest", 4, tool: secondRequest))
+        try h.save(h.event("PreToolUse", 6, tool: ["tool_name": "Read", "tool_use_id": "third"]))
+
+        let store = h.restart()
+        #expect(store.sessions["root"]?.attention?.title == "Allow Bash?")
+        let file = h.spool.appendingPathComponent("worker.json")
+        let bytes = try String(contentsOf: file, encoding: .utf8)
+        #expect(!bytes.contains("first-fixture"))
+        #expect(!bytes.contains("second-fixture"))
+        #expect(!bytes.contains("First action"))
+        #expect(!bytes.contains("Second action"))
+
+        let completion = h.event("PostToolUse", 7, tool: first)
+        store.ingest(completion)
+        #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+        try h.save(completion)
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func singleEnvelopeWorkerSpoolRemainsReadableAndCanBeUpdated() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let request: [String: Any] = ["tool_name": "Read", "tool_use_id": "read",
+                                      "tool_input": ["file_path": "/fixtures/example.txt"]]
+        let legacy = h.event("PermissionRequest", 1, tool: request)
+        try CodexSpool.write(legacy, to: h.spool.appendingPathComponent("worker.json"))
+        #expect(h.restart().sessions["root"]?.attention?.detail == "example.txt")
+
+        try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Write", "tool_use_id": "write"]))
+        #expect(h.restart().sessions["root"]?.attention?.title == "Allow Read?")
+        try h.save(h.event("PostToolUse", 3, tool: ["tool_name": "Read", "tool_use_id": "read"]))
+        #expect(h.restart().sessions["root"]?.attention == nil)
+    }
+
+    @Test(arguments: ["UserPromptSubmit", "Interrupt", "StopFailure"])
+    func rootCutoffsKeepOnlyFreshApprovalsWhenWritesAreReordered(barrier: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let old = ["tool_name": "Write", "tool_use_id": "old"]
+        let new = ["tool_name": "Read", "tool_use_id": "new"]
+        try h.save(h.event("PermissionRequest", 1, tool: old))
+        try h.save(h.event("PermissionRequest", 3, tool: new))
+        try h.save(h.event("PreToolUse", 4, tool: ["tool_name": "Bash"]))
+        try h.save(h.event(barrier, 2, worker: nil))
+        try h.save(h.event("PostToolUse", 5, worker: nil))
+
+        let store = h.restart()
+        #expect(store.sessions["root"]?.attention?.title == "Allow Read?")
+        store.ingest(h.event("PostToolUse", 5, tool: new))
+        #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func aWorkerShapedRootStopFailureCannotWriteAHostCutoff() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let failure = h.event("StopFailure", 2, worker: nil, tool: ["transcript_path": codexWorkerThread])
+        #expect(CodexRootSpool.interruptCutoff(in: failure) == nil)
+        try h.save(failure)
+        let file = h.spool.appendingPathComponent("root.json")
+        let root = try #require(CodexSpool.read(file))
+        #expect(CodexSpool.timestamp(root) == at(h.time))
+        #expect(CodexRootSpool.interruptCutoff(in: root) == nil)
+    }
+
+    @Test(arguments: ["SubagentStop", "SessionEnd", "UserPromptSubmit"])
+    func workerCutoffClearsPreviousApprovals(terminal: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let old = h.event("PermissionRequest", 1, tool: ["tool_name": "Write", "tool_use_id": "old"])
+        try h.save(old)
+        try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Bash"]))
+        try h.save(h.event(terminal, 3))
+        try h.save(old)
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+
+        let turn = terminal == "UserPromptSubmit" ? "turn" : "next"
+        let new = ["tool_name": "Read", "tool_use_id": "new"]
+        try h.save(h.event("PermissionRequest", 4, turn: turn, tool: new))
+        try h.save(h.event("PreToolUse", 5, turn: turn, tool: ["tool_name": "Bash"]))
+        try h.save(old)
+        let store = h.restart()
+        #expect(store.sessions["root"]?.attention?.title == "Allow Read?")
+        store.ingest(h.event("PostToolUse", 6, turn: turn, tool: new))
+        #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func newTurnDropsThePreviousApprovalAtATiedTimestamp() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let new = ["tool_name": "Read", "tool_use_id": "new"]
+        try h.save(h.event("PermissionRequest", 1, tool: ["tool_name": "Write", "tool_use_id": "old"]))
+        try h.save(h.event("PermissionRequest", 1, turn: "next", tool: new))
+        try h.save(h.event("PreToolUse", 2, turn: "next", tool: ["tool_name": "Bash"]))
+        let store = h.restart()
+        #expect(store.sessions["root"]?.attention?.title == "Allow Read?")
+        store.ingest(h.event("PostToolUse", 3, turn: "next", tool: new))
+        #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    private final class Jobs {
+        private var pending: [() -> Void] = []
+        var count: Int { pending.count }
+        func add(_ task: @escaping () -> Void) { pending.append(task) }
+        func runFirst() { pending.removeFirst()() }
+        func drain() { while !pending.isEmpty { runFirst() } }
+    }
+
+    private func spawnedRollout(_ home: URL, _ worker: String) throws -> URL {
+        let file = home.appendingPathComponent("sessions/rollout-\(worker).jsonl")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var bytes = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": [
+            "id": worker, "source": ["subagent": ["thread_spawn": ["parent_thread_id": "root"]]]]])
+        bytes.append(UInt8(ascii: "\n"))
+        try bytes.write(to: file)
+        return file
+    }
+
+    @Test(arguments: [false, true])
+    func aVerifiedWorkersApprovalFiledByItsPathFollowsItAndClears(nextTurn: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        let file = try spawnedRollout(h.home, "30303030-3030-3030-3030-303030303030")
+        let request: [String: Any] = ["transcript_path": file.path, "tool_name": "Bash", "tool_use_id": "b",
+                                      "tool_input": ["command": "make"]]
+        func send(_ name: String, _ offset: Double, _ fields: [String: Any]) {
+            store.ingest(agentEnvelope(name, session: "root", agent: "codex", ts: h.time + offset, extra: fields))
+        }
+        send("SessionStart", 0, [:])
+        send("PreToolUse", 1, ["transcript_path": file.path, "tool_name": "Read", "tool_use_id": "r"])
+        #expect(store.sessions["root"]?.subagents.map(\.id) == ["30303030-3030-3030-3030-303030303030"])
+
+        // One read fails, so the request is filed under the path.
+        let header = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        send("PermissionRequest", 2, request)
+        store.prune(now: Date(timeIntervalSince1970: h.time + 3), alive: { _ in true }, descendants: { _ in [] })
+        #expect(store.sessions["root"]?.attention?.title == "Allow Bash?")
+        #expect(store.sessions["root"]?.subagents.map(\.id) == ["30303030-3030-3030-3030-303030303030"])
+
+        try header.write(to: file)
+        if nextTurn {
+            send("UserPromptSubmit", 4, ["prompt": "next"])
+            send("Stop", 5, [:])
+        } else {
+            send("PostToolUse", 4, request)
+        }
+        #expect(store.sessions["root"]?.attention == nil)
+        #expect(store.sessions["root"]?.phase != .attention)
+    }
+
+    @Test(arguments: [false, true])
+    func aWorkerApprovalHeldBehindAStalledReadShowsWhenTheReadLands(readable: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let store = SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                 scheduleRolloutFallback: deadlines.add)
+        store.codexHome = h.home
+        let worker = "20202020-2020-2020-2020-202020202020"
+        let file = try spawnedRollout(h.home, worker)
+        if !readable { try FileManager.default.removeItem(at: file) }
+        func send(_ name: String, _ offset: Double, _ fields: [String: Any]) {
+            store.ingest(agentEnvelope(name, session: "root", agent: "codex", ts: h.time + offset, extra: fields))
+        }
+        send("SessionStart", 0, [:])
+        work.drain()
+        deliveries.drain()
+
+        send("PermissionRequest", 1, ["transcript_path": file.path, "tool_name": "Bash", "tool_use_id": "b",
+                                      "tool_input": ["command": "make"]])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        // Held while the read is stalled: the root is not changed by another thread's event.
+        #expect(store.sessions["root"]?.attention == nil)
+        send("PreToolUse", 2, ["tool_name": "Read", "tool_use_id": "root-read",
+                               "tool_input": ["file_path": "/project/notes.txt"]])
+        #expect(store.sessions["root"]?.tool?.name == "Read")
+
+        work.drain()
+        deliveries.drain()
+        #expect(store.sessions["root"]?.attention?.title == "Allow Bash?")
+        #expect(store.sessions["root"]?.attention?.detail == "make")
+        #expect(store.sessions["root"]?.waitingSubagentIDs.count == 1)
+        #expect(store.sessions["root"]?.tool?.name == "Read")
+
+        // The give-up deadline after a landed read changes nothing.
+        deadlines.drain()
+        #expect(store.sessions["root"]?.attention?.detail == "make")
+        #expect(store.sessions["root"]?.waitingSubagentIDs.count == 1)
+    }
+}

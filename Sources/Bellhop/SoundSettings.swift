@@ -313,6 +313,16 @@ final class SoundSettingsStore {
         update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
     }
 
+    func saveClip(_ clip: ClipMeta, for slot: SoundSlot) throws {
+        try refreshFromDisk()
+        var next = settings
+        next.clips.append(clip)
+        next.set(.clip(clip.id), bucket: slot.bucket, moment: slot.moment)
+        next.version = SoundSettings.currentVersion
+        try persist(next)
+        settings = next
+    }
+
     func deleteClip(_ deletion: SavedClipDeletion) throws {
         if try refreshFromDisk() { throw SavedClipDeletionError.changed }
         let clip = deletion.clip

@@ -215,7 +215,7 @@ enum SettingsTileKind: Equatable {
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, hooks, agents, smart, general, about
+    case sounds, phone, hooks, agents, smart, general, appearance, about
 }
 
 struct RootRow: Equatable {
@@ -311,7 +311,8 @@ enum SystemRows {
 
     static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up",
                          agentsValue: String = "",
-                         smart: SmartLine = SmartLine("Off")) -> [RootRow] {
+                         smart: SmartLine = SmartLine("Off"),
+                         palette: AppearancePreferences.Palette = .classic) -> [RootRow] {
         let hooks = hooksSummary(state)
         return [
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
@@ -325,6 +326,8 @@ enum SystemRows {
                     value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
                     value: nil, dot: nil),
+            RootRow(kind: .appearance, title: "Appearance", symbol: "circle.lefthalf.filled", tile: .neutral,
+                    value: palette.title, dot: nil),
             RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
                     value: state.version, dot: nil),
         ]

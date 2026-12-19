@@ -470,16 +470,17 @@ private let notchBody = [
         let ui = IslandUI()
         ui.notch = notch
         ui.mode = .expanded
+        let model = SettingsModel.demo(route: route, tab: tab)
         let view = ZStack(alignment: .top) {
             Color(red: 1, green: 0, blue: 0).frame(width: canvas.width, height: canvas.height)
-            SettingsIslandFrame(model: SettingsModel.demo(route: route, tab: tab), ui: ui)
+            SettingsIslandFrame(model: model, ui: ui)
                 .frame(width: canvas.width, height: canvas.height, alignment: .top)
         }
         .frame(width: canvas.width, height: canvas.height)
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
         let px = Pixels(try #require(Snapshot.render(view)))
-        let size = SettingsView.bodySize(notch: notch)
+        let size = SettingsView.bodySize(notch: notch, pageHeight: model.pageHeight)
         let left = (canvas.width - size.width) / 2
         // Both side strips, clear of the content, and the foot's right half.
         // The foot is the island's last 16 pt. The picker's list runs to the island's edge by design,

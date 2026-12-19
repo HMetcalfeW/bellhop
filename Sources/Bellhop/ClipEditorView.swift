@@ -23,18 +23,17 @@ private struct ClipEditorPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ClipHeading(ui: ui, draft: draft)
+            ClipHeading(ui: ui, draft: draft, focus: model.keyFocus)
             if let error = draft.error {
                 ClipErrorBox(message: error.message)
             } else {
                 waveformGroup.padding(.top, SettingsMetrics.sectionGap)
                 controlsGroup.padding(.top, SettingsMetrics.sectionGap)
+                ClipButtons(ui: ui, draft: draft, focus: model.keyFocus)
+                    .padding(.top, SettingsMetrics.sectionGap)
+                SettingsStatusLine(model: model)
             }
-            // The form ends where it ends; Play and Use stay in the foot whatever the editor holds.
             Spacer(minLength: 0)
-            // An export error sits directly above the button that caused it.
-            SettingsStatusLine(model: model).padding(.bottom, SettingsMetrics.sectionGap)
-            if draft.error == nil { ClipButtons(ui: ui, draft: draft) }
         }
         .padding(.top, SettingsMetrics.pageInset)
         .padding(.bottom, SettingsMetrics.pageFoot)
@@ -61,9 +60,9 @@ private struct ClipEditorPage: View {
 
     private var controlsGroup: some View {
         VStack(spacing: 0) {
-            StripRow(label: "Length", value: String(format: "%.1f s", draft.spec.length),
+            StripRow(model: model, control: .length, label: "Length", value: String(format: "%.2f s", draft.spec.length),
                      fraction: draft.lengthFraction, onDrag: model.dragLength, place: .first)
-            StripRow(label: "Fade", value: String(format: "%.2f s", draft.spec.fade),
+            StripRow(model: model, control: .fade, label: "Fade", value: String(format: "%.2f s", draft.spec.fade),
                      fraction: draft.fadeFraction, onDrag: model.dragFade, place: .last)
         }
     }
@@ -74,6 +73,7 @@ private struct ClipEditorPage: View {
 private struct ClipHeading: View {
     let ui: IslandUI
     let draft: ClipDraft
+    let focus: SettingsAction?
 
     var body: some View {
         let heading = SettingsRows.heading(draft)
@@ -89,8 +89,9 @@ private struct ClipHeading: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            if draft.isPreview, let link = draft.storeLink {
+            if draft.error == nil, draft.isPreview, let link = draft.storeLink {
                 LinkLabel(text: "Listen on Apple Music", hot: ui.isHot(.openStore(link)))
+                    .clipFocusRing(focus == .openStore(link))
                     .settingsTarget(.openStore(link))
                     .padding(.trailing, -6)
             }
@@ -132,10 +133,11 @@ private struct WaveformView: View {
             }
         }
         .overlay {
-            if !snapshot { DragStrip(onDrag: model.dragWindow).nativeRegion(.drag) }
+            if !snapshot { DragStrip(onDrag: model.dragWindow).nativeRegion(.drag).accessibilityHidden(true) }
         }
-        .accessibilityLabel("Clip window")
-        .accessibilityValue(SettingsRows.range(draft.spec))
+        .clipFocusRing(model.keyFocus == .clipControl(.start), inset: 2)
+        .clipAdjustment(model, control: .start, label: "Start",
+                        value: String(format: "%.2f seconds", draft.spec.start))
     }
 
     private func drawWaveform(_ ctx: inout GraphicsContext, _ size: CGSize) {
@@ -183,7 +185,10 @@ private struct ClipTimeLine: View {
                 Text(SettingsRows.clock(draft.viewportStart + draft.viewSpan))
             }
             .foregroundStyle(Theme.text3)
-            Text(SettingsRows.range(draft.spec)).foregroundStyle(Theme.text2)
+            HStack(spacing: 6) {
+                Text("Start").foregroundStyle(Theme.text3)
+                Text(SettingsRows.range(draft.spec)).foregroundStyle(Theme.text2)
+            }
         }
         .font(.system(size: 11).monospacedDigit())
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -204,7 +209,7 @@ private struct OverviewStrip: View {
             if !snapshot { DragStrip(onDrag: model.dragOverview).nativeRegion(.drag) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .accessibilityLabel("Viewport")
+        .accessibilityHidden(true)
     }
 
     private func draw(_ ctx: inout GraphicsContext, _ size: CGSize) {
@@ -230,6 +235,8 @@ private struct OverviewStrip: View {
 
 /// "Length  ---o---  1.8 s": a 64 pt label column, a drag strip and the value, in a 32 pt row.
 private struct StripRow: View {
+    let model: SettingsModel
+    let control: ClipAdjustment
     let label: String
     let value: String
     let fraction: Double
@@ -244,30 +251,65 @@ private struct StripRow: View {
                 .frame(width: 64, alignment: .leading)
             SettingsDragStrip(fraction: fraction, onDrag: onDrag)
                 .frame(height: 24)
-                .accessibilityLabel(label)
-                .accessibilityValue(value)
+                .accessibilityHidden(true)
             Text(value)
                 .font(.system(size: 13).monospacedDigit())
                 .foregroundStyle(Theme.text2)
                 .frame(width: 56, alignment: .trailing)
         }
+        .clipFocusRing(model.keyFocus == .clipControl(control), inset: 2)
+        .clipAdjustment(model, control: control, label: label, value: value)
     }
 }
 
-/// Play at the group's left edge, Use at its right: in the foot, 16 pt above the island's bottom
-/// edge, the same place in every state of the editor.
 private struct ClipButtons: View {
     let ui: IslandUI
     let draft: ClipDraft
+    let focus: SettingsAction?
 
     var body: some View {
         HStack(spacing: 0) {
             QuietButton(glyph: "play.fill", label: "Play", hot: ui.isHot(.playDraft))
+                .clipFocusRing(focus == .playDraft)
                 .settingsTarget(.playDraft)
             Spacer(minLength: 0)
+            Text("← → Adjust  ·  ⇧ Faster  ·  Space Play")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.text3)
+                .accessibilityHidden(true)
+            Spacer(minLength: 0)
             QuietButton(label: SettingsRows.useLabel(draft.slot), hot: ui.isHot(.saveDraft), primary: true)
+                .clipFocusRing(focus == .saveDraft)
                 .settingsTarget(.saveDraft)
         }
         .frame(height: SettingsMetrics.buttonRowHeight)
+    }
+}
+
+extension View {
+    func clipFocusRing(_ focused: Bool, inset: CGFloat = -3, radius: CGFloat = 8) -> some View {
+        overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: radius)
+                    .strokeBorder(Color.white, lineWidth: 1.5)
+                    .padding(inset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    fileprivate func clipAdjustment(_ model: SettingsModel, control: ClipAdjustment,
+                                    label: String, value: String) -> some View {
+        accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(value)
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: model.adjustClip(control, .increase)
+                case .decrement: model.adjustClip(control, .decrease)
+                @unknown default: break
+                }
+            }
     }
 }

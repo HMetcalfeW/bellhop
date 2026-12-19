@@ -9,7 +9,12 @@ enum BellhopMain {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--snapshot") {
             _ = NSApplication.shared
-            Snapshot.run(dir: i + 1 < args.count ? args[i + 1] : "snapshots")
+            do {
+                try Snapshot.run(dir: i + 1 < args.count ? args[i + 1] : "snapshots")
+            } catch {
+                NSLog("Bellhop: could not render snapshots: \(error)")
+                exit(EXIT_FAILURE)
+            }
             return
         }
         let app = NSApplication.shared

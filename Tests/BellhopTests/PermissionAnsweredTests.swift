@@ -429,4 +429,173 @@ private final class Transitions {
         #expect(row(store, harness)?.phase == .working)
         #expect(transitions.calls.isEmpty)
     }
+
+    // MARK: A Codex worker whose rollout has been read
+
+    /// A Codex home that holds a rollout header for each worker of `codexSessionID`, so the store files
+    /// that worker's events under its own thread and the root sees its request only through the worker.
+    private struct ClassifiedWorkers {
+        static let first = "01a24dd4-aaaa-7e70-9908-b12799ef1a05"
+        static let second = "01a24dd4-bbbb-7e70-9908-b12799ef1a06"
+
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store: SessionStore
+
+        init() throws {
+            _ = TestEnv.support
+            store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }, scheduleRolloutFallback: { _ in })
+            store.clock = { at(1000) }
+            store.codexHome = home
+            try FileManager.default.createDirectory(at: home.appendingPathComponent("sessions"),
+                                                    withIntermediateDirectories: true)
+            for worker in [Self.first, Self.second] { try writeRollout(worker) }
+        }
+
+        func clean() { try? FileManager.default.removeItem(at: home) }
+
+        func thread(_ worker: String) -> String {
+            home.appendingPathComponent("sessions/rollout-\(worker).jsonl").path
+        }
+
+        private func writeRollout(_ worker: String) throws {
+            let header: [String: Any] = ["type": "session_meta", "payload": [
+                "id": worker, "session_id": codexSessionID, "parent_thread_id": codexSessionID]]
+            var bytes = try JSONSerialization.data(withJSONObject: header)
+            bytes.append(UInt8(ascii: "\n"))
+            try bytes.write(to: URL(fileURLWithPath: thread(worker)))
+        }
+
+        func send(_ name: String, _ ts: Double, thread: String, _ fields: [String: Any] = [:]) {
+            var fields = fields
+            fields["transcript_path"] = thread
+            var e = envelope(name, session: codexSessionID, ts: ts, extra: fields)
+            e["agent"] = "codex"
+            store.ingest(e)
+        }
+
+        /// A Bash call that has started and is waiting on a permission, as `thread` sends it.
+        func ask(_ command: String, thread: String, callID: String, from ts: Double) {
+            send("PreToolUse", ts, thread: thread, codexTool(command, id: callID, thread: thread))
+            send("PermissionRequest", ts + 1, thread: thread, codexRequest(command, thread: thread))
+        }
+
+        var row: AgentSession? { store.sessions[codexSessionID] }
+
+        func answer(_ thread: String?, tool: String = "Bash") {
+            store.permissionAnswered(sessionID: codexSessionID, agentID: nil, transcriptPath: thread, tool: tool)
+        }
+    }
+
+    @Test func aClassifiedWorkersAnswerClearsItsRequestAndTheRowAndLeavesTheOtherWorker() throws {
+        let h = try ClassifiedWorkers()
+        defer { h.clean() }
+        let first = h.thread(ClassifiedWorkers.first), second = h.thread(ClassifiedWorkers.second)
+        h.send("UserPromptSubmit", 1, thread: codexMainThread, ["prompt": "go"])
+        h.ask("make first", thread: first, callID: "a1", from: 2)
+        h.ask("make second", thread: second, callID: "b1", from: 4)
+        #expect(h.row?.attention?.detail == "make second")
+        #expect(h.row?.waitingSubagentIDs == [ClassifiedWorkers.first, ClassifiedWorkers.second])
+        #expect(h.row?.phase == .attention)
+
+        h.answer(second)
+        #expect(h.row?.waitingSubagentIDs == [ClassifiedWorkers.first])
+        #expect(h.row?.attention?.detail == "make first")
+        #expect(h.row?.attentionFrom == ClassifiedWorkers.first)
+        #expect(h.row?.phase == .attention)
+
+        h.answer(first)
+        #expect(h.row?.waitingSubagentIDs.isEmpty == true)
+        #expect(h.row?.attention == nil)
+        #expect(h.row?.attentionFrom == nil)
+        #expect(h.row?.phase == .working)
+        #expect(h.row?.subagents.count == 2, "the workers are still running, only their requests are gone")
+    }
+
+    @Test func aClassifiedWorkersAnswerLeavesTheRootsOwnRequest() throws {
+        let h = try ClassifiedWorkers()
+        defer { h.clean() }
+        let first = h.thread(ClassifiedWorkers.first)
+        h.send("UserPromptSubmit", 1, thread: codexMainThread, ["prompt": "go"])
+        h.ask("make main", thread: codexMainThread, callID: "m1", from: 2)
+        h.ask("make first", thread: first, callID: "a1", from: 4)
+        #expect(h.row?.attention?.detail == "make main")
+        #expect(h.row?.waitingSubagentIDs == [ClassifiedWorkers.first])
+
+        h.answer(first)
+        #expect(h.row?.waitingSubagentIDs.isEmpty == true)
+        #expect(h.row?.phase == .attention)
+        #expect(h.row?.attention?.detail == "make main")
+        #expect(h.row?.attentionFrom == nil)
+    }
+
+    @Test func theRootsAnswerLeavesAClassifiedWorkersRequest() throws {
+        let h = try ClassifiedWorkers()
+        defer { h.clean() }
+        let first = h.thread(ClassifiedWorkers.first)
+        h.send("UserPromptSubmit", 1, thread: codexMainThread, ["prompt": "go"])
+        h.ask("make main", thread: codexMainThread, callID: "m1", from: 2)
+        h.ask("make first", thread: first, callID: "a1", from: 4)
+
+        h.answer(codexMainThread)
+        #expect(h.row?.phase == .attention)
+        #expect(h.row?.attention?.detail == "make first")
+        #expect(h.row?.attentionFrom == ClassifiedWorkers.first)
+        #expect(h.row?.waitingSubagentIDs == [ClassifiedWorkers.first])
+    }
+
+    @Test func anAnswerThatIsNotAClassifiedWorkersOwnChangesNothing() throws {
+        let h = try ClassifiedWorkers()
+        defer { h.clean() }
+        let first = h.thread(ClassifiedWorkers.first)
+        h.send("UserPromptSubmit", 1, thread: codexMainThread, ["prompt": "go"])
+        h.ask("make first", thread: first, callID: "a1", from: 2)
+        let before = h.row
+
+        h.answer(first, tool: "Edit")
+        h.answer(first, tool: "bash")
+        h.answer(codexOtherWorker)
+        h.answer(nil)
+        h.store.permissionAnswered(sessionID: "other", agentID: nil, transcriptPath: first, tool: "Bash")
+        #expect(h.row == before)
+        #expect(h.row?.phase == .attention)
+        #expect(h.row?.waitingSubagentIDs == [ClassifiedWorkers.first])
+    }
+
+    @Test func withTwoPendingOnAClassifiedWorkerTheOldestGoesFirst() throws {
+        let h = try ClassifiedWorkers()
+        defer { h.clean() }
+        let first = h.thread(ClassifiedWorkers.first)
+        h.send("UserPromptSubmit", 1, thread: codexMainThread, ["prompt": "go"])
+        h.send("PreToolUse", 2, thread: first, codexTool("make a", id: "a", thread: first))
+        h.send("PreToolUse", 3, thread: first, codexTool("make b", id: "b", thread: first))
+        h.send("PermissionRequest", 4, thread: first, codexRequest("make a", thread: first))
+        h.send("PermissionRequest", 5, thread: first, codexRequest("make b", thread: first))
+        #expect(h.row?.attention?.detail == "make b")
+
+        h.answer(first)
+        #expect(h.row?.phase == .attention)
+        #expect(h.row?.attention?.detail == "make b")
+        #expect(h.row?.waitingSubagentIDs == [ClassifiedWorkers.first])
+
+        h.answer(first)
+        #expect(h.row?.phase == .working)
+        #expect(h.row?.attention == nil)
+        #expect(h.row?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func aClassifiedWorkersAnswerReportsTheChangeOfPhaseOnce() throws {
+        let h = try ClassifiedWorkers()
+        defer { h.clean() }
+        let first = h.thread(ClassifiedWorkers.first)
+        let transitions = Transitions()
+        h.send("UserPromptSubmit", 1, thread: codexMainThread, ["prompt": "go"])
+        h.ask("make first", thread: first, callID: "a1", from: 2)
+        h.store.onTransition = { s, old in transitions.calls.append((old, s.phase)) }
+
+        h.answer(first)
+        h.answer(first)
+        #expect(transitions.calls.count == 1)
+        #expect(transitions.calls.first?.from == .attention)
+        #expect(transitions.calls.first?.to == .working)
+    }
 }

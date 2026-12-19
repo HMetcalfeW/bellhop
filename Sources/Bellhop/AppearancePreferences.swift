@@ -3,10 +3,14 @@ import Foundation
 struct AppearancePreferences: Codable, Equatable, Sendable {
     enum Palette: String, Codable, CaseIterable, Sendable {
         case classic, focus, glacier, iris, ember, jade, pearl, custom
+
+        var title: String { rawValue.capitalized }
     }
 
     enum Finish: String, Codable, CaseIterable, Sendable {
         case silk, mist, rim
+
+        var title: String { rawValue.capitalized }
     }
 
     enum Detail: String, Codable, CaseIterable, Sendable {

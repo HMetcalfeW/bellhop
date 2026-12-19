@@ -57,7 +57,7 @@ import Testing
 
     private final class Preview: SoundPreviewing {
         func preview(_ choice: SoundChoice, as moment: SoundMoment) {}
-        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
         func stopPreview() {}
     }
 
