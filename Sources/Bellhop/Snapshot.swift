@@ -403,6 +403,17 @@ enum Snapshot {
         let settings = SettingsModel.demo(route: .root)
         settings.appearance.preferences = .preview
         writeSettingsShot(settings, hover: nil, to: out.appendingPathComponent("18-appearance-settings.png"))
+
+        let appearance = SettingsModel.demo(route: .appearance)
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-classic.png"))
+        appearance.appearance.preferences = AppearancePreferences(palette: .ember, finish: .rim)
+        appearance.highlight(.appearance(.palette(.glacier)))
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-ember.png"))
+        appearance.clearKeyFocus()
+        appearance.appearance.preferences = .preview
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-glacier.png"))
+        writeSettingsShot(appearance, hover: nil, contrast: true,
+                          to: out.appendingPathComponent("18-appearance-page-contrast.png"))
     }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
@@ -975,7 +986,8 @@ extension Snapshot {
     }
 
     /// One settings page in the island's surface at its own height, over the fake menu bar.
-    @MainActor private static func writeSettingsShot(_ model: SettingsModel, hover: SettingsAction?, to url: URL) {
+    @MainActor private static func writeSettingsShot(_ model: SettingsModel, hover: SettingsAction?, contrast: Bool = false,
+                                                     to url: URL) {
         let ui = IslandUI(appearance: model.appearance)
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
@@ -991,6 +1003,7 @@ extension Snapshot {
         .frame(width: w, height: h)
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
+        .environment(\.bellhopSnapshotContrast, contrast)
         write(view, url)
     }
 }

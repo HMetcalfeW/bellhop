@@ -559,14 +559,14 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 @Suite struct RootRowTests {
     @Test func theRowsPutConnectionsBeforeDefaultsInLayoutOrder() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults", "Smart Titles", "General", "Appearance", "About"])
         #expect(rows.map(\.kind) == RootRowKind.allCases)
         #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "slider.horizontal.3", "textformat",
-                                       "gearshape.fill", "info"])
+                                       "gearshape.fill", "circle.lefthalf.filled", "info"])
     }
 
     @Test func theTilesKeepTheirCategoryColors() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .agents, .smart, .neutral, .neutral])
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .agents, .smart, .neutral, .neutral, .neutral])
     }
 
     @Test func theAgentsTileEqualsNoStateColourAndNoOtherTile() {
@@ -616,6 +616,13 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         let general = try #require(rows.first { $0.kind == .general })
         #expect(general.value == nil)
         #expect(rows.first { $0.kind == .about }?.value == "1.2.3")
+    }
+
+    @Test func appearanceShowsTheSavedPalette() {
+        for palette in AppearancePreferences.Palette.allCases {
+            let row = SystemRows.rootRows(.healthy, palette: palette).first { $0.kind == .appearance }
+            #expect(row?.value == palette.title && row?.dot == nil)
+        }
     }
 
     @Test func onlyTheHooksRowEverHasADotUnlessAgentsWarns() {
