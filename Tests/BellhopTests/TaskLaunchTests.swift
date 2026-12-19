@@ -47,6 +47,93 @@ import Testing
         #expect(ran.first?.args.last?.contains("do script") == true)
     }
 
+    @Test func terminalEnvironmentKeepsAllowlistedKeysAndDropsSecrets() {
+        let parent: [String: String] = [
+            "PATH": "/opt/homebrew/bin:/usr/bin",
+            "HOME": "/Users/example",
+            "USER": "example",
+            "LOGNAME": "example",
+            "TMPDIR": "/var/folders/x/T/",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "en_US.UTF-8",
+            "LC_CTYPE": "UTF-8",
+            "AWS_SECRET_ACCESS_KEY": "secret-aws",
+            "GITHUB_TOKEN": "ghp_secret",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "OPENAI_API_KEY": "sk-openai-secret",
+            "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+            "TMUX": "/tmp/tmux.sock,1,0",
+        ]
+        let filtered = TaskLauncher.terminalEnvironment(from: parent)
+        for key in TaskLauncher.terminalEnvironmentKeys {
+            #expect(filtered[key] == parent[key], "\(key) should pass through")
+        }
+        for secret in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK", "TMUX"] {
+            #expect(filtered[secret] == nil, "\(secret) must not reach osascript")
+        }
+        #expect(TaskLauncher.terminalEnvironment(from: [:]).isEmpty)
+        #expect(TaskLauncher.terminalEnvironment(from: ["PATH": "/usr/bin"]) == ["PATH": "/usr/bin"])
+        #expect(Set(TaskLauncher.terminalEnvironment().keys).isSubset(of: Set(TaskLauncher.terminalEnvironmentKeys)))
+    }
+
+    @Test func openTerminalLiveRunnerStripsUnlistedEnvironmentAndTimesOutHungProcess() async throws {
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-open-terminal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeScript(_ name: String, _ body: String) throws -> String {
+            let url = dir.appendingPathComponent(name)
+            try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url.path
+        }
+
+        let envScript = try makeScript("env.sh", "exec /usr/bin/env")
+        let hungScript = try makeScript("hung.sh", "exec /bin/sleep 600")
+        let parent = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/example",
+            "LANG": "en_US.UTF-8",
+            "AWS_SECRET_ACCESS_KEY": "secret-aws",
+            "GITHUB_TOKEN": "ghp_secret",
+        ]
+        let neverFires = Run.Schedule { _, _ in }
+
+        let envResult: (Int32, String) = await withCheckedContinuation { cont in
+            TaskLauncher.openTerminal(
+                "echo ok", running: true, executable: envScript,
+                run: TaskLauncher.liveRunner(schedule: neverFires, environment: { TaskLauncher.terminalEnvironment(from: parent) })
+            ) { cont.resume(returning: ($0, $1)) }
+        }
+        #expect(envResult.0 == 0)
+        #expect(envResult.1.contains("PATH=/usr/bin:/bin"))
+        #expect(envResult.1.contains("LANG=en_US.UTF-8"))
+        #expect(!envResult.1.contains("AWS_SECRET_ACCESS_KEY"))
+        #expect(!envResult.1.contains("GITHUB_TOKEN"))
+        #expect(!envResult.1.contains("secret-aws"))
+
+        final class Armed: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: (TimeInterval, DispatchWorkItem)?
+            func set(_ seconds: TimeInterval, _ work: DispatchWorkItem) { lock.withLock { value = (seconds, work) } }
+            func get() -> (TimeInterval, DispatchWorkItem)? { lock.withLock { value } }
+        }
+        let armed = Armed()
+        let schedule = Run.Schedule { seconds, work in armed.set(seconds, work) }
+        let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
+        TaskLauncher.openTerminal("echo ok", running: true, executable: hungScript,
+                                  run: TaskLauncher.liveRunner(schedule: schedule)) { code, _ in
+            sink.yield(code)
+            sink.finish()
+        }
+        let (seconds, work) = try #require(armed.get(), "Expected openTerminal liveRunner to arm a deadline.")
+        #expect(seconds == TaskLauncher.openTerminalTimeout)
+        work.perform()
+        var hungCode: Int32?
+        for await value in statuses { hungCode = value; break }
+        #expect(hungCode == SIGTERM)
+    }
+
     @Test func expiredRequestIsConsumedAndSymlinkDirectoryRefused() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
