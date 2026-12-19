@@ -183,7 +183,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   branch protection for the required contexts. Admins have no bypass. Never use `gh pr merge --admin`.
 - **Hosted checks.** Both `Swift and hook tests` and `Static checks` must succeed on the current PR
   revision. Keep both job names. Missing, pending, skipped, neutral, cancelled or failed jobs block
-  the grade. See [MAINTAINERS.md](MAINTAINERS.md) for the owner's cutover and rollback procedure.
+  the grade, except the docs-only skip below. See [MAINTAINERS.md](MAINTAINERS.md) for the owner's cutover and rollback procedure.
 - **Docs-only exception.** When the `Which checks apply` job reports a docs-only change,
   `Swift and hook tests` is skipped by design and GitHub reports the skipped job as a success. That
   skip counts as a pass for the grade and for the merge. `Static checks` must still succeed, and every

@@ -596,6 +596,25 @@ for guarded in .github/CODEOWNERS .github/pull_request_template.md .github/ISSUE
   decide_in "$pr" pull_request
   check "Decide: a PR that changes $guarded gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
 done
+# Each clause of the guard on its own: the base's script is a stub that always prints code=false and
+# the PR changes only the one guarded file, so only the guard can say code=true.
+for guarded in .github/CODEOWNERS scripts/test-ci-changes.sh; do
+  stub="$TMP/decide-stub"
+  rm -rf "$stub"
+  cp -R "$pr" "$stub"
+  git -C "$stub" checkout -q -B main "$base_sha"
+  printf '#!/usr/bin/env bash\necho code=false\n' > "$stub/scripts/ci-changes.sh"
+  git -C "$stub" commit -q -am "stub script"
+  git -C "$stub" checkout -q -B pr
+  mkdir -p "$(dirname "$stub/$guarded")"; echo change >> "$stub/$guarded"
+  git -C "$stub" add -A
+  git -C "$stub" commit -q -m pr
+  git -C "$stub" checkout -q main
+  git -C "$stub" commit -q --allow-empty -m "main moved"
+  git -C "$stub" merge -q --no-ff -m merge pr
+  decide_in "$stub" pull_request
+  check "Decide: a PR that changes only $guarded gives code=true even when the script prints code=false" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+done
 for ev in push schedule; do
   make_merge docs/TODO.md
   decide_in "$pr" "$ev"

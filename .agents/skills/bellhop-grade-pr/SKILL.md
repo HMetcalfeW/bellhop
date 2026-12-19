@@ -48,10 +48,8 @@ copies the item's own HEAD instead, so use it only when that HEAD is `$head`). K
 
 ## 3. Behind main or conflicting
 
-GitHub no longer requires the branch to be up to date, so being behind `main` alone is not a reason
-to merge it in. If `merge-tree` reports conflicts, or main gained a change to a hot file since the
-branch point, merge `origin/main` into the PR branch (merge, never rebase) before grading, so the
-grade is on the head that will merge:
+If `merge-tree` reports conflicts, or main gained a change to a hot file since the
+branch point, merge `origin/main` into the PR branch (merge, never rebase) before grading:
 
 - Hot files: `IslandView.swift`, `IslandController.swift`, `Snapshot.swift`, `SettingsView.swift`,
   `Theme.swift`, `scripts/test.sh`. Check with
@@ -74,7 +72,9 @@ gh run view "$run_id" --json headSha,event,workflowName,attempt,jobs
 Check `headSha` against `$head` and confirm the `pull_request` event for this PR. Require the
 `Swift and hook tests` job in `macOS tests` and the `Static checks` job in `Lint` to each report
 `SUCCESS` (`success` in the Actions run). The job ID in each link must match the job in the run.
-Missing, pending, skipped, neutral, cancelled and failed jobs block the grade. For UI changes,
+Missing, pending, skipped, neutral, cancelled and failed jobs block the grade, except the docs-only
+skip of `Swift and hook tests` above (the `Which checks apply` job reports it and `Static checks`
+still succeeds). For UI changes,
 use the `bellhop-snapshots` skill to render and inspect PNGs from the pinned checkout in step 2.
 Reuse renders from a successful local gate in that checkout when available. For timing-sensitive
 changes, use `--runs 2` when the local gate is required. After cutover, get a second successful
