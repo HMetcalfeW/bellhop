@@ -128,6 +128,11 @@ enum Theme {
     /// A fallback glyph's tile inside a group.
     static let fillTileHex = "636366"
     static let fillTile = Color(hex: fillTileHex)
+    /// The approval card's Deny button: a step above `fillControl` so it reads as a live control
+    /// beside the card's quiet text link, and one step brighter again under Increase Contrast
+    /// (white text on it stays above 4.5:1).
+    static let fillDeny = ContrastFill(normal: Color(hex: fillTileHex), increased: Color(hex: fillDenyIncreasedHex))
+    static let fillDenyIncreasedHex = "727276"
 
     /// The root's category tiles, under a white glyph (System Settings' own pairing).
     static let tileSoundsHex = "FF2D55"   // systemPink
