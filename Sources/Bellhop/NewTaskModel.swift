@@ -69,19 +69,15 @@ struct NewTaskListLayout: Equatable {
     }
 }
 
-/// One agent's place in the launcher's row: a live tile when it has a wire case and the registry
-/// says it can launch, otherwise a dimmed box that names no action.
-struct NewTaskTile: Equatable, Identifiable {
-    let listing: AgentListing
-    /// Nil when the agent has no `TaskHarness` case: nothing can name it as a target.
-    let harness: TaskHarness?
-    var id: AgentID { listing.id }
+/// An agent the launcher cannot start, drawn as one dimmed line under the tiles and named by no action.
+struct NewTaskNote: Equatable, Identifiable {
+    let id: AgentID
+    let agent: String
+    let reason: String
 
-    /// The wire case a click may select; nil for a tile that is drawn dimmed.
-    var selectable: TaskHarness? { listing.isAvailable ? harness : nil }
-
-    /// What VoiceOver reads after the name; nil for a live tile.
-    var accessibilityValue: String? { listing.unavailable.map { "Unavailable. \($0)" } }
+    var text: String { "\(agent) · \(reason)" }
+    /// What VoiceOver reads after the agent's name.
+    var accessibilityValue: String { "Unavailable. \(reason)" }
 }
 
 @Observable
@@ -126,10 +122,22 @@ final class NewTaskModel {
         self.roster = roster
     }
 
-    /// Every roster agent in order, each paired with its wire case by raw value.
-    var tiles: [NewTaskTile] {
+    /// The agents that get a tile: the registry offers launch and the wire has a case, in roster order.
+    var liveHarnesses: [TaskHarness] {
+        Self.listings(in: roster).compactMap { $0.isAvailable ? TaskHarness(rawValue: $0.id.rawValue) : nil }
+    }
+
+    /// The agents that get a note line instead, in roster order.
+    var notes: [NewTaskNote] { Self.notes(in: roster) }
+
+    static func notes(in roster: [AgentDescriptor] = AgentDescriptor.all) -> [NewTaskNote] {
+        listings(in: roster).compactMap { listing in
+            listing.unavailable.map { NewTaskNote(id: listing.id, agent: listing.descriptor.shortName, reason: $0) }
+        }
+    }
+
+    private static func listings(in roster: [AgentDescriptor]) -> [AgentListing] {
         AgentMenu.listings(.launch, in: roster, built: { TaskHarness(rawValue: $0.rawValue) != nil })
-            .map { NewTaskTile(listing: $0, harness: TaskHarness(rawValue: $0.id.rawValue)) }
     }
 
     var launching: Bool { launchAttempt != nil }

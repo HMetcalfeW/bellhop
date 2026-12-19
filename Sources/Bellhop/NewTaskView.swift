@@ -171,13 +171,12 @@ struct NewTaskView: View {
     static let horizontalInset: CGFloat = 20
     static let tileSpacing: CGFloat = 8
     static let tileInset: CGFloat = 8
-    /// Fixed so the live tiles keep the room their usage lines need.
-    static let dimmedTileWidth: CGFloat = 120
     static let usageSpacing: CGFloat = 8
     static let resetMinimumScale: CGFloat = 0.9
     private static let topInset: CGFloat = 6
     private static let tileHeight: CGFloat = 76
     private static let sectionGap: CGFloat = 10
+    static let noteHeight: CGFloat = 20
     private static let folderHeight: CGFloat = 28
     private static let promptGap: CGFloat = 8
     private static let promptHeight: CGFloat = 32
@@ -185,8 +184,14 @@ struct NewTaskView: View {
     private static let launchHeight: CGFloat = 32
     private static let bottomInset: CGFloat = 12
 
-    static let height = topInset + tileHeight + sectionGap + lineHeight + sectionGap + folderHeight
-        + promptGap + promptHeight + launchGap + launchHeight + bottomInset
+    /// The form's height with one note line for each agent the launcher cannot start.
+    static func height(unavailable: Int) -> CGFloat {
+        topInset + tileHeight + CGFloat(unavailable) * noteHeight + sectionGap + lineHeight + sectionGap + folderHeight
+            + promptGap + promptHeight + launchGap + launchHeight + bottomInset
+    }
+
+    /// The height for the shipped agents, which is what the island sizes its panel to.
+    static let height = height(unavailable: NewTaskModel.notes().count)
 
     static func height(chooserOpen: Bool) -> CGFloat { height + (chooserOpen ? regionHeight : 0) }
 
@@ -202,9 +207,10 @@ struct NewTaskView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             HStack(spacing: Self.tileSpacing) {
-                ForEach(model.tiles) { tile($0) }
+                ForEach(model.liveHarnesses, id: \.self) { liveTile($0) }
             }
             .padding(.top, Self.topInset)
+            ForEach(model.notes) { note($0) }
             choiceRow.padding(.top, Self.sectionGap)
             if let layout = model.listLayout {
                 choiceList(layout)
@@ -222,7 +228,7 @@ struct NewTaskView: View {
         }
         .padding(.horizontal, Self.horizontalInset)
         .padding(.bottom, Self.bottomInset)
-        .frame(height: Self.height(chooserOpen: model.openList != nil) + ui.notch.height, alignment: .top)
+        .frame(height: Self.height(unavailable: model.notes.count) + (model.openList != nil ? Self.regionHeight : 0) + ui.notch.height, alignment: .top)
     }
 
     private var header: some View {
@@ -239,34 +245,18 @@ struct NewTaskView: View {
         .frame(height: ui.notch.height)
     }
 
-    @ViewBuilder
-    private func tile(_ tile: NewTaskTile) -> some View {
-        if let harness = tile.selectable {
-            liveTile(harness)
-        } else {
-            dimmedTile(tile)
-        }
-    }
-
-    /// An agent that cannot launch: its name and the registry's reason, drawn flat and named by no target.
-    private func dimmedTile(_ tile: NewTaskTile) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(tile.listing.descriptor.shortName)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
-            if let reason = tile.listing.unavailable {
-                Text(reason).font(.system(size: 10)).lineLimit(3)
-            }
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(Theme.text3)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .padding(Self.tileInset)
-        .frame(width: Self.dimmedTileWidth, height: Self.tileHeight, alignment: .top)
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline) }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(tile.listing.descriptor.shortName)
-        .accessibilityValue(tile.accessibilityValue ?? "")
+    /// An agent that cannot launch: its name and the registry's reason, flat and named by no target.
+    private func note(_ note: NewTaskNote) -> some View {
+        Text(note.text)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.text3)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, Self.tileInset)
+            .frame(maxWidth: .infinity, minHeight: Self.noteHeight, maxHeight: Self.noteHeight, alignment: .leading)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(note.agent)
+            .accessibilityValue(note.accessibilityValue)
     }
 
     private func liveTile(_ harness: TaskHarness) -> some View {
