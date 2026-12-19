@@ -22,7 +22,7 @@ enum SettingsRoute: Equatable {
     case phone
     case phonePairing
     case phoneSubscription
-    case phoneAlerts(PhoneAlertAgent)
+    case phoneAlerts(AgentID)
     case hooks
     case smart
     case smartModel
@@ -128,7 +128,8 @@ enum SettingsAction: Hashable {
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
     /// scrolls with the songs, so `.libraryPlaylists` is a row. `.libraryAction` is a row too: its
     /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
-    /// as a whole, so its switches, questions and Repair buttons are in the list too.
+    /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
+    /// configured Phone page, whose controls `PhoneSettingsAction.inList` names.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
@@ -140,10 +141,11 @@ enum SettingsAction: Hashable {
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
+        case .phone(let action): action.inList
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-             .phone, .smart,
+             .smart,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
@@ -249,7 +251,13 @@ enum SettingsLayout {
     static let usageNote: CGFloat = footerGap + footerLineHeight
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
-    static let phoneConfigured: CGFloat = 488
+    /// The configured Phone page's content height with two agent rows in its "Alert me when" group.
+    private static let phoneConfiguredTwoAgents: CGFloat = 488
+    /// The configured Phone page's content: each agent row beyond the first two adds one row's height.
+    /// The page shows at most `full` of it and scrolls the rest.
+    static func phoneConfigured(agentRows: Int) -> CGFloat {
+        phoneConfiguredTwoAgents + CGFloat(agentRows - 2) * SettingsMetrics.playRowHeight
+    }
     /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
@@ -257,6 +265,7 @@ enum SettingsLayout {
 
     /// The body's height under the notch, before the panel shadow.
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false,
+                       phoneAgentRows: Int = AgentDescriptor.all.count,
                        roster: [AgentDescriptor] = AgentDescriptor.all) -> CGFloat {
         switch route {
         case .root, nil: root
@@ -266,7 +275,7 @@ enum SettingsLayout {
         case .general: general
         case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart
-        case .phone: phoneConfigured ? Self.phoneConfigured : compact
+        case .phone: phoneConfigured ? min(Self.phoneConfigured(agentRows: phoneAgentRows), full) : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .agents: full
         case .clip: SettingsMetrics.clipHeight(showsOverview: true)

@@ -1526,3 +1526,90 @@ private struct SilentTransport: AlertTransport {
         #expect(rig.c.phoneApprovalIsOn(.claude) == false)
     }
 }
+
+// MARK: - The configured Phone page scrolls like the Hooks page
+
+@MainActor @Suite(.serialized) struct SettingsClickGuardPhoneListTests {
+    @MainActor private struct Setup {
+        let rig: SettingsClickGuardTests.Rig
+        var c: IslandController { rig.c }
+        var model: SettingsModel { rig.c.settingsModel! }
+
+        init() throws {
+            _ = TestEnv.support
+            let secrets = PairingSecrets()
+            secrets.data = try StrictJSON.encode(RelayConfig(secret: Data(repeating: 0x42, count: 32)))
+            let service = PhoneNotifications(secrets: secrets, presence: AwayPresence(), clock: StillClock(),
+                                             makeTransport: { _, _ in SilentTransport() })
+            rig = SettingsClickGuardTests.Rig(hosted: true, phoneNotifications: service)
+            rig.c.perform(.settings(.open))
+            rig.c.perform(.settings(.openPage(.phone)))
+        }
+
+        func ready() async throws {
+            try await rig.settle {
+                rig.rect(.phone(.askDisconnect)) != nil && c.ui.listRegion?.height == model.pageHeight
+            }
+        }
+    }
+
+    @Test func aPhoneControlOutsideTheListRegionIsNotHit() async throws {
+        let s = try Setup()
+        try await s.ready()
+        let region = try #require(s.c.ui.listRegion)
+        #expect(region.height == SettingsLayout.full, "the list is the whole clamped page")
+        let pause = try #require(s.rig.rect(.phone(.togglePaused)))
+        let disconnect = try #require(s.rig.rect(.phone(.askDisconnect)))
+        let centre = { (rect: CGRect) in CGPoint(x: rect.midX, y: rect.midY) }
+        #expect(s.c.hit(centre(disconnect)) == .settings(.phone(.askDisconnect)))
+        // The list scrolled so that Disconnect is below its bottom edge.
+        s.c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width,
+                                   height: disconnect.minY - region.minY - 1)
+        #expect(s.c.hit(centre(disconnect)) == nil, "a row scrolled out of view is not a target")
+        #expect(s.c.hit(centre(pause)) == .settings(.phone(.togglePaused)), "a row still in view is")
+        let click = ClickInput(shown: .expanded, target: s.c.hit(centre(disconnect)), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .none)
+    }
+
+    @Test func everyControlTheListDrawsIsARowOfTheList() async throws {
+        let s = try Setup()
+        try await s.ready()
+        let phone = s.c.ui.targets.compactMap { frame -> (PhoneSettingsAction, TargetFrame)? in
+            if case .settings(.phone(let action)) = frame.target { (action, frame) } else { nil }
+        }
+        #expect(phone.count >= 8, "the page's rows registered")
+        for (action, frame) in phone {
+            #expect(action.inList, "\(action) is drawn in the scrolling list")
+            #expect(frame.scrollRegion == .subMode, "\(action) clips to the list's viewport")
+        }
+    }
+
+    @Test func theControlsOfPagesThatDoNotScrollAreNotListRows() {
+        for action: PhoneSettingsAction in [.setup, .restart, .manual, .copyTopic, .confirmPairing, .cancelPairing,
+                                            .reload, .toggleMoment(.claude, .finished)] {
+            #expect(!action.inList, "\(action)")
+        }
+    }
+
+    @Test func aKeyMoveToARowBelowTheFoldRevealsIt() async throws {
+        let s = try Setup()
+        try await s.ready()
+        let rows = s.model.keyRows
+        #expect(rows.last == .phone(.askDisconnect))
+        for _ in rows { s.c.handle(.move(1)) }
+        #expect(s.model.keyFocus == .phone(.askDisconnect))
+        #expect(s.model.phoneReveal == .phone(.askDisconnect), "the list scrolls to the last row")
+    }
+
+    @Test func theDisconnectQuestionIsTheListsRevealSoItScrollsIntoView() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        #expect(s.model.phone.confirmingDisconnect)
+        #expect(s.model.phoneReveal == .phone(.confirmDisconnect))
+        try await s.rig.settle { s.rig.rect(.phone(.confirmDisconnect)) != nil }
+        let confirm = try #require(s.rig.rect(.phone(.confirmDisconnect)))
+        let region = try #require(s.c.ui.listRegion)
+        #expect(region.contains(CGPoint(x: confirm.midX, y: confirm.midY)), "the confirm button is a target in view")
+    }
+}

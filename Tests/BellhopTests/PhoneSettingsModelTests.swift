@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 @MainActor @Suite struct PhoneSettingsModelTests {
     private enum TestFailure: Error { case unavailable }
@@ -82,14 +83,14 @@ import Testing
         private let copies = Log<String>()
 
         init(paired: Bool = false, sends: Bool = true, failLoad: Bool = false, away: Bool = false,
-             secret: Secret = Secret()) throws {
+             secret: Secret = Secret(), roster: [AgentDescriptor] = AgentDescriptor.all) throws {
             self.secret = secret
             let config = RelayConfig(secret: Data(repeating: 5, count: 32))
             if paired { secret.data = try StrictJSON.encode(config) }
             secret.failLoad = failLoad
             let pairing = PhonePairing(clock: Clock(), randomBytes: { Data(repeating: 6, count: 32) },
                                        makeTransport: { _, _ in throw TestFailure.unavailable })
-            phone = PhoneSettingsModel(pairing: pairing, copy: { [copies] topic in
+            phone = PhoneSettingsModel(roster: roster, pairing: pairing, copy: { [copies] topic in
                 copies.values.append(topic)
                 return copies.succeeds
             })
@@ -182,7 +183,7 @@ import Testing
         rig.secret.failSave = false
         rig.act(.confirmPairing)
         #expect(rig.model.route == .phone && rig.phone.rootValue == "On")
-        #expect(rig.model.pageHeight == SettingsLayout.phoneConfigured)
+        #expect(rig.model.pageHeight == SettingsLayout.full)
         #expect(rig.phone.subscription == expected)
         rig.act(.subscription)
         #expect(rig.model.route == .phoneSubscription)
@@ -313,6 +314,135 @@ import Testing
         let off = try #require(rig.phone.preferences)
         #expect(rig.phone.summary(for: .codex, preferences: off) == "Off")
         #expect(rig.phone.summary(for: .claude, preferences: off) == "All alerts")
+    }
+
+    private static func future(phoneAlerts: AgentDescriptor.Support) -> AgentDescriptor {
+        var support = AgentDescriptor.claude.support
+        support[.phoneAlerts] = phoneAlerts
+        return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                               processModel: .ownProcess, approvalTiming: nil, support: support)
+    }
+
+    private static let notOffered = "Not offered for Antigravity yet"
+
+    @Test func everyKnownAgentIsARowAndOnlyAntigravityIsDimmed() throws {
+        let rig = try Rig(paired: true)
+        let rows = rig.phone.alertRows
+        #expect(rows.map(\.id) == [.claude, .codex, .agy])
+        #expect(rows.map(\.unavailable) == [nil, nil, Self.notOffered])
+        #expect(rig.phone.label(.agy) == "Antigravity" && rig.phone.label(AgentID(rawValue: "other")) == "other")
+        let preferences = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: .claude, preferences: preferences) == "All alerts")
+        #expect(rig.phone.summary(for: .codex, preferences: preferences) == "All alerts")
+    }
+
+    @Test func togglingAClaudeMomentStillWritesTheRecord() throws {
+        let rig = try Rig(paired: true)
+        let before = try #require(rig.secret.data)
+        rig.act(.moments(.claude))
+        rig.act(.toggleMoment(.claude, .finished))
+        #expect(rig.secret.data != before)
+        #expect(rig.phone.preferences?.alertEnabled(bucket: "claude", moment: .finished) == false)
+    }
+
+    @Test func aDimmedAgentIsNeitherAKeyNorARouteNorAWrite() throws {
+        let rig = try Rig(paired: true)
+        #expect(!rig.phone.keyActions(for: .phone).contains(.moments(.agy)))
+        #expect(rig.phone.keyActions(for: .phone).contains(.moments(.claude)))
+        #expect(!rig.model.keyRows.contains(.phone(.moments(.agy))))
+        rig.act(.moments(.agy))
+        #expect(rig.model.route == .phone)
+        #expect(rig.phone.keyActions(for: .phoneAlerts(.agy)).isEmpty)
+
+        let stored = try #require(rig.secret.data)
+        let saves = rig.secret.saveCount
+        rig.act(.toggleMoment(.agy, .finished))
+        rig.phone.updatePreference(.toggleMoment(.agy, .attention))
+        #expect(rig.secret.data == stored, "the stored record is byte-identical")
+        #expect(rig.secret.saveCount == saves)
+        #expect(rig.phone.notice == nil)
+    }
+
+    @Test func aNewAgentThatDeclaresPhoneAlertsIsALiveRowThatStartsOff() throws {
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all + [Self.future(phoneAlerts: .native)])
+        let future = AgentID(rawValue: "future")
+        let row = try #require(rig.phone.alertRows.first { $0.id == future })
+        #expect(row.isAvailable)
+        #expect(rig.phone.label(future) == "Future")
+        let preferences = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: future, preferences: preferences) == "Off")
+        #expect(rig.phone.summary(for: .claude, preferences: preferences) == "All alerts")
+        #expect(rig.model.keyRows.contains(.phone(.moments(future))))
+        rig.act(.moments(future))
+        #expect(rig.model.route == .phoneAlerts(future))
+        #expect(rig.model.pageHeight == SettingsLayout.compact)
+    }
+
+    @Test func aNewAgentWithoutPhoneAlertsIsDimmedWithItsReason() throws {
+        let reason = "not offered for Future yet"
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all + [Self.future(phoneAlerts: .unsupported(reason))])
+        let future = AgentID(rawValue: "future")
+        let row = try #require(rig.phone.alertRows.first { $0.id == future })
+        #expect(row.unavailable == "Not offered for Future yet")
+        #expect(!rig.model.keyRows.contains(.phone(.moments(future))))
+        let stored = try #require(rig.secret.data)
+        rig.act(.toggleMoment(future, .finished))
+        #expect(rig.secret.data == stored)
+    }
+
+    @Test func thePagePutsOneTargetOnEachLiveAgentRowAndNoneOnTheDimmedOne() async throws {
+        final class Probe { var targets: [TargetFrame] = [] }
+        let rig = try Rig(paired: true)
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        ui.mode = .expanded
+        let probe = Probe()
+        let size = CGSize(width: Metrics.expandedWidth, height: 700)
+        let view = PhoneSettingsPage(model: rig.model, ui: ui)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .coordinateSpace(name: IslandSpace.name)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.colorScheme, .dark)
+            .onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 }
+        let host = NSHostingView(rootView: view)
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        // The last button on the page registers last, so its target means the rows above it have.
+        try await mainActorWait { probe.targets.contains { $0.target == .settings(.phone(.askDisconnect)) } }
+        withExtendedLifetime((window, host)) {}
+
+        func count(_ action: PhoneSettingsAction) -> Int { probe.targets.filter { $0.target == .settings(.phone(action)) }.count }
+        #expect(count(.moments(.claude)) == 1)
+        #expect(count(.moments(.codex)) == 1)
+        #expect(count(.moments(.agy)) == 0)
+        let agentTargets = probe.targets.filter {
+            switch $0.target {
+            case .settings(.phone(.moments)), .settings(.phone(.toggleMoment)): true
+            default: false
+            }
+        }
+        #expect(agentTargets.count == 2, "no target names the dimmed agent in any form")
+    }
+
+    @Test func theConfiguredPageIsTallerThanThePanelSoItsHeightIsClampedAndItScrolls() throws {
+        let content = SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count)
+        #expect(content == 528, "488 for two agents and one more row of 40")
+        #expect(content > SettingsLayout.full)
+        #expect(SettingsLayout.height(for: .phone, phoneConfigured: true) == SettingsLayout.full)
+        #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 2) == SettingsLayout.full)
+        #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 1) < SettingsLayout.full,
+                "a short roster still gets a shorter page")
+        #expect(SettingsLayout.height(for: .phone) == SettingsLayout.compact)
+        let rig = try Rig(paired: true)
+        #expect(rig.model.pageHeight == SettingsLayout.full)
+    }
+
+    @Test func eachAgentRowAddsOneRowOfHeight() {
+        #expect(SettingsLayout.phoneConfigured(agentRows: 3) - SettingsLayout.phoneConfigured(agentRows: 2)
+                == SettingsMetrics.playRowHeight)
+        #expect(SettingsLayout.phoneConfigured(agentRows: 2) == SettingsLayout.full)
     }
 
     @Test func withoutPairingThePageOnlyOffersSetup() throws {
@@ -514,14 +644,13 @@ import Testing
     }
 
     @Test func configuredPhonePageFitsWithinPhoneConfiguredHeightAcrossStatusAndDisconnectStates() throws {
-        #expect(SettingsLayout.phoneConfigured <= SettingsLayout.full)
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
 
         func fittingHeight(_ model: SettingsModel) -> CGFloat {
             let host = NSHostingView(
-                rootView: PhoneSettingsPage(model: model, ui: ui)
+                rootView: PhoneSettingsPage(model: model, ui: ui).configuredContent
                     .frame(width: Metrics.expandedWidth)
                     .environment(\.bellhopSnapshot, true)
             )
@@ -531,29 +660,29 @@ import Testing
         for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .equalCounts, .disconnect, .testError] {
             let model = demo.makeModel()
             let height = fittingHeight(model)
-            #expect(height + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured,
-                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(SettingsLayout.phoneConfigured)")
+            #expect(height + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count),
+                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))")
         }
 
         let rig = try Rig(paired: true)
         rig.phone.testResult = .sent
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
 
         rig.act(.askDisconnect)
         #expect(rig.phone.confirmingDisconnect && rig.phone.deliveryStatus != nil)
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
         rig.act(.cancelDisconnect)
 
         rig.secret.failSave = true
         rig.act(.togglePaused)
         #expect(rig.phone.pendingStop == .pause)
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
 
         rig.secret.failDelete = true
         rig.act(.askDisconnect)
         rig.act(.confirmDisconnect)
         #expect(rig.phone.confirmingDisconnect && rig.phone.pendingStop == .disconnect && rig.phone.deliveryStatus != nil)
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
 
         // Verify zero colour decoration on the configured, externalOn, and equalCounts Phone Settings pages.
         for demo in [PhoneSettingsDemoState.configured, .externalOn, .equalCounts] {

@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import SwiftUI
 
 struct PhoneSettingsPage: View {
@@ -6,21 +7,39 @@ struct PhoneSettingsPage: View {
     let ui: IslandUI
 
     var body: some View {
-        MenuPage {
-            switch model.phone.state {
-            case .unpaired:
-                command("Set up phone alerts", action: .setup, chevron: true)
-                SettingsGroupFooter(text: "Get a notification when Claude or Codex needs you, finishes, or hits an error.")
-            case .unavailable:
-                unavailable
-            case .paired(let preferences):
+        if case .paired = model.phone.state {
+            // The paired page is taller than the panel once every agent has a row, so it scrolls.
+            SettingsScrollList(keyRows: { model.keyRows }, reveal: model.phoneReveal, snapshotAtEnd: model.listAtEnd) {
+                configuredContent
+            }
+        } else {
+            MenuPage {
+                switch model.phone.state {
+                case .unpaired:
+                    command("Set up phone alerts", action: .setup, chevron: true)
+                    SettingsGroupFooter(text: "Get a notification when Claude or Codex needs you, finishes, or hits an error.")
+                case .unavailable:
+                    unavailable
+                case .paired:
+                    EmptyView()
+                }
+            }
+        }
+    }
+
+    /// The paired page's rows, under the page's top inset and between its side margins.
+    var configuredContent: some View {
+        VStack(spacing: 0) {
+            if let preferences = model.phone.preferences {
                 delivery(preferences)
                 moments(preferences)
                 externalSignals
                 device(preferences)
-                if let status = model.phone.deliveryStatus { PhoneStatusLine(status: status) }
             }
+            if let status = model.phone.deliveryStatus { PhoneStatusLine(status: status) }
         }
+        .padding(.top, SettingsMetrics.pageInset)
+        .padding(.horizontal, SettingsGrid.inset)
     }
 
     private var browsing: Bool { !model.phone.confirmingDisconnect }
@@ -89,12 +108,30 @@ struct PhoneSettingsPage: View {
     private func moments(_ preferences: PhoneNotifications.Preferences) -> some View {
         VStack(spacing: 0) {
             SettingsGroupHeader(title: "Alert me when").accessibilityAddTraits(.isHeader)
-            ForEach(Array(PhoneAlertAgent.allCases.enumerated()), id: \.element) { index, agent in
-                command(agent.label, action: .moments(agent), place: RowPlace(index, of: PhoneAlertAgent.allCases.count),
-                        value: model.phone.summary(for: agent, preferences: preferences), chevron: true,
-                        enabled: browsing)
+            let rows = model.phone.alertRows
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, listing in
+                let place = RowPlace(index, of: rows.count)
+                let title = model.phone.label(listing.id)
+                if let reason = listing.unavailable {
+                    dimmed(title, reason: reason, place: place)
+                } else {
+                    command(title, action: .moments(listing.id), place: place,
+                            value: model.phone.summary(for: listing.id, preferences: preferences), chevron: true,
+                            enabled: browsing)
+                }
             }
         }
+    }
+
+    private func dimmed(_ title: String, reason: String, place: RowPlace) -> some View {
+        SettingsRow(height: SettingsMetrics.playRowHeight, place: place) {
+            Text(title).font(.system(size: 13)).foregroundStyle(Theme.text3)
+            Spacer(minLength: 8)
+            Text(reason).font(.system(size: 13)).foregroundStyle(Theme.text3).lineLimit(1).truncationMode(.tail)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(SettingsUnavailable.spoken(reason))
     }
 
     private var externalSignals: some View {
@@ -167,14 +204,14 @@ struct PhoneSettingsPage: View {
 struct PhoneAlertMomentsPage: View {
     let model: SettingsModel
     let ui: IslandUI
-    let agent: PhoneAlertAgent
+    let agent: AgentID
 
     var body: some View {
         MenuPage {
             if let preferences = model.phone.preferences {
                 VStack(spacing: 0) {
                     ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
-                        PhoneSwitchRow(title: moment.label, accessibilityTitle: "\(agent.label), \(moment.label)",
+                        PhoneSwitchRow(title: moment.label, accessibilityTitle: "\(model.phone.label(agent)), \(moment.label)",
                                        on: preferences.alertEnabled(bucket: agent.rawValue, moment: moment),
                                        action: .toggleMoment(agent, moment), ui: ui,
                                        place: RowPlace(index, of: SoundMoment.allCases.count), moment: moment)

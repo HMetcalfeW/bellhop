@@ -332,7 +332,8 @@ final class SettingsModel {
                 approvalRows: SystemRows.approvalListings(systemState).count)
             return min(content, SettingsLayout.full)
         }
-        return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
+        return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil,
+                              phoneAgentRows: phone.alertRows.count)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
             + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .general ? usageGroupExtraHeight : 0)
@@ -1088,7 +1089,9 @@ extension SettingsModel {
                 if installation == .verified { sendPairingTest() }
             }
         case .cancelPairing: go(.phone)
-        case .moments(let agent): go(.phoneAlerts(agent))
+        case .moments(let agent):
+            guard phone.alertRows.contains(where: { $0.id == agent && $0.isAvailable }) else { return }
+            go(.phoneAlerts(agent))
         case .askDisconnect:
             phone.confirmingDisconnect = true
             clearKeyFocus()
@@ -1360,6 +1363,12 @@ extension SettingsModel {
         if let agent = confirmingHookOff { return .confirmHookOff(agent) }
         if let agent = confirmingApprovalOn { return .confirmApprovalOn(agent) }
         return reveal
+    }
+
+    /// What the Phone list scrolls into view: the open disconnect question's confirm button, so a question
+    /// that opens below the fold shows, and otherwise the row a key moved to.
+    var phoneReveal: SettingsAction? {
+        phone.confirmingDisconnect ? .phone(.confirmDisconnect) : reveal
     }
 
     /// The pointer moved: the keyboard highlight is gone.

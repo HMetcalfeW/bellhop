@@ -344,7 +344,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
     }
 
     @Test func nothingAboutAntigravityTurnsOnAlertsLaunchResumeOrApprovals() {
-        #expect(PhoneAlertAgent.allCases.map(\.rawValue) == ["claude", "codex"])
+        #expect(PhoneSettingsModel().alertRows.filter(\.isAvailable).map(\.id.rawValue) == ["claude", "codex"])
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(AgentHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(DecisionWire.timing(for: .agy) == nil)

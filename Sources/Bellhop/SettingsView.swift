@@ -94,7 +94,7 @@ extension SettingsModel {
         case .phone: return "Phone"
         case .phonePairing: return "Set up phone"
         case .phoneSubscription: return "Subscription"
-        case .phoneAlerts(let agent): return agent.label
+        case .phoneAlerts(let agent): return phone.label(agent)
         case .hooks: return "Connections"
         case .smart: return SmartCopy.pageTitle
         case .smartModel: return SmartCopy.modelPageTitle
