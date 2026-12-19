@@ -397,11 +397,7 @@ struct SettingsScrollList<Row: Hashable, Content: View>: View {
         list
             .frame(maxHeight: .infinity, alignment: .top)
             .clipped()
-            .background(
-                GeometryReader { g in
-                    Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
-                }
-            )
+            .scrollRegionViewport(.subMode)
     }
 
     @ViewBuilder
