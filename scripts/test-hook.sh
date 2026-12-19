@@ -19,8 +19,25 @@ SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
 LISTENER_PID=""
-cleanup() { [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null; chmod -R u+rwX "${T:?}" 2>/dev/null || true; rm -rf "${T:?}"; }
+EXT_PID=""
+# shellcheck disable=SC2329  # runs from the EXIT trap
+cleanup() {
+  local status=$?
+  if [ -n "$LISTENER_PID" ]; then
+    kill "$LISTENER_PID" 2>/dev/null || true
+    wait "$LISTENER_PID" 2>/dev/null || true
+  fi
+  if [ -n "$EXT_PID" ]; then
+    kill "$EXT_PID" 2>/dev/null || true
+    wait "$EXT_PID" 2>/dev/null || true
+  fi
+  chmod -R u+rwX "${T:?}" 2>/dev/null || true
+  rm -rf "${T:?}"
+  exit "$status"
+}
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pass=0; fail=0; skip=0
 ok()   { pass=$((pass+1)); echo "  ok   $1"; }
@@ -279,7 +296,63 @@ check "codex argv: tool_input string clipped to 1500 + ellipsis" test "$(q 4 "d[
 check "codex argv: tool_input list capped at 20" test "$(q 4 "len(d['event']['tool_input']['list'])")" = "20"
 check "codex argv: prompt clipped to 4000 + ellipsis" test "$(q 4 "d['event']['prompt'].endswith('…'), len(d['event']['prompt']) - 1")" = "True 4000"
 check "codex argv: spool holds the trimmed event" test "$(python3 -I -c "import json;d=json.load(open('$SPOOL/cx-2.json'));c=d['event']['tool_input']['command'];print('tool_response' in d['event'], c.endswith('…'), len(c) - 1)")" = "False True 1500"
+"$HOOK" codex <<<'{"session_id":"cx-root","hook_event_name":"Stop"}' >/dev/null
+"$HOOK" codex <<<'{"session_id":"cx-root","agent_id":"cx-child","hook_event_name":"SubagentStart"}' >/dev/null
+cp "$SPOOL/cx-child.json" "$T/cx-child-start.json"
+"$HOOK" codex <<<'{"session_id":"cx-root","agent_id":"cx-child","hook_event_name":"PostToolUse","tool_name":"Read"}' >/dev/null
+check "codex child spool carries the start time through a later tool event" python3 -I -c "
+import json
+start = json.load(open('$T/cx-child-start.json'))
+tool = json.load(open('$SPOOL/cx-child.json'))
+assert tool['event']['hook_event_name'] == 'PostToolUse'
+assert tool['codex_worker_run']['started_at'] == start['ts']
+"
+"$HOOK" codex <<<'{"session_id":"cx-root","agent_id":"cx-child","hook_event_name":"SubagentStop"}' >/dev/null
+check "codex child events preserve the root spool and save child completion" python3 -I -c "
+import json
+root = json.load(open('$SPOOL/cx-root.json'))['event']
+child = json.load(open('$SPOOL/cx-child.json'))['event']
+assert root['hook_event_name'] == 'Stop'
+assert child['session_id'] == 'cx-root' and child['hook_event_name'] == 'SubagentStop'
+"
+WORKER_ID=12121212-3434-5656-7878-909090909090
+WORKER_CODEX="$T/worker-codex"
+WORKER_ROLLOUT="$WORKER_CODEX/sessions/rollout-$WORKER_ID.jsonl"
+mkdir -p "$WORKER_CODEX/sessions"
+printf '%s\n' "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$WORKER_ID\",\"session_id\":\"cx-root\",\"parent_thread_id\":\"cx-root\",\"source\":\"cli\"}}" > "$WORKER_ROLLOUT"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"PostToolUse\"}" >/dev/null
+check "untagged worker spool uses the verified rollout thread ID" python3 -I -c "
+import json
+root = json.load(open('$SPOOL/cx-root.json'))['event']
+child = json.load(open('$SPOOL/$WORKER_ID.json'))['event']
+assert root['hook_event_name'] == 'Stop'
+assert child['session_id'] == 'cx-root' and child['hook_event_name'] == 'PostToolUse'
+"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"SessionEnd\"}" >/dev/null
+check "untagged worker SessionEnd clears only its own verified spool" test -f "$SPOOL/cx-root.json" -a ! -e "$SPOOL/$WORKER_ID.json"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"other-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"PostToolUse\"}" >/dev/null
+check "a rollout for a different host preserves ordinary spooling" test -f "$SPOOL/other-root.json" -a ! -e "$SPOOL/$WORKER_ID.json"
+printf '%s\n' "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$WORKER_ID\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"cx-root\"}}}}}" > "$WORKER_ROLLOUT"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"PreToolUse\"}" >/dev/null
+check "legacy shared worker spool uses the verified direct parent" python3 -I -c "
+import json
+root = json.load(open('$SPOOL/cx-root.json'))['event']
+child = json.load(open('$SPOOL/$WORKER_ID.json'))['event']
+assert root['hook_event_name'] == 'Stop' and child['hook_event_name'] == 'PreToolUse'
+"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"SessionEnd\"}" >/dev/null
+check "legacy shared worker SessionEnd retains the host spool" test -f "$SPOOL/cx-root.json" -a ! -e "$SPOOL/$WORKER_ID.json"
 stop_listener
+"$HOOK" codex <<<'{"session_id":"cx-cutoff","hook_event_name":"UserPromptSubmit","prompt":"reply"}' >/dev/null
+"$HOOK" codex <<<'{"session_id":"cx-cutoff","hook_event_name":"PostToolUse","tool_name":"Write"}' >/dev/null
+check "codex root spool retains a request cutoff after a later tool event" python3 -I -c "
+import json
+record = json.load(open('$SPOOL/cx-cutoff.json'))
+assert record['event']['hook_event_name'] == 'PostToolUse'
+assert 0 < record['codex_request_cutoff'] < record['ts']
+"
+"$HOOK" codex <<<'{"session_id":"cx-cutoff","hook_event_name":"SessionEnd"}' >/dev/null
+check "codex root SessionEnd removes the spool and request cutoff" test ! -e "$SPOOL/cx-cutoff.json"
 for case in "invalid JSON" "empty stdin" "JSON array"; do
   case "$case" in
     "invalid JSON") input='this is {not json' ;;
@@ -4360,6 +4433,234 @@ if [ "$PTY_RC" -eq 0 ]; then
     test "$(q 2 "(d['pid'], d['tty'], d['pid_overridden'])")" = "($DETACHED_PID, '', True)"
 fi
 stop_listener
+
+echo "== notify: external signals over external.sock"
+check "help lists notify and documents doorman reservation" bash -c "'$HOOK' help | grep -q 'bellhop-hook notify' && '$HOOK' help | grep -q 'doorman'"
+
+notify_help="$("$HOOK" notify --help 2>"$T/notify.err")"; rc=$?
+check "notify --help: exits 0 with empty stderr" test $rc -eq 0 -a ! -s "$T/notify.err"
+check "notify --help: documents level-triggered snapshot, --clear, and reserved doorman" python3 -I -c "
+import sys
+t = sys.argv[1]
+assert 'doorman' in t and 'reserved' in t, t
+assert 'level-triggered' in t and '1 notice' in t, t
+assert '--clear' in t and 'notices: []' in t and '124' in t, t" "$notify_help"
+
+notify_h="$("$HOOK" notify -h 2>"$T/notify.err")"; rc=$?
+check "notify -h: matches --help and exits 0" test $rc -eq 0 -a ! -s "$T/notify.err" -a "$notify_h" = "$notify_help"
+
+EXT_SOCK="$SUPPORT/external.sock"
+EXT_OUT="$T/ext.jsonl"
+EXT_CONN="$T/ext.conn"
+EXT_MODE="$T/ext.mode"
+cat > "$T/extserver.py" <<'PY'
+import json, os, socket, sys, threading
+sock_path, out_path, conn_path, mode_path = sys.argv[1:5]
+os.makedirs(os.path.dirname(sock_path), exist_ok=True)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(16)
+lock = threading.Lock()
+open(out_path + ".ready", "w").close()
+
+def send_reply(c, payload):
+    try:
+        c.sendall(payload)
+    except OSError:
+        pass
+
+def handle(c):
+    with lock:
+        with open(conn_path, "a") as f:
+            f.write("c\n")
+            f.flush()
+    data = b""
+    while True:
+        chunk = c.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    raw = data.decode("utf-8", "replace")
+    with lock:
+        with open(mode_path) as mf:
+            mode = mf.read().strip()
+        with open(out_path, "a") as f:
+            f.write(json.dumps({"raw": raw}) + "\n")
+            f.flush()
+    if mode == "ok":
+        try:
+            accepted = len(json.loads(raw).get("notices", []))
+        except Exception:
+            accepted = 0
+        send_reply(c, ('{"ok":true,"accepted":%d}\n' % accepted).encode("utf-8"))
+        c.close()
+    elif mode == "ok_bare":
+        send_reply(c, b'{"ok":true}\n')
+        c.close()
+    elif mode == "reject_disabled":
+        send_reply(c, b'{"ok":false,"error":"disabled"}\n')
+        c.close()
+    elif mode == "malformed":
+        send_reply(c, b'not-json\n')
+        c.close()
+    elif mode == "trailing":
+        send_reply(c, b'{"ok":true,"accepted":1}\nextra')
+        c.close()
+    elif mode == "oversize":
+        send_reply(c, b'{"ok":true}' + b' ' * 300 + b'\n')
+        c.close()
+    elif mode == "close":
+        c.close()
+    elif mode == "stall":
+        threading.Event().wait()
+    elif mode == "stall_after_ack":
+        send_reply(c, b'{"ok":true,"accepted":1}\n')
+        threading.Event().wait()
+    else:
+        c.close()
+
+while True:
+    conn, _ = s.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+PY
+
+start_ext_server() {
+  rm -f "$EXT_OUT" "$EXT_OUT.ready" "$EXT_CONN" "$EXT_SOCK"
+  : > "$EXT_OUT"; : > "$EXT_CONN"; echo ok > "$EXT_MODE"
+  python3 -I "$T/extserver.py" "$EXT_SOCK" "$EXT_OUT" "$EXT_CONN" "$EXT_MODE" &
+  EXT_PID=$!
+  until [ -e "$EXT_OUT.ready" ]; do
+    kill -0 "$EXT_PID" 2>/dev/null || { echo "external fake server failed to start"; exit 2; }
+    sleep 0.05
+  done
+}
+stop_ext_server() {
+  if [ -n "$EXT_PID" ]; then
+    kill "$EXT_PID" 2>/dev/null
+    wait "$EXT_PID" 2>/dev/null
+    EXT_PID=""
+  fi
+  rm -f "$EXT_SOCK"
+}
+ext_conns() { wc -l < "$EXT_CONN" | tr -d ' '; }
+wait_ext_lines() {
+  until [ "$(line_count "$EXT_OUT")" -ge "$1" ]; do
+    kill -0 "$EXT_PID" 2>/dev/null || return 1
+    sleep 0.05
+  done
+}
+ext_raw() { python3 -I -c "import json,sys;print(json.loads(open(sys.argv[1]).read().splitlines()[int(sys.argv[2])-1])['raw'])" "$EXT_OUT" "$1"; }
+
+start_ext_server
+
+# Happy path: minimal notice with defaults.
+now_before="$(python3 -I -c 'import time; print(int(time.time()))')"
+nout="$("$HOOK" notify --source my_script --id "job:1" --kind ci_failed --title "Build failed" 2>"$T/notify.err")"; rc=$?
+now_after="$(python3 -I -c 'import time; print(int(time.time()))')"
+check "notify happy path: exits 0 with empty stdout and stderr" test $rc -eq 0 -a -z "$nout" -a ! -s "$T/notify.err"
+raw1="$(ext_raw 1)"
+check "notify happy path: valid EOF-delimited bellhop.external.v1 snapshot with default event_id, urgency, and ttl" python3 -I -c "
+import json, re, sys
+raw, before, after = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+assert '\\\\/' not in raw, raw
+d = json.loads(raw)
+assert sorted(d) == ['kind', 'notices', 'schema', 'source'], d
+assert d['schema'] == 'bellhop.external.v1' and d['kind'] == 'snapshot' and d['source'] == 'my_script', d
+assert len(d['notices']) == 1, d
+n = d['notices'][0]
+assert n['id'] == 'job:1' and n['kind'] == 'ci_failed' and n['urgency'] == 'error', n
+assert n['title'] == 'Build failed', n
+assert re.match(r'^cli:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', n['event_id']), n
+assert before + 3600 - 2 <= n['expires_at_unix'] <= after + 3600 + 2, (before, after, n)
+for absent in ('detail', 'worktree', 'url', 'reconcile'):
+    assert absent not in n, n" "$raw1" "$now_before" "$now_after"
+
+# Happy path: all optional flags and --flag=value form.
+nout="$("$HOOK" notify --source=ci_bot --id "gh:repo:1:pr:42" --kind info --urgency attention --title "PR #42" --detail "All green" --event-id "evt:42" --ttl 120 --worktree "/tmp/wt" --url "https://github.com/owner/repo/pull/42" --reconcile --timeout 5 2>"$T/notify.err")"; rc=$?
+check "notify full flags: exits 0 with empty stdout and stderr" test $rc -eq 0 -a -z "$nout" -a ! -s "$T/notify.err"
+raw2="$(ext_raw 2)"
+check "notify full flags: all fields encoded without escaped slashes" python3 -I -c "
+import json, sys
+raw = sys.argv[1]
+assert '\\\\/' not in raw, raw
+d = json.loads(raw)
+n = d['notices'][0]
+assert d['source'] == 'ci_bot' and n['id'] == 'gh:repo:1:pr:42' and n['event_id'] == 'evt:42', d
+assert n['kind'] == 'info' and n['urgency'] == 'attention' and n['title'] == 'PR #42', n
+assert n['detail'] == 'All green' and n['worktree'] == '/tmp/wt', n
+assert n['url'] == 'https://github.com/owner/repo/pull/42' and n['reconcile'] is True, n" "$raw2"
+
+# --clear sends notices: [].
+nout="$("$HOOK" notify --source my_script --clear 2>"$T/notify.err")"; rc=$?
+check "notify --clear: exits 0 with empty stdout and stderr" test $rc -eq 0 -a -z "$nout" -a ! -s "$T/notify.err"
+raw3="$(ext_raw 3)"
+check "notify --clear: sends empty notices snapshot" python3 -I -c "
+import json, sys
+d = json.loads(sys.argv[1])
+assert d == {'schema': 'bellhop.external.v1', 'kind': 'snapshot', 'source': 'my_script', 'notices': []}, d" "$raw3"
+
+# Server rejection (ok: false).
+echo reject_disabled > "$EXT_MODE"
+nout="$("$HOOK" notify --source my_script --clear 2>"$T/notify.err")"; rc=$?
+check "notify server rejection (disabled): exits 1 with error on stderr" bash -c "[ $rc -eq 1 ] && [ -z \"\$1\" ] && grep -q 'disabled' '$T/notify.err'" _ "$nout"
+
+# Bare ping / malformed / trailing / oversize / closed ACK replies.
+for mode in ok_bare malformed trailing oversize close; do
+  echo "$mode" > "$EXT_MODE"
+  nout="$("$HOOK" notify --source my_script --clear 2>"$T/notify.err")"; rc=$?
+  check "notify bad ACK ($mode): exits 1 with stderr message" test $rc -eq 1 -a -z "$nout" -a -s "$T/notify.err"
+done
+
+# Bad flags fail with exit 1 without connecting to external.sock.
+echo ok > "$EXT_MODE"
+before_conns="$(ext_conns)"
+for badcase in \
+  "timeout-zero|--source my_script --clear --timeout 0" \
+  "timeout-31|--source my_script --clear --timeout 31" \
+  "ttl-59|--source my_script --id x --kind info --title hi --ttl 59" \
+  "ttl-86401|--source my_script --id x --kind info --title hi --ttl 86401" \
+  "reserved-doorman|--source doorman --clear" \
+  "clear-with-id|--source my_script --clear --id x" \
+  "illegal-pair|--source my_script --id x --kind ci_failed --urgency done --title hi"; do
+  label="${badcase%%|*}"
+  # shellcheck disable=SC2086
+  nout="$("$HOOK" notify ${badcase#*|} 2>"$T/notify.err")"; rc=$?
+  check "notify bad flags ($label): exits 1 with stderr message" test $rc -eq 1 -a -z "$nout" -a -s "$T/notify.err"
+done
+after_conns="$(ext_conns)"
+check "notify bad flags: never opened a socket connection" test "$before_conns" = "$after_conns"
+
+# Stalled peer triggers SIGALRM timeout and exits 124.
+wait_ext_lines "$after_conns" || bad "notify external server died before stall checks"
+lines_before="$(line_count "$EXT_OUT")"
+echo stall > "$EXT_MODE"
+nout="$("$HOOK" notify --source my_script --clear --timeout 1 2>"$T/notify.err")"; rc=$?
+check "notify stalled peer (--timeout 1): exits 124" test $rc -eq 124 -a -z "$nout"
+wait_ext_lines "$((lines_before + 1))" || bad "notify stalled peer: server died before recording frame"
+check "notify stalled peer: server received EOF-delimited frame before stalling" test "$(line_count "$EXT_OUT")" -gt "$lines_before"
+
+echo stall_after_ack > "$EXT_MODE"
+nout="$("$HOOK" notify --source my_script --clear --timeout 1 2>"$T/notify.err")"; rc=$?
+check "notify stalled peer after ACK without EOF (--timeout 1): exits 124" test $rc -eq 124 -a -z "$nout"
+wait_ext_lines "$((lines_before + 2))" || bad "notify stalled peer after ACK: server died before recording frame"
+
+# Inherited blocked SIGALRM mask is unblocked before alarm() so stalled peers still exit 124.
+echo stall > "$EXT_MODE"
+python3 -I -c '
+import signal, subprocess, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+sys.exit(subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode)
+' "$HOOK" notify --source my_script --clear --timeout 1; rc=$?
+check "notify stalled peer with inherited blocked SIGALRM: still exits 124" test $rc -eq 124
+wait_ext_lines "$((lines_before + 3))" || bad "notify blocked-SIGALRM check: server died before recording frame"
+
+stop_ext_server
+
+# Missing external.sock exits 1 cleanly, and closed stderr exits 1 without Objective-C exception crash.
+nout="$("$HOOK" notify --source my_script --clear 2>"$T/notify.err")"; rc=$?
+check "notify missing socket: exits 1 with stderr message" test $rc -eq 1 -a -z "$nout" -a -s "$T/notify.err"
+nout="$("$HOOK" notify --source doorman --clear 2>&-)"; rc=$?
+check "notify error with closed stderr: exits 1 cleanly without crashing" test $rc -eq 1 -a -z "$nout"
 
 echo
 echo "$pass passed, $fail failed, $skip skipped"

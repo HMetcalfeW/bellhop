@@ -27,7 +27,8 @@ cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
 case "$1" in
-  test) printf '%b' "$FAKE_SWIFT_OUTPUT"; [ -n "${FAKE_SWIFT_NO_NEWLINE:-}" ] || echo
+  test) printf '%s\n' "$@" > "$FAKE_DIR/test.args"  # one argument per line, which "$*" in the log cannot show
+        printf '%b' "$FAKE_SWIFT_OUTPUT"; [ -n "${FAKE_SWIFT_NO_NEWLINE:-}" ] || echo
         # test.sh runs swift test through scripts/hang-guard.sh (the guard and its pipeline subshell),
         # so the signal goes to the first ancestor that is not the guard.
         target="$PPID"
@@ -258,6 +259,9 @@ check "unit runs no stage script" test "$(stage_count)" -eq 0
 check "unit does not build the hook" test "$(grep -c '^build|' "$dir/swift.log" || true)" -eq 0
 FAKE_SWIFT_OUTPUT="Test run with 0 tests in 0 suites passed after 0.0 seconds." run unit --filter Foo
 check "unit --filter with 0 tests fails" test "$code" -ne 0
+FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter 'Alpha test|Beta test'
+check "a filter with a space and a | reaches swift test as one argument" \
+  bash -c 'grep -qxF -- "Alpha test|Beta test" "$1" && [ "$(grep -cxF -- --filter "$1")" -eq 1 ] && [ "$(grep -c "Alpha\|Beta" "$1")" -eq 1 ]' _ "$dir/test.args"
 FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit
 check "unit without a filter still uses the full floor" test "$code" -ne 0
 run hook

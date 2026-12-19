@@ -1,6 +1,37 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Clip editor keys
+
+enum ClipAdjustment: CaseIterable, Hashable {
+    case start, length, fade
+
+    var step: TimeInterval {
+        switch self {
+        case .start, .length: 0.1
+        case .fade: 0.01
+        }
+    }
+
+    var largeStep: TimeInterval {
+        self == .start ? 5 : step * 5
+    }
+}
+
+enum ClipAdjustmentDirection: Int {
+    case decrease = -1, increase = 1
+
+    /// Shift-arrow moves faster through a long recording. VoiceOver owns Control-Option.
+    static func largeStep(keyCode: Int, modifiers: NSEvent.ModifierFlags) -> Self? {
+        guard modifiers.intersection([.command, .shift, .option, .control]) == .shift else { return nil }
+        switch keyCode {
+        case KeyPolicy.left: return .decrease
+        case KeyPolicy.right: return .increase
+        default: return nil
+        }
+    }
+}
+
 // Drags and text need real AppKit events. IslandPanel.sendEvent swallows left-mouse-down and
 // routes it by hand, so the settings view publishes "native regions": a mouse-down inside one
 // is passed to `super.sendEvent`, and AppKit then delivers the rest of the drag, or the typing,

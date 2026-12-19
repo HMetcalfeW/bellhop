@@ -108,15 +108,17 @@ final class SoundPlayer {
     }
 
     /// Clip editor: hear a window of a file, with its own fades, at the real level.
+    @discardableResult
     func preview(file: URL, start: TimeInterval, length: TimeInterval, fade: TimeInterval,
-                 as moment: SoundMoment) {
+                 as moment: SoundMoment) -> Bool {
         startPreview(PlayRequest(url: file, volume: volume(for: moment), start: start, length: length,
                                  fadeIn: fade, fadeOut: fade))
     }
 
     /// Clip editor: the same, from the editor's spec. The spec is passed through as it stands;
     /// the editor clamps it with `ClipSpec.clamped(to:)` and `plan` clamps again to the file.
-    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {
+    @discardableResult
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool {
         preview(file: file, start: spec.start, length: spec.length, fade: spec.fade, as: moment)
     }
 
@@ -169,11 +171,13 @@ final class SoundPlayer {
         Float(store.settings.volume) * moment.gain
     }
 
-    private func startPreview(_ r: PlayRequest) {
+    @discardableResult
+    private func startPreview(_ r: PlayRequest) -> Bool {
         output.stop()
         gate.interrupted()
         let lasting = output.play(r)
         previewUntil = now() + lasting
+        return lasting > 0
     }
 }
 

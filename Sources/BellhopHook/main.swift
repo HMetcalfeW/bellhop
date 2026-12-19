@@ -47,6 +47,7 @@ if args.count > 1 {
     case "codex-await": Await.run(agent: .codex)
     case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
     case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
+    case "notify": exit(ExternalNotify.run(args.dropFirst(2)))
     #if DEBUG
     case "--probe-isolated-test-overrides":
         print("BELLHOP_DEBUG_TEST_OVERRIDES=1")
@@ -103,6 +104,13 @@ if args.count > 1 {
                                         Claude's settings.json is edited as text after a backup;
                                         Codex's config goes through its app-server. Exit 0 written,
                                         1 refused or failed (the result says which), 2 bad arguments
+          bellhop-hook notify --source NAME (--clear | --id ID --kind KIND [--urgency LEVEL] --title TEXT [...]) [--timeout 2]
+                                        publish a single-notice external snapshot to Bellhop's
+                                        external.sock. Each --source owns a level-triggered snapshot
+                                        (1 notice per --source replaces prior notices from that
+                                        source; --clear sends notices: []; --source doorman is
+                                        reserved). Run `bellhop-hook notify --help` for all flags.
+                                        Exit 0 accepted, 1 error or rejected, 124 timeout
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex, with `agy` for Antigravity.
@@ -183,14 +191,19 @@ guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { ex
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)
 
-switch HookDialect.spool(for: event) {
-case .write(let name):
-    try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
-    try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
-case .remove(let name):
-    try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
-case .skip:
-    break
+// Codex's hosted workers can share the root's session ID. Save child events separately.
+if hookAgent == .codex {
+    try? CodexSpool.save(envelope, in: spoolDir, home: CodexInstaller.codexHome)
+} else {
+    switch HookDialect.spool(for: event) {
+    case .write(let name):
+        try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
+    case .remove(let name):
+        try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
+    case .skip:
+        break
+    }
 }
 
 // MARK: Send
@@ -204,19 +217,8 @@ func send(_ data: Data) {
     var tv = timeval(tv_sec: 1, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(socketPath.utf8)
-    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return }
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-        raw.copyBytes(from: bytes)
-        raw[bytes.count] = 0
-    }
-    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let ok = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
-    }
-    guard ok == 0 else { return }  // Bellhop isn't running: fine.
+    guard let addr = UnixSocketAddress(path: socketPath) else { return }
+    guard addr.connect(fd) == 0 else { return }  // Bellhop isn't running: fine.
     data.withUnsafeBytes { raw in
         var off = 0
         while off < raw.count {

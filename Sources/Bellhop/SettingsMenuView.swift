@@ -56,18 +56,22 @@ struct SettingsRootPage: View {
     var body: some View {
         let rows = SystemRows.rootRows(model.systemState, phoneValue: model.phone.rootValue,
                                        agentsValue: model.agents.rootValue,
-                                       smart: SmartCopy.rootValue(model.smart.state))
-        let groups = [[RootRowKind.sounds, .phone], [.hooks, .agents, .smart], [.general, .about]]
-        MenuPage {
-            ForEach(Array(groups.enumerated()), id: \.offset) { index, kinds in
-                VStack(spacing: 0) {
-                    ForEach(Array(kinds.enumerated()), id: \.element) { place, kind in
-                        if let row = rows.first(where: { $0.kind == kind }) {
-                            RootRowView(row: row, place: RowPlace(place, of: kinds.count), ui: ui)
+                                       smart: SmartCopy.rootValue(model.smart.state),
+                                       palette: model.appearance.preferences.palette)
+        let groups = [[RootRowKind.sounds, .phone], [.hooks, .agents, .smart], [.general, .appearance, .about]]
+        SettingsList(tracksRegion: true) {
+            MenuPage {
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, kinds in
+                    VStack(spacing: 0) {
+                        ForEach(Array(kinds.enumerated()), id: \.element) { place, kind in
+                            if let row = rows.first(where: { $0.kind == kind }) {
+                                RootRowView(row: row, place: RowPlace(place, of: kinds.count), ui: ui,
+                                            focused: model.keyFocus == .openPage(kind))
+                            }
                         }
                     }
+                    .padding(.top, index == 0 ? 0 : SettingsLayout.rootGroupGap)
                 }
-                .padding(.top, index == 0 ? 0 : groupGap)
             }
         }
     }
@@ -77,11 +81,12 @@ private struct RootRowView: View {
     let row: RootRow
     let place: RowPlace
     let ui: IslandUI
+    let focused: Bool
 
     var body: some View {
         let action = SettingsAction.openPage(row.kind)
         SettingsMenuRow(symbol: row.symbol, tile: SettingsTint.tile(row.tile), title: row.title, value: row.value,
-                        dot: row.dot.map(SettingsTint.dot), hot: ui.isHot(action), place: place)
+                        dot: row.dot.map(SettingsTint.dot), hot: ui.isHot(action) || focused, place: place)
             .contentShape(Rectangle())
             .accessibilityLabel(row.title)
             .accessibilityValue(row.value ?? "")
@@ -91,13 +96,24 @@ private struct RootRowView: View {
 
 // MARK: - Hooks
 
+private struct AgentIconsKey: EnvironmentKey {
+    static let defaultValue = AgentIcons.shared
+}
+
+extension EnvironmentValues {
+    var agentIcons: AgentIcons {
+        get { self[AgentIconsKey.self] }
+        set { self[AgentIconsKey.self] = newValue }
+    }
+}
+
 /// One switch per agent, then the Allow and Deny group under them. Only the switch and "Repair" are
 /// targets: the row itself is not, so a stray click cannot edit `~/.claude/settings.json`. Turning a
 /// hook off asks first, in a line under its row, and so does turning Allow and Deny on.
 struct SettingsHooksPage: View {
     let model: SettingsModel
     let ui: IslandUI
-    var icons: AgentIcons = .shared
+    @Environment(\.agentIcons) private var icons
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Item: Hashable {

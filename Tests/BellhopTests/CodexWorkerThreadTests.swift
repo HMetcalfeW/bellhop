@@ -97,7 +97,7 @@ private func working() -> AgentSession {
     }
 
     @Test func theStoresHousekeepingEndsAWorkerHold() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         func send(_ name: String, _ ts: Double, _ extra: [String: Any]) {
             store.ingest(agentEnvelope(name, session: codexSessionID, agent: "codex", ts: ts, extra: extra))
         }

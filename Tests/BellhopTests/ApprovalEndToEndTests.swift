@@ -348,12 +348,12 @@ private final class Harness {
     /// The request the hook sends for `agent`, as that agent's hook would: Codex adds its rollout path,
     /// and a worker's is not the main thread's. A Claude subagent names itself with `agent_id`.
     func payload(_ agent: LocalAgent, tool: String = "Bash", input: [String: Any]? = nil,
-                 worker: Bool = false, long: Bool = false) throws -> Data {
+                 worker: Bool = false, long: Bool = false, thread: String? = nil) throws -> Data {
         var object: [String: Any] = [
             "hook_event_name": "PermissionRequest", "session_id": agent.sessionID, "cwd": rig.project,
             "permission_mode": "default", "tool_name": tool,
             "tool_input": input ?? ["command": long ? String(repeating: "a", count: 70_000) : "swift build"]]
-        if let thread = agent.thread(worker: worker) { object["transcript_path"] = thread }
+        if let thread = thread ?? agent.thread(worker: worker) { object["transcript_path"] = thread }
         if worker, agent == .claude { object["agent_id"] = LocalAgent.subagent }
         return try JSONSerialization.data(withJSONObject: object)
     }
@@ -950,6 +950,42 @@ struct LocalApprovalEndToEndTests {
         #expect(await run.result().stdout == allowOutput)
         let row = h.store.sessions[LocalAgent.codex.sessionID]
         #expect(row?.phase == .attention && row?.attention?.detail == "make main" && row?.attentionFrom == nil)
+    }
+
+    /// A worker whose rollout the store has read keeps its request in its own entry, so the answer has to
+    /// reach it there. The row's own request is another thread's and stays.
+    @Test(arguments: [true, false])
+    func aClassifiedCodexWorkersRequestIsClearedFromTheRowAndTheTreeWhenAnsweredInTheIsland(_ allow: Bool) async throws {
+        let h = try Harness(approval: [:], local: [.codex])
+        defer { h.close() }
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let worker = "01a24dd4-aaaa-7e70-9908-b12799ef1a05"
+        let thread = home.appendingPathComponent("sessions/rollout-\(worker).jsonl")
+        try FileManager.default.createDirectory(at: thread.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let header: [String: Any] = ["type": "session_meta", "payload": [
+            "id": worker, "session_id": codexSessionID, "parent_thread_id": codexSessionID]]
+        try (JSONSerialization.data(withJSONObject: header) + Data("\n".utf8)).write(to: thread)
+        h.store.codexHome = home
+
+        h.ask(.codex, input: ["command": "make main"], callID: "m1")
+        let shared: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "make worker"],
+                                     "transcript_path": thread.path]
+        h.send(.codex, "PreToolUse", shared.merging(["tool_use_id": "w1"]) { $1 })
+        h.send(.codex, "PermissionRequest", shared)
+        let id = LocalAgent.codex.sessionID
+        #expect(h.store.sessions[id]?.waitingSubagentIDs == [worker], "the worker's request is held in its own entry")
+        let run = try h.runHook(arguments: ["codex-await"],
+                                stdin: h.payload(.codex, input: ["command": "make worker"], worker: true, thread: thread.path))
+        let card = try await h.card(from: run)
+        #expect(card.transcriptPath == thread.path && card.agentID == nil)
+
+        #expect(h.path.localApprovals.decide(card.id, allow ? .allow : .deny))
+        #expect(await run.result().stdout == (allow ? allowOutput : denyOutput))
+        let row = h.store.sessions[id]
+        #expect(row?.waitingSubagentIDs.isEmpty == true, "the tree no longer shows the worker waiting")
+        #expect(row?.phase == .attention && row?.attention?.detail == "make main" && row?.attentionFrom == nil)
+        #expect(row?.subagents.map(\.id) == [worker], "the worker itself keeps running")
     }
 
     @Test func aClaudeSubagentsRequestReachesTheStoreByItsAgentIDAndTheMainAgentsStays() async throws {

@@ -223,7 +223,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         var model: SettingsModel { controller.settingsModel! }
         var ui: IslandUI { controller.ui }
 
-        init(wired: Bool = true, harness: HarnessSettingsStore? = nil) {
+        init(wired: Bool = true, harness: HarnessSettingsStore? = nil, clips: ClipWork = .live) {
             _ = TestEnv.support
             let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                      taskUsage: tempTaskUsage())
@@ -246,7 +246,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
             c.revealInFinder = { revealed.value.append($0) }
             if let harness { c.harnessStore = harness }
             c.set(.expanded, opener: .click)
-            if wired { c.wireSettings() }
+            if wired { c.wireSettings(clips: clips) }
         }
     }
 
@@ -380,6 +380,84 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.model.query == "shared")
         #expect(rig.model.settings == before)
         #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    private func clipEditor() async throws -> Rig {
+        let rig = Rig(clips: ClipWork(
+            inspect: { _ in .success(45) },
+            export: { _, spec, dest in
+                try Data([1]).write(to: dest)
+                return spec.length
+            },
+            waveform: { _ in Waveform(duration: 45, peaks: []) },
+            length: { _ in 45 }))
+        rig.output.durations["Glass.aiff"] = 45
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.editSlot(slot)))
+        rig.model.setQuery("Glass")
+        rig.model.highlight(.choose(.builtin("system/Glass")))
+        rig.model.setPickerScrollRow(.choose(.builtin("system/Glass")), slot: slot, tab: .builtin)
+        rig.model.perform(.clipTone("system/Glass"))
+        await rig.model.settled()
+        try #require(rig.model.route == .clip(slot))
+        return rig
+    }
+
+    @Test func keyboardTraversesTheClipEditorAndOnlyReturnOnUseSaves() async throws {
+        let rig = try await clipEditor()
+        #expect(rig.model.keyFocus == .clipControl(.start))
+
+        let controller = rig.controller
+        controller.key(keyCode: KeyPolicy.tab, characters: nil, modifiers: .shift)
+        #expect(rig.model.keyFocus == .back)
+        controller.key(keyCode: KeyPolicy.tab, characters: nil)
+        controller.key(keyCode: KeyPolicy.right, characters: nil, modifiers: .shift)
+        controller.key(keyCode: KeyPolicy.right, characters: nil, isRepeat: true)
+        #expect(rig.model.draft?.spec.start == 5.1)
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        #expect(rig.model.keyFocus == .clipControl(.length))
+        controller.key(keyCode: KeyPolicy.left, characters: nil)
+        #expect(rig.model.draft?.spec.length == 1.4)
+        controller.key(keyCode: KeyPolicy.tab, characters: nil)
+        #expect(rig.model.keyFocus == .clipControl(.fade))
+        controller.key(keyCode: KeyPolicy.right, characters: nil)
+        #expect(rig.model.draft?.spec.fade == 0.09)
+
+        controller.key(keyCode: KeyPolicy.tab, characters: nil)
+        #expect(rig.model.keyFocus == .playDraft)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: nil)
+        #expect(rig.output.plays.last?.start == 5.1)
+        controller.key(keyCode: KeyPolicy.tab, characters: nil)
+        #expect(rig.model.keyFocus == .saveDraft)
+        controller.key(keyCode: KeyPolicy.space, characters: nil)
+        #expect(rig.model.store.settings.clips.isEmpty)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: nil, isRepeat: true)
+        #expect(rig.model.store.settings.clips.isEmpty)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: nil)
+        #expect(rig.model.route == .main)
+        #expect(rig.model.settings.clips.count == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func clipEditorKeyboardCancellationRestoresThePicker(escape: Bool) async throws {
+        let rig = try await clipEditor()
+        let before = rig.model.settings
+        rig.controller.key(keyCode: KeyPolicy.right, characters: nil)
+        rig.controller.key(keyCode: KeyPolicy.space, characters: nil)
+        if escape {
+            rig.controller.key(keyCode: KeyPolicy.escape, characters: nil)
+        } else {
+            rig.controller.key(keyCode: KeyPolicy.tab, characters: nil, modifiers: .shift)
+            rig.controller.key(keyCode: KeyPolicy.returnKey, characters: nil)
+        }
+        #expect(rig.model.draft == nil)
+        #expect(rig.model.settings == before)
+        #expect(rig.model.query == "Glass")
+        let restored = SettingsAction.choose(.builtin("system/Glass"))
+        #expect(rig.model.pickerScrollRow == restored)
+        #expect(rig.model.keyFocus == restored)
+        #expect(rig.output.events.last == .stop)
     }
 
     @Test func deletionRequiresAnIntentionalKeyboardMoveAndDropsAnEarlyPointerClick() throws {
@@ -1037,6 +1115,26 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.set(.expanded, opener: .click)
         rig.ui.nativeRegions = [NativeRegion(kind: .text, rect: CGRect(x: 300, y: 100, width: 200, height: 24))]
         #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 110)))
+    }
+
+    @Test func appearanceClipsTheLightStripWhileFinderKeepsItsTextRegion() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.appearance)))
+        let list = CGRect(x: 300, y: 180, width: 200, height: 80)
+        rig.ui.listRegion = list
+        rig.ui.nativeRegions = [NativeRegion(kind: .drag, rect: CGRect(x: 300, y: 168, width: 200, height: 30))]
+        #expect(rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 190)))
+        #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 175)))
+
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.model.route == .appearance && !rig.ui.settingsOpen)
+        rig.ui.finderOpen = true
+        rig.ui.listRegion = list
+        rig.ui.nativeRegions = [NativeRegion(kind: .text, rect: CGRect(x: 300, y: 100, width: 200, height: 24))]
+        #expect(rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 110)))
     }
 
     // Holds and the leave timer.

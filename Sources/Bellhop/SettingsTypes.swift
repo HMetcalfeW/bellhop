@@ -27,6 +27,7 @@ enum SettingsRoute: Equatable {
     case smartModel
     case smartSent
     case general
+    case appearance
     case waitingShortcut
     case about
     case picker(SoundSlot)
@@ -37,7 +38,7 @@ enum SettingsRoute: Equatable {
     var depth: Int {
         switch self {
         case .root: 1
-        case .main, .phone, .hooks, .smart, .general, .about: 2
+        case .main, .phone, .hooks, .smart, .general, .appearance, .about: 2
         case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         case .agents(let route):
@@ -63,6 +64,7 @@ extension RootRowKind {
         case .hooks: .hooks
         case .smart: .smart
         case .general: .general
+        case .appearance: .appearance
         case .about: .about
         }
     }
@@ -77,6 +79,25 @@ enum SmartAction: Hashable {
     case chooseModel(String)
 }
 
+enum AppearanceAction: Hashable {
+    case palette(AppearancePreferences.Palette)
+    case finish(AppearancePreferences.Finish)
+    case dim, brighten, reset
+
+    var scrollAnchor: AppearanceScrollAnchor {
+        switch self {
+        case .palette: .palette
+        case .finish: .finish
+        case .dim, .brighten: .light
+        case .reset: .reset
+        }
+    }
+}
+
+enum AppearanceScrollAnchor: Hashable {
+    case palette, finish, light, reset
+}
+
 enum SettingsAction: Hashable {
     case open, openHooks, back, toggleEnabled
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
@@ -86,12 +107,13 @@ enum SettingsAction: Hashable {
     case librarySongs, libraryPlaylists, libraryPlaylist(String)
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
-    case playDraft, saveDraft
+    case clipControl(ClipAdjustment), playDraft, saveDraft
     // The menu.
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
     case agents(AgentsAction)
     case smart(SmartAction)
+    case appearance(AppearanceAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
@@ -108,16 +130,16 @@ enum SettingsAction: Hashable {
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
-        case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
+        case .openPage, .appearance, .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult, .previewPicker,
              .smart(.chooseModel):
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
-             .librarySongs,
+             .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-             .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
@@ -139,7 +161,7 @@ enum SettingsAction: Hashable {
     /// pointer and by accessibility, not by the arrows.
     var isRow: Bool {
         switch self {
-        case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
+        case .openPage, .appearance, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .cancelClipDeletion, .confirmClipDeletion,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
@@ -151,7 +173,7 @@ enum SettingsAction: Hashable {
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
             false
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction, .previewPicker,
-             .submitSearch, .openStore, .playDraft, .saveDraft,
+             .submitSearch, .openStore, .clipControl, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook,
              .confirmApprovalOn, .cancelApprovalOn, .repairApproval:
             false
@@ -173,8 +195,18 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    /// Seven rows in three groups: the Agents and Smart Titles rows each made the root 40 pt taller than five.
-    static let root: CGFloat = compact + 3 * SettingsMetrics.playRowHeight
+    /// Eight rows in three groups, including the gaps before the two trailing groups.
+    static let root = SettingsMetrics.pageInset + CGFloat(RootRowKind.allCases.count) * SettingsMetrics.playRowHeight
+        + 2 * rootGroupGap + SettingsMetrics.pageFoot
+    static let rootGroupGap: CGFloat = 16
+    static let appearance: CGFloat = 440
+
+    static func visibleHeight(for route: SettingsRoute?, preferred: CGFloat, available: CGFloat) -> CGFloat {
+        switch route {
+        case .root, .appearance, nil: min(preferred, available)
+        default: preferred
+        }
+    }
     /// How many lines the standing footer under the Allow and Deny group takes at the page's width.
     static let approvalFooterLines = 2
     /// The Hooks page: a row for each of the three agents, the Allow and Deny group (its header and two
@@ -211,7 +243,7 @@ enum SettingsLayout {
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
     static let phoneConfigured: CGFloat = 384
-    /// The settings body under the notch for Sounds, the picker and the editor.
+    /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
     static var height: CGFloat { full }
@@ -223,10 +255,12 @@ enum SettingsLayout {
         case .hooks: hooks(question: 0, footerLines: [approvalFooterLines])
         case .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
+        case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
-        case .main, .picker, .clip, .agents: full
+        case .main, .picker, .agents: full
+        case .clip: SettingsMetrics.clipHeight(showsOverview: true)
         }
     }
 }

@@ -197,7 +197,7 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         for route in [SettingsRoute.smart, .smartModel, .smartSent] {
             #expect(SettingsLayout.height(for: route) == 432, "\(route)")
         }
-        #expect(SettingsLayout.height(for: .root) == 336)
+        #expect(SettingsLayout.height(for: .root) == 376)
     }
 
     @Test func theRootRowCarriesTheServicesLineAndItsDot() {

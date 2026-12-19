@@ -4,8 +4,18 @@ import SwiftUI
 final class IslandAppearance {
     var preferences: AppearancePreferences
 
-    init(_ preferences: AppearancePreferences = .classic) {
+    @ObservationIgnored private let save: (AppearancePreferences) throws -> Void
+
+    init(_ preferences: AppearancePreferences = .classic,
+         save: @escaping (AppearancePreferences) throws -> Void = { _ in }) {
         self.preferences = preferences
+        self.save = save
+    }
+
+    func apply(_ updated: AppearancePreferences) throws {
+        guard updated != preferences else { return }
+        try save(updated)
+        preferences = updated
     }
 }
 
@@ -134,7 +144,11 @@ private struct CachedIslandField: View {
 
     var body: some View {
         let frame = display.visibleFrame(for: request, preferences: preferences)
-        IslandFieldImage(image: frame?.image, scale: frame?.request.scale ?? request.scale)
+        // Keep the task mounted while the first frame or a new palette is loading.
+        Color.clear
+            .overlay {
+                IslandFieldImage(image: frame?.image, scale: frame?.request.scale ?? request.scale)
+            }
             .task(id: request) {
                 await display.update(request, preferences: preferences)
             }
