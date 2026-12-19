@@ -899,22 +899,15 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let menu = try #require(rig.menus.value.first)
         #expect(rig.menus.value.count == 1)
         #expect(rig.controller.ui.mode == mode)
-        var titles = rig.titles(menu)
-        // Install or Reinstall depends on this machine's Claude settings.
-        try #require(titles.count >= 2)
-        #expect(["Install Claude Code Hooks", "Reinstall Claude Code Hooks"].contains(titles[1]))
-        titles.remove(at: 1)
-        #expect(titles == [
+        #expect(rig.titles(menu) == [
             "Bellhop",
-            "Remove Claude Code Hooks",
-            "Codex hooks: not installed",
-            "Install Codex Hooks",
-            "Remove Codex Hooks",
+            "Agent connections…",
             "Play Sounds",
             "Open on Hover",
             "Open at Login",
             "Quit Bellhop",
         ])
+        #expect(rig.hookRuns.value.isEmpty && rig.codexRuns.value.isEmpty)
     }
 
     @Test func rightClickPopsTheMenuTheBuilderMakes() {
@@ -931,55 +924,15 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.mode == .expanded)
     }
 
-    @Test func codexNotInstalledDisablesStatusAndRemove() throws {
-        let rig = Rig()
-        let menu = rig.controller.makeMenu()
-        #expect(try #require(menu.item(withTitle: "Codex hooks: not installed")).isEnabled == false)
-        #expect(try #require(menu.item(withTitle: "Install Codex Hooks")).isEnabled)
-        #expect(try #require(menu.item(withTitle: "Remove Codex Hooks")).isEnabled == false)
-    }
-
-    @Test func codexInstalledOffersReinstallAndRemove() throws {
-        let rig = Rig(codexInstalled: true, codexExit: 0)
-        _ = rig.controller.makeMenu()  // refresh() reports the cached state for the next open
-        let menu = rig.controller.makeMenu()
-        #expect(try #require(menu.item(withTitle: "Codex hooks: active")).isEnabled == false)
-        #expect(menu.item(withTitle: "Install Codex Hooks") == nil)
-        #expect(try #require(menu.item(withTitle: "Reinstall Codex Hooks")).isEnabled)
-        #expect(try #require(menu.item(withTitle: "Remove Codex Hooks")).isEnabled)
-        #expect(rig.codexRuns.value.contains(["codex-status"]))
-    }
-
-    @Test(arguments: [
-        (Int32(2), "Codex hooks: untrusted - reinstall"),
-        (3, "Codex hooks: restart Codex"),
-        (4, "Codex hooks: trust unknown"),
-    ])
-    func codexStatesShowInTheMenu(exit: Int32, line: String) {
-        let rig = Rig(codexInstalled: true, codexExit: exit)
-        _ = rig.controller.makeMenu()
-        #expect(rig.controller.makeMenu().item(withTitle: line) != nil)
-    }
-
-    @Test func codexItemsRunTheHookBinary() throws {
-        let rig = Rig(codexInstalled: true, codexExit: 0)
-        _ = rig.controller.makeMenu()
-        let menu = rig.controller.makeMenu()
-        let install = try #require(menu.item(withTitle: "Reinstall Codex Hooks"))
-        _ = (install.target as AnyObject).perform(install.action!, with: install)
-        #expect(rig.codexRuns.value.last == ["codex-install"])
-        let remove = try #require(menu.item(withTitle: "Remove Codex Hooks"))
-        _ = (remove.target as AnyObject).perform(remove.action!, with: remove)
-        #expect(rig.codexRuns.value.contains(["codex-uninstall"]))
-    }
-
-    @Test func claudeItemsRunNonBlockingHooks() throws {
-        let rig = Rig()
-        let menu = rig.controller.makeMenu()
-        let remove = try #require(menu.item(withTitle: "Remove Claude Code Hooks"))
-        remove.isEnabled = true
-        _ = (remove.target as AnyObject).perform(remove.action!, with: remove)
-        #expect(rig.hookRuns.value == ["status", "uninstall"])
+    @Test func theAppMenuOpensConnectionsFromTheCollapsedIsland() throws {
+        let rig = Rig(codexInstalled: true)
+        rig.controller.set(.collapsed)
+        let item = try #require(rig.controller.makeMenu().item(withTitle: "Agent connections…"))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.controller.ui.mode == .expanded && rig.controller.ui.settingsOpen)
+        #expect(rig.controller.settingsModel?.route == .hooks)
+        #expect(rig.hookRuns.value == ["status", "agy-status"])
+        #expect(rig.codexRuns.value == [["codex-status"]])
     }
 
     @Test func settingsIsAnInertClickTargetNeverACloseOrToggle() {
@@ -1212,15 +1165,42 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     // MARK: Menu
 
-    @Test func theRowMenuStartsWithRemoveSessionAndTheOthersFollow() throws {
+    @Test func theRowMenuOffersFollowUpAndRemoveBeforeAgentConnections() throws {
         let rig = rig(["a"])
         let menu = rig.controller.makeMenu(removing: "a")
-        #expect(rig.titles(menu).first == "Remove session")
-        #expect(menu.items[1].isSeparatorItem)
-        #expect(rig.titles(menu).dropFirst() == rig.titles(rig.controller.makeMenu())[...])
+        #expect(rig.titles(menu) == ["Mark for Follow-up", "Remove session", "Agent connections…"])
+        #expect(menu.items[2].isSeparatorItem)
         let item = try #require(menu.item(withTitle: "Remove session"))
         _ = (item.target as AnyObject).perform(item.action!, with: item)
         #expect(rig.store.sessions["a"] == nil)
+        #expect(rig.hookRuns.value.isEmpty && rig.codexRuns.value.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func theRowMenuNavigatesToConnectionsOnlyWhileThatSessionExists(removed: Bool) throws {
+        let rig = rig(["a", "b"])
+        let menu = rig.controller.makeMenu(removing: "a")
+        let item = try #require(menu.item(withTitle: "Agent connections…"))
+        if removed { rig.store.dismiss("a") }
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.controller.ui.settingsOpen == !removed)
+        #expect(rig.controller.settingsModel?.route == (removed ? nil : .hooks))
+        #expect(rig.controller.settingsModel?.confirmingHookOff == nil)
+        #expect(rig.hookRuns.value == (removed ? [] : ["status", "agy-status"]))
+        #expect(rig.codexRuns.value.isEmpty)
+        #expect(Set(rig.store.sessions.keys) == (removed ? ["b"] : ["a", "b"]))
+    }
+
+    @Test func aRowMenuCannotOpenConnectionsForAReplacementSession() throws {
+        let rig = rig(["a"])
+        let item = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Agent connections…"))
+        let original = try #require(rig.store.sessionContext(for: "a"))
+        rig.store.remove("a")
+        rig.store.ingest(envelope("SessionStart", session: "a", ts: 3))
+        #expect(try #require(rig.store.sessionContext(for: "a")) != original)
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(!rig.controller.ui.settingsOpen)
+        #expect(rig.hookRuns.value.isEmpty && rig.codexRuns.value.isEmpty)
     }
 
     @Test func theGearAndAnEmptyAreaOfferNoRemoval() {
@@ -1416,6 +1396,75 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
         await rig.turn()
         #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test(arguments: ["Clear Follow-up", "Remove session"])
+    func returnKeepsItsTargetWhenASelectedFollowUpDisappears(_ title: String) async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        for id in ["a", "b"] {
+            rig.store.ingest(envelope("SessionStart", session: id))
+            let context = try #require(rig.store.sessionContext(for: id))
+            rig.store.setFollowUp(true, for: id, context: context)
+        }
+        controller.perform(.find)
+        controller.ui.finderQuery = "is:follow-up"
+        try #require(controller.keyRows() == [.jump("a"), .jump("b")])
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        try #require(controller.ui.hovered == .jump("b"))
+
+        let item = try #require(controller.makeMenu(removing: "b").item(withTitle: title))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        try #require(controller.keyRows() == [.jump("a")])
+        controller.perform(.jump("b"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test(arguments: [true, false])
+    func returnKeepsTheInitialTargetWhenAFollowUpDisappears(_ useMenu: Bool) async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        for id in ["a", "b"] {
+            rig.store.ingest(envelope("SessionStart", session: id))
+            let context = try #require(rig.store.sessionContext(for: id))
+            rig.store.setFollowUp(true, for: id, context: context)
+        }
+        if useMenu {
+            let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (2)"))
+            _ = (show.target as AnyObject).perform(show.action!)
+        } else {
+            controller.perform(.find)
+            controller.ui.finderQuery = "is:follow-up"
+        }
+        try #require(controller.ui.finderInitialSelection == .jump("a"))
+        #expect(controller.ui.hovered == nil)
+        rig.store.ingest(envelope("SessionEnd", session: "a", ts: 2))
+        try #require(controller.keyRows() == [.jump("b")])
+
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        if useMenu {
+            let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+            _ = (show.target as AnyObject).perform(show.action!)
+        } else {
+            controller.ui.finderQuery += " claude"
+        }
+        #expect(controller.ui.finderInitialSelection == .jump("b"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"])
     }
 
     @Test func returnJumpsToTheFirstQuestionBeforeAnyExplicitSelection() async {

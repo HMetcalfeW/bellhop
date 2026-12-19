@@ -17,7 +17,11 @@ Each rule gives its reason, which usually comes from a real incident.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
 - CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. The macOS job runs
-  `scripts/test.sh` and checks the release build for warnings.
+  `scripts/test.sh` and checks the release build for warnings. The nightly run (05:17 UTC on `main`)
+  reports a failure by opening or updating one issue titled `Nightly macOS tests failed on main`; the
+  next green nightly comments on it and closes it.
+  A docs-only PR is the one exception: when the `Which checks apply` job reports it,
+  `Swift and hook tests` is skipped by design (see Hosted checks).
 
 ## Commands
 
@@ -147,9 +151,14 @@ swift build -c release                # must finish with zero warnings (CI fails
 
 ## Design
 
-- Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages).
-- **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
+- Apple-native: the island defaults to opaque black in Classic, with full state colours. Focus also
+  uses opaque black, with quiet routine marks. Menus follow System Settings and settings live inside
+  the island (no separate windows or NSMenu pages).
+- Keep the camera region black. Fall back to opaque black under Increase Contrast or if rendering
+  fails, and preserve the saved palette. Reset selects Classic.
+- **Keep colour scoped.** Opt-in island backdrops and palette samples may use decorative colour.
+  Reserve status colours for state dots, the associated collapsed count and the amber decision bell.
+  Keep the existing colours of provider icons and settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
 - **Render and look.** For any UI change, render locally and open the new and affected PNGs
   before saying it works (the `bellhop-snapshots` skill). For PR grading, render from the pinned
@@ -174,7 +183,14 @@ swift build -c release                # must finish with zero warnings (CI fails
   branch protection for the required contexts. Admins have no bypass. Never use `gh pr merge --admin`.
 - **Hosted checks.** Both `Swift and hook tests` and `Static checks` must succeed on the current PR
   revision. Keep both job names. Missing, pending, skipped, neutral, cancelled or failed jobs block
-  the grade. See [MAINTAINERS.md](MAINTAINERS.md) for the owner's cutover and rollback procedure.
+  the grade, except the docs-only skip below. See [MAINTAINERS.md](MAINTAINERS.md) for the owner's cutover and rollback procedure.
+- **Docs-only exception.** When the `Which checks apply` job reports a docs-only change,
+  `Swift and hook tests` is skipped by design and GitHub reports the skipped job as a success. That
+  skip counts as a pass for the grade and for the merge. `Static checks` must still succeed, and every
+  other missing, pending, skipped, neutral, cancelled or failed job still blocks. Only an explicit
+  allowlist of documentation paths counts as docs (`scripts/ci-changes.sh`); `README.md`, `AGENTS.md`,
+  `docs/screens/`, anything under `.github/` and every other path count as code, and a decision that
+  fails or is empty runs the suite.
 - **While protection requires `local-gate`**, also run `scripts/gate.sh --post-status` in the grading
   session's own clean checkout of the exact head. The script refuses a dirty tree, posts `failure`
   naming the failing step and withholds `success` if HEAD moves or the tree gets dirty. Never post

@@ -52,6 +52,12 @@ struct IslandScrollRequest: Equatable {
 
 @Observable
 final class IslandUI {
+    let appearance: IslandAppearance
+
+    init(appearance: IslandAppearance = IslandAppearance()) {
+        self.appearance = appearance
+    }
+
     var mode: IslandMode = .collapsed
     var hovering = false
     var hovered: IslandTarget?
@@ -67,11 +73,15 @@ final class IslandUI {
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
     var finderOpen = false
+    /// The live-filter result initially highlighted by this query.
+    var finderInitialSelection: IslandTarget?
+    @ObservationIgnored var resolveFinderSelection: ((String) -> IslandTarget?)?
     var finderQuery = "" {
         didSet {
             if oldValue != finderQuery {
                 hovered = nil
                 scrollRequest = nil
+                finderInitialSelection = resolveFinderSelection?(finderQuery)
             }
         }
     }
@@ -89,6 +99,7 @@ final class IslandUI {
     var editorOpen: Bool { finderOpen || newTaskOpen || settingsOpen }
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
+    var cameraHousing: CGSize { hasNotch ? notch : .zero }
     /// The first-run guide the empty list shows, or nil for the ordinary empty line. The controller is its only writer.
     var setup: SetupGuide?
     /// The window is hidden: every animation stops.
@@ -442,8 +453,6 @@ struct IslandView: View {
         let mode = Metrics.mode(ui, sessions)
         let size = Metrics.bodySize(mode, ui, sessions, hist, now: now)
         let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now)
-        let ear = Metrics.ear(mode)
-        let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(mode))
         // The island closes as it shrinks: Back from a tall settings page.
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
         let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
@@ -455,14 +464,8 @@ struct IslandView: View {
         let quiet = RowText.isQuiet(sessions, now: now)
 
         return content(mode, sessions, hist, quiet: quiet, now: now)
-            .frame(width: size.width, height: size.height, alignment: .top)
-            .padding(.horizontal, ear)
-            .background(Theme.surface)
-            .clipShape(shape)
-            .background(shape.fill(Theme.surface).padding(.horizontal, -grow))
-            // The shadow is drawn on the flattened island, so a white tile is not shadowed under its own glyph.
-            .compositingGroup()
-            .shadow(color: .black.opacity(mode == .collapsed ? 0 : 0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
+            .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
+                                    preferences: ui.appearance.preferences, bleed: grow))
             .animation(spring, value: mode)
             .animation(spring, value: size)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -591,6 +594,7 @@ struct NoticeMark: View {
 
 struct RightWing: View {
     let sessions: [AgentSession]
+    @Environment(\.islandFullStateColors) private var fullStateColors
 
     var body: some View {
         if let c = RowText.wingCount(sessions) {
@@ -598,7 +602,7 @@ struct RightWing: View {
                 StateDot(phase: c.phase, diameter: 6, pulses: c.pulses)
                 Text("\(c.count)")
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(c.phase.tint)
+                    .foregroundStyle(Color(hex: c.phase.islandTintHex(fullStateColors: fullStateColors)))
             }
         }
     }
@@ -884,7 +888,7 @@ struct ExpandedView: View {
             } else {
                 ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 ApprovalBlock(ui: ui, sessions: sessions)
-                IslandList(ui: ui, height: height) { list }
+                IslandList(ui: ui, height: height) { list(visibleApproval: ui.approval) }
             }
             if let recovery = ui.jumpRecovery {
                 JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
@@ -894,7 +898,7 @@ struct ExpandedView: View {
         }
     }
 
-    var list: some View {
+    private func list(visibleApproval: ApprovalDisplay) -> some View {
         let groups = Metrics.groups(sessions, frozen: ui.frozen)
         let labels = RowLabels(sessions)
         let recent = Metrics.historyRows(history, expanded: ui.historyExpanded)
@@ -908,7 +912,8 @@ struct ExpandedView: View {
                                   questionCount: questionControl?.sectionID == g.id ? questionControl?.count ?? 0 : 0,
                                   questionsHot: ui.hovered == .findQuestions)
                     ForEach(Array(g.sessions.enumerated()), id: \.element.id) { i, s in
-                        SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i)
+                        SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i,
+                                   visibleApproval: visibleApproval)
                             .id(IslandTarget.jump(s.id))
                     }
                 }
@@ -1202,6 +1207,7 @@ struct SessionRow: View {
     var order = 0
     var animateIn = true
     var inPeek = false
+    var visibleApproval: ApprovalDisplay?
 
     var jumpHint: Int? {
         guard !inPeek, ui.mode == .expanded, !ui.editorOpen, ui.showsJumpHints,
@@ -1215,6 +1221,7 @@ struct SessionRow: View {
         let onDismiss = ui.hovered == .dismiss(s.id)
         let hot = DismissButton.isArmed(hovered: ui.hovered, id: s.id)
         let a = s.phase == .attention ? s.attention : nil
+        let approvalReference = RowText.approvalReference(s, visibleApproval: visibleApproval)
         let rowHeight = Metrics.rowHeight(s, peek: inPeek, labels: labels, frozen: ui.frozen)
         let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
         let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek, labels: labels)
@@ -1254,7 +1261,8 @@ struct SessionRow: View {
                 ActivityLine(activity: RowText.activity(s))
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
-                    ActionLine(attention: a).frame(height: 16).padding(.top, compact ? 1 : 6)
+                    ActionLine(attention: a, approvalReference: approvalReference)
+                        .frame(height: 16).padding(.top, compact ? 1 : 6)
                 } else if !inPeek, Metrics.hasChildren(s) {
                     ChildLine(session: s).frame(height: 16).padding(.top, compact ? 1 : 4)
                 }
@@ -1468,13 +1476,14 @@ struct ChildItemView: View {
 /// The third line of a needs-you row: option hints, or the command or plan in mono.
 struct ActionLine: View {
     let attention: Attention
+    var approvalReference: String?
 
     var body: some View {
         if attention.kind == .question {
             OptionHints(options: attention.options)
-        } else if let d = attention.detail, !d.isEmpty {
+        } else if let d = approvalReference ?? attention.detail, !d.isEmpty {
             Text(d)
-                .font(attention.kind == .permission ? Theme.mono(10.5) : .system(size: 12))
+                .font(approvalReference == nil && attention.kind == .permission ? Theme.mono(10.5) : .system(size: 12))
                 .foregroundStyle(Theme.text2)
                 .lineLimit(1)
                 .truncationMode(.middle)

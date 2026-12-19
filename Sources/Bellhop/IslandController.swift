@@ -7,6 +7,8 @@ import SwiftUI
 /// What caused the island to open. Logged with the time to first frame.
 enum Opener: String {
     case click, hover, hotKey, peek, jumpRecovery, notice
+    /// A context menu opened Finder. The Finder can take focus without claiming an approval card.
+    case menu
     /// The island opened itself at launch because nothing is connected yet. Never takes the keyboard.
     case launch
     /// Bellhop was opened again while it was running (Finder, Spotlight, `open -a Bellhop`). Never takes the keyboard.
@@ -171,7 +173,7 @@ private struct WeakController: @unchecked Sendable {
 final class IslandController: NSObject {
     let store: SessionStore
     let history: HistoryStore
-    let ui = IslandUI()
+    let ui: IslandUI
     let codexHooks: CodexHooks
     let taskUsage: TaskUsage
     let phoneNotifications: PhoneNotifications?
@@ -407,7 +409,7 @@ final class IslandController: NSObject {
     private var claudeEpoch = 0
     /// The same for Antigravity's `agy-status`.
     private var agyEpoch = 0
-    /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
+    /// The one copy of the hook state. Agent connections and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
     /// Whether the user has seen a session, or had hooks when Bellhop first launched. Decided by `startSetup()`.
@@ -420,13 +422,21 @@ final class IslandController: NSObject {
     private var foundAgents: Set<HookAgent> = []
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
-         taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil) {
+         taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil,
+         appearance: IslandAppearance = IslandAppearance()) {
         self.store = store
         self.history = history
+        self.ui = IslandUI(appearance: appearance)
         self.codexHooks = codexHooks
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
         super.init()
+        ui.resolveFinderSelection = { [weak self] query in
+            let liveFilter = SessionMatch.liveFilterActive(query)
+            self?.keyHighlighted = liveFilter
+            guard liveFilter else { return nil }
+            return SessionMatch.find(query, live: store.ordered, history: []).first?.target
+        }
         sharedHooks.codex = codexHooks.state
         followCodexHooks()
         followClaudeStatus()
@@ -531,6 +541,7 @@ final class IslandController: NSObject {
                 folders: { [store] in store.sessions.values.sorted { $0.updatedAt > $1.updatedAt }.map(\.cwd) },
                 reveal: { [weak self] in self?.revealInFinder($0) },
                 restart: restartModel()),
+            appearance: ui.appearance,
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
@@ -547,7 +558,7 @@ final class IslandController: NSObject {
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
-            // A change of the hook entry may already be running (a guide Connect or a menu install ended
+            // A change of the hook entry may already be running (a guide Connect ended
             // before the model existed): its hook row must wait, or a click would strand "Installing…".
             $0.localApproval.syncing = approvalSyncing
             if let version { $0.version = version }
@@ -607,12 +618,10 @@ final class IslandController: NSObject {
             select: { provider in onMain { service.select(provider) } },
             pasteKey: { onMain { _ = service.pasteKey() } },
             removeKey: { onMain { service.removeKey() } },
-            chooseCommand: { [weak self, weak model] in
-                SettingsServices.chooseCommand(above: self?.panel) { url in
-                    if let url { onMain { service.setCommand(url) } }
-                    model?.commandChosen()
-                }
+            chooseCommand: { [weak self] finish in
+                SettingsServices.chooseCommand(above: self?.panel, completion: finish)
             },
+            setCommand: { url in onMain { _ = service.setCommand(url) } },
             setModel: { id in onMain { service.setModel(id) } },
             setCommandModel: { text in onMain { service.setCommandModel(text) } },
             sendTest: { onMain { service.startTest() } },
@@ -1430,6 +1439,7 @@ final class IslandController: NSObject {
     /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
     /// to act on, so it goes; then the peek is reconciled.
     func sessionRemoved(_ id: String) {
+        holdFilteredSelection(of: id)
         if let phoneNotifications {
             MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
         }
@@ -1615,6 +1625,8 @@ final class IslandController: NSObject {
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
         let before = model.route
+        let clipDeletion = model.clipDeletion
+        let clipDeletionFailure = model.clipDeletionFailure
         let asking = model.confirmingHookOff
         let askingApproval = model.confirmingApprovalOn
         let disconnecting = model.phone.confirmingDisconnect
@@ -1627,6 +1639,10 @@ final class IslandController: NSObject {
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
         if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
         if model.agents.restart.confirmingID != restartAsking { agentsRestartQuestionChangedAt = now }
+        if model.clipDeletion != clipDeletion || model.clipDeletionFailure != clipDeletionFailure {
+            settingsRouteChangedAt = now
+            panel?.makeFirstResponder(nil)
+        }
         // Another app may have let go of the shortcut since launch.
         if model.route == .general, before != .general, let retry = general.retryShortcuts {
             let shortcuts = retry()
@@ -1842,7 +1858,7 @@ final class IslandController: NSObject {
         }
     }
 
-    /// An install or an uninstall: the Hooks page's switches, the right-click menu and the guide's
+    /// An install or an uninstall: the Agent connections switches and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
     func runHook(_ agent: HookAgent, _ command: HookCommand) {
         // The installers rewrite the same file and take no lock, so not while an approval change does.
@@ -2218,10 +2234,9 @@ final class IslandController: NSObject {
         case .recentFolder(let index): newTaskModel.selectRecent(index)
         case .modelList: newTaskModel.toggleList(.model)
         case .effortList: newTaskModel.toggleList(.effort)
-        case .pickModel(let index):
-            newTaskModel.pickModel(index)
-            if newTaskModel.customEditing { ensureKeyForTyping() }  // Custom… opens a field that takes typing focus
-        case .pickEffort(let index): newTaskModel.pickEffort(index)
+        case .pickChoice(let kind):
+            newTaskModel.pick(kind)
+            if kind == .custom, newTaskModel.customEditing { ensureKeyForTyping() }
         case .commitCustom:
             newTaskModel.commitCustom()
             if !newTaskModel.customEditing { panel?.makeFirstResponder(nil) }
@@ -2365,8 +2380,9 @@ final class IslandController: NSObject {
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
     }
 
-    private func setFinderOpen(_ open: Bool, query: String = "") {
-        guard ui.finderOpen != open, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen else { return }
+    private func setFinderOpen(_ open: Bool, query: String = "", replaceQuery: Bool = false) {
+        guard ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen,
+              ui.finderOpen != open || (open && replaceQuery) else { return }
         recoveryLayoutChangedAt = now
         preserveFinderOnResign = false
         if open {
@@ -2377,7 +2393,11 @@ final class IslandController: NSObject {
         }
         keyHighlighted = false
         ui.hovered = nil
-        ui.finderQuery = query
+        if ui.finderQuery == query {
+            ui.finderInitialSelection = ui.resolveFinderSelection?(query)
+        } else {
+            ui.finderQuery = query
+        }
         ui.scrollRequest = nil
         withAnimation(Motion.open) {
             ui.finderOpen = open
@@ -2473,8 +2493,10 @@ final class IslandController: NSObject {
 
     private func defaultFinderTarget(in rows: [IslandTarget]) -> IslandTarget? {
         guard ui.finderOpen else { return nil }
-        // An answered question can disappear while its row is still selected.
-        if case .jump? = ui.hovered, SessionMatch.questionsOnly(ui.finderQuery) { return nil }
+        if SessionMatch.liveFilterActive(ui.finderQuery) {
+            if case .jump? = ui.hovered { return nil }
+            if let initial = ui.finderInitialSelection { return rows.contains(initial) ? initial : nil }
+        }
         return rows.first(where: \.inList)
     }
 
@@ -2525,12 +2547,14 @@ final class IslandController: NSObject {
             if action == .close { set(.collapsed) }
             return
         }
+        let isDeletingClip = model.clipDeletion != nil
+        let recovery = isDeletingClip ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny, .tab:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
-            if model.textFocused {
+            if model.textFocused && !isDeletingClip {
                 panel?.makeFirstResponder(nil)
                 model.setTextFocused(false)
             } else {
@@ -2539,8 +2563,16 @@ final class IslandController: NSObject {
         case .left:
             settingsBack(model)
         case .move(let delta):
-            let order = model.keyRows.map(IslandTarget.settings) + recoveryKeys
-            guard let next = KeyPolicy.next(current: ui.hovered, order: order, delta: delta) else { return }
+            let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
+            let current: IslandTarget?
+            if isDeletingClip {
+                current = model.keyFocus.map(IslandTarget.settings)
+            } else if case .picker = model.route, let focus = highlightedSettingsRow(model) {
+                current = .settings(focus)
+            } else {
+                current = ui.hovered
+            }
+            guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if case .settings(let row) = next {
                 keyHighlighted = true
                 ui.hovered = next
@@ -2550,10 +2582,10 @@ final class IslandController: NSObject {
                 selectWithKeyboard(next)
             }
         case .activate:
-            if let target = highlightedRecovery { perform(target) }
+            if let target = recovery { perform(target) }
             else if let row = highlightedSettingsRow(model) { performSettings(model.activation(of: row)) }
         case .space:
-            if let target = highlightedRecovery { perform(target) }
+            if let target = recovery { perform(target) }
             else if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
         case .right:
             if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
@@ -2592,8 +2624,16 @@ final class IslandController: NSObject {
     /// The user removes a session: no sound, and it stays gone until it is used again.
     func dismissSession(_ id: String) {
         guard store.sessions[id] != nil else { return }
-        if ui.hovered?.sessionID == id { ui.hovered = nil }
+        if ui.hovered?.sessionID == id, !holdFilteredSelection(of: id) { ui.hovered = nil }
         store.dismiss(id)
+    }
+
+    /// Keep Return from falling through to another result until the pointer or highlight moves.
+    @discardableResult
+    private func holdFilteredSelection(of id: String) -> Bool {
+        guard ui.finderOpen, ui.hovered == .jump(id), SessionMatch.liveFilterActive(ui.finderQuery) else { return false }
+        keyHighlighted = true
+        return true
     }
 
     // MARK: Approvals
@@ -2756,8 +2796,7 @@ final class IslandController: NSObject {
 
     // MARK: Menu
 
-    /// Right-click and ctrl-click. The gear opens settings instead; this is the way to Quit and the hooks.
-    /// On a live row the menu starts with "Remove session".
+    /// Right-click and ctrl-click show the menu for the session or for Bellhop itself.
     func showMenu(with event: NSEvent, in view: NSView) {
         let id = host.flatMap { shown != .collapsed ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
         present(makeMenu(removing: id), using: presentSettingsMenu ?? { NSMenu.popUpContextMenu($0, with: event, for: view) })
@@ -2777,19 +2816,23 @@ final class IslandController: NSObject {
     }
 
     func makeMenu(removing sessionID: String? = nil) -> NSMenu {
-        // The menu shows cached statuses and refreshes both for the next open.
-        readClaudeStatus(thenEnd: false)
-        codexHooks.refresh()
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        if let sessionID {
-            addSessionActions(for: sessionID, to: menu)
+        let connections = "\(SystemRows.agentConnectionsTitle)…"
+        if let sessionID, let session = store.sessions[sessionID], let context = store.sessionContext(for: sessionID) {
+            let target = SessionMenuTarget(id: sessionID, context: context)
+            addSessionActions(for: session, target: target, to: menu)
             let remove = NSMenuItem(title: "Remove session", action: #selector(menuRemoveSession(_:)), keyEquivalent: "")
             remove.target = self
-            remove.representedObject = sessionID
+            remove.representedObject = target
             menu.addItem(remove)
             menu.addItem(.separator())
+            let item = NSMenuItem(title: connections, action: #selector(menuOpenConnections(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = target
+            menu.addItem(item)
+            return menu
         }
 
         let title = NSMenuItem(title: "Bellhop", action: nil, keyEquivalent: "")
@@ -2797,7 +2840,7 @@ final class IslandController: NSObject {
         menu.addItem(title)
         menu.addItem(.separator())
 
-        func item(_ title: String, _ action: Selector?, on: Bool? = nil, enabled: Bool = true) {
+        func item(_ title: String, _ action: Selector, on: Bool? = nil, enabled: Bool = true) {
             let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
             i.target = self
             i.isEnabled = enabled
@@ -2805,14 +2848,13 @@ final class IslandController: NSObject {
             menu.addItem(i)
         }
 
-        let claudeInstalled = (sharedHooks.claude.lastCount ?? 0) > 0
-        item(claudeInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
-        item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: claudeInstalled)
-        menu.addItem(.separator())
-        let codex = codexHooks.state
-        item(codex.menuStatus, nil, enabled: false)
-        item(codex.installTitle, #selector(menuCodexInstall))
-        item("Remove Codex Hooks", #selector(menuCodexUninstall), enabled: codex.installed)
+        let followUps = store.followUpCount
+        if followUps > 0 {
+            item("Show Follow-ups (\(followUps))", #selector(menuShowFollowUps), enabled: !ui.settingsOpen && !ui.newTaskOpen)
+            menu.addItem(.separator())
+        }
+
+        item(connections, #selector(menuOpenConnections(_:)))
         menu.addItem(.separator())
         item("Play Sounds", #selector(menuSound), on: soundStore.settings.enabled)
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
@@ -2822,12 +2864,16 @@ final class IslandController: NSObject {
         return menu
     }
 
-    private func addSessionActions(for id: String, to menu: NSMenu) {
-        guard let session = store.sessions[id] else { return }
+    private struct SessionMenuTarget {
+        let id: String
+        let context: UUID
+    }
+
+    private func addSessionActions(for session: AgentSession, target: SessionMenuTarget, to menu: NSMenu) {
         func add(_ title: String, _ action: Selector) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
-            item.representedObject = id
+            item.representedObject = session.id
             menu.addItem(item)
         }
         if let pullRequest = session.pullRequest {
@@ -2841,6 +2887,13 @@ final class IslandController: NSObject {
         if newTaskSeed(for: session) != nil {
             add("New Task Here…", #selector(menuNewTaskHere(_:)))
         }
+        let marked = session.markedForFollowUp
+        let title = marked ? "Clear Follow-up" : "Mark for Follow-up"
+        let action = marked ? #selector(menuClearFollowUp(_:)) : #selector(menuMarkForFollowUp(_:))
+        let followUp = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        followUp.target = self
+        followUp.representedObject = target
+        menu.addItem(followUp)
     }
 
     /// Reads the session again: a pull request that went away while the menu was open opens nothing.
@@ -2884,21 +2937,41 @@ final class IslandController: NSObject {
         newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
         guard newTaskModel.folder == seed.folder, newTaskModel.harness == seed.harness else { return }
         if ui.mode == .peek { set(.expanded, opener: .click) }
+        // A context menu can end outside the composer. Wait for the pointer to return.
+        leaveHeld = true
         setNewTaskOpen(true)
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String else { return }
-        dismissSession(id)
+        guard let target = item.representedObject as? SessionMenuTarget,
+              store.sessionContext(for: target.id) == target.context else { return }
+        dismissSession(target.id)
     }
 
-    @objc private func menuInstall() { runHook(.claude, .installing) }
+    @objc private func menuMarkForFollowUp(_ item: NSMenuItem) { setFollowUp(true, for: item) }
 
-    @objc private func menuUninstall() { runHook(.claude, .removing) }
+    @objc private func menuClearFollowUp(_ item: NSMenuItem) { setFollowUp(false, for: item) }
 
-    @objc private func menuCodexInstall() { runHook(.codex, .installing) }
+    private func setFollowUp(_ marked: Bool, for item: NSMenuItem) {
+        guard let target = item.representedObject as? SessionMenuTarget else { return }
+        if store.setFollowUp(marked, for: target.id, context: target.context), !marked {
+            holdFilteredSelection(of: target.id)
+        }
+    }
 
-    @objc private func menuCodexUninstall() { runHook(.codex, .removing) }
+    @objc private func menuShowFollowUps() {
+        guard !ui.settingsOpen, !ui.newTaskOpen, store.followUpCount > 0 else { return }
+        if ui.mode != .expanded { set(.expanded, opener: .menu) }
+        setFinderOpen(true, query: SessionMatch.followUpFilter + " ", replaceQuery: true)
+    }
+
+    @objc private func menuOpenConnections(_ item: NSMenuItem) {
+        if let target = item.representedObject as? SessionMenuTarget,
+           store.sessionContext(for: target.id) != target.context { return }
+        if ui.mode != .expanded { set(.expanded, opener: .click) }
+        leaveHeld = true
+        performSettings(.openHooks)
+    }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
 

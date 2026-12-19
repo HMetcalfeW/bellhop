@@ -23,6 +23,10 @@ extension SettingsHolds {
 }
 
 enum SettingsServices {
+    static func appearance(defaults: AppearanceDefaults = UserDefaults.standard) -> IslandAppearance {
+        IslandAppearance(AppearancePreferences.Store(defaults: defaults).load())
+    }
+
     /// The registration point for song sources. Day one is the local Music library.
     static func libraries() -> [SongLibrary] { [MusicLibrary()] }
 

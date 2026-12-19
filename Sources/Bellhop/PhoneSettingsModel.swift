@@ -189,11 +189,11 @@ final class PhoneSettingsModel {
     }
 
     func summary(for agent: PhoneAlertAgent, preferences: PhoneNotifications.Preferences) -> String {
-        let count = SoundMoment.allCases.filter { preferences.alertEnabled(bucket: agent.rawValue, moment: $0) }.count
-        switch count {
+        let moments = SoundMoment.allCases.filter { preferences.alertEnabled(bucket: agent.rawValue, moment: $0) }
+        switch moments.count {
         case 0: return "Off"
-        case SoundMoment.allCases.count: return "All \(count)"
-        default: return "\(count) of \(SoundMoment.allCases.count)"
+        case SoundMoment.allCases.count: return "All alerts"
+        default: return moments.map(\.label).joined(separator: ", ")
         }
     }
 

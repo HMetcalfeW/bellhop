@@ -321,9 +321,11 @@ adds one extra hook to that agent's settings. It applies to sessions started fro
 restart the ones already open. Turning it off takes effect at once. The hook is removed a
 moment later, unless phone approval for that agent still needs it.
 
-**Answer.** The request shows its tool, folder and the whole command or change, up to 20 rows;
-a character that would draw blank, wide, right to left or outside the box shows as a small
-chip with its code. The buttons are dimmed for the first second.
+**Answer.** The request shows its tool, folder and the whole command or change in small
+monospaced type (10.5 pt, about 70 characters a row), up to 24 rows; a character that would
+draw blank, wide, right to left or outside the box shows as a small chip with its code. The
+buttons are dimmed for the first second. A request that does not fit says, in one line, that it
+can only be denied or answered in the terminal.
 
 - Click **Allow** or **Deny**.
 - Or, with the card highlighted (move to it with **↓** or **Tab**), press **Command-Return** to
@@ -465,6 +467,12 @@ Click **Questions** under **Needs you**, or type `is:question` in search, to fin
 sessions with unanswered questions. Add a project name to narrow the results. Each row shows
 the first question, how long it has been waiting and how many more are pending. Jump to the
 session to answer there. Bellhop counts structured questions only and keeps them in memory.
+
+Right-click a live session in the island and choose **Mark for Follow-up**. To find your marks,
+choose **Show Follow-ups** from the island’s context menu or type `is:follow-up` in search.
+Add a project name or `is:question` to narrow the results. Finder shows a bookmark beside each
+marked session. Choose **Clear Follow-up** from the session’s menu to remove the mark. Marks
+last until the session leaves the island or Bellhop quits.
 
 ### Start a task
 

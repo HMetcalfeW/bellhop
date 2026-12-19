@@ -81,6 +81,11 @@ final class HarnessSettingsStore {
 
     func load(_ harness: AgentHarness) -> Load { loads[harness] ?? .idle }
 
+    func hasPendingRead(_ harness: AgentHarness, cwd: String?) -> Bool {
+        guard let request = started[harness], request.cwd == cwd else { return false }
+        return load(harness) == .loading
+    }
+
     /// The last good snapshot of `harness` read for `cwd` (nil: "Your defaults"), or nil.
     func snapshot(_ harness: AgentHarness, cwd: String?) -> HarnessSnapshot? {
         kept[Kept(harness: harness, cwd: cwd)]

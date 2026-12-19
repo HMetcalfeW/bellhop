@@ -4,7 +4,7 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, test-entry, hang-guard)
+#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, ci-changes, test-entry, hang-guard)
 #
 # Every script stage, and swift test, runs under scripts/hang-guard.sh as a background job whose
 # output goes through a fifo to tee, so that a signal sent to this script alone is acted on at once.
@@ -321,6 +321,7 @@ if [ "$what" = all ]; then
   stage "install-main" guarded_stage bash "$stages/test-install-main.sh"
   stage "check-banned" guarded_stage bash "$stages/test-check-banned.sh"
   stage "ci-workflows" guarded_stage bash "$stages/test-ci-workflows.sh"
+  stage "ci-changes" guarded_stage bash "$stages/test-ci-changes.sh"
   stage "test-entry" guarded_stage bash "$stages/test-test-entry.sh"
   stage "hang-guard" guarded_stage bash "$stages/test-hang-guard.sh"
 fi

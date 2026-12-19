@@ -56,9 +56,10 @@ struct PhoneSettingsPage: View {
             PhoneSwitchRow(title: "Pause phone alerts", on: preferences.paused, action: .togglePaused,
                            ui: ui, place: .first, enabled: browsing)
             PhoneSwitchRow(title: "Only when I’m away", on: preferences.onlyWhenAway, action: .toggleAway,
-                           ui: ui, place: .last, enabled: browsing)
+                           ui: ui, place: preferences.onlyWhenAway ? .middle : .last, enabled: browsing)
             if preferences.onlyWhenAway {
                 awayThreshold(preferences.awayMinutes)
+                SettingsGroupFooter(text: "Locking this Mac or putting the display to sleep counts as away immediately.")
             } else {
                 SettingsGroupFooter(text: "Alerts can arrive while you’re using this Mac.")
             }
@@ -66,19 +67,23 @@ struct PhoneSettingsPage: View {
     }
 
     private func awayThreshold(_ minutes: Int) -> some View {
-        HStack(spacing: 4) {
-            Text("After \(minutes) min idle, or immediately on lock or display sleep.")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.text3)
-                .accessibilityLabel("After \(minutes) minutes idle, or immediately on lock or display sleep.")
-            Spacer(minLength: 8)
+        SettingsRow(place: .last) {
+            Text("Idle delay")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.text1)
+                .accessibilityValue(minutes == 1 ? "1 minute" : "\(minutes) minutes")
+            Spacer(minLength: SettingsGrid.gap)
+            Text("\(minutes) min")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.text2)
+                .monospacedDigit()
+                .accessibilityHidden(true)
+                .padding(.trailing, SettingsGrid.gap)
             PhoneButton("−", accessibilityLabel: "Decrease idle time", action: .decreaseAway,
                         ui: ui, enabled: browsing && minutes > 1)
             PhoneButton("+", accessibilityLabel: "Increase idle time", action: .increaseAway,
                         ui: ui, enabled: browsing && minutes < Int.max)
         }
-        .padding(.horizontal, SettingsGrid.pad)
-        .padding(.top, 4)
     }
 
     private func moments(_ preferences: PhoneNotifications.Preferences) -> some View {

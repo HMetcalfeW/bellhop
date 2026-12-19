@@ -24,7 +24,7 @@ private struct StatusCase: CustomTestStringConvertible, Sendable {
     /// The row's detail line; it is also the root value when this provider is the chosen one and cannot run.
     let detail: String
     let ready: Bool
-    /// An unsupported status: the row is dimmed and skipped unless it is already the chosen one.
+    /// An unsupported status cannot be activated.
     let unsupported: Bool
     var testDescription: String { "\(status)" }
 }
@@ -49,11 +49,10 @@ struct SmartSettingsOnDeviceTests {
         let row = onDeviceRow(chosen)
         #expect(row?.title == "On-Device")
         #expect(row?.selected == true)
-        #expect(row?.button == nil)
-        #expect(row?.detail == SmartLine(item.detail, item.ready ? .neutral : .warning))
-        #expect(row?.dimmed == false, "the chosen row is always reachable, so it can be left")
+        #expect(row?.setup == nil && row?.activation == nil)
+        #expect(row?.detail == (item.ready ? nil : SmartLine(item.detail, .warning)))
         #expect(chosen.isReady == item.ready)
-        #expect(chosen.canSelect(.onDevice))
+        #expect(chosen.canSelect(.off))
     }
 
     @Test(arguments: statusCases)
@@ -66,33 +65,34 @@ struct SmartSettingsOnDeviceTests {
     }
 
     @Test(arguments: statusCases)
-    private func anUnchosenRowIsPlainAndOnlyAnUnsupportedOneIsDimmed(_ item: StatusCase) {
+    private func anUnchosenRowIsPlainAndShowsActivationOnSupportedMacs(_ item: StatusCase) {
         let other = state(.off, item.status)
         let row = onDeviceRow(other)
         #expect(row?.selected == false)
-        #expect(row?.detail == SmartLine(item.detail, .neutral), "no dot until it is the one in use")
-        #expect(row?.dimmed == item.unsupported)
+        #expect(row?.detail == (item.ready ? nil : SmartLine(item.detail)), "no dot until it is the one in use")
+        #expect((row?.activation == nil) == item.unsupported)
         #expect(other.canSelect(.onDevice) == !item.unsupported)
         #expect(!other.isReady)
     }
 
     @Test func aPausedProviderKeepsItsRowAndTheRootSaysNotResponding() {
         let paused = state(.onDevice, .available, problem: .notResponding)
-        #expect(onDeviceRow(paused)?.detail == SmartLine("Apple Intelligence · titles only · stays on this Mac"))
-        #expect(onDeviceRow(paused)?.dimmed == false)
+        #expect(onDeviceRow(paused)?.disclosure == "Apple Intelligence · titles only · stays on this Mac")
         #expect(SmartCopy.rootValue(paused) == SmartLine("Not responding", .error))
+        #expect(SmartCopy.activeSource(paused) == "On-Device is paused · Not responding")
         #expect(paused.isReady, "the pause belongs to the service; the model itself is fine")
     }
 
     @Test func theDailyLimitShowsOnTheRootAndAStatusThatBlocksOutranksIt() {
         #expect(SmartCopy.rootValue(state(.onDevice, .available, today: 500)) == SmartLine("Daily limit reached", .error))
+        #expect(SmartCopy.activeSource(state(.onDevice, .available, today: 500)) == "On-Device is paused · Daily limit reached")
         #expect(SmartCopy.rootValue(state(.onDevice, .notReady, problem: .notResponding)) == SmartLine("Model not ready", .warning))
     }
 
     @Test func theModelRowNamesTheOneSystemModelAndHasNothingToPick() {
         let row = SmartCopy.modelRow(state(.onDevice))
-        #expect(row == SmartModelFieldRow(label: "Model", kind: .fixed(value: "Apple on-device model"), dimmed: false, problem: nil))
-        #expect(SmartCopy.modelRow(state(.off)).kind == .picker(value: "Haiku 5.5"), "the other providers are unchanged")
+        #expect(row == SmartModelFieldRow(label: "Model", kind: .fixed(value: "Apple on-device model"), problem: nil))
+        #expect(SmartCopy.modelRow(state(.onDevice, .notReady)) == nil)
     }
 
     @Test(arguments: statusCases)
@@ -103,22 +103,19 @@ struct SmartSettingsOnDeviceTests {
         #expect(SmartCopy.sendTestRow(tested).value == SmartLine("\"Speed up hover\" · 0.7 s"))
     }
 
-    @Test func eachProviderHasItsOwnFooterAndOffKeepsTheGeneralOne() {
-        #expect(SmartCopy.providerFooter(state(.off)) == SmartCopy.providerFooter)
-        #expect(SmartCopy.providerFooter(state(.claudeAPI)) == "Sent to api.anthropic.com with your key.")
-        #expect(SmartCopy.providerFooter(state(.command)) == "Given to the program you chose, on this Mac.")
-        #expect(SmartCopy.providerFooter(state(.onDevice))
-                == "Names sessions only, on this Mac, with Apple's model: no key and no network. The model changes with macOS updates.")
-        #expect(Set(SmartProvider.allCases.map { SmartCopy.providerFooter(state($0)) }).count == SmartProvider.allCases.count)
+    @Test func eachProviderDisclosesWhereItsDataGoesBeforeActivation() {
+        #expect(SmartCopy.activeSource(state(.off)) == "Smart Titles is off")
+        #expect(SmartCopy.privacyDetail(.off) == "Bellhop makes no Smart Titles requests.")
+        #expect(SmartCopy.privacyDetail(.claudeAPI).contains("api.anthropic.com with your API key"))
+        #expect(SmartCopy.privacyDetail(.command).contains("can send that data elsewhere"))
+        #expect(SmartCopy.providerRows(state(.off)).map(\.disclosure) == SmartProvider.allCases.map(SmartCopy.disclosure))
     }
 
     @Test func everyOnDeviceStringSaysTitlesOnlyAndNothingLeavesTheMac() {
-        #expect(SmartCopy.onDeviceReady.contains("titles only"))
-        #expect(SmartCopy.onDeviceFooter.contains("Names sessions only"))
-        #expect(SmartCopy.onDeviceFooter.contains("no key") && SmartCopy.onDeviceFooter.contains("no network"))
-        #expect(SmartCopy.sentFooter.contains("On-Device: runs on this Mac and sends nothing."))
+        #expect(SmartCopy.disclosure(.onDevice).contains("titles only"))
+        #expect(SmartCopy.privacyDetail(.onDevice).contains("Inference stays on this Mac"))
         // It offers no turn line, so no On-Device string promises one.
-        let strings = [SmartCopy.onDeviceReady, SmartCopy.onDeviceFooter] + statusCases.map(\.detail)
+        let strings = [SmartCopy.disclosure(.onDevice), SmartCopy.privacyDetail(.onDevice)] + statusCases.map(\.detail)
         #expect(!strings.contains { $0.localizedCaseInsensitiveContains("turn") || $0.localizedCaseInsensitiveContains("summar") })
     }
 

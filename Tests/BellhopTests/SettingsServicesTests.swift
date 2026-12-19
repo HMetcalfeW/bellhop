@@ -368,6 +368,82 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.mode == .collapsed, "in the session list Esc closes, as before")
     }
 
+    @Test(arguments: [KeyAction.close, .activate, .space])
+    func escapeReturnAndSpaceAllCancelFromTheInitialClipDeletionFocus(key: KeyAction) throws {
+        let rig = Rig()
+        let (slot, file) = try openSharedClipDeletion(rig)
+        let before = rig.model.settings
+        rig.ui.hovered = .settings(.confirmClipDeletion("shared"))
+        rig.controller.handle(key)
+        #expect(rig.model.route == .picker(slot))
+        #expect(rig.model.clipDeletion == nil)
+        #expect(rig.model.query == "shared")
+        #expect(rig.model.settings == before)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func deletionRequiresAnIntentionalKeyboardMoveAndDropsAnEarlyPointerClick() throws {
+        let rig = Rig()
+        let (_, file) = try openSharedClipDeletion(rig)
+        let target = IslandTarget.settings(.confirmClipDeletion("shared"))
+        let changed = rig.controller.settingsChangeSince(10, for: target)
+        #expect(changed == 0)
+        let click = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 2, sinceSettingsChange: changed)
+        #expect(InteractionPolicy.click(click) == .none)
+        #expect(rig.model.keyFocus == .cancelClipDeletion)
+
+        rig.controller.handle(.move(1))
+        #expect(rig.model.keyFocus == .confirmClipDeletion("shared"))
+        rig.controller.handle(.activate)
+        #expect(rig.model.clipDeletion == nil)
+        #expect(rig.model.settings.clips.isEmpty)
+        #expect(rig.model.settings.choices.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func aRemovalErrorArmsTheGuardAgainWhenRetryAppears() throws {
+        let rig = Rig()
+        let (_, file) = try openSharedClipDeletion(rig, copyIsFolder: true)
+        let target = IslandTarget.settings(.confirmClipDeletion("shared"))
+        let before = rig.model.settings
+        rig.controller.uptime = { 15 }
+        rig.controller.perform(target)
+        #expect(rig.model.clipDeletionFailure == .removeFailed)
+        #expect(rig.model.keyFocus == .cancelClipDeletion)
+        #expect(rig.model.settings == before)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(rig.controller.settingsChangeSince(15, for: target) == 0)
+    }
+
+    private func openSharedClipDeletion(_ rig: Rig, copyIsFolder: Bool = false) throws -> (SoundSlot, URL) {
+        let clip = ClipMeta(id: "shared", name: "Shared clip", file: "shared.m4a", duration: 1,
+                            created: Date(timeIntervalSince1970: 0), origin: ClipOrigin(kind: .file, name: "source.wav"))
+        let file = rig.model.store.clipsDir.appendingPathComponent(clip.file)
+        if copyIsFolder {
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        } else {
+            try Data("saved copy".utf8).write(to: file)
+        }
+        let slot = SoundSlot(bucket: "claude", moment: .attention)
+        rig.model.store.update {
+            $0.clips = [clip]
+            $0.set(.clip(clip.id), bucket: slot.bucket, moment: slot.moment)
+            $0.set(.clip(clip.id), bucket: "codex", moment: .finished)
+        }
+        rig.controller.uptime = { 5 }
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.editSlot(slot)))
+        rig.controller.perform(.settings(.tab(.files)))
+        rig.model.setQuery("shared")
+        rig.model.setTextFocused(true)
+        rig.controller.uptime = { 10 }
+        rig.controller.perform(.settings(.deleteClip(clip.id)))
+        try #require(rig.model.clipDeletion != nil)
+        #expect(!rig.model.textFocused)
+        #expect(rig.model.keyFocus == .cancelClipDeletion)
+        return (slot, file)
+    }
+
     @Test func theRowKeysBelongToSettingsNotTheList() {
         let rig = Rig()
         rig.ui.hovered = .settings(.openHooks)

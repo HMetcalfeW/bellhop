@@ -37,6 +37,40 @@ import Testing
         #expect(unknownLabel.full == "5h <1% left · reset unknown")
     }
 
+    @Test func usageStripPairsEachRemainingAmountWithItsReset() throws {
+        let now = at(0)
+        let short = try #require(LimitWindow(minutes: 300, used: 15, reset: at(300).timeIntervalSince1970))
+        let week = try #require(LimitWindow(minutes: 10_080, used: 80, reset: nil))
+        let third = try #require(LimitWindow(minutes: nil, used: 0, reset: nil))
+        let cases: [([LimitWindow], [String])] = [
+            ([week], ["Week 20% left · reset unknown"]),
+            ([third, week, short], ["5h 85% left · resets in 5m", "Week 20% left · reset unknown"])
+        ]
+        for (windows, expected) in cases {
+            let reading = UsageReading(windows: windows, seenAt: now)
+            let summary = UsageSummary(reading: reading, failure: nil, now: now)
+            let labels = UsageStrip.windows(summary, now: now)
+            #expect(labels.map(\.full) == expected)
+            #expect(labels.map(\.isLow) == (expected.count == 1 ? [true] : [false, true]))
+        }
+    }
+
+    @Test func usageStripFreshnessIncludesTheAgeAndKeepsPickerWording() throws {
+        let window = try #require(LimitWindow(minutes: 300, used: 20, reset: at(7200).timeIntervalSince1970))
+        let reading = UsageReading(windows: [window], seenAt: at(0))
+        let cases: [(UsageReading?, Date, String, String)] = [
+            (nil, at(0), "No usage reading", "No usage reading"),
+            (reading, at(120), "Read 2m ago", "Read 2m ago"),
+            (reading, at(3660), "Stale · 1h 1m ago", "Stale · 1h 1m ago"),
+            (reading, at(7200), "Reset · 2h ago", "Reset · reading 2h ago")
+        ]
+        for (reading, now, strip, picker) in cases {
+            let summary = UsageSummary(reading: reading, failure: nil, now: now)
+            #expect(UsageLabel.detail(summary, now: now, compact: true) == strip)
+            #expect(UsageLabel.detail(summary, now: now) == picker)
+        }
+    }
+
     @Test func claudeRateLimitFailureExpiresAndClearsAfterSuccess() {
         let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support)
         usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: at(1))
@@ -177,22 +211,35 @@ import Testing
         let line = UsageLabel.waitingLine
         #expect(line.text == "No reading yet")
         #expect(line.detail == "Start a new Antigravity session to read it")
-        #expect(line.accessibility == "\(line.text). \(line.detail).")
-        #expect(line.accessibility == "No reading yet. Start a new Antigravity session to read it.")
+        #expect(line.accessibility(source: .agy) == "Antigravity. No reading yet. Start a new Antigravity session to read it.")
         let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        let words = [line.text, line.detail].map { ($0 as NSString).size(withAttributes: [.font: font]).width }
-        let room = Metrics.expandedWidth - 2 * 20 - UsageStrip.nameWidth - 2 * 8
-        #expect(words.reduce(0, +) < room, "both fit on one line: \(words) of \(room) pt")
+        let instruction = (line.detail as NSString).size(withAttributes: [.font: font]).width
+        let room = Metrics.expandedWidth - 2 * UsageStrip.horizontalInset - UsageStrip.nameWidth - UsageStrip.columnSpacing
+        #expect(instruction <= room)
+        #expect((line.text as NSString).size(withAttributes: [.font: font]).width <= UsageStrip.nameWidth)
     }
 
-    @Test func aWaitingSummaryUsesTheWaitingDetailAndAnyOtherUsesItsOwn() throws {
-        let now = Date()
-        let waiting = usage(agy: .installed, sources: []).summary(for: .agy, now: now)
-        #expect(UsageLabel.detail(waiting, waiting: true, now: now) == UsageLabel.waitingLine.detail)
-        #expect(UsageLabel.detail(waiting, waiting: false, now: now) == "No usage reading")
-        let fresh = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-120)).summary(for: .agy, now: now)
-        #expect(UsageLabel.detail(fresh, waiting: false, now: now) == UsageLabel.detail(fresh, now: now))
-        #expect(UsageLabel.detail(fresh, waiting: false, now: now) == "Read 2m ago")
+    @Test func theUsageColumnsFitLongAgesAndResetTimesAtIslandWidth() throws {
+        let minutes = 52_559_999
+        let seconds = Double(minutes) * 60
+        let now = at(0)
+        let window = try #require(LimitWindow(minutes: minutes, used: 0, reset: at(seconds).timeIntervalSince1970))
+        let expired = try #require(LimitWindow(minutes: minutes, used: 0, reset: now.timeIntervalSince1970))
+        let reading = UsageReading(windows: [window], seenAt: at(-seconds))
+        let stale = UsageSummary(reading: reading, failure: nil, now: now)
+        let reset = UsageSummary(reading: UsageReading(windows: [expired], seenAt: at(-seconds)), failure: nil, now: now)
+        let label = UsageLabel.window(window, now: now)
+        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        for (summary, expected) in [(stale, "Stale · 36499d 23h ago"), (reset, "Reset · 36499d 23h ago")] {
+            let detail = UsageLabel.detail(summary, now: now, compact: true)
+            #expect(detail == expected)
+            #expect(width(detail) <= UsageStrip.nameWidth)
+        }
+        #expect(width(label.remaining) <= UsageStrip.windowWidth)
+        #expect(width(label.reset) <= UsageStrip.windowWidth)
+        let columns = UsageStrip.nameWidth + 2 * (UsageStrip.columnSpacing + UsageStrip.windowWidth)
+        #expect(columns + 2 * UsageStrip.horizontalInset <= Metrics.expandedWidth)
     }
 
     @Test func aRealReadingNeverReadsAsWaiting() throws {

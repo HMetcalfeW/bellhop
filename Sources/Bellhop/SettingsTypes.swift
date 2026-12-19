@@ -10,6 +10,10 @@ enum PickerTab: Hashable {
     case builtin, files, library(String), search
 }
 
+enum SoundPickerPreview: Hashable {
+    case choice(SoundChoice), defaultSound, song(String), track(Int)
+}
+
 /// The settings menu's pages. `root` is the menu; `main` stays the name of the Sounds page.
 enum SettingsRoute: Equatable {
     case root
@@ -77,7 +81,8 @@ enum SettingsAction: Hashable {
     case open, openHooks, back, toggleEnabled
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
     case tab(PickerTab)
-    case choose(SoundChoice), clipTone(String), chooseFile, deleteClip(String)
+    case choose(SoundChoice), previewPicker(SoundPickerPreview), clipTone(String), chooseFile, deleteClip(String)
+    case cancelClipDeletion, confirmClipDeletion(String)
     case librarySongs, libraryPlaylists, libraryPlaylist(String)
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
@@ -102,15 +107,16 @@ enum SettingsAction: Hashable {
     /// blocked-state button sits inside the clipped list region (`PickerList`).
     var inList: Bool {
         switch self {
+        case .previewPicker(.defaultSound): false
         case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
-             .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult,
+             .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult, .previewPicker,
              .smart(.chooseModel):
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
-             .submitSearch, .openStore, .playDraft, .saveDraft,
+             .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
@@ -123,7 +129,7 @@ enum SettingsAction: Hashable {
     /// Doing it twice in a row changes nothing more (a preview, the gear), so a fast repeat is honoured.
     var survivesRepeatedClicks: Bool {
         switch self {
-        case .playSlot, .playDraft, .open: true
+        case .playSlot, .playDraft, .previewPicker, .open: true
         default: false
         }
     }
@@ -134,6 +140,7 @@ enum SettingsAction: Hashable {
     var isRow: Bool {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
+             .cancelClipDeletion, .confirmClipDeletion,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
@@ -143,7 +150,7 @@ enum SettingsAction: Hashable {
         case .agents(let action): action.isRow
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
             false
-        case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
+        case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction, .previewPicker,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook,
              .confirmApprovalOn, .cancelApprovalOn, .repairApproval:
@@ -191,7 +198,6 @@ enum SettingsLayout {
     static let footerLineHeight: CGFloat = 15
 
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
-    /// Four 48 pt provider rows, the footer and the four rows under it.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
@@ -204,7 +210,7 @@ enum SettingsLayout {
     static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
-    static let phoneConfigured: CGFloat = 468
+    static let phoneConfigured: CGFloat = 488
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.

@@ -282,8 +282,8 @@ import Testing
         rig.act(.toggleMoment(.claude, .finished))
         rig.act(.toggleMoment(.codex, .finished))
         let prefs = try #require(rig.phone.preferences)
-        #expect(rig.phone.summary(for: .claude, preferences: prefs) == "2 of 3")
-        #expect(rig.phone.summary(for: .codex, preferences: prefs) == "All 3")
+        #expect(rig.phone.summary(for: .claude, preferences: prefs) == "Needs you, Error")
+        #expect(rig.phone.summary(for: .codex, preferences: prefs) == "All alerts")
         rig.model.perform(.back)
         rig.act(.togglePaused)
         #expect(rig.phone.rootValue == "Paused")
@@ -293,6 +293,32 @@ import Testing
         rig.act(.togglePaused)
         #expect(rig.phone.rootValue == "On")
         #expect(rig.phone.preferences?.alertEnabled(bucket: "claude", moment: .finished) == false)
+    }
+
+    @Test func differentEnabledMomentsHaveDifferentSummariesEvenWithEqualCounts() throws {
+        let phone = PhoneSettingsDemoState.equalCounts.makeModel().phone
+        let preferences = try #require(phone.preferences)
+        #expect(phone.summary(for: .claude, preferences: preferences) == "Needs you, Error")
+        #expect(phone.summary(for: .codex, preferences: preferences) == "Needs you, Finished")
+    }
+
+    @Test func aSingleEnabledMomentUsesItsNameAndNoEnabledMomentsReadOff() throws {
+        let rig = try Rig(paired: true)
+        rig.act(.moments(.codex))
+        rig.act(.toggleMoment(.codex, .attention))
+        rig.act(.toggleMoment(.codex, .finished))
+        let single = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: .codex, preferences: single) == "Error")
+        rig.act(.toggleMoment(.codex, .error))
+        let off = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: .codex, preferences: off) == "Off")
+        #expect(rig.phone.summary(for: .claude, preferences: off) == "All alerts")
+    }
+
+    @Test func withoutPairingThePageOnlyOffersSetup() throws {
+        let rig = try Rig()
+        #expect(rig.phone.preferences == nil)
+        #expect(rig.model.keyRows == [.phone(.setup)])
     }
 
     @Test(arguments: [true, false])
@@ -502,34 +528,35 @@ import Testing
             return host.fittingSize.height
         }
 
-        for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .disconnect, .testError] {
+        for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .equalCounts, .disconnect, .testError] {
             let model = demo.makeModel()
             let height = fittingHeight(model)
-            #expect(height <= SettingsLayout.phoneConfigured, "\(demo): \(height) > \(SettingsLayout.phoneConfigured)")
+            #expect(height + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured,
+                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(SettingsLayout.phoneConfigured)")
         }
 
         let rig = try Rig(paired: true)
         rig.phone.testResult = .sent
-        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured)
 
         rig.act(.askDisconnect)
         #expect(rig.phone.confirmingDisconnect && rig.phone.deliveryStatus != nil)
-        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
         rig.act(.cancelDisconnect)
 
         rig.secret.failSave = true
         rig.act(.togglePaused)
         #expect(rig.phone.pendingStop == .pause)
-        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured)
 
         rig.secret.failDelete = true
         rig.act(.askDisconnect)
         rig.act(.confirmDisconnect)
         #expect(rig.phone.confirmingDisconnect && rig.phone.pendingStop == .disconnect && rig.phone.deliveryStatus != nil)
-        #expect(fittingHeight(rig.model) <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
 
-        // Verify zero colour decoration on the configured and externalOn Phone Settings pages.
-        for demo in [PhoneSettingsDemoState.configured, .externalOn] {
+        // Verify zero colour decoration on the configured, externalOn, and equalCounts Phone Settings pages.
+        for demo in [PhoneSettingsDemoState.configured, .externalOn, .equalCounts] {
             let model = demo.makeModel()
             ui.hovered = demo.hover.map { .settings($0) }
             let renderer = ImageRenderer(
