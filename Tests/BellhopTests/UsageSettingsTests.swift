@@ -354,10 +354,10 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(usage.stripLines(now: Date()) == [.claude, .codex])
     }
 
-    @Test func theStripIsAsTallAsItsLinesAndTheIslandFollows() {
+    @Test func theStripReservesOneBandForAnyNumberOfProviders() {
         #expect(UsageStrip.height(lines: 0) == 0)
-        #expect(UsageStrip.height(lines: 1) == 1 + UsageStrip.lineHeight)
-        #expect(UsageStrip.height(lines: UsageSource.allCases.count) == UsageStrip.height, "the tallest strip is the panel's allowance")
+        #expect(UsageStrip.height(lines: 1) == UsageStrip.height)
+        #expect(UsageStrip.height(lines: UsageSource.allCases.count) == UsageStrip.height)
         let sessions = (0..<3).map { session("\($0)") }
         let ui = IslandUI()
         let base = Metrics.bodySize(.expanded, ui, sessions, []).height

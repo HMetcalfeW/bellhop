@@ -383,7 +383,7 @@ import Testing
         for x in [ear + 2, ear + Int(bounds.width) - 3] {
             #expect(band.allSatisfy { withUsage.rgb(x, $0) == plain.rgb(x, $0) })
         }
-        let middle = bottom - Int(UsageStrip.lineHeight / 2)
+        let middle = bottom - Int(UsageStrip.height / 2)
         let interior = ear + 500
         #expect(withUsage.rgb(interior, middle).max()! < plain.rgb(interior, middle).max()!)
     }
