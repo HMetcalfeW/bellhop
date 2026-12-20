@@ -390,6 +390,14 @@ final class PhoneNotifications {
         return enqueue(.external(UUID(), signal, isCurrent: isCurrent))
     }
 
+    /// Lets the store integration test await completion after the controller queues a delivery.
+    var pendingExternalAlertTasks: [Task<Result<Void, Failure>, Never>] {
+        pending.compactMap { scope, delivery in
+            guard case .external = scope else { return nil }
+            return delivery.task
+        }
+    }
+
     /// An approval alert went out for this session within `approvalGrace`.
     private func hasRecentClaim(_ sessionID: String) -> Bool {
         guard let at = approvalClaims[sessionID] else { return false }

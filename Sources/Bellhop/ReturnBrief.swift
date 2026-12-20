@@ -60,6 +60,11 @@ final class ReturnBrief {
         }
     }
 
+    func willSleep(store: SessionStore, external: ExternalNoticeStore) {
+        guard awaySince == nil else { return }
+        awaySince = Boundary(store: store, external: external)
+    }
+
     func dismiss() { published = nil }
 
     func rows(store: SessionStore, external: ExternalNoticeStore) -> [ReturnBriefRow] {

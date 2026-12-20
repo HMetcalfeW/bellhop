@@ -514,6 +514,12 @@ final class IslandController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         connectStore()
+        startReturnPresence(notifications: NSWorkspace.shared.notificationCenter)
+        warmUp()
+        startSetup()
+    }
+
+    func startReturnPresence(notifications: NotificationCenter) {
         sampleReturnPresence()
         presenceTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] timer in
             guard let self else {
@@ -522,14 +528,12 @@ final class IslandController: NSObject {
             }
             self.sampleReturnPresence()
         }
-        NSWorkspace.shared.notificationCenter.addObserver(
+        notifications.addObserver(
             self, selector: #selector(returnBriefWillSleep), name: NSWorkspace.willSleepNotification, object: nil
         )
-        NSWorkspace.shared.notificationCenter.addObserver(
+        notifications.addObserver(
             self, selector: #selector(returnBriefDidWake), name: NSWorkspace.didWakeNotification, object: nil
         )
-        warmUp()
-        startSetup()
     }
 
     func sampleReturnPresence() {
@@ -539,7 +543,7 @@ final class IslandController: NSObject {
     }
 
     @objc private func returnBriefWillSleep() {
-        ui.returnBrief.sample(isAway: true, store: store, external: externalStore)
+        ui.returnBrief.willSleep(store: store, external: externalStore)
     }
 
     @objc private func returnBriefDidWake() {
