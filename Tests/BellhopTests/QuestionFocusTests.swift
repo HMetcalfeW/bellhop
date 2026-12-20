@@ -1,0 +1,475 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+@MainActor
+@Suite struct QuestionFocusTests {
+    @Test func twoNewQuestionsAreOrderedBeforeAnOlderWorkerQuestion() throws {
+        let controller = makeController()
+        let store = controller.store
+        let worker = ask("worker", ["Which release note?"])
+            .merging(["agent_id": "reviewer"]) { existing, _ in existing }
+        store.ingest(agentEnvelope("PreToolUse", session: "release", ts: 1, extra: worker))
+        store.clock = { Date(timeIntervalSince1970: 5) }
+        controller.ui.returnBrief.willSleep(store: store, external: controller.externalStore)
+        let batch = ask("root", ["Play a sound?", "Use quiet hours?"])
+        store.ingest(agentEnvelope("PreToolUse", session: "sounds", ts: 8, extra: batch))
+        store.clock = { Date(timeIntervalSince1970: 10) }
+        controller.ui.returnBrief.sample(isAway: false, store: store, external: controller.externalStore)
+        let index = store.questionIndex
+        let newIDs = controller.ui.returnBrief.newQuestionIDs(in: index)
+        let queue = QuestionFocusQueue(index: index, newIDs: newIDs)
+
+        #expect(queue.count == 3)
+        #expect(queue.entries.map(\.text) == ["Play a sound?", "Use quiet hours?", "Which release note?"])
+        #expect(queue.entries.map(\.workerID) == [nil, nil, "reviewer"])
+        #expect(newIDs == Set(queue.ids.prefix(2)))
+        #expect(SessionMatch.find("is:question", live: store.ordered, history: []).count == 2)
+
+        controller.ui.returnBrief.dismiss()
+        controller.perform(.findQuestions)
+        #expect(controller.ui.questionSelection.selected == queue.ids.first)
+        controller.handle(.right)
+        #expect(controller.ui.questionSelection.selected == queue.ids[1])
+        controller.handle(.left)
+        #expect(controller.ui.questionSelection.selected == queue.ids[0])
+
+        store.ingest(agentEnvelope("PostToolUse", session: "sounds", ts: 11, extra: batch))
+        #expect(controller.keyRows() == [.navigationBack(.questions), .question(.select(queue.ids[2])), .question(.open(queue.ids[2]))])
+        store.ingest(agentEnvelope("SubagentStop", session: "release", ts: 12, extra: ["agent_id": "reviewer"]))
+        #expect(controller.keyRows() == [.navigationBack(.questions)])
+        controller.handle(.close)
+        #expect(controller.ui.destination == .glance)
+        #expect(controller.ui.navigationFocus?.focus == .heading)
+    }
+
+    @Test func questionsThatArriveAfterReturnAreNewWithoutExtendingTheBriefing() {
+        let controller = makeController()
+        let store = controller.store
+        let brief = controller.ui.returnBrief
+        let external = controller.externalStore
+        store.ingest(agentEnvelope("PreToolUse", session: "older", ts: 1, extra: ask("older", ["Before sleep?"])))
+        let initialIndex = store.questionIndex
+        let initial = QuestionFocusQueue(index: initialIndex, newIDs: brief.newQuestionIDs(in: initialIndex))
+        #expect(initial.ids.map { initial.label(for: $0) } == ["Waiting"])
+
+        store.clock = { at(5) }
+        brief.willSleep(store: store, external: external)
+        store.ingest(agentEnvelope("PreToolUse", session: "away", ts: 6, extra: ask("away", ["While away?"])))
+        store.clock = { at(7) }
+        brief.sample(isAway: false, store: store, external: external)
+        store.clock = { at(8) }
+        store.ingest(agentEnvelope("PreToolUse", session: "present", ts: 8, extra: ask("present", ["After return?"])))
+        store.ingest(agentEnvelope("PreToolUse", session: "late", ts: 3, extra: ask("late", ["Delayed delivery?"])))
+
+        let index = store.questionIndex
+        let queue = QuestionFocusQueue(index: index, newIDs: brief.newQuestionIDs(in: index))
+        #expect(queue.entries.map(\.text) == ["While away?", "After return?", "Before sleep?", "Delayed delivery?"])
+        #expect(queue.ids.map { queue.label(for: $0) } == ["New", "New", "Waiting", "Waiting"])
+        #expect(brief.rows(store: store, external: external) == [.ask("away")])
+    }
+
+    @Test func exactJumpByKeyboardRetainsSelectionOnTheNextIntentionalOpen() throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 3, extra: ask("source", ["First?", "Second?"])))
+        controller.perform(.findQuestions)
+        let second = try #require(store.questionIndex.entries.last?.id)
+        controller.handle(.move(1))
+        #expect(controller.ui.questionSelection.selected == second)
+        store.ingest(agentEnvelope("PreToolUse", session: "later", ts: 4, extra: ask("new", ["More work?"])))
+
+        var jumped: [String] = []
+        controller.runExternalStrictJump = { session, valid, _, done in
+            #expect(valid())
+            jumped.append(session.id)
+            done(.activated)
+        }
+        controller.runJump = { _, _ in Issue.record("Reader used the ordinary jump") }
+        controller.handle(.jumpIndex(0))
+        controller.handle(.activate)
+        #expect(jumped.isEmpty)
+        let openTarget = IslandTarget.question(.open(second))
+        let rows = controller.keyRows()
+        let activeIndex = try #require(rows.firstIndex(of: .question(.select(second))))
+        let openIndex = try #require(rows.firstIndex(of: openTarget))
+        controller.handle(.tab(openIndex - activeIndex))
+        #expect(controller.ui.hovered == openTarget)
+        controller.handle(.activate)
+
+        #expect(jumped == ["source"])
+        #expect(controller.ui.mode == .collapsed)
+        #expect(store.questionIndex.count == 3)
+        controller.set(.expanded, opener: .hover)
+        #expect(controller.ui.destination == .glance)
+        controller.set(.collapsed)
+        controller.set(.expanded, opener: .hotKey)
+        #expect(controller.ui.destination == .questions)
+        #expect(controller.ui.questionSelection.selected == second)
+    }
+
+    @Test(arguments: [true, false])
+    func anAbsenceAfterAReaderJumpReturnsToGlance(withActivity: Bool) throws {
+        let controller = makeController()
+        let store = controller.store
+        let brief = controller.ui.returnBrief
+        let external = controller.externalStore
+        let request = ask("source", ["Proceed?"])
+        store.clock = { at(1) }
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: request))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        controller.runExternalStrictJump = { _, _, _, done in done(.activated) }
+        controller.perform(.question(.open(selected)))
+        try #require(controller.ui.mode == .collapsed)
+        store.ingest(agentEnvelope("PostToolUse", session: "source", ts: 2, extra: request))
+
+        store.clock = { at(5) }
+        brief.willSleep(store: store, external: external)
+        if withActivity {
+            store.ingest(agentEnvelope("StopFailure", session: "failed", ts: 10))
+            store.ingest(agentEnvelope("Stop", session: "finished", ts: 11))
+        }
+        store.clock = { at(5 + 47 * 60) }
+        brief.sample(isAway: false, store: store, external: external)
+
+        controller.set(.expanded, opener: .click)
+        #expect(controller.ui.destination == .glance)
+        #expect(brief.rows(store: store, external: external) == (withActivity ? [.completed("finished"), .failed("failed")] : []))
+        controller.set(.collapsed)
+        controller.set(.expanded, opener: .hotKey)
+        #expect(controller.ui.destination == .glance)
+    }
+
+    @Test func aFailedJumpKeepsTheQueueAndOffersAnIdentityBoundRetry() throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 3, extra: ask("source", ["First?", "Second?"])))
+        let first = try #require(store.questionIndex.entries.first?.id)
+        let second = try #require(store.questionIndex.entries.last?.id)
+        controller.perform(.findQuestions)
+        var attempts = 0
+        var settingsOpened = 0
+        controller.runExternalStrictJump = { _, _, _, done in
+            attempts += 1
+            done(.unavailable(.automationDenied))
+        }
+        controller.openAutomationSettings = { _ in settingsOpened += 1; return true }
+        controller.perform(.question(.open(first)))
+        #expect(controller.ui.questionRecovery?.id == first)
+        #expect(controller.keyRows().contains(.question(.automationSettings(first))))
+        controller.perform(.question(.automationSettings(first)))
+        controller.perform(.question(.open(first)))
+        #expect(attempts == 2 && settingsOpened == 1)
+        controller.perform(.question(.select(second)))
+        controller.perform(.question(.open(first)))
+        controller.perform(.question(.automationSettings(first)))
+        #expect(attempts == 2 && settingsOpened == 1)
+        #expect(controller.ui.questionRecovery == nil)
+        #expect(store.questionIndex.count == 2)
+    }
+
+    @Test func aReusedSessionIDNeverInheritsAnInFlightOrOldTarget() throws {
+        let controller = makeController()
+        let store = controller.store
+        let question = ask("request", ["Use the same test fixture?"])
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: question))
+        controller.perform(.findQuestions)
+        let original = try #require(store.questionIndex.entries.first?.id)
+        var validate: (() -> Bool)?
+        var finish: ((StrictJumpResult) -> Void)?
+        var attempts = 0
+        controller.runExternalStrictJump = { _, valid, _, done in
+            attempts += 1
+            validate = valid
+            finish = done
+        }
+        controller.perform(.question(.open(original)))
+        #expect(validate?() == true)
+        store.ingest(agentEnvelope("SessionEnd", session: "source", ts: 2))
+        store.ingest(agentEnvelope("SessionStart", session: "source", ts: 3, extra: ["source": "resume"]))
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 4, extra: question))
+        let replacement = try #require(store.questionIndex.entries.first?.id)
+        #expect(original.context != replacement.context)
+        #expect(validate?() == false)
+        finish?(.activated)
+        controller.perform(.question(.open(original)))
+        controller.perform(.question(.select(original)))
+        #expect(attempts == 1)
+        #expect(controller.ui.destination == .questions)
+        #expect(controller.keyRows().contains(.question(.open(replacement))))
+    }
+
+    @Test func anApprovalInterruptsTheReaderAndCancelsTheStrictJump() throws {
+        let controller = makeController()
+        controller.store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: ask("request", ["Proceed?"])))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.store.questionIndex.entries.first?.id)
+        var requests: [LocalRequest] = []
+        var decisions = 0
+        var handbacks = 0
+        controller.approvals = LocalApprovals(requests: { requests }, decide: { _, _ in decisions += 1; return true },
+                                               handBack: { _ in handbacks += 1 })
+        var validate: (() -> Bool)?
+        var finish: ((StrictJumpResult) -> Void)?
+        controller.runExternalStrictJump = { _, valid, _, done in
+            validate = valid
+            finish = done
+        }
+        controller.perform(.question(.open(selected)))
+        controller.ui.targets = [TargetFrame(target: .approvalCard, rect: CGRect(x: 0, y: 35, width: 400, height: 150))]
+        let input = ["command": "swift test"]
+        requests = [LocalRequest(id: "permission", agent: "claude", sessionID: "source", agentID: nil, tool: "Bash",
+                                  cwd: "/fixture", detail: ApprovalDetail.render(tool: "Bash", input: input, cwd: "/fixture", oversize: false),
+                                  offeredAt: 1)]
+        #expect(validate?() == false, "guard the route even before the rendered card updates")
+        controller.approvalsChanged()
+        #expect(controller.ui.destination == .glance)
+        #expect(controller.ui.approval.open?.id == "permission")
+        #expect(controller.ui.targets.isEmpty)
+        #expect(!controller.ui.approval.armed)
+        finish?(.activated)
+        controller.perform(.question(.open(selected)))
+        controller.perform(.findQuestions)
+        controller.handle(.activate)
+        controller.handle(.allow)
+        controller.handle(.deny)
+        #expect(controller.ui.mode == .expanded)
+        #expect(controller.ui.destination == .glance)
+        #expect(decisions == 0 && handbacks == 0)
+        requests = []
+        controller.approvalsChanged()
+        controller.perform(.findQuestions)
+        #expect(controller.ui.questionSelection.selected == selected)
+    }
+
+    @Test func returningFromAgentConnectionsShowsAnApprovalThatArrivedWhileEditing() throws {
+        let controller = makeController()
+        controller.store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: ask("request", ["Proceed?"])))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        let connections = try #require(controller.makeMenu().item(withTitle: "\(SystemRows.agentConnectionsTitle)…"))
+        let open = try #require(connections.action)
+        _ = (connections.target as AnyObject).perform(open, with: connections)
+        try #require(controller.ui.destination == .settings)
+
+        let detail = ApprovalDetail.render(tool: "Bash", input: ["command": "swift test"], cwd: "/fixture", oversize: false)
+        let request = LocalRequest(id: "permission", agent: "claude", sessionID: "source", agentID: nil,
+                                   tool: "Bash", cwd: "/fixture", detail: detail, offeredAt: 1)
+        controller.approvals = LocalApprovals(requests: { [request] }, decide: { _, _ in
+            Issue.record("Returning from Settings must not produce a decision")
+            return false
+        }, handBack: { _ in Issue.record("Returning from Settings must not hand back an approval") })
+        controller.approvalsChanged()
+        #expect(controller.ui.destination == .settings)
+        controller.handle(.close)
+        if controller.ui.settingsOpen { controller.handle(.close) }
+        #expect(controller.ui.destination == .glance)
+        #expect(controller.keyRows().contains(.approvalCard))
+        #expect(controller.ui.approval.open?.id == request.id && !controller.ui.approval.armed)
+        #expect(controller.ui.questionSelection.selected == selected)
+    }
+
+    @Test func newTaskHereFromPeekReturnsToAnApprovalAfterAReaderJump() throws {
+        let controller = makeController()
+        let folder = soundTempDir("questions-new-task")
+        controller.store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, cwd: folder.path,
+                                              extra: ask("request", ["Proceed?"])))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        controller.runExternalStrictJump = { _, _, _, complete in complete(.activated) }
+        controller.perform(.question(.open(selected)))
+        try #require(controller.ui.mode == .collapsed)
+
+        controller.ui.newTaskModel = controller.newTaskModel
+        controller.ui.taskUsage = controller.taskUsage
+        controller.ui.peekID = "source"
+        controller.set(.peek, opener: .peek)
+        let newTask = try #require(controller.makeMenu(removing: "source").item(withTitle: "New Task Here…"))
+        let action = try #require(newTask.action)
+        _ = (newTask.target as AnyObject).perform(action, with: newTask)
+        try #require(controller.ui.destination == .newTask)
+        #expect(controller.newTaskModel.folder == folder.path)
+
+        let detail = ApprovalDetail.render(tool: "Bash", input: ["command": "swift test"], cwd: folder.path, oversize: false)
+        let request = LocalRequest(id: "permission", agent: "claude", sessionID: "source", agentID: nil,
+                                   tool: "Bash", cwd: folder.path, detail: detail, offeredAt: 1)
+        controller.approvals = LocalApprovals(requests: { [request] }, decide: { _, _ in
+            Issue.record("Returning from New Task must not produce a decision")
+            return false
+        }, handBack: { _ in Issue.record("Returning from New Task must not hand back an approval") })
+        controller.approvalsChanged()
+        #expect(controller.ui.destination == .newTask)
+        controller.handle(.close)
+        #expect(controller.ui.destination == .glance)
+        #expect(controller.keyRows().contains(.approvalCard))
+        #expect(controller.ui.approval.open?.id == request.id && !controller.ui.approval.armed)
+        #expect(controller.ui.questionSelection.selected == selected)
+    }
+
+    @Test func theWaitingShortcutReplacesADelayedReaderJumpAndShowsItsOwnRecovery() async throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("SessionStart", session: "waiting", ts: 1))
+        store.ingest(agentEnvelope("PermissionRequest", session: "waiting", ts: 2, extra: ["tool_name": "Bash"]))
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 3, extra: ask("request", ["Proceed?"])))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        var validate: (() -> Bool)?
+        var complete: ((StrictJumpResult) -> Void)?
+        controller.runExternalStrictJump = { _, valid, _, done in validate = valid; complete = done }
+        var jumps: [String] = []
+        controller.runJump = { session, done in jumps.append(session.id); done(.tabUnavailable) }
+        controller.perform(.question(.open(selected)))
+        #expect(controller.ui.questionJumpInProgress == selected)
+
+        controller.jumpToNextWaitingSession()
+        #expect(validate?() == false)
+        #expect(controller.ui.questionJumpInProgress == nil)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(jumps.isEmpty, "Wait for the old jump to release the serialized slot")
+        complete?(.activated)
+        complete?(.unavailable(.appUnavailable))
+        #expect(jumps == ["waiting"])
+        #expect(controller.ui.destination == .glance)
+        #expect(controller.ui.jumpRecovery?.sessionID == "waiting")
+        #expect(controller.keyRows().contains(.retryJump))
+        controller.set(.collapsed)
+        controller.set(.expanded, opener: .click)
+        #expect(controller.ui.destination == .questions)
+        #expect(controller.ui.questionSelection.selected == selected)
+        #expect(controller.keyRows().contains(.question(.open(selected))))
+    }
+
+    @Test func pageKeysScrollOnlyTheOpenReaderWithoutChangingSelection() throws {
+        let controller = makeController()
+        controller.store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: ask("request", ["Proceed?"])))
+        controller.key(keyCode: Int(kVK_PageDown), characters: nil)
+        #expect(controller.ui.questionPageScroll == nil)
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        controller.key(keyCode: Int(kVK_PageDown), characters: nil, modifiers: .command)
+        #expect(controller.ui.questionPageScroll == nil)
+        controller.key(keyCode: Int(kVK_PageDown), characters: nil)
+        let down = try #require(controller.ui.questionPageScroll)
+        #expect(down.direction == .down)
+        controller.key(keyCode: Int(kVK_PageUp), characters: nil, isRepeat: true)
+        let up = try #require(controller.ui.questionPageScroll)
+        #expect(up.direction == .up && up.id != down.id)
+        #expect(controller.ui.questionSelection.selected == selected)
+
+        let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: 180, height: 100))
+        scroll.documentView = NSView(frame: CGRect(x: 0, y: 0, width: 180, height: 600))
+        let clip = scroll.contentView
+        clip.scroll(to: CGPoint(x: 0, y: clip.isFlipped ? 0 : 600 - clip.bounds.height))
+        let top = clip.bounds.minY
+        down.scroll(in: scroll)
+        #expect(abs(clip.bounds.minY - top) > 1)
+        up.scroll(in: scroll)
+        #expect(clip.bounds.minY == top)
+
+        controller.handle(.close)
+        #expect(controller.ui.questionPageScroll == nil)
+    }
+
+    @Test func showFollowUpsFromQuestionsOpensTheFilteredFinder() throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: ask("request", ["Proceed?"])))
+        let context = try #require(store.sessionContext(for: "source"))
+        try #require(store.setFollowUp(true, for: "source", context: context))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        let followUps = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+        #expect(followUps.isEnabled)
+        let show = try #require(followUps.action)
+        _ = (followUps.target as AnyObject).perform(show)
+        #expect(controller.ui.destination == .finder)
+        #expect(controller.ui.finderQuery == "is:follow-up ")
+        #expect(controller.keyRows() == [.jump("source")])
+        #expect(controller.ui.questionSelection.selected == selected)
+    }
+
+    @Test func boundedWordingAndAGroupedFallbackArePreservedForTheReader() throws {
+        let controller = makeController()
+        let long = String(repeating: "Keep the previous cache? ", count: 18)
+        let grouped = ["tool_name": "AskUserQuestion", "tool_use_id": "group", "tool_input": ["questions": [[:], [:]]]] as [String: Any]
+        controller.store.ingest(agentEnvelope("PreToolUse", session: "long", ts: 1, extra: ask("long", [long])))
+        controller.store.ingest(agentEnvelope("PreToolUse", session: "group", ts: 2, extra: grouped))
+        let queue = QuestionFocusQueue(index: controller.store.questionIndex, newIDs: [])
+        let excerpt = try #require(queue.entries.first)
+        let aggregate = try #require(queue.entries.last)
+        #expect(excerpt.isClipped && excerpt.text?.count == 320)
+        #expect(aggregate.count == 2 && aggregate.text == nil)
+        #expect(queue.count == 3)
+
+        controller.ui.availableQuestionWidth = 405
+        controller.ui.availableSettingsHeight = 270
+        controller.perform(.findQuestions)
+        let size = Metrics.bodySize(.expanded, controller.ui, controller.store.ordered, [])
+        #expect(size.width == 405)
+        #expect(size.height == controller.ui.notch.height + 270)
+    }
+
+    @Test func theWideSnapshotDrawsQuestionWordingBetweenTheTitleAndActions() throws {
+        _ = TestEnv.support
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = QuestionFocusSnapshot.store(now: now)
+        let ui = IslandUI()
+        QuestionFocusSnapshot.standard.prepare(ui, store: store, now: now)
+        let index = store.questionIndex
+        let queue = QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
+        let view = QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
+            .frame(width: Metrics.expandedWidth)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        let image = try #require(renderer.cgImage)
+        let pixels = NSBitmapImageRep(cgImage: image)
+        try #require(pixels.pixelsWide >= 500 && pixels.pixelsHigh >= 240)
+        // The center of the detail card excludes its title, controls, border and bottom divider.
+        let wordingHasInk = stride(from: 230, to: 510, by: 2).contains { x in
+            stride(from: 78, to: 212, by: 2).contains { y in
+                guard let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return color.redComponent > 0.55
+            }
+        }
+        #expect(wordingHasInk)
+    }
+
+    @Test func theNarrowSnapshotSelectsAnExcerptCapturedFromAStructuredQuestion() throws {
+        _ = TestEnv.support
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = QuestionFocusSnapshot.store(now: now, long: true)
+        let ui = IslandUI()
+        QuestionFocusSnapshot.excerpt.prepare(ui, store: store, now: now)
+        let entry = try #require(store.questionIndex.entries.first { $0.id == ui.questionSelection.selected })
+        #expect(QuestionFocusLayout.width(ui) < QuestionFocusLayout.twoColumnWidth)
+        #expect(entry.isClipped)
+        #expect(entry.text?.contains("The old profile still works") == true)
+    }
+
+    private func makeController() -> IslandController {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
+        controller.soundStore = SoundSettingsStore(file: soundTempDir("question-focus").appendingPathComponent("sounds.json"),
+                                                   legacySound: { nil })
+        controller.scheduleClose = { _, _ in }
+        controller.runHooks = { _, _ in }
+        controller.set(.expanded, opener: .click)
+        return controller
+    }
+
+    private func ask(_ id: String, _ texts: [String]) -> [String: Any] {
+        ["tool_name": "AskUserQuestion", "tool_use_id": id, "tool_input": ["questions": texts.map { ["question": $0] }]]
+    }
+}

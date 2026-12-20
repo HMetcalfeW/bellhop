@@ -1377,10 +1377,10 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         controller.handle(.move(-1))
         #expect(controller.ui.hovered == .findQuestions)
         controller.handle(.activate)
-        #expect(controller.ui.finderOpen && controller.ui.finderQuery == "is:question ")
+        #expect(controller.ui.destination == .questions)
     }
 
-    @Test func theNeedsYouHeaderOpensFinderWithAQuestionQuery() {
+    @Test func theNeedsYouHeaderOpensQuestionsAndCommandFStillFiltersSessions() {
         let rig = Rig()
         let controller = rig.controller
         rig.layout([.findQuestions])
@@ -1389,15 +1389,15 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         controller.ui.listRegion = CGRect(x: 0, y: 80, width: 340, height: 400)
         #expect(controller.hit(CGPoint(x: 20, y: 50)) == nil)
 
+        rig.store.ingest(envelope("PreToolUse", session: "a", extra: askQuestion))
         controller.perform(.findQuestions)
-        #expect(controller.ui.finderOpen && controller.ui.finderQuery == "is:question ")
-        controller.ui.finderQuery += "database"
-        controller.perform(.findQuestions)
-        #expect(controller.ui.finderQuery == "is:question database")
+        #expect(controller.ui.destination == .questions && controller.ui.finderQuery.isEmpty)
         controller.key(keyCode: KeyPolicy.escape, characters: nil)
-        #expect(!controller.ui.finderOpen && controller.ui.finderQuery.isEmpty)
+        #expect(controller.ui.destination == .glance && controller.ui.finderQuery.isEmpty)
         controller.key(keyCode: 3, characters: "f", modifiers: [.command])
         #expect(controller.ui.finderOpen && controller.ui.finderQuery.isEmpty)
+        controller.ui.finderQuery = "is:question "
+        #expect(controller.keyRows() == [.jump("a")])
     }
 
     @Test func commandFOpensFinderFromTheHotKeyAndReturnResumesTheExactDeepMatch() async {
@@ -1499,7 +1499,8 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
             rig.store.ingest(envelope("SessionStart", session: id, ts: start))
             rig.store.ingest(envelope("PreToolUse", session: id, ts: start + 1, extra: askQuestion))
         }
-        controller.perform(.findQuestions)
+        controller.perform(.find)
+        controller.ui.finderQuery = "is:question "
         try #require(controller.keyRows() == [.jump("a"), .jump("b")])
         controller.key(keyCode: KeyPolicy.down, characters: nil)
         try #require(controller.ui.hovered == .jump("b"))
@@ -1639,7 +1640,8 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "a"))
         rig.store.ingest(envelope("PreToolUse", session: "a", ts: 2, extra: askQuestion))
-        rig.controller.perform(.findQuestions)
+        rig.controller.perform(.find)
+        rig.controller.ui.finderQuery = "is:question "
         rig.controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
         await rig.turn()
         #expect(rig.jumps.value == ["a"])

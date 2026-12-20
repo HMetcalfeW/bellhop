@@ -101,6 +101,11 @@ final class IslandUI {
     }
     /// The live-filter result initially highlighted by this query.
     var finderInitialSelection: IslandTarget?
+    var questionSelection = QuestionFocusSelection()
+    var questionRecovery: QuestionFocusRecovery?
+    var questionJumpInProgress: QuestionIndex.Entry.ID?
+    var questionPageScroll: QuestionFocusPageScroll?
+    var availableQuestionWidth: CGFloat = .infinity
     var finderNeedsSelection = false
     var finderLastResult: IslandBack?
     @ObservationIgnored var resolveFinderSelection: ((String) -> IslandTarget?)?
@@ -552,6 +557,10 @@ enum Metrics {
                 return SettingsView.bodySize(notch: n, pageHeight: pageHeight + recovery)
             case .finder:
                 return CGSize(width: expandedWidth, height: n.height + detailHeight(finderHeight, ui) + recovery + footer)
+            case .questions:
+                let hasQuestions = ss.contains { !$0.questionRequests.isEmpty }
+                return CGSize(width: QuestionFocusLayout.width(ui),
+                              height: n.height + QuestionFocusLayout.height(ui, hasQuestions: hasQuestions) + footer)
             case .usage:
                 return CGSize(width: expandedWidth, height: n.height + detailHeight(usagePageHeight, ui) + recovery + footer)
             case .glance:
@@ -731,6 +740,15 @@ struct IslandView: View {
                     }
                     .transition(.reveal)
                 }
+            case .questions:
+                let index = store.questionIndex
+                let queue = QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
+                VStack(spacing: 0) {
+                    QuestionFocusHeader(ui: ui)
+                    QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
+                    Color.clear.frame(height: Metrics.footer)
+                }
+                .transition(.reveal)
             case .glance, .finder:
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
@@ -1254,7 +1272,8 @@ struct ExpandedView: View {
                 VStack(spacing: 0) {
                     if Metrics.showsListHeading(g, represented: represented, questionSection: questionControl?.sectionID) {
                         SectionHeader(counts: RowText.sectionCounts(g, readouts: readouts),
-                                      questionCount: questionControl?.sectionID == g.id ? questionControl?.count ?? 0 : 0,
+                                      questionCount: ui.approval.open == nil && questionControl?.sectionID == g.id
+                                        ? questionControl?.count ?? 0 : 0,
                                       questionsHot: ui.hovered == .findQuestions)
                     }
                     ForEach(g.sessions) { s in

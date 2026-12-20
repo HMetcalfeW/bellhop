@@ -18,6 +18,7 @@ enum IslandTarget: Hashable {
     case historyToggle     // shows or hides the history list
     case find
     case findQuestions
+    case question(QuestionFocusAction)
     case openUsage
     case usageCostDetails
     case navigationBack(IslandDestination)
@@ -48,7 +49,7 @@ enum IslandTarget: Hashable {
     var isSafeNavigationOpener: Bool {
         switch self {
         case .open, .reviewPeek, .navigationBack, .approval, .approvalCard,
-             .approvalSessionDetails, .approvalSessionDismiss:
+             .approvalSessionDetails, .approvalSessionDismiss, .question:
             false
         default:
             true
@@ -122,7 +123,12 @@ enum IslandTarget: Hashable {
 
     /// A click aimed at the previous row must never act on one that shifted under the pointer.
     var requiresRowAim: Bool {
-        namesSession || isSignalTarget || isUpdateNoticeInstall
+        namesSession || isSignalTarget || isUpdateNoticeInstall || isQuestionReaderTarget
+    }
+
+    var isQuestionReaderTarget: Bool {
+        if case .question = self { return true }
+        return false
     }
 
     /// The same row, whether the pointer is on the row or on its × / detail toggle.
@@ -152,6 +158,7 @@ enum IslandTarget: Hashable {
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
+        case .question: true
         case .settings(let action): action.inList
         }
     }
@@ -161,6 +168,8 @@ enum IslandTarget: Hashable {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
             .sessions
+        case .question:
+            .questions
         case .externalNotice, .returnBriefSession, .dismissReturnBrief:
             .externalSignals
         case .usageCostDetails:
@@ -217,6 +226,7 @@ enum ScrollRegion: Hashable, Sendable {
     case sessions
     case externalSignals
     case subMode
+    case questions
 }
 
 private struct ScrollRegionKey: EnvironmentKey {

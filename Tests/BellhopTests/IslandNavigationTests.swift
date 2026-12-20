@@ -71,14 +71,14 @@ import Testing
         #expect(!current.consume(for: destination))
     }
 
-    @Test func backAndEscapeRestoreTheFinderOpenerOneLevelAtATime() {
+    @Test func backAndEscapeRestoreTheQuestionsAndFinderOpeners() {
         let controller = makeController()
         controller.perform(.findQuestions)
-        #expect(controller.ui.destination == .finder)
+        #expect(controller.ui.destination == .questions)
 
         controller.perform(.navigationBack(.usage))
-        #expect(controller.ui.destination == .finder)
-        controller.perform(.navigationBack(.finder))
+        #expect(controller.ui.destination == .questions)
+        controller.perform(.navigationBack(.questions))
         #expect(controller.ui.destination == .glance)
         #expect(controller.ui.navigationFocus?.focus == .target(.findQuestions))
         #expect(controller.ui.hovered == .findQuestions)
