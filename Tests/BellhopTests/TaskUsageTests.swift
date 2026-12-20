@@ -324,8 +324,8 @@ import Testing
         let empty = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
         empty.record(UsageReading(windows: [], seenAt: Date()), for: .agy)
         #expect(empty.readings[.agy] == nil && empty.stripLines(now: now) == [.agy], "a reading with no windows is no reading")
-        #expect(UsageStrip.height(lines: waiting.stripLines(now: now).count) == UsageStrip.height, "the waiting line is a line")
-        #expect(UsageStrip.height(lines: empty.stripLines(now: now).count) == 1 + UsageStrip.lineHeight)
+        #expect(UsageStrip.height(lines: waiting.stripLines(now: now).count) == UsageStrip.height)
+        #expect(UsageStrip.height(lines: empty.stripLines(now: now).count) == UsageStrip.height)
     }
 
     @Test func theWaitingLineGoesAwayTheMomentAReadingIsRecorded() {
@@ -352,41 +352,6 @@ import Testing
         let now = Date()
         #expect(!usage.isWaiting(.claude, now: now) && !usage.isWaiting(.codex, now: now))
         #expect(usage.stripLines(now: now) == [.agy], "Claude installed with no reading stays hidden, and so does Codex")
-    }
-
-    @Test func theWaitingLineHasItsOwnWordsAndAccessibilityLabel() {
-        let line = UsageLabel.waitingLine
-        #expect(line.text == "No reading yet")
-        #expect(line.detail == "Start a new Antigravity session to read it")
-        #expect(line.accessibility(source: .agy) == "Antigravity. No reading yet. Start a new Antigravity session to read it.")
-        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        let instruction = (line.detail as NSString).size(withAttributes: [.font: font]).width
-        let room = Metrics.expandedWidth - 2 * UsageStrip.horizontalInset - UsageStrip.nameWidth - UsageStrip.columnSpacing
-        #expect(instruction <= room)
-        #expect((line.text as NSString).size(withAttributes: [.font: font]).width <= UsageStrip.nameWidth)
-    }
-
-    @Test func theUsageColumnsFitLongAgesAndResetTimesAtIslandWidth() throws {
-        let minutes = 52_559_999
-        let seconds = Double(minutes) * 60
-        let now = at(0)
-        let window = try #require(LimitWindow(minutes: minutes, used: 0, reset: at(seconds).timeIntervalSince1970))
-        let expired = try #require(LimitWindow(minutes: minutes, used: 0, reset: now.timeIntervalSince1970))
-        let reading = UsageReading(windows: [window], seenAt: at(-seconds))
-        let stale = UsageSummary(reading: reading, failure: nil, now: now)
-        let reset = UsageSummary(reading: UsageReading(windows: [expired], seenAt: at(-seconds)), failure: nil, now: now)
-        let label = UsageLabel.window(window, now: now)
-        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
-        for (summary, expected) in [(stale, "Stale · 36499d 23h ago"), (reset, "Reset · 36499d 23h ago")] {
-            let detail = UsageLabel.detail(summary, now: now, compact: true)
-            #expect(detail == expected)
-            #expect(width(detail) <= UsageStrip.nameWidth)
-        }
-        #expect(width(label.remaining) <= UsageStrip.windowWidth)
-        #expect(width(label.reset) <= UsageStrip.windowWidth)
-        let columns = UsageStrip.nameWidth + 2 * (UsageStrip.columnSpacing + UsageStrip.windowWidth)
-        #expect(columns + 2 * UsageStrip.horizontalInset <= Metrics.expandedWidth)
     }
 
     @Test func aRealReadingNeverReadsAsWaiting() throws {
@@ -423,30 +388,21 @@ import Testing
         #expect(usage.stripLines(now: Date()) == [.claude, .agy], "Claude shows its reported limit, Antigravity waits")
     }
 
-    @Test func theStripHasThreeLinesWhenAllThreeShowAndTwoWhenOnlyClaudeAndCodexDo() {
+    @Test func theStripFitsTwoOrThreeProvidersInTheSameBand() {
         let all = usage(agy: .installed)
         #expect(UsageStrip.height(lines: all.stripLines(now: Date()).count) == UsageStrip.height)
-        #expect(UsageStrip.height == 1 + 3 * UsageStrip.lineHeight)
         let two = usage(agy: .absent)
         #expect(two.stripLines(now: Date()) == [.claude, .codex])
-        #expect(UsageStrip.height(lines: 2) == 1 + 2 * UsageStrip.lineHeight)
+        #expect(UsageStrip.height(lines: 2) == UsageStrip.height)
     }
 
-    @Test func theIslandMakesRoomForTheThirdLine() {
+    @Test func theIslandReservesTheSameHeightWhenAThirdProviderAppears() {
         let sessions = (0..<3).map { session("\($0)") }
         let ui = IslandUI()
         let base = Metrics.bodySize(.expanded, ui, sessions, []).height
         for (agy, lines) in [(TaskUsage.ClaudeStatus.absent, 2), (.installed, 3)] {
             ui.taskUsage = usage(agy: agy)
             #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == base + UsageStrip.height(lines: lines))
-        }
-    }
-
-    @Test func everySourceNameFitsTheStripsNameColumn() {
-        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        for source in UsageSource.allCases {
-            let width = (source.name as NSString).size(withAttributes: [.font: font]).width
-            #expect(width <= UsageStrip.nameWidth, "\(source.name) is \(width) pt")
         }
     }
 

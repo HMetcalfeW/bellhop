@@ -137,7 +137,8 @@ if let reply = dialect.reply(to: payload) {
     print(reply)
     fflush(stdout)
 }
-guard let event = dialect.event(from: payload) else { exit(0) }
+guard let hookEvent = dialect.eventWithQuestionEllipses(from: payload) else { exit(0) }
+let event = hookEvent.event
 
 // MARK: Which process and terminal is this?
 
@@ -179,6 +180,7 @@ var envelope: [String: Any] = [
     "env": env,
     "event": event,
 ]
+if hookEvent.wholeEllipses != 0 { envelope[HookDialect.wholeQuestionEllipsesKey] = hookEvent.wholeEllipses }
 if let agentEntry {
     envelope["pid_started"] = agentEntry.started
     envelope["pid_started_sec"] = NSNumber(value: agentEntry.startedExact.tvSec)

@@ -264,6 +264,18 @@ final class SessionStore {
         }
     }
 
+    var questionIndex: QuestionIndex {
+        QuestionIndex(sessions: ordered, context: sessionContext(for:))
+    }
+
+    func session(forQuestion id: QuestionIndex.Entry.ID) -> AgentSession? {
+        guard let context = id.context, sessionContexts[id.sessionID] == context,
+              let session = sessionForJump(id.sessionID),
+              let request = session.questionRequests.first(where: { $0.id == id.requestID }),
+              (0..<(request.wording?.count ?? 1)).contains(id.position) else { return nil }
+        return session
+    }
+
     private struct QueuedCodexEvent {
         let envelope: [String: Any]
         let source: EnvelopeSource
@@ -340,17 +352,20 @@ final class SessionStore {
             let replay: Bool
             let receipt: BriefReceipt?
 
-            func openedRequest(_ current: CodexSubagents.Request?, replacing previous: CodexSubagents.Request?)
-                -> (id: UUID, event: BriefActivity.Event)? {
-                guard let receipt, let current, current.time == time, current.briefIdentity != previous?.briefIdentity,
-                      time.timeIntervalSince1970.isFinite else { return nil }
-                return (current.briefIdentity, BriefActivity.Event(receiptOrder: receipt.order, at: time))
+            func openedRequests(_ current: [AgentSession.BriefRequest], replacing previous: [AgentSession.BriefRequest])
+                -> [(id: UUID, event: BriefActivity.Event)] {
+                guard let receipt, time.timeIntervalSince1970.isFinite else { return [] }
+                let prior = Set(previous.map(\.id))
+                let event = BriefActivity.Event(receiptOrder: receipt.order, at: time)
+                return current.filter { $0.at == time && !prior.contains($0.id) }.map { ($0.id, event) }
             }
         }
 
         let context: UUID
         var activities: [Activity] = []
-        var briefRequests: [UUID: BriefActivity.Event] = [:]
+        var recentRequestEvents: [UUID: BriefActivity.Event] = [:]
+        // An unanswered question may outlive the bounded activity and request histories.
+        var openQuestionEvents: [UUID: BriefActivity.Event] = [:]
         var truncated = false
         var earliestActivity = Date.distantFuture
         var latestActivity = Date.distantPast
@@ -364,6 +379,9 @@ final class SessionStore {
 
         var awaitingAnnouncement: Bool { announceAdd || liveReceipt }
         var detached: Bool { detachedSession != nil }
+        var briefRequests: [UUID: BriefActivity.Event] {
+            recentRequestEvents.merging(openQuestionEvents) { recent, _ in recent }
+        }
 
         func pendingApproval(for id: String) -> CodexSubagents.Request? {
             guard let request = worker.request(for: id), request.time > ancestryCutoff else { return nil }
@@ -379,14 +397,22 @@ final class SessionStore {
                 truncated = true
             }
             activities.append(activity)
-            let previous = worker.request(for: id)
+            let previous = worker.trackedBriefRequests(for: id)
             let accepted = worker.record(activity.name, id: id, sessionID: id, event: activity.fields, meta: nil,
                                          at: activity.time, snapshot: activity.snapshot, after: cutoff)
-            if accepted, let request = activity.openedRequest(worker.request(for: id), replacing: previous) {
-                briefRequests[request.id] = request.event
-                if briefRequests.count > CodexRolloutBatch.eventLimit,
-                   let oldest = briefRequests.min(by: { $0.value.receiptOrder < $1.value.receiptOrder })?.key {
-                    briefRequests[oldest] = nil
+            if accepted {
+                let questions = Set(worker.questions(for: id).map(\.id))
+                openQuestionEvents = openQuestionEvents.filter { questions.contains($0.key) }
+                for request in activity.openedRequests(worker.trackedBriefRequests(for: id), replacing: previous) {
+                    recentRequestEvents[request.id] = request.event
+                }
+                let excess = recentRequestEvents.count - CodexRolloutBatch.eventLimit
+                if excess > 0 {
+                    let oldest = recentRequestEvents.sorted { $0.value.receiptOrder < $1.value.receiptOrder }
+                    for (id, event) in oldest.prefix(excess) {
+                        if questions.contains(id) { openQuestionEvents[id] = event }
+                        recentRequestEvents[id] = nil
+                    }
                 }
             }
             return accepted
@@ -736,12 +762,14 @@ final class SessionStore {
         // fallback delivered hook receipts and transition notifications.
         for activity in provisional.activities where activity.time > boundary {
             if activity.replay && (dismissed.contains(replayRoot) || activity.time <= replayEnd) { continue }
-            let previous = codexSubagents.request(for: id)
+            let previous = codexSubagents.trackedBriefRequests(for: id)
             let accepted = codexSubagents.record(activity.name, id: id, sessionID: sessionHint ?? id,
                                                  event: activity.fields, meta: inferred, at: activity.time,
                                                  snapshot: activity.snapshot, after: boundary)
-            if accepted, let request = activity.openedRequest(codexSubagents.request(for: id), replacing: previous) {
-                requestEvents[request.id] = request.event
+            if accepted {
+                for request in activity.openedRequests(codexSubagents.trackedBriefRequests(for: id), replacing: previous) {
+                    requestEvents[request.id] = request.event
+                }
             }
         }
         if provisional.truncated, !dismissed.contains(replayRoot) {
@@ -758,11 +786,7 @@ final class SessionStore {
         codexWorkerCutoffs[id] = nil
         updateCodexSubagents(&host, among: roots, at: provisional.latestActivity)
         sessions[root] = host
-        if let request = codexSubagents.request(for: id),
-           host.briefRequests.contains(where: { $0.id == request.briefIdentity }),
-           let event = requestEvents[request.briefIdentity] {
-            briefActivity[root, default: BriefActivity()].requests[request.briefIdentity] = event
-        }
+        mergeBriefRequests(requestEvents, for: host)
         codexProvisionalWorkers[id] = nil
         if visible { removeSession(id, deleteSpool: false) }
     }
@@ -781,10 +805,16 @@ final class SessionStore {
                 onReceipt?()
             }
         }
-        guard let ev = envelope["event"] as? [String: Any],
+        guard var ev = envelope["event"] as? [String: Any],
               let id = ev["session_id"] as? String, !id.isEmpty,
               let name = ev["hook_event_name"] as? String, !name.isEmpty
         else { return }
+        if ev["tool_name"] as? String == "AskUserQuestion" {
+            // The event came from the harness. Only the hook-created envelope supplies evidence.
+            let key = HookDialect.wholeQuestionEllipsesKey
+            let mask = HookDialect.wholeQuestionEllipsisMask(envelope[key])
+            ev[key] = mask == 0 ? nil : mask
+        }
         let replay = source.isReplay
         let receipt = source.briefReceipt
         let ts = time ?? Self.envelopeTime(envelope, fallback: receipt?.at ?? Date())
@@ -932,6 +962,7 @@ final class SessionStore {
             replacesClaudeProcess(previous, with: s, event: name, previousStart: oldProcessStart)
         if previous?.agent != s.agent || sessionContexts[id] == nil || processReplaced {
             s.markedForFollowUp = false
+            s.questionReceiptOrders = [:]
             if briefActivity[id] != nil { briefActivity[id] = nil }
             sessionContexts[id] = UUID()
             titleApplied[id] = nil
@@ -996,7 +1027,7 @@ final class SessionStore {
         guard let receipt, time.timeIntervalSince1970.isFinite else { return }
         let old = briefActivity[session.id]
         var activity = old ?? BriefActivity()
-        let current = session.briefRequests
+        let current = session.trackedBriefRequests
         if !activity.requests.isEmpty {
             let live = Set(current.map(\.id))
             activity.requests = activity.requests.filter { live.contains($0.key) }
@@ -1004,14 +1035,33 @@ final class SessionStore {
         let opened = current.filter { $0.at == time && activity.requests[$0.id] == nil }
         let event = BriefActivity.Event(receiptOrder: receipt.order, at: time)
         if !opened.isEmpty {
-            let prior = Set(previous?.briefRequests.map(\.id) ?? [])
+            let prior = Set(previous?.trackedBriefRequests.map(\.id) ?? [])
             for request in opened where !prior.contains(request.id) { activity.requests[request.id] = event }
         }
         if let failed {
             activity.outcome = .init(event: event, failed: failed, awaitingClassification: awaitingClassification)
         }
         let updated = activity.requests.isEmpty && activity.outcome == nil ? nil : activity
-        if old != updated { briefActivity[session.id] = updated }
+        if old != updated { setBriefActivity(updated, for: session.id) }
+    }
+
+    private func mergeBriefRequests(_ events: [UUID: BriefActivity.Event], for session: AgentSession) {
+        let old = briefActivity[session.id]
+        var activity = old ?? BriefActivity()
+        for request in session.trackedBriefRequests {
+            if let event = events[request.id] { activity.requests[request.id] = event }
+        }
+        guard !activity.requests.isEmpty, old != activity else { return }
+        setBriefActivity(activity, for: session.id)
+    }
+
+    private func setBriefActivity(_ activity: BriefActivity?, for id: String) {
+        briefActivity[id] = activity
+        // The index and standalone row previews need the same receipt order, including transferred requests.
+        let orders = activity?.requests.mapValues(\.receiptOrder) ?? [:]
+        if let session = sessions[id], session.questionReceiptOrders != orders {
+            sessions[id]?.questionReceiptOrders = orders
+        }
     }
 
     private func replacesClaudeProcess(_ previous: AgentSession?, with session: AgentSession,
@@ -1296,19 +1346,18 @@ final class SessionStore {
         row.showDetachedWorkerRequest(request)
         row.possiblyStaleDetachedApproval = request != nil && worker.worker.approvalIsInactive(for: id, asOf: approvalObservedAt)
         row.setPhase(.working, at: request?.time ?? row.updatedAt)
-        row.replaceCodexSubagents([], requests: [], at: row.updatedAt)
+        let questions = worker.worker.questions(for: id).filter { $0.at > worker.ancestryCutoff }
+        row.replaceCodexSubagents([], requests: [], questions: questions, at: row.updatedAt)
         worker.detachedSession = row
         codexProvisionalWorkers[id] = worker
         // Without an identified host, the normal session row remains the way to reach an approval.
-        guard let request else {
+        guard request != nil else {
             if previous != nil { removeSession(id, deleteSpool: false, preserveDetachedWorker: true) }
             return
         }
         sessionContexts[id] = worker.context
         sessions[id] = row
-        if let event = worker.briefRequests[request.briefIdentity] {
-            briefActivity[id, default: BriefActivity()].requests[request.briefIdentity] = event
-        }
+        mergeBriefRequests(worker.briefRequests, for: row)
         if notify, previous?.phase != .attention { onTransition?(row, previous?.phase ?? .idle) }
     }
 
@@ -1441,7 +1490,7 @@ final class SessionStore {
             let previous = session
             updateCodexSubagents(&session, among: roots, at: time)
             // A delayed start can correct elapsed time without changing the child's identity.
-            guard session != previous || session.briefRequests != previous.briefRequests ||
+            guard session != previous || session.trackedBriefRequests != previous.trackedBriefRequests ||
                 !session.subagents.elementsEqual(previous.subagents, by: {
                 $0.startedAt == $1.startedAt
             }) else { continue }
@@ -1476,10 +1525,11 @@ final class SessionStore {
             codexSubagents.adoptLegacyWorker(legacy, id: child.id, host: session.id,
                                              after: max(boundary, codexWorkerCutoffs[child.id] ?? .distantPast))
         }
-        let requests = codexSubagents.requests(for: children,
-                                              since: codexRequestCutoffs[session.id] ?? .distantPast,
+        let start = codexRequestCutoffs[session.id] ?? .distantPast
+        let requests = codexSubagents.requests(for: children, since: start,
                                               after: boundary, asOf: approvalObservedAt)
-        session.replaceCodexSubagents(children, requests: requests, at: time)
+        let questions = codexSubagents.questions(for: children, since: start, after: boundary)
+        session.replaceCodexSubagents(children, requests: requests, questions: questions, at: time)
     }
 
     private var codexRoots: Set<String> {
