@@ -29,10 +29,10 @@ struct SoundGate {
     /// In order: the same bucket and moment sounded less than the cooldown ago, drop; a
     /// higher-priority moment is still sounding, drop without stamping; otherwise admit.
     /// The caller plays, then calls `started`.
-    mutating func admit(bucket: String, moment: SoundMoment, at t: TimeInterval) -> Bool {
-        if let last = stamps[Self.key(bucket, moment)], t - last < moment.cooldown { return false }
-        if let sounding, sounding.until > t, sounding.priority > moment.priority { return false }
-        return true
+    func suppression(bucket: String, moment: SoundMoment, at t: TimeInterval) -> SoundSilenceReason? {
+        if let last = stamps[Self.key(bucket, moment)], t - last < moment.cooldown { return .cooldown }
+        if let sounding, sounding.until > t, sounding.priority > moment.priority { return .higherPriority }
+        return nil
     }
 
     /// Stamps the cooldown and records what is now sounding.
@@ -82,36 +82,67 @@ final class SoundPlayer {
 
     /// A real moment: honours the master switch, the slot's choice and the gate.
     func play(agent: String, moment: SoundMoment) {
-        guard store.settings.enabled else { return }
+        let settings = store.settings
+        guard settings.enabled else { return rememberSilence(moment, because: .disabled) }
         let bucket = SoundAgent.bucket(agent)
-        guard let url = resolve(bucket: bucket, moment: moment) else { return }
+        guard settings.choice(bucket: bucket, moment: moment) != .none else {
+            return rememberSilence(moment, because: .noAssignment)
+        }
+        guard let url = resolve(bucket: bucket, moment: moment) else {
+            return rememberSilence(moment, because: .missingMedia)
+        }
         let t = now()
-        guard gate.admit(bucket: bucket, moment: moment, at: t) else { return }
+        if let reason = gate.suppression(bucket: bucket, moment: moment, at: t) {
+            return rememberSilence(moment, because: reason)
+        }
 
+        let volume = settings.volume(for: moment)
         output.stop()
-        let lasting = output.play(PlayRequest(url: url, volume: volume(for: moment)))
+        let lasting = output.play(PlayRequest(url: url, volume: volume))
         previewUntil = 0
-        guard lasting > 0 else { return }
+        guard lasting > 0 else { return rememberSilence(moment, because: .playbackFailed) }
         gate.started(bucket: bucket, moment: moment, at: t, lasting: lasting)
+        store.lastSilentSound = volume == 0 ? SilentSound(moment: moment, reason: .zeroVolume) : nil
+    }
+
+    private func rememberSilence(_ moment: SoundMoment, because reason: SoundSilenceReason) {
+        store.lastSilentSound = SilentSound(moment: moment, reason: reason)
+    }
+
+    /// Check the assigned alert, including its fallback, through the explicit preview path.
+    func checkSound(_ slot: SoundSlot) -> SoundCheckResult? {
+        let settings = store.settings
+        let volume = settings.volume(for: slot.moment)
+        let choice = settings.choice(bucket: slot.bucket, moment: slot.moment)
+        let assigned = url(for: choice)
+        let outcome: SoundCheckResult.Outcome
+        if let url = assigned ?? resolve(bucket: slot.bucket, moment: slot.moment) {
+            let submitted = startPreview(PlayRequest(url: url, volume: volume))
+            if !submitted { outcome = .silent(.playbackFailed) }
+            else if volume == 0 { outcome = .silent(.zeroVolume) }
+            else { outcome = .submitted(usingFallback: assigned == nil) }
+        } else {
+            stopPreview()
+            outcome = .silent(choice == .none ? .noAssignment : .missingMedia)
+        }
+        return SoundCheckResult(volume: volume, outcome: outcome)
     }
 
     /// Settings: hear a choice at the volume it would have for this moment. Ignores the master
     /// switch and the gate. Silence and missing files just stop the previous preview.
     func preview(_ c: SoundChoice, as moment: SoundMoment) {
-        guard let url = SoundResolver.url(for: c, settings: store.settings, library: library,
-                                          clipsDir: store.clipsDir, exists: Self.fileExists)
-        else {
+        guard let url = url(for: c) else {
             stopPreview()
             return
         }
-        startPreview(PlayRequest(url: url, volume: volume(for: moment)))
+        startPreview(PlayRequest(url: url, volume: store.settings.volume(for: moment)))
     }
 
     /// Clip editor: hear a window of a file, with its own fades, at the real level.
     @discardableResult
     func preview(file: URL, start: TimeInterval, length: TimeInterval, fade: TimeInterval,
                  as moment: SoundMoment) -> Bool {
-        startPreview(PlayRequest(url: file, volume: volume(for: moment), start: start, length: length,
+        startPreview(PlayRequest(url: file, volume: store.settings.volume(for: moment), start: start, length: length,
                                  fadeIn: fade, fadeOut: fade))
     }
 
@@ -167,8 +198,9 @@ final class SoundPlayer {
                               library: library, clipsDir: store.clipsDir, exists: Self.fileExists)
     }
 
-    private func volume(for moment: SoundMoment) -> Float {
-        Float(store.settings.volume) * moment.gain
+    private func url(for choice: SoundChoice) -> URL? {
+        SoundResolver.url(for: choice, settings: store.settings, library: library,
+                          clipsDir: store.clipsDir, exists: Self.fileExists)
     }
 
     @discardableResult

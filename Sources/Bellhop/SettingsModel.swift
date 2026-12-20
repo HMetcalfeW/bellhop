@@ -14,9 +14,14 @@ import SwiftUI
 
 /// The part of `SoundPlayer` the settings use.
 protocol SoundPreviewing: AnyObject {
+    func checkSound(_ slot: SoundSlot) -> SoundCheckResult?
     func preview(_ c: SoundChoice, as moment: SoundMoment)
     @discardableResult func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool
     func stopPreview()
+}
+
+extension SoundPreviewing {
+    func checkSound(_ slot: SoundSlot) -> SoundCheckResult? { nil }
 }
 
 extension SoundPlayer: SoundPreviewing {}
@@ -366,12 +371,13 @@ final class SettingsModel {
     }
 
     var displayVolume: Double { volumeDraft ?? store.settings.volume }
-    var displayVolumePercent: Int {
-        let volume = displayVolume
-        return volume > 0 ? max(1, Int((volume * 100).rounded())) : 0
-    }
+    var displayVolumePercent: Int { SoundSettings.percent(displayVolume) }
 
     var status: SettingsStatus {
+        if route == .main, let silent = store.lastSilentSound {
+            let text = [silent.message, notice?.text].compactMap { $0 }.joined(separator: "\n")
+            return SettingsStatus(text: text, isError: notice?.isError ?? false)
+        }
         if let notice { return notice }
         return SettingsStatus(text: "", isError: false)
     }
@@ -553,11 +559,16 @@ final class SettingsModel {
             }
         case .toggleEnabled:
             store.update { $0.enabled.toggle() }
+            if route == .main { notice = nil }
         case .editSlot(let slot):
             guard route != .picker(slot) else { return }
             go(.picker(slot))
         case .playSlot(let slot):
-            player.preview(audible(slot), as: slot.moment)
+            if route == .main, let result = player.checkSound(slot) {
+                notice = SettingsStatus(text: result.message(for: slot.moment), isError: result.failed)
+            } else {
+                player.preview(audible(slot), as: slot.moment)
+            }
         case .resetSlot(let slot):
             guard route == .picker(slot) else { return }
             stopPickerAudio()
@@ -753,6 +764,7 @@ final class SettingsModel {
     /// The island closed: preserve the sound editor draft, discard any unfinished phone setup.
     func islandClosed() {
         if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
+        if route == .main { notice = nil }
         smart.commitDrafts()
         smart.discardDrafts()
         if smart.commandChooserToken != nil { opToken &+= 1 }
@@ -817,6 +829,7 @@ final class SettingsModel {
         volumeDraft = v
         guard p == .ended else { return }
         volumeDraft = nil
+        notice = nil
         store.update { $0.volume = v }
         player.preview(audible(SoundSlot(bucket: "claude", moment: .attention)), as: .attention)
     }
@@ -2210,6 +2223,13 @@ extension EnvironmentValues {
 
 extension SettingsModel {
     private final class SilentPreview: SoundPreviewing {
+        let checkResult: SoundCheckResult?
+
+        init(checkResult: SoundCheckResult?) {
+            self.checkResult = checkResult
+        }
+
+        func checkSound(_ slot: SoundSlot) -> SoundCheckResult? { checkResult }
         func preview(_ c: SoundChoice, as moment: SoundMoment) {}
         func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool { true }
         func stopPreview() {}
@@ -2234,6 +2254,7 @@ extension SettingsModel {
                      smart: SmartSettingsModel = SmartSettingsModel(),
                      appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
+                     soundCheckResult: SoundCheckResult? = nil,
                      liveHookAgents: @escaping () -> Set<AgentID> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
@@ -2245,7 +2266,7 @@ extension SettingsModel {
         store.update { $0 = seeded }
 
         let model = SettingsModel(
-            store: store, tones: tones, player: SilentPreview(),
+            store: store, tones: tones, player: SilentPreview(checkResult: soundCheckResult),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
             libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
             phone: phone, agents: agents, smart: smart, appearance: appearance,
@@ -2379,6 +2400,13 @@ extension SettingsModel {
         switch state {
         case .main, .mainHover:
             return demo(route: .main)
+        case .mainSoundCheck:
+            let m = demo(route: .main,
+                         soundCheckResult: SoundCheckResult(volume: 0.21, outcome: .submitted(usingFallback: false)))
+            m.store.update { $0.enabled = false }
+            m.store.lastSilentSound = SilentSound(moment: .finished, reason: .disabled)
+            m.perform(.playSlot(slot))
+            return m
         case .mainZero:
             let m = demo(route: .main)
             m.store.update { $0.volume = 0 }
@@ -2515,6 +2543,7 @@ extension SettingsModel {
 enum SettingsDemoState: String, CaseIterable {
     case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long", mainEnd = "main-end"
     case mainZero = "main-zero"
+    case mainSoundCheck = "main-sound-check"
     case builtin, pickerAntigravity = "picker-antigravity", builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"
     case filesDeleteConfirm = "files-delete-confirm", filesDeleteFailure = "files-delete-failure"
@@ -2531,6 +2560,7 @@ enum SettingsDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .mainHover: .editSlot(SoundSlot(bucket: "codex", moment: .finished))
+        case .mainSoundCheck: .playSlot(SoundSlot(bucket: "codex", moment: .finished))
         case .mainOff: .back
         case .builtin: .choose(.builtin("system/Bottle"))
         case .files: .choose(.clip("demo-preview"))

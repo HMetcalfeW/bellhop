@@ -29,7 +29,7 @@ final class Clock {
 
 @Suite struct SoundGateTests {
     private func admits(_ g: inout SoundGate, bucket: String, moment: SoundMoment, at t: TimeInterval) -> Bool {
-        g.admit(bucket: bucket, moment: moment, at: t)
+        g.suppression(bucket: bucket, moment: moment, at: t) == nil
     }
 
     private func started(_ g: inout SoundGate, _ m: SoundMoment, bucket: String = "claude", at t: TimeInterval,

@@ -14,7 +14,13 @@ private final class FakePlayer: SoundPreviewing {
     }
     var calls: [Call] = []
     var previews: [Call] { calls.filter { $0 != .stop } }
+    var checks: [SoundSlot] = []
+    var checkResult: SoundCheckResult?
 
+    func checkSound(_ slot: SoundSlot) -> SoundCheckResult? {
+        checks.append(slot)
+        return checkResult
+    }
     func preview(_ c: SoundChoice, as moment: SoundMoment) { calls.append(.choice(c, moment)) }
     var canPreview = true
     func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool {
@@ -393,11 +399,16 @@ private final class Rig {
         #expect(rig.player.previews.isEmpty)
     }
 
-    @Test func playSlotPreviewsTheSlotsOwnMoment() {
+    @Test func playSlotChecksTheSlotsOwnMomentOnTheSoundsPage() {
         let rig = Rig()
+        rig.player.checkResult = SoundCheckResult(volume: 0.35, outcome: .submitted(usingFallback: false))
         rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
         rig.model.perform(.playSlot(claudeAttention))
-        #expect(rig.player.previews == [.choice(SoundDefaults.choice(bucket: "claude", moment: .attention), .attention)])
+        #expect(rig.player.checks == [claudeAttention])
+        #expect(rig.player.previews.isEmpty)
+        #expect(rig.model.status == SettingsStatus(text: "Needs you check · Effective volume 35% · Sent to audio output",
+                                                  isError: false))
     }
 
     @Test func aMissingChoiceReadsMissingAndPlaysTheDefault() {

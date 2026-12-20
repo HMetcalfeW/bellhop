@@ -165,6 +165,12 @@ struct SoundSettings: Codable, Equatable {
         return s
     }
 
+    func volume(for moment: SoundMoment) -> Float { Float(volume) * moment.gain }
+
+    static func percent(_ volume: Double) -> Int {
+        volume > 0 ? max(1, Int((volume * 100).rounded())) : 0
+    }
+
     func choice(bucket: String, moment: SoundMoment) -> SoundChoice {
         choices[bucket]?[moment.rawValue] ?? defaultChoice(bucket: bucket, moment: moment)
     }
@@ -273,7 +279,14 @@ enum SoundDefaults {
 
 @Observable
 final class SoundSettingsStore {
-    private(set) var settings: SoundSettings
+    private(set) var settings: SoundSettings {
+        didSet {
+            if settings != oldValue { lastSilentSound = nil }
+        }
+    }
+
+    /// A transient result for the current setup, kept outside the saved settings.
+    var lastSilentSound: SilentSound?
 
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let removeSavedCopy: ((URL) throws -> Void)?
