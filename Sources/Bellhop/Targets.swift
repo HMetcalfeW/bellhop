@@ -18,7 +18,6 @@ enum IslandTarget: Hashable {
     case historyToggle     // shows or hides the history list
     case find
     case findQuestions
-    case question(QuestionFocusAction)
     case openUsage
     case navigationBack(IslandDestination)
     case dismiss(String)   // removes a live session; the × on its row
@@ -48,7 +47,7 @@ enum IslandTarget: Hashable {
     var isSafeNavigationOpener: Bool {
         switch self {
         case .open, .reviewPeek, .navigationBack, .approval, .approvalCard,
-             .approvalSessionDetails, .approvalSessionDismiss, .question:
+             .approvalSessionDetails, .approvalSessionDismiss:
             false
         default:
             true
@@ -118,12 +117,7 @@ enum IslandTarget: Hashable {
     /// Whether a click on this target must pass row-aim settling (`AimGuard`) so rows shifting under
     /// a stationary pointer never misroute a click to another session or external signal.
     var requiresRowAim: Bool {
-        namesSession || isSignalTarget || isQuestionReaderTarget
-    }
-
-    var isQuestionReaderTarget: Bool {
-        if case .question = self { return true }
-        return false
+        namesSession || isSignalTarget
     }
 
     /// The same row, whether the pointer is on the row or on its × / detail toggle.
@@ -147,7 +141,6 @@ enum IslandTarget: Hashable {
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
-        case .question: true
         case .settings(let action): action.inList
         }
     }
@@ -157,8 +150,6 @@ enum IslandTarget: Hashable {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
             .sessions
-        case .question:
-            .questions
         case .externalNotice, .returnBriefSession, .dismissReturnBrief:
             .externalSignals
         case .settings(let action):
@@ -213,7 +204,6 @@ enum ScrollRegion: Hashable, Sendable {
     case sessions
     case externalSignals
     case subMode
-    case questions
 }
 
 private struct ScrollRegionKey: EnvironmentKey {
