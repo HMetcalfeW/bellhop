@@ -544,6 +544,65 @@ private func gateAllows(_ agent: String) -> Bool {
     }
 }
 
+extension AgentRegistryMenuUsageAndSoundsTests {
+    @Test func theSoundsPagesOwnLabelsNameTheNewAgentAndOthersKeepsItsName() throws {
+        for variant in Variant.allCases {
+            let rig = try MenuRig(variant)
+            rig.visit(.sounds)
+            let roster = rig.model.system.roster
+            let name = variant.descriptor.shortName
+            let slot = SoundSlot(bucket: "future", moment: .finished)
+            let other = SoundSlot(bucket: SoundAgent.other, moment: .attention)
+
+            #expect(rig.model.row(for: slot).label(in: roster).hasPrefix("\(name), Finished, "), "\(variant)")
+            #expect(SettingsRows.crumb(slot, roster: roster) == "\(name) · Finished")
+            #expect(SettingsRows.crumb(slot, short: true, roster: roster) == "\(name) · Finished")
+            #expect(SettingsRows.context(slot, roster: roster) == "\(name) · Finished")
+            #expect(SettingsRows.useLabel(slot, roster: roster) == "Use for \(name) · Finished")
+            #expect(SettingsRows.headerContext(.picker(slot), roster: roster) == "\(name) · Finished")
+            #expect(SettingsRows.clipAssignment(slot, roster: roster) == "\(name) · Finished")
+
+            #expect(rig.model.row(for: other).label(in: roster).hasPrefix("Other agents, Needs you, "))
+            #expect(SettingsRows.crumb(other, roster: roster) == "Other agents · Needs you")
+            #expect(SettingsRows.crumb(other, short: true, roster: roster) == "Other · Needs you")
+            #expect(SettingsRows.context(other, roster: roster) == "Other agents · Needs you")
+            #expect(SettingsRows.clipAssignment(other, roster: roster) == "Other agents · Needs you")
+
+            // Without the page's roster a registry that has not shipped the agent files it under Other.
+            #expect(rig.model.row(for: slot).accessibilityLabel.hasPrefix("Other agents, Finished, "))
+            #expect(SettingsRows.crumb(slot) == "Other agents · Finished")
+        }
+    }
+
+    @Test func theClipEditorsUseButtonNamesTheRosterAgentAndOthersKeepsItsName() throws {
+        for variant in Variant.allCases {
+            let rig = try MenuRig(variant)
+            let roster = rig.model.system.roster
+            func label(_ bucket: String) throws -> String {
+                let model = SettingsModel.demo(route: .clip(SoundSlot(bucket: bucket, moment: .finished)))
+                model.updateSystem { $0.roster = roster }
+                return model.useLabel(for: try #require(model.draft))
+            }
+            #expect(try label("future") == "Use for \(variant.descriptor.shortName) · Finished", "\(variant)")
+            #expect(try label(SoundAgent.other) == "Use for Other agents · Finished")
+            #expect(try label("codex") == "Use for Codex · Finished")
+        }
+    }
+
+    @Test func theSoundsPagesOwnLabelsReadTheShippedAgentsAsBefore() throws {
+        let rig = try MenuRig(.all)
+        rig.visit(.sounds)
+        let roster = rig.model.system.roster
+        for (bucket, name) in [("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity")] {
+            let slot = SoundSlot(bucket: bucket, moment: .attention)
+            #expect(SettingsRows.crumb(slot, short: true, roster: roster) == "\(name) · Needs you")
+            #expect(SettingsRows.context(slot, roster: roster) == SettingsRows.context(slot))
+            #expect(rig.model.row(for: slot).label(in: roster) == rig.model.row(for: slot).accessibilityLabel)
+            #expect(rig.model.row(for: slot).accessibilityLabel.hasPrefix("\(name), Needs you, "))
+        }
+    }
+}
+
 // MARK: - Both agents, every page
 
 @MainActor @Suite struct AgentRegistryMenuInvariantTests {

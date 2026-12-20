@@ -2118,7 +2118,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(SettingsModel.demo(.hooksConfirm).pageHeight == off + SettingsLayout.hookQuestion)
         #expect(SettingsModel.demo(.hooksOverflow).pageHeight == SettingsLayout.full,
                 "Codex's line and Claude's question are taller than the panel: the page is clamped")
-        #expect(SettingsModel.demo(.hooksAntigravityApproval).pageHeight > SettingsModel.demo(.hooksApprovalOn).pageHeight - 1)
+        #expect(SettingsModel.demo(.hooksAntigravityApproval).pageHeight == SettingsModel.demo(.hooksApprovalOn).pageHeight,
+                "Antigravity's rows are listed whether or not it is installed: installing it adds no height")
     }
 
     @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {

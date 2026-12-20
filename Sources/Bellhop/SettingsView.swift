@@ -54,12 +54,18 @@ extension IslandUI {
 extension SlotRow {
     /// "Codex, Finished, Blue in Green (0:42), Miles Davis · Apple Music preview": the dot and the
     /// column the eye reads become words.
-    var accessibilityLabel: String {
-        ([SoundAgent.label(slot.bucket), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
+    var accessibilityLabel: String { label(in: AgentDescriptor.all) }
+
+    /// The same words with the section named as the page that draws it names it: `roster` is the agents it lists.
+    func label(in roster: [AgentDescriptor]) -> String {
+        ([SoundAgent.label(slot.bucket, in: roster), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
     }
 }
 
 extension SettingsModel {
+    /// The clip editor's Use button, which names the draft's slot as this page's roster does.
+    func useLabel(for draft: ClipDraft) -> String { SettingsRows.useLabel(draft.slot, roster: system.roster) }
+
     /// The slot has no choice of its own and plays its default.
     func usesDefault(_ slot: SoundSlot) -> Bool {
         settings.choices[slot.bucket]?[slot.moment.rawValue] == nil
@@ -134,8 +140,8 @@ extension SettingsModel {
 
 extension SettingsRows {
     /// "Codex · Finished"; with `short`, "Other" stands for "Other agents" so it fits beside the camera.
-    static func crumb(_ slot: SoundSlot, short: Bool = false) -> String {
-        let agent = short && SoundAgent.bucket(slot.bucket) == SoundAgent.other ? "Other" : SoundAgent.label(slot.bucket)
+    static func crumb(_ slot: SoundSlot, short: Bool = false, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        let agent = short && slot.bucket == SoundAgent.other ? "Other" : SoundAgent.label(slot.bucket, in: roster)
         return "\(agent) · \(slot.moment.label)"
     }
 }
@@ -298,7 +304,7 @@ struct SettingsHeader: View {
                 .padding(.leading, 10)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
-            if let slot = model.currentSlot { Crumb(slot: slot) }
+            if let slot = model.currentSlot { Crumb(slot: slot, roster: model.system.roster) }
         }
         // The disc's 28 pt target starts 2 pt before the disc, which sits on the margin.
         .padding(.leading, SettingsGrid.marginEdge - 2)
@@ -314,15 +320,16 @@ struct SettingsHeader: View {
 /// at most; the longest bucket then says "Other".
 private struct Crumb: View {
     let slot: SoundSlot
+    let roster: [AgentDescriptor]
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            line(SettingsRows.crumb(slot))
-            line(SettingsRows.crumb(slot, short: true))
+            line(SettingsRows.crumb(slot, roster: roster))
+            line(SettingsRows.crumb(slot, short: true, roster: roster))
         }
         .frame(maxWidth: 160, alignment: .trailing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(SettingsRows.crumb(slot).replacingOccurrences(of: " · ", with: ", "))
+        .accessibilityLabel(SettingsRows.crumb(slot, roster: roster).replacingOccurrences(of: " · ", with: ", "))
     }
 
     private func line(_ text: String) -> some View {
@@ -759,7 +766,7 @@ private struct SlotRowView: View {
             SettingsChevron()
         }
         .contentShape(Rectangle())
-        .accessibilityLabel(row.accessibilityLabel)
+        .accessibilityLabel(row.label(in: model.system.roster))
         .settingsTarget(.editSlot(row.slot))
         .overlay(alignment: .leading) {
             if !silent {
@@ -831,7 +838,7 @@ struct SettingsPickerPage: View {
                     HStack {
                         Text("Space  Preview")
                         Spacer()
-                        Text("Return  Use for \(SettingsRows.context(slot))")
+                        Text("Return  Use for \(SettingsRows.context(slot, roster: model.system.roster))")
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text3)
@@ -858,7 +865,9 @@ private struct ClipDeletionView: View {
     let model: SettingsModel
     let deletion: SavedClipDeletion
 
-    private var assignments: [String] { deletion.assignments.map(SettingsRows.clipAssignment) }
+    private var assignments: [String] {
+        deletion.assignments.map { SettingsRows.clipAssignment($0, roster: model.system.roster) }
+    }
 
     var body: some View {
         let cancel = SettingsAction.cancelClipDeletion
@@ -919,7 +928,7 @@ private struct ClipDeletionView: View {
             } else {
                 Text("These alerts will return to their defaults.").foregroundStyle(Theme.text2)
                 ForEach(deletion.assignments, id: \.self) { slot in
-                    Text(SettingsRows.clipAssignment(slot))
+                    Text(SettingsRows.clipAssignment(slot, roster: model.system.roster))
                         .foregroundStyle(Theme.text1)
                 }
             }

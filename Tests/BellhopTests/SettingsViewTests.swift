@@ -181,16 +181,11 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.full)
     }
 
-    /// The page's own icons are the shared, enabled set, which resolves each installed app's icon off
-    /// the main thread and redraws with it once it arrives, so two renders of one page can differ. The
-    /// snapshots draw the fallback glyphs, and so does this render.
     @Test func aSnapshotOfTheMainPageDrawsTheListFromItsTopOrFromItsEnd() throws {
         let ui = notchUI()
-        let icons = AgentIcons()
-        icons.enabled = false
         func render(atEnd: Bool) throws -> Shot {
             let model = SettingsModel.demo(route: .main, listAtEnd: atEnd)
-            let renderer = ImageRenderer(content: frame(model, ui).environment(\.agentIcons, icons).environment(\.colorScheme, .dark))
+            let renderer = ImageRenderer(content: frame(model, ui).environment(\.colorScheme, .dark))
             renderer.scale = 1
             return Shot(try #require(renderer.cgImage))
         }
@@ -211,11 +206,27 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             #expect(end.matches(name(section), rest, name(section + 1)),
                     "from the end the section at rest's position \(section + 1) is drawn \(section) up")
         }
-        #expect(!end.matches(name(2), rest, name(2)), "the last section is not any section at rest")
+        for section in 0..<shown {
+            #expect(!end.matches(name(2), rest, name(section)), "the last section is not the section at rest's position \(section)")
+        }
         #expect(!end.matches(name(0), rest, name(0)), "the first section is gone from the end")
         #expect(!rest.matches(name(0), rest, name(1)), "the names are drawn")
         #expect(try render(atEnd: false).isEqual(to: rest), "a render is repeatable")
         #expect(try render(atEnd: true).isEqual(to: end), "so is the render from the end")
+    }
+
+    @Test func theMainEndDemoStateIsTheOnlySoundsStateDrawnFromItsEnd() throws {
+        let ui = notchUI()
+        func render(_ state: SettingsDemoState) throws -> Shot {
+            let renderer = ImageRenderer(content: frame(SettingsModel.demo(state), ui).environment(\.colorScheme, .dark))
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        #expect(SettingsModel.demo(.mainEnd).listAtEnd)
+        for state in [SettingsDemoState.main, .mainHover, .mainOff, .mainLong] {
+            #expect(!SettingsModel.demo(state).listAtEnd, "\(state)")
+        }
+        #expect(!(try render(.mainEnd)).isEqual(to: try render(.main)), "the end shot differs from the top shot")
     }
 
     @Test func withoutAModelTheViewIsEmpty() {

@@ -221,6 +221,7 @@ final class SettingsModel {
     private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
+    private var testsFinishedAtKeyMove = 0           // the Phone test results that had arrived at the last key move
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
@@ -1097,6 +1098,8 @@ extension SettingsModel {
             clearKeyFocus()
         case .cancelDisconnect: phone.dismissDisconnect()
         case .sendTest:
+            // A row revealed earlier may be the last one, and the result's reveal of it would not change.
+            reveal = nil
             let attempt = phone.beginTest()
             spawn { [phone] in await phone.sendTest(attempt) }
         case .reload, .retryPause, .confirmDisconnect:
@@ -1357,6 +1360,7 @@ extension SettingsModel {
     func highlight(_ row: SettingsAction) {
         keyFocus = row
         reveal = row
+        testsFinishedAtKeyMove = phone.testsFinished
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
         if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
@@ -1371,9 +1375,16 @@ extension SettingsModel {
     }
 
     /// What the Phone list scrolls into view: the open disconnect question's confirm button, so a question
-    /// that opens below the fold shows, and otherwise the row a key moved to.
+    /// that opens below the fold shows; the last row once a test alert's result has arrived since the last key
+    /// move, because its status line sits under that row and a failure's reason can be below the fold; and
+    /// otherwise the row a key moved to.
     var phoneReveal: SettingsAction? {
-        phone.confirmingDisconnect ? .phone(.confirmDisconnect) : reveal
+        if phone.confirmingDisconnect { return .phone(.confirmDisconnect) }
+        if let result = phone.testResult, result != .sending,
+           testsFinishedAtKeyMove != phone.testsFinished, let last = keyRows.last {
+            return last
+        }
+        return reveal
     }
 
     /// The pointer moved: the keyboard highlight is gone.
@@ -1757,16 +1768,18 @@ enum SettingsRows {
         root.key == "ring" ? "\(root.title) · first 3 s" : root.title
     }
 
-    static func context(_ slot: SoundSlot) -> String {
-        "\(SoundAgent.label(slot.bucket)) · \(slot.moment.label)"
+    static func context(_ slot: SoundSlot, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        "\(SoundAgent.label(slot.bucket, in: roster)) · \(slot.moment.label)"
     }
 
-    static func useLabel(_ slot: SoundSlot) -> String { "Use for \(context(slot))" }
+    static func useLabel(_ slot: SoundSlot, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        "Use for \(context(slot, roster: roster))"
+    }
 
     /// The right-hand side of the header band.
-    static func headerContext(_ route: SettingsRoute?) -> String {
+    static func headerContext(_ route: SettingsRoute?, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
         switch route {
-        case .picker(let s), .clip(let s): context(s)
+        case .picker(let s), .clip(let s): context(s, roster: roster)
         case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
              .general, .appearance, .waitingShortcut, .about, .agents, nil: ""
         }
@@ -1846,8 +1859,8 @@ enum SettingsRows {
         return q.isEmpty || text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
     }
 
-    static func clipAssignment(_ slot: SoundSlot) -> String {
-        let agent = SoundAgent.buckets().contains(slot.bucket) ? SoundAgent.label(slot.bucket) : slot.bucket
+    static func clipAssignment(_ slot: SoundSlot, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        let agent = SoundAgent.buckets(roster).contains(slot.bucket) ? SoundAgent.label(slot.bucket, in: roster) : slot.bucket
         return "\(agent) · \(slot.moment.label)"
     }
 

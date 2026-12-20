@@ -29,7 +29,7 @@ private struct ClipEditorPage: View {
             } else {
                 waveformGroup.padding(.top, SettingsMetrics.sectionGap)
                 controlsGroup.padding(.top, SettingsMetrics.sectionGap)
-                ClipButtons(ui: ui, draft: draft, focus: model.keyFocus)
+                ClipButtons(ui: ui, useLabel: model.useLabel(for: draft), focus: model.keyFocus)
                     .padding(.top, SettingsMetrics.sectionGap)
                 SettingsStatusLine(model: model)
             }
@@ -264,7 +264,7 @@ private struct StripRow: View {
 
 private struct ClipButtons: View {
     let ui: IslandUI
-    let draft: ClipDraft
+    let useLabel: String
     let focus: SettingsAction?
 
     var body: some View {
@@ -278,7 +278,7 @@ private struct ClipButtons: View {
                 .foregroundStyle(Theme.text3)
                 .accessibilityHidden(true)
             Spacer(minLength: 0)
-            QuietButton(label: SettingsRows.useLabel(draft.slot), hot: ui.isHot(.saveDraft), primary: true)
+            QuietButton(label: useLabel, hot: ui.isHot(.saveDraft), primary: true)
                 .clipFocusRing(focus == .saveDraft)
                 .settingsTarget(.saveDraft)
         }

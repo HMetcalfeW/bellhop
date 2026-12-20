@@ -43,6 +43,9 @@ final class PhoneSettingsModel {
     var externalAlertsEnabled = false
     var confirmingDisconnect = false
     var testResult: TestResult?
+    /// How many test alerts have come back, sent or failed. A page that scrolls compares it with its own count to
+    /// tell a result that arrived after the last key move.
+    private(set) var testsFinished = 0
     private(set) var notice: SettingsStatus?
     private(set) var copiedTopic = false
 
@@ -371,5 +374,6 @@ final class PhoneSettingsModel {
         guard testAttempt == attempt else { return }
         testAttempt = nil
         testResult = result
+        testsFinished += 1
     }
 }

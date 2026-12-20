@@ -464,6 +464,87 @@ import Testing
         #expect(rig.model.keyRows.contains(.phone(.sendTest)))
     }
 
+    @Test(arguments: [true, false])
+    func aFinishedTestAlertRevealsTheEndOfTheListWhereItsStatusLineIs(sends: Bool) async throws {
+        let rig = try Rig(paired: true, sends: sends)
+        let last = SettingsAction.phone(.askDisconnect)
+        #expect(rig.model.keyRows.last == last)
+        #expect(rig.model.phoneReveal == nil, "nothing to reveal before a test")
+
+        rig.act(.sendTest)
+        #expect(rig.phone.testResult == .sending)
+        #expect(rig.model.phoneReveal == nil, "Sending… is the row's own value: there is no line yet")
+        await rig.model.settled()
+        #expect(rig.phone.testResult == (sends ? .sent : .failed))
+        #expect(rig.phone.deliveryStatus != nil)
+        #expect(rig.model.phoneReveal == last, "the list scrolls to its end, under which the line sits")
+
+        // A key move after the result is the newer intent.
+        rig.model.highlight(.phone(.togglePaused))
+        #expect(rig.model.phoneReveal == .phone(.togglePaused))
+
+        // The next result reveals the end again, from a keyboard highlight on the Send row too.
+        rig.model.highlight(.phone(.sendTest))
+        rig.act(.sendTest)
+        #expect(rig.model.phoneReveal == nil, "a new test starts from no reveal, so the end is a change")
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == last)
+
+        rig.phone.clearPageFeedback()
+        #expect(rig.model.phoneReveal == rig.model.reveal, "with no result the reveal is the key move's")
+    }
+
+    @Test func aKeyMoveWhileATestSendsDoesNotHideItsResult() async throws {
+        let rig = try Rig(paired: true, sends: false)
+        rig.act(.sendTest)
+        rig.model.highlight(.phone(.toggleAway))
+        #expect(rig.model.phoneReveal == .phone(.toggleAway), "the key move scrolls while the test sends")
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .failed)
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect), "the failure arrived after it")
+    }
+
+    @Test func theDisconnectQuestionStillWinsOverATestResult() async throws {
+        let rig = try Rig(paired: true, sends: false)
+        rig.act(.sendTest)
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect))
+        rig.act(.askDisconnect)
+        #expect(rig.phone.confirmingDisconnect)
+        #expect(rig.model.phoneReveal == .phone(.confirmDisconnect))
+        rig.act(.cancelDisconnect)
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect), "back to the result's end once it is closed")
+    }
+
+    @Test func aDemoStateThatTheLivePageScrollsToTheEndOfIsDrawnFromThere() throws {
+        let fromEnd: Set<PhoneSettingsDemoState> = [.configuredEnd, .disconnect, .testError]
+        for state in PhoneSettingsDemoState.allCases {
+            #expect(state.makeModel().listAtEnd == fromEnd.contains(state), "\(state)")
+            #expect(state.makeModel(fromEnd: false).listAtEnd == false, "\(state)")
+        }
+    }
+
+    @Test(arguments: [PhoneSettingsDemoState.disconnect, .testError, .configuredEnd])
+    func theEndShotsShowWhatTheTopOfTheListHides(state: PhoneSettingsDemoState) throws {
+        func render(fromEnd: Bool) throws -> Shot {
+            let ui = IslandUI()
+            ui.hovered = state.hover.map { .settings($0) }
+            let view = SettingsIslandFrame(model: state.makeModel(fromEnd: fromEnd), ui: ui)
+                .environment(\.colorScheme, .dark).environment(\.bellhopSnapshot, true)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        let top = try render(fromEnd: false), end = try render(fromEnd: true)
+        #expect(top.height == end.height)
+        #expect(!top.isEqual(to: end), "\(state) is drawn from its end")
+        let all = CGRect(x: 0, y: 0, width: CGFloat(end.width), height: CGFloat(end.height))
+        if state == .testError {
+            #expect(!end.chroma(in: all, over: 24).isEmpty, "the failure line's red is drawn")
+            #expect(top.chroma(in: all, over: 24).isEmpty, "from the top it is below the clip")
+        }
+    }
+
     @Test func disconnectNeedsConfirmationAndCanRecoverFromAStorageError() throws {
         let rig = try Rig(paired: true)
         rig.act(.confirmDisconnect)
