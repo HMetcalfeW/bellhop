@@ -13,13 +13,18 @@ final class FakeUpdateEngine: UpdateEngine {
     private(set) var started = 0
     private(set) var checks = 0
     var automaticallyChecks = true
+    var canCheck = true
+    var didCheck: (() -> Void)?
 
     func start() throws {
         started += 1
         if let startError { throw startError }
     }
 
-    func check() { checks += 1 }
+    func check() {
+        checks += 1
+        didCheck?()
+    }
 }
 
 /// Collects what a held reply was answered with.
@@ -314,327 +319,214 @@ final class ReplyLog {
 
     init() { model = UpdateModel(engine: engine) }
 
-    private func offer(_ version: String = "0.3.1", downloaded: Bool = false) {
-        model.found(version: version, alreadyDownloaded: downloaded, reply: replies.reply)
+    @discardableResult
+    private func offer(_ version: String = "0.3.1", stage: UpdateStage = .notDownloaded,
+                       reply: ((UpdateChoice) -> Void)? = nil) throws -> UpdateIntent {
+        model.found(version: version, stage: stage, reply: reply ?? replies.reply)
+        #expect(model.phase.pendingOffer?.version == version)
+        return try #require(model.phase.intent)
     }
 
-    // MARK: Every row of the event table
-
-    @Test func aNewModelIsIdleAndReadsTheEnginesSwitch() {
+    @Test func newModelIsIdleAndTheSwitchWritesThrough() {
         #expect(model.phase == .idle)
         engine.automaticallyChecks = false
         #expect(UpdateModel(engine: engine).automaticChecks == false)
+        model.setAutomaticChecks(false)
+        #expect(!engine.automaticallyChecks && !model.automaticChecks)
+        model.setAutomaticChecks(true)
+        #expect(engine.automaticallyChecks && model.automaticChecks)
     }
 
-    @Test func checkStartedIsChecking() {
-        model.checkStarted()
-        #expect(model.phase == .checking)
+    @Test func aCheckStartsOnlyWhenPermittedEvenWithAutomaticChecksOff() {
+        model.setAutomaticChecks(false)
+        engine.canCheck = false
+        model.perform(.check)
+        #expect(engine.checks == 0 && model.phase == .idle)
+        engine.canCheck = true
+        model.perform(.check)
+        model.perform(.check)
+        #expect(engine.checks == 1 && model.phase == .checking)
     }
 
-    @Test func foundHoldsTheReplyAndOffersTheVersion() {
-        offer()
-        #expect(model.phase == .available("0.3.1"))
-        #expect(replies.answers.isEmpty)
-    }
-
-    @Test func foundThatIsAlreadyDownloadedIsReady() {
-        offer(downloaded: true)
-        #expect(model.phase == .ready("0.3.1"))
-        #expect(replies.answers.isEmpty)
-    }
-
-    @Test func notFoundIsUpToDateAndAcknowledges() {
-        var acknowledged = 0
-        model.checkStarted()
-        model.notFound { acknowledged += 1 }
+    @Test func aPhaseChangeDuringCheckIsNotOverwritten() {
+        engine.didCheck = { [model] in
+            model.checkStarted()
+            model.notFound { #expect(model.phase == .upToDate) }
+        }
+        model.perform(.check)
         #expect(model.phase == .upToDate)
-        #expect(acknowledged == 1)
     }
 
-    @Test func downloadingHasNoFractionUntilTheLengthIsKnown() {
-        offer()
-        model.primary()
-        model.downloadStarted()
-        #expect(model.phase == .downloading("0.3.1", fraction: nil))
-        model.received(10)
-        #expect(model.phase == .downloading("0.3.1", fraction: nil))
-        model.expectedLength(100)
-        #expect(model.phase == .downloading("0.3.1", fraction: 0.1))
-        model.received(40)
-        #expect(model.phase == .downloading("0.3.1", fraction: 0.5))
-    }
-
-    @Test func theFractionNeverPassesOne() {
-        offer()
-        model.primary()
-        model.downloadStarted()
-        model.expectedLength(10)
-        model.received(25)
-        #expect(model.phase == .downloading("0.3.1", fraction: 1))
-    }
-
-    @Test func aZeroLengthLeavesTheFractionUnknown() {
-        offer()
-        model.primary()
-        model.downloadStarted()
-        model.expectedLength(0)
-        model.received(5)
-        #expect(model.phase == .downloading("0.3.1", fraction: nil))
-    }
-
-    @Test func aNewDownloadStartsFromZero() {
-        offer()
-        model.primary()
-        model.downloadStarted()
-        model.expectedLength(100)
-        model.received(90)
-        model.downloadStarted()
-        model.expectedLength(100)
-        #expect(model.phase == .downloading("0.3.1", fraction: 0))
-    }
-
-    @Test func downloadProgressOutsideADownloadIsIgnored() {
-        model.expectedLength(100)
-        model.received(50)
-        #expect(model.phase == .idle)
-        offer()
-        model.received(50)
-        #expect(model.phase == .available("0.3.1"))
-    }
-
-    @Test func extractingIsPreparing() {
-        offer()
-        model.primary()
-        model.extracting()
-        #expect(model.phase == .preparing("0.3.1"))
-    }
-
-    @Test func readyToInstallHoldsAReplyAndIsReady() {
-        offer()
-        model.primary()
-        model.extracting()
-        let restart = ReplyLog()
-        model.readyToInstall(reply: restart.reply)
-        #expect(model.phase == .ready("0.3.1"))
-        #expect(replies.answers == [.install])  // the offer's reply, answered by Update
-        #expect(restart.answers.isEmpty)  // the ready reply is held
-    }
-
-    @Test func installingIsInstalling() {
-        offer()
-        model.primary()
-        model.installing()
-        #expect(model.phase == .installing("0.3.1"))
-    }
-
-    @Test func focusRequestedChangesNothing() {
-        offer()
-        model.focusRequested()
-        #expect(model.phase == .available("0.3.1"))
-        #expect(replies.answers.isEmpty)
-    }
-
-    // MARK: The full path
-
-    @Test func theWholeUpgradeNeedsTwoClicksAndAnswersEachReplyOnce() {
-        var firstAnswers: [UpdateChoice] = []
-        var secondAnswers: [UpdateChoice] = []
-
-        model.primary()  // check
-        #expect(engine.checks == 1)
+    @Test(arguments: [false, true])
+    func checksAndCallbacksCannotConsentToAnOffer(manual: Bool) throws {
+        if manual { model.perform(.check) }
+        let intent = try offer()
+        model.perform(.check)
         model.checkStarted()
-        model.found(version: "0.3.1", alreadyDownloaded: false) { firstAnswers.append($0) }
-        #expect(model.phase == .available("0.3.1"))
-        #expect(firstAnswers.isEmpty)
+        model.downloadStarted()
+        model.extracting()
+        model.extracted(0.8)
+        model.readyToInstall(reply: replies.reply)
+        model.installing()
+        model.focusRequested()
+        #expect(model.phase.intent == intent)
+        #expect(replies.answers.isEmpty)
+        #expect(engine.checks == (manual ? 1 : 0))
+    }
 
-        model.primary()  // Update
-        #expect(firstAnswers == [.install])
+    @Test func oneClickAnswersTheOfferAndTheReadyReplyOnce() throws {
+        let intent = try offer()
+        let ready = ReplyLog()
+        model.perform(intent)
+        model.perform(intent)
+        #expect(replies.answers == [.install])
         #expect(model.phase == .downloading("0.3.1", fraction: nil))
         model.downloadStarted()
-        model.expectedLength(200)
         model.received(50)
+        #expect(model.phase == .downloading("0.3.1", fraction: nil))
+        model.expectedLength(200)
         #expect(model.phase == .downloading("0.3.1", fraction: 0.25))
         model.extracting()
-        #expect(model.phase == .preparing("0.3.1"))
-        model.readyToInstall { secondAnswers.append($0) }
-        #expect(model.phase == .ready("0.3.1"))
-        #expect(secondAnswers.isEmpty)
-
-        model.primary()  // Restart
-        #expect(secondAnswers == [.install])
-        #expect(model.phase == .installing("0.3.1"))
-        model.installing()
-        model.primary()
-        #expect(firstAnswers == [.install])
-        #expect(secondAnswers == [.install])
-        #expect(engine.checks == 1)
-    }
-
-    @Test func aScheduledFindWithNoCheckFirstIsAvailable() {
-        offer("0.4.0")
-        #expect(model.phase == .available("0.4.0"))
-        #expect(engine.checks == 0)
-    }
-
-    @Test func anAlreadyDownloadedUpdateIsInstalledOnTheUsersClick() {
-        offer(downloaded: true)
-        model.primary()
-        #expect(replies.answers == [.install])
-        #expect(model.phase == .installing("0.3.1"))
-    }
-
-    // MARK: Nothing moves without a click
-
-    @Test func nothingIsAnsweredUntilPrimary() {
-        offer()
-        model.extracting()
-        model.focusRequested()
-        #expect(replies.answers.isEmpty)
-    }
-
-    @Test(arguments: ["checking", "downloading", "preparing", "installing"])
-    func primaryDuringTheWorkDoesNothing(name: String) {
-        switch name {
-        case "checking": model.checkStarted()
-        case "downloading": offer(); model.primary(); model.downloadStarted()
-        case "preparing": offer(); model.primary(); model.extracting()
-        default: offer(); model.primary(); model.installing()
+        model.extracted(0.6)
+        model.extracted(.nan)
+        #expect(model.phase == .preparing("0.3.1", fraction: 0.6))
+        model.readyToInstall { choice in
+            #expect(model.phase == .installing("0.3.1"))
+            ready.reply(choice)
+            model.readyToInstall(reply: ready.reply)
         }
-        let before = model.phase
-        let answered = replies.answers
-        model.primary()
-        #expect(model.phase == before)
-        #expect(replies.answers == answered)
-        #expect(engine.checks == 0)
-    }
-
-    @Test func aSecondPrimaryDoesNotAnswerTheReplyAgain() {
-        offer()
-        model.primary()
-        model.primary()
-        model.primary()
-        #expect(replies.answers == [.install])
-    }
-
-    @Test(arguments: ["idle", "upToDate", "failed"])
-    func primaryWhenThereIsNothingToInstallChecks(name: String) {
-        switch name {
-        case "upToDate": model.notFound {}
-        case "failed":
-            model.primary()
-            model.failed(.unreachable) {}
-        default: break
-        }
-        let checks = engine.checks
-        model.primary()
-        #expect(engine.checks == checks + 1)
-        #expect(replies.answers.isEmpty)
-    }
-
-    // MARK: Failures
-
-    @Test func aFailureOfASessionTheUserDidNotAskForIsIdleAndAcknowledged() {
-        var acknowledged = 0
-        model.failed(.unreachable) { acknowledged += 1 }
-        #expect(model.phase == .idle)
-        #expect(acknowledged == 1)
-    }
-
-    @Test func aFailureOfACheckTheUserAskedForIsShown() {
-        var acknowledged = 0
-        model.primary()
-        model.checkStarted()
-        model.failed(.unreachable) { acknowledged += 1 }
-        #expect(model.phase == .failed(.unreachable))
-        #expect(acknowledged == 1)
-    }
-
-    @Test func aFailureAfterTheUsersUpdateClickIsShownEvenIfTheOfferWasScheduled() {
-        offer()
-        model.primary()
+        model.perform(intent)
+        model.perform(.check)
+        model.readyToInstall(reply: ready.reply)
         model.downloadStarted()
-        model.failed(.other(code: 4005)) {}
-        #expect(model.phase == .failed(.other(code: 4005)))
+        model.extracting()
+        model.expectedLength(1)
+        model.received(100)
+        #expect(replies.answers == [.install] && ready.answers == [.install])
+        #expect(model.phase == .installing("0.3.1") && engine.checks == 0)
     }
 
-    @Test func aFailureDropsTheHeldReply() {
-        offer()
-        model.failed(.unreachable) {}
-        model.primary()
-        #expect(replies.answers.isEmpty)
-    }
-
-    @Test func tryAgainAfterAFailureChecks() {
-        model.primary()
-        model.failed(.unreachable) {}
-        model.sessionEnded()
-        #expect(model.phase == .failed(.unreachable))
-        model.primary()
-        #expect(engine.checks == 2)
-    }
-
-    @Test func theSessionTheUserAskedForEndsWithTheNextOneUnasked() {
-        model.primary()
-        model.sessionEnded()
-        model.failed(.unreachable) {}
-        #expect(model.phase == .idle)
-    }
-
-    // MARK: The end of a session
-
-    @Test func sessionEndedKeepsUpToDateAndFailed() {
-        model.notFound {}
-        model.sessionEnded()
-        #expect(model.phase == .upToDate)
-        model.primary()
-        model.failed(.noPermission) {}
-        model.sessionEnded()
-        #expect(model.phase == .failed(.noPermission))
-    }
-
-    @Test func sessionEndedClearsEverythingElse() {
-        let setups: [() -> Void] = [
-            { self.model.checkStarted() },
-            { self.offer() },
-            { self.offer(); self.model.primary(); self.model.downloadStarted() },
-            { self.offer(); self.model.primary(); self.model.extracting() },
-            { self.offer(downloaded: true) },
-            { self.offer(); self.model.primary(); self.model.installing() },
-        ]
-        for setup in setups {
-            setup()
-            model.sessionEnded()
-            #expect(model.phase == .idle)
+    @Test(arguments: [UpdateStage.notDownloaded, .downloaded, .installing])
+    func acceptanceHandlesResumedAndReentrantDriverCallbacks(stage: UpdateStage) throws {
+        let ready = ReplyLog()
+        let expected: UpdatePhase = switch stage {
+        case .notDownloaded: .downloading("0.3.1", fraction: nil)
+        case .downloaded: .preparing("0.3.1")
+        case .installing: .installing("0.3.1")
         }
+        let model = model, replies = replies
+        let intent = try offer(stage: stage) { choice in
+            #expect(model.phase == expected)
+            replies.reply(choice)
+            if stage == .installing { model.installing() }
+            model.readyToInstall(reply: ready.reply)
+        }
+        #expect(replies.answers.isEmpty)
+        model.perform(intent)
+        #expect(replies.answers == [.install])
+        #expect(ready.answers == (stage == .installing ? [] : [.install]))
+        #expect(model.phase == .installing("0.3.1"))
     }
 
-    @Test func aReplyIsNeverAnsweredAfterTheSessionEnded() {
-        offer()
+    @Test func downloadProgressIsScopedAndClamped() throws {
+        model.received(500)
+        #expect(model.phase == .idle)
+        model.perform(try offer())
+        model.received(500)
+        model.downloadStarted()
+        model.expectedLength(0)
+        #expect(model.phase == .downloading("0.3.1", fraction: nil))
+        model.expectedLength(10)
+        #expect(model.phase == .downloading("0.3.1", fraction: 0))
+        model.received(.max)
+        model.downloadStarted()
+        model.received(1)
+        #expect(model.phase == .downloading("0.3.1", fraction: 1))
         model.sessionEnded()
-        model.primary()  // idle: this is a check, not an answer
+        model.perform(try offer("0.3.2"))
+        model.downloadStarted()
+        model.expectedLength(10)
+        #expect(model.phase == .downloading("0.3.2", fraction: 0))
+    }
+
+    @Test func aNewOfferWithTheSameVersionInvalidatesTheOldActionAndContinuation() throws {
+        let first = try offer()
+        model.perform(first)
+        let replacement = try offer()
+        #expect(first != replacement)
+        model.perform(first)
+        let ready = ReplyLog()
+        model.readyToInstall(reply: ready.reply)
+        #expect(replies.answers == [.install] && ready.answers.isEmpty)
+        #expect(model.phase.intent == replacement)
+        model.perform(replacement)
+        model.readyToInstall(reply: ready.reply)
+        #expect(replies.answers == [.install, .install] && ready.answers == [.install])
+    }
+
+    @Test func failuresAreShownOnlyForTheRequestedCheckOrAcceptedOffer() throws {
+        _ = try offer()
+        model.failed(.unreachable) { #expect(model.phase == .idle) }
         #expect(replies.answers.isEmpty)
+        model.perform(.check)
+        model.failed(.unreachable) { model.sessionEnded() }
+        #expect(model.phase == .failed(.unreachable))
+        model.perform(.check)
+        #expect(engine.checks == 2)
+        let offer = try offer()
+        #expect(replies.answers.isEmpty)
+        model.perform(offer)
+        model.failed(.noPermission) {}
+        #expect(model.phase == .failed(.noPermission))
+        model.perform(offer)
+        model.readyToInstall(reply: replies.reply)
+        #expect(replies.answers == [.install])
+    }
+
+    @Test(arguments: [false, true])
+    func anErrorThrownBackThroughEitherReplyIsNeverOverwritten(whilePreparing: Bool) throws {
+        let model = model, replies = replies
+        let intent = try offer { choice in
+            replies.reply(choice)
+            if !whilePreparing { model.failed(.noPermission) { model.sessionEnded() } }
+        }
+        model.perform(intent)
+        if whilePreparing {
+            model.readyToInstall { choice in
+                replies.reply(choice)
+                model.failed(.noPermission) { model.sessionEnded() }
+            }
+        }
+        model.readyToInstall(reply: replies.reply)
+        #expect(model.phase == .failed(.noPermission))
+        #expect(replies.answers == (whilePreparing ? [.install, .install] : [.install]))
+        model.perform(.check)
         #expect(engine.checks == 1)
     }
 
-    @Test func aReadyReplyIsNeverAnsweredAfterTheSessionEnded() {
-        offer()
-        model.primary()
-        let restart = ReplyLog()
-        model.readyToInstall(reply: restart.reply)
+    @Test(arguments: ["dismissed", "no update", "complete"])
+    func terminalCallbacksClearConsentBeforeTheNextCheck(event: String) throws {
+        let old = try offer()
+        model.perform(old)
+        switch event {
+        case "dismissed":
+            model.sessionEnded()
+        case "no update":
+            model.notFound { #expect(model.phase == .upToDate) }
+        default:
+            model.installing()
+            model.installed { #expect(model.phase == .idle) }
+        }
+        model.readyToInstall(reply: replies.reply)
+        model.perform(old)
+        #expect(replies.answers == [.install])
+        model.perform(.check)
+        #expect(engine.checks == 1 && model.phase == .checking)
         model.sessionEnded()
-        model.primary()
-        #expect(restart.answers.isEmpty)
-        #expect(replies.answers == [.install])  // the offer's, answered once by Update
-    }
-
-    // MARK: The switch
-
-    @Test func theAutomaticChecksSwitchWritesThroughToTheEngine() {
-        model.setAutomaticChecks(false)
-        #expect(engine.automaticallyChecks == false)
-        #expect(model.automaticChecks == false)
-        model.setAutomaticChecks(true)
-        #expect(engine.automaticallyChecks == true)
-        #expect(model.automaticChecks == true)
+        model.failed(.unreachable) {}
+        #expect(model.phase == .idle)
+        let next = try offer()
+        #expect(old != next && model.phase.intent == next)
+        #expect(replies.answers == [.install])
     }
 }

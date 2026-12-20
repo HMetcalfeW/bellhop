@@ -6,7 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 workflow=.github/workflows/release.yml
-expected_secrets='BELLHOP_DEVELOPER_ID DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD HOMEBREW_TAP_TOKEN NOTARY_API_ISSUER_ID NOTARY_API_KEY_ID NOTARY_API_KEY_P8_BASE64'
+expected_secrets='BELLHOP_DEVELOPER_ID DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD HOMEBREW_TAP_TOKEN NOTARY_API_ISSUER_ID NOTARY_API_KEY_ID NOTARY_API_KEY_P8_BASE64 SPARKLE_ED_PRIVATE_KEY'
+
+step() {
+  awk -v heading="      - name: $2" '$0 == heading {on=1; next} /^      - / {on=0} on' "$1"
+}
 
 # Prints one line per problem and returns non-zero when there is any.
 check_workflow() {
@@ -52,7 +56,7 @@ check_workflow() {
   ! grep -Fq '${{' <<<"$commands" || problem "an expression is expanded inside a run command"
   [ "$(grep -c 'persist-credentials: false' "$file")" = "$(grep -Ec '^[[:space:]-]*uses: actions/checkout@' "$file")" ] ||
     problem "a checkout keeps its credentials"
-  ! grep -Eq 'echo[^#]*\$\{?(DEVELOPER_ID_P12|NOTARY_API|HOMEBREW_TAP_TOKEN|keychain_password|header)' <<<"$(grep -v 'add-mask' "$file")" || problem "a secret is echoed"
+  ! grep -Eq 'echo[^#]*\$\{?(DEVELOPER_ID_P12|NOTARY_API|HOMEBREW_TAP_TOKEN|keychain_password|header|SPARKLE_ED_PRIVATE_KEY)' <<<"$(grep -v 'add-mask' "$file")" || problem "a secret is echoed"
 
   # GitHub rejects the whole file (a failed run with no jobs) if job-level env uses the runner context.
   ! grep -Eq '^      [A-Z_]+: .*\$\{\{ *runner\.' "$file" || problem "job-level env uses the runner context, which GitHub rejects"
@@ -84,10 +88,45 @@ check_workflow() {
   { [ -n "$guard" ] && [ -n "$first_secret" ] && [ "$guard" -lt "$first_secret" ]; } || problem "the main-ancestry guard does not come before the first secret"
   grep -q 'CFBundleShortVersionString' "$file" || problem "no Info.plist version guard"
   grep -q 'CFBundleVersion' "$file" || problem "BUILD is not read from Info.plist"
+  # shellcheck disable=SC2016 # Match literal workflow shell code.
+  grep -Fq 'scripts/check-newer-release.sh "$previous" "$version" "$build"' <<<"$guard_job" ||
+    problem "the guard does not check that version and build advance"
 
   grep -Eq 'scripts/release\.sh "\$VERSION" "\$BUILD"' "$file" || problem "scripts/release.sh is not run with VERSION and BUILD"
-  grep -q 'gh release create' "$file" || problem "no gh release create"
   grep -q 'scripts/update-homebrew-cask.py' "$file" || problem "the tap is not updated with update-homebrew-cask.py"
+
+  local signing publication verification actual_order expected_order
+  signing="$(step "$file" 'Sign the update and write the appcast')"
+  publication="$(step "$file" 'Publish the GitHub release')"
+  verification="$(step "$file" 'Check the published feed')"
+  # shellcheck disable=SC2016 # Match the literal three-line stdin pipeline.
+  grep -Fxq '          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}' <<<"$signing" &&
+    [ "$(grep -cF 'SPARKLE_ED_PRIVATE_KEY' "$file")" = 3 ] &&
+    grep -Fxq '        env:' <<<"$signing" || problem "the Sparkle secret is not confined to the signing step"
+  # shellcheck disable=SC2016
+  local pipeline='          printf '\''%s'\'' "$SPARKLE_ED_PRIVATE_KEY" |
+            env -u SPARKLE_ED_PRIVATE_KEY \
+              scripts/sign-update.sh "build/releases/Bellhop-$VERSION-$BUILD.zip" "$RUNNER_TEMP/appcast.xml"'
+  [[ "$signing" = *"$pipeline"* ]] || problem "the Sparkle key must be sent through a pipe and removed from the environment"
+
+  # shellcheck disable=SC2016
+  grep -Fq 'gh release create "$TAG" "$dir/$base.zip" "$dir/$base.zip.sha256" "$RUNNER_TEMP/appcast.xml"' <<<"$publication" ||
+    problem "the release does not publish the ZIP, checksum and signed appcast together"
+  grep -Eq -- '(^|[[:space:]])--latest([[:space:]]|$)' <<<"$publication" &&
+    ! grep -Eq -- '--(draft|prerelease)' <<<"$publication" || problem "the release is not marked latest stable"
+  # shellcheck disable=SC2016
+  grep -Fq 'https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml' <<<"$verification" &&
+    grep -Fq 'curl ' <<<"$verification" &&
+    grep -Fq 'for delay in ' <<<"$verification" &&
+    grep -Fq 'cmp -s "$RUNNER_TEMP/appcast.xml" "$RUNNER_TEMP/public-appcast.xml"' <<<"$verification" ||
+    problem "the published feed is not compared byte for byte with retries"
+  expected_order='Build, sign, notarize and staple
+Sign the update and write the appcast
+Publish the GitHub release
+Check the published feed
+Update the Homebrew tap'
+  actual_order="$(awk '/^      - name: / {print substr($0, 15)}' <<<"$release_job" | grep -Fx "$expected_order")"
+  [ "$actual_order" = "$expected_order" ] || problem "the build, signing, publication, feed check and tap steps are out of order"
 
   # The cleanup step runs on failure and removes the keychain and the key files.
   local cleanup
@@ -149,5 +188,62 @@ expect_failure guard-environment "s/^  guard:/  guard:\n    environment: release
 expect_failure guard-secret "s/^(          GH_TOKEN: .*)/\1\n          HOMEBREW_TAP_TOKEN: \\\${{ secrets.HOMEBREW_TAP_TOKEN }}/"
 expect_failure runner-context-in-env "s/^      NOTARY_PROFILE: .*/      NOTARY_PROFILE: \\\${{ runner.temp }}/"
 expect_failure release-without-guard "s/^    needs: guard/    needs: []/"
+expect_failure missing-newer-check 's/scripts\/check-newer-release\.sh/echo/'
+expect_failure misplaced-sparkle-secret 's/(          BELLHOP_NOTARY_PROFILE: .*)/\1\n          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}/'
+expect_failure sparkled-key-in-environment 's/env -u SPARKLE_ED_PRIVATE_KEY/env/'
+expect_failure echoed-sparkle-key 's/printf '\''%s'\'' "\$SPARKLE_ED_PRIVATE_KEY"/echo "$SPARKLE_ED_PRIVATE_KEY"/'
+expect_failure unsigned-release 's/(gh release create .*sha256") "\$RUNNER_TEMP\/appcast.xml"/\1/'
+expect_failure not-latest 's/ --latest$//'
+expect_failure prerelease 's/ --latest$/ --latest --prerelease/'
+expect_failure draft 's/ --latest$/ --latest --draft/'
+expect_failure unchecked-feed 's/cmp -s/true/'
+expect_failure unretried-feed 's/for delay in /for delay until /'
+expect_failure wrong-feed 's@/latest/download/appcast.xml@/latest/download/another.xml@'
+expect_failure feed-checked-before-publication 's/^      - name: Publish the GitHub release/      - name: Check the published feed\n      - name: Publish the GitHub release/'
+
+# Execute the lookup portion of the checked-in guard with a local fake gh. No live release or
+# token is needed to test the distinction between the first release and a broken latest lookup.
+awk '/# A failed latest lookup/ {on=1} on {sub(/^          /, ""); print}
+  /scripts\/check-newer-release.sh/ {exit}' "$workflow" > "$work/lookup.sh"
+cat > "$work/gh" <<'STUB'
+#!/bin/bash
+case "$*" in
+  'api --paginate --slurp repos/owner/example/releases?per_page=100')
+    [ "${RELEASES-FAIL}" != FAIL ] || exit 1
+    printf '%s\n' "$RELEASES" ;;
+  'release view --repo owner/example --json assets,isDraft,isPrerelease,tagName')
+    [ "${LATEST-FAIL}" != FAIL ] || exit 1
+    printf '%s\n' "$LATEST" ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$work/gh"
+
+check_lookup() {
+  local name="$1" expect="$2" output status=0
+  output="$(PATH="$work:$PATH" TAG=v0.3.0 GITHUB_REPOSITORY=owner/example RELEASES="$3" LATEST="$4" \
+    bash -euo pipefail -c 'version=0.3.0; build=3; source "$1"' bash "$work/lookup.sh" 2>&1)" || status=$?
+  if [ "$expect" != "$status" ]; then
+    printf 'FAIL: %s returned %s (expected %s)\n%s\n' "$name" "$status" "$expect" "$output" >&2
+    exit 1
+  fi
+  printf 'PASS: %s\n' "$name"
+}
+
+stable='[[{"tag_name":"v0.2.0","draft":false,"prerelease":false}]]'
+latest='{"tagName":"v0.2.0","isDraft":false,"isPrerelease":false,"assets":[{"name":"Bellhop-0.2.0-2.zip"},{"name":"Bellhop-0.2.0-2.zip.sha256"}]}'
+check_lookup 'confirmed first release' 0 '[[]]' FAIL
+check_lookup 'first stable release after a prerelease' 0 '[[{"tag_name":"v0.3.0-rc.1","draft":false,"prerelease":true}]]' FAIL
+check_lookup 'confirmed latest release with ZIP and checksum' 0 "$stable" "$latest"
+check_lookup 'stable release on the second page' 0 "[[],${stable:1} " "$latest"
+check_lookup 'list lookup failed' 1 FAIL FAIL
+check_lookup 'malformed release list' 1 '[]' FAIL
+check_lookup 'malformed release record' 1 '[[{"tag_name":"v0.2.0"}]]' FAIL
+check_lookup 'latest lookup failed' 1 "$stable" FAIL
+check_lookup 'latest ZIP missing' 1 "$stable" "${latest/Bellhop-0.2.0-2.zip\"/archive.zip\"}"
+check_lookup 'latest ZIP ambiguous' 1 "$stable" "${latest/.zip.sha256/.zip}"
+check_lookup 'latest ZIP tag mismatch' 1 "$stable" "${latest/Bellhop-0.2.0-2.zip/Bellhop-0.1.0-2.zip}"
+check_lookup 'latest has a greater build' 1 "$stable" "${latest/Bellhop-0.2.0-2.zip/Bellhop-0.2.0-4.zip}"
+check_lookup 'a draft already exists for this tag' 1 '[[{"tag_name":"v0.3.0","draft":true,"prerelease":false}]]' FAIL
 
 echo "PASS: release workflow checks"

@@ -115,10 +115,14 @@ enum IslandTarget: Hashable {
         }
     }
 
-    /// Whether a click on this target must pass row-aim settling (`AimGuard`) so rows shifting under
-    /// a stationary pointer never misroute a click to another session or external signal.
+    var isUpdateNoticeInstall: Bool {
+        if case .notice(.update(.install)) = self { return true }
+        return false
+    }
+
+    /// A click aimed at the previous row must never act on one that shifted under the pointer.
     var requiresRowAim: Bool {
-        namesSession || isSignalTarget
+        namesSession || isSignalTarget || isUpdateNoticeInstall
     }
 
     /// The same row, whether the pointer is on the row or on its × / detail toggle.

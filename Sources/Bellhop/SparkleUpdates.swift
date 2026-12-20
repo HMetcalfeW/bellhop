@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Sparkle
 
@@ -32,13 +33,21 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
         // Sparkle forbids an install reply for an information-only item (it only has a link, no
         // archive), so it is answered with a dismissal and never offered.
         guard !appcastItem.isInformationOnlyUpdate else {
-            reply(.dismiss)
             events?.notFound(acknowledge: {})
+            reply(.dismiss)
             return
         }
         // Never `.skip`: the model only ever chooses to install or to leave it.
-        events?.found(version: appcastItem.displayVersionString,
-                      alreadyDownloaded: state.stage != .notDownloaded) { choice in
+        let stage: UpdateStage
+        switch state.stage {
+        case .notDownloaded: stage = .notDownloaded
+        case .downloaded: stage = .downloaded
+        case .installing: stage = .installing
+        @unknown default:
+            reply(.dismiss)
+            return
+        }
+        events?.found(version: appcastItem.displayVersionString, build: appcastItem.versionString, stage: stage) { choice in
             reply(Self.choice(choice))
         }
     }
@@ -48,13 +57,13 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
     func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
 
     func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
-        events?.notFound(acknowledge: acknowledgement)
+        if let events { events.notFound(acknowledge: acknowledgement) } else { acknowledgement() }
     }
 
     func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         // The full error stays in the log; the island only ever gets one of four sentences.
         NSLog("Bellhop: updater error: \(error)")
-        events?.failed(UpdateFailure(error), acknowledge: acknowledgement)
+        if let events { events.failed(UpdateFailure(error), acknowledge: acknowledgement) } else { acknowledgement() }
     }
 
     func showDownloadInitiated(cancellation: @escaping () -> Void) {
@@ -73,7 +82,7 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
         events?.extracting()
     }
 
-    func showExtractionReceivedProgress(_ progress: Double) {}
+    func showExtractionReceivedProgress(_ progress: Double) { events?.extracted(progress) }
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         events?.readyToInstall { choice in reply(Self.choice(choice)) }
@@ -85,7 +94,7 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
     }
 
     func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
-        acknowledgement()
+        if let events { events.installed(acknowledge: acknowledgement) } else { acknowledgement() }
     }
 
     func showUpdateInFocus() {
@@ -117,6 +126,8 @@ final class SparkleEngine: UpdateEngine {
         try updater.start()
     }
 
+    var canCheck: Bool { updater.canCheckForUpdates && !updater.sessionInProgress }
+
     func check() {
         updater.checkForUpdates()
     }
@@ -140,7 +151,18 @@ enum Updates {
         guard UpdateConfig.from(info: bundle.infoDictionary, bundleURL: bundle.bundleURL) != nil else { return nil }
         let driver = IslandUserDriver()
         let engine = makeEngine(driver, bundle)
-        let model = UpdateModel(engine: engine)
+        let recovery = bundle === Bundle.main ? UpdateRecovery.live(bundle: bundle) : nil
+        let bundleURL = bundle.bundleURL
+        let model = UpdateModel(engine: engine, recovery: recovery, restart: {
+            // Storage needs to finish the exchange after the relaunch is scheduled and before we quit.
+            let relauncher = AppRelauncher.live(bundleURL: bundleURL)
+            do {
+                try relauncher.spawn(AppRelauncher.command(bundleURL: relauncher.bundleURL, waitingFor: relauncher.pid))
+                return true
+            } catch {
+                return false
+            }
+        }, terminate: { NSApp.terminate(nil) })
         driver.events = model
         do {
             try engine.start()
@@ -148,6 +170,7 @@ enum Updates {
             NSLog("Bellhop: updater did not start: \(error)")
             return nil
         }
+        model.refreshRecovery()
         return model
     }
 }

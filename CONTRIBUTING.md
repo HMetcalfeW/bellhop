@@ -198,10 +198,10 @@ release; see [MAINTAINERS.md](MAINTAINERS.md).
    the Developer role. Download the `.p8` once, and note the key ID and the issuer ID.
 3. **Tap token.** Create a fine-grained personal access token limited to `HMetcalfeW/homebrew-bellhop`
    with Contents: read and write.
-4. **Tag ruleset.** In Settings, Rules, create a tag ruleset targeting `v*` that restricts
-   creations, updates and deletions, and blocks force pushes, with only you (or the admin role) on
-   the bypass list. A tag push runs the workflow file from the tagged commit, so this ruleset is
-   what keeps a release tag off an unreviewed commit.
+4. **Release protections.** In Settings, enable immutable releases. In Settings, Rules, create a
+   tag ruleset targeting all tags that restricts creations, updates and deletions, and blocks force
+   pushes. Restrict bypass to the release maintainer. A tag push runs the workflow from the tagged
+   commit. Protecting every tag matters because a release marked latest controls the feed URL.
 5. **Environment.** In the repo's Settings, Environments, create `release`. Add yourself as a
    required reviewer and restrict deployment to tags matching `v*`.
 6. **Secrets.** Add each one to the `release` environment, reading the value from a file or the
@@ -216,6 +216,7 @@ release; see [MAINTAINERS.md](MAINTAINERS.md).
    | `NOTARY_API_KEY_ID` | the key ID |
    | `NOTARY_API_ISSUER_ID` | the issuer ID |
    | `HOMEBREW_TAP_TOKEN` | the tap token |
+   | `SPARKLE_ED_PRIVATE_KEY` | the Sparkle private signing key, piped directly from Keychain below |
 
    ```sh
    base64 -i cert.p12 | gh secret set DEVELOPER_ID_P12_BASE64 --env release --repo HMetcalfeW/bellhop
@@ -223,6 +224,85 @@ release; see [MAINTAINERS.md](MAINTAINERS.md).
    ```
 
    Delete the `.p12` and `.p8` afterwards, or keep them in your password manager.
+
+7. **Sparkle key.** From a checkout with the pinned Sparkle dependency, `swift build` fetches
+   its tools. Run `.build/artifacts/sparkle/Sparkle/bin/generate_keys` once as the owner to create a
+   key in your login Keychain. `generate_keys -p` prints the public key again. Add that public value
+   as `SUPublicEDKey` in `Resources/Info.plist` through a PR. Back up the Keychain item ("Private key
+   for signing Sparkle updates") in an encrypted backup, and pipe its private value into the
+   protected environment secret:
+
+   ```sh
+   security find-generic-password -s https://sparkle-project.org -a ed25519 -w |
+     gh secret set SPARKLE_ED_PRIVATE_KEY --env release --repo HMetcalfeW/bellhop
+   ```
+
+   Keep the private key out of files, terminal arguments and logs. The environment secret is
+   write-only, so confirm you can restore the encrypted backup before the first release.
+
+### Rehearse the first in-app update
+
+The owner runs this with the real signing identities on the Mac before pushing the first updater
+tag. Use a clean checkout with the real public key, the Developer ID and notary environment from
+"Packaging by hand", and a separate macOS test account. The following versions are for rehearsal.
+The two builds go through Apple notarization. Keep their archives and feed private.
+
+```sh
+scripts/release.sh 90.0.0 9000
+scripts/release.sh 90.0.1 9001
+work="$(mktemp -d)"
+tools=.build/artifacts/sparkle/Sparkle/bin
+cp build/releases/Bellhop-90.0.1-9001.zip "$work/"
+security find-generic-password -s https://sparkle-project.org -a ed25519 -w |
+  scripts/sign-update.sh "$work/Bellhop-90.0.1-9001.zip" "$work/original.xml"
+sed 's|https://github.com/HMetcalfeW/bellhop/releases/download/v90.0.1/|http://127.0.0.1:8123/|' \
+  "$work/original.xml" > "$work/appcast.xml"
+"$tools/sign_update" "$work/appcast.xml"
+"$tools/sign_update" --verify "$work/appcast.xml"
+python3 -m http.server 8123 --bind 127.0.0.1 --directory "$work"
+```
+
+In the test account, install A (`90.0.0`) in its Applications folder. Before launching it, run
+`defaults write dev.bellhop.app SUFeedURL http://127.0.0.1:8123/appcast.xml` in that account.
+
+1. Open A and confirm Gatekeeper accepts it. Set up the hooks and change a setting. Use
+   **Check for Updates** in Settings → About. First confirm the server receives the signed app's
+   `appcast.xml` request. If transport is blocked, stop and use a trusted HTTPS test endpoint.
+   Update the enclosure URL, re-sign the feed, and point `SUFeedURL` at that endpoint. Keep App
+   Transport Security enabled. Once the feed request works, confirm B (`90.0.1`) appears in About
+   and in the island.
+2. Leave the offer alone, then open and close the island. Confirm A stays running and the test
+   server receives no ZIP request. Click **Update & Restart** once. Confirm Bellhop downloads,
+   installs and reopens as B, with the setting, hooks and running sessions intact.
+3. In B, open **Settings → About**. Confirm **Feedback or Report an Issue** opens the GitHub
+   chooser for bugs, suggestions and private security reports. Confirm the URL contains no
+   session or machine data. Close the browser tab without filing anything.
+4. Check that About offers to restore A. Cancel once and verify B stays installed. Disconnect
+   the test feed, choose A again and click **Restore & Restart**. Confirm A reopens at the
+   same path, the setting and hooks remain intact, and a running session continues. Check
+   there is no restore option for B. Reconnect the feed. A normal update check should
+   offer B again and wait for a click.
+5. Update to B again. In the disposable account, damage a resource in the saved copy of A.
+   Confirm Bellhop refuses to restore it and B still runs. Practice the
+   [manual recovery steps](README.md#restore-the-previous-version) using the original
+   signed ZIP for A. Check the installed version and hooks after reopening A.
+6. Append a byte to the served ZIP for B and check again. Choose
+   **Update & Restart** when B is offered. Confirm the server receives the ZIP request, Bellhop
+   rejects the ZIP during verification, and A remains installed.
+7. Restore the original ZIP and serve the appcast with its signature comment removed. Choose
+   **Check for Updates**. Confirm Bellhop refuses the feed, shows no offer, and requests no ZIP.
+8. Restore the signed feed and test scheduled discovery from A with automatic checks enabled.
+   With A quit, run `defaults write dev.bellhop.app SULastCheckTime -date "$(date -v-1d -v-1M)"` in
+   the test account and reopen it. Confirm the offer appears while the island is closed and A stays
+   installed until you click **Update & Restart**.
+
+Quit the test app, stop the local server, and delete `SUFeedURL` and `SULastCheckTime` with
+`defaults delete dev.bellhop.app KEY` in the test account. Remove the test install, the local feed
+directory and the rehearsal ZIPs, checksums and notes. Use the real next stable version and build
+for the release tag. Once public, check that the first updater build reports it is up to date from
+the stable URL. Users coming from a build without the updater must replace the app once with the
+ZIP or run `brew upgrade --cask hmetcalfew/bellhop/bellhop`. Plain `brew upgrade` skips this cask
+because it updates itself.
 
 ### Each release
 
@@ -237,17 +317,25 @@ release; see [MAINTAINERS.md](MAINTAINERS.md).
    you meant to release, then approve the deployment to `release`.
 
 The workflow on `main` runs a guard job first, before the approval prompt and with no secrets. It
-fails if the tag is not on `main`, does not match the Info.plist version, or already has a release.
+requires the tag's commit to be on `main`, the version to match `Info.plist`, and both version and
+build to exceed the latest release. It stops if a release already exists for the tag or the latest
+release cannot be determined.
 A tag pushed on a branch that edits the workflow could skip that guard, so the tag ruleset (setup
-step 4) and your check before approving are what stop that. The release publishes the zip and its checksum
-with the install notes and the commits since the previous tag, then pushes `Casks/bellhop.rb` to the tap.
+step 4) and your check before approving are what stop that. The release publishes the ZIP, its
+checksum and the signed `appcast.xml` together as the latest stable release. It checks the stable
+feed byte for byte before pushing `Casks/bellhop.rb` to the tap.
 
 ### If a run fails
 
 - Before "Publish the GitHub release": fix the cause, delete the tag (`git push origin :vX.Y.Z`), and
   tag again.
-- After the release is published but before the tap is updated: download the zip from the release
-  and run `python3 scripts/update-homebrew-cask.py <zip> <tap checkout>`, then commit and push the tap by hand.
+- If "Check the published feed" fails, the release is already public. Compare the feed at
+  `https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml` with the tag's feed
+  before announcing the update. If the feed is missing or wrong and the release is immutable, cut
+  the next patch release with a greater build. If assets are editable, download the published ZIP,
+  sign the feed for that exact archive as below, and upload the corrected `appcast.xml`. A published
+  build with a broken updater can be repaired by installing the next ZIP or named cask upgrade.
+- If the feed passes but the tap update fails, download the ZIP and update the tap by hand as below.
 - If the run fails while uploading assets, `gh release create` can leave a draft release behind.
   Delete it (`gh release delete vX.Y.Z --repo HMetcalfeW/bellhop`) before you retry, because the
   guard refuses a tag that already has a release.
@@ -256,20 +344,41 @@ with the install notes and the commits since the previous tag, then pushes `Cask
   intermediate from Apple's PKI page (apple.com/certificateauthority) in that step.
 - To release by hand instead, follow the next two sections.
 
+If the private Sparkle key and its backups are lost, create a new key, merge its public half, set
+the new environment secret and publish the next release with that key. Tell users to reinstall
+once using the ZIP or the named cask upgrade. Existing copies trust the original key and cannot
+take the new release in place. If the private key leaks, suspend release publishing and replace
+the key promptly. Keep the immutable release and all-tag protections in force.
+
 ### Packaging by hand
 
 Run this from the repository root with your full Developer ID Application identity,
-including its team ID, and the name of an existing `notarytool` profile. Use a `BUILD`
-number higher than every previous public build.
+including its team ID, and the name of an existing `notarytool` profile. Use a version and build
+greater than the latest stable release and verify both with `scripts/check-newer-release.sh`.
 
 ```sh
 BELLHOP_DEVELOPER_ID='Developer ID Application: …' BELLHOP_NOTARY_PROFILE='…' scripts/release.sh VERSION BUILD
 ```
 
-The script writes the signed and notarized `build/releases/Bellhop-VERSION-BUILD.zip`.
-After approving the release, upload that ZIP as an asset to the matching `vVERSION`
-release on GitHub and publish it manually. Signing identities, team IDs and notary profiles come
-from the environment at release time and are never written down.
+The script writes the notarized ZIP, checksum and install notes under `build/releases`. Sign the
+exact ZIP you will publish, using the Sparkle key from Keychain. Set `VERSION` and `BUILD` below
+to the two arguments used for packaging, and push the matching tag from the reviewed main commit.
+
+```sh
+base="build/releases/Bellhop-$VERSION-$BUILD"
+work="$(mktemp -d)"
+security find-generic-password -s https://sparkle-project.org -a ed25519 -w |
+  scripts/sign-update.sh "$base.zip" "$work/appcast.xml"
+gh release create "v$VERSION" "$base.zip" "$base.zip.sha256" "$work/appcast.xml" \
+  --title "Bellhop $VERSION" --notes-file "$base-notes.md" --verify-tag --latest
+curl -q -fL https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml \
+  -o "$work/public-appcast.xml"
+cmp "$work/appcast.xml" "$work/public-appcast.xml"
+```
+
+Verify the public feed before updating the tap. Signing identities, team IDs and notary profiles
+come from the environment at release time. For a manual release, coordinate the tag push and the
+Actions run so only one path publishes it.
 
 ### Maintaining the Homebrew tap by hand
 
@@ -307,4 +416,4 @@ the cask's version and SHA-256 against the download:
 ```
 
 Review the staged cask before publishing the tap. Repeat the generation and verification
-for every release, including a new build of the same version.
+for every release.

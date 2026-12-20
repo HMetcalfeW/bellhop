@@ -6,13 +6,52 @@ fail() {
   exit 1
 }
 
-version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+plist_string() {
+  plutil -extract "$2" raw -expect string -n "$1" 2>/dev/null
+}
+
+plist_string_matches() {
+  local LC_ALL=C value
+  # Read through EOF to preserve newlines and reject NULs before matching.
+  plist_string "$1" "$2" | (
+    ! IFS= read -r -d '' value && [[ "$value" =~ $3 ]]
+  )
+}
+
+plist_string_equals() {
+  plist_string "$1" "$2" | cmp -s - <(printf '%s' "$3")
+}
+
+check_update_metadata() {
+  local plist="$1" description="$2"
+  if ! plist_string_equals "$plist" CFBundleShortVersionString "$version" ||
+     ! plist_string_equals "$plist" CFBundleVersion "$build"; then
+    fail "$description has the wrong version or build."
+  fi
+  plist_string_equals "$plist" SUFeedURL "$feed_url" || fail "$description lacks the update feed URL."
+  plist_string_matches "$plist" LSMinimumSystemVersion "$minimum_pattern" ||
+    fail "$description has an invalid LSMinimumSystemVersion."
+  plist_string_matches "$plist" SUPublicEDKey "$public_key_pattern" ||
+    fail "$description has an invalid SUPublicEDKey."
+}
+
+number='(0|[1-9][0-9]*)'
+version_pattern="^$number\\.$number\\.$number$"
 build_pattern='^[1-9][0-9]*$'
+minimum_pattern="^$number\\.$number(\\.$number)?$"
+# A 32-byte key has two zero padding bits in the final Base64 symbol before "=".
+public_key_pattern='^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'
 if [ "$#" -ne 2 ] || ! [[ "$1" =~ $version_pattern && "$2" =~ $build_pattern ]]; then
   fail 'Usage: scripts/release.sh VERSION BUILD (for example, 1.2.3 45)'
 fi
 version="$1"
 build="$2"
+# Sparkle compares build numbers as signed 64-bit integers.
+maximum_build=9223372036854775807
+if [ "${#build}" -gt "${#maximum_build}" ] ||
+   { [ "${#build}" -eq "${#maximum_build}" ] && LC_ALL=C test "$build" \> "$maximum_build"; }; then
+  fail "The release build must be at most $maximum_build."
+fi
 
 identity="${BELLHOP_DEVELOPER_ID:-}"
 identity_pattern='^Developer ID Application: .+ \(([A-Z0-9]{10})\)$'
@@ -28,8 +67,7 @@ cd "$(dirname "$0")/.."
 
 # The update-signing public key ships in the app, so a release without it could never be updated
 # in place. The feed URL is stamped below, and a source build must never carry it.
-update_key="$(plutil -extract SUPublicEDKey raw -expect string Resources/Info.plist 2>/dev/null)" || update_key=
-[[ "$update_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] ||
+plist_string_matches Resources/Info.plist SUPublicEDKey "$public_key_pattern" ||
   fail 'Resources/Info.plist needs SUPublicEDKey: the 44-character base64 public update key.'
 if plutil -extract SUFeedURL raw Resources/Info.plist > /dev/null 2>&1; then
   fail 'Resources/Info.plist must not contain SUFeedURL: this script stamps it into the release.'
@@ -107,6 +145,7 @@ scripts/assemble-app.sh "$stage/universal" "$app"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$build" "$app/Contents/Info.plist"
 plutil -insert SUFeedURL -string "$feed_url" "$app/Contents/Info.plist"
+check_update_metadata "$app/Contents/Info.plist" 'The assembled app'
 
 hook_id=dev.bellhop.hook
 app_id=dev.bellhop.app
@@ -144,9 +183,8 @@ verify_signatures() {
 }
 
 check_update_contents() {
-  local bundle="$1" feed
-  feed="$(plutil -extract SUFeedURL raw -expect string "$bundle/Contents/Info.plist")" || feed=
-  [ "$feed" = "$feed_url" ] || fail 'The archived app lacks the update feed URL.'
+  local bundle="$1"
+  check_update_metadata "$bundle/Contents/Info.plist" 'The archived app'
   [ "$(readlink "$bundle/Contents/Frameworks/Sparkle.framework/Versions/Current")" = B ] ||
     fail 'The archive lost the Sparkle.framework/Versions/Current symlink.'
   cmp -s Resources/ThirdPartyLicenses/Sparkle.txt "$bundle/Contents/Resources/Sparkle-LICENSE.txt" ||
@@ -202,7 +240,9 @@ spctl --assess --type execute --verbose "$extracted"
 # `gh release create ... --notes-file`. This script never publishes anything itself.
 printf '%s\n' '## Install' '' '```sh' 'brew install --cask hmetcalfew/bellhop/bellhop' '```' '' \
   'Open Bellhop, then click Connect in the island at the top of your screen.' '' \
-  'Bellhop 0.3.0 and later update themselves (Settings, About). From an earlier version: `brew upgrade --cask hmetcalfew/bellhop/bellhop`, or download the ZIP below and replace the app. A plain `brew upgrade` skips apps that update themselves.' > "$stage/$notes"
+  'When Bellhop 0.3.0 or later offers an update, choose **Update & Restart** in the island or in Settings → About.' '' \
+  'From an earlier version, upgrade once with `brew upgrade --cask hmetcalfew/bellhop/bellhop` or download the ZIP below and replace the app.' \
+  'Plain `brew upgrade` skips this cask because Bellhop provides its own updates.' > "$stage/$notes"
 
 # The checksum covers the archive that passed every check above, with a bare file name so
 # `shasum -a 256 -c` works from the directory the two files are downloaded to.

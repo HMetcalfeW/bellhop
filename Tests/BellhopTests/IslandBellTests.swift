@@ -88,6 +88,25 @@ import Testing
         #expect(combined.wingWidth(notice: true) == combined.wingWidth(notice: false) + 12)
     }
 
+    @Test func aPendingOfferFitsBothAnEmptyNotchAndBusyWings() {
+        let empty = IslandBellSummary([], localWaiting: [], now: at(0))
+        #expect(empty.sessionCount == 0 && empty.waitingCount == 0)
+        #expect(empty.wingWidth(notice: false, updateAvailable: true) == Metrics.wing)
+
+        var session = AgentSession(id: "failed", at: at(0))
+        session.phase = .error
+        let busy = IslandBellSummary([session], localWaiting: [session.id], now: at(0))
+        let withNoticeAndSignals = busy.wingWidth(notice: true, signalCount: 2)
+        #expect(busy.waitingCount == 1 && busy.status == .failed)
+        #expect(busy.wingWidth(notice: true, updateAvailable: true, signalCount: 2)
+                == withNoticeAndSignals + UpdateMark.width + IslandBellSummary.wingSpacing)
+
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        ui.notices.raise(StatusNotice.appUpdate(for: .available(UpdateOffer(version: "0.3.1")))!)
+        #expect(Metrics.bodySize(.collapsed, ui, [], [], now: at(0)).width == 200 + 2 * Metrics.wing)
+    }
+
     @Test func collapsedWorkRequiresARecentObservation() {
         var work = AgentSession(id: "work", at: at(0))
         work.phase = .working
