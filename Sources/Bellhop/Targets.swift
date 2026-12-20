@@ -19,6 +19,7 @@ enum IslandTarget: Hashable {
     case find
     case findQuestions
     case openUsage
+    case usageCostDetails
     case navigationBack(IslandDestination)
     case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
@@ -141,7 +142,8 @@ enum IslandTarget: Hashable {
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
+        case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode,
+             .usageCostDetails: true
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
@@ -156,6 +158,8 @@ enum IslandTarget: Hashable {
             .sessions
         case .externalNotice, .returnBriefSession, .dismissReturnBrief:
             .externalSignals
+        case .usageCostDetails:
+            .subMode
         case .settings(let action):
             action.inList ? .subMode : nil
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,

@@ -81,6 +81,14 @@ import Testing
         #expect(revoked.isEqual(to: disabled))
     }
 
+    @MainActor @Test(arguments: [
+        (0.006, "Estimated Claude session cost. Less than one cent in USD."),
+        (1.0, "Estimated Claude session cost. $1.00 in USD."),
+    ])
+    func costAccessibilityLabelUsesTheTypedEstimate(usd: Double, expected: String) {
+        #expect(SessionListRow.costAccessibilityLabel(SessionCostAmount(usd: usd)) == expected)
+    }
+
     @Test func aDisambiguatedTitleReplacesItsSeparateFolderTag() throws {
         var first = AgentSession(id: "one-1", at: at(1))
         var second = AgentSession(id: "two-2", at: at(1))

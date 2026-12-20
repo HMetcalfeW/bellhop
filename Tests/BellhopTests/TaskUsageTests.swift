@@ -112,7 +112,7 @@ import Testing
         #expect(UsageReading.readClaude(in: dir) == reading)
     }
 
-    @Test func claudeCostGatesAndFormatsAnExactSessionWithoutPersistingIt() throws {
+    @MainActor @Test func claudeCostGatesAndFormatsAnExactSessionWithoutPersistingIt() throws {
         let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: support) }
         var now = at(1)
@@ -152,7 +152,7 @@ import Testing
         #expect(usage.estimatedCostLabel(for: row) == nil)
     }
 
-    @Test func claudeCostRejectsMalformedAndOvertakenReadings() throws {
+    @MainActor @Test func claudeCostRejectsMalformedAndOvertakenReadings() throws {
         let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: support) }
         var now = at(1)
@@ -187,7 +187,7 @@ import Testing
         #expect(usage.estimatedCostLabel(for: row) == nil)
     }
 
-    @Test func claudeCostRevocationReportsFailureWhileConsentRemains() throws {
+    @MainActor @Test func claudeCostRevocationReportsFailureWhileConsentRemains() throws {
         guard geteuid() != 0 else { return }
         let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let directory = support.appendingPathComponent("usage", isDirectory: true)
@@ -230,7 +230,7 @@ import Testing
         #expect(!ClaudeCostConsent.isEnabled(in: directory))
     }
 
-    @Test func lateCostCannotAppearOnAReplacementRowWithoutASessionStartHook() throws {
+    @MainActor @Test func lateCostCannotAppearOnAReplacementRowWithoutASessionStartHook() throws {
         let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: support) }
         var now = at(1)
@@ -245,6 +245,57 @@ import Testing
         #expect(usage.estimatedCostLabel(for: replacement) == nil)
         usage.receive(try costEnvelope(id: id, usd: 0, at: at(4)))
         #expect(usage.estimatedCostLabel(for: replacement) == "Est. $0.00")
+    }
+
+    @MainActor @Test func theSubtotalUsesCurrentConsentAndOnlyTheLatestEstimatePerLiveIdentity() async throws {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        var now = at(1)
+        let usage = TaskUsage(codexRoot: support, support: support, clock: { now })
+        let row = session("12345678-1234-1234-1234-123456789abc")
+        let closed = session("abcd0000-1234-1234-1234-123456789abc")
+        #expect(usage.sessionCostSummary(for: [row]) == nil)
+        try #require(usage.setShowClaudeCost(true))
+        #expect(usage.sessionCostSummary(for: [row])?.subtotal == nil)
+        now = at(6)
+        let current = try costEnvelope(id: row.id, usd: 0.04, at: at(4))
+        usage.receive(current)
+        usage.receive(current)
+        usage.receive(try costEnvelope(id: row.id, usd: 4, at: at(3)))
+        usage.receive(try costEnvelope(id: row.id, usd: 4, at: at(7)))
+        usage.receive(try costEnvelope(id: closed.id, usd: 1, at: now))
+
+        #expect(usage.sessionCostSummary(for: [row, row])?.subtotal?.usd == 0.04)
+        #expect(usage.sessionCostSummary(for: [row])?.oldestReading == at(4))
+        #expect(usage.sessionCostSummary(for: [])?.subtotal == nil)
+        #expect(ClaudeCostConsent.setEnabled(false, in: support.appendingPathComponent("usage")))
+        try await mainActorWait { !usage.showClaudeCost }
+        #expect(usage.sessionCostSummary(for: [row]) == nil)
+        #expect(usage.estimatedCost(for: row) == nil)
+        try #require(usage.setShowClaudeCost(true))
+        usage.receive(current)
+        #expect(usage.sessionCostSummary(for: [row])?.subtotal == nil)
+    }
+
+    @MainActor @Test func monitorFailurePreservesTheSavedSwitchAndAllowsRevocationWithoutPublishingCosts() throws {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let directory = support.appendingPathComponent("usage", isDirectory: true)
+        var now = at(1)
+        let usage = TaskUsage(codexRoot: support, support: support, clock: { now }, openConsentWatch: { _ in -1 })
+        let row = session("12345678-1234-1234-1234-123456789abc")
+        try #require(usage.setShowClaudeCost(true))
+        #expect(usage.showClaudeCost && ClaudeCostConsent.isEnabled(in: directory))
+        let restarted = TaskUsage(codexRoot: support, support: support, clock: { now }, openConsentWatch: { _ in -1 })
+        #expect(restarted.showClaudeCost)
+        now = at(2)
+        for instance in [usage, restarted] {
+            instance.receive(try costEnvelope(id: row.id, usd: 1.25, at: now))
+            #expect(instance.estimatedCost(for: row) == nil)
+            #expect(instance.sessionCostSummary(for: [row]) == nil)
+        }
+        #expect(restarted.setShowClaudeCost(false))
+        #expect(!restarted.showClaudeCost && !ClaudeCostConsent.isEnabled(in: directory))
     }
 
     private func costEnvelope(id: String, usd: Double, at time: Date) throws -> [String: Any] {

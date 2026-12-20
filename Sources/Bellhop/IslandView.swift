@@ -51,6 +51,11 @@ struct IslandScrollRequest: Equatable {
     let id = UUID()
 }
 
+struct UsagePageScroll: Equatable {
+    let direction: Int
+    let id = UUID()
+}
+
 @Observable
 final class IslandUI {
     let appearance: IslandAppearance
@@ -64,6 +69,8 @@ final class IslandUI {
     var destination: IslandDestination { navigation.destination }
     var navigationFocus: IslandFocusRequest?
     var usagePage: ((TaskUsage, Date) -> AnyView)?
+    var usageCostDetailsExpanded = false
+    var usagePageScroll: UsagePageScroll?
     var hovering = false
     var hovered: IslandTarget?
     /// A keyboard highlight stays in place until the pointer moves.
@@ -314,7 +321,9 @@ enum Metrics {
         let room = max(0, ui.availableSettingsHeight - pinned)
         let footerHeight = min(footer, room)
         let contentRoom = room - footerHeight
-        let measuredUsage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
+        let measuredUsage = ui.taskUsage.map {
+            UsageStrip.height(lines: $0.stripLines(now: now).count, hasCostEntry: ui.usagePage != nil && $0.showClaudeCost)
+        } ?? 0
         let usage = measuredUsage <= contentRoom ? measuredUsage : 0
         return GlanceLayout(pinnedHeight: pinned, listLimit: min(max(0, maxList - pinned), contentRoom - usage),
                             usageHeight: usage, footerHeight: footerHeight)
@@ -719,7 +728,8 @@ struct IslandView: View {
                 if let usage = ui.taskUsage, let page = ui.usagePage {
                     VStack(spacing: 0) {
                         IslandDestinationHeader(title: "Usage", destination: .usage, ui: ui)
-                        IslandList(ui: ui, height: Metrics.detailHeight(Metrics.usagePageHeight, ui), scrollRegion: .subMode) {
+                        IslandList(ui: ui, height: Metrics.detailHeight(Metrics.usagePageHeight, ui), scrollRegion: .subMode,
+                                   usagePageScroll: ui.usagePageScroll) {
                             page(usage, now)
                         }
                         editorRecovery(canRetry: canRetry)
@@ -1227,7 +1237,9 @@ struct ExpandedView: View {
             if let recovery = ui.jumpRecovery {
                 JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
             }
-            if !ui.finderOpen, layout.usageHeight > 0, let usage = ui.taskUsage { UsageStrip(usage: usage, now: now) }
+            if !ui.finderOpen, layout.usageHeight > 0, let usage = ui.taskUsage {
+                UsageStrip(usage: usage, now: now, opensUsage: ui.usagePage != nil, highlighted: ui.hovered == .openUsage)
+            }
             Color.clear.frame(height: ui.finderOpen ? Metrics.footer : layout.footerHeight)
         }
     }
@@ -1304,6 +1316,7 @@ struct IslandList<Content: View>: View {
     let height: CGFloat?
     var firstMatch: IslandTarget?
     var scrollRegion: ScrollRegion = .sessions
+    var usagePageScroll: UsagePageScroll?
     @ViewBuilder let content: () -> Content
     @Environment(\.bellhopSnapshot) private var snapshot
     @State private var viewportHeight: CGFloat?
@@ -1336,7 +1349,7 @@ struct IslandList<Content: View>: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         content().background {
                             if height != nil {
-                                IslandListViewport { viewportHeight = $0 }
+                                IslandListViewport(usagePageScroll: usagePageScroll) { viewportHeight = $0 }
                                     .allowsHitTesting(false)
                                     .accessibilityHidden(true)
                             }
@@ -1381,13 +1394,32 @@ struct IslandList<Content: View>: View {
 }
 
 private struct IslandListViewport: NSViewRepresentable {
+    var usagePageScroll: UsagePageScroll?
     var onHeight: (CGFloat) -> Void
 
     func makeNSView(context: Context) -> Observer { Observer() }
-    func updateNSView(_ view: Observer, context: Context) { view.onHeight = onHeight }
+    func updateNSView(_ view: Observer, context: Context) {
+        view.onHeight = onHeight
+        if let usagePageScroll { view.scrollPage(usagePageScroll) }
+    }
 
     final class Observer: NSView {
         var onHeight: ((CGFloat) -> Void)?
+        private var handledPageScroll: UUID?
+
+        func scrollPage(_ request: UsagePageScroll) {
+            guard handledPageScroll != request.id else { return }
+            handledPageScroll = request.id
+            DispatchQueue.main.async { [weak self] in
+                guard let self, window != nil, let scroll = enclosingScrollView else { return }
+                let clip = scroll.contentView
+                let direction = clip.isFlipped ? request.direction : -request.direction
+                let step = max(1, clip.bounds.height - 24)
+                let proposed = clip.bounds.offsetBy(dx: 0, dy: CGFloat(direction) * step)
+                clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+                scroll.reflectScrolledClipView(clip)
+            }
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

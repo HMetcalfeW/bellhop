@@ -392,15 +392,15 @@ enum Snapshot {
         let notch = ApprovalDemo.realNotch.notch ?? CGSize(width: 200, height: 37)
         let panelWidth = Metrics.expandedWidth
         let backdropWidth: CGFloat = 760
-        for (name, usage) in [("readings", readings), ("statuses", statuses)] {
-            let panel = UsagePanel(usage: usage, now: now)
+        func writePanel(_ name: String, panel content: UsagePanel, palettes: [AppearancePreferences.Palette]) {
+            let panel = content
                 .padding(.top, notch.height)
                 .frame(width: panelWidth)
                 .environment(\.locale, Locale(identifier: "en_US"))
                 .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
             let size = CGSize(width: panelWidth, height: NSHostingView(rootView: panel).fittingSize.height)
             let backdropHeight = size.height + 60
-            for palette in [AppearancePreferences.Palette.classic, .dune, .focus] {
+            for palette in palettes {
                 let view = ZStack(alignment: .top) {
                     Backdrop(notch: notch).frame(width: backdropWidth, height: backdropHeight)
                     panel.modifier(IslandSurface(size: size, mode: .expanded, housing: notch,
@@ -411,6 +411,68 @@ enum Snapshot {
                 write(view, out.appendingPathComponent("14-usage-panel-\(palette.rawValue)-\(name).png"))
             }
         }
+        for (name, usage) in [("readings", readings), ("statuses", statuses)] {
+            writePanel(name, panel: UsagePanel(usage: usage, now: now), palettes: [.classic, .dune, .focus])
+        }
+
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        var clock = now.addingTimeInterval(-300)
+        let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
+                              claudeStatus: .installed, agyStatus: .installed, clock: { clock })
+        for (source, reading) in demoUsage(.threeLines, now: now).readings { usage.record(reading, for: source) }
+        guard usage.setShowClaudeCost(true) else { return }
+        clock = now
+        let priced = [("Review deploy plan", 3.974), ("Check the build", 0.846), ("Inspect the release notes", 0.0)]
+        let sessions = priced.enumerated().map { index, fixture in
+            let id = "00000000-0000-0000-0000-00000000000\(index)"
+            var row = AgentSession(id: id, at: now.addingTimeInterval(-900))
+            row.title = fixture.0
+            let readAt = now.addingTimeInterval(-Double(index + 1) * 60)
+            usage.receive(["kind": "usage", "agent": "claude", "session_id": id,
+                           "total_cost_usd": fixture.1, "ts": readAt.timeIntervalSince1970])
+            return row
+        }
+        var codex = AgentSession(id: "codex-no-estimate", at: now)
+        codex.agent = "codex"
+        let waiting = AgentSession(id: "claude-no-estimate", at: now)
+        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions), palettes: [.classic, .dune, .focus])
+        writePanel("partial-costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions + [codex, waiting],
+                                                    costDetailsExpanded: true), palettes: [.classic, .dune, .focus])
+
+        let store = inlineStore()
+        for session in sessions + [codex, waiting] {
+            var event: [String: Any] = ["session_id": session.id, "hook_event_name": "SessionStart"]
+            if let title = session.title { event["session_title"] = title }
+            store.ingest(["agent": session.agent, "event": event, "ts": session.startedAt.timeIntervalSince1970], replay: true)
+        }
+        let ui = IslandUI()
+        ui.notch = notch
+        ui.mode = .expanded
+        ui.availableSettingsHeight = 350
+        ui.appearance.preferences = AppearancePreferences(palette: .dune)
+        ui.taskUsage = usage
+        ui.usagePage = { usage, now in
+            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered, costDetailsExpanded: true))
+        }
+        func writeRoute(_ name: String) {
+            let height = Metrics.bodySize(.expanded, ui, store.ordered, [], now: now).height + 60
+            let view = ZStack(alignment: .top) {
+                Backdrop(notch: notch).frame(width: backdropWidth, height: height)
+                IslandView(store: store, history: HistoryStore(preview: []), ui: ui, referenceDate: now)
+                    .frame(width: backdropWidth, height: height, alignment: .top)
+            }
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.locale, Locale(identifier: "en_US"))
+            .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
+            write(view, out.appendingPathComponent("14-usage-panel-dune-\(name).png"))
+        }
+        ui.hovered = .openUsage
+        writeRoute("footer")
+        ui.hovered = nil
+        ui.navigation = IslandNavigation(destination: .usage)
+        writeRoute("constrained")
     }
 
     @MainActor private static func writeAppearanceShots(_ out: URL) {
