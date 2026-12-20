@@ -184,6 +184,25 @@ struct CodexSubagents {
         return Request(id: id, time: pending.time, attention: pending.attention, briefIdentity: pending.briefIdentity)
     }
 
+    func questions(for id: String) -> [QuestionIndex.Request] {
+        guard let entry = entries[id], entry.child.holds else { return [] }
+        return entry.attention.localQuestionRequests(workerID: id)
+    }
+
+    func questions(for children: [Subagent], since time: Date, after end: Date) -> [QuestionIndex.Request] {
+        children.sorted { $0.id < $1.id }.flatMap { child in
+            questions(for: child.id).filter { $0.at >= time && $0.at > end }
+        }
+    }
+
+    func trackedBriefRequests(for id: String) -> [AgentSession.BriefRequest] {
+        var requests = questions(for: id).map { AgentSession.BriefRequest(id: $0.id, at: $0.at) }
+        if let latest = request(for: id), !requests.contains(where: { $0.id == latest.briefIdentity }) {
+            requests.append(.init(id: latest.briefIdentity, at: latest.time))
+        }
+        return requests
+    }
+
     func approvalIsInactive(for id: String, asOf observed: Date) -> Bool {
         guard let entry = entries[id] else { return false }
         return observed.timeIntervalSince(entry.child.lastSeenAt) > AgentSession.subagentExpiry

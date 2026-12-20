@@ -24,6 +24,12 @@ public enum HookDialect: Equatable, Sendable {
         canonical(payload).map(Self.trimmed)
     }
 
+    /// Evidence for the outer hook envelope, separate from the harness-supplied event.
+    public func eventWithQuestionEllipses(from payload: [String: Any]) -> (event: [String: Any], wholeEllipses: UInt32)? {
+        guard let event = canonical(payload) else { return nil }
+        return (Self.trimmed(event), Self.wholeQuestionEllipses(in: event))
+    }
+
     /// What the hook prints on stdout for this native payload, or nil to print nothing. Antigravity
     /// parses stdout as JSON and treats `{}` on a decision-bearing event as an allow, so only the
     /// events hooks.md lists as non-deciding get a reply; `PreToolUse` and any name Bellhop does not
@@ -153,11 +159,42 @@ public enum HookDialect: Equatable, Sendable {
     private static let listLimit = 20
     private static let depthLimit = 4
     private static let messageKeys = ["last_assistant_message", "prompt", "message", "error"]
+    private static let truncationMark: Unicode.Scalar = "…"
+
+    /// A tool-input cut is the full allowed prefix followed by the hook's mark. Count the prefix
+    /// separately because a trailing Unicode prepend character can join the mark into its grapheme.
+    public static func isClippedToolInputString(_ text: String, knownWhole: Bool = false) -> Bool {
+        guard text.unicodeScalars.last == truncationMark else { return false }
+        return String(text.unicodeScalars.dropLast()).count == stringLimit && (!knownWhole || text.count != stringLimit)
+    }
+
+    /// Bits for question positions whose whole wording would otherwise look like an old hook cut.
+    public static let wholeQuestionEllipsesKey = "whole_question_ellipses"
+
+    public static func wholeQuestionEllipsisMask(_ value: Any?) -> UInt32 {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let mask = UInt32(number.stringValue), mask < (1 << listLimit) else { return 0 }
+        return mask
+    }
+
+    private static func wholeQuestionEllipses(in event: [String: Any]) -> UInt32 {
+        guard event["tool_name"] as? String == "AskUserQuestion",
+              let input = event["tool_input"] as? [String: Any], let items = input["questions"] as? [Any] else { return 0 }
+        var mask: UInt32 = 0
+        for (index, item) in items.prefix(listLimit).enumerated() {
+            guard let question = (item as? [String: Any])?["question"] as? String,
+                  question.unicodeScalars.last == truncationMark, question.count == stringLimit,
+                  isClippedToolInputString(question) else { continue }
+            mask |= 1 << index
+        }
+        return mask
+    }
 
     static func trimmed(_ event: [String: Any]) -> [String: Any] {
         var event = event
         // Tool output can be megabytes; Bellhop doesn't need it.
         event.removeValue(forKey: "tool_response")
+        event.removeValue(forKey: wholeQuestionEllipsesKey)
         if let input = event["tool_input"] { event["tool_input"] = trim(input) }
         // Only this hook speaks for the whole message: a flag that arrived in the payload is not trusted.
         event.removeValue(forKey: hadSecretKey)
@@ -204,7 +241,9 @@ public enum HookDialect: Equatable, Sendable {
         s.count > messageLimit ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
     }
 
-    private static func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+    private static func clip(_ s: String, _ n: Int) -> String {
+        s.count > n ? String(s.prefix(n)) + String(truncationMark) : s
+    }
 
     private static func trim(_ v: Any, depth: Int = 0) -> Any {
         switch v {
