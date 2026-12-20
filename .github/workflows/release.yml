@@ -62,10 +62,45 @@ jobs:
           [[ "$build" =~ ^[1-9][0-9]*$ ]] ||
             { echo "::error::Info.plist CFBundleVersion is not a positive integer"; exit 1; }
 
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "::error::A GitHub release for $TAG already exists"
-            exit 1
+          # A failed latest lookup cannot tell us whether this is the first stable release.
+          # List all pages successfully before treating the absence of a stable release as valid.
+          releases="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")"
+          stable="$(python3 -I -c '
+          import json, sys
+          pages = json.load(sys.stdin)
+          stable = []
+          if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+              sys.exit("::error::Invalid GitHub release listing")
+          for page in pages:
+              for release in page:
+                  if not (isinstance(release, dict) and isinstance(release.get("tag_name"), str)
+                          and type(release.get("draft")) is bool and type(release.get("prerelease")) is bool):
+                      sys.exit("::error::Invalid GitHub release record")
+                  if release["tag_name"] == sys.argv[1]:
+                      sys.exit("::error::A GitHub release for this tag already exists")
+                  if not release["draft"] and not release["prerelease"]:
+                      stable.append(release["tag_name"])
+          print(json.dumps(stable))
+          ' "$TAG" <<< "$releases")"
+
+          previous=""
+          if [ "$stable" != '[]' ]; then
+            latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json assets,isDraft,isPrerelease,tagName)"
+            previous="$(python3 -I -c '
+          import json, re, sys
+          release = json.load(sys.stdin)
+          tag = release["tagName"]
+          if (release["isDraft"] is not False or release["isPrerelease"] is not False
+                  or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag not in json.loads(sys.argv[1])):
+              sys.exit("::error::GitHub did not return a known stable release as latest")
+          assets = [asset["name"] for asset in release["assets"]]
+          archives = [name for name in assets if name.startswith("Bellhop-") and name.endswith(".zip")]
+          if len(archives) != 1 or not re.fullmatch(r"Bellhop-" + re.escape(tag[1:]) + r"-[1-9][0-9]*\.zip", archives[0]):
+              sys.exit("::error::Expected one Bellhop ZIP matching the latest release tag")
+          print(archives[0])
+          ' "$stable" <<< "$latest")"
           fi
+          scripts/check-newer-release.sh "$previous" "$version" "$build"
 
           {
             echo "version=$version"
@@ -155,6 +190,16 @@ jobs:
           BELLHOP_NOTARY_PROFILE: ${{ env.NOTARY_PROFILE }}
         run: scripts/release.sh "$VERSION" "$BUILD"
 
+      - name: Sign the update and write the appcast
+        shell: bash
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" |
+            env -u SPARKLE_ED_PRIVATE_KEY \
+              scripts/sign-update.sh "build/releases/Bellhop-$VERSION-$BUILD.zip" "$RUNNER_TEMP/appcast.xml"
+
       - name: Publish the GitHub release
         shell: bash
         env:
@@ -175,8 +220,24 @@ jobs:
               git log --no-merges --pretty='- %s' "$TAG"
             fi
           } > "$notes"
-          gh release create "$TAG" "$dir/$base.zip" "$dir/$base.zip.sha256" \
-            --title "Bellhop $VERSION" --notes-file "$notes" --verify-tag
+          gh release create "$TAG" "$dir/$base.zip" "$dir/$base.zip.sha256" "$RUNNER_TEMP/appcast.xml" \
+            --title "Bellhop $VERSION" --notes-file "$notes" --verify-tag --latest
+
+      - name: Check the published feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml
+          for delay in 0 2 4 8 16; do
+            sleep "$delay"
+            if curl -q --fail --silent --show-error --location --max-time 20 \
+                --proto '=https' --proto-redir '=https' "$url" --output "$RUNNER_TEMP/public-appcast.xml" &&
+                cmp -s "$RUNNER_TEMP/appcast.xml" "$RUNNER_TEMP/public-appcast.xml"; then
+              exit 0
+            fi
+          done
+          echo '::error::The release is public, but the stable URL did not return its signed appcast. See CONTRIBUTING.md for recovery before announcing the update.'
+          exit 1
 
       - name: Update the Homebrew tap
         shell: bash

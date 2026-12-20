@@ -125,7 +125,7 @@ private let sampleActions: [SettingsAction] = [
     @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
         let routes: [(SettingsRoute?, CGFloat)] = [
             (.root, SettingsLayout.root), (.hooks, SettingsLayout.height(for: .hooks)), (.general, SettingsLayout.general),
-            (.appearance, SettingsLayout.appearance), (.waitingShortcut, SettingsLayout.compact), (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
+            (.appearance, SettingsLayout.appearance), (.waitingShortcut, SettingsLayout.compact), (.about, SettingsLayout.aboutLinks), (.main, SettingsLayout.full),
             (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
             (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),
             (.picker(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
