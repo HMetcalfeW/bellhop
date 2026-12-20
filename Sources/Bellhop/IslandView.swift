@@ -102,6 +102,7 @@ final class IslandUI {
                 hovered = nil
                 scrollRequest = nil
                 finderLastResult = nil
+                finderNeedsSelection = false
                 finderInitialSelection = resolveFinderSelection?(finderQuery)
             }
         }
@@ -1328,7 +1329,8 @@ struct IslandList<Content: View>: View {
                         }
                     }
                     .scrollBounceBehavior(.basedOnSize)
-                    .onChange(of: readyScrollRequest) { _, request in
+                    // Back can request a row before its list mounts.
+                    .onChange(of: readyScrollRequest, initial: true) { _, request in
                         guard let request, ui.scrollRequest == request else { return }
                         handledScrollRequest = request.id
                         if usesAgentLayout(request.target) {

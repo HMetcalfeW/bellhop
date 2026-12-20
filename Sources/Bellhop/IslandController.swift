@@ -453,6 +453,7 @@ final class IslandController: NSObject {
         super.init()
         ui.resolveFinderSelection = { [weak self] query in
             let liveFilter = SessionMatch.liveFilterActive(query)
+            self?.restoredKeyboardSelection = nil
             self?.ui.keyHighlighted = liveFilter
             guard liveFilter else { return nil }
             return SessionMatch.find(query, live: store.ordered, history: []).first?.target
