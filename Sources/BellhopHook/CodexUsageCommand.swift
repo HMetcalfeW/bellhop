@@ -1,6 +1,8 @@
 import BellhopSupport
 import CoreFoundation
+import Darwin
 import Foundation
+import os
 
 /// The app calls this only when idle usage checks are enabled. The helper returns just the two
 /// generic Codex quota windows and discards every other part of the app-server response.
@@ -15,10 +17,21 @@ enum CodexUsageCommand {
               let codex = CodexLocator.resolve(environment: env, home: Installer.home,
                                               systemBinDirs: CodexLocator.systemBinDirs(forHook: env))
         else { return failure }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM)
+        let registered = DispatchSemaphore(value: 0)
+        term.setRegistrationHandler { registered.signal() }
+        term.setEventHandler { cancelled.withLock { $0 = true } }
+        term.activate()
+        // Until the source is registered, the default action safely exits before any child starts.
+        registered.wait()
+        signal(SIGTERM) { _ in }
+        defer { term.cancel() }
+        let isCancelled = { cancelled.withLock { $0 } }
         let remaining = deadline - .now
-        guard remaining > .zero,
+        guard !isCancelled(), remaining > .zero,
               let rpc = try? CodexRPC(codex: codex.url, home: CodexInstaller.codexHome,
-                                      overall: remaining / .seconds(1))
+                                      overall: remaining / .seconds(1), isCancelled: isCancelled)
         else { return failure }
         defer { rpc.close(grace: IdleUsageTiming.shutdownGrace) }
         rpc.rejectsUnparseableLines = true
@@ -26,7 +39,7 @@ enum CodexUsageCommand {
               let result = try? rpc.call("account/rateLimits/read", anyParams: NSNull()),
               let windows = quotaWindows(in: result),
               let data = try? JSONEncoder().encode(UsageReading(windows: windows, seenAt: Date())),
-              data.count <= 4096
+              data.count <= 4096, !isCancelled()
         else { return failure }
         do { try FileHandle.standardOutput.write(contentsOf: data) } catch { return failure }
         return 0

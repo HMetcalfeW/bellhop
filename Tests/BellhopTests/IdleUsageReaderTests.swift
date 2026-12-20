@@ -20,12 +20,13 @@ import Testing
         return binary
     }
 
-    private func config(_ home: URL, schedule: Run.Schedule? = nil) -> IdleUsageReader.Configuration {
+    private func config(_ home: URL, claudeConfigDir: String? = nil, schedule: Run.Schedule? = nil) -> IdleUsageReader.Configuration {
         let date = now
-        return .init(home: home, parent: ["PATH": home.path, "CODEX_HOME": home.path,
-                                         "BELLHOP_CODEX": home.appendingPathComponent("codex").path,
-                                         "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture"],
-                     systemBinDirs: [], now: { date }, schedule: schedule)
+        var parent = ["PATH": home.path, "CODEX_HOME": home.path,
+                      "BELLHOP_CODEX": home.appendingPathComponent("codex").path,
+                      "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture"]
+        parent["CLAUDE_CONFIG_DIR"] = claudeConfigDir
+        return .init(home: home, parent: parent, systemBinDirs: [], now: { date }, schedule: schedule)
     }
 
     private func read(_ source: UsageSource, hook: URL, config: IdleUsageReader.Configuration) async -> UsageReading? {
@@ -119,6 +120,30 @@ import Testing
         #expect(reading.windows.map(\.used) == [8, 85])
     }
 
+    @Test func claudeRequiresTheProfileCheckedByTheStatusLineInstaller() async throws {
+        let home = try fixture()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let standard = home.appendingPathComponent(".claude")
+        let alternate = home.appendingPathComponent("alternate")
+        for profile in [standard, alternate] {
+            try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false)
+        }
+        let launched = home.appendingPathComponent("claude-was-launched").path
+        try script("claude", in: home, #"""
+        touch "$HOME/claude-was-launched"
+        [ -z "${CLAUDE_CONFIG_DIR+x}" ] || exit 4
+        if [ "$1" = --version ]; then printf '2.1.353 (Claude Code)\n'; exit; fi
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"total_cost_usd":0,"result":"Current session: 8% used\nCurrent week (all models): 85% used"}'
+        """#)
+        for unsupported in [alternate.path, ".claude"] {
+            #expect(await read(.claude, hook: home, config: config(home, claudeConfigDir: unsupported)) == nil)
+            #expect(!FileManager.default.fileExists(atPath: launched), "even the version probe must be skipped")
+        }
+        let reading = await read(.claude, hook: home, config: config(home, claudeConfigDir: standard.path))
+        #expect(reading?.windows.map(\.used) == [8, 85])
+        #expect(FileManager.default.fileExists(atPath: launched))
+    }
+
     @Test(arguments: ["1.5.21", "something 1.5.22", "1.5.22-preview", "", "1.5.9999999999999999999999"])
     func unsupportedAgyNeverReceivesTheQuotaCommand(_ version: String) async throws {
         try await checkUnsupportedVersion(version, source: .agy)
@@ -164,6 +189,18 @@ import Testing
             let reading = await read(.codex, hook: hook, config: config(home))
             #expect(reading == (seenAt == now ? expected : nil))
         }
+    }
+
+    @Test func codexKeepsAnExhaustedWindowAlongsideAnAvailableWindow() async throws {
+        let home = try fixture()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let reset = now.timeIntervalSince1970 + 60
+        let exhausted = try #require(LimitWindow(minutes: 300, used: 101, reset: reset))
+        let available = try #require(LimitWindow(minutes: 10_080, used: 20, reset: reset))
+        let expected = UsageReading(windows: [exhausted, available], seenAt: now)
+        let json = try String(decoding: JSONEncoder().encode(expected), as: UTF8.self)
+        let hook = try script("hook", in: home, "printf '%s\\n' '\(json)'")
+        #expect(await read(.codex, hook: hook, config: config(home)) == expected)
     }
 
     @Test func refusesAnOversizedReplyAndIgnoresProjectSearchPath() async throws {

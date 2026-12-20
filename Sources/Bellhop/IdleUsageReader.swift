@@ -15,6 +15,15 @@ enum IdleUsageReader {
 
         var binDirs: [String] { systemBinDirs + CodexLocator.homeBinDirs.map { home.appendingPathComponent($0).path } }
 
+        /// The status-line installer only checks the default Claude profile for consent.
+        var usesDefaultClaudeProfile: Bool {
+            guard let requested = parent["CLAUDE_CONFIG_DIR"], !requested.isEmpty else { return true }
+            guard requested.hasPrefix("/") else { return false }
+            let selected = URL(fileURLWithPath: requested, isDirectory: true).resolvingSymlinksInPath()
+            let standard = home.appendingPathComponent(".claude", isDirectory: true).resolvingSymlinksInPath()
+            return selected.path == standard.path
+        }
+
         func environment(for source: UsageSource) -> [String: String] {
             let keys = ["TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
             var environment = parent.filter { keys.contains($0.key) }
@@ -25,9 +34,6 @@ enum IdleUsageReader {
                 environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
             case .claude:
                 environment["DISABLE_AUTOUPDATER"] = "1"
-                if let config = parent["CLAUDE_CONFIG_DIR"], config.hasPrefix("/") {
-                    environment["CLAUDE_CONFIG_DIR"] = config
-                }
             case .codex:
                 let codexHome = parent["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
                     ?? home.appendingPathComponent(".codex").path
@@ -77,8 +83,11 @@ enum IdleUsageReader {
                 run(hook.path, ["codex-usage"], source: source, config: config, request: request) { output in
                     request.finish(output.flatMap { codexReading($0, now: config.now()) })
                 }
-            case .agy, .claude:
-                readCLI(source == .agy ? .agy : .claude, source: source, config: config, request: request)
+            case .agy:
+                readCLI(.agy, source: source, config: config, request: request)
+            case .claude:
+                guard config.usesDefaultClaudeProfile else { request.finish(nil); return }
+                readCLI(.claude, source: source, config: config, request: request)
             }
         }
         return { request.cancel() }
@@ -132,7 +141,7 @@ enum IdleUsageReader {
         guard let reading = try? JSONDecoder().decode(UsageReading.self, from: Data(output.utf8)),
               (-60...15 * 60).contains(now.timeIntervalSince(reading.seenAt)) else { return nil }
         let windows = reading.windows.filter { window in
-            (0...100).contains(window.used) && (window.resetsAt.map { $0 > now } ?? true)
+            window.used.isFinite && window.used >= 0 && (window.resetsAt.map { $0 > now } ?? true)
         }
         return windows.isEmpty ? nil : UsageReading(windows: windows, seenAt: reading.seenAt)
     }

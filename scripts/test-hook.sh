@@ -1326,7 +1326,7 @@ rm -f "$T/app-mode" "$T/models-mode"
 
 echo "== codex-usage: the generic quota, the RPC allowlist and silent failure"
 if python3 -I - "$HOOK" "$FC" "$T" <<'PY'
-import json, os, subprocess, sys, time
+import json, os, select, signal, subprocess, sys, time
 from pathlib import Path
 
 hook, codex, directory = sys.argv[1:]
@@ -1370,6 +1370,40 @@ def run(name, result, expected=None, *, mode="ok", argv=(), executable=codex):
         assert sent[-1][1] == "null" and not bad.exists(), name
     assert not any(home.iterdir()), name
 
+def assert_reaped(child):
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError("silent app-server remained running after the hook exited")
+
+def cancel():
+    mode_file.write_text("hang")
+    pid.unlink(missing_ok=True)
+    os.mkfifo(pid)
+    # Keep the FIFO open from the test so select waits for the fake to report readiness.
+    ready = os.open(pid, os.O_RDWR | os.O_NONBLOCK)
+    child = None
+    helper = subprocess.Popen([hook, "codex-usage"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([ready], [], [], 15)[0], "fake app-server never reached the quota request"
+        child = int(os.read(ready, 32))
+        helper.terminate()
+        stdout, stderr = helper.communicate(timeout=8)
+        assert_reaped(child)
+        child = None
+        assert helper.returncode == 4 and stdout == stderr == b"", "cancelled hook did not fail silently"
+    finally:
+        os.close(ready)
+        if helper.poll() is None:
+            helper.kill()
+            helper.communicate()
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
 expected = [{"minutes": 300, "used": 21, "resetsAt": 1800000000 - epoch_delta},
             {"minutes": 10080, "used": 59, "resetsAt": 1800300000 - epoch_delta}]
 run("canonical codex wins over other buckets and legacy; metadata is dropped",
@@ -1406,12 +1440,9 @@ for field, invalid in {
 run("RPC error", {}, mode="error")
 run("app-server exits without an answer", {}, mode="exit")
 run("silent app-server ignores termination", {}, mode="hang")
-try:
-    os.kill(int(pid.read_text()), 0)
-except ProcessLookupError:
-    pass
-else:
-    raise AssertionError("silent app-server remained running")
+assert_reaped(int(pid.read_text()))
+cancel()
+run("clean retry after cancellation", {"rateLimits": legacy}, expected)
 run("extra arguments do not launch Codex", {}, argv=("--other",))
 run("missing Codex does not fall back to the machine's install", {}, executable="")
 mode_file.unlink()
