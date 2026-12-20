@@ -1,5 +1,6 @@
 import BellhopSupport
 import AppKit
+import Darwin
 import Foundation
 import Testing
 @testable import Bellhop
@@ -109,6 +110,152 @@ import Testing
         #expect(UsageReading.readClaude(in: dir) == nil)
         try fm.removeItem(at: marker)
         #expect(UsageReading.readClaude(in: dir) == reading)
+    }
+
+    @Test func claudeCostGatesAndFormatsAnExactSessionWithoutPersistingIt() throws {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        var now = at(1)
+        let usage = TaskUsage(codexRoot: support, support: support, clock: { now })
+        let id = "12345678-1234-1234-1234-123456789abc"
+        let row = session(id)
+        let envelope = try costEnvelope(id: id, usd: 0.84, at: now)
+        #expect(EventServer.acceptsHookEnvelope(envelope))
+        usage.receive(envelope)
+        #expect(!usage.showClaudeCost && usage.estimatedCostLabel(for: row) == nil)
+        #expect(!FileManager.default.fileExists(atPath: support.path))
+
+        usage.setShowClaudeCost(true)
+        #expect(usage.showClaudeCost)
+        usage.receive(envelope)
+        #expect(usage.estimatedCostLabel(for: row) == "Est. $0.84")
+        #expect(usage.estimatedCostLabel(for: session(id.uppercased())) == nil)
+        var codex = row
+        codex.agent = "codex"
+        #expect(usage.estimatedCostLabel(for: codex) == nil)
+        #expect(usage.readings.isEmpty)
+        now = at(3600)
+        #expect(usage.estimatedCostLabel(for: row) == "Est. $0.84")
+
+        let directory = support.appendingPathComponent("usage")
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(files == ["claude-cost-enabled"])
+        #expect(try Data(contentsOf: directory.appendingPathComponent("claude-cost-enabled")).isEmpty)
+        let restarted = TaskUsage(codexRoot: support, support: support, clock: { now })
+        #expect(restarted.showClaudeCost)
+        #expect(restarted.estimatedCostLabel(for: row) == nil)
+        usage.setShowClaudeCost(false)
+        #expect(!usage.showClaudeCost && usage.estimatedCostLabel(for: row) == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+        usage.setShowClaudeCost(true)
+        usage.receive(envelope)
+        #expect(usage.estimatedCostLabel(for: row) == nil)
+    }
+
+    @Test func claudeCostRejectsMalformedAndOvertakenReadings() throws {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        var now = at(1)
+        let usage = TaskUsage(codexRoot: support, support: support, clock: { now })
+        usage.setShowClaudeCost(true)
+        let id = "12345678-1234-1234-1234-123456789abc"
+        let row = session(id)
+        now = at(5)
+        let base: [String: Any] = ["kind": "usage", "agent": "claude", "session_id": id, "ts": now.timeIntervalSince1970]
+        usage.receive(base)
+        let invalid: [Any] = [true, -0.25, Double.nan, Double.infinity, "0.84"]
+        for value in invalid {
+            usage.receive(base.merging(["total_cost_usd": value]) { _, new in new })
+        }
+        usage.receive(base.merging(["agent": "codex", "total_cost_usd": 0.84]) { _, new in new })
+        #expect(usage.estimatedCostLabel(for: row) == nil)
+
+        usage.receive(try costEnvelope(id: id, usd: 0, at: at(4)))
+        #expect(usage.estimatedCostLabel(for: row) == "Est. $0.00")
+        usage.receive(try costEnvelope(id: id, usd: 0.006, at: now))
+        usage.receive(try costEnvelope(id: id, usd: 0.84, at: at(3)))
+        #expect(usage.estimatedCostLabel(for: row) == "Est. <$0.01")
+        usage.receive(try costEnvelope(id: id, usd: 1e300, at: now))
+        #expect(usage.estimatedCostLabel(for: row) == "Est. $1.00E+300")
+        var reopened = row
+        reopened.apply("SessionStart", [:], at: at(6))
+        #expect(usage.estimatedCostLabel(for: reopened) == nil)
+
+        ClaudeCostConsent.setEnabled(false, in: support.appendingPathComponent("usage"))
+        usage.receive(try costEnvelope(id: id, usd: 0.84, at: now))
+        #expect(!usage.showClaudeCost)
+        #expect(usage.estimatedCostLabel(for: row) == nil)
+    }
+
+    @Test func claudeCostRevocationReportsFailureWhileConsentRemains() throws {
+        guard geteuid() != 0 else { return }
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = support.appendingPathComponent("usage", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: support)
+        }
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .installed)
+        try #require(usage.setShowClaudeCost(true))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        #expect(!usage.setShowClaudeCost(false))
+        #expect(usage.showClaudeCost && ClaudeCostConsent.isEnabled(in: directory))
+        usage.setClaudeStatusLine(install: false) { status, succeeded in
+            #expect(status == .installed && !succeeded)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        #expect(usage.setShowClaudeCost(false))
+        #expect(!usage.showClaudeCost && !ClaudeCostConsent.isEnabled(in: directory))
+    }
+
+    @Test func claudeCostRevocationDistinguishesAbsentAndUntrustedDirectories() throws {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = support.appendingPathComponent("usage", isDirectory: true)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: support) }
+        #expect(ClaudeCostConsent.setEnabled(false, in: directory))
+        #expect(!files.fileExists(atPath: directory.path))
+        try #require(ClaudeCostConsent.setEnabled(true, in: directory))
+
+        try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: directory.path)
+        #expect(!ClaudeCostConsent.setEnabled(false, in: directory))
+        #expect(!ClaudeCostConsent.isEnabled(in: directory))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        #expect(ClaudeCostConsent.isEnabled(in: directory))
+
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        #expect(!ClaudeCostConsent.isEnabled(in: directory))
+        #expect(ClaudeCostConsent.setEnabled(false, in: directory))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        #expect(!ClaudeCostConsent.isEnabled(in: directory))
+    }
+
+    @Test func lateCostCannotAppearOnAReplacementRowWithoutASessionStartHook() throws {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        var now = at(1)
+        let usage = TaskUsage(codexRoot: support, support: support, clock: { now })
+        usage.setShowClaudeCost(true)
+        let id = "12345678-1234-1234-1234-123456789abc"
+        now = at(4)
+        usage.receive(agentEnvelope("SessionEnd", session: id, ts: 3))
+        usage.receive(try costEnvelope(id: id, usd: 0.84, at: at(2)))
+        var replacement = AgentSession(id: id, at: at(4))
+        replacement.apply("UserPromptSubmit", [:], at: at(4))
+        #expect(usage.estimatedCostLabel(for: replacement) == nil)
+        usage.receive(try costEnvelope(id: id, usd: 0, at: at(4)))
+        #expect(usage.estimatedCostLabel(for: replacement) == "Est. $0.00")
+    }
+
+    private func costEnvelope(id: String, usd: Double, at time: Date) throws -> [String: Any] {
+        let payload = Data("""
+            {"session_id":"\(id)","cost":{"total_cost_usd":\(usd),"total_duration_ms":900},"model":{"id":"example"}}
+            """.utf8)
+        let reading = try #require(ClaudeCostReading(statusLine: payload, seenAt: time))
+        let data = try #require(reading.envelope(refreshQuota: false))
+        let envelope = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(Set(envelope.keys) == ["kind", "agent", "session_id", "total_cost_usd", "ts", "refresh_quota"])
+        return envelope
     }
 
     @Test func rolloutReadsLatestCompleteAccountSampleAndRestrictsPaths() throws {

@@ -21,6 +21,7 @@ struct StatusLineTap {
     let parse: (Data, Date) -> UsageReading?
     /// What the capture prints for a reading; nil prints nothing.
     let render: (UsageReading) -> String?
+    var additionalUsage: ((Data, Date, URL, Bool) -> Data?)? = nil
 
     private var command: String { Installer.command(arguments: argument) }
     private var usageDirectory: URL { supportDir.appendingPathComponent("usage", isDirectory: true) }
@@ -32,11 +33,15 @@ struct StatusLineTap {
         alarm(2)
         let now = Date()
         guard !FileManager.default.fileExists(atPath: disabled(usageDirectory).path),
-              let data = readInput(), let reading = parse(data, now) else { return 0 }
-        if record(reading) {
+              let data = readInput() else { return 0 }
+        let reading = parse(data, now)
+        let quotaChanged = reading.map(record) ?? false
+        if let envelope = additionalUsage?(data, now, usageDirectory, quotaChanged) {
+            send(envelope)
+        } else if quotaChanged {
             send(Data("{\"kind\":\"usage\",\"agent\":\"\(agent)\"}".utf8))
         }
-        if let text = render(reading) { print(text) }
+        if let reading, let text = render(reading) { print(text) }
         return 0
     }
 

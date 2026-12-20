@@ -104,7 +104,7 @@ private let sampleActions: [SettingsAction] = [
     @Test func scrollableSettingsPagesFitBelowTheNotchOnShortDisplays() {
         let ui = ui(notches[0], settings: true)
         ui.availableSettingsHeight = 200
-        for route in [SettingsRoute.root, .appearance] {
+        for route in [SettingsRoute.root, .appearance, .general] {
             let model = SettingsModel.demo(route: route)
             ui.settingsModel = model
             #expect(model.pageHeight > 200)

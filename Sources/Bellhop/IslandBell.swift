@@ -70,11 +70,13 @@ struct IslandBellSummary: Equatable {
 
     static let wingInset: CGFloat = 10
     static let wingSpacing: CGFloat = 6
+    static let signalSpacing: CGFloat = 4
+    static let signalFontSize: CGFloat = 11
     private static let stateFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
 
-    func wingWidth(notice: Bool) -> CGFloat {
-        guard sessionCount > 0 || notice else { return 0 }
+    func wingWidth(notice: Bool, signalCount: Int = 0) -> CGFloat {
+        guard sessionCount > 0 || notice || signalCount > 0 else { return 0 }
         let sessions = sessionCount > 0 ? 12 + 5 + RowMeasure.width(String(sessionCount), Self.countFont) : 0
         var right: [CGFloat] = []
         if let status {
@@ -86,6 +88,10 @@ struct IslandBellSummary: Equatable {
                          + RowMeasure.width(String(waitingCount), Self.countFont))
         }
         if notice { right.append(NoticeMark.diameter) }
+        if signalCount > 0 {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: Self.signalFontSize, weight: .semibold)
+            right.append(NoticeMark.diameter + Self.signalSpacing + RowMeasure.width(String(signalCount), font))
+        }
         let indicators = right.reduce(0, +) + CGFloat(max(0, right.count - 1)) * Self.wingSpacing
         return max(Metrics.wing, max(sessions, indicators) + Self.wingInset)
     }

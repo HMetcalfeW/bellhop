@@ -99,13 +99,13 @@ final class PhoneNotifications {
     }
 
     private enum Delivery {
-        case event(Event), test, external(UUID, AlertMessage.ExternalSignal)
+        case event(Event), test, external(UUID, AlertMessage.ExternalSignal, isCurrent: @MainActor () -> Bool)
 
         var scope: Scope {
             switch self {
             case .event(let event): .session(event.sessionID)
             case .test: .test
-            case .external(let id, _): .external(id)
+            case .external(let id, _, _): .external(id)
             }
         }
 
@@ -376,7 +376,8 @@ final class PhoneNotifications {
     }
 
     @discardableResult
-    func externalAlert(_ event: ExternalAlertEvent) -> Task<Result<Void, Failure>, Never>? {
+    func externalAlert(_ event: ExternalAlertEvent,
+                       isCurrent: @escaping @MainActor () -> Bool = { true }) -> Task<Result<Void, Failure>, Never>? {
         guard let message = event.behavior.ntfyMessage else { return nil }
         guard !event.notice.reconcile,
               let signal = AlertMessage.ExternalSignal(event.behavior),
@@ -386,7 +387,7 @@ final class PhoneNotifications {
         guard let config = pairing?.config, allowsExternalAlert(config: config) else {
             return nil
         }
-        return enqueue(.external(UUID(), signal))
+        return enqueue(.external(UUID(), signal, isCurrent: isCurrent))
     }
 
     /// An approval alert went out for this session within `approvalGrace`.
@@ -522,8 +523,8 @@ final class PhoneNotifications {
             let title = pairing.config.sessionNameOnLockScreen ? event.title : nil
             return AlertMessage(kind: kind, agentLabel: SoundAgent.label(event.bucket), sessionTitle: title)
                 .json(topic: topic, pageURL: pairing.config.pageURL)
-        case .external(_, let signal):
-            guard allowsExternalAlert(config: pairing.config) else {
+        case .external(_, let signal, let isCurrent):
+            guard allowsExternalAlert(config: pairing.config), isCurrent() else {
                 throw Failure.cancelled
             }
             guard limiter.admitExternal() else {
@@ -543,6 +544,10 @@ final class PhoneNotifications {
 
     private func publish(_ body: [String: Any], to pairing: Pairing, delivery: Delivery,
                          id: UUID) async -> Result<Void, Failure> {
+        if case .external(_, _, let isCurrent) = delivery {
+            guard !Task.isCancelled, pending[delivery.scope]?.id == id,
+                  allowsExternalAlert(config: pairing.config), isCurrent() else { return .failure(.cancelled) }
+        }
         let sent = (try? await pairing.transport.publish(topic: pairing.subscription.topic, json: body)) != nil
         guard !Task.isCancelled, pending[delivery.scope]?.id == id else { return .failure(.cancelled) }
         deliveryFailed = !sent

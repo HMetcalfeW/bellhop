@@ -9,6 +9,7 @@ struct StoredExternalNotice: Equatable, Hashable, Sendable {
     let notice: ExternalNotice
     let receivedOrder: UInt64
     var resolvedWorktree: String?
+    var receivedAt: Date? = nil
 
     var id: String { notice.id }
     var eventID: String { notice.eventID }
@@ -216,9 +217,25 @@ final class ExternalNoticeStore: @unchecked Sendable {
         }
     }
 
-    /// Thread-safe snapshot of currently active notices in deterministic order.
-    func activeNoticesSnapshot() -> [StoredExternalNotice] {
-        lock.withLock { orderedActiveLocked() }
+    struct ActiveSnapshot {
+        let generation: UInt64
+        let notices: [StoredExternalNotice]
+    }
+
+    /// The display and its actions use the same expiry rule as the sweeper, even between sweeps.
+    func activeSnapshot() -> ActiveSnapshot {
+        lock.withLock {
+            guard enabled else { return ActiveSnapshot(generation: listenerGeneration, notices: []) }
+            let now = advanceClockLocked()
+            let notices = orderedActiveLocked().filter { $0.expiresAtUnix > now }
+            return ActiveSnapshot(generation: listenerGeneration, notices: notices)
+        }
+    }
+
+    func activeNoticesSnapshot() -> [StoredExternalNotice] { activeSnapshot().notices }
+
+    var briefCursor: (generation: UInt64, order: UInt64) {
+        lock.withLock { (listenerGeneration, nextReceivedOrder) }
     }
 
     /// Thread-safe metrics snapshot for diagnostics and tests.
@@ -458,17 +475,21 @@ final class ExternalNoticeStore: @unchecked Sendable {
                         preservedResolved = nil
                     }
                     let order: UInt64
+                    let receivedAt: Date?
                     if let existing, existing.notice.eventID == notice.eventID {
                         order = existing.receivedOrder
+                        receivedAt = existing.receivedAt
                     } else {
                         nextReceivedOrder &+= 1
                         order = nextReceivedOrder
+                        receivedAt = Date(timeIntervalSince1970: TimeInterval(currentNow))
                     }
                     let stored = StoredExternalNotice(
                         source: source,
                         notice: notice,
                         receivedOrder: order,
-                        resolvedWorktree: preservedResolved
+                        resolvedWorktree: preservedResolved,
+                        receivedAt: receivedAt
                     )
                     committedList.append(stored)
 
@@ -531,16 +552,19 @@ final class ExternalNoticeStore: @unchecked Sendable {
     /// Removes one active notice on explicit user dismissal and records `(id, event_id)` in
     /// `dismissed[source]` so subsequent snapshots do not re-show it while unexpired. Produces zero
     /// alerts.
-    func dismiss(source: String, id: String, generation: UInt64? = nil) {
-        let (syncGeneration, cancelOldFlush): (UInt64?, (() -> Void)?) = lock.withLock {
-            guard enabled else { return (nil, nil) }
-            if let generation, generation != listenerGeneration { return (nil, nil) }
+    @discardableResult
+    func dismiss(source: String, id: String, generation: UInt64? = nil, receivedOrder: UInt64? = nil) -> Bool {
+        let (removedNotice, syncGeneration, cancelOldFlush): (Bool, UInt64?, (() -> Void)?) = lock.withLock {
+            guard enabled else { return (false, nil, nil) }
+            if let generation, generation != listenerGeneration { return (false, nil, nil) }
             let activeGen = listenerGeneration
             let currentNow = advanceClockLocked()
             let prunedActive = pruneLocked(now: currentNow)
 
             var removed: StoredExternalNotice?
-            if var list = active[source], let idx = list.firstIndex(where: { $0.notice.id == id }) {
+            if var list = active[source], let idx = list.firstIndex(where: {
+                $0.id == id && (receivedOrder == nil || $0.receivedOrder == receivedOrder)
+            }) {
                 removed = list.remove(at: idx)
                 if list.isEmpty {
                     active.removeValue(forKey: source)
@@ -559,15 +583,16 @@ final class ExternalNoticeStore: @unchecked Sendable {
                     expiresAtUnix: removed.notice.expiresAtUnix
                 )
                 removePendingWorktreeJobLocked(source: source, id: id)
-                return (activeGen, clearPendingFlushLocked())
+                return (true, activeGen, clearPendingFlushLocked())
             }
-            return prunedActive ? (activeGen, clearPendingFlushLocked()) : (nil, nil)
+            return prunedActive ? (false, activeGen, clearPendingFlushLocked()) : (false, nil, nil)
         }
 
         cancelOldFlush?()
         if let syncGeneration {
             scheduleImmediateMainSync(generation: syncGeneration)
         }
+        return removedNotice
     }
 
     /// Advances the non-decreasing effective clock and prunes expired active, dismissed, and

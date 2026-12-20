@@ -73,6 +73,8 @@ final class IslandUI {
     }
     /// External signals whose inline detail is currently expanded.
     var expandedExternalDetails: Set<ExternalNoticeKey> = []
+    var signalsExpanded = false
+    let returnBrief = ReturnBrief()
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
     /// When the alert that opened the current peek series began; `PeekPolicy` counts alerts from it.
@@ -474,12 +476,12 @@ enum Metrics {
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
-                         now: Date = Date()) -> CGSize {
+                         now: Date = Date(), signals: PinnedSignals = .empty) -> CGSize {
         let n = ui.notch
         switch m {
         case .collapsed:
             let bell = IslandBellSummary(ss, localWaiting: ui.approval.waiting, now: now)
-            let wings = bell.wingWidth(notice: !ui.notices.isEmpty)
+            let wings = bell.wingWidth(notice: !ui.notices.isEmpty, signalCount: signals.indicatorCount)
             return CGSize(width: n.width + 2 * wings, height: n.height)
         case .peek:
             let labels = RowLabels(ss)
@@ -506,13 +508,14 @@ enum Metrics {
                                   detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
                                   represented: approval.represented)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
-            return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui) + approvalHeight(ui), maxList) + usage + footer)
+            let packed = list + recovery + noticesHeight(ui) + approvalHeight(ui) + signals.height
+            return CGSize(width: expandedWidth, height: n.height + min(packed, maxList) + usage + footer)
         }
     }
 
     static func frameSize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
-                          now: Date = Date()) -> CGSize {
-        let b = bodySize(m, ui, ss, hist, now: now)
+                          now: Date = Date(), signals: PinnedSignals = .empty) -> CGSize {
+        let b = bodySize(m, ui, ss, hist, now: now, signals: signals)
         return CGSize(width: b.width + 2 * ear(m), height: b.height)
     }
 
@@ -589,11 +592,12 @@ struct IslandView: View {
     private func island(now: Date) -> some View {
         let sessions = store.ordered
         MainActor.assumeIsolated { _ = externalStore?.notices }
-        let externalNotices = externalStore?.activeNoticesSnapshot() ?? []
+        let signalSnapshot = externalStore?.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        let mode = Metrics.mode(ui, sessions, externalNotices: externalNotices)
-        let size = Metrics.bodySize(mode, ui, sessions, hist, now: now)
-        let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now)
+        let mode = Metrics.mode(ui, sessions, externalNotices: signalSnapshot?.notices ?? [])
+        let signals = PinnedSignals.make(ui, store: store, snapshot: signalSnapshot)
+        let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals)
+        let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now, signals: signals)
         // The island closes as it shrinks: Back from a tall settings page.
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
         let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
@@ -602,7 +606,7 @@ struct IslandView: View {
         // shows between it and the notch's edge.
         let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
-        return content(mode, sessions, hist, now: now)
+        return content(mode, sessions, hist, now: now, signals: signals)
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
                                     preferences: ui.surfaceAppearance, bleed: grow))
             .animation(spring, value: mode)
@@ -624,10 +628,11 @@ struct IslandView: View {
     }
 
     @ViewBuilder
-    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date) -> some View {
+    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date, signals: PinnedSignals) -> some View {
         switch mode {
         case .collapsed:
-            CollapsedView(sessions: sessions, ui: ui, now: now, notice: !ui.notices.isEmpty)
+            CollapsedView(sessions: sessions, ui: ui, now: now, notice: !ui.notices.isEmpty,
+                          signalCount: signals.indicatorCount)
                 .opacity(ui.hovering ? Motion.hoverAckOpacityTo : Motion.hoverAckOpacityFrom)
                 .islandTarget(.open)
                 .transition(.opacity.animation(Motion.contentIn))
@@ -658,7 +663,8 @@ struct IslandView: View {
             } else {
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
-                             matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [])
+                             matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
+                             signals: signals)
                     .transition(.reveal)
             }
         }
@@ -692,10 +698,11 @@ struct CollapsedView: View {
     let now: Date
     /// A status notice is showing: a grey ring apart from the session dots, and nothing in the count.
     var notice = false
+    var signalCount = 0
 
     var body: some View {
         let bell = IslandBellSummary(sessions, localWaiting: ui.approval.waiting, now: now)
-        let wing = bell.wingWidth(notice: notice)
+        let wing = bell.wingWidth(notice: notice, signalCount: signalCount)
         Group {
             if wing > 0 {
                 HStack(spacing: 0) {
@@ -717,6 +724,7 @@ struct CollapsedView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         if notice { NoticeMark() }
+                        if signalCount > 0 { SignalCountMark(count: signalCount) }
                     }
                     .padding(.trailing, IslandBellSummary.wingInset)
                     .frame(width: wing, alignment: .trailing)
@@ -743,6 +751,22 @@ struct CollapsedView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(bell.sessionLabel)
         .accessibilityHidden(bell.sessionCount == 0)
+    }
+}
+
+private struct SignalCountMark: View {
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: IslandBellSummary.signalSpacing) {
+            NoticeMark()
+            Text("\(count)")
+                .font(.system(size: IslandBellSummary.signalFontSize, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Theme.text2)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(count == 1 ? "1 signal" : "\(count) signals")
     }
 }
 
@@ -1041,6 +1065,7 @@ struct ExpandedView: View {
     var canRetry = false
     var referenceDate: Date?
     var matches: [SessionMatch] = []
+    var signals = PinnedSignals.empty
 
     var body: some View {
         let approvalDisplay = ui.approval
@@ -1053,7 +1078,7 @@ struct ExpandedView: View {
                                             detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
                                             represented: approval.represented)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
-            - Metrics.approvalHeight(ui)
+            - Metrics.approvalHeight(ui) - signals.height
         let height = min(content, max(maxHeight, 0))
         VStack(spacing: 0) {
             if let referenceDate {
@@ -1068,6 +1093,7 @@ struct ExpandedView: View {
             } else {
                 ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 ApprovalBlock(ui: ui, sessions: sessions, display: approvalDisplay, presentation: approval, jumpOrder: jumpOrder)
+                PinnedSignalsView(signals: signals, ui: ui, now: now)
                 IslandList(ui: ui, height: height) {
                     if let referenceDate {
                         list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: referenceDate)
@@ -1538,7 +1564,8 @@ struct SessionRow: View {
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
                 ActivityLine(activity: RowText.activity(s),
-                             accessibilityStatus: inPeek ? PeekPolicy.spokenStatus(for: s, waiting: ui.approval.waiting.contains(s.id)) : nil)
+                             accessibilityStatus: inPeek ? PeekPolicy.spokenStatus(
+                                for: s, waiting: ui.approval.waiting.contains(s.id)) : nil)
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
                     ActionLine(attention: a, approvalReference: approvalReference)

@@ -55,9 +55,11 @@ enum SettingsEffect: Equatable {
     case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(AgentID, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLocalApproval(AgentID, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
-    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
+    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)
+    case setShowExternalSignals(Bool)
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
+    case setShowClaudeCost(Bool)
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
@@ -333,11 +335,13 @@ final class SettingsModel {
                 approvalRows: SystemRows.approvalListings(systemState).count)
             return min(content, SettingsLayout.full)
         }
+        if route == .general {
+            let login = system.loginError == nil ? 0 : SettingsLayout.loginError
+            return min(SettingsLayout.general + login + usageGroupExtraHeight, SettingsLayout.full)
+        }
         return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil,
                               phoneAgentRows: phone.alertRows.count)
-            + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
             + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
-            + (route == .general ? usageGroupExtraHeight : 0)
             + (route == .appearance && customGradientDraft != nil ? SettingsLayout.customGradientEditor : 0)
     }
 
@@ -476,8 +480,8 @@ final class SettingsModel {
         case .appearance(let action): performAppearance(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             // The Hooks page changes height as its questions and footers come and go.
@@ -1043,12 +1047,22 @@ extension SettingsModel {
             guard route == .general, system.githubCLIFound else { return }
             system.showPullRequests.toggle()
             effect(.setShowPullRequests(system.showPullRequests))
+        case .toggleExternalSignals:
+            guard route == .general else { return }
+            system.showExternalSignals.toggle()
+            effect(.setShowExternalSignals(system.showExternalSignals))
         case .toggleClaudeUsage:
             // The switch shows what is installed, so it moves when the answer arrives, not on the click.
             guard route == .general, !system.claudeUsageBusy, let status = system.claudeUsage else { return }
             system.claudeUsageBusy = true
             system.claudeUsageError = nil
             effect(.setClaudeUsage(status != .installed))
+        case .toggleClaudeCost:
+            guard route == .general,
+                  SystemRows.usageControls(systemState).contains(where: { $0.action == .toggleClaudeCost && $0.enabled })
+            else { return }
+            system.showClaudeCost.toggle()
+            effect(.setShowClaudeCost(system.showClaudeCost))
         case .toggleAgyUsage:
             guard route == .general, !system.agyUsageBusy, let status = system.agyUsage else { return }
             system.agyUsageBusy = true
@@ -1336,9 +1350,10 @@ extension SettingsModel {
                 + SystemRows.approvalListings(systemState).filter(\.isAvailable).map(\.id)
                 .filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
-            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
-                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
-                + (system.showsAgyUsage ? [.toggleAgyUsage] : []) + [.openWaitingShortcut]
+            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
+                + (system.githubCLIFound ? [.togglePullRequests] : []) + [.toggleExternalSignals]
+                + SystemRows.usageControls(systemState).filter(\.enabled).compactMap(\.action)
+                + [.openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
             updateKeyRows + [.openRepository, .quit]
@@ -2533,7 +2548,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.loginError = "Couldn’t add Bellhop to Login Items"; return s }()
         case .generalAgyUsage:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
-              s.agyUsage = .installed; return s }()
+              s.agyUsage = .installed; s.showClaudeCost = true; s.showExternalSignals = true; return s }()
         case .generalAgyUsageOff:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .absent; return s }()

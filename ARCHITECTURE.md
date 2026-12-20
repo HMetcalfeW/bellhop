@@ -53,6 +53,9 @@ Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the us
 64 KB stdin cap and the install code. The CLI pipes its status-line payload to `agy-statusline`, which
 keeps only the quota windows in `usage/agy.json` (no account, plan, model or path) and prints nothing. The
 installed entry carries `stack_with_default`, so with empty output the CLI's own line stays as it was.
+Claude Code’s estimated session cost requires a separate opt-in. Bellhop receives the estimate keyed
+to the Claude session and keeps it in memory. The quota files still contain only quota windows and
+their observation times.
 
 Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan.
@@ -62,6 +65,11 @@ codex-models` asks `codex app-server` for the account's models, and falls back t
 into the installed Codex (`codex debug models --bundled`, offline); the New Task form reads it.
 `bellhop-hook harness-config read codex --models` asks for the same list only while the Agents page
 is open.
+
+**Show external signals** starts the owner-only `external.sock` listener for local publishers
+such as Doorman. Turning it off stops the listener and clears the in-memory notices. Doorman runs
+separately and sends `bellhop.external.v1` snapshots over that socket. The return brief uses
+in-memory receipts to include newly arrived notices that are still active.
 
 ## 2. Tech stack
 

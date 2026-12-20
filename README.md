@@ -253,7 +253,8 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
   skips anything that looks like a secret. See [docs/smart-titles.md](docs/smart-titles.md).
 - **General** has Open at Login, Open on hover, Keep history open (the history list starts open
   each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
-  installed and stops every `gh` call when you turn it off.
+  installed and stops every `gh` call when you turn it off. [Show external signals](#doorman-signals)
+  is off by default.
 - [**Appearance**](#appearance) changes the island’s palette, finish and light.
 - **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
 
@@ -493,6 +494,39 @@ a missing, signed-out or offline `gh` simply shows no numbers. Pull requests fro
 To turn it off, switch off **Settings → General → Show pull requests (uses GitHub CLI)**. Bellhop
 then makes no `gh` call and drops every number; turning it back on looks again at once.
 
+### While You Were Away
+
+In v0.3.0, the next time you open the island after returning from five minutes of inactivity, a
+locked screen or a sleeping display, **While You Were Away** shows requests that arrived during
+the absence and still need you, plus turns that finished or failed. With external signals enabled, it also
+shows newly arrived Doorman signals that are still active. A signal appears once across the brief
+and the pinned list. Dismiss the brief to clear the recap. Active signals stay pinned until you
+dismiss them or they clear. [See a return brief with pinned signals in Dune](docs/screens/19-signals-return-brief-dune.png).
+
+### Doorman signals
+
+[Doorman](https://github.com/HMetcalfeW/doorman) is an optional, read-only watcher for pull
+requests. To pin its updates about CI, reviews and merge readiness in Bellhop v0.3.0, turn on
+**Settings → General → Show external signals**. The switch starts Bellhop’s local listener.
+Run Doorman separately on the same Mac with an authenticated GitHub CLI (2.106.0 or later).
+Track a pull request at its current head commit.
+
+From the Doorman checkout, build it and replace the example repository, PR number and head SHA
+before running the tracking command.
+
+```sh
+CGO_ENABLED=0 go build -o doorman ./cmd/doorman
+./doorman doctor --require-bellhop
+./doorman track add --repo OWNER/REPO --pr 42 --head PR_HEAD_SHA
+./doorman sweep run
+```
+
+The sweep runs in the foreground. Use `./doorman sweep install` to keep it running in the
+background. Select a signal to jump to its matching session or open the pull request. Turning off
+**Show external signals** stops the listener and clears the cards. To receive phone alerts for these signals, turn on
+**External signals** in [Phone settings](#phone-alerts) as well. See the
+[Doorman setup and commands](https://github.com/HMetcalfeW/doorman#build).
+
 ### Find a session
 
 Open the island with **Control-Option-B** and press **Command-F**, or use the magnifying glass
@@ -545,6 +579,10 @@ hides or shows Codex's line. **Show Antigravity usage** appears in the same grou
 Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
 reading, except Antigravity: its line shows "No reading yet" until a new Antigravity session
 reports usage. A stale or missing reading leaves either harness available to launch.
+
+With **Show Claude usage** on, **Settings → General → Show estimated session cost** adds the USD
+estimate that Claude Code reports for the matching live session. It is off by default, stays in
+memory, and can differ from your bill. [Claude Code status line documentation](https://code.claude.com/docs/en/statusline)
 
 Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
 the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm

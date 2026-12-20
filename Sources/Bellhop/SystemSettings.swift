@@ -35,6 +35,7 @@ struct SystemSettingsState: Equatable {
     var keepHistoryOpen = false
     /// The preference. The row reads on only while it is on and gh was found.
     var showPullRequests = true
+    var showExternalSignals = false
     var githubCLIFound = false
     var shortcuts = ShortcutSettings()
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
@@ -42,6 +43,7 @@ struct SystemSettingsState: Equatable {
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
+    var showClaudeCost = false
     /// An install or a removal is running; the switch waits for it.
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
@@ -65,6 +67,8 @@ struct SystemSettingsState: Equatable {
     var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
 
     var claudeUsageOn: Bool { claudeUsage == .installed }
+
+    var canToggleClaudeCost: Bool { showClaudeCost || (claudeUsageOn && !claudeUsageBusy) }
 
     var agyUsageOn: Bool { agyUsage == .installed }
 
@@ -147,9 +151,14 @@ struct HookRowModel: Equatable {
     var unavailable = false
 }
 
-/// One agent's switch in General's Usage group. `unavailable` is the reason the agent cannot be switched,
+/// A switch in General's Usage group. `unavailable` is the reason the agent cannot be switched,
 /// and then the row is dimmed and carries no action.
-struct UsageRow: Equatable {
+struct UsageRow: Equatable, Identifiable {
+    enum ID: Hashable {
+        case usage(AgentID), claudeCost
+    }
+
+    var id: ID { action == .toggleClaudeCost ? .claudeCost : .usage(agent) }
     var agent: AgentID
     var title: String
     var on: Bool
@@ -197,12 +206,26 @@ struct UpdateRow: Equatable {
 // MARK: - Rows and copy
 
 enum SystemRows {
-    static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
+    static let usageFootnote = "Estimated session cost requires Show Claude usage, which installs Bellhop’s status line."
+    static let claudeCostFootnote = "Claude’s session estimate can differ from your bill."
     /// Antigravity's status line is known to run in a session that starts after the switch; whether a running
     /// session picks it up is untested, and a payload without quota never produces a reading. So the line says when
     /// usage is read, never that numbers will appear.
-    static let usageFootnoteWithAgy = "Claude usage needs Claude Code’s status line, and Antigravity usage needs Antigravity CLI’s. "
-        + "Bellhop adds them when switched on. Antigravity usage is read when a new session starts."
+    private static let agyUsageTiming = "Antigravity usage is read when a new session starts."
+    private static let agyUsageSetup = "Bellhop adds Antigravity CLI’s status line when switched on. " + agyUsageTiming
+    static let usageFootnoteWithAgy = "Estimated session cost requires Show Claude usage. " + agyUsageSetup
+
+    static func usageFootnote(for state: SystemSettingsState) -> String? {
+        let rows = usageRows(state)
+        let agy = rows.contains { $0.action == .toggleAgyUsage }
+        guard rows.contains(where: { $0.action == .toggleClaudeUsage }) else {
+            return agy ? agyUsageSetup : nil
+        }
+        if state.claudeUsageOn {
+            return claudeCostFootnote + (agy ? " " + agyUsageTiming : "")
+        }
+        return agy ? usageFootnoteWithAgy : usageFootnote
+    }
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
@@ -531,6 +554,17 @@ enum SystemRows {
                                 unavailable: AgentMenu.notBuilt)
             }
         }
+    }
+
+    static func usageControls(_ state: SystemSettingsState) -> [UsageRow] {
+        var rows = usageRows(state)
+        if let claude = rows.firstIndex(where: { $0.action == .toggleClaudeUsage }) {
+            let cost = UsageRow(agent: .claude, title: "Show estimated session cost",
+                                on: state.showClaudeCost, enabled: state.canToggleClaudeCost,
+                                action: .toggleClaudeCost, unavailable: nil)
+            rows.insert(cost, at: claude + 1)
+        }
+        return rows
     }
 
     /// The line under the Usage group for each dimmed row: the agent's name and why.

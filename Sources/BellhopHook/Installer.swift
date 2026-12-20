@@ -343,12 +343,16 @@ enum Installer {
     /// A config that is not valid JSON is left as it is and fails the command only when its text
     /// mentions `bellhop-hook` (see `unparseableInUninstallAll`).
     static func uninstallAll() -> Int32 {
+        let costConsent = ClaudeStatusLine.removeCostConsent()
+        if !costConsent {
+            print("Could not remove Claude estimated-cost consent. Check Bellhop's usage folder permissions.")
+        }
         let hooks = removeClaudeHooks()
         // The status line lives in the same file; a file that did not parse was already reported on.
         let statusLine = load() == nil ? 0 : removeStatusLine()
         let steps = [hooks, statusLine, CodexInstaller.uninstallAll(), AgyInstaller.uninstall(lenient: true),
                      removeAgyStatusLine()]
-        return steps.contains { $0 != 0 } ? 1 : 0
+        return !costConsent || steps.contains { $0 != 0 } ? 1 : 0
     }
 
     private static func removeClaudeHooks() -> Int32 {

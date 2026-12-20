@@ -953,6 +953,11 @@ private final class ExternalControllerRig {
         externalStore.applySnapshot(source: source, notices: notices, generation: externalStore.currentListenerGeneration)
     }
 
+    func renderedTarget(_ action: ExternalNoticeAction) -> IslandTarget {
+        let order = externalStore.activeNoticesSnapshot().first { $0.source == action.source && $0.id == action.id }?.receivedOrder
+        return .externalNotice(action, receivedOrder: order)
+    }
+
     func addDirectClaudeSession(
         _ id: String,
         pid: Int32 = 7100,
@@ -993,7 +998,280 @@ private final class ExternalControllerRig {
 }
 
 @MainActor
+@Suite struct PinnedSignalsTests {
+    @Test func threePinnedRowsExpandToTheStoreLimitAndEscapeReturnsToThree() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        #expect(controller.keyRows().filter(\.isSignalTarget).isEmpty)
+
+        let notices = (1...12).map { i in
+            makeExternalNotice(id: "notice-\(i)", eventID: "notice-event-\(i)", worktree: "", reconcile: true)
+        }
+        #expect(rig.putSnapshot(Array(notices.prefix(3))) == .snapshotOK(accepted: 3))
+        #expect(controller.keyRows().filter(\.isSignalTarget).count == 3)
+        #expect(!controller.keyRows().contains(.signalsDisclosure))
+        #expect(rig.putSnapshot(Array(notices.prefix(4))) == .snapshotOK(accepted: 4))
+        #expect(controller.keyRows().filter(\.isSignalTarget).last == .signalsDisclosure)
+
+        #expect(rig.putSnapshot(notices) == .snapshotOK(accepted: 12))
+        #expect(rig.putSnapshot(source: "ci", notices) == .snapshotOK(accepted: 12))
+        #expect(controller.keyRows().filter(\.isExternalNoticeTarget).count == 3)
+        controller.perform(.signalsDisclosure)
+        #expect(controller.keyRows().filter(\.isExternalNoticeTarget).count == 24)
+        controller.handle(.close)
+        #expect(controller.ui.mode == .expanded)
+        #expect(controller.keyRows().filter(\.isExternalNoticeTarget).count == 3)
+    }
+
+    @Test func deletingTheLastCollapsedSignalHighlightsTheRevealedSignal() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        rig.addDirectClaudeSession("live")
+        let notices = (1...4).map { i in
+            makeExternalNotice(id: "notice-\(i)", eventID: "event-\(i)", worktree: "", reconcile: true)
+        }
+        #expect(rig.putSnapshot(notices) == .snapshotOK(accepted: 4))
+        let third = rig.renderedTarget(.open(source: "doorman", id: "notice-3"))
+        let fourth = rig.renderedTarget(.open(source: "doorman", id: "notice-4"))
+        #expect(controller.keyRows().contains(.jump("live")))
+        #expect(controller.keyRows().filter(\.isSignalTarget).suffix(2) == [third, .signalsDisclosure])
+        #expect(!controller.keyRows().contains(fourth))
+
+        controller.ui.hovered = third
+        controller.handle(.remove)
+        #expect(controller.ui.hovered == fourth)
+        #expect(controller.ui.scrollRequest?.target == fourth)
+        #expect(!controller.keyRows().contains(.signalsDisclosure))
+
+        controller.handle(.remove)
+        #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == ["notice-1", "notice-2"])
+        #expect(rig.store.sessions["live"] != nil)
+    }
+
+    @Test func returnBriefUsesTheSameDoormanTargetOnceAndDismissingItLeavesTheSignalPinned() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let presence = SettablePresence()
+        controller.returnBriefPresence = presence
+        controller.sampleReturnPresence()
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        presence.away = false
+        controller.sampleReturnPresence()
+
+        let open = rig.renderedTarget(.open(source: "doorman", id: notice.id))
+        #expect(controller.keyRows().filter(\.isSignalTarget) == [.dismissReturnBrief, open])
+        controller.perform(.dismissReturnBrief)
+        #expect(controller.keyRows().filter(\.isSignalTarget) == [open])
+        #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == [notice.id])
+    }
+
+    @Test func approvalHidesSignalTargetsAndRejectsStaleOpenDetailAndDismiss() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        let open = rig.renderedTarget(.open(source: "doorman", id: notice.id))
+        controller.ui.hovered = open
+        controller.ui.keyHighlighted = true
+        let request = LocalRequest(
+            id: "request", agent: "claude", sessionID: "session", agentID: nil, tool: "Bash", cwd: "/tmp",
+            detail: ApprovalDetail.render(tool: "Bash", input: ["command": "pwd"], cwd: "/tmp",
+                                          oversize: false, home: "/tmp"),
+            offeredAt: 0
+        )
+        controller.approvals.requests = { [request] }
+        controller.approvalsChanged()
+        #expect(controller.ui.approval.open?.id == request.id)
+        #expect(controller.ui.hovered == nil)
+        #expect(controller.keyRows().filter(\.isSignalTarget).isEmpty)
+        controller.perform(open)
+        controller.perform(.externalNotice(.toggleDetail(source: "doorman", id: notice.id)))
+        controller.perform(.externalNotice(.dismiss(source: "doorman", id: notice.id)))
+        #expect(rig.openedPRs.isEmpty)
+        #expect(rig.handBacks.isEmpty)
+        #expect(controller.ui.expandedExternalDetails.isEmpty)
+        #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == [notice.id])
+        controller.approvals.requests = { [] }
+        controller.approvalsChanged()
+        controller.perform(open)
+        #expect(rig.openedPRs.count == 1)
+    }
+
+    @Test func actionableSignalsLightAnOtherwiseIdleNotchAndMenuBar() {
+        let rig = ExternalControllerRig()
+        let ui = rig.controller.ui
+        ui.notch = CGSize(width: 200, height: 32)
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        let passive = makeExternalNotice(id: "passive", eventID: "passive-event", kind: .closed,
+                                         urgency: .done, worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice, passive]) == .snapshotOK(accepted: 2))
+        let store = rig.externalStore
+        let visible = PinnedSignals.make(ui, store: rig.store, snapshot: store.activeSnapshot())
+        #expect(visible.count == 2)
+        #expect(visible.indicatorCount == 1)
+        #expect(Metrics.bodySize(.collapsed, ui, [], [], signals: visible).width > ui.notch.width)
+        #expect(!StatusItemContent.make([], now: rig.currentDate, signalCount: visible.indicatorCount).isIdle)
+
+        #expect(rig.putSnapshot([passive]) == .snapshotOK(accepted: 1))
+        let quiet = PinnedSignals.make(ui, store: rig.store, snapshot: store.activeSnapshot())
+        #expect(quiet.count == 1)
+        #expect(quiet.indicatorCount == 0)
+        #expect(Metrics.bodySize(.collapsed, ui, [], [], signals: quiet).width == ui.notch.width)
+        #expect(StatusItemContent.make([], now: rig.currentDate, signalCount: quiet.indicatorCount).isIdle)
+    }
+
+    @Test func mixedNotchReservesRoomForBothCountsAndTheStatusNotice() {
+        let sessions = (1...12).map { i in
+            var session = AgentSession(id: "live-\(i)", at: t0)
+            session.phase = .working
+            return session
+        }
+        let bell = IslandBellSummary(sessions, localWaiting: [], now: t0)
+        let mixed = bell.wingWidth(notice: true, signalCount: 12)
+        let withoutStatus = bell.wingWidth(notice: false, signalCount: 12)
+        let singleSignal = bell.wingWidth(notice: true, signalCount: 1)
+        #expect(mixed > 70)
+        #expect(mixed > withoutStatus)
+        #expect(mixed > singleSignal)
+        let waiting = IslandBellSummary(sessions, localWaiting: ["live-1"], now: t0)
+        #expect(waiting.waitingCount == 1 && waiting.status == nil)
+        #expect(waiting.wingWidth(notice: true, signalCount: 12) > waiting.wingWidth(notice: true))
+    }
+
+    @Test func aWaitingRequestSuppressesTheSignalProjectionBeforeACardIsOpen() {
+        let rig = ExternalControllerRig()
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        let ui = rig.controller.ui
+        #expect(ui.approval.open == nil)
+        let snapshot = rig.externalStore.activeSnapshot()
+        #expect(PinnedSignals.make(ui, store: rig.store, snapshot: snapshot).indicatorCount == 1)
+        ui.approval.waiting = ["session"]
+        let blocked = PinnedSignals.make(ui, store: rig.store, snapshot: snapshot)
+        #expect(blocked.targets.isEmpty && blocked.indicatorCount == 0)
+    }
+
+    @Test func supersededSignalCannotOpenOrDismissItsReplacement() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let original = makeExternalNotice(id: "same-pr", eventID: "first", worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([original]) == .snapshotOK(accepted: 1))
+        let oldOpen = rig.renderedTarget(.open(source: "doorman", id: original.id))
+        let oldDismiss = rig.renderedTarget(.dismiss(source: "doorman", id: original.id))
+        let replacement = makeExternalNotice(id: original.id, eventID: "second", worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([replacement]) == .snapshotOK(accepted: 1))
+        let newOpen = rig.renderedTarget(.open(source: "doorman", id: replacement.id))
+        #expect(!oldOpen.isSameRow(as: newOpen))
+
+        controller.ui.hovered = oldOpen
+        controller.ui.keyHighlighted = true
+        controller.handle(.remove)
+        controller.handle(.activate)
+        controller.perform(oldOpen)
+        controller.perform(oldDismiss)
+        #expect(rig.openedPRs.isEmpty)
+        #expect(rig.externalStore.activeNoticesSnapshot().map(\.eventID) == [replacement.eventID])
+        controller.perform(newOpen)
+        #expect(rig.openedPRs.count == 1)
+    }
+
+    @Test func expiredAwaySignalIsInvisibleAndCannotOpenBeforeHousekeeping() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let presence = SettablePresence()
+        controller.returnBriefPresence = presence
+        controller.sampleReturnPresence()
+        let expires = rig.currentUnix + 90
+        let notice = makeExternalNotice(worktree: "", expiresAtUnix: expires, reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        let open = rig.renderedTarget(.open(source: "doorman", id: notice.id))
+        presence.away = false
+        controller.sampleReturnPresence()
+        #expect(controller.keyRows().filter(\.isSignalTarget) == [.dismissReturnBrief, open])
+
+        rig.currentUnix = expires
+        #expect(rig.externalStore.metrics.activeCount == 1)
+        #expect(controller.keyRows().filter(\.isSignalTarget).isEmpty)
+        controller.perform(open)
+        #expect(rig.openedPRs.isEmpty)
+        #expect(rig.externalStore.metrics.activeCount == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func pausedBriefJumpInvalidatesOnApprovalOrSessionReuse(approvalArrives: Bool) throws {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let id = "brief-session"
+        rig.store.clock = { t0 }
+        rig.addDirectClaudeSession(id)
+        let presence = SettablePresence()
+        controller.returnBriefPresence = presence
+        controller.sampleReturnPresence()
+        rig.store.ingest(makeDirectHookEnvelope(eventName: "Stop", sessionID: id, pid: 7100,
+                                                startedExact: .init(tvSec: 1_700_000_100, tvUsec: 777), ts: 5))
+        presence.away = false
+        controller.sampleReturnPresence()
+
+        let context = try #require(rig.store.sessionContext(for: id))
+        let target = IslandTarget.returnBriefSession(id: id, context: context)
+        try #require(controller.keyRows().contains(target))
+        var proof: (() -> Bool)?
+        var done: ((StrictJumpResult) -> Void)?
+        controller.runExternalStrictJump = { _, valid, _, completion in
+            proof = valid
+            done = completion
+        }
+        controller.perform(target)
+        #expect(proof?() == true)
+        if approvalArrives {
+            rig.approvalBlocking = { _ in true }
+        } else {
+            rig.store.dismiss(id)
+            rig.addDirectClaudeSession(id, pid: 7101, ts: 10)
+            #expect(rig.store.sessionContext(for: id) != context)
+        }
+        #expect(proof?() == false)
+        done?(.unavailable(.tabUnavailable))
+        #expect(controller.ui.jumpRecovery == nil)
+        #expect(rig.handBacks.isEmpty)
+    }
+}
+
+@MainActor
 @Suite struct ExternalNoticeControllerTests {
+    @Test func transientApprovalCancelsAPendingExternalJumpEvenAfterTheCardCloses() throws {
+        let rig = ExternalControllerRig()
+        rig.addDirectClaudeSession("jump-session")
+        let controller = rig.controller
+        let notice = makeExternalNotice()
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+
+        var proof: (() -> Bool)?
+        var completion: ((StrictJumpResult) -> Void)?
+        controller.runExternalStrictJump = { _, valid, _, done in
+            proof = valid
+            completion = done
+        }
+        controller.perform(rig.renderedTarget(.open(source: "doorman", id: notice.id)))
+        try #require(proof?() == true)
+        let request = LocalRequest(
+            id: "transient", agent: "claude", sessionID: "other", agentID: nil, tool: "Bash", cwd: "/tmp",
+            detail: ApprovalDetail.render(tool: "Bash", input: ["command": "pwd"], cwd: "/tmp",
+                                          oversize: false, home: "/tmp"),
+            offeredAt: 0
+        )
+        controller.approvals.requests = { [request] }
+        controller.approvalsChanged()
+        controller.approvals.requests = { [] }
+        controller.approvalsChanged()
+        #expect(controller.ui.approval.open == nil)
+        #expect(proof?() == false)
+        completion?(.unavailable(.tabUnavailable))
+        #expect(rig.openedPRs.isEmpty)
+        #expect(rig.handBacks.isEmpty)
+    }
+
     @Test func pausedLookupInvalidatedByArrivingApprovalProducesZeroHandBackZeroTerminalAndZeroBrowserOpen() {
         for lookupWouldHaveSucceeded in [true, false] {
             let rig = ExternalControllerRig()
@@ -1633,6 +1911,35 @@ private final class ExternalControllerRig {
         #expect(rig.controller.ui.mode == .collapsed)
     }
 
+    @Test func aWaitingRequestPreemptsExternalPeeksAndKeepsItsSessionPeek() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        controller.externalPeekViewReady = true
+        controller.set(.collapsed)
+        _ = rig.putSnapshot([makeExternalNotice(worktree: "")])
+        #expect(controller.ui.peekSubject?.externalKey != nil)
+
+        let request = LocalRequest(
+            id: "waiting", agent: "claude", sessionID: "waiting-session", agentID: nil, tool: "Bash", cwd: "/tmp",
+            detail: ApprovalDetail.render(tool: "Bash", input: ["command": "pwd"], cwd: "/tmp",
+                                          oversize: false, home: "/tmp"),
+            offeredAt: 0
+        )
+        controller.approvals.requests = { [request] }
+        controller.approvalsChanged()
+        #expect(controller.ui.mode == .collapsed)
+
+        rig.store.ingest(agentEnvelope("SessionStart", session: request.sessionID, ts: 1))
+        rig.store.ingest(agentEnvelope("PreToolUse", session: request.sessionID, ts: 2, extra: askQuestion))
+        #expect(controller.ui.mode == .peek)
+        #expect(controller.ui.peekSubject == .session(request.sessionID))
+        _ = rig.putSnapshot([makeExternalNotice(eventID: "replacement", kind: .ciFailed, urgency: .error, worktree: "")])
+        #expect(controller.ui.peekSubject == .session(request.sessionID))
+        controller.perform(.jump(request.sessionID))
+        #expect(controller.ui.mode == .expanded)
+        #expect(rig.handBacks.isEmpty)
+    }
+
     @Test func externalStoreOmissionExpiryAndDeactivationReconcileActivePeekPromoteAlertsAndPruneUIState() async throws {
         // 1. Snapshot omission promotes a queued fresh alert and prunes expanded detail + hover.
         do {
@@ -1979,11 +2286,13 @@ private final class ExternalControllerRig {
         let ext1 = makeExternalNotice(id: "ext-1", eventID: "ev-1", worktree: "", url: "https://github.com/acme/widgets/pull/1")
         let ext2 = makeExternalNotice(id: "ext-2", eventID: "ev-2", worktree: "", url: "https://github.com/acme/widgets/pull/2")
         _ = rig.putSnapshot([ext1, ext2])
+        let extOne = rig.renderedTarget(.open(source: "doorman", id: "ext-1"))
+        let extTwo = rig.renderedTarget(.open(source: "doorman", id: "ext-2"))
 
         let rows = rig.controller.keyRows()
         #expect(rows.prefix(4) == [
-            .externalNotice(.open(source: "doorman", id: "ext-1")),
-            .externalNotice(.open(source: "doorman", id: "ext-2")),
+            extOne,
+            extTwo,
             .jump("live-1"),
             .jump("live-2"),
         ])
@@ -2002,12 +2311,12 @@ private final class ExternalControllerRig {
         // when `.externalSignals` viewport clips it.
         rig.controller.ui.scrollRegions[.externalSignals] = CGRect(x: 0, y: 40, width: 560, height: 80)
         rig.controller.ui.targets = []
-        rig.controller.ui.hovered = .externalNotice(.open(source: "doorman", id: "ext-1"))
+        rig.controller.ui.hovered = extOne
         rig.controller.handle(.remove)
         #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == ["ext-1", "ext-2"])
 
         rig.controller.ui.targets = [
-            TargetFrame(target: .externalNotice(.open(source: "doorman", id: "ext-1")),
+            TargetFrame(target: extOne,
                         rect: CGRect(x: 10, y: 50, width: 500, height: 36),
                         scrollRegion: nil),
         ]
@@ -2015,27 +2324,27 @@ private final class ExternalControllerRig {
         #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == ["ext-1", "ext-2"])
 
         rig.controller.ui.targets = [
-            TargetFrame(target: .externalNotice(.open(source: "doorman", id: "ext-1")),
+            TargetFrame(target: extOne,
                         rect: CGRect(x: 10, y: 200, width: 500, height: 36),
                         scrollRegion: .externalSignals),
         ]
-        rig.controller.ui.hovered = .externalNotice(.open(source: "doorman", id: "ext-1"))
+        rig.controller.ui.hovered = extOne
         rig.controller.handle(.remove)
         #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == ["ext-1", "ext-2"])
 
         // Visible external notice deleted by `Delete` key: removed from store, suppressed on re-snapshot,
         // and keyboard highlight advances to `ext-2`.
         rig.controller.ui.targets = [
-            TargetFrame(target: .externalNotice(.open(source: "doorman", id: "ext-1")),
+            TargetFrame(target: extOne,
                         rect: CGRect(x: 10, y: 50, width: 500, height: 36),
                         scrollRegion: .externalSignals),
-            TargetFrame(target: .externalNotice(.open(source: "doorman", id: "ext-2")),
+            TargetFrame(target: extTwo,
                         rect: CGRect(x: 10, y: 88, width: 500, height: 36),
                         scrollRegion: .externalSignals),
         ]
         rig.controller.handle(.remove)
         #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == ["ext-2"])
-        #expect(rig.controller.ui.hovered == .externalNotice(.open(source: "doorman", id: "ext-2")))
+        #expect(rig.controller.ui.hovered == extTwo)
 
         // Re-sending the dismissed `(ext-1, ev-1)` in a later snapshot keeps it suppressed!
         _ = rig.putSnapshot([ext1, ext2])

@@ -97,16 +97,18 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
          // The Sounds sections scroll under the two master rows.
-         .editSlot, .playSlot:
+         .editSlot, .playSlot,
+         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
+         .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut:
         true
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
         action.inList || action == .retry
+    case .phone(let action): action.inList
     case .open, .back, .toggleEnabled, .resetSlot, .tab, .librarySongs, .clipControl,
          .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-         .phone, .smart,
-         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
-         .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+         .smart,
+         .setWaitingShortcut, .openRepository, .quit,
          .updatePrimary, .toggleUpdateChecks, .openReleases:
         false
     }
@@ -260,6 +262,16 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     }
 
     // MARK: Click targets
+
+    @Test func generalControlsUseTheScrollingViewport() {
+        let rows: [SettingsAction] = [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+                                     .toggleExternalSignals, .toggleClaudeUsage, .toggleClaudeCost,
+                                     .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut]
+        for row in rows {
+            #expect(drawnAsListRow(row))
+            #expect(IslandTarget.settings(row).fallbackScrollRegion == .subMode)
+        }
+    }
 
     @Test func listRowsAreInListAndEveryOtherControlIsNot() {
         let samples: [SettingsAction] = [

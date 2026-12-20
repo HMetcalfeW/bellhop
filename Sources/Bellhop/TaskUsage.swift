@@ -1,4 +1,5 @@
 import BellhopSupport
+import CoreFoundation
 import Foundation
 import Observation
 
@@ -93,6 +94,10 @@ final class TaskUsage {
     private(set) var agyStatus: ClaudeStatus?
     /// Whether the island shows Codex's line. A display preference; Settings → General owns it.
     var showCodex: Bool
+    private(set) var showClaudeCost: Bool
+    private var claudeCosts: [String: ClaudeCostReading] = [:]
+    @ObservationIgnored private var claudeCostEnabledAt: Date
+    private static let claudeCostCapacity = 128
     private var claudeFailure: Date?
     @ObservationIgnored private var lastClaudeStop: Date?
     /// Called with every status the hook reports from a read (not from an install or removal, which
@@ -120,7 +125,10 @@ final class TaskUsage {
         self.showCodex = showCodex
         self.clock = clock
         self.codexRoot = codexRoot
-        usageDirectory = support.appendingPathComponent("usage", isDirectory: true)
+        let directory = support.appendingPathComponent("usage", isDirectory: true)
+        usageDirectory = directory
+        showClaudeCost = ClaudeCostConsent.isEnabled(in: directory)
+        claudeCostEnabledAt = clock()
         self.hook = hook
         self.claudeStatus = claudeStatus
         self.agyStatus = agyStatus
@@ -128,7 +136,30 @@ final class TaskUsage {
 
     var changingClaude: Bool { statusLines[.claude]?.changing ?? false }
 
+    @discardableResult
+    func setShowClaudeCost(_ on: Bool) -> Bool {
+        if on, showClaudeCost, ClaudeCostConsent.isEnabled(in: usageDirectory) { return true }
+        guard ClaudeCostConsent.setEnabled(on, in: usageDirectory) else {
+            recheckClaudeCostConsent()
+            return false
+        }
+        claudeCosts.removeAll()
+        claudeCostEnabledAt = clock()
+        showClaudeCost = on && ClaudeCostConsent.isEnabled(in: usageDirectory)
+        return showClaudeCost == on
+    }
+
+    func estimatedCostLabel(for session: AgentSession) -> String? {
+        guard session.agent == "claude", showClaudeCost,
+              let reading = claudeCosts[session.id],
+              reading.seenAt >= max(session.startedAt, session.lastSessionStartAt) else { return nil }
+        if reading.usd > 0 && reading.usd < 0.01 { return "Est. <$0.01" }
+        let format = reading.usd >= 1_000_000 ? "Est. $%.2E" : "Est. $%.2f"
+        return String(format: format, locale: Locale(identifier: "en_US_POSIX"), reading.usd)
+    }
+
     func refresh() {
+        recheckClaudeCostConsent()
         refreshClaudeReading()
         refreshClaudeStatus()
         refreshAgyReading()
@@ -196,6 +227,10 @@ final class TaskUsage {
     /// holds: `completion` gets that state and whether the command did what was asked. A user's own
     /// status line is never replaced (the installer reports `.custom`), so there is nothing to restore.
     func setClaudeStatusLine(install: Bool, completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
+        if !install, !setShowClaudeCost(false) {
+            completion(claudeStatus ?? .unavailable, false)
+            return
+        }
         setStatusLine(of: .claude, install: install, completion: completion)
     }
 
@@ -219,12 +254,21 @@ final class TaskUsage {
         let agent = envelope["agent"] as? String
         if envelope["kind"] as? String == "usage", let source = agent.flatMap(UsageSource.init(rawValue:)),
            statusLines[source] != nil {
+            if source == .claude, envelope["total_cost_usd"] != nil || envelope["session_id"] != nil {
+                receiveClaudeCost(envelope)
+                guard let update = envelope["refresh_quota"] as? NSNumber,
+                      CFGetTypeID(update) == CFBooleanGetTypeID(), update.boolValue else { return }
+            }
             refreshReading(of: source)
             return
         }
         guard let event = envelope["event"] as? [String: Any], let name = event["hook_event_name"] as? String else { return }
         let date = (envelope["ts"] as? TimeInterval).map(Date.init(timeIntervalSince1970:)) ?? Date()
         if agent == "claude" {
+            if name == "SessionEnd", let id = event["session_id"] as? String,
+               let cost = claudeCosts[id], cost.seenAt <= date {
+                claudeCosts[id] = nil
+            }
             receiveClaude(name: name, error: event["error"] as? String, at: date)
         } else if agent == "codex", name == "Stop", let path = event["transcript_path"] as? String {
             let root = codexRoot
@@ -233,6 +277,24 @@ final class TaskUsage {
                 DispatchQueue.main.async { [weak self] in self?.record(reading, for: .codex) }
             }
         }
+    }
+
+    private func receiveClaudeCost(_ envelope: [String: Any]) {
+        recheckClaudeCostConsent()
+        guard showClaudeCost, let reading = ClaudeCostReading(usage: envelope),
+              reading.seenAt >= claudeCostEnabledAt, reading.seenAt <= clock(),
+              reading.seenAt >= (claudeCosts[reading.sessionID]?.seenAt ?? .distantPast) else { return }
+        claudeCosts[reading.sessionID] = reading
+        if claudeCosts.count > Self.claudeCostCapacity,
+           let oldest = claudeCosts.min(by: { ($0.value.seenAt, $0.key) < ($1.value.seenAt, $1.key) })?.key {
+            claudeCosts[oldest] = nil
+        }
+    }
+
+    private func recheckClaudeCostConsent() {
+        guard showClaudeCost, !ClaudeCostConsent.isEnabled(in: usageDirectory) else { return }
+        showClaudeCost = false
+        claudeCosts.removeAll()
     }
 
     func receiveClaude(name: String, error: String?, at date: Date) {

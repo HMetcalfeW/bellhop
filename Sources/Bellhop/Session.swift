@@ -250,6 +250,16 @@ struct AgentSession: Identifiable, Equatable {
     private var codexSubagentRequest: CodexSubagents.Request?
     /// Every open worker request, not only the newest one, so a question under a newer approval still counts.
     private var codexSubagentRequests: [CodexSubagents.Request] = []
+    struct BriefRequest: Equatable {
+        let id: UUID
+        let at: Date
+    }
+
+    var briefRequests: [BriefRequest] {
+        let local = possiblyStaleDetachedApproval ? [] : pendingAttention
+        return local.map { BriefRequest(id: $0.briefIdentity, at: $0.at) } +
+            codexSubagentRequests.filter { !$0.possiblyStale }.map { BriefRequest(id: $0.briefIdentity, at: $0.time) }
+    }
     private var codexWaitingSubagentIDs: Set<String> = []
     private(set) var possiblyStaleWorkerIDs: Set<String> = []
     var possiblyStaleDetachedApproval = false
@@ -678,7 +688,9 @@ extension AgentSession {
     /// A detached Codex worker's request on its own row. It keeps the request's real time, so the open
     /// question count and the finder see it, unlike the `attention` setter's undated request.
     mutating func showDetachedWorkerRequest(_ request: CodexSubagents.Request?) {
-        pendingAttention = request.map { [PendingAttention(agentID: nil, attention: $0.attention, at: $0.time)] } ?? []
+        pendingAttention = request.map {
+            [PendingAttention(agentID: nil, attention: $0.attention, at: $0.time, briefIdentity: $0.briefIdentity)]
+        } ?? []
     }
 
     mutating func replaceCodexSubagents(_ children: [Subagent], requests: [CodexSubagents.Request], at ts: Date) {
@@ -1019,9 +1031,10 @@ extension AgentSession {
         return before != pendingAttention
     }
 
-    var latestWorkerAttention: (attention: Attention, time: Date, key: WorkerApprovalKey?)? {
+    var latestWorkerAttention: (attention: Attention, time: Date, key: WorkerApprovalKey?, briefIdentity: UUID)? {
         pendingAttention.last.map { request in
-            (request.attention, request.at, request.tool.map { WorkerApprovalKey(time: request.at, tool: $0) })
+            (request.attention, request.at, request.tool.map { WorkerApprovalKey(time: request.at, tool: $0) },
+             request.briefIdentity)
         }
     }
 
@@ -1067,13 +1080,17 @@ extension AgentSession {
     }
 
     private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any], at ts: Date) {
+        let existing = pendingAttention.last {
+            $0.agentID == agentID && $0.tool == nil && $0.attention.kind == a.kind && $0.at == ts
+        }
         pendingAttention.removeAll { $0.agentID == agentID && $0.tool == nil && $0.attention.kind == a.kind }
         if let agentID {
             subagentTool(agentID, event, "", [:], at: ts)
         } else {
             basePhase = .working
         }
-        toolRequests.addRequest(PendingAttention(agentID: agentID, attention: a, at: ts))
+        toolRequests.addRequest(PendingAttention(agentID: agentID, attention: a, at: ts,
+                                                briefIdentity: existing?.briefIdentity))
     }
 
     /// The thread a Codex event came from: its transcript path. Nil for Claude (its parallel tool calls

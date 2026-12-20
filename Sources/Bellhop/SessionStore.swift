@@ -55,6 +55,29 @@ final class SessionStore {
     /// Called at the end of a live event (never during replay) with the session as it now stands and the
     /// hook event's name. Smart text is the only user.
     @ObservationIgnored var onLiveEvent: ((AgentSession, _ hookEvent: String) -> Void)?
+    private(set) var briefActivity: [String: BriefActivity] = [:]
+    @ObservationIgnored private(set) var briefReceiptOrder: UInt64 = 0
+
+    struct BriefReceipt {
+        let order: UInt64
+        let at: Date
+    }
+
+    struct BriefActivity: Equatable {
+        struct Event: Equatable {
+            let receiptOrder: UInt64
+            let at: Date
+        }
+
+        struct Outcome: Equatable {
+            let event: Event
+            let failed: Bool
+            var awaitingClassification: Bool
+        }
+
+        var requests: [UUID: Event] = [:]
+        var outcome: Outcome?
+    }
     /// Called when a live (not replayed) event stores a session the store did not have. The first-run
     /// guide uses it to know a first session arrived.
     @ObservationIgnored var onAdd: ((AgentSession) -> Void)?
@@ -263,8 +286,17 @@ final class SessionStore {
     }
 
     private enum EnvelopeSource {
-        case live, replay, spool
-        var isReplay: Bool { self != .live }
+        case live(BriefReceipt?), replay, spool
+
+        var isReplay: Bool {
+            if case .live = self { return false }
+            return true
+        }
+
+        var briefReceipt: BriefReceipt? {
+            if case .live(let receipt) = self { return receipt }
+            return nil
+        }
     }
 
     private struct CodexRolloutBatch {
@@ -306,10 +338,19 @@ final class SessionStore {
             let time: Date
             let snapshot: CodexWorkerRun.Snapshot?
             let replay: Bool
+            let receipt: BriefReceipt?
+
+            func openedRequest(_ current: CodexSubagents.Request?, replacing previous: CodexSubagents.Request?)
+                -> (id: UUID, event: BriefActivity.Event)? {
+                guard let receipt, let current, current.time == time, current.briefIdentity != previous?.briefIdentity,
+                      time.timeIntervalSince1970.isFinite else { return nil }
+                return (current.briefIdentity, BriefActivity.Event(receiptOrder: receipt.order, at: time))
+            }
         }
 
         let context: UUID
         var activities: [Activity] = []
+        var briefRequests: [UUID: BriefActivity.Event] = [:]
         var truncated = false
         var earliestActivity = Date.distantFuture
         var latestActivity = Date.distantPast
@@ -338,8 +379,17 @@ final class SessionStore {
                 truncated = true
             }
             activities.append(activity)
-            return worker.record(activity.name, id: id, sessionID: id, event: activity.fields, meta: nil,
-                                 at: activity.time, snapshot: activity.snapshot, after: cutoff)
+            let previous = worker.request(for: id)
+            let accepted = worker.record(activity.name, id: id, sessionID: id, event: activity.fields, meta: nil,
+                                         at: activity.time, snapshot: activity.snapshot, after: cutoff)
+            if accepted, let request = activity.openedRequest(worker.request(for: id), replacing: previous) {
+                briefRequests[request.id] = request.event
+                if briefRequests.count > CodexRolloutBatch.eventLimit,
+                   let oldest = briefRequests.min(by: { $0.value.receiptOrder < $1.value.receiptOrder })?.key {
+                    briefRequests[oldest] = nil
+                }
+            }
+            return accepted
         }
     }
 
@@ -356,7 +406,14 @@ final class SessionStore {
     }
 
     func ingest(_ envelope: [String: Any], replay: Bool = false) {
-        ingest(envelope, source: replay ? .replay : .live)
+        if replay {
+            ingest(envelope, source: .replay)
+        } else if envelope["synthetic"] as? Bool == true || envelope["event"] == nil {
+            ingest(envelope, source: .live(nil))
+        } else {
+            briefReceiptOrder &+= 1
+            ingest(envelope, source: .live(BriefReceipt(order: briefReceiptOrder, at: clock())))
+        }
     }
 
     private func ingest(_ envelope: [String: Any], source: EnvelopeSource) {
@@ -445,6 +502,9 @@ final class SessionStore {
             if let inferred, inferred.id == id, let provisional {
                 promoteCodexWorker(id, sessionID: id, inferred: inferred, provisional: provisional)
             } else {
+                if observed.isMainThread, briefActivity[id]?.outcome?.awaitingClassification == true {
+                    briefActivity[id]?.outcome?.awaitingClassification = false
+                }
                 announceProvisionalCodexSession(id)
             }
             replayDeferredCodexEvents(batch, id: id, observed: observed, inferred: inferred)
@@ -596,7 +656,7 @@ final class SessionStore {
             applyEnvelope(event.envelope, source: event.source, rolloutUnclassified: rolloutUnclassified)
             return
         }
-        let time = Self.envelopeTime(event.envelope)
+        let time = Self.envelopeTime(event.envelope, fallback: event.source.briefReceipt?.at ?? Date())
         let fields = event.envelope["event"] as? [String: Any] ?? [:]
         let name = fields["hook_event_name"] as? String ?? ""
         let isNew = sessions[id] == nil
@@ -623,7 +683,7 @@ final class SessionStore {
         }
         let snapshot = replay ? CodexWorkerRun.snapshot(in: event.envelope) : nil
         let activity = ProvisionalCodexWorker.Activity(name: name, fields: fields, time: time, snapshot: snapshot,
-                                                       replay: replay)
+                                                       replay: replay, receipt: event.source.briefReceipt)
         provisional.record(activity, id: id)
         codexProvisionalWorkers[id] = provisional
         if let fallbackToken, !wasAwaiting, provisional.awaitingAnnouncement {
@@ -671,12 +731,18 @@ final class SessionStore {
         }
         let replayRoot = inferred?.rootID ?? root
         let replayEnd = liveEndsDuringSpoolRecovery["codex"]?[replayRoot] ?? .distantPast
+        var requestEvents = provisional.briefRequests
         // Build worker state from the bounded history against its real root's cutoff. Only the initial
         // fallback delivered hook receipts and transition notifications.
         for activity in provisional.activities where activity.time > boundary {
             if activity.replay && (dismissed.contains(replayRoot) || activity.time <= replayEnd) { continue }
-            _ = codexSubagents.record(activity.name, id: id, sessionID: sessionHint ?? id, event: activity.fields,
-                                      meta: inferred, at: activity.time, snapshot: activity.snapshot, after: boundary)
+            let previous = codexSubagents.request(for: id)
+            let accepted = codexSubagents.record(activity.name, id: id, sessionID: sessionHint ?? id,
+                                                 event: activity.fields, meta: inferred, at: activity.time,
+                                                 snapshot: activity.snapshot, after: boundary)
+            if accepted, let request = activity.openedRequest(codexSubagents.request(for: id), replacing: previous) {
+                requestEvents[request.id] = request.event
+            }
         }
         if provisional.truncated, !dismissed.contains(replayRoot) {
             let cutoff = max(boundary, replayEnd)
@@ -692,12 +758,17 @@ final class SessionStore {
         codexWorkerCutoffs[id] = nil
         updateCodexSubagents(&host, among: roots, at: provisional.latestActivity)
         sessions[root] = host
+        if let request = codexSubagents.request(for: id),
+           host.briefRequests.contains(where: { $0.id == request.briefIdentity }),
+           let event = requestEvents[request.briefIdentity] {
+            briefActivity[root, default: BriefActivity()].requests[request.briefIdentity] = event
+        }
         codexProvisionalWorkers[id] = nil
         if visible { removeSession(id, deleteSpool: false) }
     }
 
-    private static func envelopeTime(_ envelope: [String: Any]) -> Date {
-        (envelope["ts"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } ?? Date()
+    private static func envelopeTime(_ envelope: [String: Any], fallback: @autoclosure () -> Date = Date()) -> Date {
+        (envelope["ts"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } ?? fallback()
     }
 
     private func applyEnvelope(_ envelope: [String: Any], source: EnvelopeSource,
@@ -715,7 +786,8 @@ final class SessionStore {
               let name = ev["hook_event_name"] as? String, !name.isEmpty
         else { return }
         let replay = source.isReplay
-        let ts = time ?? Self.envelopeTime(envelope)
+        let receipt = source.briefReceipt
+        let ts = time ?? Self.envelopeTime(envelope, fallback: receipt?.at ?? Date())
         let workerRun = replay ? CodexWorkerRun.snapshot(in: envelope) : nil
         let provider = envelope["agent"] as? String ?? "claude"
         let mainThreadPath = mainThread ? CodexRollout.transcriptPath(in: ev) : nil
@@ -729,16 +801,19 @@ final class SessionStore {
         }
         if provider == "codex" {
             if let accepted = ingestCodexSubagent(name, id: id, ev, at: ts, replay: replay,
-                                                  inferred: inferred, snapshot: workerRun, envelope: envelope) {
+                                                  inferred: inferred, snapshot: workerRun, envelope: envelope,
+                                                  receipt: receipt) {
                 if !replay, accepted { recordHookReceipt(envelope, fromWorker: true) }
                 return
             }
             if !rolloutUnclassified, var session = sessions[id],
                let accepted = session.applyLegacyCodexWorker(name, ev, at: ts) {
                 guard ts > (codexWorkerCutoffs[id] ?? .distantPast) else { return }
-                let old = sessions[id]?.phase ?? .idle
+                let previous = sessions[id]
+                let old = previous?.phase ?? .idle
                 sessions[id] = session
                 if !replay, accepted {
+                    recordBriefActivity(for: session, replacing: previous, at: ts, receipt: receipt)
                     recordHookReceipt(envelope, fromWorker: true)
                     if old != session.phase, !restored.contains(id) { onTransition?(session, old) }
                 }
@@ -752,7 +827,7 @@ final class SessionStore {
         // The event socket may replay the spool while the store is running. A root envelope
         // already overtaken by the row can still carry a cutoff from a missed prompt. Workers
         // were handled above because their clocks are independent of the root's.
-        if source == .spool, envelope["ts"] is NSNumber, let session = sessions[id], ts <= session.updatedAt {
+        if case .spool = source, envelope["ts"] is NSNumber, let session = sessions[id], ts <= session.updatedAt {
             if advanceCodexCutoffs(envelope, id: id) { syncCodexSubagents(at: session.updatedAt) }
             return
         }
@@ -823,6 +898,9 @@ final class SessionStore {
                 syncCodexSubagents(at: s.updatedAt)
                 s = sessions[id] ?? s
             }
+            if applied == .applied {
+                recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
+            }
             if !replay, applied != .ignored, !recoveredAttention, !restored.contains(id), old != s.phase {
                 onTransition?(s, old)
             }
@@ -854,6 +932,7 @@ final class SessionStore {
             replacesClaudeProcess(previous, with: s, event: name, previousStart: oldProcessStart)
         if previous?.agent != s.agent || sessionContexts[id] == nil || processReplaced {
             s.markedForFollowUp = false
+            if briefActivity[id] != nil { briefActivity[id] = nil }
             sessionContexts[id] = UUID()
             titleApplied[id] = nil
             modelRevision[id] = nil
@@ -881,6 +960,21 @@ final class SessionStore {
         let addedCodexRoot = s.agent == "codex" && sessions[id]?.agent != "codex"
         sessions[id] = s
         if addedCodexRoot { syncCodexSubagents(at: ts) }
+        let outcome: Bool? = switch (name, s.basePhase) {
+        case ("Stop", .yourTurn): false
+        case ("StopFailure", .error): true
+        default: nil
+        }
+        let isNewMainEvent = AgentSession.agentID(ev) == nil &&
+            s.updatedAt == ts && previous != s
+        let supersededOutcome = s.basePhase == .working || name == "SessionStart" || name == "Interrupt" ||
+            (name == "PostToolUseFailure" && ev["is_interrupt"] as? Bool == true)
+        if isNewMainEvent, supersededOutcome,
+           briefActivity[id]?.outcome != nil {
+            briefActivity[id]?.outcome = nil
+        }
+        recordBriefActivity(for: sessions[id] ?? s, replacing: previous, at: ts, receipt: receipt,
+                            failed: isNewMainEvent ? outcome : nil, awaitingClassification: provisionalRoot)
         if replay {
             restored.insert(id)
         } else {
@@ -894,6 +988,30 @@ final class SessionStore {
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
         if !replay { onLiveEvent?(s, name) }
+    }
+
+    private func recordBriefActivity(for session: AgentSession, replacing previous: AgentSession?,
+                                     at time: Date, receipt: BriefReceipt?, failed: Bool? = nil,
+                                     awaitingClassification: Bool = false) {
+        guard let receipt, time.timeIntervalSince1970.isFinite else { return }
+        let old = briefActivity[session.id]
+        var activity = old ?? BriefActivity()
+        let current = session.briefRequests
+        if !activity.requests.isEmpty {
+            let live = Set(current.map(\.id))
+            activity.requests = activity.requests.filter { live.contains($0.key) }
+        }
+        let opened = current.filter { $0.at == time && activity.requests[$0.id] == nil }
+        let event = BriefActivity.Event(receiptOrder: receipt.order, at: time)
+        if !opened.isEmpty {
+            let prior = Set(previous?.briefRequests.map(\.id) ?? [])
+            for request in opened where !prior.contains(request.id) { activity.requests[request.id] = event }
+        }
+        if let failed {
+            activity.outcome = .init(event: event, failed: failed, awaitingClassification: awaitingClassification)
+        }
+        let updated = activity.requests.isEmpty && activity.outcome == nil ? nil : activity
+        if old != updated { briefActivity[session.id] = updated }
     }
 
     private func replacesClaudeProcess(_ previous: AgentSession?, with session: AgentSession,
@@ -1049,7 +1167,8 @@ final class SessionStore {
 
     private func ingestCodexSubagent(_ name: String, id: String, _ ev: [String: Any],
                                      at time: Date, replay: Bool, inferred meta: CodexRollout.SubagentMeta?,
-                                     snapshot: CodexWorkerRun.Snapshot?, envelope: [String: Any]) -> Bool? {
+                                     snapshot: CodexWorkerRun.Snapshot?, envelope: [String: Any],
+                                     receipt: BriefReceipt?) -> Bool? {
         let explicitID = AgentSession.agentID(ev)
         let path = CodexRollout.transcriptPath(in: ev)
         let seenChild = codexSubagents.knows(id) || codexProvisionalWorkers[id]?.detached == true
@@ -1089,9 +1208,14 @@ final class SessionStore {
             }
             candidate.ancestryCutoff = max(candidate.ancestryCutoff, boundary)
             let activity = ProvisionalCodexWorker.Activity(name: name, fields: ev, time: time, snapshot: snapshot,
-                                                           replay: replay)
-            return recordDetachedCodexWorker(candidate, activity: activity, id: childID, envelope: envelope,
-                                             after: boundary)
+                                                           replay: replay, receipt: receipt)
+            let previous = sessions[childID]
+            let accepted = recordDetachedCodexWorker(candidate, activity: activity, id: childID,
+                                                     envelope: envelope, after: boundary)
+            if accepted, let session = sessions[childID] {
+                recordBriefActivity(for: session, replacing: previous, at: time, receipt: receipt)
+            }
+            return accepted
         }
         if let provisional, meta?.id == childID || (explicitID == childID && childID != id) {
             promoteCodexWorker(childID, sessionID: id, inferred: meta, provisional: provisional)
@@ -1111,6 +1235,9 @@ final class SessionStore {
                                              meta: meta, at: time, snapshot: snapshot, after: boundary)
         let rootID = codexSubagents.root(for: childID, among: codexRoots)
         syncCodexSubagents(at: time, notifying: replay ? nil : rootID)
+        if accepted, let rootID, let session = sessions[rootID] {
+            recordBriefActivity(for: session, replacing: visibleHost, at: time, receipt: receipt)
+        }
         if let path, meta == nil {
             readCodexChildMetadata(childID, path: path, at: time, retry: name == "SubagentStart" && !replay)
         }
@@ -1173,12 +1300,15 @@ final class SessionStore {
         worker.detachedSession = row
         codexProvisionalWorkers[id] = worker
         // Without an identified host, the normal session row remains the way to reach an approval.
-        guard request != nil else {
+        guard let request else {
             if previous != nil { removeSession(id, deleteSpool: false, preserveDetachedWorker: true) }
             return
         }
         sessionContexts[id] = worker.context
         sessions[id] = row
+        if let event = worker.briefRequests[request.briefIdentity] {
+            briefActivity[id, default: BriefActivity()].requests[request.briefIdentity] = event
+        }
         if notify, previous?.phase != .attention { onTransition?(row, previous?.phase ?? .idle) }
     }
 
@@ -1311,7 +1441,8 @@ final class SessionStore {
             let previous = session
             updateCodexSubagents(&session, among: roots, at: time)
             // A delayed start can correct elapsed time without changing the child's identity.
-            guard session != previous || !session.subagents.elementsEqual(previous.subagents, by: {
+            guard session != previous || session.briefRequests != previous.briefRequests ||
+                !session.subagents.elementsEqual(previous.subagents, by: {
                 $0.startedAt == $1.startedAt
             }) else { continue }
             sessions[id] = session
@@ -2267,6 +2398,7 @@ final class SessionStore {
         let existed = sessions[id] != nil
         let agent = sessions[id]?.agent
         sessions[id] = nil
+        if briefActivity[id] != nil { briefActivity[id] = nil }
         if existed {
             lifecycleGeneration &+= 1
             routingRevision &+= 1
