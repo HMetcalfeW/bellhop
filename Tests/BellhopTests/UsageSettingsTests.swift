@@ -624,7 +624,11 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     @Test func idleUsageRefreshSwitchDisclosesProviderChecksAndCanBeRevoked() {
         let log = Log()
         let model = general(log, claude: .absent, codex: false)
-        #expect(SystemRows.idleUsageFootnote.contains("with its provider"))
+        let disclosure = SystemRows.idleUsageFootnote
+        for name in ["Claude", "Codex", "Antigravity"] { #expect(disclosure.contains(name)) }
+        #expect(disclosure.contains("may contact their providers"))
+        let width = (disclosure as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+        #expect(ceil(width) <= Metrics.expandedWidth - 2 * SettingsGrid.marginEdge)
         #expect(!model.systemState.refreshUsageWhileIdle)
         model.perform(.toggleRefreshUsageWhileIdle)
         #expect(model.systemState.refreshUsageWhileIdle)

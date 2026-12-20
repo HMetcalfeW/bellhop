@@ -8,8 +8,8 @@ enum CodexUsageCommand {
     private static let failure: Int32 = 4
 
     static func run(_ arguments: ArraySlice<String>) -> Int32 {
-        // Leave time to terminate the child and encode the reading within the app's six seconds.
-        let deadline = ContinuousClock.now + .seconds(5)
+        // Leave time for child shutdown and encoding before the app's reader timeout.
+        let deadline = ContinuousClock.now + .seconds(IdleUsageTiming.codexSeconds)
         let env = ProcessInfo.processInfo.environment
         guard arguments.isEmpty,
               let codex = CodexLocator.resolve(environment: env, home: Installer.home,
@@ -20,7 +20,7 @@ enum CodexUsageCommand {
               let rpc = try? CodexRPC(codex: codex.url, home: CodexInstaller.codexHome,
                                       overall: remaining / .seconds(1))
         else { return failure }
-        defer { rpc.close(grace: .milliseconds(250)) }
+        defer { rpc.close(grace: IdleUsageTiming.shutdownGrace) }
         rpc.rejectsUnparseableLines = true
         guard (try? rpc.handshake()) != nil,
               let result = try? rpc.call("account/rateLimits/read", anyParams: NSNull()),

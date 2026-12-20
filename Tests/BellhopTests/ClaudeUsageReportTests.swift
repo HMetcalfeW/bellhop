@@ -54,6 +54,28 @@ import Testing
     }
 
     @Test(arguments: [
+        "As of Aug 25, 10am", "(usage as of 10:05am)", "Showing last-known usage",
+        "Usage endpoint is rate-limited", "Usage endpoint returned HTTP 429", "Rate limit exceeded", "Showing cached quota data",
+        "Warning: usage is stale", "Showing previous values from the cache",
+    ])
+    func refusesAStaleUsageNoteAlongsideValidQuotaRows(note: String) throws {
+        let quotas = "Current session: 8% used\nCurrent week (all models): 85% used"
+        #expect(try read("\(note)\n\(quotas)") == nil)
+        #expect(try read("\(quotas)\n\(note)") == nil)
+    }
+
+    @Test func readsGenericUsageWithModelNamesAndActivitySummaries() throws {
+        let reading = try #require(try read("""
+            Current session: 8% used
+            Current week (Fable as of August): 5% used
+            Current week (Rate-Limited Test): 11% used
+            Current week (all models): 85% used
+            Cached input tokens: 42
+            """))
+        #expect(reading.windows.map(\.used) == [8, 85])
+    }
+
+    @Test(arguments: [
         "Current session: 101% used",
         "Current session: -1% used",
         "Current session: 8% used · resets Aug 25, 12pm (America/Los_Angeles)",

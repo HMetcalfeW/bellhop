@@ -109,8 +109,9 @@ enum IdleUsageReader {
                             completion: @escaping (String?) -> Void) {
         let handle = Run.Handle()
         guard request.prepare(handle) else { request.finish(nil); return }
+        let timeout = versionCheck ? 3 : IdleUsageTiming.readerSeconds
         Run.detached(executable, arguments, queue: worker, environment: config.environment(for: source),
-                     directory: directory, timeout: versionCheck ? 3 : 15, handle: handle, discardStderr: true,
+                     directory: directory, timeout: timeout, handle: handle, discardStderr: true,
                      outputLimit: versionCheck ? 256 : maxOutput, schedule: config.schedule) { code, output in
             completion(code == 0 ? output : nil)
         }

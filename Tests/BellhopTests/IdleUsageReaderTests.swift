@@ -254,9 +254,15 @@ import Testing
         defer { try? FileManager.default.removeItem(at: home) }
         let hook = try script("hook", in: home, "exec /bin/sleep 600")
         let schedule = Run.Schedule { seconds, deadline in
-            #expect(seconds == 15)
+            #expect(seconds == IdleUsageTiming.readerSeconds)
             deadline.perform()
         }
         #expect(await read(.codex, hook: hook, config: config(home, schedule: schedule)) == nil)
+    }
+
+    @Test func theCodexHookHasTimeToShutDownBeforeTheReaderDeadline() {
+        let codexDeadline = Duration.seconds(IdleUsageTiming.codexSeconds)
+        let readerDeadline = Duration.seconds(IdleUsageTiming.readerSeconds)
+        #expect(codexDeadline + IdleUsageTiming.shutdownGrace < readerDeadline)
     }
 }

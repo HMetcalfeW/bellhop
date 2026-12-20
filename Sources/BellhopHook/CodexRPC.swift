@@ -128,13 +128,13 @@ final class CodexRPC {
     private func readLine(until deadline: ContinuousClock.Instant, waitingFor what: String) throws -> Data {
         let fd = fromChild.fileHandleForReading.fileDescriptor
         while true {
-            let remaining = deadline - .now
-            guard remaining > .zero else { throw CodexRPCError.timeout(what) }
             if let nl = buffer.firstIndex(of: 0x0A) {
                 let line = buffer[buffer.startIndex..<nl]
                 buffer.removeSubrange(buffer.startIndex...nl)
                 return Data(line)
             }
+            let remaining = deadline - .now
+            guard remaining > .zero else { throw CodexRPCError.timeout(what) }
             let ms = Int32(min(remaining, .seconds(60)) / .milliseconds(1))
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let ready = poll(&pfd, 1, ms)

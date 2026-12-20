@@ -527,7 +527,7 @@ enum SystemRows {
 
     // MARK: General's Usage group
 
-    static let idleUsageFootnote = "Uses each enabled agent’s CLI to check limits with its provider."
+    static let idleUsageFootnote = "Enabled Claude, Codex and Antigravity CLIs may contact their providers to check limits."
 
     /// The Usage group's rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
     /// carry their own switch (Antigravity's only once there is something to switch); an agent without

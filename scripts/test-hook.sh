@@ -1002,8 +1002,11 @@ for line in sys.stdin:
         elif m == "exit":
             sys.exit(0)
         else:
-            print('{"method":"account/rateLimits/updated","params":{}}', flush=True)
-            reply_text(msg["id"], hs_text("usage.json"))
+            # Exercise notifications and the reply arriving together in the read buffer.
+            notice = '{"method":"account/rateLimits/updated","params":{}}\n'
+            reply = '{"id": %d, "result": %s}\n' % (msg["id"], hs_text("usage.json"))
+            payload = (notice + notice + reply).encode()
+            assert os.write(sys.stdout.fileno(), payload) == len(payload)
         continue
     if method == "config/batchWrite" and any(not str(e.get("keyPath", "")).startswith("hooks.state")
                                              for e in (params or {}).get("edits") or []):
@@ -1348,7 +1351,7 @@ def run(name, result, expected=None, *, mode="ok", argv=(), executable=codex):
     reply_file.write_text(result if isinstance(result, str) else json.dumps(result))
     start = time.time()
     completed = subprocess.run([hook, "codex-usage", *argv], env=dict(env, BELLHOP_CODEX=executable),
-                               capture_output=True, timeout=30)
+                               capture_output=True, timeout=45)
     assert completed.stderr == b"", name
     if expected is None:
         assert completed.returncode == 4 and completed.stdout == b"", name
@@ -1375,7 +1378,7 @@ run("canonical codex wins over other buckets and legacy; metadata is dropped",
      "rateLimitsByLimitId": {"codex-model": model, "codex": {
         "limitId": "codex", "primary": long, "secondary": short,
         "credits": {"balance": "SECRET-FAKE-CREDITS"}, "planType": "pro"}}}, expected)
-run("legacy without a bucket id", {"rateLimitsByLimitId": None, "rateLimits": legacy}, expected)
+run("buffered reply after notifications with a legacy bucket", {"rateLimitsByLimitId": None, "rateLimits": legacy}, expected)
 run("single window with nullable fields", {"rateLimits": {"limitId": "codex", "primary": None,
     "secondary": {"usedPercent": 0, "windowDurationMins": None, "resetsAt": None}}}, [{"used": 0}])
 

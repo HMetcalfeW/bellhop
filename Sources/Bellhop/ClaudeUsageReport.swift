@@ -36,13 +36,24 @@ enum ClaudeUsageReport {
         var windows: [Bucket: LimitWindow] = [:]
         for raw in report.result.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            guard let bucket = Bucket.allCases.first(where: { line.hasPrefix($0.rawValue) }) else { continue }
+            guard let bucket = Bucket.allCases.first(where: { line.hasPrefix($0.rawValue) }) else {
+                if warnsOfStaleUsage(line) { return nil }
+                continue
+            }
             let detail = line.dropFirst(bucket.rawValue.count)
             guard windows[bucket] == nil, let window = window(from: detail, bucket: bucket, now: now)
             else { return nil }
             windows[bucket] = window
         }
         return windows.isEmpty ? nil : UsageReading(windows: Array(windows.values), seenAt: now)
+    }
+
+    private static func warnsOfStaleUsage(_ line: String) -> Bool {
+        // Claude can return last-known quotas with a separate note after a rate limit.
+        let modelRow = line.prefixMatch(of: #/Current week \([^)]*\):/#)
+        let text = line[(modelRow?.range.upperBound ?? line.startIndex)...].lowercased()
+        return text.contains(#/\b(?:as\s+of|last[- ]known|rate[- ]limit(?:ed|ing| reached| exceeded)|http 429|from (?:the )?cache)\b/#)
+            || text.contains(#/\b(?:(?:stale|cached) (?:usage|quota|data|results?|snapshot|bars)|(?:usage|quota|data|results?|snapshot|bars) (?:is |are )?(?:stale|cached))\b/#)
     }
 
     private static func window(from detail: Substring, bucket: Bucket, now: Date) -> LimitWindow? {
