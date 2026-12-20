@@ -229,7 +229,7 @@ import Testing
         model.select(.codex)
         model.prompt = "Keep the draft"
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            model.launch { spec, reply in
+            model.launch { spec, _, reply in
                 start(spec, in: launch) { id, deliveryFinished in
                     _ = try? TaskLaunch.consume(id, in: launch)
                     TaskLaunch.acknowledge(receipt, for: id, in: launch)
@@ -339,7 +339,7 @@ import Testing
         var requests: [TaskLaunch] = []
         var completion: ((String?) -> Void)?
         var successes = 0
-        func start(_ spec: TaskLaunch, reply: @escaping (String?) -> Void) {
+        func start(_ spec: TaskLaunch, destination: TerminalDestination, reply: @escaping (String?) -> Void) {
             requests.append(spec)
             completion = reply
         }
@@ -375,7 +375,7 @@ import Testing
         model.finishChoosing(dir)
         model.prompt = "Original draft"
         var completion: ((String?) -> Void)?
-        model.launch { _, reply in completion = reply } didLaunch: {
+        model.launch { _, _, reply in completion = reply } didLaunch: {
             Issue.record("The edited draft should stay open.")
         }
         model.prompt = "Edited draft"
@@ -431,7 +431,7 @@ import Testing
         controller.newTaskModel.finishChoosing(dir)
         controller.newTaskModel.prompt = "Check the changes"
         var request: TaskLaunch?
-        controller.startTask = { spec, done in
+        controller.startTask = { spec, _, done in
             request = spec
             done(nil)
         }

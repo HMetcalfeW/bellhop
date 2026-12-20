@@ -750,8 +750,13 @@ enum Snapshot {
             Shot(name: "13-new-task-claude-off", store: store, history: history, mode: .expanded, newTask: true,
                  newTaskUsage: .codexOnly),
         ] + NewTaskDemo.allCases.filter { $0 != .codexDefault }.map {
-            Shot(name: $0.fileName, store: store, history: history, mode: .expanded, hover: $0.hover, newTask: true,
-                 newTaskState: $0)
+            let palette: AppearancePreferences.Palette = switch $0 {
+            case .terminalStyle: .dune
+            case .terminalLocation: .focus
+            default: .classic
+            }
+            return Shot(name: $0.fileName, store: store, history: history, mode: .expanded, hover: $0.hover, newTask: true,
+                        newTaskState: $0, appearance: AppearancePreferences(palette: palette))
         }
     }
 

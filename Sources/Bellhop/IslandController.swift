@@ -115,6 +115,9 @@ final class IslandPanel: NSPanel {
                 controller?.key(keyCode: code, characters: event.charactersIgnoringModifiers,
                                 modifiers: event.modifierFlags, isRepeat: event.isARepeat)
             }
+        case .keyUp:
+            controller?.endPromptKeyPress(keyCode: Int(event.keyCode))
+            super.sendEvent(event)
         case .scrollWheel:
             controller?.noteScroll()
             super.sendEvent(event)
@@ -179,7 +182,8 @@ final class IslandController: NSObject {
     let taskUsage: TaskUsage
     let phoneNotifications: PhoneNotifications?
     let newTaskModel = NewTaskModel()
-    var startTask: (TaskLaunch, @escaping (String?) -> Void) -> Void = TaskLauncher.start
+    var startTask: NewTaskModel.Start?
+    private var repeatingPromptKeys: Set<Int> = []
 
     /// Read-only predicate reporting whether an active approval blocks external navigation and suppresses peeks.
     var isApprovalBlockingExternalNavigation: (_ sessionID: String?) -> Bool = { _ in false }
@@ -3004,11 +3008,20 @@ final class IslandController: NSObject {
         defer { syncNewTaskList(from: previousList) }
         switch action {
         case .back: navigateBack(from: .newTask)
+        case .editPrompt:
+            ensureKeyForTyping()
+            newTaskModel.requestPromptFocus()
         case .selectHarness(let harness): newTaskModel.select(harness)
         case .recentFolder(let index): newTaskModel.selectRecent(index)
         case .folderList: newTaskModel.toggleList(.folder)
         case .modelList: newTaskModel.toggleList(.model)
         case .effortList: newTaskModel.toggleList(.effort)
+        case .destinationList(let list): newTaskModel.toggleList(list)
+        case .retryProfiles: newTaskModel.refreshProfiles()
+        case .profilePage(let delta):
+            newTaskModel.turnProfilePage(delta)
+            ui.hovered = nil
+            ui.keyHighlighted = false
         case .pickChoice(let kind):
             newTaskModel.pick(kind)
             if kind == .custom, newTaskModel.customEditing { ensureKeyForTyping() }
@@ -3085,6 +3098,7 @@ final class IslandController: NSObject {
     /// focus, so the hold ends and a pointer that is outside starts the leave timer.
     func panelResignedKey() {
         panelHasKey = false
+        repeatingPromptKeys.removeAll()
         syncJumpHints()
         if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false, restoreFocus: false) }
         preserveFinderOnResign = false
@@ -3131,9 +3145,21 @@ final class IslandController: NSObject {
         return true
     }
 
-    /// Holding Return in the New Task prompt would launch again for every repeat; the field never sees it.
+    /// Repeat only a Return press that began in the prompt. A Return that focused the editor
+    /// cannot start typing when AppKit hands it the rest of that press.
     func swallowsRepeat(keyCode: Int, isRepeat: Bool) -> Bool {
-        isRepeat && ui.newTaskOpen && (keyCode == KeyPolicy.returnKey || keyCode == KeyPolicy.enterKey)
+        guard keyCode == KeyPolicy.returnKey || keyCode == KeyPolicy.enterKey else { return false }
+        let editingPrompt = ui.newTaskOpen && newTaskModel.focusedField == .prompt
+        if !isRepeat {
+            if editingPrompt { repeatingPromptKeys.insert(keyCode) }
+            else { repeatingPromptKeys.remove(keyCode) }
+            return false
+        }
+        return ui.newTaskOpen && (!editingPrompt || !repeatingPromptKeys.contains(keyCode))
+    }
+
+    func endPromptKeyPress(keyCode: Int) {
+        repeatingPromptKeys.remove(keyCode)
     }
 
     /// Whether this key-down belongs to the native text editor.
@@ -3146,8 +3172,14 @@ final class IslandController: NSObject {
             }
         }
         if ui.newTaskOpen {
-            if case .move = action, !composing, !recoveryKeys.isEmpty { return false }
-            return newTaskModel.textFocused && keyCode != KeyPolicy.escape
+            guard let field = newTaskModel.focusedField else { return false }
+            if composing { return true }
+            switch action ?? KeyPolicy.action(keyCode: keyCode, characters: nil) {
+            case .close: return false
+            case .tab where field == .prompt: return false
+            case .move where field == .custom && !recoveryKeys.isEmpty: return false
+            default: return true
+            }
         }
         if ui.settingsOpen, settingsModel?.route == .appearance, keyCode == KeyPolicy.tab, !composing {
             return false
@@ -3652,8 +3684,7 @@ final class IslandController: NSObject {
     private func handleNewTaskKey(_ action: KeyAction) {
         // An open list takes the arrows, Return and Space; Esc closes it (or the custom field) before the panel.
         let listTargets = newTaskModel.listTargets
-        var closedTargets = recoveryKeys
-        if !newTaskModel.textFocused { closedTargets.append(.newTask(.folderList)) }
+        let closedTargets = recoveryKeys + newTaskModel.keyTargets
         let highlighted = ui.keyHighlighted ? ui.hovered.flatMap { closedTargets.contains($0) ? $0 : nil } : nil
         switch action {
         case .close:
@@ -3662,18 +3693,22 @@ final class IslandController: NSObject {
             syncNewTaskList(from: previousList)
             ui.keyHighlighted = false
             if !newTaskModel.textFocused { panel?.makeFirstResponder(nil) }
-        case .move(let delta) where !listTargets.isEmpty:
-            let current = ui.hovered.flatMap { listTargets.contains($0) ? $0 : nil }
-            guard let next = KeyPolicy.next(current: current, order: listTargets, delta: delta) else { return }
-            selectWithKeyboard(next)
         case .activate, .space:
+            guard !newTaskModel.textFocused else { return }
             guard listTargets.isEmpty else {
                 if let target = ui.hovered, listTargets.contains(target) { perform(target) }
                 return
             }
             if let highlighted { perform(highlighted) }
-        case .move(let delta):
-            guard let next = KeyPolicy.next(current: highlighted, order: closedTargets, delta: delta) else { return }
+        case .move(let delta), .tab(let delta):
+            if case .move = action, newTaskModel.focusedField == .prompt { return }
+            let order = listTargets.isEmpty ? closedTargets : listTargets
+            let current: IslandTarget? = if !listTargets.isEmpty {
+                ui.hovered.flatMap { listTargets.contains($0) ? $0 : nil }
+            } else {
+                newTaskModel.focusedField == .prompt ? .newTask(.editPrompt) : highlighted
+            }
+            guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             if newTaskModel.textFocused {
                 panel?.makeFirstResponder(nil)
                 newTaskModel.focus(false)

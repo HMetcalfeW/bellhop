@@ -24,11 +24,12 @@ private let futureSilent = descriptor("Silent", launch: nil)
 
 private final class TargetProbe {
     var targets: [TargetFrame] = []
+    var renderedSnapshot: CGImage?
     func frame(_ action: NewTaskAction) -> CGRect? { targets.first { $0.target == .newTask(action) }?.rect }
 }
 
 /// The form laid out live, so the targets it registers are the ones a click or the keyboard can reach.
-@MainActor private func hosted(_ model: NewTaskModel) async throws -> TargetProbe {
+@MainActor private func hosted(_ model: NewTaskModel, renderSnapshot: Bool = false) async throws -> TargetProbe {
     let probe = TargetProbe()
     let ui = IslandUI()
     ui.notch = notch
@@ -40,14 +41,14 @@ private final class TargetProbe {
         .coordinateSpace(name: IslandSpace.name)
         .environment(\.bellhopSnapshot, true)
         .environment(\.colorScheme, .dark)
-        .onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 }
-    let host = NSHostingView(rootView: view)
+    let host = NSHostingView(rootView: view.onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 })
     host.frame = CGRect(origin: .zero, size: size)
     let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.contentView = host
     host.layoutSubtreeIfNeeded()
     // The launch button is the last control drawn, so its target means the whole form has registered.
     try await mainActorWait { probe.frame(.launch) != nil }
+    if renderSnapshot { probe.renderedSnapshot = ImageRenderer(content: view).cgImage }
     withExtendedLifetime((window, host)) {}
     return probe
 }
@@ -121,7 +122,7 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
         let more = NewTaskView.height(unavailable: NewTaskModel(roster: AgentDescriptor.all + [futureDeclaring]).notes.count)
         #expect(shipped - base == NewTaskView.noteHeight)
         #expect(more - shipped == NewTaskView.noteHeight)
-        #expect(base == 244, "a form with no unavailable agent is the two-tile form")
+        #expect(base == 356, "the closed composer fits the folder, prompt, agent and destination controls")
         #expect(NewTaskView.height == shipped, "the island sizes its panel for the shipped agents")
         #expect(NewTaskView.height(chooserOpen: true) - NewTaskView.height(chooserOpen: false) == NewTaskView.regionHeight)
     }
@@ -149,7 +150,7 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
             model.select(harness)
             var spec: TaskLaunch?
             var reply: (String?) -> Void = { _ in }
-            model.launch { request, done in
+            model.launch { request, _, done in
                 spec = request
                 reply = done
             } didLaunch: {}
@@ -206,5 +207,39 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
         let alone = try await hosted(NewTaskModel(roster: [.claude, .codex]))
         #expect(abs(try #require(alone.frame(.selectHarness(.claude))).width - claude.width) < 1,
                 "an unavailable agent takes nothing from the tiles")
+    }
+
+    @Test func theFolderPrecedesAgentAndDestinationControlsInTheLayout() async throws {
+        let probe = try await hosted(NewTaskModel())
+        let folder = try #require(probe.frame(.folderList))
+        let agent = try #require(probe.frame(.selectHarness(.claude)))
+        let terminal = try #require(probe.frame(.destinationList(.terminal)))
+        let style = try #require(probe.frame(.destinationList(.style)))
+        let location = try #require(probe.frame(.destinationList(.location)))
+        let launch = try #require(probe.frame(.launch))
+        #expect(folder.maxY < agent.minY && agent.maxY < terminal.minY && terminal.maxY < launch.minY)
+        #expect(terminal.maxX < style.minX && style.maxX < location.minX)
+        #expect(location.maxX <= Metrics.expandedWidth - NewTaskView.horizontalInset)
+    }
+
+    @Test func theSnapshotPromptStartsAtTheTopOfItsEditor() async throws {
+        let model = NewTaskModel()
+        model.prompt = "MMMMMMMM"
+        let probe = try await hosted(model, renderSnapshot: true)
+        let folder = try #require(probe.frame(.folderList))
+        let image = try #require(probe.renderedSnapshot)
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        let afterFolder = Int(folder.maxY.rounded(.up))
+        let editorTop = try #require((afterFolder..<afterFolder + 54).first { y in
+            (bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)?.alphaComponent ?? 0) > 0.9
+        })
+        let textColumns = (Int(folder.minX) + 12)..<(Int(folder.minX) + 100)
+        let textTop = try #require((editorTop..<editorTop + 40).first { y in
+            textColumns.contains { x in
+                (bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.45
+            }
+        })
+        // The AppKit editor uses a 7 pt top inset, plus the font's space above the glyph.
+        #expect((7...14).contains(textTop - editorTop))
     }
 }

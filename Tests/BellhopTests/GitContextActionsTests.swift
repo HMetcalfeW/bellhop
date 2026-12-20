@@ -368,7 +368,7 @@ import Testing
         let model = rig.controller.newTaskModel
         model.prompt = "Keep this draft"
         var launches: [TaskLaunch] = []
-        rig.controller.startTask = { task, _ in launches.append(task) }
+        rig.controller.startTask = { task, _, _ in launches.append(task) }
         try rig.choose("New Task Here…", removing: "a")
         #expect(rig.controller.ui.mode == .expanded && rig.controller.ui.newTaskOpen)
         #expect(model.folder == cwd.path && model.harness == .codex)
@@ -461,7 +461,7 @@ import Testing
         #expect(model.folder == current.path)
 
         model.finishChoosing(nil)
-        model.launch(using: { _, _ in }, didLaunch: {})
+        model.launch(using: { _, _, _ in }, didLaunch: {})
         try #require(model.launching)
         _ = (item.target as AnyObject).perform(item.action!, with: item)
         #expect(!rig.controller.ui.newTaskOpen)

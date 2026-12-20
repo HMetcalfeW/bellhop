@@ -3,11 +3,12 @@ import Foundation
 import Observation
 
 enum NewTaskAction: Hashable {
-    case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), launch
+    case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), editPrompt, launch
     case folderList, modelList, effortList, pickChoice(NewTaskListLayout.Row.Kind), commitCustom, retryModels
+    case destinationList(NewTaskList), retryProfiles, profilePage(Int)
 }
 
-enum NewTaskList: Equatable { case folder, model, effort }
+enum NewTaskList: Hashable { case folder, model, effort, terminal, style, location }
 
 /// The two text fields of the form; each reports its own focus.
 enum NewTaskField: Equatable { case prompt, custom }
@@ -20,12 +21,16 @@ struct NewTaskSources {
     var codex: CodexModelCatalog?
     var memory: TaskChoiceMemory?
     var codexSettings: HarnessSettingsStore?
+    var terminal: TerminalDriver?
 }
 
 /// How the open list is laid out: up to three columns of six lines, a status line taking the sixth.
 struct NewTaskListLayout: Equatable {
     struct Row: Equatable {
-        enum Kind: Hashable { case model(String?), remembered, custom, effort(String?) }
+        enum Kind: Hashable {
+            case model(String?), remembered, custom, effort(String?)
+            case terminal(TerminalDestination.App), profile(String?), location(TerminalDestination.Location)
+        }
         let kind: Kind
         let name: String
         let selected: Bool
@@ -34,7 +39,12 @@ struct NewTaskListLayout: Equatable {
 
     struct Status: Equatable {
         let text: String
-        var retry = false
+        var actions: [NewTaskAction] = []
+
+        init(text: String, retry: Bool = false) {
+            self.text = text
+            if retry { actions = [.retryModels] }
+        }
     }
 
     static let lines = 6
@@ -82,6 +92,8 @@ struct NewTaskNote: Equatable, Identifiable {
 
 @Observable
 final class NewTaskModel {
+    typealias Start = (TaskLaunch, TerminalDestination, @escaping (String?) -> Void) -> Void
+
     static let invalidCustomMessage = "Enter a model ID: no spaces, no leading dash."
     static let deniedCustomMessage = "That model is turned off in your Claude settings."
     static let choiceRefusedMessage = "That model or effort can't be used. Choose another."
@@ -99,6 +111,7 @@ final class NewTaskModel {
     private var launchAttempt: UUID?
     private(set) var choosing = false
     private(set) var focusedField: NewTaskField?
+    private(set) var promptFocusRequest = 0
     var prompt = ""
     @ObservationIgnored var holdsChanged: () -> Void = {}
 
@@ -107,6 +120,12 @@ final class NewTaskModel {
     var choices: [TaskHarness: TaskChoice] = [:]
     private(set) var remembered: [TaskHarness: TaskChoice] = [:]
     private(set) var openList: NewTaskList?
+    private(set) var destination: TerminalDestination = .default
+    private enum Profiles {
+        case unloaded, loading(UUID), loaded([String]), failed(TerminalDestinationError)
+    }
+    private var profiles: Profiles = .unloaded
+    private var profilePage = 0
     private var rememberedForList: TaskChoice?
     private(set) var customEditing = false
     var customDraft = ""
@@ -144,6 +163,16 @@ final class NewTaskModel {
     var textFocused: Bool { focusedField != nil }
     var holdsOpen: Bool { launching || choosing || textFocused }
 
+    var keyTargets: [IslandTarget] {
+        var actions: [NewTaskAction] = [.folderList, .editPrompt]
+        actions += liveHarnesses.map(NewTaskAction.selectHarness)
+        actions += [.modelList]
+        if effortEnabled { actions.append(.effortList) }
+        actions += [.destinationList(.terminal), .destinationList(.style), .destinationList(.location)]
+        if !launching { actions.append(.launch) }
+        return (actions + [.back]).map { .newTask($0) }
+    }
+
     // MARK: Sources
 
     /// Loads suggestions without making them part of the current draft.
@@ -151,6 +180,7 @@ final class NewTaskModel {
         self.sources.codex?.onChange = nil
         self.sources.codexSettings?.onChange = nil
         self.sources = sources
+        profiles = .unloaded
         sources.codex?.onChange = { [weak self] in
             self?.codexRevision += 1
             self?.reconcileCodexChoice()
@@ -254,6 +284,98 @@ final class NewTaskModel {
             focusedField = nil
         }
         if textFocused != before { holdsChanged() }
+    }
+
+    func requestPromptFocus() { promptFocusRequest += 1 }
+
+    // MARK: Terminal destination
+
+    private func capabilities(_ app: TerminalDestination.App) -> TerminalCapabilities {
+        if let terminal = sources.terminal { return terminal.capabilities(for: app) }
+        let baseline = app == .appleTerminal ? TerminalCapability.supported : .unavailable
+        return TerminalCapabilities(installation: baseline, window: baseline, tab: .unverified, profiles: .unverified)
+    }
+
+    private func locations(for app: TerminalDestination.App) -> [TerminalDestination.Location] {
+        let capability = capabilities(app)
+        var locations: [TerminalDestination.Location] = []
+        if capability.window == .supported { locations.append(.window) }
+        if capability.tab == .supported { locations.append(.tab) }
+        return locations
+    }
+
+    private var terminalApps: [TerminalDestination.App] {
+        TerminalDestination.App.allCases.filter { !locations(for: $0).isEmpty }
+    }
+
+    var terminalStyleTitle: String { destination.profile ?? "Default profile" }
+    var terminalLocationTitle: String { Self.locationTitle(destination.location) }
+    var destinationSummary: String { "\(destination.app.name) · \(terminalLocationTitle) · \(terminalStyleTitle)" }
+
+    private static func locationTitle(_ location: TerminalDestination.Location) -> String {
+        switch location {
+        case .window: "New window"
+        case .tab: "New tab"
+        }
+    }
+
+    func refreshProfiles() {
+        guard openList == .style, let terminal = sources.terminal,
+              capabilities(destination.app).profiles == .supported else { return }
+        let request = UUID()
+        profiles = .loading(request)
+        profilePage = 0
+        terminal.discoverProfiles(for: destination.app) { [weak self] result in
+            guard let self, case .loading(let active) = self.profiles, active == request else { return }
+            switch result {
+            case .success(let names): self.profiles = .loaded(names)
+            case .failure(let error): self.profiles = .failed(error)
+            }
+        }
+    }
+
+    private var styleLayout: NewTaskListLayout {
+        let inherited = NewTaskListLayout.Row(kind: .profile(nil), name: "Default profile",
+                                              selected: destination.profile == nil)
+        let shown = [inherited]
+        guard capabilities(destination.app).profiles == .supported else {
+            return .make(shown, base: .init(text: "Only the default profile is available for this terminal."))
+        }
+        switch profiles {
+        case .unloaded, .loading:
+            return .make(shown, base: .init(text: "Loading terminal profiles…"))
+        case .failed(let error):
+            var status = NewTaskListLayout.Status(text: error.message)
+            status.actions = [.retryProfiles]
+            return .make(shown, base: status)
+        case .loaded(let names):
+            let rows = shown + names.map {
+                NewTaskListLayout.Row(kind: .profile($0), name: $0, selected: destination.profile == $0)
+            }
+            return profileLayout(rows)
+        }
+    }
+
+    private func profileLayout(_ rows: [NewTaskListLayout.Row]) -> NewTaskListLayout {
+        guard rows.count > NewTaskListLayout.lines * NewTaskListLayout.maxColumns else { return .make(rows) }
+        let pageSize = (NewTaskListLayout.lines - 1) * NewTaskListLayout.maxColumns
+        let start = profilePage * pageSize
+        let end = min(start + pageSize, rows.count)
+        var status = NewTaskListLayout.Status(text: "\(start + 1)–\(end) of \(rows.count)")
+        if start > 0 { status.actions.append(.profilePage(-1)) }
+        if end < rows.count { status.actions.append(.profilePage(1)) }
+        return .make(Array(rows[start..<end]), base: status)
+    }
+
+    func turnProfilePage(_ direction: Int) {
+        guard openList == .style, listLayout?.status?.actions.contains(.profilePage(direction)) == true else { return }
+        profilePage += direction
+    }
+
+    private func selectTerminal(_ app: TerminalDestination.App) {
+        guard app != destination.app, let location = locations(for: app).first else { return }
+        destination = TerminalDestination(app: app, location: location, profile: nil)
+        profiles = .unloaded
     }
 
     // MARK: Current choice
@@ -407,7 +529,7 @@ final class NewTaskModel {
         openList = openList == list ? nil : list
         // Last used stays visible for this opening of the list. Picking it still checks current settings.
         rememberedForList = openList == .model ? rememberedChoiceForList : nil
-        message = nil
+        if openList == .style { refreshProfiles() }
     }
 
     /// The open model or effort list's rows.
@@ -424,6 +546,27 @@ final class NewTaskModel {
                 NewTaskListLayout.Row(kind: .effort(value), name: effortTitle(value), selected: current.effort == value)
             }
             return NewTaskListLayout.make(rows)
+        case .terminal:
+            let rows = terminalApps.map {
+                NewTaskListLayout.Row(kind: .terminal($0), name: $0.name, selected: destination.app == $0)
+            }
+            let text = rows.isEmpty ? "No supported terminal is available." : "Only supported terminals are shown."
+            return .make(rows, base: .init(text: text))
+        case .style: return styleLayout
+        case .location:
+            let available = locations(for: destination.app)
+            let rows = available.map {
+                NewTaskListLayout.Row(kind: .location($0), name: Self.locationTitle($0),
+                                      selected: destination.location == $0)
+            }
+            let status: NewTaskListLayout.Status? = if available.isEmpty {
+                .init(text: "No supported launch location is available.")
+            } else if !available.contains(.tab) {
+                .init(text: "New tabs aren’t available for this terminal.")
+            } else {
+                nil
+            }
+            return .make(rows, base: status)
         }
     }
 
@@ -471,7 +614,10 @@ final class NewTaskModel {
         if openList == .folder {
             return recent.indices.map { .newTask(.recentFolder($0)) } + [.newTask(.chooseFolder)]
         }
-        return listLayout?.rows.map(\.target) ?? []
+        guard let layout = listLayout else { return [] }
+        // The model catalog retry is shown alongside dynamic results and retains its existing pointer path.
+        let actions = (layout.status?.actions ?? []).filter { $0 != .retryModels }
+        return layout.rows.map(\.target) + actions.map { .newTask($0) }
     }
 
     func pick(_ kind: NewTaskListLayout.Row.Kind) {
@@ -488,6 +634,15 @@ final class NewTaskModel {
         case .custom: beginCustom()
         case .effort(let value):
             choices[harness] = TaskChoice(model: choice.model, effort: value)
+            message = nil
+        case .terminal(let app):
+            selectTerminal(app)
+            message = nil
+        case .profile(let profile):
+            destination = TerminalDestination(app: destination.app, location: destination.location, profile: profile)
+            message = nil
+        case .location(let location):
+            destination = TerminalDestination(app: destination.app, location: location, profile: destination.profile)
             message = nil
         }
         openList = nil
@@ -560,7 +715,7 @@ final class NewTaskModel {
 
     // MARK: Launch
 
-    func launch(using start: (TaskLaunch, @escaping (String?) -> Void) -> Void, didLaunch: @escaping () -> Void) {
+    func launch(using start: Start? = nil, didLaunch: @escaping () -> Void) {
         guard !launching, !choosing else { return }
         if customEditing {
             commitCustom()
@@ -590,11 +745,31 @@ final class NewTaskModel {
                 : "Use a prompt up to \(TaskLaunch.promptLimit.formatted()) characters."
             return
         }
+        let destination = self.destination
+        let capability = capabilities(destination.app)
+        guard capability.installation == .supported else {
+            message = TerminalDestinationError.appUnavailable(destination.app).message
+            return
+        }
+        guard locations(for: destination.app).contains(destination.location),
+              destination.profile == nil || capability.profiles == .supported else {
+            message = TerminalDestinationError.unverified(destination.app).message
+            return
+        }
+        let deliver: Start
+        if let start { deliver = start }
+        else if let driver = sources.terminal {
+            deliver = { spec, destination, reply in
+                TaskLauncher.start(spec, destination: destination, driver: driver, completion: reply)
+            }
+        } else {
+            return
+        }
         let attempt = UUID()
         launchAttempt = attempt
         holdsChanged()
         message = nil
-        start(spec) { [weak self] error in
+        deliver(spec, destination) { [weak self] error in
             guard let self, self.launchAttempt == attempt else { return }
             self.launchAttempt = nil
             self.holdsChanged()
@@ -604,9 +779,11 @@ final class NewTaskModel {
                 self.remembered[spec.harness] = picked
                 self.sources.memory?.save(picked, for: spec.harness)
             }
-            if self.prompt == spec.prompt, self.harness == spec.harness, self.folder == spec.cwd, self.choices == draftChoices {
+            if self.prompt == spec.prompt, self.harness == spec.harness, self.folder == spec.cwd,
+               self.choices == draftChoices, self.destination == destination {
                 self.prompt = ""
                 self.choices = [:]
+                self.destination = .default
                 didLaunch()
             }
         }
@@ -618,6 +795,7 @@ enum NewTaskDemo: CaseIterable {
     case codexDefault, claudeDefault, modelList, modelPolicy, effortList, custom, customLong, invalid
     case codexAccount, codexList, codexListFull, codexBundled, codexLoading, codexFailed, exited
     case foldersEmpty, foldersRecent, foldersLong
+    case terminalStyle, terminalLocation, terminalProfile
 
     var fileName: String {
         switch self {
@@ -639,6 +817,9 @@ enum NewTaskDemo: CaseIterable {
         case .foldersEmpty: "13-new-task-folders-empty"
         case .foldersRecent: "13-new-task-folders-recent"
         case .foldersLong: "13-new-task-folders-long"
+        case .terminalStyle: "13-new-task-terminal-style-dune"
+        case .terminalLocation: "13-new-task-terminal-location-focus"
+        case .terminalProfile: "13-new-task-terminal-profile"
         }
     }
 
@@ -698,12 +879,25 @@ extension NewTaskModel {
             let directory = "/work/clients/customer-experience/experiments/\(String(repeating: "international-checkout/", count: 5))"
             model.recent = [directory + "pricing", directory + "billing", "/work/atlas", "/work/api", "/work/infra"]
             model.openList = .folder
+        case .terminalStyle, .terminalProfile:
+            model.harness = .codex
+            model.prompt = "Review the usage card.\nCheck each reset time against its agent."
+            sources.terminal = TerminalDriver(isInstalled: { $0 == .appleTerminal }, terminalRunning: { true },
+                                              profileWindowsVerified: true) { _, _, reply in
+                reply(0, #"["Basic","Ocean","Pro"]"#)
+            }
+        case .terminalLocation:
+            model.openList = .location
         }
         model.folder = model.recent.first
         let fixed = settings
         sources.claudeSettings = { _ in fixed }
         model.use(sources)
         model.refreshDefaults()
+        if state == .terminalStyle || state == .terminalProfile {
+            model.toggleList(.style)
+            if state == .terminalProfile { model.pick(.profile("Ocean")) }
+        }
         return model
     }
 

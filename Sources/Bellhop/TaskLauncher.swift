@@ -50,10 +50,6 @@ enum TaskLauncher {
         "\(Jumper.shellQuote(hook.path)) launch \(id.uuidString)"
     }
 
-    static func start(_ spec: TaskLaunch, completion: @escaping (String?) -> Void) {
-        start(spec, destination: .default, completion: completion)
-    }
-
     static func start(_ spec: TaskLaunch, destination: TerminalDestination, driver: TerminalDriver = .live(),
                       hook: URL = Paths.hookBinary, directory: URL = TaskLauncher.directory,
                       timeout: TimeInterval = openTerminalTimeout, settle: TimeInterval = TaskLauncher.settle,

@@ -192,17 +192,40 @@ import Testing
         #expect(!rig.c.keyGoesToField(keyCode: KeyPolicy.escape))
     }
 
-    @Test func holdingReturnInTheNewTaskPromptNeverReachesTheField() {
+    @Test func repeatedReturnEditsThePromptWithoutRepeatingAControl() {
         let rig = Rig()
         #expect(!rig.c.swallowsRepeat(keyCode: KeyPolicy.returnKey, isRepeat: true), "no form open")
         rig.c.perform(.newTask(.open))
-        rig.c.newTaskModel.focus(true)
-        #expect(rig.c.swallowsRepeat(keyCode: KeyPolicy.returnKey, isRepeat: true))
-        #expect(rig.c.swallowsRepeat(keyCode: KeyPolicy.enterKey, isRepeat: true))
-        #expect(!rig.c.swallowsRepeat(keyCode: KeyPolicy.returnKey, isRepeat: false), "the first press launches")
-        #expect(!rig.c.swallowsRepeat(keyCode: 0, isRepeat: true), "typing may repeat")
+        for code in [KeyPolicy.returnKey, KeyPolicy.enterKey] {
+            rig.c.newTaskModel.focus(false)
+            #expect(rig.c.swallowsRepeat(keyCode: code, isRepeat: true), "a highlighted control activates once")
+            rig.c.newTaskModel.focus(true, in: .custom)
+            #expect(rig.c.swallowsRepeat(keyCode: code, isRepeat: true), "custom model submission happens once")
+            #expect(!rig.c.swallowsRepeat(keyCode: code, isRepeat: false))
+            rig.c.newTaskModel.focus(true, in: .prompt)
+            #expect(rig.c.keyGoesToField(keyCode: code, action: .activate))
+            #expect(!rig.c.swallowsRepeat(keyCode: code, isRepeat: false), "the first newline goes to the editor")
+            #expect(!rig.c.swallowsRepeat(keyCode: code, isRepeat: true), "a press begun in the prompt may repeat")
+            rig.c.endPromptKeyPress(keyCode: code)
+            #expect(rig.c.swallowsRepeat(keyCode: code, isRepeat: true))
+        }
+        #expect(!rig.c.swallowsRepeat(keyCode: 0, isRepeat: true))
         rig.c.perform(.newTask(.back))
         #expect(!rig.c.swallowsRepeat(keyCode: KeyPolicy.returnKey, isRepeat: true))
+    }
+
+    @Test(arguments: [KeyPolicy.returnKey, KeyPolicy.enterKey])
+    func thePressThatFocusesThePromptCannotRepeatInIt(code: Int) throws {
+        let rig = Rig()
+        rig.c.perform(.newTask(.open))
+        rig.c.handle(.tab(1))
+        rig.c.handle(.tab(1))
+        try #require(rig.c.ui.hovered == .newTask(.editPrompt))
+        #expect(!rig.c.swallowsRepeat(keyCode: code, isRepeat: false))
+        rig.c.key(keyCode: code, characters: nil)
+        #expect(rig.c.newTaskModel.promptFocusRequest == 1)
+        rig.c.newTaskModel.focus(true, in: .prompt)
+        #expect(rig.c.swallowsRepeat(keyCode: code, isRepeat: true))
     }
 
     // MARK: Header

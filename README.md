@@ -552,18 +552,19 @@ last until the session leaves the island or Bellhop quits.
 
 ### Start a task
 
-Click **+** in the expanded island to open **New task**. Pick Claude or Codex, select a recent
-folder or choose another checkout, then enter a prompt and click **Launch in Claude** or
-**Launch in Codex**. Bellhop opens an interactive session in Terminal using the chosen folder.
+Click **+** in the expanded island to open **New task**. Pick a recent **Folder** or choose
+**Browse…**, enter a **Prompt**, then select Claude or Codex. **Return** adds a line while the
+prompt is focused. Check the destination summary and click **Launch task** when you're ready.
 To start in a live Claude or Codex session's folder, right-click its row and choose
-**New Task Here**. This selects the agent and working folder, keeps any draft prompt and
-waits for you to click Launch.
+**New Task Here…**. This selects the agent and working folder and keeps your draft prompt.
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
 
-The **Model** and **Effort** buttons sit under the Claude and Codex tiles. A click opens a ticked
-list in place of the folder rows. Use **↑**, **↓**, **Return** or **Space** to choose and **Esc**
-to close it. A fresh task inherits the agent's model and effort for that folder. **Default · High**
+**Model** and **Effort** sit under the Claude and Codex tiles. **Open in**, **Terminal style**
+and **Launch as** show the available destination choices. Bellhop currently opens a new
+Terminal window with your default profile. The pickers open beneath their controls. Use
+**↑** or **↓** to move, **Return** or **Space** to choose, and **Esc** to close a picker.
+A fresh task inherits the agent's model and effort for that folder. **Default · High**
 shows a known setting. **Agent default** leaves the choice to the agent when Bellhop can't
 read a value. Both pass no override for that field.
 
