@@ -34,10 +34,11 @@ enum Snapshot {
         var approval: ApprovalDemo? = nil
         var placement: IslandPlacement? = nil
         var appearance: AppearancePreferences = .classic
+        var signals: SignalDemo? = nil
 
-        @MainActor func island(ui: IslandUI) -> IslandView {
+        @MainActor func island(ui: IslandUI, external: ExternalNoticeStore? = nil) -> IslandView {
             let clock = newTask || usage != nil ? Snapshot.fixtureDate : referenceDate
-            return IslandView(store: store, history: history, ui: ui, referenceDate: clock)
+            return IslandView(store: store, history: history, externalStore: external, ui: ui, referenceDate: clock)
         }
     }
 
@@ -48,6 +49,9 @@ enum Snapshot {
             let agentTree = try agentTreeFixture(referenceDate)
             let waitingTree = try demoAgentTreeStore(now: referenceDate, awaitingApproval: true)
             let out = URL(fileURLWithPath: dir, isDirectory: true)
+            let signalSupport = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bellhop-snapshot-signals-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: signalSupport) }
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             for old in ["4-empty-no-hooks.png"] { try? FileManager.default.removeItem(at: out.appendingPathComponent(old)) }
 
@@ -184,6 +188,12 @@ enum Snapshot {
                 Shot(name: $0.fileName, store: $0.store, history: noHistory, mode: $0.mode, peek: $0.peek,
                      hover: $0.hover, notices: $0.notices, approval: $0)
             }
+            shots += SignalDemo.allCases.map {
+                Shot(name: $0.fileName, store: inlineStore(), history: noHistory, mode: $0.mode,
+                     referenceDate: referenceDate, signals: $0)
+            }
+            shots.append(Shot(name: "19-signals-hidden-during-approval", store: ApprovalDemo.longTitle.store,
+                              history: noHistory, mode: .expanded, approval: .longTitle, signals: .pinned))
             for shot in shots {
                 let ui = IslandUI(appearance: IslandAppearance(shot.appearance))
                 ui.notch = shot.placement?.notch ?? shot.approval?.notch ?? CGSize(width: 200, height: 37)
@@ -216,6 +226,7 @@ enum Snapshot {
                     ui.settingsOpen = true
                     ui.settingsModel = .demo(settings)
                 }
+                let external = shot.signals?.prepare(ui, sessions: shot.store, now: referenceDate, support: signalSupport)
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery,
                    let id = shot.recentRecovery ? shot.history.entries.first?.id : sessions.first?.id {
@@ -230,13 +241,16 @@ enum Snapshot {
                     ui.frozen = FrozenOrder(Metrics.groups(before), agentTree: ui.agentTree)
                 }
                 let hist = Metrics.historyShown(shot.history, sessions)
-                let island = shot.island(ui: ui)
-                let frame = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, hist,
-                                              now: island.referenceDate ?? Date())
+                let island = shot.island(ui: ui, external: external)
+                let externalSnapshot = external?.activeSnapshot()
+                let signals = PinnedSignals.make(ui, store: shot.store, snapshot: externalSnapshot)
+                let mode = Metrics.mode(ui, sessions, externalNotices: externalSnapshot?.notices ?? [])
+                let frame = Metrics.frameSize(mode, ui, sessions, hist,
+                                              now: island.referenceDate ?? Date(), signals: signals)
                 let w: CGFloat = 760
                 let h = max(90, frame.height + 60)
                 let view = ZStack(alignment: .top) {
-                    Backdrop().frame(width: w, height: h)
+                    Backdrop(notch: ui.notch, hasNotch: ui.hasNotch).frame(width: w, height: h)
                     island.frame(width: w, height: h, alignment: .top)
                 }
                 .frame(width: w, height: h)
@@ -464,6 +478,119 @@ enum Snapshot {
     }
 
     static let demoEnv = ["TERM_PROGRAM": "Apple_Terminal"]
+
+    enum SignalDemo: String, CaseIterable {
+        case collapsed = "collapsed-real-notch", crowded = "crowded-real-notch"
+        case pinned, disclosed, returnBrief = "return-brief-dune"
+
+        var fileName: String { "19-signals-\(rawValue)" }
+        var mode: IslandMode { self == .collapsed || self == .crowded ? .collapsed : .expanded }
+
+        private static let askingID = "AEA8E630-AB25-4557-B6B8-E7BF00D20420"
+
+        @MainActor func prepare(_ ui: IslandUI, sessions: SessionStore, now: Date, support: URL) -> ExternalNoticeStore {
+            let unix = Int64(now.timeIntervalSince1970)
+            let external = ExternalNoticeStore(
+                now: { unix },
+                scheduleFlush: { _, flush in
+                    flush()
+                    return {}
+                },
+                deliverMain: { work in MainActor.assumeIsolated { work() } }
+            )
+            let source = "doorman"
+            let generation = external.activate()
+            func notice(_ number: Int, _ kind: ExternalNoticeKind, _ urgency: ExternalNoticeUrgency,
+                        _ title: String, _ detail: String) -> ExternalNotice {
+                ExternalNotice(id: "pr:\(number)", eventID: "snapshot-\(number)", kind: kind, urgency: urgency,
+                               title: title, detail: detail, url: "https://github.com/example-org/example/pull/\(number)",
+                               expiresAtUnix: unix + 3600)
+            }
+            let notices = [
+                notice(42, .readyToMerge, .attention,
+                       "Ready to merge #42 · Preserve cached build metadata when switching between linked worktrees",
+                       "The required checks passed and the pull request has an approval."),
+                notice(43, .ciFailed, .error, "CI failed on #43", "The macOS test job failed."),
+                notice(44, .reviewPassed, .done, "Review passed on #44", "The pinned commit cleared review."),
+                notice(45, .merged, .done, "Merged #45", "The pinned commit merged into main.")
+            ]
+            if self == .returnBrief {
+                ui.appearance.preferences = AppearancePreferences(palette: .dune)
+                ui.taskUsage = Self.demoCost(now: now, support: support)
+                _ = external.applySnapshot(source: source, notices: Array(notices.prefix(1)), generation: generation)
+                populateBrief(ui, sessions: sessions, external: external, now: now)
+                _ = external.applySnapshot(source: source, notices: Array(notices.prefix(2)), generation: generation)
+                ui.returnBrief.sample(isAway: false, store: sessions, external: external)
+            } else {
+                let pinned: [ExternalNotice]
+                switch self {
+                case .collapsed:
+                    pinned = Array(notices.prefix(1))
+                    if let notch = ApprovalDemo.realNotch.notch { ui.notch = notch }
+                case .crowded:
+                    pinned = notices + (46...53).map { notice($0, .reviewPassed, .done, "Review passed on #\($0)", "") }
+                    populateCrowdedNotch(ui, sessions: sessions, now: now)
+                default:
+                    pinned = notices
+                }
+                _ = external.applySnapshot(source: source, notices: pinned, generation: generation)
+                ui.signalsExpanded = self == .disclosed
+            }
+            return external
+        }
+
+        private func populateCrowdedNotch(_ ui: IslandUI, sessions: SessionStore, now: Date) {
+            let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                                      visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 950),
+                                      safeAreaTop: 32, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)
+            ui.notch = DisplayGeometry.placement(on: display).notch
+            ui.notices.raise(.restartAfterUpdate)
+            sessions.clock = { now }
+            for index in 1...12 {
+                let event: [String: Any] = [
+                    "session_id": "working-\(index)", "hook_event_name": "UserPromptSubmit",
+                    "cwd": Snapshot.demoRoot.path, "prompt": "Check the pull request"
+                ]
+                sessions.ingest(["ts": now.timeIntervalSince1970 - 10, "event": event], replay: true)
+            }
+        }
+
+        private func populateBrief(_ ui: IslandUI, sessions: SessionStore, external: ExternalNoticeStore, now: Date) {
+            func send(_ id: String, _ name: String, ago: TimeInterval, fields: [String: Any]) {
+                var event = fields
+                event["hook_event_name"] = name
+                event["session_id"] = id
+                event["cwd"] = Snapshot.demoRoot.appendingPathComponent("Projects").path
+                sessions.ingest(["ts": now.timeIntervalSince1970 - ago, "event": event])
+            }
+            sessions.clock = { now.addingTimeInterval(-300) }
+            for (id, title) in [(Self.askingID, Snapshot.longTitle),
+                                ("finished", "Refresh the onboarding copy"),
+                                ("failed", "Validate the fixture bundle")] {
+                send(id, "SessionStart", ago: 400, fields: ["source": "startup", "session_title": title])
+            }
+            ui.returnBrief.sample(isAway: true, store: sessions, external: external)
+            sessions.clock = { now }
+
+            send(Self.askingID, "PreToolUse", ago: 110, fields: [
+                "tool_name": "AskUserQuestion", "tool_input": ["questions": [
+                    ["question": "Install the hooks globally or only for this project?",
+                     "options": [["label": "Global"], ["label": "This project"]]]
+                ]]
+            ])
+            send("finished", "Stop", ago: 90, fields: ["last_assistant_message": "The copy is ready to review."])
+            send("failed", "StopFailure", ago: 60, fields: ["error": "The fixture bundle could not be loaded."])
+        }
+
+        private static func demoCost(now: Date, support: URL) -> TaskUsage {
+            let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
+                                  claudeStatus: .installed, showCodex: false, clock: { now })
+            usage.setShowClaudeCost(true)
+            usage.receive(["kind": "usage", "agent": "claude", "session_id": askingID,
+                           "total_cost_usd": 0.84, "ts": now.timeIntervalSince1970])
+            return usage
+        }
+    }
 
     static func demoHistory() -> [HistoryEntry] {
         let projects = demoRoot.appendingPathComponent("Projects").path
@@ -1049,13 +1176,16 @@ enum Snapshot {
         return store
     }
 
-    /// A stand-in for wallpaper, menu bar and the physical notch (200 x 37 pt).
+    /// A stand-in for wallpaper, menu bar and the physical notch.
     struct Backdrop: View {
+        var notch = CGSize(width: 200, height: 37)
+        var hasNotch = true
+
         var body: some View {
             ZStack(alignment: .top) {
                 LinearGradient(colors: [Color(hex: "2B3550"), Color(hex: "6E6A86"), Color(hex: "C9A79A")],
                                startPoint: .top, endPoint: .bottom)
-                Rectangle().fill(.black.opacity(0.28)).frame(height: 37)
+                Rectangle().fill(.black.opacity(0.28)).frame(height: notch.height)
                 HStack {
                     Text("  Terminal   Shell   Edit   View   Window   Help")
                     Spacer()
@@ -1063,10 +1193,12 @@ enum Snapshot {
                 }
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
-                .frame(height: 37)
-                UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
-                    .fill(.black)
-                    .frame(width: 200, height: 37)
+                .frame(height: notch.height)
+                if hasNotch {
+                    UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
+                        .fill(.black)
+                        .frame(width: notch.width, height: notch.height)
+                }
             }
         }
     }

@@ -27,7 +27,10 @@ enum IslandTarget: Hashable {
     case automationSettings
     case dismissJumpRecovery
     case notice(NoticeAction)  // the button on a status notice
-    case externalNotice(ExternalNoticeAction)  // an external signal row or its controls
+    case externalNotice(ExternalNoticeAction, receivedOrder: UInt64? = nil)
+    case signalsDisclosure
+    case returnBriefSession(id: String, context: UUID)
+    case dismissReturnBrief
     case approval(ApprovalAction)  // a control of the approval card or of a stub under it
     case approvalSessionDetails(String)
     case approvalSessionDismiss(String)
@@ -58,11 +61,23 @@ enum IslandTarget: Hashable {
 
     /// The external signal `(source, id)` an external notice target stands for.
     var externalNoticeKey: ExternalNoticeKey? {
-        if case .externalNotice(let action) = self { return action.key }
+        if case .externalNotice(let action, _) = self { return action.key }
+        return nil
+    }
+
+    var externalNoticeOrder: UInt64? {
+        if case .externalNotice(_, let order) = self { return order }
         return nil
     }
 
     var isExternalNoticeTarget: Bool { externalNoticeKey != nil }
+
+    var isSignalTarget: Bool {
+        switch self {
+        case .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief: true
+        default: false
+        }
+    }
 
     var agentTreeSessionID: String? {
         switch self {
@@ -90,7 +105,7 @@ enum IslandTarget: Hashable {
     /// Whether a click on this target must pass row-aim settling (`AimGuard`) so rows shifting under
     /// a stationary pointer never misroute a click to another session or external signal.
     var requiresRowAim: Bool {
-        namesSession || isExternalNoticeTarget
+        namesSession || isSignalTarget
     }
 
     /// The same row, whether the pointer is on the row or on its × / detail toggle.
@@ -99,7 +114,9 @@ enum IslandTarget: Hashable {
         // A peek may switch between local review and an external jump without changing sessions.
         if case .reviewPeek = self { return false }
         if case .reviewPeek = other { return false }
-        if let ext = externalNoticeKey { return ext == other.externalNoticeKey }
+        if let ext = externalNoticeKey {
+            return ext == other.externalNoticeKey && externalNoticeOrder == other.externalNoticeOrder
+        }
         guard let id = sessionID else { return false }
         return id == other.sessionID
     }
@@ -110,7 +127,8 @@ enum IslandTarget: Hashable {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
         case .open, .reviewPeek, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
-             .externalNotice, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
+             .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief,
+             .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
         case .settings(let action): action.inList
         }
     }
@@ -120,12 +138,12 @@ enum IslandTarget: Hashable {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
             .sessions
-        case .externalNotice:
+        case .externalNotice, .returnBriefSession, .dismissReturnBrief:
             .externalSignals
         case .settings(let action):
             action.inList ? .subMode : nil
         case .open, .reviewPeek, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
-             .newTask, .notice, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
+             .newTask, .notice, .signalsDisclosure, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil
         }
     }

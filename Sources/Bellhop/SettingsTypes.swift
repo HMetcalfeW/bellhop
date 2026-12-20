@@ -125,8 +125,8 @@ enum SettingsAction: Hashable {
     case appearance(AppearanceAction)
     case toggleHook(AgentID), confirmHookOff(AgentID), cancelHookOff, repairHook(AgentID)
     case toggleApproval(AgentID), confirmApprovalOn(AgentID), cancelApprovalOn, repairApproval(AgentID)
-    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
-    case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
+    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
+    case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
     // About's Updates group.
@@ -138,7 +138,7 @@ enum SettingsAction: Hashable {
     /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
     /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
     /// configured Phone page, whose controls `PhoneSettingsAction.inList` names. The Sounds sections
-    /// scroll under the two master rows, so a slot's edit and play targets are in the list too.
+    /// scroll under the two master rows, and General scrolls as a whole.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
@@ -147,7 +147,9 @@ enum SettingsAction: Hashable {
              .smart(.chooseModel),
              .toggleHook, .repairHook, .confirmHookOff, .cancelHookOff,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
-             .editSlot, .playSlot:
+             .editSlot, .playSlot,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut:
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
@@ -155,9 +157,7 @@ enum SettingsAction: Hashable {
         case .open, .back, .toggleEnabled, .resetSlot, .tab,
              .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-             .smart,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .smart, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
         }
@@ -180,8 +180,9 @@ enum SettingsAction: Hashable {
              .cancelClipDeletion, .confirmClipDeletion,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
-             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
@@ -221,7 +222,7 @@ enum SettingsLayout {
 
     static func visibleHeight(for route: SettingsRoute?, preferred: CGFloat, available: CGFloat) -> CGFloat {
         switch route {
-        case .root, .appearance, nil: min(preferred, available)
+        case .root, .appearance, .general, nil: min(preferred, available)
         default: preferred
         }
     }
@@ -251,8 +252,7 @@ enum SettingsLayout {
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
-    /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
-    static let general: CGFloat = 320 + SettingsMetrics.rowHeight
+    static let general: CGFloat = 320 + 3 * SettingsMetrics.rowHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.

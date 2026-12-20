@@ -411,20 +411,27 @@ private struct ApprovalSwitchRow: View {
 
 // MARK: - General
 
-/// Four switches, the Usage group, then the global shortcuts: the hot key is shown and not editable.
 struct SettingsGeneralPage: View {
     let model: SettingsModel
     let ui: IslandUI
 
     var body: some View {
+        SettingsScrollList(keyRows: { model.keyRows }, reveal: model.reveal) {
+            content
+        }
+    }
+
+    private var content: some View {
         let state = model.systemState
-        MenuPage {
+        return MenuPage {
             VStack(spacing: 0) {
                 switchRow("Open at Login", on: state.openAtLogin, action: .toggleLogin, place: .first)
                 switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
                 switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .middle)
                 switchRow("Show pull requests (uses GitHub CLI)", on: state.pullRequestsOn,
-                          action: .togglePullRequests, place: .last, enabled: state.githubCLIFound)
+                          action: .togglePullRequests, place: .middle, enabled: state.githubCLIFound)
+                switchRow("Show external signals", on: state.showExternalSignals,
+                          action: .toggleExternalSignals, place: .last)
                 if let error = state.loginError { errorLine(error) }
             }
             usageGroup(state).padding(.top, groupGap)
@@ -444,17 +451,16 @@ struct SettingsGeneralPage: View {
     /// replaces the footnote, in the same line. An agent without usage is a dimmed row, and a line under
     /// the group says why.
     private func usageGroup(_ state: SystemSettingsState) -> some View {
-        let rows = SystemRows.usageRows(state)
-        let agyRow = rows.contains { $0.agent == .agy && $0.unavailable == nil }
+        let rows = SystemRows.usageControls(state)
         return VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.agent) { index, row in
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                 usageRow(row, place: RowPlace(index, of: rows.count))
             }
             if state.claudeUsageError != nil || state.shownAgyUsageError != nil {
                 if let error = state.claudeUsageError { errorLine(error) }
                 if let error = state.shownAgyUsageError { errorLine(error) }
-            } else {
-                SettingsGroupFooter(text: agyRow ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote)
+            } else if let note = SystemRows.usageFootnote(for: state) {
+                SettingsGroupFooter(text: note)
             }
             ForEach(SystemRows.usageNotes(state), id: \.self) { note in
                 Text(note)
