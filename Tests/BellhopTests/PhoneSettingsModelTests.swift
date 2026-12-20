@@ -72,6 +72,8 @@ import Testing
         var effects: [SettingsEffect] { effectLog.values }
         var copied: [String] { copies.values }
         var pairingStarts: Int { pairingTransportCalls.values.count }
+        var pairingServers: [String] { pairingTransportCalls.values }
+        var relayReads: Int { relayInputs.values.count }
         var copySucceeds: Bool {
             get { copies.succeeds }
             set { copies.succeeds = newValue }
@@ -83,13 +85,15 @@ import Testing
         }
         private let effectLog = Log<SettingsEffect>()
         private let copies = Log<String>()
-        private let pairingTransportCalls = Log<Int>()
+        private let pairingTransportCalls = Log<String>()
+        private let relayInputs = Log<String?>()
 
         init(paired: Bool = false, sends: Bool = true, failLoad: Bool = false, away: Bool = false,
              storedConfig: RelayConfig? = nil,
              previewCompanionStatus: CompanionStatus? = nil,
              previewSetup: PhonePairing.State? = nil, previewAwaitingPhone: Bool = false,
              secret: Secret = Secret(), notifications: PhoneNotifications? = nil,
+             copiedRelay: String? = "https://relay.example",
              roster: [AgentDescriptor] = AgentDescriptor.all) throws {
             self.secret = secret
             if let storedConfig {
@@ -99,13 +103,16 @@ import Testing
             }
             secret.failLoad = failLoad
             let pairing = PhonePairing(clock: Clock(), randomBytes: { Data(repeating: 6, count: 32) },
-                                       makeTransport: { [pairingTransportCalls] _, _ in
-                pairingTransportCalls.values.append(1)
+                                       makeTransport: { [pairingTransportCalls] server, _ in
+                pairingTransportCalls.values.append(server.absoluteString)
                 throw TestFailure.unavailable
             })
             phone = PhoneSettingsModel(roster: roster, pairing: pairing, previewSetup: previewSetup,
                                        previewCompanionStatus: previewCompanionStatus,
-                                       previewAwaitingPhone: previewAwaitingPhone, copy: { [copies] topic in
+                                       previewAwaitingPhone: previewAwaitingPhone, readRelay: { [relayInputs] in
+                relayInputs.values.append(copiedRelay)
+                return copiedRelay
+            }, copy: { [copies] topic in
                 copies.values.append(topic)
                 return copies.succeeds
             })
@@ -126,7 +133,6 @@ import Testing
         func act(_ action: PhoneSettingsAction) { model.perform(.phone(action)) }
         func startManual() {
             act(.setup)
-            act(.manual)
         }
     }
 
@@ -156,9 +162,8 @@ import Testing
         #expect(rig.secret.data == nil)
         rig.act(.setup)
         #expect(rig.model.route == .phonePairing)
-        #expect(rig.phone.setupState == .failed(.unavailable))
-        #expect(rig.model.keyRows == [.phone(.restart), .phone(.manual), .phone(.cancelPairing)])
-        rig.act(.manual)
+        #expect(rig.model.keyRows == [.phone(.copyTopic), .phone(.confirmPairing), .phone(.cancelPairing)])
+        #expect(rig.pairingStarts == 0)
         guard case .manual(let setup) = rig.phone.setupState else {
             Issue.record("Expected manual subscription details")
             return
@@ -473,7 +478,7 @@ import Testing
         #expect(rig.model.isShown && rig.model.route == .phoneInstall)
         #expect(PhonePairing.companionURL.absoluteString == "https://hmetcalfew.github.io/bellhop/remote/app/")
         #expect(rig.pairingStarts == 0 && rig.phone.setupState == .idle)
-        #expect(!rig.effects.contains(.protectPhonePairing(true)))
+        #expect(!rig.effects.contains(.protectPhonePairing(true)) && rig.relayReads == 0)
         rig.act(.confirmPairing)
         #expect(rig.secret.data == nil && rig.pairingStarts == 0)
         rig.act(.startCompanionPairing)
@@ -483,12 +488,45 @@ import Testing
         rig.act(.manual)
         #expect(rig.phone.setupState == .failed(.unavailable))
         rig.act(.restart)
-        #expect(rig.pairingStarts == 2 && rig.phone.pairingCompanion)
+        #expect(rig.pairingServers == ["https://relay.example", "https://relay.example"])
+        #expect(rig.relayReads == 1 && rig.phone.pairingCompanion)
         rig.model.perform(.back)
         #expect(rig.model.route == .phoneInstall && rig.phone.setupState == .idle)
         #expect(rig.effects.last == .protectPhonePairing(false))
         rig.act(.setup)
         #expect(rig.model.route == .phonePairing && !rig.phone.pairingCompanion)
+    }
+
+    @Test(arguments: [false, true])
+    func sleepingLeavesThePairingPageAndRequiresAnExplicitRelayPasteToResume(upgrading: Bool) throws {
+        let rig = try Rig(paired: upgrading)
+        let saved = rig.secret.data
+        let start: PhoneSettingsAction = upgrading ? .upgradeCompanion : .connectCompanion
+        rig.act(start)
+        rig.act(.startCompanionPairing)
+        #expect(rig.model.route == .phonePairing && rig.pairingStarts == 1)
+
+        rig.model.phonePairingWillSleep()
+        #expect(rig.model.route == .phone && rig.phone.setupState == .idle)
+        #expect(!rig.phone.pairingCompanion && !rig.phone.upgradingCompanion)
+        #expect(rig.secret.data == saved)
+        rig.act(.restart)
+        rig.act(start)
+        #expect(rig.model.route == .phoneInstall && rig.relayReads == 1 && rig.pairingStarts == 1)
+        rig.act(.startCompanionPairing)
+        #expect(rig.relayReads == 2 && rig.pairingStarts == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func rejectingTheDefaultRelayKeepsTheInstallPageAndSavedState(upgrading: Bool) throws {
+        let rig = try Rig(paired: upgrading, copiedRelay: "https://NTFY.SH.:443/path/")
+        let original = rig.secret.data
+        rig.act(upgrading ? .upgradeCompanion : .connectCompanion)
+        rig.act(.startCompanionPairing)
+
+        #expect(rig.model.route == .phoneInstall && rig.phone.notice?.isError == true)
+        #expect(rig.relayReads == 1 && rig.pairingStarts == 0)
+        #expect(rig.secret.data == original && rig.secret.saveCount == 0)
     }
 
     @Test(arguments: [false, true])
@@ -842,8 +880,11 @@ import Testing
         #expect(rig.phone.confirmingRepair && rig.secret.data != nil && rig.pairingStarts == 0)
         rig.secret.failDelete = false
         rig.act(.confirmDisconnect)
+        #expect(rig.model.route == .phoneInstall)
+        #expect(rig.secret.data == nil && rig.pairingStarts == 0 && rig.relayReads == 0)
+        rig.act(.startCompanionPairing)
         #expect(rig.model.route == .phonePairing && rig.phone.pairingCompanion)
-        #expect(rig.secret.data == nil && rig.pairingStarts == 1)
+        #expect(rig.pairingStarts == 1 && rig.relayReads == 1)
     }
 
     @Test func legacyPairingCannotUseCompanionApprovalControls() throws {

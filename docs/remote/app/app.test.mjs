@@ -154,14 +154,25 @@ test("worker caches static assets only and shows a generic notification for malf
   const listeners = new Map();
   const cached = [];
   const deletedCaches = [];
-  const previousCache = `bellhop-companion:${scope.pathname}:v2`;
+  const previousCache = `bellhop-companion:${scope.pathname}:v3`;
   const notifications = [];
   const opened = [];
   const source = (await readFile(here("worker.mjs"), "utf8")).replace(/^import .*;\s*/, "");
   vm.runInNewContext(source, {
-    URL, validRid, parsePush,
+    URL, Request, validRid, parsePush,
     caches: {
-      open: async () => ({ addAll: (assets) => cached.push(...assets), match: async (url) => url }),
+      open: async (name) => {
+        assert.notEqual(name, previousCache);
+        return {
+          addAll: (assets) => {
+            for (const request of assets) {
+              assert.equal(request.cache, "reload");
+              cached.push(request.url);
+            }
+          },
+          match: async (url) => url,
+        };
+      },
       keys: async () => [previousCache, "other-app-cache"],
       delete: async (name) => deletedCaches.push(name),
     },
@@ -384,7 +395,7 @@ test("navigation during a send reservation blocks signing even before hashchange
   assert.deepEqual(calls, { sign: 0, publish: 0 });
 });
 
-async function fakeMac(t, { invalidReveal = false } = {}) {
+async function fakeMac(t, { invalidReveal = false, noReply = false } = {}) {
   const { kEnc, kAck, pid, server, topics } = pairing;
   const nMac = new Uint8Array(32).fill(19);
   const data = [await relay.sealCommit(kEnc, pid, await relay.pairingCommitment(nMac))];
@@ -419,7 +430,7 @@ async function fakeMac(t, { invalidReveal = false } = {}) {
       phoneKey = await importPublicKey(publicRaw);
       code = await relay.pairingCode(nMac, fromBase64url(hello.n), publicRaw);
       const reveal = invalidReveal ? new Uint8Array(32).fill(20) : nMac;
-      data.push(await relay.sealReveal(kEnc, pid, reveal));
+      if (!noReply) data.push(await relay.sealReveal(kEnc, pid, reveal));
       posts.push("hello");
     } else if (message.t === "companion") {
       const signed = new TextEncoder().encode(["bellhop-companion-v1", pid, message.box].join("\n"));
@@ -520,6 +531,123 @@ test("a reveal with a mismatched commitment never offers confirmation", async (t
   await app.node("pair-link-submit").onclick();
   assert.equal(app.node("pair-code").textContent, "");
   assert.equal(app.node("match").hidden, true);
-  assert.match(app.node("pair-status").textContent, /^Pairing stopped/);
+  assert.match(app.node("pair-status").textContent, /invalid pairing response/);
   assert.deepEqual(fake.posts, ["hello"]);
+});
+
+test("pairing timeouts distinguish the first Mac message from the reply after hello", async (t) => {
+  for (const afterHello of [false, true]) {
+    await t.test(afterHello ? "after hello" : "before hello", async (t) => {
+      const fake = await fakeMac(t, { noReply: true });
+      const original = globalThis.fetch;
+      const clock = t.mock.method(Date, "now", () => epoch);
+      t.mock.method(globalThis, "fetch", async (url, init) => {
+        if (init.method === "GET" && (!afterHello || fake.posts.length)) {
+          clock.mock.mockImplementation(() => epoch + 20_001);
+          return new Response("");
+        }
+        return original(url, init);
+      });
+      const app = await openApp();
+      app.node("pair-link").value = fake.link;
+      await app.node("pair-link-submit").onclick();
+      assert.match(app.node("pair-status").textContent, afterHello ? /didn’t reply after your iPhone connected/ : /waited for the first message/);
+      assert.equal(app.node("match").hidden, true);
+      assert.deepEqual(fake.posts, afterHello ? ["hello"] : []);
+      const message = app.node("pair-status").textContent;
+      app.node("cancel-pair").onclick();
+      assert.equal(app.node("unpaired").hidden, false);
+      assert.equal(app.node("scan-status").textContent, message);
+    });
+  }
+});
+
+test("pairing network and setup failures show safe instructions", async (t) => {
+  for (const reason of ["network", "setup"]) {
+    await t.test(reason, async (t) => {
+      const fake = await fakeMac(t);
+      const sensitive = "https://private.example.test/sensitive";
+      if (reason === "network") {
+        t.mock.method(globalThis, "fetch", async () => { throw new TypeError(sensitive); });
+      } else {
+        t.mock.method(crypto.subtle, "generateKey", async () => { throw new DOMException(sensitive, "NotSupportedError"); });
+      }
+      const app = await openApp();
+      app.node("pair-link").value = fake.link;
+      await app.node("pair-link-submit").onclick();
+      assert.match(app.node("pair-status").textContent, reason === "network" ? /Check your iPhone’s connection/ : /can’t prepare pairing/);
+      assert.ok(!app.node("pair-status").textContent.includes(sensitive));
+      assert.equal(app.node("match").hidden, true);
+      assert.deepEqual(fake.posts, []);
+    });
+  }
+});
+
+test("cancelling a pending hello keeps a later pairing message on screen", async (t) => {
+  const fake = await fakeMac(t);
+  const original = globalThis.fetch;
+  let unblock, sending;
+  const hold = new Promise((resolve) => { unblock = resolve; });
+  const started = new Promise((resolve) => { sending = resolve; });
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "POST") {
+      sending();
+      await hold;
+    }
+    return original(url, init);
+  });
+  const app = await openApp();
+  app.node("pair-link").value = fake.link;
+  const first = app.node("pair-link-submit").onclick();
+  await started;
+  app.node("cancel-pair").onclick();
+  app.node("pair-link").value = scope.href + "#v=1&s=" + fixture.deriveInput;
+  await app.node("pair-link-submit").onclick();
+  unblock();
+  await first;
+  assert.match(app.node("pair-status").textContent, /ntfy\.sh blocks replies/);
+  assert.equal(app.node("match").hidden, true);
+  assert.deepEqual(fake.posts, ["hello"]);
+});
+
+test("a public ntfy QR explains the browser restriction before contacting the relay", async (t) => {
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request"); });
+  const app = await openApp();
+  for (const suffix of ["", "&u=" + encodeURIComponent("https://NTFY.sh.:443/")]) {
+    app.node("pair-link").value = scope.href + "#v=1&s=" + fixture.deriveInput + suffix;
+    await app.node("pair-link-submit").onclick();
+    assert.match(app.node("pair-status").textContent, /ntfy\.sh.*self-hosted HTTPS ntfy/i);
+    assert.equal(app.node("match").hidden, true);
+    assert.equal(app.node("pair-link").value, "");
+    app.node("cancel-pair").onclick();
+  }
+  assert.equal(network.mock.callCount(), 0);
+});
+
+test("a rejected relay read or hello shows actionable status without sending another hello", async (t) => {
+  const cases = [
+    ["GET", 429, /limiting requests/],
+    ["GET", 401, /denied access/],
+    ["POST", 403, /denied access/],
+    ["POST", 503, /relay returned an error/],
+  ];
+  for (const [method, status, message] of cases) {
+    await t.test(`${method} ${status}`, async (t) => {
+      const fake = await fakeMac(t);
+      const read = globalThis.fetch;
+      const sensitive = "https://private.example.test/sensitive";
+      const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+        if (init.method !== method) return read(url, init);
+        return new Response(sensitive, { status });
+      });
+      const app = await openApp();
+      app.node("pair-link").value = fake.link;
+      await app.node("pair-link-submit").onclick();
+      assert.match(app.node("pair-status").textContent, message);
+      assert.ok(!app.node("pair-status").textContent.includes(sensitive));
+      assert.equal(app.node("match").hidden, true);
+      assert.equal(app.node("pair-link").value, "");
+      assert.equal(fetch.mock.calls.filter(({ arguments: [, init] }) => init.method === method).length, 1);
+    });
+  }
 });

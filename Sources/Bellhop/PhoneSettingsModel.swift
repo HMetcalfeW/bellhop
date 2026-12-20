@@ -50,6 +50,7 @@ final class PhoneSettingsModel {
     private let previewUpgradingCompanion: Bool
     private let onComparison: () -> Void
     private let copy: (String) -> Bool
+    private let readRelay: () -> String?
     let roster: [AgentDescriptor]
 
     static let externalProvenanceFooter =
@@ -73,6 +74,7 @@ final class PhoneSettingsModel {
     private(set) var pairingCompanion: Bool
 
     private var upgradeSourceID: String?
+    private var companionRelay: String?
     private var retrySetup: PhonePairing.State?
     @ObservationIgnored private var pendingConfig: RelayConfig?
     @ObservationIgnored private var testAttempt: UUID?
@@ -84,6 +86,7 @@ final class PhoneSettingsModel {
          previewUpgradeStatus: CompanionStatus? = nil, previewUpgradingCompanion: Bool = false,
          externalAlertsEnabled: Bool = false,
          onComparison: @escaping () -> Void = {},
+         readRelay: @escaping () -> String? = { NSPasteboard.general.string(forType: .string) },
          copy: @escaping (String) -> Bool = { topic in
              let pasteboard = NSPasteboard.general
              let item = PhoneSettingsModel.topicPasteboardItem(topic)
@@ -101,6 +104,7 @@ final class PhoneSettingsModel {
         self.externalAlertsEnabled = externalAlertsEnabled
         self.onComparison = onComparison
         self.copy = copy
+        self.readRelay = readRelay
     }
 
     // The existing SettingsModel is also used by off-main sound model tests. Phone services
@@ -394,25 +398,37 @@ final class PhoneSettingsModel {
     }
 
     @MainActor
-    func startPairing(manually: Bool = false, companion: Bool = false) {
+    func companionRelayFromPasteboard() -> String? {
+        do {
+            return try PhonePairing.companionRelay(readRelay())
+        } catch {
+            notice = SettingsStatus(text: error.localizedDescription, isError: true)
+            return nil
+        }
+    }
+
+    @MainActor
+    func startPairing(companion: Bool = false, relay: String? = nil) {
         if upgradingCompanion, !companion || !canStartCompanionUpgradePairing { return }
+        let server = relay ?? companionRelay
+        if companion, server == nil { return }
         clearPairing()
         let service = pairing ?? PhonePairing()
         pairing = service
         pairingCompanion = companion
         service.onComparison = onComparison
-        if companion {
-            service.startCompanion(upgradingFrom: upgradeSourceID)
-        } else if manually {
-            service.startManual()
+        if companion, let server {
+            companionRelay = server
+            service.startCompanion(options: .init(server: server), upgradingFrom: upgradeSourceID)
         } else {
-            service.startQR()
+            service.startManual()
         }
     }
 
     @MainActor
     func clearPairing(keepingUpgradeIntent: Bool = true) {
         pairing?.cancel()
+        companionRelay = nil
         if !keepingUpgradeIntent { upgradeSourceID = nil }
         pairingCompanion = keepingUpgradeIntent && upgradingCompanion
         pendingConfig = nil

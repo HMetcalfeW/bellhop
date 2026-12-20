@@ -17,14 +17,18 @@ The code is the reference. Where this document and the code differ, the code is 
 |---|---|
 | Legacy phone page | `docs/remote/relay.mjs` (protocol helpers and legacy page wiring), `docs/remote/index.html` |
 | iPhone companion | `docs/remote/app/`, `Sources/Bellhop/CompanionProtocol.swift`, `CompanionConnection.swift`, `WebPush.swift` |
-| Browser tests and vectors | `docs/remote/relay.test.mjs`, `docs/remote/app/app.test.mjs`, `docs/remote/app/interop.json`. Run `node --test docs/remote/` with Node.js 22 or later |
+| Browser tests and vectors | `docs/remote/relay.test.mjs`, `docs/remote/app/app.test.mjs`, `docs/remote/app/interop.json`. Run `node --test docs/remote/*.test.mjs docs/remote/app/*.test.mjs` with Node.js 22 or later |
 | Mac: keys, boxes, messages, reply verifier | `Sources/Bellhop/RelayCrypto.swift`, `Sources/Bellhop/RelayProtocol.swift` |
 | Mac: pairing, requests, acknowledgements, transport | `PhonePairing.swift`, `PhoneNotifications.swift`, `ApprovalCoordinator.swift`, `ApprovalPending.swift`, `NtfyTransport.swift`, all in `Sources/Bellhop/` |
 | Mac vectors | `RelayVectors` in `Tests/BellhopTests/RelayCryptoTests.swift` |
 
 ## Channels
 
-Relay messages go through one ntfy server, `https://ntfy.sh` unless the user chose another. Its
+Each pairing uses one ntfy server. Manual alerts default to `https://ntfy.sh`.
+[ntfy.sh blocks publishing from other websites](https://docs.ntfy.sh/publish/#publishing-from-a-website)
+even with a token, so browser pairing needs a self-hosted server that accepts cross-origin
+reads and writes from the phone app. The iPhone setup screen takes the server's base URL
+only on an explicit paste, without credentials, and includes it in the private QR. The server's
 address must be `https` with no userinfo, query or fragment. An optional access token is sent as
 `Authorization: Bearer <token>`. Neither side follows a redirect, because a redirect could carry a
 topic to another host. A pairing has three topics, derived under Keys and topics:
@@ -226,7 +230,8 @@ has no live hook waiter and leaves approvals off. Each agent requires its own op
 `WebPush.swift` sends to the validated Apple subscription endpoint over HTTPS using
 RFC 8291 and RFC 8292. The payload holds a version, a generic category and, for a targeted
 alert, an opaque request ID. Apple receives a push to the subscription and ntfy sees relay
-topics, encrypted boxes, signed reply envelopes and delivery metadata. Request details stay
+topics, encrypted boxes, signed reply envelopes and delivery metadata. The relay can read
+the decision, receipt status and opaque pairing and request IDs. Request details stay
 inside the authenticated boxes. The service worker displays a generic alert even for malformed
 push data, with no request details or lock-screen actions. The worker caches only the static
 app assets and shared relay module.

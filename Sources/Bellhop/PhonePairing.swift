@@ -18,10 +18,13 @@ final class PhonePairing {
 
     enum Failure: LocalizedError, Equatable {
         case invalidServer, invalidPage, invalidToken, unavailable, expired, multipleDevices, companionSaveFailed
+        case companionRelayRequired, companionRelayTooLong
 
         var errorDescription: String? {
             switch self {
             case .invalidServer: return "Enter a plain HTTPS address for the ntfy server."
+            case .companionRelayRequired: return "Copy your own HTTPS ntfy server URL. It must allow browser access without credentials."
+            case .companionRelayTooLong: return "This relay URL is too long for the pairing code. Use a shorter HTTPS address."
             case .invalidPage: return "Enter a plain HTTPS address for the Bellhop Remote page."
             case .invalidToken: return "Enter a valid ntfy access token."
             case .unavailable: return "Pairing was interrupted. Start again or set up by hand."
@@ -104,10 +107,31 @@ final class PhonePairing {
         startQR(options: options, companion: false)
     }
 
-    func startCompanion(options: Options = Options(), upgradingFrom sourceID: String? = nil) {
-        var options = options
-        options.pageURL = Self.companionURL.absoluteString
-        startQR(options: options, companion: true, upgradingFrom: sourceID)
+    func startCompanion(options: Options, upgradingFrom sourceID: String? = nil) {
+        do {
+            let server = try Self.companionRelay(options.token == nil ? options.server : nil)
+            startQR(options: Options(server: server, pageURL: Self.companionURL.absoluteString),
+                    companion: true, upgradingFrom: sourceID)
+        } catch {
+            cancel()
+            state = .failed(error)
+        }
+    }
+
+    static func companionRelay(_ value: String?) throws(Failure) -> String {
+        guard let value, let server = httpsAddress(value, forServer: true),
+              let url = URL(string: server), let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              host != "ntfy.sh", !host.hasSuffix(".ntfy.sh"), url.port != 0 else {
+            throw .companionRelayRequired
+        }
+        var sizingConfig = RelayConfig(secret: Data(repeating: 0, count: 32))
+        sizingConfig.server = server
+        sizingConfig.pageURL = companionURL.absoluteString
+        // The iPhone's fallback scanner supports byte-mode QR through version 9/M.
+        guard let link = pairingURL(sizingConfig), link.absoluteString.utf8.count <= 175 else {
+            throw .companionRelayTooLong
+        }
+        return server
     }
 
     private func startQR(options: Options, companion: Bool, upgradingFrom sourceID: String? = nil) {

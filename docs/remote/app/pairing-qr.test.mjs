@@ -62,6 +62,55 @@ const badFragment = rows(`
   1fdcf4d193e
 `);
 
+const versionSevenLink = link + "&u=" + encodeURIComponent("https://r.test");
+const versionSevenCode = rows(`
+  1fc2478ff17f 1054a80ae241 174eddfe425d 174f538e235d
+  175a95f4ef5d 1044e31c6841 1fd55555557f be913ad00
+  154a47fbf512 2a269b30095 10663ad25397 1124b43636a2
+  10c82e5ffc70 c3f7e6b908a 3cd9539a31f 1d02000a78a0
+  1b666f9f7cf5 faefa90100a 16599515165f ca870919d90
+  19fd0fff77f5 31f4b192113 175529599957 d1a1f1fa710
+  bf1b9fdfffb 1f2679e10307 4c8cc6b5167 dbdc609b7d0
+  469a2dd9820 170605b802ca aeba063795f 4201f0a39e0
+  16d359cf3d95 cacb380204a 15210d535ff f39528b9060
+  135469f175f5 12bf11a113 1fcf4d563b57 1048c111a113
+  1750e1f7fff9 174fcc0001ad 175651135bf7 104bcf53b302
+  1fdc2b31f753
+`);
+const customRelayLink = link + "&u=" + encodeURIComponent("https://relay.example.org");
+const customRelayCode = rows(`
+  1fc7a1d77e17f 1042ca9b01f41 1744975e4f35d 17464c248c25d
+  1743077cdb05d 105d19447cc41 1fd555555557f 894c78dc00
+  12d4977f69ca0 1a21b2880b88b 8c0f9d87fa2b 14bd453f09e72
+  d68a55fffd37 108d3b09a69ad d440d1094381 1682cd626b672
+  1608a3f075b4 e240767e1693 17fac45a62937 e93d67cc6bb7
+  7e0e017ed849 d22908600016 5f6357dbd1fb 131b374635f12
+  1b507857fd951 716a8452491f bf2cc7dc7dfd c94ce8b3b9a3
+  4d011121b481 12844bf382651 15660bceb57ff a224d5a72c6
+  1ce8b0614b001 182690e088242 1a48f624f3953 6ab334fb0571
+  dfdcd57fb549 2af66c12cb22 8d7129a83549 e27d2a6a9140
+  1c50f07ed99fd 18f1c492d1b 1fc87ad556b5f 105bc7c61f115
+  174b78fd6dbf4 17594dbbb1196 1748f6b481ed0 104f841ef50b0
+  1fdd8a5e23753
+`);
+const versionNineLink = customRelayLink + "x".repeat(175 - customRelayLink.length);
+const versionNineCode = rows(`
+  1fd9af15e0a47f 105ec0c6959e41 174233413b825d 17581e2fe38d5d
+  1749295f3ad45d 1043165105ec41 1fd5555555557f 1f64b123cc00
+  16e2b4dfcef34b 90c88dc10ead 1571bc18428cea 112b2e6378a2b1
+  1f48cf146b8c7f e9df0c408f3a7 10cf2d03e09c93 3a49eb84eb48a
+  6585d84f2e0a5 1bf01840f28d9 13500c4a05e7b8 711f14f9b32a7
+  19e3538e88bbed 70a4aa5e2aeb6 f4d4666949ee6 4b20371174513
+  3f3611fe327fe 111d46511ae31d 1b50df7535cd59 d1a55313ae91a
+  1dfe4c9fb8e1f8 1b92ac74aeba68 15027959ae334 e109ae6ea5adf
+  37bd4710e123e 1c3d23effb9ff1 2732d6766752e f86645fe3c301
+  12dfee1b2b0d23 163a9cf23bc10f 19fa98596af2c1 122328184e5ac0
+  1ccf8c2e38682a 140939f98e1bed 1bc6cac747f000 c27ca3681ff2e
+  252c2df8ef3f5 127e51418f19 1fd98cf5f30756 105c0811559912
+  174f725f638ffd 175ef62e18622d 175fadd4f4dc20 1044a2e515343a
+  1fd85806b4c822
+`);
+
 function raster(code, {
   size = 360, scale = 5.2, angle = 0, stretch = 1, skew = 0, perspective = 0, shift = 0,
   noise = 0, flip = [], mirror = false,
@@ -98,6 +147,19 @@ test("optical pairing samples centered QR frames across scale, rotation, skew an
     ["perspective", { angle: -.23, skew: .12, perspective: .18, noise: 50 }],
   ]) assert.equal(readPairingQR(raster(defaultCode, settings)), link, name);
   assert.equal(readPairingQR(raster(numericCode)), scope.href + "#v=1&s=" + "0".repeat(43));
+});
+
+test("optical pairing decodes longer links in QR versions 7 through 9", () => {
+  for (const [code, expected] of [
+    [versionSevenCode, versionSevenLink], [customRelayCode, customRelayLink],
+    [versionNineCode, versionNineLink],
+  ]) {
+    assert.equal(readPairingQR(raster(code)), expected);
+    const last = code.length - 1;
+    assert.equal(readPairingQR(raster(code, { flip: [[last, last]] })), null, "damaged data");
+    assert.equal(readPairingQR(raster(code, { flip: [[code.length - 11, 0]] })), null, "damaged version");
+    assert.equal(readPairingQR(raster(code, { flip: [[6, (code.length - 1) / 2]] })), null, "damaged alignment");
+  }
 });
 
 test("optical pairing rejects incomplete and damaged symbols", () => {
@@ -163,6 +225,17 @@ test("without BarcodeDetector, an explicit tap scans locally and only accepts va
   assert.equal(c.canvas.width, 0);
   assert.equal(c.video.srcObject, null);
   assert.equal(c.video.hidden, true);
+});
+
+test("the fallback camera hands off a valid custom relay QR and rejects a damaged scan", async () => {
+  const c = camera();
+  await c.start.onclick();
+  await c.scan(raster(customRelayCode, { flip: [[48, 48]] }));
+  assert.deepEqual(c.values, []);
+  await c.scan(raster(customRelayCode));
+  assert.deepEqual(c.values, [customRelayLink]);
+  assert.equal(pairingLink(c.values[0], scope).server, "https://relay.example.org");
+  assert.deepEqual(c.counts(), [1, 1, 1]);
 });
 
 test("the native path accepts only pairing links and releases the camera on success", async () => {

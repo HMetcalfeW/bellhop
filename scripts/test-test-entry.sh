@@ -138,7 +138,8 @@ sys.exit(1 if os.environ.get("FAKE_FAIL_STAGE") == name else 0)
 STUB
 cat > "$fakes/nodebin/node" <<'STUB'
 #!/bin/bash
-[ "$#" -eq 2 ] && [ "$1" = --test ] && [ "$2" = docs/remote/ ] || exit 9
+expected=(--test docs/remote/*.test.mjs docs/remote/app/*.test.mjs)
+[ "$*" = "${expected[*]}" ] || exit 9
 echo "node|$HOME|$BELLHOP_HOME|$CODEX_HOME|$CFFIXED_USER_HOME" >> "$FAKE_DIR/stages.log"
 echo "${TMPDIR-UNSET}" >> "$FAKE_DIR/stagetmp.log"
 [ -z "${FAKE_NODE_FAILS:-}" ]

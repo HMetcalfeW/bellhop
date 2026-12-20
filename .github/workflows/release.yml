@@ -73,7 +73,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Test phone browser
-        run: node --test docs/remote/
+        run: node --test docs/remote/*.test.mjs docs/remote/app/*.test.mjs
 
   release:
     name: Sign, notarize and publish

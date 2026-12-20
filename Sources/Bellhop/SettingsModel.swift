@@ -768,6 +768,15 @@ final class SettingsModel {
         isShown = false
     }
 
+    @MainActor
+    func phonePairingWillSleep() {
+        if route == .phonePairing || route == .phoneInstall {
+            go(.phone)
+        } else {
+            phone.clearPairing(keepingUpgradeIntent: false)
+        }
+    }
+
     private func commandChosen(_ url: URL?, token: Int) {
         guard smart.commandChooserToken == token else { return }
         smart.commandChooserToken = nil
@@ -1121,8 +1130,9 @@ extension SettingsModel {
         case .upgradeCompanion:
             if let destination = phone.beginCompanionUpgrade() { go(destination) }
         case .startCompanionPairing:
+            guard let relay = phone.companionRelayFromPasteboard() else { return }
             go(.phonePairing)
-            phone.startPairing(companion: true)
+            phone.startPairing(companion: true, relay: relay)
         case .continueCompanion: go(.phone)
         case .practiceCompanion, .practiceUpgrade: phone.startCompanionPractice()
         case .toggleCompanionApproval(let agent), .retryCompanionApprovalOff(let agent):
@@ -1132,7 +1142,7 @@ extension SettingsModel {
             phone.startPairing()
         case .subscription: go(.phoneSubscription)
         case .restart: phone.startPairing(companion: phone.pairingCompanion)
-        case .manual: phone.startPairing(manually: true)
+        case .manual: phone.startPairing()
         case .copyTopic: phone.copyTopic(for: route)
         case .confirmPairing:
             if phone.pairingCompanion {
@@ -1167,7 +1177,7 @@ extension SettingsModel {
                 let repair = phone.confirmingRepair
                 if phone.disconnect() {
                     effect(.setExternalPhoneAlerts(false))
-                    if repair { performPhoneAction(.startCompanionPairing) }
+                    if repair { go(.phoneInstall) }
                 }
             }
             shrinking = pageHeight < before

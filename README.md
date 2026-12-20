@@ -296,8 +296,13 @@ page also says how many open sessions may still use the old one.
 
 #### Bellhop on iPhone
 
-The Home Screen companion is a pilot and requires iOS 16.4 or later. It uses Apple Web Push
-for alerts. You can keep using ntfy on iPhone or Android.
+The Home Screen companion is a pilot. It requires iOS 16.4 or later for Apple Web Push
+and a [self-hosted ntfy server](https://docs.ntfy.sh/install/) you trust. Both devices must
+be able to reach its HTTPS address. The server must let the Mac and the web app read and
+publish to the pairing topics without a login, including cross-origin requests from the app.
+Use a private network or another access restriction that covers both devices. Keep topic
+names private. [The public ntfy.sh service blocks sends from other websites](https://docs.ntfy.sh/publish/#publishing-from-a-website).
+For alerts alone, you can keep using the ntfy app without running a server.
 
 1. On the Mac, open **Settings → Phone → Connect iPhone**. If you already use ntfy, choose
    **Set up iPhone** under **Upgrade to Bellhop for iPhone**. Scan the first QR code with your
@@ -306,7 +311,9 @@ for alerts. You can keep using ntfy on iPhone or Android.
    may be in the page menu. Look under **Edit Actions** if **Add to Home Screen** is missing.
    Turn on **Open as Web App** if shown, then tap **Add**. Open Bellhop from its new Home
    Screen icon. [Apple’s installation guide](https://support.apple.com/guide/iphone/iphea86e5236/ios)
-3. On the Mac, choose **Already installed** for the private pairing QR. In the Home Screen app,
+3. On the Mac, copy your ntfy server's HTTPS base URL without a topic, login or token.
+   Choose **Paste relay URL** to display the private pairing QR. Keep that screen open.
+   In the Home Screen app,
    choose **Scan pairing code** if in-app scanning is available. Otherwise, point the iPhone
    Camera at the private QR, use the QR link menu’s **Copy Link** if available, then switch back
    to Bellhop and paste it under **Enter a pairing link → Pair using link**. Keep this link
@@ -342,7 +349,11 @@ when I’m away** and its idle delay, choose alert moments for each agent, and e
 upgrade.
 
 The lock screen shows a generic alert with no request details or reply buttons. The Mac sends
-the alert directly to Apple, and ntfy relays the encrypted request details and signed replies.
+the alert directly to Apple. Request details are encrypted between your Mac and iPhone.
+The relay can read the signed **Allow** or **Deny** decision, the receipt status, random
+identifiers and delivery times. The app sends no interaction history to Bellhop's maintainer.
+You still trust the provider of the web app and its updates. [GitHub Pages logs visitor IP
+addresses](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#data-collection).
 The iPhone keeps the pairing key in its Home Screen app storage. **Match My Mac** follows your
 Mac’s palette, finish and light setting. You can also choose an appearance on the phone.
 
@@ -358,16 +369,11 @@ To return to ntfy, disconnect the iPhone companion and use **Set up ntfy alerts*
 Install ntfy on your iPhone or Android phone and allow notifications for it. On the Mac, open
 **Settings → Phone → Set up ntfy alerts**. [ntfy setup for iPhone and Android](https://docs.ntfy.sh/subscribe/phone/)
 
-- **Pair with the browser.** Scan the Mac’s QR code with your phone camera to open Bellhop’s
-  pairing page. Check that both devices display the same six digits before confirming on the
-  Mac and choosing **They match** on the phone. Then subscribe in ntfy. On Android the page’s
-  **Subscribe in ntfy** link can open the app directly. On iPhone, or if the link does not open
-  ntfy, use **Copy topic** on the phone and add the server and topic in the ntfy app.
-- **Set up by hand.** This works without the Bellhop pairing page. Choose **Set up by hand** on
-  the Mac and add the displayed server and topic in the ntfy app using **Add subscription** or
-  the **+** button. The Mac also shows an ntfy subscription QR for Android when the server
-  supports that link format. Choose **Enable alerts** after subscribing. The default server
-  is `https://ntfy.sh`.
+For the public service, choose **Set up by hand** on
+the Mac and add the displayed server and topic in the ntfy app using **Add subscription** or
+the **+** button. The Mac also shows an ntfy subscription QR for Android when the server
+supports that link format. Choose **Enable alerts** after subscribing. The default server
+is `https://ntfy.sh`.
 
 Bellhop sends a test alert when you confirm setup. Choose **Send test alert** to try again
 after subscribing and check your phone. If Bellhop asks you to reload Phone settings after

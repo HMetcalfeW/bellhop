@@ -74,14 +74,17 @@ struct PhonePairingPage: View {
                         if model.phone.upgradingCompanion {
                             Text("Trying again? Choose Forget this Mac in the iPhone app before scanning a new pairing code.")
                         }
-                        Text(PhonePairing.companionURL.absoluteString)
-                            .textSelection(.enabled)
+                        if let notice = model.phone.notice {
+                            PhoneStatusLine(status: notice)
+                        } else {
+                            Text("Copy your own HTTPS ntfy server URL. It must allow browser access without credentials.")
+                        }
                     }
                     .font(.system(size: 12)).foregroundStyle(Theme.text2)
                     .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 8) {
-                    PhoneButton("Already installed", action: .startCompanionPairing, ui: ui,
+                    PhoneButton("Paste relay URL", action: .startCompanionPairing, ui: ui,
                                 enabled: canStartPairing, primary: true)
                     if model.phone.upgradingCompanion {
                         PhoneButton("Cancel", action: .cancelPairing, ui: ui)

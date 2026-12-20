@@ -1,6 +1,6 @@
 import { isFramed, parseFragment, publish, signReply, toBase64url } from "../relay.mjs";
 import {
-  beginPairing, controlRoundTrip, forgetMac, pairingLink, pushKey, requestsFor,
+  beginPairing, controlRoundTrip, forgetMac, pairingFailureMessage, pairingLink, pushKey, requestsFor,
   reserveSend, savedMac, saveMac, sendControl, validChallenge, waitControl, wasSent,
 } from "./companion.mjs";
 import { bindAppearance } from "./theme.mjs";
@@ -96,13 +96,17 @@ async function pair(input) {
   pairingAbort = abort;
   $("match").hidden = true;
   text("pair-code", "");
+  let retryMessage;
+  $("cancel-pair").textContent = "Cancel";
   $("cancel-pair").onclick = () => {
     abort.abort();
     show("unpaired");
-    text("scan-status", "Pairing cancelled. Start again on your Mac.");
+    text("scan-status", retryMessage ?? "Pairing cancelled. Start again on your Mac.");
   };
   try {
-    const { record, code, deadline } = await beginPairing(parsed, abort.signal, (value) => text("pair-status", value));
+    const { record, code, deadline } = await beginPairing(parsed, abort.signal, (value) => {
+      if (!abort.signal.aborted) text("pair-status", value);
+    });
     abort.signal.throwIfAborted();
     text("pair-code", `${code.slice(0, 3)} ${code.slice(3)}`);
     text("pair-status", "Confirm only if your Mac shows the same six digits.");
@@ -127,8 +131,11 @@ async function pair(input) {
         $("cancel-pair").disabled = false;
       }
     };
-  } catch {
-    if (!abort.signal.aborted) text("pair-status", "Pairing stopped. Get a fresh code on your Mac and try again.");
+  } catch (error) {
+    if (abort.signal.aborted) return;
+    retryMessage = pairingFailureMessage(error);
+    text("pair-status", retryMessage);
+    $("cancel-pair").textContent = "Back to scanning";
   }
 }
 

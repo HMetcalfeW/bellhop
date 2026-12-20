@@ -454,7 +454,7 @@ if [ "$what" != unit ]; then
 fi
 
 if [ "$what" = all ]; then
-  stage "phone browser" guarded_stage node --test docs/remote/
+  stage "phone browser" guarded_stage node --test docs/remote/*.test.mjs docs/remote/app/*.test.mjs
   stage "release" guarded_stage bash "$stages/test-release.sh"
   stage "release-workflow" guarded_stage bash "$stages/test-release-workflow.sh"
   stage "cask" guarded_stage bash "$stages/test-homebrew-cask.sh"

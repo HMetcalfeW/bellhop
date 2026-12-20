@@ -447,6 +447,12 @@ export function parseRequest(plaintext, kind = "req") {
 
 // ---------- ntfy ----------
 
+// ntfy.sh permits browser subscriptions but rejects publishing from other sites,
+// including requests with an access token. Self-hosted ntfy can allow both.
+export function needsOwnRelay(server) {
+  return new URL(server).hostname.replace(/\.$/, "") === "ntfy.sh";
+}
+
 function ntfyHeaders(token) {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -463,7 +469,7 @@ async function ntfyFetch(url, init, timeoutMs = 8000) {
       redirect: "error",
       referrerPolicy: "no-referrer",
     });
-    if (!res.ok) throw new Error(`relay answered ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error("Relay request failed"), { status: res.status });
     return res;
   } finally {
     clearTimeout(timer);
@@ -662,6 +668,12 @@ function boot() {
     text("pair-status", "Pairing...");
     for (const id of ["pair-retry", "pair-steps", "pair-confirm"]) $(id).hidden = true;
 
+    if (needsOwnRelay(route.server)) {
+      route.secret.fill(0);
+      history.replaceState(null, "", location.pathname + location.search);
+      text("pair-status", "ntfy.sh blocks replies from this page. For alerts, choose Set up by hand on your Mac.");
+      return;
+    }
     const derived = await deriveAll(route.secret);
     route.secret.fill(0);
     // The secret travels in the fragment: remove it from the address bar and history at once.

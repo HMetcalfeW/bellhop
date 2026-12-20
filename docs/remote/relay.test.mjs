@@ -1,4 +1,4 @@
-// Run with: node --test docs/remote/
+// Run with: node --test docs/remote/*.test.mjs docs/remote/app/*.test.mjs
 // Vectors are the table in docs/remote/PROTOCOL.md, shared with the Swift suite (`RelayVectors` in
 // Tests/BellhopTests/RelayCryptoTests.swift).
 // Test input only: S is the bytes 00 01 02 ... 1f. Nothing here touches the network.

@@ -14,7 +14,8 @@ struct CompanionTests {
         let previous = rig.store.data
         let pairing = PhonePairing(clock: rig.clock, randomBytes: { RelayVectors.secret },
                                    sleep: { try await rig.clock.sleep($0) }, makeTransport: { _, _ in rig.relay })
-        pairing.startCompanion(upgradingFrom: source?.pairingId)
+        pairing.startCompanion(options: .init(server: " HTTPS://Relay.Example:443/base/ "),
+                               upgradingFrom: source?.pairingId)
         rig.relay.emitOpen()
         try #require(await approvalEventually {
             if case .scan = pairing.state { return true }
@@ -22,6 +23,7 @@ struct CompanionTests {
         })
         guard case .scan(let url) = pairing.state else { return }
         #expect(String(url.absoluteString.split(separator: "#")[0]) == PhonePairing.companionURL.absoluteString)
+        #expect(url.absoluteString.hasSuffix("&u=https%3A%2F%2Frelay.example%2Fbase"))
         let hello = try Hello.make(pid: rig.keys.pid, phonePublicKey: rig.phone.publicKey,
                                    pairingNonce: Data(repeating: 7, count: 32), keys: rig.keys)
         rig.relay.emit(ApprovalLines.ntfy(message: String(decoding: try hello.encoded(), as: UTF8.self)))
@@ -49,6 +51,7 @@ struct CompanionTests {
             return
         }
         let stored = try rig.stored()
+        #expect(stored.server == "https://relay.example/base" && stored.token == nil)
         #expect(stored.companion?.subscription == nil)
         #expect(stored.approval.isEmpty)
         #expect(stored.phoneKey == rig.phone.publicKey)
@@ -57,12 +60,41 @@ struct CompanionTests {
         #expect(rig.responses("paired").first?["nonce"] as? String == nonce)
     }
 
+    @Test(arguments: ["http://relay.example", "https://ntfy.sh", "https://NTFY.SH.:443/", "https://x.ntfy.sh",
+                       "https://user:pass@relay.example", "https://relay.example?", "https://relay.example#",
+                       "https://relay.example/?token=example", "https://relay.example:0"])
+    func companionRequiresACredentialFreeHTTPSRelay(_ server: String) {
+        let pairing = PhonePairing(makeTransport: { _, _ in
+            Issue.record("Invalid relay must be rejected before networking")
+            throw PhonePairing.Failure.unavailable
+        })
+        pairing.startCompanion(options: .init(server: server))
+        #expect(pairing.state == .failed(.companionRelayRequired))
+    }
+
+    @Test func companionRejectsAccessTokensBeforeNetworking() {
+        let pairing = PhonePairing(makeTransport: { _, _ in
+            Issue.record("Companion access tokens must be rejected before networking")
+            throw PhonePairing.Failure.unavailable
+        })
+        pairing.startCompanion(options: .init(server: "https://relay.example", token: "example"))
+        #expect(pairing.state == .failed(.companionRelayRequired))
+    }
+
+    @Test func companionRelayMatchesTheScannerCapacity() throws {
+        let server = "https://relay.example/" + String(repeating: "a", count: 44)
+        #expect(try PhonePairing.companionRelay(server) == server)
+        #expect(throws: PhonePairing.Failure.companionRelayTooLong) {
+            try PhonePairing.companionRelay(server + "a")
+        }
+    }
+
     @Test func cancellationAndAnExpiredComparisonCannotSave() async throws {
         let rig = try CompanionRig()
         let pairing = PhonePairing(clock: rig.clock, randomBytes: { RelayVectors.secret },
                                    sleep: { try await rig.clock.sleep($0) }, makeTransport: { _, _ in rig.relay })
         for expire in [false, true] {
-            pairing.startCompanion()
+            pairing.startCompanion(options: .init(server: "https://relay.example"))
             rig.relay.emitOpen()
             try #require(await approvalEventually {
                 if case .scan = pairing.state { return true }

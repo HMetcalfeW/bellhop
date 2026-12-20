@@ -2,7 +2,7 @@ import { parsePush, validRid } from "./push.mjs";
 
 const scope = new URL(self.registration.scope);
 const cachePrefix = `bellhop-companion:${scope.pathname}:`;
-const shellCache = `${cachePrefix}v3`;
+const shellCache = `${cachePrefix}v4`;
 const shell = new URL("./", scope).href;
 const assets = [
   "./", "app.css", "app.mjs", "theme.mjs", "push.mjs", "manifest.webmanifest",
@@ -10,7 +10,9 @@ const assets = [
 ].map((asset) => new URL(asset, scope).href);
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(shellCache).then((cache) => cache.addAll(assets)));
+  // The HTTP cache can still hold the previous release when the worker changes.
+  const refresh = assets.map((url) => new Request(url, { cache: "reload" }));
+  event.waitUntil(caches.open(shellCache).then((cache) => cache.addAll(refresh)));
 });
 
 self.addEventListener("activate", (event) => {

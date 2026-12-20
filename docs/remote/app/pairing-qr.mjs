@@ -1,9 +1,13 @@
-// The default pairing link fits QR 6/M, or 5/M when Core Image compresses a numeric run.
+// Medium error-correction layouts used by the default and custom relay links.
 const layouts = [
-  { side: 41, blocks: 4, words: 43, data: 27 },
-  { side: 37, blocks: 2, words: 67, data: 43 },
+  { side: 41, lengths: [27, 27, 27, 27], parity: 16, remainder: 7 },
+  { side: 37, lengths: [43, 43], parity: 24, remainder: 7 },
+  { side: 45, lengths: [31, 31, 31, 31], parity: 18, remainder: 0, version: 0x07c94 },
+  { side: 49, lengths: [38, 38, 39, 39], parity: 22, remainder: 0, version: 0x085bc },
+  { side: 53, lengths: [36, 36, 36, 37, 37], parity: 22, remainder: 0, version: 0x09a99 },
 ];
-const pairingLength = 98;
+const minPairingLength = 98;
+const maxPairingLength = 180;
 const formatM = [0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0];
 const masks = [
   (x, y) => (x + y) % 2 === 0,
@@ -109,7 +113,7 @@ function* finderTriplets(points) {
     for (const right of points) {
       const across = { x: right.x - origin.x, y: right.y - origin.y };
       const width = Math.hypot(across.x, across.y);
-      if (width < origin.module * 20 || width > origin.module * 48) continue;
+      if (width < origin.module * 20 || width > origin.module * 59) continue;
       for (const bottom of points) {
         const down = { x: bottom.x - origin.x, y: bottom.y - origin.y };
         const height = Math.hypot(down.x, down.y);
@@ -154,16 +158,16 @@ function* projections(finders, side, pixel) {
   for (const { transform } of candidates.sort((a, b) => a.offset - b.offset).slice(0, 32)) yield transform;
 }
 
-function fitsAlignment(read, center) {
+function fitsAlignment(read, center, row = center) {
   for (let y = -2; y <= 2; y++) {
     for (let x = -2; x <= 2; x++) {
-      if (read(center + x, center + y) !== (Math.max(Math.abs(x), Math.abs(y)) !== 1)) return false;
+      if (read(center + x, row + y) !== (Math.max(Math.abs(x), Math.abs(y)) !== 1)) return false;
     }
   }
   return true;
 }
 
-function reservedModules(read, side) {
+function reservedModules(read, { side, version }) {
   const reserved = new Uint8Array(side * side);
   const mark = (x, y) => { reserved[y * side + x] = 1; };
   for (const [left, top] of [[0, 0], [side - 7, 0], [0, side - 7]]) {
@@ -177,16 +181,34 @@ function reservedModules(read, side) {
       }
     }
   }
+  const corner = side - 7;
+  const middle = (side - 1) / 2;
+  const alignments = version
+    ? [[corner, corner], [middle, corner], [corner, middle],
+      [middle, middle], [middle, 6], [6, middle]]
+    : [[corner, corner]];
+  for (const [column, row] of alignments) {
+    if (!fitsAlignment(read, column, row)) return null;
+    for (let y = row - 2; y <= row + 2; y++) {
+      for (let x = column - 2; x <= column + 2; x++) mark(x, y);
+    }
+  }
   for (let i = 8; i < side - 8; i++) {
-    if (read(i, 6) !== (i % 2 === 0) || read(6, i) !== (i % 2 === 0)) return null;
+    if ((!reserved[6 * side + i] && read(i, 6) !== (i % 2 === 0)) ||
+        (!reserved[i * side + 6] && read(6, i) !== (i % 2 === 0))) return null;
     mark(i, 6);
     mark(6, i);
   }
-  const center = side - 7;
-  if (!fitsAlignment(read, center) || read(8, side - 8) !== true) return null;
-  for (let y = center - 2; y <= center + 2; y++) {
-    for (let x = center - 2; x <= center + 2; x++) mark(x, y);
+  if (version) {
+    for (let bit = 0; bit < 18; bit++) {
+      const x = side - 11 + bit % 3, y = Math.floor(bit / 3);
+      const expected = Boolean(version & (1 << bit));
+      if (read(x, y) !== expected || read(y, x) !== expected) return null;
+      mark(x, y);
+      mark(y, x);
+    }
   }
+  if (read(8, side - 8) !== true) return null;
   mark(8, side - 8);
   let first = 0, second = 0;
   for (let bit = 0; bit < 15; bit++) {
@@ -203,7 +225,7 @@ function reservedModules(read, side) {
   return first === second && mask ? { reserved, mask } : null;
 }
 
-function readWords(read, side, reserved, mask, total) {
+function readWords(read, side, reserved, mask, total, remainder) {
   const words = new Uint8Array(total);
   let bit = 0, up = true;
   for (let right = side - 1; right > 0; right -= 2, up = !up) {
@@ -219,7 +241,7 @@ function readWords(read, side, reserved, mask, total) {
       }
     }
   }
-  return bit === total * 8 + 7 ? words : null;
+  return bit === total * 8 + remainder ? words : null;
 }
 
 // QR Reed–Solomon parity rejects any block with a nonzero syndrome. It never repairs samples.
@@ -231,17 +253,30 @@ for (let i = 0, value = 1; i < 255; i++) {
   if (value > 255) value ^= 0x11d;
 }
 
-function checkedData(stream, { blocks, words, data }) {
-  const bytes = new Uint8Array(blocks * data);
-  for (let block = 0; block < blocks; block++) {
-    for (let root = 0; root < words - data; root++) {
+function checkedData(stream, { lengths, parity }) {
+  const blocks = lengths.map((length) => new Uint8Array(length + parity));
+  const bytes = new Uint8Array(stream.length - blocks.length * parity);
+  let offset = 0;
+  for (let i = 0; i < Math.max(...lengths); i++) {
+    for (const [index, block] of blocks.entries()) {
+      if (i < lengths[index]) block[i] = stream[offset++];
+    }
+  }
+  for (let i = 0; i < parity; i++) {
+    for (const [index, block] of blocks.entries()) block[lengths[index] + i] = stream[offset++];
+  }
+  offset = 0;
+  for (const [index, block] of blocks.entries()) {
+    for (let root = 0; root < parity; root++) {
       let syndrome = 0;
-      for (let i = block; i < stream.length; i += blocks) {
-        syndrome = (syndrome ? power[log[syndrome] + root] : 0) ^ stream[i];
+      for (const word of block) {
+        syndrome = (syndrome ? power[log[syndrome] + root] : 0) ^ word;
       }
       if (syndrome) return null;
     }
-    for (let i = 0; i < data; i++) bytes[block * data + i] = stream[i * blocks + block];
+    const data = block.subarray(0, lengths[index]);
+    bytes.set(data, offset);
+    offset += data.length;
   }
   return bytes;
 }
@@ -258,7 +293,7 @@ function pairingText(bytes) {
   for (let mode; (mode = take(4)) !== 0;) {
     if (![1, 2, 4].includes(mode)) return null;
     const count = take(mode === 1 ? 10 : mode === 2 ? 9 : 8);
-    if (!(count > 0) || text.length + count > pairingLength) return null;
+    if (!(count > 0) || text.length + count > maxPairingLength) return null;
     for (let left = count; left > 0;) {
       if (mode === 4) {
         const byte = take(8);
@@ -280,7 +315,7 @@ function pairingText(bytes) {
       }
     }
   }
-  if (text.length !== pairingLength || take((8 - cursor % 8) % 8) !== 0) return null;
+  if (text.length < minPairingLength || take((8 - cursor % 8) % 8) !== 0) return null;
   for (let pad = 0xec; cursor < bytes.length * 8; pad ^= 0xfd) {
     if (take(8) !== pad) return null;
   }
@@ -296,15 +331,16 @@ export function readPairingQR(image) {
   }
   for (const finders of finderTriplets(findCenters(read, width, height))) {
     for (const layout of layouts) {
-      const { side, blocks, words } = layout;
+      const { side, lengths, parity, remainder } = layout;
+      const total = lengths.reduce((sum, length) => sum + length + parity, 0);
       for (const transform of projections(finders, side, pixel)) {
         const sample = (x, y) => pixel(transform(x, y));
         // No extrapolated data when part of the symbol lies outside the frame.
         if (![[0, 0], [side - 1, 0], [0, side - 1], [side - 1, side - 1]]
           .every(([x, y]) => sample(x, y) !== undefined)) continue;
-        const structure = reservedModules(sample, side);
+        const structure = reservedModules(sample, layout);
         if (!structure) continue;
-        const stream = readWords(sample, side, structure.reserved, structure.mask, blocks * words);
+        const stream = readWords(sample, side, structure.reserved, structure.mask, total, remainder);
         const data = stream && checkedData(stream, layout);
         const text = data && pairingText(data);
         if (text) return text;

@@ -2533,7 +2533,7 @@ final class IslandController: NSObject {
 
     func companionSleepChanged(_ sleeping: Bool) {
         MainActor.assumeIsolated {
-            if sleeping { settingsModel?.phone.clearPairing() }
+            if sleeping { settingsModel?.phonePairingWillSleep() }
             phoneNotifications?.companionSleepChanged(sleeping)
         }
     }
