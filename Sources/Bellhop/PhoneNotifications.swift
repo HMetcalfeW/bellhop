@@ -143,9 +143,10 @@ final class PhoneNotifications {
     @ObservationIgnored private var sleeping = false
     @ObservationIgnored private var reloadingCompanion = false
     @ObservationIgnored private var failedCompanionDisarms: Set<String> = []
-    @ObservationIgnored private var expiredCompanionSubscription: WebPushSubscription?
+    private var expiredCompanionSubscription: WebPushSubscription?
     @ObservationIgnored private var reportedCompanionOwners: Set<String> = []
     @ObservationIgnored private var pairing: Pairing?
+    private var companionEnrollment: CompanionEnrollment?
     @ObservationIgnored private var unverifiedUpgrade: UpgradeReplacement?
     private var companionUpgrade: CompanionUpgrade?
     private var completedUpgrade: (sourceID: String, companionID: String)?
@@ -239,9 +240,7 @@ final class PhoneNotifications {
     }
 
     var companionStatus: CompanionStatus? {
-        // Reading the published state keeps the connected page in step with a verified record change.
-        _ = state
-        guard let enrollment = pairing?.config.companion else { return nil }
+        guard let enrollment = companionEnrollment else { return nil }
         if enrollment.expired || (enrollment.subscription != nil && enrollment.subscription == expiredCompanionSubscription) {
             return .subscriptionExpired
         }
@@ -684,6 +683,7 @@ final class PhoneNotifications {
             self.completedUpgrade = nil
         }
         pairing = next
+        companionEnrollment = next?.config.companion
         if !unavailable || (pendingStop != .disconnect && !pairingNeedsVerification) {
             disconnectTargetID = next?.config.pairingId
         }

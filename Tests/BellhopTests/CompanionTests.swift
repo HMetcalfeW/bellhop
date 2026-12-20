@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Observation
 import Testing
 @testable import Bellhop
 
@@ -393,6 +394,36 @@ struct CompanionTests {
         #expect(rig.notifications.companionStatus == .ready)
         #expect(try rig.stored().companion?.subscription == original)
         #expect(rig.pushes.bodies.isEmpty)
+    }
+
+    @Test func directEnrollmentInvalidatesWaitingStatusOnlyAfterSaving() async throws {
+        let rig = try CompanionRig()
+        try rig.install()
+        rig.relay.emitOpen()
+        let first = try await rig.confirm(10)
+        let subscription = CompanionRig.subscription()
+        final class Counter: @unchecked Sendable { var value = 0 }
+        let changes = Counter()
+        let initialStatus = withObservationTracking {
+            rig.notifications.companionStatus
+        } onChange: {
+            changes.value += 1
+        }
+        #expect(initialStatus == .waitingForSubscription)
+
+        rig.store.failSave = true
+        rig.relay.emit(try rig.subscribe(first, subscription: subscription))
+        let retry = try await rig.confirm(11)
+        #expect(rig.notifications.companionStatus == .waitingForSubscription)
+        #expect(rig.responses("subscribed").isEmpty)
+        #expect(changes.value == 0)
+
+        rig.store.failSave = false
+        rig.relay.failPublishes { $0.topic == rig.keys.dataTopic }
+        rig.relay.emit(try rig.subscribe(retry, subscription: subscription))
+        try #require(await approvalEventually { rig.responses("subscribed").count == 1 })
+        #expect(changes.value == 1)
+        #expect(rig.notifications.companionStatus == .needsPractice)
     }
 
     @Test func failedSubscriptionReceiptStartsPracticeOnSuccessfulRetryOnlyOnce() async throws {
