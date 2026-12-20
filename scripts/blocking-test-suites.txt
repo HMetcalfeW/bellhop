@@ -6,7 +6,8 @@
 #
 # One suite name per line, as it is written in the source; `#` starts a comment. Every suite in a
 # test file that holds a blocking call belongs here, and every name here must be a suite that
-# exists: Tests/BellhopTests/BlockingTestRulesTests.swift checks both.
+# exists and still blocks: Tests/BellhopTests/BlockingTestRulesTests.swift checks all three. A suite
+# declared inside another type is listed by the outermost type, never by its own name.
 
 # ApprovalCoordinatorTests.swift
 ApprovalCoordinatorTests

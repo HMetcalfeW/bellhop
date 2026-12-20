@@ -150,7 +150,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   `accept`, `DispatchQueue.sync`, `Thread.sleep`) lists its suite in `scripts/blocking-test-suites.txt`.
   `scripts/test.sh` runs those suites in their own `swift test` process, one test at a time, so they
   cannot starve the thread pool the other ~6,000 tests run on; `BlockingTestRulesTests` fails until the
-  file lists every suite in a test source that blocks, and every listed name exists.
+  file lists every suite in a test source that blocks (a nested suite through its outermost type), and every listed name exists and still blocks.
 - Test fixtures use the real command syntax. A fixture that accepted the wrong `lipo` argument
   order let a release script that could never run ship green.
 - Codex fixtures live in `Tests/BellhopTests/Codex*Tests.swift` and the fake `codex` in
