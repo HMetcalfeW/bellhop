@@ -236,7 +236,8 @@ extension NewTaskSources {
             // and needs PATH and CODEX_HOME to find it.
             codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
             memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")),
-            codexSettings: HarnessSettingsStore.live())
+            codexSettings: HarnessSettingsStore.live(),
+            terminal: .live())
     }
 }
 

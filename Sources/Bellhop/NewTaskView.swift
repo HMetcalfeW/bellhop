@@ -1,3 +1,4 @@
+import AppKit
 import BellhopSupport
 import SwiftUI
 
@@ -93,15 +94,20 @@ struct NewTaskView: View {
     static let noteHeight: CGFloat = 20
     private static let folderHeight: CGFloat = 28
     private static let promptGap: CGFloat = 8
-    private static let promptHeight: CGFloat = 32
-    private static let launchGap: CGFloat = 6
-    private static let launchHeight: CGFloat = 32
+    private static let promptLabelHeight: CGFloat = 16
+    private static let promptLabelGap: CGFloat = 4
+    fileprivate static let promptHeight: CGFloat = 54
+    private static let destinationHeight: CGFloat = 48
+    private static let launchGap: CGFloat = 8
+    private static let launchHeight: CGFloat = 42
+    private static let launchButtonHeight: CGFloat = 32
     private static let bottomInset: CGFloat = 12
 
     /// The form's height with one note line for each agent the launcher cannot start.
     static func height(unavailable: Int) -> CGFloat {
-        topInset + tileHeight + CGFloat(unavailable) * noteHeight + sectionGap + lineHeight + sectionGap + folderHeight
-            + promptGap + promptHeight + launchGap + launchHeight + bottomInset
+        topInset + folderHeight + promptGap + promptLabelHeight + promptLabelGap + promptHeight
+            + sectionGap + tileHeight + CGFloat(unavailable) * noteHeight + sectionGap + lineHeight
+            + sectionGap + destinationHeight + launchGap + launchHeight + bottomInset
     }
 
     /// The height for the shipped agents, which is what the island sizes its panel to.
@@ -120,25 +126,25 @@ struct NewTaskView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            folderRow.padding(.top, Self.topInset)
+            if model.openList == .folder {
+                folderList.frame(height: Self.regionHeight, alignment: .top)
+            }
+            promptField.padding(.top, Self.promptGap)
             HStack(spacing: Self.tileSpacing) {
                 ForEach(model.liveHarnesses, id: \.self) { liveTile($0) }
             }
-            .padding(.top, Self.topInset)
+            .padding(.top, Self.sectionGap)
             ForEach(model.notes) { note($0) }
             choiceRow.padding(.top, Self.sectionGap)
-            if let layout = model.listLayout {
-                choiceList(layout)
-                    .frame(height: Self.regionHeight, alignment: .top)
+            if model.openList == .model || model.openList == .effort {
+                presentChoiceList()
             }
-            VStack(alignment: .leading, spacing: 0) {
-                folderRow
-                if model.openList == .folder {
-                    folderList.frame(height: Self.regionHeight, alignment: .top)
-                }
-                promptField.padding(.top, Self.promptGap)
-                launchRow.padding(.top, Self.launchGap)
+            destinationRow.padding(.top, Self.sectionGap)
+            if model.openList == .terminal || model.openList == .style || model.openList == .location {
+                presentChoiceList()
             }
-            .padding(.top, Self.sectionGap)
+            launchRow.padding(.top, Self.launchGap)
         }
         .padding(.horizontal, Self.horizontalInset)
         .padding(.bottom, Self.bottomInset)
@@ -262,12 +268,21 @@ struct NewTaskView: View {
         }
         .foregroundStyle(enabled ? Theme.text1 : Theme.text3)
         .padding(.horizontal, 10)
-        .frame(width: action == .modelList ? Self.modelButtonWidth : Self.effortButtonWidth, height: Self.lineHeight)
+        .frame(width: popupWidth(action), height: Self.lineHeight)
         .background(hot ? Theme.fillStrong : Theme.fillRaised, in: RoundedRectangle(cornerRadius: 6))
         .accessibilityLabel("\(name), \(value)")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
         .help(value)
         return Group {
             if enabled { label.islandTarget(target) } else { label }
+        }
+    }
+
+    private func popupWidth(_ action: NewTaskAction) -> CGFloat? {
+        switch action {
+        case .modelList: Self.modelButtonWidth
+        case .effortList: Self.effortButtonWidth
+        default: nil
         }
     }
 
@@ -293,6 +308,12 @@ struct NewTaskView: View {
         .background(Theme.fillHover, in: RoundedRectangle(cornerRadius: 6))
     }
 
+    @ViewBuilder private func presentChoiceList() -> some View {
+        if let layout = model.listLayout {
+            choiceList(layout).frame(height: Self.regionHeight, alignment: .top)
+        }
+    }
+
     /// Ticked rows in up to three columns, with a status line when needed.
     private func choiceList(_ layout: NewTaskListLayout) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -312,12 +333,21 @@ struct NewTaskView: View {
                 HStack(spacing: 10) {
                     Text(status.text).font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(1)
                         .accessibilityAddTraits(.updatesFrequently)
-                    if status.retry { control("Try Again", .retryModels) }
                     Spacer(minLength: 0)
+                    ForEach(status.actions, id: \.self) { action in
+                        control(listActionTitle(action), action)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .frame(height: Self.lineHeight)
             }
+        }
+    }
+
+    private func listActionTitle(_ action: NewTaskAction) -> String {
+        switch action {
+        case .profilePage(let delta): delta < 0 ? "Previous" : "Next"
+        default: "Try Again"
         }
     }
 
@@ -336,6 +366,7 @@ struct NewTaskView: View {
         .islandTarget(target)
         .accessibilityLabel(row.name)
         .accessibilityAddTraits(row.selected ? .isSelected : [])
+        .help(row.name)
     }
 
     private var folderRow: some View {
@@ -394,43 +425,79 @@ struct NewTaskView: View {
     }
 
     private var promptField: some View {
-        HStack(spacing: 8) {
-            Text("Prompt").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2)
-            Group {
-                if snapshot {
+        VStack(alignment: .leading, spacing: Self.promptLabelGap) {
+            Text("Prompt")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.text2)
+                .frame(height: Self.promptLabelHeight)
+                .accessibilityHidden(true)
+            ZStack(alignment: .topLeading) {
+                if !snapshot {
+                    TaskPromptEditor(text: $model.prompt, focusRequest: model.promptFocusRequest,
+                                     onFocus: { model.focus($0, in: .prompt) })
+                        .nativeRegion(.text)
+                }
+                if snapshot || model.prompt.isEmpty {
                     Text(model.prompt.isEmpty ? "What should it do?" : model.prompt)
                         .font(.system(size: 12))
                         .foregroundStyle(model.prompt.isEmpty ? Theme.text3 : Theme.text1)
-                        .lineLimit(1)
-                } else {
-                    SearchField(text: $model.prompt, placeholder: "What should it do?", onSubmit: {
-                        perform?(.newTask(.launch))
-                    }, onFocus: { model.focus($0, in: .prompt) })
-                    .accessibilityLabel("Task prompt")
-                    .nativeRegion(.text)
+                        .lineLimit(3)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 7)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(!snapshot)
                 }
             }
-            .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: Self.promptHeight)
             .background(Theme.fillRaised, in: RoundedRectangle(cornerRadius: 6))
             .overlay {
+                let focused = model.focusedField == .prompt || ui.hovered == .newTask(.editPrompt)
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(model.focusedField == .prompt ? Theme.text2 : Theme.text4)
+                    .strokeBorder(focused ? AnyShapeStyle(Theme.text2) : AnyShapeStyle(Theme.hairline))
                     .allowsHitTesting(false)
             }
         }
     }
 
+    private var destinationRow: some View {
+        HStack(spacing: 8) {
+            destinationPopup("Open in", model.destination.app.name, list: .terminal)
+            destinationPopup("Terminal style", model.terminalStyleTitle, list: .style)
+            destinationPopup("Launch as", model.terminalLocationTitle, list: .location)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: Self.destinationHeight)
+        .background(Theme.fillHover, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func destinationPopup(_ name: String, _ value: String, list: NewTaskList) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(name).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2)
+                .accessibilityHidden(true)
+            popup(value, .destinationList(list), name: name, open: model.openList == list)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private var launchRow: some View {
         HStack(spacing: 10) {
-            if let message = model.message {
-                Text(message).font(.system(size: 11)).foregroundStyle(Phase.error.tint)
-                    .lineLimit(2).accessibilityAddTraits(.updatesFrequently)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.destinationSummary)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.text2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.destinationSummary)
+                if let message = model.message {
+                    Text(message).font(.system(size: 11)).foregroundStyle(Theme.text1)
+                        .lineLimit(2).accessibilityAddTraits(.updatesFrequently)
+                }
             }
             Spacer(minLength: 0)
-            control(model.launching ? "Opening Terminal…" : "Launch in \(model.harness.name)",
+            control(model.launching ? "Opening \(model.destination.app.name)…" : "Launch task",
                     .launch, enabled: !model.launching)
+                .accessibilityLabel("Launch task with \(model.harness.name)")
                 .fixedSize()
         }
         .frame(height: Self.launchHeight)
@@ -443,7 +510,7 @@ struct NewTaskView: View {
         let label = Text(title).font(.system(size: 11, weight: .semibold))
             .foregroundStyle(enabled ? Theme.text1 : Theme.text3)
             .padding(.horizontal, 10)
-            .frame(height: action == .launch ? Self.launchHeight : Self.lineHeight)
+            .frame(height: action == .launch ? Self.launchButtonHeight : Self.lineHeight)
             .background {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(primary ? AnyShapeStyle(Theme.fillControl) : AnyShapeStyle(hot ? Theme.fillStrong : Theme.fillRaised))
@@ -455,4 +522,119 @@ struct NewTaskView: View {
     }
 
     private func abbreviate(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
+}
+
+private struct TaskPromptEditor: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequest: Int
+    let onFocus: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 0, height: NewTaskView.promptHeight))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.scrollerKnobStyle = .light
+        let field = TaskPromptTextView(promptFrame: scroll.contentView.bounds)
+        field.delegate = context.coordinator
+        field.onFocus = { [weak coordinator = context.coordinator] in coordinator?.parent.onFocus($0) }
+        field.string = text
+        scroll.documentView = field
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let field = scroll.documentView as? TaskPromptTextView else { return }
+        let previousRequest = context.coordinator.parent.focusRequest
+        context.coordinator.parent = self
+        if field.string != text { field.string = text }
+        field.textColor = SearchTextField.textColor(Theme.text1)
+        if previousRequest != focusRequest {
+            DispatchQueue.main.async { [weak field, weak coordinator = context.coordinator] in
+                guard let field, let window = field.window, window.isKeyWindow,
+                      coordinator?.parent.focusRequest == focusRequest else { return }
+                window.makeFirstResponder(field)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: TaskPromptEditor
+        init(_ parent: TaskPromptEditor) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextView, field.string != parent.text else { return }
+            parent.text = field.string
+        }
+    }
+}
+
+final class TaskPromptTextView: NSTextView {
+    var onFocus: (Bool) -> Void = { _ in }
+
+    // The text view holds the layout manager through its container. Keep its storage alive here.
+    private let promptStorage: NSTextStorage
+    private let sendEditAction: @MainActor (Selector, TaskPromptTextView) -> Bool
+
+    init(promptFrame: NSRect,
+         sendEditAction: @escaping @MainActor (Selector, TaskPromptTextView) -> Bool = { selector, field in
+             NSApp.sendAction(selector, to: nil, from: field)
+         }) {
+        self.sendEditAction = sendEditAction
+        let limit = CGFloat.greatestFiniteMagnitude
+        let container = NSTextContainer(containerSize: NSSize(width: promptFrame.width,
+                                                              height: limit))
+        let layout = NSLayoutManager()
+        layout.addTextContainer(container)
+        let storage = NSTextStorage()
+        storage.addLayoutManager(layout)
+        promptStorage = storage
+        super.init(frame: promptFrame, textContainer: container)
+        drawsBackground = false
+        focusRingType = .none
+        isRichText = false
+        allowsUndo = true
+        isAutomaticQuoteSubstitutionEnabled = false
+        isAutomaticDashSubstitutionEnabled = false
+        isAutomaticTextReplacementEnabled = false
+        font = .systemFont(ofSize: 12)
+        textColor = SearchTextField.textColor(Theme.text1)
+        insertionPointColor = .white
+        textContainerInset = NSSize(width: 10, height: 7)
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = true
+        minSize = NSSize(width: 0, height: promptFrame.height)
+        maxSize = NSSize(width: limit, height: limit)
+        isHorizontallyResizable = false
+        isVerticallyResizable = true
+        autoresizingMask = [.width]
+        setAccessibilityLabel("Task prompt")
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self,
+              let shortcut = EditShortcut.match(
+                  characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags)
+        else { return super.performKeyEquivalent(with: event) }
+        return sendEditAction(shortcut.selector, self)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        onFocus(true)
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        onFocus(false)
+        return true
+    }
 }

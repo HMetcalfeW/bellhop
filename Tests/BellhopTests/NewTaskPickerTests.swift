@@ -103,7 +103,7 @@ private final class Form {
         model.prompt = prompt
         var spec: TaskLaunch?
         var reply: (String?) -> Void = { _ in }
-        model.launch { request, done in
+        model.launch { request, _, done in
             spec = request
             reply = done
         } didLaunch: {}
@@ -739,7 +739,7 @@ private let forbiddenFlags: Set<String> = [
         var closed = 0
         form.model.prompt = "Go"
         var reply: (String?) -> Void = { _ in }
-        form.model.launch { _, done in reply = done } didLaunch: { closed += 1 }
+        form.model.launch { _, _, done in reply = done } didLaunch: { closed += 1 }
         reply(nil)
         #expect(closed == 1 && form.model.prompt.isEmpty)
         let saved = TaskChoiceMemory(file: form.memoryFile).load()
@@ -778,7 +778,7 @@ private let forbiddenFlags: Set<String> = [
         model.toggleList(.model)
         #expect(model.listLayout?.rows.map(\.name) == ["Agent default", "Opus", "Sonnet", "Haiku", "Fable", "Custom…"])
         var reply: (String?) -> Void = { _ in }
-        model.launch { _, done in reply = done } didLaunch: {}
+        model.launch { _, _, done in reply = done } didLaunch: {}
         reply(nil)
         #expect(!FileManager.default.fileExists(atPath: TestEnv.support.appendingPathComponent("new-task.json").path))
         model.select(.codex)
@@ -1112,6 +1112,64 @@ private let forbiddenFlags: Set<String> = [
         #expect(rig.c.ui.newTaskOpen && !rig.model.launching, "Return does not launch from the keyboard")
     }
 
+    @Test func keyboardCanReachDestinationControlsAndReturnInThePromptDoesNotLaunch() throws {
+        let rig = try Rig()
+        rig.model.prompt = "Keep this draft"
+        for _ in 0..<20 { rig.key(KeyPolicy.down) }
+        let launchTarget = IslandTarget.newTask(.launch)
+        rig.key(KeyPolicy.up)
+        #expect(rig.c.ui.hovered == launchTarget)
+        rig.model.focus(true, in: .prompt)
+        #expect(rig.c.keyGoesToField(keyCode: KeyPolicy.returnKey, action: .activate))
+        var launches = 0
+        rig.c.startTask = { _, _, _ in launches += 1 }
+        rig.key(KeyPolicy.returnKey)
+        #expect(launches == 0)
+        rig.key(KeyPolicy.tab)
+        #expect(rig.c.ui.hovered == .newTask(.selectHarness(.claude)))
+        let agent = try #require(rig.model.keyTargets.firstIndex(of: .newTask(.selectHarness(.claude))))
+        let location = try #require(rig.model.keyTargets.firstIndex(of: .newTask(.destinationList(.location))))
+        for _ in agent..<location { rig.key(KeyPolicy.tab) }
+        #expect(rig.c.ui.hovered == .newTask(.destinationList(.location)))
+        rig.key(KeyPolicy.returnKey)
+        rig.key(KeyPolicy.tab)
+        #expect(rig.c.ui.hovered == .newTask(.pickChoice(.location(.window))))
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.openList == nil && rig.model.prompt == "Keep this draft")
+        rig.c.perform(.newTask(.back))
+        rig.c.perform(.newTask(.open))
+        #expect(rig.model.prompt == "Keep this draft" && rig.model.folder == rig.form.dir.path)
+    }
+
+    @Test func recoveryDoesNotTakeThePromptsVerticalArrowKeys() throws {
+        let rig = try Rig()
+        rig.c.ui.jumpRecovery = JumpRecovery(sessionID: "missing", issue: .automationDenied)
+        rig.model.focus(true, in: .prompt)
+        for (code, delta) in [(KeyPolicy.up, -1), (KeyPolicy.down, 1)] {
+            #expect(rig.c.keyGoesToField(keyCode: code, action: .move(delta)))
+            rig.key(code)
+            #expect(rig.model.focusedField == .prompt && !rig.c.ui.keyHighlighted)
+        }
+        rig.model.focus(false)
+        #expect(!rig.c.keyGoesToField(keyCode: KeyPolicy.down, action: .move(1)))
+        rig.key(KeyPolicy.down)
+        #expect(rig.c.ui.keyHighlighted, "recovery remains keyboard reachable")
+    }
+
+    @Test func tabFromThePromptReleasesTheEditorBeforeHighlightingAnOpenPicker() throws {
+        let rig = try Rig()
+        rig.model.prompt = "Keep this draft"
+        rig.c.perform(.newTask(.destinationList(.location)))
+        rig.model.focus(true, in: .prompt)
+        #expect(rig.c.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(1), composing: true))
+        #expect(!rig.c.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(1)))
+        rig.key(KeyPolicy.tab)
+        #expect(!rig.model.textFocused && rig.c.ui.hovered == .newTask(.pickChoice(.location(.window))))
+        #expect(!rig.c.keyGoesToField(keyCode: KeyPolicy.returnKey, action: .activate))
+        rig.key(KeyPolicy.returnKey)
+        #expect(rig.model.openList == nil && rig.model.prompt == "Keep this draft")
+    }
+
     @Test func escClosesTheListThenTheCustomFieldThenThePanelThenTheIsland() throws {
         let rig = try Rig()
         rig.c.perform(.newTask(.modelList))
@@ -1164,7 +1222,7 @@ private let forbiddenFlags: Set<String> = [
         rig.c.perform(.newTask(.pickChoice(.effort("high"))))
         rig.model.prompt = "Fix the mobile pricing table."
         var request: TaskLaunch?
-        rig.c.startTask = { spec, done in
+        rig.c.startTask = { spec, _, done in
             request = spec
             done(nil)
         }

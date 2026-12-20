@@ -121,7 +121,7 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
         let more = NewTaskView.height(unavailable: NewTaskModel(roster: AgentDescriptor.all + [futureDeclaring]).notes.count)
         #expect(shipped - base == NewTaskView.noteHeight)
         #expect(more - shipped == NewTaskView.noteHeight)
-        #expect(base == 244, "a form with no unavailable agent is the two-tile form")
+        #expect(base == 356, "the closed composer fits the folder, prompt, agent and destination controls")
         #expect(NewTaskView.height == shipped, "the island sizes its panel for the shipped agents")
         #expect(NewTaskView.height(chooserOpen: true) - NewTaskView.height(chooserOpen: false) == NewTaskView.regionHeight)
     }
@@ -149,7 +149,7 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
             model.select(harness)
             var spec: TaskLaunch?
             var reply: (String?) -> Void = { _ in }
-            model.launch { request, done in
+            model.launch { request, _, done in
                 spec = request
                 reply = done
             } didLaunch: {}
@@ -206,5 +206,18 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
         let alone = try await hosted(NewTaskModel(roster: [.claude, .codex]))
         #expect(abs(try #require(alone.frame(.selectHarness(.claude))).width - claude.width) < 1,
                 "an unavailable agent takes nothing from the tiles")
+    }
+
+    @Test func theFolderPrecedesAgentAndDestinationControlsInTheLayout() async throws {
+        let probe = try await hosted(NewTaskModel())
+        let folder = try #require(probe.frame(.folderList))
+        let agent = try #require(probe.frame(.selectHarness(.claude)))
+        let terminal = try #require(probe.frame(.destinationList(.terminal)))
+        let style = try #require(probe.frame(.destinationList(.style)))
+        let location = try #require(probe.frame(.destinationList(.location)))
+        let launch = try #require(probe.frame(.launch))
+        #expect(folder.maxY < agent.minY && agent.maxY < terminal.minY && terminal.maxY < launch.minY)
+        #expect(terminal.maxX < style.minX && style.maxX < location.minX)
+        #expect(location.maxX <= Metrics.expandedWidth - NewTaskView.horizontalInset)
     }
 }

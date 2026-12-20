@@ -470,7 +470,7 @@ private func gateAllows(_ agent: String) -> Bool {
             for harness in model.liveHarnesses {
                 model.select(harness)
                 var reply: (String?) -> Void = { _ in }
-                model.launch(using: { request, done in
+                model.launch(using: { request, _, done in
                     specs.append(request)
                     reply = done
                 }, didLaunch: {})

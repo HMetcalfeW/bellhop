@@ -879,14 +879,25 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.ui.hovered == rows[0])
     }
 
-    @Test func tabDoesNothingInSettingsTheFinderAndNewTask() async throws {
-        let rig = try await CardRig.make(one())
-        for open in [\IslandUI.settingsOpen, \IslandUI.finderOpen, \IslandUI.newTaskOpen] {
+    @Test func tabInSettingsFinderAndNewTaskNeverTargetsOrArmsTheApproval() async throws {
+        let cases: [(ReferenceWritableKeyPath<IslandUI, Bool>, IslandTarget?)] = [
+            (\IslandUI.settingsOpen, nil), (\IslandUI.finderOpen, nil),
+            (\IslandUI.newTaskOpen, .newTask(.folderList)),
+        ]
+        let pending = one()
+        for (open, expected) in cases {
+            let rig = try await CardRig.make(pending)
             rig.ui[keyPath: open] = true
             rig.ui.hovered = nil
             rig.controller.key(keyCode: 48, characters: "\t")
-            #expect(rig.ui.hovered == nil)
-            rig.ui[keyPath: open] = false
+            #expect(rig.ui.hovered == expected)
+            rig.controller.key(keyCode: 48, characters: "\u{19}", modifiers: .shift)
+            #expect(rig.ui.hovered == expected)
+            try await rig.armTheCard(settleAfter: false, requireArmed: false)
+            #expect(!rig.ui.approval.armed)
+            rig.chord()
+            rig.denyChord()
+            #expect(rig.decisions.isEmpty && rig.requests.value == pending)
         }
     }
 }
