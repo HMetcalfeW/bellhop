@@ -8,6 +8,12 @@ import Testing
 // MARK: - Pure policy
 
 @Suite struct KeyPolicyTests {
+    @Test func pageDirectionRecognizesOnlyThePageKeys() {
+        #expect(KeyPolicy.pageDirection(keyCode: Int(kVK_PageUp)) == -1)
+        #expect(KeyPolicy.pageDirection(keyCode: Int(kVK_PageDown)) == 1)
+        #expect(KeyPolicy.pageDirection(keyCode: KeyPolicy.down) == nil)
+    }
+
     @Test func escapeUpDownReturnAndEnter() {
         #expect(KeyPolicy.action(keyCode: 53, characters: "\u{1B}") == .close)
         #expect(KeyPolicy.action(keyCode: 126, characters: nil) == .move(-1))

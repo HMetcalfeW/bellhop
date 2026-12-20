@@ -255,7 +255,7 @@ private struct SessionCostsSection: View {
                 Text("Estimated API cost")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.text1)
-                Text(coverageLabel)
+                Text(costs.coverageLabel)
                 Text("Claude Code status line · USD")
                 if let oldest = costs.oldestReading {
                     Text("Oldest estimate · \(UsageLabel.readAge(oldest, now: now))")
@@ -270,8 +270,8 @@ private struct SessionCostsSection: View {
                     .font(.system(size: 20, weight: .semibold).monospacedDigit())
                     .foregroundStyle(Theme.text1)
                     .accessibilityLabel(subtotal.spoken)
-            } else if !costs.contributions.isEmpty {
-                Text("Subtotal unavailable")
+            } else if let label = costs.unavailableSubtotalLabel {
+                Text(label)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text2)
             }
@@ -286,12 +286,6 @@ private struct SessionCostsSection: View {
         .background(HoverFill(hot: highlighted, radius: 10))
         .background { shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised) }
         .overlay { shape.strokeBorder(Theme.hairline) }
-    }
-
-    private var coverageLabel: String {
-        if costs.liveCount == 0 { return "No open sessions" }
-        if costs.contributions.isEmpty { return "\(costs.coverage) · waiting for readings" }
-        return costs.subtotal == nil ? costs.coverage : "\(costs.coverage) · estimated subtotal"
     }
 
     private func contributionRow(_ contribution: SessionCostSummary.Contribution) -> some View {

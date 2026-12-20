@@ -436,9 +436,9 @@ enum Snapshot {
         var codex = AgentSession(id: "codex-no-estimate", at: now)
         codex.agent = "codex"
         let waiting = AgentSession(id: "claude-no-estimate", at: now)
-        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions), palettes: [.dune])
+        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions), palettes: [.classic, .dune, .focus])
         writePanel("partial-costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions + [codex, waiting],
-                                                    costDetailsExpanded: true), palettes: [.dune])
+                                                    costDetailsExpanded: true), palettes: [.classic, .dune, .focus])
 
         let store = inlineStore()
         for session in sessions + [codex, waiting] {

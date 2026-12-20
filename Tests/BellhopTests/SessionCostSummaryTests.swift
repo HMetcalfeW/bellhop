@@ -64,6 +64,22 @@ import Testing
         #expect(total.spoken == "$0.01 in USD")
     }
 
+    @Test(arguments: [
+        (0, [], "No open sessions", nil),
+        (2, [], "0 of 2 sessions · waiting for readings", nil),
+        (2, [1e308, 1e308], "2 of 2 sessions", "Subtotal unavailable"),
+        (2, [0.75], "1 of 2 sessions · estimated subtotal", nil),
+    ] as [(Int, [Double], String, String?)])
+    func usageCardLabelsReflectCoverage(liveCount: Int, amounts: [Double], coverage: String, unavailable: String?) throws {
+        let live = (0..<liveCount).map(session)
+        let readings = try Dictionary(uniqueKeysWithValues: zip(live, amounts).map { row, amount in
+            (row.id, try reading(for: row, usd: amount))
+        })
+        let summary = SessionCostSummary(sessions: live, claudeReadings: readings)
+        #expect(summary.coverageLabel == coverage)
+        #expect(summary.unavailableSubtotalLabel == unavailable)
+    }
+
     @Test func titlesUseTheSameSafeDisambiguationAsTheFullLiveList() throws {
         var priced = session(1)
         var unpriced = session(2)

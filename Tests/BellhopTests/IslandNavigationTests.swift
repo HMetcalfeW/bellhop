@@ -333,6 +333,9 @@ import Testing
         panel.ordersFront = false
         panel.keyAllowed = true
         let host = try #require(panel.contentView)
+        #expect(ui.destination == .glance)
+        controller.key(keyCode: 121, characters: nil) // Page Down
+        #expect(ui.usagePageScroll == nil)
 
         func waitFor(_ target: IslandTarget) async throws {
             try await mainActorWait {
@@ -429,10 +432,19 @@ import Testing
             try await mainActorWait { scroll.documentVisibleRect != before }
         }
         #expect(atBottom())
-        let bottom = scroll.documentVisibleRect
+        let bottomY = scroll.documentVisibleRect.minY
         controller.key(keyCode: 116, characters: nil) // Page Up
-        try await mainActorWait { scroll.documentVisibleRect != bottom }
+        try await mainActorWait {
+            let y = scroll.documentVisibleRect.minY
+            let movedUp = document.isFlipped ? bottomY - y : y - bottomY
+            return movedUp > 1 && !atBottom()
+        }
         #expect(!atBottom())
+        let request = controller.ui.usagePageScroll
+        let viewport = scroll.documentVisibleRect
+        controller.key(keyCode: 121, characters: nil, modifiers: .shift) // Shift-Page Down
+        #expect(controller.ui.usagePageScroll == request)
+        #expect(scroll.documentVisibleRect == viewport)
     }
 
     @Test func realNotchHeightReservesTheFooterAndLeavesTheExpandedTreeScrollable() throws {

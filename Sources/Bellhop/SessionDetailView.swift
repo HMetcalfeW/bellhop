@@ -148,6 +148,10 @@ struct SessionListRow: View {
         .id(IslandTarget.jump(session.id))
     }
 
+    static func costAccessibilityLabel(_ amount: SessionCostAmount) -> String {
+        "Estimated Claude session cost. \(amount.spoken)."
+    }
+
     @ViewBuilder
     private var activityLine: some View {
         let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail)
@@ -164,7 +168,7 @@ struct SessionListRow: View {
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(Theme.text2)
                         .fixedSize()
-                        .accessibilityLabel("Estimated Claude session cost. \(estimate.amount.spoken).")
+                        .accessibilityLabel(Self.costAccessibilityLabel(estimate.amount))
                         .help("Claude Code status line. Estimated API cost in USD. Your bill may differ.")
                 }
             }

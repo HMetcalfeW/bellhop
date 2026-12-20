@@ -44,6 +44,16 @@ struct SessionCostSummary: Equatable {
         "\(contributions.count) of \(liveCount) \(liveCount == 1 ? "session" : "sessions")"
     }
 
+    var coverageLabel: String {
+        if liveCount == 0 { return "No open sessions" }
+        if contributions.isEmpty { return "\(coverage) · waiting for readings" }
+        return subtotal == nil ? coverage : "\(coverage) · estimated subtotal"
+    }
+
+    var unavailableSubtotalLabel: String? {
+        subtotal == nil && !contributions.isEmpty ? "Subtotal unavailable" : nil
+    }
+
     init(sessions: [AgentSession], claudeReadings: [String: ClaudeCostReading]) {
         let live = Self.distinctLiveSessions(sessions)
         let estimates = live.compactMap { session in
