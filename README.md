@@ -586,6 +586,14 @@ leaves a status line of your own alone and says so instead of replacing it. **Sh
 hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
 Antigravity's hooks or Bellhop's status line for it are on, and works the same way.
 
+**Settings → General → Refresh usage while idle** lets Bellhop check quota through the installed
+CLIs for providers whose usage is enabled. It is off by default. With it on, Bellhop checks local
+readings first and may ask the CLI when a reading is missing, at least 11 minutes old, or has a
+window that has reset. Claude and Antigravity still require Bellhop’s status line to be installed.
+Claude Code needs version 2.1.353 or later and Antigravity CLI needs 1.5.22 or later. The CLIs may
+contact their providers. A failed or unsupported check leaves the age of the previous reading as is.
+Bellhop keeps the background results in memory on the Mac.
+
 With **Show Claude usage** on, **Settings → General → Show estimated session cost** adds the USD
 estimate that Claude Code reports for the matching live session. It is off by default, stays in
 memory, and can differ from your bill. [Claude Code status line documentation](https://code.claude.com/docs/en/statusline)

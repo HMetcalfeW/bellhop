@@ -715,7 +715,7 @@ private final class Rig {
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.general)))
         #expect(model.route == .general)
-        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.loginError)
+        #expect(model.pageHeight == SettingsLayout.full)
         rig.loginFails.value = false
         rig.c.runSettingsEffect(.setLogin(true))
         #expect(model.systemState.loginError == nil)

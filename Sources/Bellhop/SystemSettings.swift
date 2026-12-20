@@ -40,6 +40,7 @@ struct SystemSettingsState: Equatable {
     var shortcuts = ShortcutSettings()
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
     var showCodexUsage = true
+    var refreshUsageWhileIdle = false
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
@@ -525,6 +526,8 @@ enum SystemRows {
     }
 
     // MARK: General's Usage group
+
+    static let idleUsageFootnote = "Uses each enabled agent’s CLI to check limits with its provider."
 
     /// The Usage group's rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
     /// carry their own switch (Antigravity's only once there is something to switch); an agent without

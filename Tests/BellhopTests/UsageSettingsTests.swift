@@ -425,6 +425,17 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(usage.showCodex && usage.shows(.codex))
         #expect(!usage.shows(.claude), "not installed or not read yet")
     }
+
+    @Test func idleUsageRefreshRequiresAPersistedOptIn() throws {
+        let name = "bellhop-idle-usage-defaults-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        #expect(!Prefs.refreshUsageWhileIdle(in: defaults))
+        defaults.set(true, forKey: Prefs.refreshUsageWhileIdleKey)
+        #expect(Prefs.refreshUsageWhileIdle(in: defaults))
+        defaults.set(false, forKey: Prefs.refreshUsageWhileIdleKey)
+        #expect(!Prefs.refreshUsageWhileIdle(in: defaults))
+    }
 }
 
 // MARK: - General's model: the switches ask for work
@@ -481,7 +492,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let log = Log()
         let model = general(log, claude: .installed)
         #expect(!model.systemState.showClaudeCost)
-        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .openWaitingShortcut])
+        #expect(model.keyRows.suffix(5) == [.toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage,
+                                           .toggleRefreshUsageWhileIdle, .openWaitingShortcut])
         #expect(model.pageHeight == SettingsLayout.general)
         #expect(SettingsAction.toggleClaudeCost.isRow && SettingsAction.toggleClaudeCost.inList)
 
@@ -595,16 +607,30 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         model.perform(.openPage(.about))
         model.perform(.toggleClaudeUsage)
         model.perform(.toggleCodexUsage)
+        model.perform(.toggleRefreshUsageWhileIdle)
         #expect(log.list.isEmpty)
-        #expect(model.systemState.showCodexUsage && !model.systemState.claudeUsageBusy)
+        #expect(model.systemState.showCodexUsage && !model.systemState.claudeUsageBusy && !model.systemState.refreshUsageWhileIdle)
     }
 
-    @Test func bothSwitchesAreRowsTheArrowsReach() {
+    @Test func usageSwitchesAreRowsTheArrowsReach() {
         let model = general(Log(), claude: .absent)
-        #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
-        for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage] {
+        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle,
+                                           .openWaitingShortcut])
+        for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle] {
             #expect(action.isRow && action.inList && !action.hasChevron)
         }
+    }
+
+    @Test func idleUsageRefreshSwitchDisclosesProviderChecksAndCanBeRevoked() {
+        let log = Log()
+        let model = general(log, claude: .absent, codex: false)
+        #expect(SystemRows.idleUsageFootnote.contains("with its provider"))
+        #expect(!model.systemState.refreshUsageWhileIdle)
+        model.perform(.toggleRefreshUsageWhileIdle)
+        #expect(model.systemState.refreshUsageWhileIdle)
+        model.perform(.toggleRefreshUsageWhileIdle)
+        #expect(!model.systemState.refreshUsageWhileIdle)
+        #expect(log.list == [.setRefreshUsageWhileIdle(true), .setRefreshUsageWhileIdle(false)])
     }
 
     // MARK: Antigravity
@@ -699,14 +725,16 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func theAgyRowComesAfterCodexAndBeforeTheShortcuts() {
         let model = general(Log(), claude: .absent, agy: .absent, agyHooks: .installed)
-        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut])
+        #expect(model.keyRows.suffix(5) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
+                                           .toggleRefreshUsageWhileIdle, .openWaitingShortcut])
         #expect(SettingsAction.toggleAgyUsage.isRow && SettingsAction.toggleAgyUsage.inList
                 && !SettingsAction.toggleAgyUsage.hasChevron)
     }
 
     @Test func withoutTheAgyRowClaudeAndCodexAreAsTheyWere() {
         let model = general(Log(), claude: .absent, agy: .absent, agyHooks: .notInstalled)
-        #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
+        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle,
+                                           .openWaitingShortcut])
         model.perform(.toggleClaudeUsage)
         model.perform(.toggleCodexUsage)
         #expect(model.systemState.claudeUsageBusy && !model.systemState.showCodexUsage)
@@ -716,13 +744,13 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let without = general(Log(), agy: .absent, agyHooks: .notInstalled)
         let with = general(Log(), agy: .absent, agyHooks: .installed)
         #expect(without.pageHeight == SettingsLayout.general)
-        let footnote = SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine
-        #expect(with.pageHeight == SettingsLayout.general + footnote, "the row and the footnote's second line")
-        #expect(with.pageHeight + SettingsLayout.loginError <= SettingsLayout.height, "room for the login error too")
+        #expect(with.pageHeight == SettingsLayout.full, "the row and footnote fill the viewport")
+        with.updateSystem { $0.loginError = "login refused" }
+        #expect(with.pageHeight == SettingsLayout.full, "the login error can scroll")
         with.updateSystem { $0.agyUsageError = "refused" }
-        #expect(with.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow, "an error line takes the footnote's place")
+        #expect(with.pageHeight == SettingsLayout.full)
         with.updateSystem { $0.claudeUsageError = "refused too" }
-        #expect(with.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.loginError)
+        #expect(with.pageHeight == SettingsLayout.full)
         with.updateSystem { $0.agyUsageError = nil; $0.claudeUsageError = nil }
         with.perform(.back)
         #expect(with.pageHeight == SettingsLayout.root, "the row adds height only on General")
@@ -732,7 +760,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let model = general(Log(), agy: .custom, agyHooks: .installed)
         model.updateSystem { $0.agyUsageError = "refused" }
         #expect(model.systemState.shownAgyUsageError == "refused")
-        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow, "visible: unchanged")
+        #expect(model.pageHeight == SettingsLayout.full)
         model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(!model.systemState.showsAgyUsage && model.systemState.agyUsageError == "refused")
         #expect(model.systemState.shownAgyUsageError == nil, "the row is gone, so is its error")
@@ -741,14 +769,13 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(model.pageHeight == SettingsLayout.general, "only Claude's line is drawn, in the page's own height")
         model.updateSystem { $0.hooks[.agy] = .installed }
         #expect(model.systemState.shownAgyUsageError == "refused", "the row returns with its error")
-        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.loginError,
-                "both lines count again")
+        #expect(model.pageHeight == SettingsLayout.full, "both lines can scroll")
     }
 
     @Test func theRowAppearingOrGoingChangesThePageHeightLive() {
         let model = general(Log(), agy: .absent, agyHooks: .notInstalled)
         model.updateSystem { $0.hooks[.agy] = .installed }
-        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine)
+        #expect(model.pageHeight == SettingsLayout.full)
         model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(model.pageHeight == SettingsLayout.general)
     }
@@ -773,7 +800,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let keys = model.keyRows
         #expect(model.pageHeight == SettingsLayout.general)
         model.updateSystem { $0.roster = AgentDescriptor.all + [Self.withoutUsage] }
-        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        #expect(model.pageHeight == SettingsLayout.full)
         #expect(model.keyRows == keys, "a dimmed row is no key stop")
         model.updateSystem { $0.hooks[.agy] = .installed }
         #expect(model.pageHeight == SettingsLayout.full, "Antigravity and the dimmed row scroll")
@@ -822,7 +849,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let rows = SystemRows.usageControls(model.systemState)
         #expect(rows.map(\.action) == [.toggleCodexUsage, nil, .toggleClaudeUsage, .toggleClaudeCost])
         #expect(Set(rows.map(\.id)).count == rows.count)
-        #expect(model.keyRows.suffix(4) == [.toggleCodexUsage, .toggleClaudeUsage, .toggleClaudeCost, .openWaitingShortcut])
+        #expect(model.keyRows.suffix(5) == [.toggleCodexUsage, .toggleClaudeUsage, .toggleClaudeCost,
+                                           .toggleRefreshUsageWhileIdle, .openWaitingShortcut])
         model.updateSystem { $0.roster = [.codex, Self.withoutUsage] }
         #expect(!SystemRows.usageControls(model.systemState).contains { $0.action == .toggleClaudeCost })
         #expect(!model.keyRows.contains(.toggleClaudeCost))
@@ -855,7 +883,10 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 // MARK: - General's controller: the real round trip on the fake hook
 
 extension UsageHookProcessTests {
-    private final class Prefs_ { var codex = true }
+    private final class Prefs_ {
+        var codex = true
+        var refreshUsageWhileIdle = false
+    }
 
     /// The two status reads: all the app asks for until a switch is flipped.
     private static let reads: Set<String> = ["statusline-status", "agy-statusline-status"]
@@ -868,13 +899,15 @@ extension UsageHookProcessTests {
         let prefs = Prefs_()
         var model: SettingsModel { controller.settingsModel! }
 
-        init(state: String, agy: String = "absent", codexStored: Bool = true, cached: TaskUsage.ClaudeStatus? = nil,
+        init(state: String, agy: String = "absent", codexStored: Bool = true, idleRefreshStored: Bool = false,
+             cached: TaskUsage.ClaudeStatus? = nil,
              cachedAgy: TaskUsage.ClaudeStatus? = nil, openSettings: Bool = true) {
             _ = TestEnv.support
             fake = FakeStatusLineHook.using(state: state, agy: agy)
             usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached,
                               agyStatus: cachedAgy, clock: clock.now)
             prefs.codex = codexStored
+            prefs.refreshUsageWhileIdle = idleRefreshStored
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: usage)
             controller = c
@@ -883,6 +916,8 @@ extension UsageHookProcessTests {
             var controls = fakeGeneralControls()
             controls.showCodexUsage = { prefs.codex }
             controls.setShowCodexUsage = { prefs.codex = $0 }
+            controls.refreshUsageWhileIdle = { prefs.refreshUsageWhileIdle }
+            controls.setRefreshUsageWhileIdle = { prefs.refreshUsageWhileIdle = $0 }
             c.approvalHooks = fakeApprovalHooks()
             c.localApproval = fakeLocalApproval()
             c.general = controls
@@ -988,6 +1023,15 @@ extension UsageHookProcessTests {
         rig.controller.perform(.settings(.toggleCodexUsage))
         #expect(rig.fake.calls.filter { !Self.reads.contains($0) }.isEmpty)
         #expect(rig.fake.state == "absent")
+    }
+
+    @Test func theIdleRefreshSwitchReadsAndWritesThePreferenceAndUpdatesTheScheduler() {
+        let rig = Rig(state: "absent", idleRefreshStored: true)
+        #expect(rig.model.systemState.refreshUsageWhileIdle && rig.usage.refreshUsageWhileIdle)
+        rig.controller.perform(.settings(.toggleRefreshUsageWhileIdle))
+        #expect(!rig.prefs.refreshUsageWhileIdle && !rig.usage.refreshUsageWhileIdle)
+        rig.controller.perform(.settings(.toggleRefreshUsageWhileIdle))
+        #expect(rig.prefs.refreshUsageWhileIdle && rig.usage.refreshUsageWhileIdle)
     }
 
     // MARK: Readings are cached before the first expand

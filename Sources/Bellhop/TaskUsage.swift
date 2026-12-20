@@ -49,14 +49,14 @@ final class StatusLineControl {
 
     /// Asks the installer what the status line holds. Throttled to once a minute unless `force`d;
     /// `deliver` hears the answer, and never one an install or removal has overtaken.
-    func read(hook: URL, now: Date, force: Bool, deliver: @escaping (Status) -> Void) {
+    func read(hook: URL, now: Date, force: Bool, timeout: TimeInterval? = nil, deliver: @escaping (Status) -> Void) {
         guard !changing else { return }
         guard force || (lastReadAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
         lastReadAt = now
         let started = revision
         // Inherits the app's environment on purpose: the hook finds the agent's settings and Bellhop's
         // support folder through HOME and BELLHOP_HOME, and reads nothing else from it.
-        Run.detached(hook.path, ["\(argument)-status"]) { [weak self] code, _ in
+        Run.detached(hook.path, ["\(argument)-status"], timeout: timeout) { [weak self] code, _ in
             guard let self, !self.changing, self.revision == started else { return }
             deliver(Status(rawValue: code) ?? .unavailable)
         }
@@ -93,7 +93,18 @@ final class TaskUsage {
     private(set) var claudeStatus: ClaudeStatus?
     private(set) var agyStatus: ClaudeStatus?
     /// Whether the island shows Codex's line. A display preference; Settings → General owns it.
-    var showCodex: Bool
+    var showCodex: Bool {
+        didSet {
+            guard showCodex != oldValue else { return }
+            if showCodex { checkIdleUsage() } else { cancelIdleUsage(for: .codex) }
+        }
+    }
+    var refreshUsageWhileIdle: Bool {
+        didSet {
+            guard refreshUsageWhileIdle != oldValue else { return }
+            updateIdleUsageMonitoring()
+        }
+    }
     private(set) var showClaudeCost: Bool
     private var claudeCosts: [String: ClaudeCostReading] = [:]
     @ObservationIgnored private var claudeCostEnabledAt: Date
@@ -119,10 +130,19 @@ final class TaskUsage {
     @ObservationIgnored private let clock: () -> Date
     @ObservationIgnored private let worker = DispatchQueue(label: "bellhop.usage", qos: .utility)
 
+    @ObservationIgnored private let idleIO: IdleUsageIO?
+    @ObservationIgnored private var idleTimer: Timer?
+    @ObservationIgnored private var monitorsIdleUsage = false
+    @ObservationIgnored private var idleUsageSleeping = false
+    @ObservationIgnored private var idleAttempts: [UsageSource: IdleUsageAttempt] = [:]
+    @ObservationIgnored private var idleRetries: [UsageSource: IdleUsageRetry] = [:]
+
     init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary,
          claudeStatus: ClaudeStatus? = nil, agyStatus: ClaudeStatus? = nil, showCodex: Bool = true,
-         clock: @escaping () -> Date = Date.init) {
+         clock: @escaping () -> Date = Date.init, refreshUsageWhileIdle: Bool = false, idleIO: IdleUsageIO? = nil) {
         self.showCodex = showCodex
+        self.refreshUsageWhileIdle = refreshUsageWhileIdle
+        self.idleIO = idleIO
         self.clock = clock
         self.codexRoot = codexRoot
         let directory = support.appendingPathComponent("usage", isDirectory: true)
@@ -160,12 +180,17 @@ final class TaskUsage {
 
     func refresh() {
         recheckClaudeCostConsent()
-        refreshClaudeReading()
         refreshClaudeStatus()
-        refreshAgyReading()
         refreshAgyStatus()
+        checkIdleUsage()
+        if !idleAttemptReadsLocal(for: .claude) { refreshClaudeReading() }
+        if !idleAttemptReadsLocal(for: .agy) { refreshAgyReading() }
+        if !idleAttemptReadsLocal(for: .codex) { refreshCodexReading() }
+    }
+
+    private func refreshCodexReading() {
         guard !refreshingCodex else { return }
-        let now = Date()
+        let now = clock()
         let wait: TimeInterval = readings[.codex].map { now.timeIntervalSince($0.seenAt) < 15 * 60 } == true ? 180 : 60
         guard lastCodexScanAt.map({ now.timeIntervalSince($0) >= wait }) ?? true else { return }
         lastCodexScanAt = now
@@ -192,14 +217,21 @@ final class TaskUsage {
         guard let control = statusLines[source] else { return }
         control.read(hook: hook, now: clock(), force: force) { [weak self] status in
             guard let self else { return }
-            self.setStatus(status, of: source)
-            (source == .claude ? self.onClaudeStatus : self.onAgyStatus)?(status)
+            self.publishStatus(status, of: source)
             completion?(status)
         }
     }
 
+    private func publishStatus(_ status: ClaudeStatus, of source: UsageSource) {
+        setStatus(status, of: source)
+        (source == .claude ? onClaudeStatus : onAgyStatus)?(status)
+    }
+
     private func setStatus(_ status: ClaudeStatus, of source: UsageSource) {
+        let wasInstalled = shows(source)
         if source == .claude { claudeStatus = status } else if source == .agy { agyStatus = status }
+        if status != .installed { cancelIdleUsage(for: source) }
+        else if !wasInstalled { checkIdleUsage() }
     }
 
     private func refreshClaudeReading() { refreshReading(of: .claude) }
@@ -242,6 +274,7 @@ final class TaskUsage {
     private func setStatusLine(of source: UsageSource, install: Bool,
                                completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
         guard let control = statusLines[source] else { return }
+        cancelIdleUsage(for: source)
         control.change(install: install, hook: hook, clock: clock) { [weak self] status, succeeded in
             guard let self else { return }
             self.setStatus(status, of: source)
@@ -360,6 +393,216 @@ final class TaskUsage {
 
     @_disfavoredOverload func record(_ reading: UsageReading?, for harness: TaskHarness) {
         record(reading, for: harness.usageSource)
+    }
+}
+
+struct IdleUsageIO {
+    typealias Query = (UsageSource, URL, @escaping (UsageReading?) -> Void) -> (() -> Void)?
+
+    let query: Query
+    var local: ((UsageSource, @escaping (UsageReading?) -> Void) -> Void)? = nil
+    var status: ((UsageSource, @escaping (TaskUsage.ClaudeStatus) -> Void) -> Void)? = nil
+}
+
+private struct IdleUsageAttempt {
+    let id = UUID()
+    var cancel: (() -> Void)?
+    var cancelled = false
+}
+
+private struct IdleUsageRetry {
+    let failures: Int
+    let at: Date
+}
+
+extension TaskUsage {
+    private static let idleRefreshAge: TimeInterval = 11 * 60
+    private static let idleRetryIntervals: [TimeInterval] = [2 * 60, 5 * 60, 10 * 60, 20 * 60, 30 * 60]
+
+    func startIdleUsageMonitoring() {
+        monitorsIdleUsage = true
+        updateIdleUsageMonitoring()
+    }
+
+    func stopIdleUsageMonitoring() {
+        monitorsIdleUsage = false
+        setIdleUsageSleeping(true)
+    }
+
+    func setIdleUsageSleeping(_ sleeping: Bool) {
+        idleUsageSleeping = sleeping
+        updateIdleUsageMonitoring()
+    }
+
+    private func updateIdleUsageMonitoring() {
+        guard idleIO != nil, refreshUsageWhileIdle, !idleUsageSleeping else {
+            idleTimer?.invalidate()
+            idleTimer = nil
+            for source in UsageSource.allCases { cancelIdleUsage(for: source) }
+            return
+        }
+        if monitorsIdleUsage, idleTimer == nil {
+            let timer = Timer(timeInterval: 60, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                self.checkIdleUsage()
+            }
+            timer.tolerance = 15
+            RunLoop.main.add(timer, forMode: .common)
+            idleTimer = timer
+        }
+        checkIdleUsage()
+    }
+
+    func checkIdleUsage() {
+        guard idleIO != nil, refreshUsageWhileIdle, !idleUsageSleeping else { return }
+        let now = clock()
+        for source in UsageSource.allCases {
+            guard idleSourceEnabled(source) else { cancelIdleUsage(for: source); continue }
+            guard idleAttempts[source] == nil else { continue }
+            guard idleRetries[source].map({ now >= $0.at }) ?? true, needsIdleRefresh(source, at: now) else { continue }
+            let attempt = IdleUsageAttempt()
+            idleAttempts[source] = attempt
+            readIdleLocal(for: source) { [weak self] reading in
+                guard let self, self.idleAttemptIsCurrent(attempt.id, for: source) else { return }
+                self.record(reading, for: source)
+                guard self.needsIdleRefresh(source, at: self.clock()) else {
+                    self.finishIdleAttempt(for: source, succeeded: true)
+                    return
+                }
+                self.verifyIdleConsent(for: source, id: attempt.id) {
+                    self.queryIdleUsage(source, id: attempt.id)
+                }
+            }
+        }
+    }
+
+    private func needsIdleRefresh(_ source: UsageSource, at now: Date) -> Bool {
+        guard let reading = readings[source] else { return true }
+        return !(-60..<Self.idleRefreshAge).contains(now.timeIntervalSince(reading.seenAt))
+            || reading.windows.contains { $0.resetsAt.map { $0 <= now } ?? false }
+    }
+
+    private func idleSourceEnabled(_ source: UsageSource) -> Bool {
+        guard shows(source) else { return false }
+        guard let control = statusLines[source] else { return true }
+        return !control.changing && !FileManager.default.fileExists(atPath: control.disabledMarker(usageDirectory).path)
+    }
+
+    private func idleAttemptReadsLocal(for source: UsageSource) -> Bool {
+        guard let attempt = idleAttempts[source] else { return false }
+        return !attempt.cancelled && attempt.cancel == nil
+    }
+
+    private func idleAttemptIsCurrent(_ id: UUID, for source: UsageSource) -> Bool {
+        guard let attempt = idleAttempts[source], attempt.id == id, !attempt.cancelled else { return false }
+        guard idleSourceEnabled(source) else {
+            cancelIdleUsage(for: source)
+            return false
+        }
+        return true
+    }
+
+    private func cancelIdleUsage(for source: UsageSource) {
+        guard let attempt = idleAttempts[source], !attempt.cancelled else { return }
+        if let cancel = attempt.cancel {
+            // Keep the slot until the reader confirms cancellation, even if the switch is turned back on.
+            idleAttempts[source]?.cancelled = true
+            idleAttempts[source]?.cancel = nil
+            cancel()
+        } else {
+            idleAttempts[source] = nil
+        }
+    }
+
+    private func readIdleLocal(for source: UsageSource, completion: @escaping (UsageReading?) -> Void) {
+        if let read = idleIO?.local {
+            read(source, completion)
+            return
+        }
+        let root = codexRoot
+        let directory = usageDirectory
+        let control = statusLines[source]
+        if source == .codex { lastCodexScanAt = clock() }
+        worker.async {
+            let reading = source == .codex ? CodexUsage.latest(in: root) : control?.readReading(directory)
+            DispatchQueue.main.async { completion(reading) }
+        }
+    }
+
+    private func verifyIdleConsent(for source: UsageSource, id: UUID, completion: @escaping () -> Void) {
+        guard idleAttemptIsCurrent(id, for: source) else { return }
+        guard let control = statusLines[source] else { completion(); return }
+        let deliver: (ClaudeStatus) -> Void = { [weak self] state in
+            guard let self, self.idleAttemptIsCurrent(id, for: source) else { return }
+            if state == .unavailable {
+                self.finishIdleAttempt(for: source, succeeded: false)
+                return
+            }
+            self.publishStatus(state, of: source)
+            if state == .installed, self.idleAttemptIsCurrent(id, for: source) { completion() }
+        }
+        if let status = idleIO?.status {
+            status(source, deliver)
+        } else {
+            control.read(hook: hook, now: clock(), force: true, timeout: 8, deliver: deliver)
+        }
+    }
+
+    private func queryIdleUsage(_ source: UsageSource, id: UUID) {
+        guard let idleIO else { return }
+        guard needsIdleRefresh(source, at: clock()) else {
+            finishIdleAttempt(for: source, succeeded: true)
+            return
+        }
+        let original = readings[source]
+        let failure = source == .claude ? claudeFailure : nil
+        let cancel = idleIO.query(source, hook) { [weak self] reading in
+            self?.receiveIdleUsage(reading, for: source, id: id, original: original, failure: failure)
+        }
+        guard idleAttempts[source]?.id == id else { return }
+        if let cancel { idleAttempts[source]?.cancel = cancel }
+        else { finishIdleAttempt(for: source, succeeded: false) }
+    }
+
+    private func receiveIdleUsage(_ reading: UsageReading?, for source: UsageSource, id: UUID,
+                                  original: UsageReading?, failure: Date?) {
+        guard idleAttempts[source]?.id == id else { return }
+        if idleAttempts[source]?.cancelled == true {
+            idleAttempts[source] = nil
+            return
+        }
+        idleAttempts[source]?.cancel = nil
+        guard idleAttemptIsCurrent(id, for: source) else { return }
+        readIdleLocal(for: source) { [weak self] local in
+            guard let self, self.idleAttemptIsCurrent(id, for: source) else { return }
+            self.record(local, for: source)
+            let now = self.clock()
+            guard let reading, reading.seenAt >= (original?.seenAt ?? .distantPast),
+                  UsageSummary(reading: reading, failure: nil, now: now).status == .fresh else {
+                self.finishIdleAttempt(for: source, succeeded: !self.needsIdleRefresh(source, at: now))
+                return
+            }
+            self.verifyIdleConsent(for: source, id: id) {
+                if self.readings[source] == original && (source != .claude || self.claudeFailure == failure) {
+                    self.record(reading, for: source)
+                }
+                self.finishIdleAttempt(for: source, succeeded: true)
+            }
+        }
+    }
+
+    private func finishIdleAttempt(for source: UsageSource, succeeded: Bool) {
+        idleAttempts[source] = nil
+        let failures = succeeded ? 0 : min((idleRetries[source]?.failures ?? 0) + 1, Self.idleRetryIntervals.count)
+        // A reply can retain a previous window, or a new reset can fall just after a successful query.
+        let now = clock()
+        let delay: TimeInterval
+        if failures > 0 {
+            delay = Self.idleRetryIntervals[failures - 1]
+        } else {
+            delay = needsIdleRefresh(source, at: now) ? 5 * 60 : 60
+        }
+        idleRetries[source] = IdleUsageRetry(failures: failures, at: now.addingTimeInterval(delay))
     }
 }
 
