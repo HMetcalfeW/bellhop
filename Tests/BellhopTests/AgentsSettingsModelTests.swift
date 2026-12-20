@@ -1,7 +1,7 @@
-import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // The app target declares its own `Harness`, so these tests use `AgentHarness`, which is
 // `BellhopSupport.Harness` under a name that cannot clash.
@@ -205,10 +205,17 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func theSegmentsAndTheReadingLineNameTheAgents() {
         let model = AgentsSettingsModel()
-        #expect(model.tabTitles.map(\.title) == ["Claude Code", "Codex"])
+        #expect(model.tabs.map(\.title) == ["Claude Code", "Codex", "Antigravity CLI"])
         #expect(model.readingText == "Reading Claude Code's settings…")
         model.perform(.tab(.codex))
         #expect(model.readingText == "Reading Codex's settings…")
+    }
+
+    @Test func agentNamesComeFromTheRegistry() {
+        #expect(AgentRows.agentName(.claude) == "Claude Code")
+        #expect(AgentRows.agentName(.codex) == "Codex")
+        #expect(AgentRows.userFileName(.claude) == "settings.json")
+        #expect(AgentRows.userFileName(.codex) == "config.toml")
     }
 
     @Test func theFooterSaysWhatEachReadCanSee() {
@@ -2226,5 +2233,88 @@ private let openModel = HarnessRowID("claude.model")
         #expect(!page.footer.contains("didn't list"))
         #expect(page.rows.first { $0.name == "Low" }?.note == "Default for this model")
         #expect(page.rows.first { $0.name == "High" }?.note == nil)
+    }
+}
+
+// MARK: - Tabs from the registry
+
+@Suite struct AgentsSettingsModelTabTests {
+    /// An agent declared after these pages were written, with `harnessSettings` set as the test says.
+    private static func future(_ harnessSettings: AgentDescriptor.Support?) -> AgentDescriptor {
+        var support = AgentDescriptor.claude.support
+        support[.harnessSettings] = harnessSettings
+        return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                               processModel: .ownProcess, approvalTiming: nil, support: support)
+    }
+
+    @Test func theLiveRosterHasTwoLiveTabsAndADimmedAntigravity() {
+        let tabs = AgentsSettingsModel().tabs
+        #expect(tabs.map(\.id) == [.claude, .codex, .agy])
+        #expect(tabs.map(\.title) == ["Claude Code", "Codex", "Antigravity CLI"])
+        #expect(tabs.map(\.harness) == [.claude, .codex, nil])
+        #expect(tabs.map(\.listing.isAvailable) == [true, true, false])
+        #expect(tabs[2].listing.unavailable == "Not offered for Antigravity yet")
+    }
+
+    @Test func theLiveTabsStillSelectAndReadAsBefore() {
+        let model = AgentsSettingsModel()
+        #expect(model.tab == .claude)
+        model.perform(.tab(.codex))
+        #expect(model.tab == .codex)
+        #expect(model.readingText == "Reading Codex's settings…")
+        model.perform(.tab(.claude))
+        #expect(model.tab == .claude)
+        #expect(model.readingText == "Reading Claude Code's settings…")
+    }
+
+    @Test func aNoteNamesEachAgentTheCatalogCannotServe() {
+        #expect(AgentsSettingsModel().unavailableNotes == ["Antigravity CLI: Not offered for Antigravity yet"])
+    }
+
+    @Test func aRosterOfClaudeAndCodexHasNoNotes() {
+        let model = AgentsSettingsModel(roster: [.claude, .codex])
+        #expect(model.unavailableNotes.isEmpty)
+        #expect(model.tabs.allSatisfy { $0.listing.isAvailable })
+    }
+
+    @Test func theTabsAndKeyRowsOfTheLiveTabsDoNotChange() {
+        let model = AgentsSettingsModel()
+        #expect(model.keyRows(for: .home) == [.openFolder])
+        #expect(AgentsSettingsModel(roster: [.claude, .codex]).keyRows(for: .home) == model.keyRows(for: .home))
+    }
+
+    @Test func anAgentThatDeclaresSettingsButHasNoReaderIsListedAsNotBuilt() {
+        let model = AgentsSettingsModel(roster: [.claude, .codex, Self.future(.native)])
+        let last = model.tabs[2]
+        #expect(last.title == "Future Agent")
+        #expect(last.harness == nil)
+        #expect(last.listing.unavailable == AgentMenu.notBuilt)
+        #expect(model.unavailableNotes == ["Future Agent: \(AgentMenu.notBuilt)"])
+        #expect(model.keyRows(for: .home) == [.openFolder])
+    }
+
+    @Test func anAgentThatDoesNotOfferSettingsShowsItsReason() {
+        let declined = AgentsSettingsModel(roster: [.claude, .codex, Self.future(.unsupported("not yet"))])
+        #expect(declined.tabs[2].harness == nil)
+        #expect(declined.tabs[2].listing.unavailable == "Not yet")
+        #expect(declined.unavailableNotes == ["Future Agent: Not yet"])
+
+        let silent = AgentsSettingsModel(roster: [.claude, .codex, Self.future(nil)])
+        #expect(silent.tabs[2].harness == nil)
+        #expect(silent.unavailableNotes == ["Future Agent: \(AgentMenu.notOffered)"])
+    }
+
+    @Test func aTabOfAnAgentWithoutAReaderCarriesNoAction() {
+        let model = AgentsSettingsModel(roster: [.claude, .codex, Self.future(.native), .agy])
+        let actions = model.tabs.compactMap { $0.harness.map(AgentsAction.tab) }
+        #expect(actions == [.tab(.claude), .tab(.codex)])
+    }
+
+    @Test func theRosterDoesNotChangeWhichHarnessesAreRead() {
+        let fake = FakeHarnessRunner()
+        let model = AgentsSettingsModel(roster: [.claude, .codex, Self.future(.native), .agy],
+                                        store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner))
+        model.settingsDidOpen()
+        #expect(fake.calls.map(\.args) == [["harness-config", "read", "claude"], ["harness-config", "read", "codex"]])
     }
 }

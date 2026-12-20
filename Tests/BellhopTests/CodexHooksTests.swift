@@ -40,59 +40,6 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
     CodexHooks(binary: "/fake/bellhop-hook", hooksURL: { file }, runner: fake.runner, now: { clock.date })
 }
 
-@Suite struct CodexHookStateTests {
-    @Test(arguments: [
-        (Int32(0), CodexHookState.active), (1, .notInstalled), (2, .untrusted),
-        (3, .needsReload), (4, .trustUnknown), (5, .error),
-    ])
-    func exitCodeMapsToState(_ code: Int32, _ state: CodexHookState) {
-        #expect(CodexHookState(exitCode: code) == state)
-    }
-
-    @Test(arguments: [
-        ("Codex hooks: 10/10 events installed, trusted, outdated", true),
-        ("Codex hooks: 10/10 events installed, trusted, outdated; restart Codex (VS Code or terminal sessions)", true),
-        ("Codex hooks: 10/10 events installed, untrusted, outdated; run bellhop-hook codex-install", true),
-        ("bellhop-hook: using codex /x (BELLHOP_CODEX)\nCodex hooks: 10/10 events installed, trusted, outdated", true),
-        ("Codex hooks: 10/10 events installed, trusted", false),
-        ("Codex hooks: 0/10 events installed", false),
-        ("", false),
-        ("outdated", false),
-    ])
-    func statusTextSaysWhetherTheEntriesAreOutdated(_ output: String, _ expected: Bool) {
-        #expect(CodexHookState.isOutdated(output: output) == expected)
-    }
-
-    @Test(arguments: [
-        ("Bellhop hooks: 13/13 events installed\nBellhop hooks: outdated (the entries still work; bellhop-hook install updates them)", true),
-        ("Bellhop hooks: 13/13 events installed", false),
-        ("Bellhop hooks: 1/13 events installed", false),
-        ("Could not parse /x/settings.json", false),
-    ])
-    func claudeStatusTextSaysWhetherTheEntriesAreOutdated(_ output: String, _ expected: Bool) {
-        #expect(ClaudeHookStatus.isOutdated(output: output) == expected)
-        if output.hasPrefix("Bellhop hooks: 13/13") {
-            #expect(ClaudeHookStatus(output: output, exitCode: 0) == .installed(count: 13, total: 13), "the count still parses")
-        }
-    }
-
-    @Test(arguments: [Int32(6), 7, 127, 255, -1, 139])
-    func unknownCodesAreErrors(_ code: Int32) {
-        #expect(CodexHookState(exitCode: code) == .error)
-    }
-
-    @Test func installedForEveryState() {
-        let installed: [CodexHookState] = [.active, .untrusted, .needsReload, .trustUnknown]
-        let absent: [CodexHookState] = [.unknown, .notInstalled, .error]
-        for s in installed {
-            #expect(s.installed)
-        }
-        for s in absent {
-            #expect(!s.installed)
-        }
-    }
-}
-
 @Suite struct CodexHooksTests {
     @Test func preCheckIsFalseForAMissingFile() {
         #expect(!CodexHooks.mentionsHook(at: hooksFile(nil)))
@@ -160,7 +107,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         let hooks = make(hooksFile(nil), fake)
         hooks.install()
         fake.answer(0, -1)  // the binary could not be started
-        #expect(hooks.state == .error)
+        #expect(hooks.state == .readFailed)
     }
 
     @Test func uninstallSuccessRechecksTheFile() {
@@ -180,7 +127,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         let hooks = make(hooksFile(installedJSON), fake)
         hooks.uninstall()
         fake.answer(0, 5)
-        #expect(hooks.state == .error)
+        #expect(hooks.state == .readFailed)
         #expect(fake.calls.count == 1)
     }
 
@@ -205,7 +152,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         clock.advance(CodexHooks.refreshInterval - 1)
         hooks.refresh()
         #expect(fake.calls.count == 1)
-        #expect(hooks.state == .active)  // the last result is kept
+        #expect(hooks.state == .installed)  // the last result is kept
     }
 
     @Test func aRefreshAfterFiveMinutesRunsAgain() {
@@ -259,7 +206,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         hooks.refresh()
         #expect(fake.calls == [["codex-status"]])
         fake.answer(0, 0)
-        #expect(hooks.state == .active)
+        #expect(hooks.state == .installed)
     }
 
     @Test func aFileThatMentionsUsButReportsNotInstalledStaysThrottled() {
@@ -317,7 +264,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         hooks.refresh(force: true)
         #expect(fake.calls == [["codex-install"]])
         fake.answer(0, 0)
-        #expect(hooks.state == .active)  // the install's result was not discarded
+        #expect(hooks.state == .installed)  // the install's result was not discarded
     }
 
     @Test func refreshIsANoOpWhileAnUninstallRuns() {
@@ -351,10 +298,10 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         hooks.onChange = { changes += 1 }
         hooks.refresh()
         fake.answer(0, 0, "Codex hooks: 10/10 events installed, trusted, outdated")
-        #expect(hooks.state == .active && hooks.outdated && changes == 1)
+        #expect(hooks.state.condition == .installed && hooks.state.outdated && changes == 1)
         hooks.install()
         fake.answer(1, 0, "Installed Bellhop hooks for 10 Codex events\nCodex hooks: 10/10 events installed, trusted")
-        #expect(hooks.state == .active && !hooks.outdated && changes == 2, "the flag alone is a change worth publishing")
+        #expect(hooks.state == .installed && changes == 2, "the flag alone is a change worth publishing")
     }
 
     @Test func anOutdatedFlagAloneIsPublishedAndAPlainStatusLeavesItOff() {
@@ -363,7 +310,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         let hooks = make(file, fake)
         hooks.refresh()
         fake.answer(0, 0, "Codex hooks: 10/10 events installed, trusted")
-        #expect(hooks.state == .active && !hooks.outdated)
+        #expect(hooks.state == .installed)
     }
 
     @Test func anUntrustedOutdatedStatusIsStillUntrusted() {
@@ -372,7 +319,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         let hooks = make(file, fake)
         hooks.refresh()
         fake.answer(0, 2, "Codex hooks: 10/10 events installed, untrusted, outdated; run bellhop-hook codex-install")
-        #expect(hooks.state == .untrusted, "a real problem is not hidden by the update line")
+        #expect(hooks.state.condition == .untrusted && hooks.state.outdated, "a real problem is not hidden by the update line")
     }
 }
 
@@ -458,6 +405,6 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         for await value in statuses { hungCode = value; break }
         let code = try #require(hungCode)
         #expect(code == SIGTERM)
-        #expect(CodexHookState(exitCode: code) == .error)
+        #expect(HookState.codex(exitCode: code, output: "") == .readFailed)
     }
 }

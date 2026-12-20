@@ -41,14 +41,14 @@ enum Paths {
 @Observable
 final class SessionStore {
     private(set) var sessions: [String: AgentSession] = [:]
-    private(set) var liveHookAgents: Set<HookAgent> = []
+    private(set) var liveHookAgents: Set<AgentID> = []
     /// Incremented whenever a live session is added, removed, or reset to a new session lifetime.
     private(set) var lifecycleGeneration: UInt64 = 0
     /// Incremented whenever any live session's terminal routing evidence, directory, origin, or pin changes.
     private(set) var routingRevision: UInt64 = 0
     @ObservationIgnored private var sessionRoutingRevisions: [String: UInt64] = [:]
-    @ObservationIgnored private(set) var liveSessionHookAgents: Set<HookAgent> = []
-    @ObservationIgnored private var hookReceiptRevisions: [HookAgent: Int] = [:]
+    @ObservationIgnored private(set) var liveSessionHookAgents: Set<AgentID> = []
+    @ObservationIgnored private var hookReceiptRevisions: [AgentID: Int] = [:]
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
@@ -1142,7 +1142,9 @@ final class SessionStore {
 
     private func recordHookReceipt(_ envelope: [String: Any], fromWorker: Bool = false) {
         guard envelope["synthetic"] as? Bool != true,
-              let name = envelope["agent"] as? String, let agent = HookAgent(rawValue: name) else { return }
+              let name = envelope["agent"] as? String else { return }
+        let agent = AgentID(rawValue: name)
+        guard agent.support(.hookInstall).isAvailable else { return }
         hookReceiptRevisions[agent, default: 0] += 1
         if !fromWorker, !liveSessionHookAgents.contains(agent) {
             liveSessionHookAgents.insert(agent)
@@ -1154,10 +1156,10 @@ final class SessionStore {
         }
     }
 
-    func hookReceiptRevision(for agent: HookAgent) -> Int { hookReceiptRevisions[agent] ?? 0 }
+    func hookReceiptRevision(for agent: AgentID) -> Int { hookReceiptRevisions[agent] ?? 0 }
 
     /// Keep an event that arrived while the hook command was running.
-    func resetHookReceipt(for agent: HookAgent, ifUnchangedSince revision: Int) {
+    func resetHookReceipt(for agent: AgentID, ifUnchangedSince revision: Int) {
         guard hookReceiptRevision(for: agent) == revision, liveHookAgents.contains(agent) else { return }
         liveHookAgents.remove(agent)
         liveSessionHookAgents.remove(agent)

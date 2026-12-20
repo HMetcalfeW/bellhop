@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 // The switch that lets Bellhop show an agent's permission requests in the island, and the one
@@ -9,14 +10,17 @@ import Foundation
 /// One switch per agent, off until the user turns it on. A missing value, a value of another type
 /// (a stored 1 included) and an agent without an approval hook all read as off.
 enum LocalApprovalSetting {
-    /// The agents whose hook can wait for an answer.
-    static let agents: [HookAgent] = [.claude, .codex]
+    /// The agents whose hook can wait for an answer: the static registry's agents with `localApproval`.
+    /// A page's own roster never widens it.
+    static var agents: [AgentID] {
+        AgentDescriptor.all.filter { $0.support[.localApproval]?.isAvailable == true }.map(\.id)
+    }
 
-    static func key(for agent: HookAgent) -> String? {
+    static func key(for agent: AgentID) -> String? {
         agents.contains(agent) ? "localApproval.\(agent.rawValue)" : nil
     }
 
-    static func isOn(_ agent: HookAgent, in defaults: UserDefaults = .standard) -> Bool {
+    static func isOn(_ agent: AgentID, in defaults: UserDefaults = .standard) -> Bool {
         guard let key = key(for: agent) else { return false }
         // Foundation bridges any stored number to Bool, so a 1 would read as on; only a real Boolean counts.
         guard let stored = defaults.object(forKey: key) as? NSNumber, CFGetTypeID(stored) == CFBooleanGetTypeID() else {
@@ -25,7 +29,7 @@ enum LocalApprovalSetting {
         return stored.boolValue
     }
 
-    static func set(_ on: Bool, agent: HookAgent, in defaults: UserDefaults = .standard) {
+    static func set(_ on: Bool, agent: AgentID, in defaults: UserDefaults = .standard) {
         guard let key = key(for: agent) else { return }
         defaults.set(on, forKey: key)
     }
@@ -33,10 +37,10 @@ enum LocalApprovalSetting {
 
 /// The setting as closures, so a test hands the controller a private defaults suite.
 struct LocalApprovalControls {
-    var isOn: (HookAgent) -> Bool
-    var set: (_ on: Bool, _ agent: HookAgent) -> Void
+    var isOn: (AgentID) -> Bool
+    var set: (_ on: Bool, _ agent: AgentID) -> Void
 
-    init(isOn: @escaping (HookAgent) -> Bool, set: @escaping (_ on: Bool, _ agent: HookAgent) -> Void) {
+    init(isOn: @escaping (AgentID) -> Bool, set: @escaping (_ on: Bool, _ agent: AgentID) -> Void) {
         self.isOn = isOn
         self.set = set
     }
@@ -52,20 +56,20 @@ struct LocalApprovalControls {
 /// What the Hooks page knows about the switches, per agent.
 struct LocalApprovalState: Equatable {
     /// The saved setting, as the controller last read or wrote it.
-    var on: Set<HookAgent> = []
+    var on: Set<AgentID> = []
     /// The hook entry is being changed and the row says so: the switch waits.
-    var running: Set<HookAgent> = []
+    var running: Set<AgentID> = []
     /// Any change of the hook entry in flight, shown or not (the one after a hooks command touches the
     /// entry without a word on the row). The agent's hook switch waits for it, because the installers
     /// rewrite the same file and take no lock.
-    var syncing: Set<HookAgent> = []
+    var syncing: Set<AgentID> = []
     /// The last change did not take and the switch went back off.
-    var failed: Set<HookAgent> = []
+    var failed: Set<AgentID> = []
     /// Codex has the entry in its hooks file and has not trusted it, so it never runs.
-    var untrusted: Set<HookAgent> = []
+    var untrusted: Set<AgentID> = []
 
     /// The agent's config file is being rewritten by an approval change.
-    func busy(_ agent: HookAgent) -> Bool { running.contains(agent) || syncing.contains(agent) }
+    func busy(_ agent: AgentID) -> Bool { running.contains(agent) || syncing.contains(agent) }
 }
 
 // MARK: - The hook entry
@@ -86,7 +90,7 @@ enum ApprovalSyncResult: Equatable {
 protocol ApprovalHooking {
     /// Brings the agent's approval hook entry in line with the switches and says how that ended.
     /// The completion runs on the main queue.
-    func sync(_ agent: HookAgent, completion: @escaping (ApprovalSyncResult) -> Void)
+    func sync(_ agent: AgentID, completion: @escaping (ApprovalSyncResult) -> Void)
 }
 
 /// One entry serves the local switch and the phone's, so one function owns it: installed while the
@@ -94,21 +98,21 @@ protocol ApprovalHooking {
 struct ApprovalHooks: ApprovalHooking {
     typealias Runner = (_ arguments: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
 
-    var hooksOn: (HookAgent) -> Bool
-    var localOn: (HookAgent) -> Bool
+    var hooksOn: (AgentID) -> Bool
+    var localOn: (AgentID) -> Bool
     /// Nil when the pairing cannot be read.
-    var phoneOn: (HookAgent) -> Bool?
+    var phoneOn: (AgentID) -> Bool?
     /// Runs `bellhop-hook` with these arguments; the completion gets the exit code and the output.
     var run: Runner
 
     /// Whether the entry should be there, or nil when that depends on a phone setting that cannot be read.
-    func wantsEntry(for agent: HookAgent) -> Bool? {
+    func wantsEntry(for agent: AgentID) -> Bool? {
         guard hooksOn(agent) else { return false }
         if localOn(agent) { return true }
         return phoneOn(agent)
     }
 
-    func sync(_ agent: HookAgent, completion: @escaping (ApprovalSyncResult) -> Void) {
+    func sync(_ agent: AgentID, completion: @escaping (ApprovalSyncResult) -> Void) {
         guard LocalApprovalSetting.agents.contains(agent) else {
             completion(.removed)
             return
@@ -125,7 +129,7 @@ struct ApprovalHooks: ApprovalHooking {
     /// Codex's installer exits 0 trusted, 3 trusted with a running host to restart (still a
     /// success), 2 untrusted and 4 trust unknown; the last two leave the entry written. Anything
     /// else, and any non-zero exit of the other commands, is a failure.
-    static func result(exitCode: Int32, agent: HookAgent, installing: Bool) -> ApprovalSyncResult {
+    static func result(exitCode: Int32, agent: AgentID, installing: Bool) -> ApprovalSyncResult {
         guard installing else { return exitCode == 0 ? .removed : .failed(exitCode, installing: false) }
         switch (agent, exitCode) {
         case (_, 0), (.codex, 3): return .installed

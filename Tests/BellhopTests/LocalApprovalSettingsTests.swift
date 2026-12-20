@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -22,13 +23,13 @@ struct PrivateDefaults {
 /// one, so nothing reaches the real installer.
 final class FakeApprovalHooks: ApprovalHooking {
     var answers: ApprovalSyncResult? = .removed
-    var calls: [HookAgent] = []
+    var calls: [AgentID] = []
     /// What the saved setting read at the moment each change started.
     var savedWhenCalled: [Bool] = []
     var pending: [(ApprovalSyncResult) -> Void] = []
-    var onCall: (HookAgent) -> Void = { _ in }
+    var onCall: (AgentID) -> Void = { _ in }
 
-    func sync(_ agent: HookAgent, completion: @escaping (ApprovalSyncResult) -> Void) {
+    func sync(_ agent: AgentID, completion: @escaping (ApprovalSyncResult) -> Void) {
         calls.append(agent)
         onCall(agent)
         if let answers { completion(answers) } else { pending.append(completion) }
@@ -47,7 +48,7 @@ func fakeApprovalHooks() -> FakeApprovalHooks { FakeApprovalHooks() }
 
 /// The switch kept in memory: no defaults domain is read or written.
 func fakeLocalApproval() -> LocalApprovalControls {
-    final class Store { var on: Set<HookAgent> = [] }
+    final class Store { var on: Set<AgentID> = [] }
     let store = Store()
     return LocalApprovalControls(
         isOn: { store.on.contains($0) },
@@ -57,8 +58,8 @@ func fakeLocalApproval() -> LocalApprovalControls {
 // MARK: - The setting
 
 @Suite struct LocalApprovalSettingsStoreTests {
-    @Test(arguments: HookAgent.allCases)
-    func everyAgentIsOffWhenNothingWasEverStored(agent: HookAgent) {
+    @Test(arguments: AgentID.shipped)
+    func everyAgentIsOffWhenNothingWasEverStored(agent: AgentID) {
         let suite = PrivateDefaults()
         defer { suite.remove() }
         #expect(!LocalApprovalSetting.isOn(agent, in: suite.defaults), "an upgrade with no stored value stays off")
@@ -106,6 +107,25 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(suite.defaults.dictionaryRepresentation().keys.allSatisfy { !$0.hasPrefix("localApproval.") })
     }
 
+    @Test func onlyClaudeAndCodexCanBeAnsweredInTheIsland() {
+        #expect(LocalApprovalSetting.agents == [.claude, .codex],
+                "Answering an agent's permission requests in the island needs a security review (AGENTS.md, Safety); adding an agent to localApproval is a change to that list")
+        #expect(AgentDescriptor.all.filter { $0.support[.localApproval]?.isAvailable == true }.map(\.id) == LocalApprovalSetting.agents)
+    }
+
+    @Test func aSavedTrueForAnAgentWithoutTheFeatureStillReadsOff() {
+        let suite = PrivateDefaults()
+        defer { suite.remove() }
+        suite.defaults.set(true, forKey: "localApproval.agy")
+        #expect(suite.defaults.object(forKey: "localApproval.agy") as? Bool == true, "the stored value is a real Boolean")
+        #expect(!LocalApprovalSetting.isOn(.agy, in: suite.defaults))
+        #expect(!LocalApprovalControls(defaults: suite.defaults).isOn(.agy))
+        let future = AgentID(rawValue: "future")
+        suite.defaults.set(true, forKey: "localApproval.future")
+        #expect(!LocalApprovalSetting.isOn(future, in: suite.defaults))
+        #expect(LocalApprovalSetting.key(for: future) == nil)
+    }
+
     @Test func theKeysAreNamedForTheAgentUnderLocalApproval() {
         #expect(LocalApprovalSetting.key(for: .claude) == "localApproval.claude")
         #expect(LocalApprovalSetting.key(for: .codex) == "localApproval.codex")
@@ -134,7 +154,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
 
     @Test(arguments: LocalApprovalSetting.agents, LocalApprovalSettingsHooksTests.combinations)
     func allEightCombinationsInstallOnlyWhenHooksAreOnAndEitherApprovalIs(
-        agent: HookAgent, combination: (hooks: Bool, local: Bool, phone: Bool)
+        agent: AgentID, combination: (hooks: Bool, local: Bool, phone: Bool)
     ) {
         let runs = Runs()
         var result: ApprovalSyncResult?
@@ -165,7 +185,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
     }
 
     @Test(arguments: [
-        (HookAgent.claude, true, Int32(0), ApprovalSyncResult.installed),
+        (AgentID.claude, true, Int32(0), ApprovalSyncResult.installed),
         (.claude, true, 1, .failed(1, installing: true)),
         (.claude, true, 2, .failed(2, installing: true)),
         (.claude, true, 3, .failed(3, installing: true)),
@@ -182,12 +202,12 @@ func fakeLocalApproval() -> LocalApprovalControls {
         (.codex, false, 2, .failed(2, installing: false)),
         (.codex, false, 5, .failed(5, installing: false)),
     ])
-    func theExitCodeDecidesTheResult(agent: HookAgent, installing: Bool, code: Int32, expected: ApprovalSyncResult) {
+    func theExitCodeDecidesTheResult(agent: AgentID, installing: Bool, code: Int32, expected: ApprovalSyncResult) {
         #expect(ApprovalHooks.result(exitCode: code, agent: agent, installing: installing) == expected)
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func anUnreadablePhoneSettingSkipsTheChangeUnlessHooksOrLocalSettleIt(agent: HookAgent) {
+    func anUnreadablePhoneSettingSkipsTheChangeUnlessHooksOrLocalSettleIt(agent: AgentID) {
         func sync(hooks: Bool, local: Bool, phone: Bool?) -> (ApprovalSyncResult?, [[String]]) {
             let runs = Runs()
             var result: ApprovalSyncResult?
@@ -222,7 +242,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
 // MARK: - What the rows say
 
 @Suite struct LocalApprovalSettingsRowTests {
-    private func row(_ agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+    private func row(_ agent: AgentID, _ state: SystemSettingsState) -> HookRowModel {
         SystemRows.approvalRow(agent: agent, state)
     }
 
@@ -263,7 +283,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let state = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude, .codex])
         for agent in LocalApprovalSetting.agents {
             let dimmed = row(agent, state)
-            #expect(dimmed.status == "Needs \(agent.name) hooks")
+            #expect(dimmed.status == "Needs \(SystemRows.name(agent)) hooks")
             #expect(!dimmed.switchOn && !dimmed.switchEnabled && !dimmed.offersRepair, "\(agent)")
         }
     }
@@ -281,9 +301,9 @@ func fakeLocalApproval() -> LocalApprovalControls {
 
     @Test func aFailedHookUpdateThatKeptEventsStillCountsAsHooksOn() {
         var state = SystemSettingsState.healthy
-        state.claude = .failed(.update, last: 13)
+        state.hooks[.claude] = HookState(condition: .failed(.update), lastCount: 13)
         #expect(SystemRows.hooksAreOn(agent: .claude, state) == true)
-        state.claude = .failed(.read, last: nil)
+        state.hooks[.claude] = HookState(condition: .failed(.read))
         #expect(SystemRows.hooksAreOn(agent: .claude, state) == false)
     }
 
@@ -312,10 +332,10 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let none = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude, .codex])
         #expect(texts(none) == [SystemRows.approvalFooter], "both read Needs hooks: only the standing promise")
         var codexOnly = SystemSettingsState.approval(on: [.claude, .codex])
-        codexOnly.claude = .installed(count: 0, total: 13)
+        codexOnly.hooks[.claude] = .counted(0, of: 13)
         #expect(texts(codexOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter, SystemRows.approvalCodexFooter])
         var claudeOnly = SystemSettingsState.approval(on: [.claude, .codex])
-        claudeOnly.codex = .notInstalled
+        claudeOnly.hooks[.codex] = .notInstalled
         #expect(texts(claudeOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter],
                 "Codex needs hooks, so its line is gone")
         #expect(texts(.approval(base: .checking, on: [.claude])) == [SystemRows.approvalFooter], "not known yet")
@@ -370,11 +390,15 @@ func fakeLocalApproval() -> LocalApprovalControls {
     }
 
     @Test func theHooksPageGrowsForEachFooterAndEachQuestionAndFitsTheTallestPage() {
-        let off = SettingsLayout.hooks(question: 0, footerLines: [2])
+        func hooks(question: CGFloat, footerLines: [Int]) -> CGFloat {
+            SettingsLayout.hooks(question: question, footerLines: footerLines, hookRows: 3, approvalRows: 3)
+        }
+        let off = hooks(question: 0, footerLines: [2])
         #expect(SettingsLayout.height(for: .hooks) == off)
-        #expect(SettingsLayout.hooks(question: 0, footerLines: [2, 1]) > off)
-        #expect(SettingsLayout.hooks(question: SettingsLayout.approvalQuestion, footerLines: [2]) > off)
-        let tallest = SettingsLayout.hooks(question: SettingsLayout.approvalQuestion, footerLines: [2, 1, 2])
-        #expect(tallest <= SettingsLayout.full, "the panel is made as tall as the tallest page")
+        #expect(hooks(question: 0, footerLines: [2, 1]) > off)
+        #expect(hooks(question: SettingsLayout.approvalQuestion, footerLines: [2]) > off)
+        let tallest = hooks(question: SettingsLayout.approvalQuestion, footerLines: [2, 1, 2])
+        #expect(tallest > SettingsLayout.full, "the content outgrows the panel, which is made as tall as the tallest page")
+        #expect(SettingsLayout.height(for: .hooks) <= SettingsLayout.full)
     }
 }

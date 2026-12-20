@@ -228,12 +228,12 @@ final class IslandController: NSObject {
     lazy var approvalHooks: ApprovalHooking = makeApprovalHooks(run: ApprovalHooks.runner())
     /// Agents with a hook entry change running, and those that must run once more when it ends
     /// because a switch moved meanwhile.
-    private var approvalSyncing: Set<HookAgent> = []
-    private var approvalResync: Set<HookAgent> = []
+    private var approvalSyncing: Set<AgentID> = []
+    private var approvalResync: Set<AgentID> = []
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
-    var detectAgents: () -> Set<HookAgent> = { AgentDetection.found() }
+    var detectAgents: () -> Set<AgentID> = { AgentDetection.found() }
     /// The stored `setupDone` flag.
     var setupStore = SetupStore.live
     /// The Codex hooks path the guide shows, with the home directory written as `~`.
@@ -398,11 +398,8 @@ final class IslandController: NSObject {
     /// The same for the question under a session's Restart.
     private var agentsRestartQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
-    /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
-    /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
-    private var claudeStatusEndsRunning = false
-    /// The same for the Antigravity row.
-    private var agyStatusEndsRunning = false
+    /// The Phone list scrolled to a test alert's result with no click or key, so its rows moved under the pointer.
+    private var phoneListMovedAt: TimeInterval?
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -424,10 +421,9 @@ final class IslandController: NSObject {
     /// close the island until the pointer has been inside again. A click outside, Esc and the hot
     /// key still close it.
     private(set) var leaveHeld = false
-    /// Bumped by each Claude `status` request, so only the latest answer is applied.
-    private var claudeEpoch = 0
-    /// The same for Antigravity's `agy-status`.
-    private var agyEpoch = 0
+    /// What runs and reads each agent's hooks. An agent with none can be listed but never driven.
+    /// `setHookDriver` adds one and wires it.
+    private(set) var hookDrivers: [AgentID: HookDriving] = [:]
     /// The one copy of the hook state. Agent connections and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
@@ -438,7 +434,7 @@ final class IslandController: NSObject {
     private(set) var login = SetupLogin()
     /// False until `startSetup()`: a controller that never showed does no first-run work.
     private var setupStarted = false
-    private var foundAgents: Set<HookAgent> = []
+    private var foundAgents: Set<AgentID> = []
 
     init(store: SessionStore, history: HistoryStore, externalStore: ExternalNoticeStore = ExternalNoticeStore(),
          codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage(),
@@ -458,8 +454,12 @@ final class IslandController: NSObject {
             guard liveFilter else { return nil }
             return SessionMatch.find(query, live: store.ordered, history: []).first?.target
         }
-        sharedHooks.codex = codexHooks.state
-        followCodexHooks()
+        // The closures read `runHooks` when they run: tests replace it after `init`.
+        setHookDriver(CommandHookDriver(.claude, run: { [weak self] command, done in self?.runHooks(command, done) }),
+                      for: .claude)
+        setHookDriver(codexHooks, for: .codex)
+        setHookDriver(CommandHookDriver(.agy, run: { [weak self] command, done in self?.runHooks(command, done) }),
+                      for: .agy)
         followClaudeStatus()
         runJump = { [weak self] session, completion in
             guard let self else { return completion(nil) }
@@ -499,12 +499,10 @@ final class IslandController: NSObject {
     private var now: TimeInterval { uptime() }
 
     func show() {
-        readClaudeStatus(thenEnd: false)
-        readAgyStatus(thenEnd: false)
+        refreshHooks(force: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
-        codexHooks.refresh()
         buildWindow()
         showsStatusItem = true
         layout()
@@ -611,6 +609,10 @@ final class IslandController: NSObject {
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
+        model.onPhoneListMoved = { [weak self] in
+            guard let self else { return }
+            self.phoneListMovedAt = self.now
+        }
         wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
@@ -618,11 +620,7 @@ final class IslandController: NSObject {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         model.updateSystem {
-            $0.claude = sharedHooks.claude
-            $0.codex = sharedHooks.codex
-            $0.agy = sharedHooks.agy
-            $0.claudeOutdated = sharedHooks.claudeOutdated
-            $0.codexOutdated = sharedHooks.codexOutdated
+            $0.hooks = sharedHooks.states
             $0.running = sharedHooks.running
             // A change of the hook entry may already be running (a guide Connect ended
             // before the model existed): its hook row must wait, or a click would strand "Installing…".
@@ -1021,6 +1019,9 @@ final class IslandController: NSObject {
         // Restart's question stops a process, so it has the same rule.
         if target == .settings(.agents(.confirmRestart)) {
             changed = [changed, agentsRestartQuestionChangedAt].compactMap { $0 }.max()
+        }
+        if case .settings(.phone(let action)) = target, action.inList {
+            changed = [changed, phoneListMovedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {
@@ -2496,119 +2497,51 @@ final class IslandController: NSObject {
     /// Settings became visible: every agent's hook status is read again, so the root's Hooks value
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
-        readClaudeStatus(thenEnd: false)
-        readAgyStatus(thenEnd: false)
-        codexHooks.refresh(force: true)
+        refreshHooks(force: true)
     }
 
-    /// Asks Antigravity's `agy-status`. Only the latest request's answer counts. `thenEnd` also ends
-    /// the install or removal that asked, whatever the answer, even when a later read supersedes it.
-    private func readAgyStatus(thenEnd: Bool) {
-        agyEpoch += 1
-        let epoch = agyEpoch
-        if thenEnd { agyStatusEndsRunning = true }
-        runHooks("agy-status") { [weak self] code, _ in
-            guard let self, self.agyEpoch == epoch else { return }
-            let ends = self.agyStatusEndsRunning
-            self.agyStatusEndsRunning = false
-            self.changeHooks {
-                $0.agy = AgyHookState(exitCode: code)
-                if ends { $0.running[.agy] = nil }
-            }
+    /// Every driver reads its agent's hooks again: the registry's agents in its order, then any other.
+    private func refreshHooks(force: Bool) {
+        let known = AgentDescriptor.all.map(\.id)
+        let others = hookDrivers.keys.filter { !known.contains($0) }.sorted { $0.rawValue < $1.rawValue }
+        for agent in known + others { hookDrivers[agent]?.refresh(force: force) }
+    }
+
+    /// Installs and wires one agent's driver: its state and the end of its commands join the shared state.
+    func setHookDriver(_ driver: HookDriving, for agent: AgentID) {
+        hookDrivers[agent] = driver
+        sharedHooks.states[agent] = driver.state
+        driver.onChange = { [weak self, weak driver] in
+            guard let self, let driver else { return }
+            self.changeHooks { $0.states[agent] = driver.state }
         }
-    }
-
-    /// Asks Claude's `status`. Only the latest request's answer counts.
-    private func readClaudeStatus(thenEnd: Bool) {
-        claudeEpoch += 1
-        let epoch = claudeEpoch
-        if thenEnd { claudeStatusEndsRunning = true }
-        runHooks("status") { [weak self] code, output in
-            guard let self, self.claudeEpoch == epoch else { return }
-            let ends = self.claudeStatusEndsRunning
-            self.claudeStatusEndsRunning = false
-            self.changeHooks {
-                let status = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
-                $0.claude = status
-                // A read that failed keeps the installer's words (`Could not parse ...`) for the guide's footer.
-                if case .failed = status { $0.claudeFailure = ConnectFailure(output: output) } else { $0.claudeFailure = nil }
-                $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
-                if ends { $0.running[.claude] = nil }
-            }
+        driver.onFinish = { [weak self] in
+            self?.changeHooks { $0.running[agent] = nil }
         }
     }
 
     /// An install or an uninstall: the Agent connections switches and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
-    func runHook(_ agent: HookAgent, _ command: HookCommand) {
+    func runHook(_ agent: AgentID, _ command: HookCommand) {
+        guard let driver = hookDrivers[agent] else { return }
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
         if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
-        switch (agent, command) {
-        case (.claude, .installing): runClaudeHook("install", command)
-        case (.claude, .removing): runClaudeHook("uninstall", command)
-        case (.codex, _): runCodexHook(command)
-        case (.agy, .installing): runAgyHook("agy-install", command)
-        case (.agy, .removing): runAgyHook("agy-uninstall", command)
-        }
+        let revision = store.hookReceiptRevision(for: agent)
+        driver.run(command) { [store] in store.resetHookReceipt(for: agent, ifUnchangedSince: revision) }
     }
 
     /// Allow and Deny rides on the agent's hooks. When the user removes them the saved switch goes off
     /// too, so putting the hooks back never turns it on without a new confirmation. Only this agent's
     /// local switch: phone approval is a different setting.
-    private func turnApprovalOffWithHooks(_ agent: HookAgent) {
+    private func turnApprovalOffWithHooks(_ agent: AgentID) {
         guard LocalApprovalSetting.agents.contains(agent), localApproval.isOn(agent) else { return }
         localApproval.set(false, agent)
         changeApproval {
             $0.on.remove(agent)
             $0.failed.remove(agent)
             $0.untrusted.remove(agent)
-        }
-    }
-
-    private func runAgyHook(_ name: String, _ command: HookCommand) {
-        let revision = store.hookReceiptRevision(for: .agy)
-        runHooks(name) { [weak self] code, _ in
-            guard let self else { return }
-            guard code == 0 else {
-                // Exit 5: hooks.json is unreadable; 6: the name "bellhop" is somebody else's.
-                self.agyEpoch += 1
-                self.agyStatusEndsRunning = false
-                self.changeHooks {
-                    $0.agy = AgyHookState(failedCommandExitCode: code)
-                    $0.running[.agy] = nil
-                }
-                return
-            }
-            self.store.resetHookReceipt(for: .agy, ifUnchangedSince: revision)
-            self.readAgyStatus(thenEnd: true)
-        }
-    }
-
-    private func runClaudeHook(_ name: String, _ command: HookCommand) {
-        let revision = store.hookReceiptRevision(for: .claude)
-        runHooks(name) { [weak self] code, output in
-            guard let self else { return }
-            if code == 0 {
-                self.store.resetHookReceipt(for: .claude, ifUnchangedSince: revision)
-                self.readClaudeStatus(thenEnd: true)
-            } else {
-                self.changeHooks {
-                    $0.claude = $0.claude.afterUpdateFailure()
-                    $0.claudeFailure = ConnectFailure(output: output)
-                    $0.running[.claude] = nil
-                }
-            }
-        }
-    }
-
-    private func runCodexHook(_ command: HookCommand) {
-        let revision = store.hookReceiptRevision(for: .codex)
-        let configured = { [store] in store.resetHookReceipt(for: .codex, ifUnchangedSince: revision) }
-        switch command {
-        case .installing: codexHooks.install(onConfigured: configured)
-        case .removing: codexHooks.uninstall(onConfigured: configured)
         }
     }
 
@@ -2625,19 +2558,18 @@ final class IslandController: NSObject {
     }
 
     /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
-    private func hooksAreOn(_ agent: HookAgent) -> Bool { hooksStatus(agent) ?? false }
+    private func hooksAreOn(_ agent: AgentID) -> Bool { hooksStatus(agent) ?? false }
 
-    private func hooksStatus(_ agent: HookAgent) -> Bool? {
+    private func hooksStatus(_ agent: AgentID) -> Bool? {
         var state = SystemSettingsState()
-        state.claude = sharedHooks.claude
-        state.codex = sharedHooks.codex
+        state.hooks = sharedHooks.states
         return SystemRows.hooksAreOn(agent: agent, state)
     }
 
     /// Phone approval is on for the agent, in a pairing that can approve. The entry stays while it is.
     /// Nil when the pairing cannot be read (the Keychain is locked or the record is unusable): the
     /// entry may still be the phone's, so nothing is removed on a guess.
-    func phoneApprovalIsOn(_ agent: HookAgent) -> Bool? {
+    func phoneApprovalIsOn(_ agent: AgentID) -> Bool? {
         guard let phone = phoneNotifications else { return false }
         return MainActor.assumeIsolated {
             switch phone.state {
@@ -2651,7 +2583,7 @@ final class IslandController: NSObject {
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
     /// While a hooks command rewrites the same file only the save happens: the entry is synced when
     /// that command ends, and by then it reads the saved switch.
-    private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
+    private func setLocalApproval(_ agent: AgentID, _ on: Bool) {
         localApproval.set(on, agent)
         guard sharedHooks.running[agent] == nil else { return }
         syncApproval(agent, shows: true)
@@ -2660,7 +2592,7 @@ final class IslandController: NSObject {
     /// Brings the agent's entry in line, one change at a time: one asked for while another runs is
     /// run again when that ends, so the entry follows the latest switches. `shows` puts the row in
     /// its running state until the last change ends.
-    private func syncApproval(_ agent: HookAgent, shows: Bool) {
+    private func syncApproval(_ agent: AgentID, shows: Bool) {
         guard LocalApprovalSetting.agents.contains(agent) else { return }
         changeApproval {
             $0.syncing.insert(agent)
@@ -2673,7 +2605,7 @@ final class IslandController: NSObject {
         approvalHooks.sync(agent) { [weak self] result in self?.approvalSynced(agent, result) }
     }
 
-    private func approvalSynced(_ agent: HookAgent, _ result: ApprovalSyncResult) {
+    private func approvalSynced(_ agent: AgentID, _ result: ApprovalSyncResult) {
         approvalSyncing.remove(agent)
         if approvalResync.remove(agent) != nil {
             syncApproval(agent, shows: false)
@@ -2712,7 +2644,7 @@ final class IslandController: NSObject {
 
     /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
     /// once the hooks' state is known, since an unread state would read as off and remove the entry.
-    private func syncApprovalAfterHooks(_ agent: HookAgent) {
+    private func syncApprovalAfterHooks(_ agent: AgentID) {
         guard let hooksOn = hooksStatus(agent) else { return }
         syncApproval(agent, shows: hooksOn && localApproval.isOn(agent))
     }
@@ -2733,30 +2665,12 @@ final class IslandController: NSObject {
         guard sharedHooks != before else { return }
         let now = sharedHooks
         settingsModel?.updateSystem {
-            if now.claude != before.claude { $0.claude = now.claude }
-            if now.codex != before.codex { $0.codex = now.codex }
-            if now.agy != before.agy { $0.agy = now.agy }
-            if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
-            if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
+            for (agent, hook) in now.states where before.states[agent] != hook { $0.hooks[agent] = hook }
             if now.running != before.running { $0.running = now.running }
         }
         rebuildSetup()
         for agent in LocalApprovalSetting.agents where before.running[agent] != nil && now.running[agent] == nil {
             syncApprovalAfterHooks(agent)
-        }
-    }
-
-    /// Codex reports through `CodexHooks`; its state and the end of its commands join the shared state.
-    private func followCodexHooks() {
-        codexHooks.onChange = { [weak self] in
-            guard let self else { return }
-            self.changeHooks {
-                $0.codex = self.codexHooks.state
-                $0.codexOutdated = self.codexHooks.outdated
-            }
-        }
-        codexHooks.onFinish = { [weak self] in
-            self?.changeHooks { $0.running[.codex] = nil }
         }
     }
 
@@ -2808,23 +2722,28 @@ final class IslandController: NSObject {
     /// absent in the status; the status wins.
     private func exactPresence(_ text: HookPresence) -> HookPresence {
         var present = text
-        if case .installed(let count, _) = sharedHooks.claude { present.claude = count > 0 }
-        switch sharedHooks.codex {
-        case .notInstalled: present.codex = false
-        case .active, .needsReload, .untrusted, .trustUnknown: present.codex = true
-        case .unknown, .error: break
+        func exact(_ agent: AgentID, _ text: Bool) -> Bool {
+            switch sharedHooks.states[agent]?.condition ?? .unknown {
+            case .notInstalled: false
+            case .unknown, .failed, .nameTaken: text
+            case .installed, .partial, .untrusted, .needsReload, .trustUnknown: true
+            }
         }
+        present.claude = exact(.claude, text.claude)
+        present.codex = exact(.codex, text.codex)
         return present
     }
 
     private func setupInputs(_ presence: HookPresence) -> SetupInputs {
-        var claude = sharedHooks.claude
-        var codex = sharedHooks.codex
+        var hooks = sharedHooks.states
         // Before the first answer, a file with no mention of the hook is plainly "nothing installed".
-        if claude == .unknown, !presence.claude { claude = .installed(count: 0, total: SetupInputs.eventTotal) }
-        if codex == .unknown, !presence.codex { codex = .notInstalled }
-        return SetupInputs(claude: claude, codex: codex, running: sharedHooks.running,
-                           claudeFailure: sharedHooks.claudeFailure, found: foundAgents,
+        if (hooks[.claude] ?? HookState()).condition == .unknown, !presence.claude {
+            hooks[.claude] = .counted(0, of: SetupInputs.eventTotal)
+        }
+        if (hooks[.codex] ?? HookState()).condition == .unknown, !presence.codex {
+            hooks[.codex] = HookState(condition: .notInstalled)
+        }
+        return SetupInputs(hooks: hooks, running: sharedHooks.running, found: foundAgents,
                            setupDone: setupDone, codexPath: codexHooksPath(),
                            received: store.liveHookAgents, login: login)
     }
@@ -2838,8 +2757,9 @@ final class IslandController: NSObject {
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
         if readStatus {
-            if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
-            codexHooks.refresh()
+            for agent in SetupGuide.guided where sharedHooks.running[agent] == nil {
+                hookDrivers[agent]?.refresh(force: false)
+            }
         }
         rebuildSetup()
     }

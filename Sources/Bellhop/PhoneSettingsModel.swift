@@ -2,24 +2,26 @@ import AppKit
 import BellhopSupport
 import Observation
 
-enum PhoneAlertAgent: String, CaseIterable {
-    case claude, codex
-
-    var descriptor: AgentDescriptor {
-        switch self {
-        case .claude: .claude
-        case .codex: .codex
-        }
-    }
-
-    var label: String { descriptor.shortName }
-}
-
 enum PhoneSettingsAction: Hashable {
     case setup, restart, manual, copyTopic, confirmPairing, cancelPairing, reload, subscription
     case togglePaused, retryPause, toggleAway, decreaseAway, increaseAway
-    case moments(PhoneAlertAgent), toggleMoment(PhoneAlertAgent, SoundMoment), toggleExternalAlerts
+    case moments(AgentID), toggleMoment(AgentID, SoundMoment), toggleExternalAlerts
     case sendTest, askDisconnect, cancelDisconnect, confirmDisconnect
+}
+
+extension PhoneSettingsAction {
+    /// True for the controls the configured page draws inside its scrolling list, so one scrolled out
+    /// of view cannot be clicked. The pairing steps, the reload retry and the alert switches sit on
+    /// pages that do not scroll.
+    var inList: Bool {
+        switch self {
+        case .togglePaused, .toggleAway, .decreaseAway, .increaseAway, .moments, .toggleExternalAlerts,
+             .sendTest, .retryPause, .subscription, .askDisconnect, .cancelDisconnect, .confirmDisconnect:
+            true
+        case .setup, .restart, .manual, .copyTopic, .confirmPairing, .cancelPairing, .reload, .toggleMoment:
+            false
+        }
+    }
 }
 
 /// The Phone page's temporary UI state. The notification service owns the saved settings.
@@ -32,6 +34,7 @@ final class PhoneSettingsModel {
     private let previewSetup: PhonePairing.State?
     private let onComparison: () -> Void
     private let copy: (String) -> Bool
+    let roster: [AgentDescriptor]
 
     static let externalProvenanceFooter =
         "Sends fixed “Local PR signal” text only, never titles, links, or paths. "
@@ -40,6 +43,13 @@ final class PhoneSettingsModel {
     var externalAlertsEnabled = false
     var confirmingDisconnect = false
     var testResult: TestResult?
+    /// The test alert that came back last, sent or failed. A page that scrolls compares it with the attempts
+    /// it saw at its last key move to tell a result that arrived after that move.
+    private(set) var lastFinishedAttempt: UUID?
+    /// The test alert still sending. One dropped by `clearPageFeedback` never comes back.
+    var sendingAttempt: UUID? { testAttempt }
+    /// Called once a test's result is in place, after `lastFinishedAttempt` names it.
+    @ObservationIgnored var onTestFinished: () -> Void = {}
     private(set) var notice: SettingsStatus?
     private(set) var copiedTopic = false
 
@@ -47,7 +57,8 @@ final class PhoneSettingsModel {
     @ObservationIgnored private var pendingConfig: RelayConfig?
     @ObservationIgnored private var testAttempt: UUID?
 
-    init(pairing: PhonePairing? = nil, previewSetup: PhonePairing.State? = nil,
+    init(roster: [AgentDescriptor] = AgentDescriptor.all,
+         pairing: PhonePairing? = nil, previewSetup: PhonePairing.State? = nil,
          externalAlertsEnabled: Bool = false,
          onComparison: @escaping () -> Void = {},
          copy: @escaping (String) -> Bool = { topic in
@@ -56,6 +67,7 @@ final class PhoneSettingsModel {
              pasteboard.clearContents()
              return pasteboard.writeObjects([item])
          }) {
+        self.roster = roster
         self.pairing = pairing
         self.previewSetup = previewSetup
         self.externalAlertsEnabled = externalAlertsEnabled
@@ -91,6 +103,17 @@ final class PhoneSettingsModel {
             guard let details = notifications.subscription else { return nil }
             return PhonePairing.ManualSetup(server: details.server, topic: details.topic)
         }
+    }
+
+    /// Every known agent, dimmed with its reason when it has no phone alerts.
+    var alertRows: [AgentListing] { AgentMenu.listings(.phoneAlerts, in: roster) }
+
+    func label(_ agent: AgentID) -> String {
+        roster.first { $0.id == agent }?.shortName ?? agent.rawValue
+    }
+
+    private func offersAlerts(_ agent: AgentID) -> Bool {
+        alertRows.first { $0.id == agent }?.isAvailable ?? false
     }
 
     var rootValue: String {
@@ -158,7 +181,8 @@ final class PhoneSettingsModel {
             case .paired(let preferences): return deliveryActions(preferences)
             }
         case .phoneAlerts(let agent):
-            return preferences == nil ? [] : SoundMoment.allCases.map { .toggleMoment(agent, $0) }
+            guard preferences != nil, offersAlerts(agent) else { return [] }
+            return SoundMoment.allCases.map { .toggleMoment(agent, $0) }
         case .phoneSubscription:
             return subscription == nil ? [] : [.copyTopic]
         case .phonePairing:
@@ -178,7 +202,7 @@ final class PhoneSettingsModel {
             if preferences.awayMinutes > 1 { actions.append(.decreaseAway) }
             if preferences.awayMinutes < Int.max { actions.append(.increaseAway) }
         }
-        actions += PhoneAlertAgent.allCases.map { .moments($0) }
+        actions += alertRows.filter(\.isAvailable).map { .moments($0.id) }
         actions.append(.toggleExternalAlerts)
         if pendingStop == .pause {
             actions.append(.retryPause)
@@ -188,7 +212,7 @@ final class PhoneSettingsModel {
         return actions + [.subscription, .askDisconnect]
     }
 
-    func summary(for agent: PhoneAlertAgent, preferences: PhoneNotifications.Preferences) -> String {
+    func summary(for agent: AgentID, preferences: PhoneNotifications.Preferences) -> String {
         let moments = SoundMoment.allCases.filter { preferences.alertEnabled(bucket: agent.rawValue, moment: $0) }
         switch moments.count {
         case 0: return "Off"
@@ -284,6 +308,7 @@ final class PhoneSettingsModel {
             case .decreaseAway: try notifications.setAwayMinutes(preferences.awayMinutes - 1)
             case .increaseAway: try notifications.setAwayMinutes(preferences.awayMinutes + 1)
             case .toggleMoment(let agent, let moment):
+                guard offersAlerts(agent) else { return }
                 let wasEnabled = preferences.alertEnabled(bucket: agent.rawValue, moment: moment)
                 try notifications.setAlertEnabled(!wasEnabled, bucket: agent.rawValue, moment: moment)
             default: return
@@ -353,5 +378,7 @@ final class PhoneSettingsModel {
         guard testAttempt == attempt else { return }
         testAttempt = nil
         testResult = result
+        lastFinishedAttempt = attempt
+        onTestFinished()
     }
 }

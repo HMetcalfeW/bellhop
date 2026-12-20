@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -14,7 +15,7 @@ private final class Rig {
     let c: IslandController
     let presence: Box<HookPresence>
     let stored: Box<Bool?>
-    let found = Box<Set<HookAgent>>([.claude, .codex])
+    let found = Box<Set<AgentID>>([.claude, .codex])
     /// Every `bellhop-hook` command asked of the runner, in order, and the answers still owed.
     let runs = Box<[String]>([])
     private let pending = Box<[(String, (Int32, String) -> Void)]>([])
@@ -119,7 +120,7 @@ private final class Rig {
 
     var guide: SetupGuide? { ui.setup }
 
-    func row(_ agent: HookAgent) -> SetupRow? { guide?.rows.first { $0.agent == agent } }
+    func row(_ agent: AgentID) -> SetupRow? { guide?.rows.first { $0.agent == agent } }
 
     func count(_ command: String) -> Int { runs.value.filter { $0 == command }.count }
 
@@ -145,7 +146,7 @@ private final class Rig {
 
     static func status(_ n: Int) -> String { "Bellhop hooks: \(n)/13 events installed" }
 
-    func connect(_ agent: HookAgent) { c.perform(.setup(.connect(agent))) }
+    func connect(_ agent: AgentID) { c.perform(.setup(.connect(agent))) }
 
     /// A live SessionStart, as the hook binary delivers it.
     func liveSession(_ id: String, ts: Double = 1, agent: String = "claude") {
@@ -273,9 +274,9 @@ private final class Rig {
         // Not Connected (the guide would offer Repair), but an upgrader with some hooks is not nagged either.
         let rig = Rig(stored: true, presence: HookPresence(claude: true), startStatus: 9)
         rig.start()
-        #expect(rig.c.sharedHooks.claude == .installed(count: 9, total: 13))
+        #expect(rig.c.sharedHooks.states[.claude] == .counted(9, of: 13))
         #expect(rig.guide == nil)
-        #expect(!SetupInputs(claude: rig.c.sharedHooks.claude).claudeConnected)
+        #expect(!SetupInputs(hooks: [.claude: rig.c.sharedHooks.states[.claude] ?? HookState()]).claudeConnected)
     }
 
     @Test func aControllerThatNeverStartedSetupDoesNoFirstRunWork() {
@@ -349,7 +350,7 @@ private final class Rig {
         rig.answer("install")
         rig.answer("status", output: Rig.status(13))
         #expect(model.systemState.running[.claude] == nil)
-        #expect(model.systemState.claude.isComplete)
+        #expect(model.systemState.hook(.claude).condition == .installed)
         #expect(SystemRows.hookRow(agent: .claude, model.systemState).switchOn)
     }
 
@@ -358,23 +359,23 @@ private final class Rig {
         rig.start()
         rig.c.wireSettings()
         let model = try #require(rig.c.settingsModel)
-        model.updateSystem { $0.claude = .installed(count: 5, total: 13) }
+        model.updateSystem { $0.hooks[.claude] = .counted(5, of: 13) }
         rig.connect(.codex)  // changes `running` only
-        #expect(model.systemState.claude == .installed(count: 5, total: 13))
+        #expect(model.systemState.hook(.claude) == .counted(5, of: 13))
     }
 
     @Test(arguments: [
-        (Int32(0), CodexHookState.active, "Waiting for the first event…"),
+        (Int32(0), HookState.installed, "Waiting for the first event…"),
         (Int32(3), .needsReload, "Restart Codex to load the hooks"),
     ])
-    func codexConnectRunsCodexInstallAndShowsItsRow(exit: Int32, state: CodexHookState, status: String) {
+    func codexConnectRunsCodexInstallAndShowsItsRow(exit: Int32, state: HookState, status: String) {
         let rig = Rig()
         rig.start()
         rig.connect(.codex)
         #expect(rig.codexRuns.value == ["codex-install"])
         #expect(rig.row(.codex)?.status == "Connecting…")
         rig.answerCodex(exit)
-        #expect(rig.c.sharedHooks.codex == state)
+        #expect(rig.c.sharedHooks.states[.codex] == state)
         #expect(rig.row(.codex)?.status == status)
         #expect(rig.row(.codex)?.control == .connected)
         #expect(rig.c.sharedHooks.running.isEmpty)
@@ -387,7 +388,7 @@ private final class Rig {
         rig.start()
         rig.connect(.codex)
         rig.answerCodex(4)
-        #expect(rig.c.sharedHooks.codex == .trustUnknown)
+        #expect(rig.c.sharedHooks.states[.codex] == .trustUnknown)
         #expect(rig.row(.codex)?.status == "Couldn’t confirm Codex trusts the hooks")
         #expect(rig.row(.codex)?.control == .button(.tryAgain, .primary, live: true))
         #expect(rig.row(.codex)?.dot == .amber)
@@ -453,7 +454,7 @@ private final class Rig {
         rig.answer("install")
         rig.answer("status", output: Rig.status(13))
         #expect(rig.row(.claude)?.control == .connected)
-        #expect(rig.c.sharedHooks.claudeFailure == nil)
+        #expect(rig.c.sharedHooks.states[.claude]?.connectFailure == nil)
     }
 
     @Test func aCrashWithNoOutputIsTheGeneralFailureLine() {
@@ -496,7 +497,7 @@ private final class Rig {
         rig.answer("install")
         rig.answer("status", output: Rig.status(13))
         #expect(rig.row(.claude)?.control == .connected)
-        #expect(rig.c.settingsModel?.systemState.claude.isComplete == true)
+        #expect(rig.c.settingsModel?.systemState.hook(.claude).condition == .installed)
     }
 
     @Test func installingInAgentConnectionsChangesTheGuide() throws {

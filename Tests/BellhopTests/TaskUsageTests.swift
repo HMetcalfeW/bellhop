@@ -466,30 +466,52 @@ import Testing
         #expect(!more(.claude, .codex))
     }
 
-    @Test func newTaskCanKeepBothWindowsAndAStaleReadingLegibleInEachTile() throws {
+    @Test func newTaskKeepsBothWindowsAndAStaleReadingLegibleInEachLiveTile() throws {
         let now = at(0)
-        let longPeriod = 52_559_999
-        let maxAge = Double(longPeriod) * 60
-        let resetAt = now.addingTimeInterval(maxAge).timeIntervalSince1970
-        let longWindow = try #require(LimitWindow(minutes: longPeriod, used: 99.5, reset: resetAt))
-        let week = try #require(LimitWindow(minutes: 10_080, used: 39, reset: nil))
-        let reading = UsageReading(windows: [longWindow, week], seenAt: now.addingTimeInterval(-maxAge))
-        let summary = UsageSummary(reading: reading, failure: nil, now: now)
-        let windows = UsageStrip.windows(summary, now: now)
-        #expect(windows.count == 2)
-        #expect(windows.contains { $0.isLow && $0.remaining.contains("<1% left") && $0.reset.contains("36499d") })
-        #expect(windows.contains { $0.remaining == "Week 61% left" && $0.reset == "reset unknown" })
-        let detail = UsageLabel.detail(summary, now: now)
-        #expect(detail == "Stale · 36499d 23h ago")
+        let live = CGFloat(NewTaskModel().liveHarnesses.count)
+        #expect(live == 2 && !NewTaskModel().notes.isEmpty, "an unavailable agent is a note under the row, not a tile in it")
+        let rowWidth = Metrics.expandedWidth - 2 * NewTaskView.horizontalInset - NewTaskView.tileSpacing * (live - 1)
+        let tileContentWidth = rowWidth / live - 2 * NewTaskView.tileInset
 
         let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
         func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
-        let tileWidth = (Metrics.expandedWidth - 2 * NewTaskView.horizontalInset - NewTaskView.tileSpacing) / 2
-        let tileContentWidth = tileWidth - 2 * NewTaskView.tileInset
-        for window in windows {
-            let resetWidth = width(window.reset) * NewTaskView.resetMinimumScale
-            #expect(width(window.remaining) + NewTaskView.usageSpacing + resetWidth <= tileContentWidth)
+        func label(minutes: Int, used: Double, resetsInMinutes: Int?) throws -> UsageLabel.Window {
+            let resetAt = resetsInMinutes.map { now.addingTimeInterval(Double($0) * 60).timeIntervalSince1970 }
+            let window = try #require(LimitWindow(minutes: minutes, used: used, reset: resetAt))
+            let summary = UsageSummary(reading: UsageReading(windows: [window], seenAt: now), failure: nil, now: now)
+            return try #require(UsageStrip.windows(summary, now: now).first)
         }
+        func needed(_ label: UsageLabel.Window) -> CGFloat {
+            width(label.remaining) + NewTaskView.usageSpacing + width(label.reset) * NewTaskView.resetMinimumScale
+        }
+
+        // Claude and Codex report a five-hour and a weekly window. A five-hour window one minute
+        // short of its period prints the longest text it can show.
+        for used in [0.0, 39, 79, 80, 99.5] {
+            let fiveHour = try label(minutes: 300, used: used, resetsInMinutes: 299)
+            #expect(fiveHour.reset == "resets in 4h 59m")
+            #expect(needed(fiveHour) <= tileContentWidth, "\(fiveHour.full) needs \(needed(fiveHour)) pt of \(tileContentWidth)")
+            let weekToday = try label(minutes: 10_080, used: used, resetsInMinutes: 1440)
+            #expect(weekToday.reset == "resets in 1d")
+            #expect(needed(weekToday) <= tileContentWidth, "\(weekToday.full) needs \(needed(weekToday)) pt of \(tileContentWidth)")
+        }
+        let unknown = try label(minutes: 10_080, used: 39, resetsInMinutes: nil)
+        #expect(unknown.remaining == "Week 61% left" && unknown.reset == "reset unknown")
+        #expect(needed(unknown) <= tileContentWidth)
+
+        // A weekly window that has just rolled over prints the longest reset a week allows.
+        for used in [0.0, 39, 79, 80, 99.5, 100] {
+            let week = try label(minutes: 10_080, used: used, resetsInMinutes: 10_079)
+            #expect(week.reset == "resets in 6d 23h")
+            #expect(needed(week) <= tileContentWidth, "\(week.full) needs \(needed(week)) pt of \(tileContentWidth)")
+        }
+
+        // The formatter stops counting at 52,560,000 minutes, so this is the longest stale line it can print.
+        let staleAge = Double(52_559_999) * 60
+        let staleWindow = try #require(LimitWindow(minutes: 300, used: 99.5, reset: nil))
+        let stale = UsageReading(windows: [staleWindow], seenAt: now.addingTimeInterval(-staleAge))
+        let detail = UsageLabel.detail(UsageSummary(reading: stale, failure: nil, now: now), now: now)
+        #expect(detail == "Stale · 36499d 23h ago")
         #expect(width(detail) <= tileContentWidth)
     }
 

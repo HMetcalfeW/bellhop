@@ -1,7 +1,10 @@
+import AppKit
 import BellhopSupport
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // Usage display lives in Settings → General: "Show Claude usage" installs or removes Claude Code's
 // status line, "Show Codex usage" is a display preference, and the island's strip draws only the
@@ -430,7 +433,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     private final class Log { var list: [SettingsEffect] = [] }
 
     private func general(_ log: Log, claude: TaskUsage.ClaudeStatus? = .absent, codex: Bool = true,
-                         agy: TaskUsage.ClaudeStatus? = nil, agyHooks: AgyHookState = .notInstalled) -> SettingsModel {
+                         agy: TaskUsage.ClaudeStatus? = nil, agyHooks: HookState = .notInstalled) -> SettingsModel {
         _ = TestEnv.support
         let dir = soundTempDir("usage-settings")
         let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Tone00.aiff"]))])
@@ -444,7 +447,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
             $0.claudeUsage = claude
             $0.showCodexUsage = codex
             $0.agyUsage = agy
-            $0.agy = agyHooks
+            $0.hooks[.agy] = agyHooks
         }
         model.perform(.openPage(.general))
         log.list = []
@@ -661,11 +664,11 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     }
 
     @Test func theAgyRowShowsOnlyForHooksOrAnInstalledStatusLineOnceTheStatusIsKnown() {
-        let cases: [(AgyHookState, TaskUsage.ClaudeStatus?, Bool)] = [
+        let cases: [(HookState, TaskUsage.ClaudeStatus?, Bool)] = [
             (.installed, .absent, true), (.installed, .installed, true), (.installed, .custom, true),
             (.notInstalled, .installed, true), (.unknown, .installed, true), (.partial, .installed, true),
             (.notInstalled, .absent, false), (.notInstalled, .custom, false), (.notInstalled, .unavailable, false),
-            (.partial, .absent, false), (.error, .absent, false), (.unknown, .absent, false),
+            (.partial, .absent, false), (.readFailed, .absent, false), (.unknown, .absent, false),
             (.installed, nil, false), (.notInstalled, nil, false),
         ]
         for (hooks, status, shown) in cases {
@@ -711,13 +714,13 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         model.updateSystem { $0.agyUsageError = "refused" }
         #expect(model.systemState.shownAgyUsageError == "refused")
         #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow, "visible: unchanged")
-        model.updateSystem { $0.agy = .notInstalled }
+        model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(!model.systemState.showsAgyUsage && model.systemState.agyUsageError == "refused")
         #expect(model.systemState.shownAgyUsageError == nil, "the row is gone, so is its error")
         #expect(model.pageHeight == SettingsLayout.general, "and so is its height")
         model.updateSystem { $0.claudeUsageError = "Claude refused" }
         #expect(model.pageHeight == SettingsLayout.general, "only Claude's line is drawn, in the page's own height")
-        model.updateSystem { $0.agy = .installed }
+        model.updateSystem { $0.hooks[.agy] = .installed }
         #expect(model.systemState.shownAgyUsageError == "refused", "the row returns with its error")
         #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.loginError,
                 "both lines count again")
@@ -725,10 +728,43 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func theRowAppearingOrGoingChangesThePageHeightLive() {
         let model = general(Log(), agy: .absent, agyHooks: .notInstalled)
-        model.updateSystem { $0.agy = .installed }
+        model.updateSystem { $0.hooks[.agy] = .installed }
         #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine)
-        model.updateSystem { $0.agy = .notInstalled }
+        model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(model.pageHeight == SettingsLayout.general)
+    }
+
+    /// A later agent that declares no usage, so General lists it dimmed.
+    private static var withoutUsage: AgentDescriptor {
+        var support = AgentDescriptor.claude.support
+        support[.usage] = .unsupported("not offered for Future yet")
+        return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                               processModel: .ownProcess, approvalTiming: nil, support: support)
+    }
+
+    @Test func aDimmedAgentAddsItsRowAndOneNoteLineToGeneralAndNothingElseMoves() {
+        let model = general(Log(), agy: .absent, agyHooks: .notInstalled)
+        let keys = model.keyRows
+        #expect(model.pageHeight == SettingsLayout.general)
+        model.updateSystem { $0.roster = AgentDescriptor.all + [Self.withoutUsage] }
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        #expect(model.keyRows == keys, "a dimmed row is no key stop")
+        model.updateSystem { $0.hooks[.agy] = .installed }
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine
+                + SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        model.updateSystem { $0.loginError = "refused" }
+        #expect(model.pageHeight <= SettingsLayout.height, "room for the login line too")
+        model.perform(.back)
+        #expect(model.pageHeight == SettingsLayout.root, "only General grows")
+    }
+
+    @MainActor @Test func theGeneralPageStaysInsideItsHeightWithADimmedRow() {
+        let model = general(Log(), claude: .installed, agy: .installed, agyHooks: .installed)
+        model.updateSystem { $0.roster = AgentDescriptor.all + [Self.withoutUsage] }
+        let page = SettingsGeneralPage(model: model, ui: IslandUI()).environment(\.bellhopSnapshot, true)
+        let content = NSHostingView(rootView: page.frame(width: Metrics.expandedWidth)).fittingSize.height
+        #expect(content <= model.pageHeight, "\(content) of \(model.pageHeight)")
+        #expect(content > SettingsLayout.general, "the extra rows are drawn")
     }
 
     @Test func theFootnoteKeepsItsWordsWhileTheRowIsHiddenAndNamesAntigravityWhenItShows() {
@@ -959,7 +995,7 @@ extension UsageHookProcessTests {
 
     private func agyRig(state: String = "absent", agy: String) -> Rig {
         let rig = Rig(state: state, agy: agy)
-        rig.model.updateSystem { $0.agy = .installed }
+        rig.model.updateSystem { $0.hooks[.agy] = .installed }
         return rig
     }
 
@@ -1028,7 +1064,7 @@ extension UsageHookProcessTests {
     @Test func turningAgyHooksOffNeverStrandsAnInstalledStatusLine() async {
         let rig = Rig(state: "absent", agy: "installed")
         #expect(await eventually { rig.model.system.agyUsage == .installed })
-        rig.model.updateSystem { $0.agy = .notInstalled }
+        rig.model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(rig.model.systemState.showsAgyUsage, "hooks off, status line still there: the switch to remove it stays")
         rig.model.updateSystem { $0.agyUsage = .absent }
         #expect(!rig.model.systemState.showsAgyUsage)
