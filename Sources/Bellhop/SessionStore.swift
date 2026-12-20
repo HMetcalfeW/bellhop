@@ -363,7 +363,9 @@ final class SessionStore {
 
         let context: UUID
         var activities: [Activity] = []
-        var briefRequests: [UUID: BriefActivity.Event] = [:]
+        var recentRequestEvents: [UUID: BriefActivity.Event] = [:]
+        // An unanswered question may outlive the bounded activity and request histories.
+        var openQuestionEvents: [UUID: BriefActivity.Event] = [:]
         var truncated = false
         var earliestActivity = Date.distantFuture
         var latestActivity = Date.distantPast
@@ -377,6 +379,9 @@ final class SessionStore {
 
         var awaitingAnnouncement: Bool { announceAdd || liveReceipt }
         var detached: Bool { detachedSession != nil }
+        var briefRequests: [UUID: BriefActivity.Event] {
+            recentRequestEvents.merging(openQuestionEvents) { recent, _ in recent }
+        }
 
         func pendingApproval(for id: String) -> CodexSubagents.Request? {
             guard let request = worker.request(for: id), request.time > ancestryCutoff else { return nil }
@@ -396,13 +401,17 @@ final class SessionStore {
             let accepted = worker.record(activity.name, id: id, sessionID: id, event: activity.fields, meta: nil,
                                          at: activity.time, snapshot: activity.snapshot, after: cutoff)
             if accepted {
+                let questions = Set(worker.questions(for: id).map(\.id))
+                openQuestionEvents = openQuestionEvents.filter { questions.contains($0.key) }
                 for request in activity.openedRequests(worker.trackedBriefRequests(for: id), replacing: previous) {
-                    briefRequests[request.id] = request.event
+                    recentRequestEvents[request.id] = request.event
                 }
-                if briefRequests.count > CodexRolloutBatch.eventLimit {
-                    let excess = briefRequests.count - CodexRolloutBatch.eventLimit
-                    for oldest in briefRequests.sorted(by: { $0.value.receiptOrder < $1.value.receiptOrder }).prefix(excess) {
-                        briefRequests[oldest.key] = nil
+                let excess = recentRequestEvents.count - CodexRolloutBatch.eventLimit
+                if excess > 0 {
+                    let oldest = recentRequestEvents.sorted { $0.value.receiptOrder < $1.value.receiptOrder }
+                    for (id, event) in oldest.prefix(excess) {
+                        if questions.contains(id) { openQuestionEvents[id] = event }
+                        recentRequestEvents[id] = nil
                     }
                 }
             }

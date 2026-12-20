@@ -138,6 +138,15 @@ import Testing
         #expect(QuestionIndex.Wording(exact + " --password fixture-value") == nil)
     }
 
+    @Test func theTruncationMarkIsDetectedAfterRemovingControls() {
+        let truncated = QuestionIndex.Wording("Choose the target…\u{202e}")
+        let complete = QuestionIndex.Wording("Choose the target?\u{202e}")
+        #expect(truncated?.text == "Choose the")
+        #expect(truncated?.isClipped == true)
+        #expect(complete?.text == "Choose the target?")
+        #expect(complete?.isClipped == false)
+    }
+
     @Test func missingWordingKeepsTheGroupCountAndDoesNotUseSummaryText() {
         var row = session()
         let questions: [Any] = [["question": "Safe to display alone?"], "missing structured fields", ["header": "Fixture"]]

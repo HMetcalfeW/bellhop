@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 struct QuestionIndex {
@@ -11,8 +12,7 @@ struct QuestionIndex {
             guard raw.utf8.count <= 16_384,
                   let safe = SmartText.sanitize(raw, limit: .max), !safe.isEmpty else { return nil }
             text = String(safe.prefix(Self.limit)).trimmingCharacters(in: .whitespaces)
-            isClipped = safe.count > Self.limit || raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                .hasSuffix(SmartText.truncationMark)
+            isClipped = safe.count > Self.limit || Redactor.prepared(raw).hasSuffix(SmartText.truncationMark)
         }
 
         static func capture(_ questions: [Any]) -> [Wording]? {
