@@ -1016,42 +1016,30 @@ private func stateWith(_ extra: AgentDescriptor, hookWords: Bool = true) -> Syst
     }
 }
 
-// MARK: - General's Usage rows
+// MARK: - Usage & Costs
 
 @Suite struct UsageSettingsRowsTests {
-    /// What General drew before the rows came from the roster: Claude, Codex, then Antigravity once it has something to switch.
-    private func today(_ state: SystemSettingsState) -> [UsageRow] {
-        var rows = [
-            UsageRow(agent: .claude, title: "Show Claude usage", on: state.claudeUsageOn,
-                     enabled: state.claudeUsage != nil && !state.claudeUsageBusy, action: .toggleClaudeUsage, unavailable: nil),
-            UsageRow(agent: .codex, title: "Show Codex usage", on: state.showCodexUsage, enabled: true,
-                     action: .toggleCodexUsage, unavailable: nil),
-        ]
-        if state.showsAgyUsage {
-            rows.append(UsageRow(agent: .agy, title: "Show Antigravity usage", on: state.agyUsageOn,
-                                 enabled: !state.agyUsageBusy, action: .toggleAgyUsage, unavailable: nil))
-        }
-        return rows
+    @Test(arguments: SettingsMenuDemoState.allCases.filter { $0.route == .usageAndCosts })
+    func providerRowsFollowTheRegistry(demo: SettingsMenuDemoState) {
+        let rows = SystemRows.usageRows(demo.system)
+        #expect(rows.map(\.agent) == (demo.system.showsAgyUsage ? [.claude, .codex, .agy] : [.claude, .codex]))
+        #expect(rows.map(\.on) == ([demo.system.claudeUsageOn, demo.system.showCodexUsage]
+                                    + (demo.system.showsAgyUsage ? [demo.system.agyUsageOn] : [])))
+        #expect(rows.allSatisfy { $0.unavailable == nil })
     }
 
-    @Test(arguments: SettingsMenuDemoState.allCases.filter { $0.route == .general })
-    func theRowsAreTodaysForEveryGeneralDemoState(demo: SettingsMenuDemoState) {
-        #expect(SystemRows.usageRows(demo.system) == today(demo.system), "\(demo)")
-        #expect(SystemRows.usageNotes(demo.system).isEmpty, "\(demo)")
-    }
-
-    @Test func busyAndUnknownStatesKeepTheirDimming() {
+    @Test func busyAndUnknownStatesHaveNoActionsAndExplainTheWait() {
         var state = SystemSettingsState.allInstalled
         state.agyUsage = .installed
-        state.claudeUsage = nil
-        #expect(SystemRows.usageRows(state) == today(state))
-        #expect(SystemRows.usageRows(state).first?.enabled == false, "Claude waits for its first answer")
+        let checking = SystemRows.usageRows(state)
+        #expect(checking.first?.enabled == false)
+        #expect(checking.first?.detail == "Checking status line…")
         state.claudeUsage = .installed
         state.claudeUsageBusy = true
         state.agyUsageBusy = true
         let rows = SystemRows.usageRows(state)
-        #expect(rows == today(state))
         #expect(rows.map(\.enabled) == [false, true, false])
+        #expect(rows.compactMap(\.detail) == ["Removing status line…", "Removing status line…"])
     }
 
     @Test func antigravityAppearsOnlyOnceThereIsSomethingToSwitch() {
@@ -1061,7 +1049,7 @@ private func stateWith(_ extra: AgentDescriptor, hookWords: Bool = true) -> Syst
         #expect(SystemRows.usageRows(state).map(\.agent) == [.claude, .codex, .agy])
     }
 
-    @Test func anAgentWithoutUsageIsADimmedRowWithOneMoreNote() {
+    @Test func anAgentWithoutUsageIsADimmedRowWithItsOwnExplanation() {
         let future = futureAgent([.usage: .unsupported("not offered for Future yet")])
         var state = stateWith(future)
         state.agyUsage = .installed
@@ -1071,9 +1059,7 @@ private func stateWith(_ extra: AgentDescriptor, hookWords: Bool = true) -> Syst
         #expect(rows.last == UsageRow(agent: future.id, title: "Show Future usage", on: false, enabled: false,
                                       action: nil, unavailable: "Not offered for Future yet"))
         #expect(rows.dropLast().allSatisfy { $0.unavailable == nil && $0.action != nil })
-        #expect(SystemRows.usageNotes(state) == ["Future Agent: Not offered for Future yet"])
-        let plain = SystemRows.usageNotes(.allInstalled)
-        #expect(plain.isEmpty)
+        #expect(rows.last?.detail == "Not offered for Future yet")
     }
 
     @Test func anAgentThatDoesNotMentionUsageSaysNotOffered() {
@@ -1086,6 +1072,6 @@ private func stateWith(_ extra: AgentDescriptor, hookWords: Bool = true) -> Syst
         #expect(rows.last?.agent.rawValue == "future")
         #expect(rows.last?.unavailable == AgentMenu.notBuilt)
         #expect(rows.last?.action == nil && rows.last?.enabled == false && rows.last?.on == false)
-        #expect(SystemRows.usageNotes(stateWith(futureAgent())) == ["Future Agent: \(AgentMenu.notBuilt)"])
+        #expect(rows.last?.detail == AgentMenu.notBuilt)
     }
 }

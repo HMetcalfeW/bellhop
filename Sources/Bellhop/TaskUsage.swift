@@ -92,7 +92,7 @@ final class TaskUsage {
     private(set) var readings: [UsageSource: UsageReading] = [:]
     private(set) var claudeStatus: ClaudeStatus?
     private(set) var agyStatus: ClaudeStatus?
-    /// Whether the island shows Codex's line. A display preference; Settings → General owns it.
+    /// Whether the island shows Codex's line. A display preference; The Usage & Costs settings page owns it.
     var showCodex: Bool {
         didSet {
             guard showCodex != oldValue else { return }
@@ -258,10 +258,14 @@ final class TaskUsage {
     /// Installs or removes Bellhop's Claude status line, then reads what the settings file really
     /// holds: `completion` gets that state and whether the command did what was asked. A user's own
     /// status line is never replaced (the installer reports `.custom`), so there is nothing to restore.
-    func setClaudeStatusLine(install: Bool, completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
-        if !install, !setShowClaudeCost(false) {
-            completion(claudeStatus ?? .unavailable, false)
-            return
+    func setClaudeStatusLine(install: Bool, onCostRevoked: () -> Void = {},
+                             completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
+        if !install {
+            guard setShowClaudeCost(false) else {
+                completion(claudeStatus ?? .unavailable, false)
+                return
+            }
+            onCostRevoked()
         }
         setStatusLine(of: .claude, install: install, completion: completion)
     }

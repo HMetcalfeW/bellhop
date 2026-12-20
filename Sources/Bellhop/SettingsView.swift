@@ -107,6 +107,7 @@ extension SettingsModel {
         case .smartModel: return SmartCopy.modelPageTitle
         case .smartSent: return SmartCopy.whatGetsSentLabel
         case .general: return "General"
+        case .usageAndCosts: return SystemRows.usageTitle
         case .appearance: return "Appearance"
         case .waitingShortcut: return "Jump shortcut"
         case .about: return "About"
@@ -187,6 +188,7 @@ private struct SettingsContent: View {
         case .smartModel: "smart-model"
         case .smartSent: "smart-sent"
         case .general: "general"
+        case .usageAndCosts: "usage-and-costs"
         case .appearance: "appearance"
         case .waitingShortcut: "waiting-shortcut"
         case .about: "about"
@@ -223,6 +225,7 @@ private struct SettingsContent: View {
         case .smartModel: SmartModelPage(model: model, ui: ui)
         case .smartSent: SmartSentPage()
         case .general: SettingsGeneralPage(model: model, ui: ui)
+        case .usageAndCosts: SettingsUsagePage(model: model, ui: ui)
         case .appearance: AppearancePage(model: model, ui: ui)
         case .waitingShortcut: SettingsWaitingShortcutPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)

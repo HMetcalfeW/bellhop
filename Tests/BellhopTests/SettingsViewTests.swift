@@ -100,7 +100,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .editSlot, .playSlot,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
          .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-         .openWaitingShortcut:
+         .openUsageAndCosts, .openWaitingShortcut:
         true
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
@@ -264,9 +264,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
 
     // MARK: Click targets
 
-    @Test func generalControlsUseTheScrollingViewport() {
+    @Test func generalAndUsageControlsUseTheScrollingViewport() {
         let rows: [SettingsAction] = [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-                                     .toggleExternalSignals, .toggleClaudeUsage, .toggleClaudeCost,
+                                     .toggleExternalSignals, .openUsageAndCosts, .toggleClaudeUsage, .toggleClaudeCost,
                                      .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut]
         for row in rows {
             #expect(drawnAsListRow(row))
@@ -475,6 +475,68 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         }, ready: Self.hasBack)
     }
 
+    @Test func theUsageDisclosureAndBackStayReachableOnAShortDisplay() async throws {
+        let model = SettingsModel.demo(.general)
+        model.updateSystem {
+            $0.claudeUsage = nil
+            $0.showClaudeCost = false
+        }
+        let disclosure = SettingsAction.openUsageAndCosts
+        _ = try await controller(for: model, availableHeight: 148, whileMounted: { c, host in
+            #expect(!Self.visible(.settings(disclosure), in: c.ui))
+            model.highlight(.openWaitingShortcut)
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return Self.visible(.settings(.openWaitingShortcut), in: c.ui)
+            }
+            let viewport = try #require(c.ui.listRegion)
+            let header = CGRect(x: viewport.minX, y: viewport.minY - pxNotch.height,
+                                width: viewport.width, height: pxNotch.height)
+            let clippedRow = try #require(c.ui.targets.first { frame in
+                guard case .settings(let action) = frame.target, action.inList else { return false }
+                return !frame.rect.intersection(header).isEmpty
+            })
+            #expect(clippedRow.scrollRegion == .subMode)
+            let clipped = clippedRow.rect.intersection(header)
+            #expect(c.hit(CGPoint(x: clipped.midX, y: clipped.midY)) != clippedRow.target)
+
+            model.highlight(disclosure)
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return Self.visible(.settings(disclosure), in: c.ui)
+            }
+            c.settingsAction = { model.perform($0) }
+            let row = try #require(c.ui.targets.first { $0.target == .settings(disclosure) })
+            #expect(row.scrollRegion == .subMode)
+            #expect(row.rect.height == SettingsMetrics.rowHeight)
+            let entry = try #require(c.hit(CGPoint(x: row.rect.midX, y: row.rect.midY)))
+            #expect(entry == .settings(disclosure))
+            c.perform(entry)
+            try #require(model.route == .usageAndCosts)
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return Self.visible(.settings(.toggleCodexUsage), in: c.ui)
+            }
+            let refresh = try #require(c.ui.targets.first { $0.target == .settings(.toggleRefreshUsageWhileIdle) })
+            let outside = CGPoint(x: refresh.rect.midX, y: refresh.rect.midY)
+            #expect(refresh.scrollRegion == .subMode)
+            #expect(c.ui.listRegion?.contains(outside) == false)
+            #expect(c.hit(outside) != refresh.target)
+            #expect(frame(of: .toggleClaudeUsage, in: c) == nil, "a checking switch has no target")
+            #expect(frame(of: .toggleClaudeCost, in: c) == nil, "cost is unavailable before Claude usage")
+            let back = try #require(frame(of: .back, in: c))
+            let backAction = try #require(c.hit(CGPoint(x: back.midX, y: back.midY)))
+            try #require(backAction == .settings(.back))
+            c.perform(backAction)
+            try #require(model.route == .general && model.keyFocus == disclosure)
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return Self.visible(.settings(disclosure), in: c.ui)
+            }
+            #expect(model.restoresUsageDisclosure)
+        }, ready: Self.hasList)
+    }
+
     private static func visible(_ target: IslandTarget, in ui: IslandUI) -> Bool {
         guard let region = ui.listRegion, let frame = ui.targets.first(where: { $0.target == target }) else {
             return false
@@ -615,7 +677,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     }
 
     @Test(arguments: SettingsMenuDemoState.allCases)
-    func theBackDiscIsHittableOnTheRootHooksGeneralAndAboutPages(state: SettingsMenuDemoState) async throws {
+    func theBackDiscIsHittableOnEverySettingsMenuPage(state: SettingsMenuDemoState) async throws {
         try await expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
     }
 

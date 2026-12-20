@@ -2404,8 +2404,7 @@ final class IslandController: NSObject {
             let message = "Could not update estimated-cost sharing. Check Bellhop’s usage folder permissions."
             settingsModel?.updateSystem {
                 $0.showClaudeCost = taskUsage.showClaudeCost
-                if !success { $0.claudeUsageError = message }
-                else if $0.claudeUsageError == message { $0.claudeUsageError = nil }
+                $0.claudeCostError = success ? nil : message
             }
         case .setAgyUsage(let on): setAgyUsage(on)
         case .setShowCodexUsage(let on):
@@ -2509,7 +2508,12 @@ final class IslandController: NSObject {
     /// The Usage switch was flipped in the running app: the one place Bellhop edits `~/.claude/settings.json`
     /// for usage. The switch moves to what the file holds afterwards, and a refusal says why.
     private func setClaudeUsage(_ on: Bool) {
-        taskUsage.setClaudeStatusLine(install: on) { [weak self] status, succeeded in
+        taskUsage.setClaudeStatusLine(install: on, onCostRevoked: {
+            settingsModel?.updateSystem {
+                $0.showClaudeCost = false
+                $0.claudeCostError = nil
+            }
+        }) { [weak self] status, succeeded in
             guard let self else { return }
             self.settingsModel?.updateSystem {
                 $0.claudeUsage = status
@@ -3565,11 +3569,12 @@ final class IslandController: NSObject {
         let isDeletingClip = model.clipDeletion != nil
         let clip = model.isEditingClip
         let appearancePage = model.route == .appearance
+        let generalPages = model.route == .general || model.route == .usageAndCosts
         let recovery = isDeletingClip || (clip && model.keyFocus != nil) ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny:
             break
-        case .tab where !clip && !appearancePage:
+        case .tab where !clip && !appearancePage && !generalPages:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
@@ -3591,7 +3596,7 @@ final class IslandController: NSObject {
             } else if appearancePage, model.textFocused, let stop = model.customFieldFocus {
                 current = .settings(.appearance(.customColor(stop)))
             } else if let focus = highlightedSettingsRow(model),
-                      model.route == .root || model.route == .appearance || model.currentSlot != nil {
+                      model.route == .root || appearancePage || generalPages || model.currentSlot != nil {
                 current = .settings(focus)
             } else {
                 current = ui.hovered
