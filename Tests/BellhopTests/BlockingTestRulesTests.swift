@@ -10,6 +10,8 @@ import Testing
 // This file keeps that list true: a test source that contains a blocking call must have every suite it
 // holds in the list, and every name in the list must be a suite that exists. The scan is per file, not
 // per suite, because a helper type in the file that holds the blocking call can serve any suite in it.
+// A suite declared inside another type is listed by its outermost type: the filter that runs the list is
+// not known to match a nested suite by its own name.
 // A false positive is resolved by listing the suite, never by weakening a pattern.
 //
 // Out of scope: blocking that is reached only through product code (a test that calls a function in
@@ -62,6 +64,15 @@ private enum Blocking {
         (#"\.\s*read\s*\(\s*upToCoun"# + #"t\b"#, "let data = try handle.read(upToCoun" + "t: 4096)", "reading a pipe parks the thread until data comes"),
         (#"\.\s*readData\s*\(\s*ofLengt"# + #"h\b"#, "let data = handle.readData(ofLengt" + "h: 4096)", "reading a pipe parks the thread until data comes"),
         (#"\bDarwin\s*\.\s*rea"# + #"d\s*\("#, "let n = Darwin.rea" + "d(fd, &buf, buf.count)", "reading a descriptor parks the thread until data comes"),
+        // A bare `read` is a descriptor and a buffer pointer. A method (`reader.read(from:)`), a declaration and a
+        // `read(s)` of a helper take other arguments, so they stay allowed.
+        (#"(?<![\w.])(?<!\bfunc\s{1,4})rea"# + #"d\s*\(\s*[\w.]+\s*,\s*&"#, "let n = rea" + "d(fd, &buf, buf.count)",
+         "reading a descriptor parks the thread until data comes"),
+        // A bare or `Darwin.` `connect` is the socket call, with a descriptor first. A helper that takes `to:` is not.
+        (#"(?<![\w.])(?<!\bfunc\s{1,4})(?:Darwin\s*\.\s*)?connec"# + #"t\s*\(\s*[\w.]+\s*,"#, "let rc = connec" + "t(fd, pointer, length)",
+         "connecting a socket can park the thread until the peer answers"),
+        (#"(?<![\w.])(?<!\bfunc\s{1,4})(?:Darwin\s*\.\s*)?connec"# + #"t\s*\(\s*[\w.]+\s*,"#, "let rc = Darwin.connec" + "t(fd, $0, socklen_t(size))",
+         "connecting a socket can park the thread until the peer answers"),
         (#"(?<![\w.])(?:Darwin\s*\.\s*)?rec"# + #"v\s*\("#, "let n = rec" + "v(fd, &byte, 1, 0)", "receiving from a socket parks the thread until data comes"),
         (#"(?<![\w.])(?:Darwin\s*\.\s*)?rec"# + #"v\s*\("#, "let n = Darwin.rec" + "v(fd, &byte, 1, 0)", "receiving from a socket parks the thread until data comes"),
         // A `func sleep` declaration, an awaited `sleep` of a fake clock and a mention in a comment are not a thread sleep.
@@ -101,16 +112,36 @@ private enum Blocking {
         return (indent(of: line), name)
     }
 
+    /// The types that enclose line `index`, innermost first.
+    private static func enclosing(_ index: Int, lines: [String], code: [Int]) -> [String] {
+        var threshold = indent(of: lines[index])
+        var chain: [String] = []
+        for earlier in code.reversed() where earlier < index && indent(of: lines[earlier]) < threshold {
+            if let type = declared(lines[earlier]) { chain.append(type.name) }
+            threshold = indent(of: lines[earlier])
+        }
+        return chain
+    }
+
     /// The suites in `source`: types marked `@Suite`, and the type, or extended type, that holds each
-    /// `@Test` (an implicit suite). `strays` are the lines of tests that sit outside every type.
-    static func suites(in source: String) -> (names: Set<String>, strays: [Int]) {
+    /// `@Test` (an implicit suite). `strays` are the lines of tests that sit outside every type. `nested`
+    /// maps each type declared inside another, and not also declared at the top level of the file, to the
+    /// outermost type around it.
+    static func suites(in source: String) -> (names: Set<String>, strays: [Int], nested: [String: String]) {
         let lines = source.components(separatedBy: "\n")
         var names = Set<String>()
         var strays: [Int] = []
+        var nested: [String: String] = [:]
+        var topLevel = Set<String>()
         let code = lines.indices.filter { !lines[$0].trimmingCharacters(in: .whitespaces).isEmpty
             && !lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("//") }
         for index in code {
             if let type = declared(lines[index]) {
+                if let outermost = enclosing(index, lines: lines, code: code).last {
+                    nested[type.name] = outermost
+                } else {
+                    topLevel.insert(type.name)
+                }
                 var attribute = index
                 while true {
                     if lines[attribute].contains("@Suite") { names.insert(type.name); break }
@@ -121,15 +152,15 @@ private enum Blocking {
             }
             let text = lines[index]
             guard testAttribute.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { continue }
-            var threshold = indent(of: text)
-            var holder: String?
-            for earlier in code.reversed() where earlier < index && indent(of: lines[earlier]) < threshold {
-                if let type = declared(lines[earlier]) { holder = type.name; break }
-                threshold = indent(of: lines[earlier])
-            }
-            if let holder { names.insert(holder) } else { strays.append(index + 1) }
+            if let holder = enclosing(index, lines: lines, code: code).first { names.insert(holder) } else { strays.append(index + 1) }
         }
-        return (names, strays)
+        return (names, strays, nested.filter { !topLevel.contains($0.key) })
+    }
+
+    /// The names a list has to hold for the suites in `source`: a nested suite is run through its outermost type.
+    static func listable(in source: String) -> Set<String> {
+        let held = suites(in: source)
+        return Set(held.names.map { held.nested[$0] ?? $0 })
     }
 
     /// One report per suite of a file that blocks and is not listed, and one per test outside any type.
@@ -137,7 +168,7 @@ private enum Blocking {
         guard let first = calls(in: source).first else { return [] }
         let held = suites(in: source)
         let cause = "the file blocks a thread at line \(first.line) (\(first.text))"
-        return held.names.subtracting(listed).sorted().map {
+        return listable(in: source).subtracting(listed).sorted().map {
             "\(file): suite \($0) is not in scripts/blocking-test-suites.txt, but \(cause)"
         } + held.strays.map {
             "\(file):\($0): a test outside any type cannot be listed, but \(cause); put it in a suite and list the suite"
@@ -180,11 +211,26 @@ private enum Blocking {
         var existing = Set<String>()
         var blocking = Set<String>()
         for source in sources.values {
-            let held = suites(in: source).names
+            let held = suites(in: source).names.union(listable(in: source))
             existing.formUnion(held)
             if !calls(in: source).isEmpty { blocking.formUnion(held) }
         }
         return (listed.filter { !existing.contains($0) }, listed.filter { existing.contains($0) && !blocking.contains($0) })
+    }
+
+    /// The listed names that are nested in another type in `sources` and declared at the top level of none:
+    /// the scripts/test.sh filter is not known to match a nested suite by its own name, so the outermost type is listed.
+    static func nestedNames(listed: [String], sources: [String: String]) -> [String: String] {
+        var nested: [String: String] = [:]
+        var topLevel = Set<String>()
+        for source in sources.values {
+            let held = suites(in: source)
+            nested.merge(held.nested) { first, _ in first }
+            topLevel.formUnion(held.names.subtracting(held.nested.keys))
+        }
+        return listed.reduce(into: [String: String]()) { found, name in
+            if let outermost = nested[name], !topLevel.contains(name) { found[name] = outermost }
+        }
     }
 
     static func allSources() throws -> [String: String] {
@@ -209,6 +255,11 @@ private enum Blocking {
         let stale = Blocking.staleNames(listed: try Blocking.listedNames(), sources: try Blocking.allSources())
         #expect(stale.notBlocking.isEmpty,
                 "in a file with no blocking call, so take it out of scripts/blocking-test-suites.txt: \(stale.notBlocking.joined(separator: ", "))")
+    }
+
+    @Test func noListedSuiteIsNested() throws {
+        let nested = Blocking.nestedNames(listed: try Blocking.listedNames(), sources: try Blocking.allSources())
+        #expect(nested.isEmpty, "\(nested.sorted { $0.key < $1.key }.map { "\($0.key) is nested in \($0.value): list \($0.value) instead" }.joined(separator: "; "))")
     }
 
     @Test func theListHoldsPlainUniqueSuiteNames() throws {
@@ -247,6 +298,16 @@ private enum Blocking {
         #expect(Blocking.calls(in: "let a = 1\nDispatchQu" + "eue.global(qos: .utility).sync {}").map(\.line) == [2])
     }
 
+    // Written out here as well as in the table, so that dropping a pattern from the table fails a test.
+    @Test func aBareReadOfADescriptorAndASocketConnectAreFound() {
+        #expect(Blocking.calls(in: "let a = 1\nlet n = rea\("d")(fd, &buf, buf.count)").map(\.line) == [2])
+        #expect(Blocking.calls(in: "let a = 1\nif hungUp { #expect(rea\("d")(silent, &byte, 1) == 0) }").map(\.line) == [2])
+        #expect(Blocking.calls(in: "let a = 1\nlet rc = connec\("t")(fd, pointer, length)").map(\.line) == [2])
+        #expect(Blocking.calls(in: "let a = 1\nlet rc = Darwin.connec\("t")(fd, $0, size)").map(\.line) == [2])
+        #expect(Blocking.calls(in: "let a = 1\nlet client = try #require(connec\("t")(to: path))").isEmpty)
+        #expect(Blocking.calls(in: "let a = 1\nlet row = try rea\("d")(s, now: at(600))").isEmpty)
+    }
+
     // Waiting that suspends, polling that cannot park, and names that only look alike stay allowed.
     @Test(arguments: [
         "await timer.wai" + "t()",
@@ -270,6 +331,18 @@ private enum Blocking {
         "try store.rea" + "d(key)",
         "let count = rec" + "vCount + 1",
         "let n = Darwin.readd" + "ir(handle)",
+        "func rea" + "d(fd: Int32, into buffer: inout [UInt8]) {}",
+        "func rea" + "d(_ fd: Int32, _ buffer: UnsafeMutableRawPointer) {}",
+        "let row = try rea" + "d(s, now: at(600))",
+        "#expect(try rea" + "d(s).state == .ready)",
+        "let n = stream.rea" + "d(fd, &buf, 1)",
+        "let client = try #require(connec" + "t(to: path))",
+        "let client = try #require(connec" + "t(to: path, timeout: 1))",
+        "func connec" + "t(to path: String) -> Int32? { nil }",
+        "func connec" + "t(_ fd: Int32, _ address: Address) {}",
+        "try await session.connec" + "t(fd, address)",
+        "let reconnected = reconnec" + "t(fd, address)",
+        "let disconnected = disconnec" + "t(fd, address)",
         "func sle" + "ep(_ seconds: TimeInterval) async throws {}",
         "try await sle" + "ep(pause)",
         "/// calling `sle" + "ep(pause)` between reads",
@@ -325,6 +398,20 @@ private enum Blocking {
         #expect(!held.names.contains("NoTests") && !held.names.contains("Helper"))
     }
 
+    @Test func aTypeInsideAnotherIsNestedAndNamesItsOutermostType() {
+        let held = Blocking.suites(in: Self.sample)
+        #expect(held.nested == ["Helper": "Outer", "Inner": "Outer"], "\(held.nested)")
+        #expect(Blocking.listable(in: Self.sample) == ["Alpha", "Beta", "Gamma", "Delta", "Outer"])
+        let deeper = "struct Top {\n    struct Middle {\n        @Test func t() {}\n    }\n}\n"
+        #expect(Blocking.suites(in: deeper).nested == ["Middle": "Top"])
+        #expect(Blocking.listable(in: deeper) == ["Top"])
+    }
+
+    @Test func aTypeAlsoDeclaredAtTheTopLevelOfTheFileIsNotNested() {
+        let source = "@Suite struct Shared {\n    @Test func a() {}\n}\nstruct Holder {\n    struct Shared {}\n}\n"
+        #expect(Blocking.suites(in: source).nested.isEmpty)
+    }
+
     @Test func aTestOutsideEveryTypeIsAStray() {
         let held = Blocking.suites(in: "import Testing\n\n@Test func loose() {}\n\n@Suite struct Tidy {\n    @Test func t() {}\n}\n")
         #expect(held.names == ["Tidy"])
@@ -360,6 +447,20 @@ private enum Blocking {
     @Test func aSuiteThatSharesAFileWithABlockingOneIsNamedEvenWhenItDoesNotBlock() {
         let found = Blocking.problems(in: Self.blockingSuite, file: "Sample.swift", listed: ["Waits"])
         #expect(found.count == 1 && found[0].contains("suite Quiet "), "\(found)")
+    }
+
+    private static let nestedBlocking = """
+        struct Outer {
+            @Suite struct Inner {
+                @Test func waits() { usle\("ep")(10) }
+            }
+        }
+        """
+
+    @Test func aNestedSuiteOfABlockingFileIsListedThroughItsOutermostType() {
+        #expect(Blocking.problems(in: Self.nestedBlocking, file: "Sample.swift", listed: ["Outer"]).isEmpty)
+        let found = Blocking.problems(in: Self.nestedBlocking, file: "Sample.swift", listed: ["Inner"])
+        #expect(found.count == 1 && found[0].hasPrefix("Sample.swift: suite Outer is not in scripts/blocking-test-suites.txt"), "\(found)")
     }
 
     @Test func aFileWithEverySuiteListedHasNoProblem() {
@@ -418,6 +519,18 @@ private enum Blocking {
     @Test func aListedSuiteOfAFileThatDoesNotBlockIsStale() {
         let stale = Blocking.staleNames(listed: ["Waits", "Quiet"], sources: Self.listedSources)
         #expect(stale.notBlocking == ["Quiet"] && stale.absent.isEmpty, "\(stale)")
+    }
+
+    @Test func aListedNestedSuiteIsRejectedWithItsOutermostType() {
+        let sources = ["Nested.swift": Self.nestedBlocking]
+        #expect(Blocking.nestedNames(listed: ["Inner"], sources: sources) == ["Inner": "Outer"])
+    }
+
+    @Test func aListedOutermostTypeOrATopLevelSuiteIsNotNested() {
+        let sources = ["Nested.swift": Self.nestedBlocking, "Blocks.swift": Self.listedSources["Blocks.swift"] ?? ""]
+        #expect(Blocking.nestedNames(listed: ["Outer", "Waits", "Sibling", "NoSuchSuiteTests"], sources: sources).isEmpty)
+        let stale = Blocking.staleNames(listed: ["Outer"], sources: sources)
+        #expect(stale.absent.isEmpty && stale.notBlocking.isEmpty, "\(stale)")
     }
 
     @Test func aSuiteThatBlocksInAnotherFileKeepsItsListing() {
