@@ -132,7 +132,12 @@ enum IslandTarget: Hashable {
         if case .reviewPeek = self { return false }
         if case .reviewPeek = other { return false }
         if let ext = externalNoticeKey {
-            return ext == other.externalNoticeKey && externalNoticeOrder == other.externalNoticeOrder
+            guard ext == other.externalNoticeKey, externalNoticeOrder == other.externalNoticeOrder else { return false }
+            if case .externalNotice(.open(_, _, let destination), _) = self,
+               case .externalNotice(.open(_, _, let otherDestination), _) = other {
+                return destination == otherDestination
+            }
+            return true
         }
         guard let id = sessionID else { return false }
         return id == other.sessionID
@@ -190,13 +195,13 @@ struct ExternalNoticeKey: Hashable, Sendable {
 
 /// User actions routed on an external signal row.
 enum ExternalNoticeAction: Hashable, Sendable {
-    case open(source: String, id: String)
+    case open(source: String, id: String, destination: SignalDestination? = nil)
     case toggleDetail(source: String, id: String)
     case dismiss(source: String, id: String)
 
     var key: ExternalNoticeKey {
         switch self {
-        case .open(let source, let id),
+        case .open(let source, let id, _),
              .toggleDetail(let source, let id),
              .dismiss(let source, let id):
             ExternalNoticeKey(source: source, id: id)

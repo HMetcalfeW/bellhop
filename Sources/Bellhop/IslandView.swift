@@ -83,7 +83,8 @@ final class IslandUI {
         set { peekSubject = newValue.map(PeekSubject.session) }
     }
     /// External signals whose inline detail is currently expanded.
-    var expandedExternalDetails: Set<ExternalNoticeKey> = []
+    var expandedExternalDetails: Set<SignalReceipt> = []
+    var unavailableSignalDestination: IslandTarget?
     var signalsExpanded = false
     let returnBrief = ReturnBrief()
     /// Generation of the current peek, used to restart its countdown on replacement.
@@ -197,21 +198,14 @@ final class IslandUI {
         else { navigation.back(from: page) }
     }
 
-    func isExternalDetailExpanded(source: String, id: String) -> Bool {
-        expandedExternalDetails.contains(ExternalNoticeKey(source: source, id: id))
-    }
-
-    func toggleExternalNoticeDetail(source: String, id: String) {
-        let key = ExternalNoticeKey(source: source, id: id)
-        if !expandedExternalDetails.remove(key).isNil {
-            return
+    func toggleExternalNoticeDetail(_ receipt: SignalReceipt) {
+        if unavailableSignalDestination?.isSameRow(as: receipt.toggle) == true {
+            unavailableSignalDestination = nil
         }
-        expandedExternalDetails.insert(key)
+        if expandedExternalDetails.remove(receipt) == nil {
+            expandedExternalDetails.insert(receipt)
+        }
     }
-}
-
-private extension Optional {
-    var isNil: Bool { self == nil }
 }
 
 private struct SnapshotKey: EnvironmentKey { static let defaultValue = false }

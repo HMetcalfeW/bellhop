@@ -524,9 +524,10 @@ CGO_ENABLED=0 go build -o doorman ./cmd/doorman
 ```
 
 The sweep runs in the foreground. Use `./doorman sweep install` to keep it running in the
-background. Select a signal to jump to its matching session or open the pull request. Turning off
-**Show external signals** stops the listener and clears the cards. To receive phone alerts for these signals, turn on
-**External signals** in [Phone settings](#phone-alerts) as well. See the
+background. Expand a pinned signal and select **Open** to jump to its matching session or open
+the pull request. Selecting a signal in **While You Were Away** opens its destination directly.
+Turning off **Show external signals** stops the listener and clears the cards. To receive phone
+alerts for these signals, turn on **External signals** in [Phone settings](#phone-alerts) as well. See the
 [Doorman setup and commands](https://github.com/HMetcalfeW/doorman#build).
 
 ### Find a session
