@@ -138,6 +138,7 @@ enum Theme {
     static let text3 = TextLevel(normal: 0.46, increased: 0.60)
     /// Never text: the peek fuse, waveform bars outside the clip window.
     static let text4 = TextLevel(normal: 0.28, increased: 0.46)
+    static let islandDestinationTitle = Font.system(size: 12, weight: .semibold)
 
     /// Hover and keyboard highlight: one step over whatever surface the row sits on.
     static let fillHover = Color.white.opacity(0.06)

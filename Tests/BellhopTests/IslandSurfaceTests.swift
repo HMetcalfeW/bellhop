@@ -144,6 +144,70 @@ import Testing
         #expect(focus.bytes == classic.bytes)
     }
 
+    @Test func cameraStaysBlackAcrossPaletteChangesEvenWhenContentReachesTheHousing() throws {
+        let appearance = IslandAppearance(.classic)
+        let x = Int(Metrics.ear(.expanded) + bounds.width / 2)
+        for palette in [AppearancePreferences.Palette.dune, .classic, .focus, .custom] {
+            let updated = AppearancePreferences(palette: palette)
+            try appearance.apply(updated)
+            let view = Theme.fillRaised.frame(height: housing.height)
+                .modifier(IslandSurface(size: bounds, mode: .expanded, housing: housing,
+                                        preferences: appearance.preferences))
+                .environment(\.bellhopSnapshot, true)
+            let pixels = Pixels(try #require(Snapshot.render(view, scale: 1)))
+            #expect(pixels.rgb(x, 15) == [0, 0, 0])
+            #expect(pixels.rgb(x - Int(housing.width / 2) - 10, 15) != [0, 0, 0])
+            #expect(appearance.preferences == updated)
+        }
+    }
+
+    @Test func sessionRowsAndSettingsTilesRenderWithNavigationFocusInSnapshots() throws {
+        let store = Snapshot.demoStore(only: ["d1"])
+        let reference = try #require(store.ordered.first).updatedAt
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.notch = housing
+        let history = HistoryStore(preview: [])
+        let ear = Int(Metrics.ear(.expanded))
+        let top = Int(housing.height)
+
+        func render() throws -> Pixels {
+            let size = Metrics.frameSize(.expanded, ui, store.ordered, [], now: reference)
+            let island = IslandView(store: store, history: history, ui: ui, referenceDate: reference)
+                .frame(width: size.width, height: size.height)
+                .environment(\.bellhopSnapshot, true)
+            return Pixels(try #require(Snapshot.render(island, scale: 1)))
+        }
+
+        ui.navigationFocus = IslandFocusRequest(focus: .target(.jump("d1")))
+        let sessions = try render()
+        let titleStart = top + Int(Metrics.listPadTop + Metrics.sectionHeader) + 6
+        let bright: ([UInt8]) -> Bool = { $0.allSatisfy { $0 > 150 } }
+        #expect(sessions.hasPixel(x: (ear + 54)..<(ear + 310), y: titleStart..<(titleStart + 38), matching: bright))
+        #expect(sessions.hasPixel(x: (ear + 500)..<(ear + 540), y: 4..<30) { $0.allSatisfy { $0 > 60 } })
+        #expect(!sessions.hasPixel(x: (ear + 250)..<(ear + 310), y: 4..<30, matching: bright))
+
+        ui.settingsOpen = true
+        ui.settingsModel = .demo(SettingsMenuDemoState.root)
+        ui.navigationFocus = IslandFocusRequest(focus: .target(.settings(.openPage(.sounds))))
+        let settings = try render()
+        let pink: ([UInt8]) -> Bool = { $0[0] > 170 && $0[1] < 100 && $0[2] < 145 }
+        #expect(settings.hasPixel(x: (ear + 10)..<(ear + 70), y: (top + 5)..<(top + 66), matching: pink))
+        #expect(!settings.hasPixel(x: (ear + 250)..<(ear + 310), y: 4..<30, matching: pink))
+    }
+
+    @Test func anOffscreenTargetDrawsWithoutTheSnapshotFlagOrAFocusRequest() throws {
+        let target = HeaderDisc(symbol: "magnifyingglass", hot: false, target: .find, label: "Find")
+        let offscreen = Pixels(try #require(Snapshot.render(target, scale: 1)))
+        let snapshot = target
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.islandFocusRequest, IslandFocusRequest(focus: .target(.find)))
+        let renderedSnapshot = Pixels(try #require(Snapshot.render(snapshot, scale: 1)))
+        #expect(offscreen.bytes == renderedSnapshot.bytes)
+        #expect(offscreen.hasPixel(x: 6..<22, y: 6..<22) { $0.allSatisfy { $0 > 60 } })
+        #expect(offscreen.rgb(0, 0) == [0, 0, 0])
+    }
+
     @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
                    "The live surface disables gradients while Increase Contrast is on"))
     func mountedSurfaceDrawsAndUpdatesTheLiveGradient() async throws {
@@ -352,6 +416,10 @@ import Testing
         func rgb(_ x: Int, _ y: Int) -> [UInt8] {
             let offset = (y * width + x) * 4
             return Array(bytes[offset..<offset + 3])
+        }
+
+        func hasPixel(x: Range<Int>, y: Range<Int>, matching: ([UInt8]) -> Bool) -> Bool {
+            y.contains { row in x.contains { column in matching(rgb(column, row)) } }
         }
     }
 }

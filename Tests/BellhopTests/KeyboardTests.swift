@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -1429,6 +1430,61 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.jumps.value == ["second"])
     }
 
+    @Test func backFromSettingsScrollsTheRemountedFinderToTheSelectedResult() async throws {
+        let entries = (1...24).map {
+            HistoryEntry(id: "h\($0)", cwd: "/old/project\($0)", title: "Deep result", lastActive: t0)
+        }
+        let rig = Rig(history: entries)
+        let controller = rig.controller
+        controller.wireSettings()
+        controller.perform(.find)
+        controller.ui.finderQuery = "deep result"
+        let results = controller.keyRows()
+        try #require(results.count == entries.count)
+        let deepResult = try #require(results.last)
+        guard case .resume(let id) = deepResult else {
+            Issue.record("Expected a history result")
+            return
+        }
+
+        let size = Metrics.panelSize(notch: controller.ui.notch)
+        let root = IslandView(store: rig.store, history: controller.history, ui: controller.ui, referenceDate: t0)
+            .frame(width: size.width, height: size.height)
+            .transaction { $0.disablesAnimations = true }
+        let bounds = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: root)
+        window.contentView = host
+        defer { window.orderOut(nil) }
+        host.layoutSubtreeIfNeeded()
+
+        func frame(of target: IslandTarget) -> CGRect? {
+            controller.ui.targets.first { $0.target == target }?.rect
+        }
+        try await mainActorWait { frame(of: deepResult) != nil && controller.ui.scrollRegions[.subMode] != nil }
+        let originalFrame = try #require(frame(of: deepResult))
+        let viewport = try #require(controller.ui.scrollRegions[.subMode])
+        try #require(originalFrame.minY >= viewport.maxY)
+
+        controller.handle(.move(results.count - 1))
+        try #require(controller.ui.hovered == deepResult)
+        controller.perform(.settings(.open))
+        try #require(controller.ui.destination == .settings)
+        try await mainActorWait { frame(of: deepResult) == nil && frame(of: .settings(.openPage(.appearance))) != nil }
+
+        controller.perform(.navigationBack(.settings))
+        try #require(controller.ui.destination == .finder)
+        try #require(controller.ui.scrollRequest?.target == deepResult)
+        try await mainActorWait {
+            guard let row = frame(of: deepResult), let viewport = controller.ui.scrollRegions[.subMode] else { return false }
+            return viewport.contains(row)
+        }
+        #expect(controller.ui.hovered == deepResult)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.resumes.value == [id])
+    }
+
     @Test func returnDoesNotJumpToAnotherQuestionWhenTheSelectedOneResolves() async throws {
         let rig = Rig()
         let controller = rig.controller
@@ -1526,6 +1582,51 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
         await rig.turn()
         #expect(rig.jumps.value == ["b"])
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func changingTheFinderQueryAllowsReturnAfterARestoredResultDisappears(useMenu: Bool, removeAfterBack: Bool) async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        controller.wireSettings()
+        for id in ["original", "replacement"] {
+            rig.store.ingest(envelope("SessionStart", session: id, extra: ["session_title": id]))
+            let context = try #require(rig.store.sessionContext(for: id))
+            rig.store.setFollowUp(true, for: id, context: context)
+        }
+        controller.perform(.find)
+        controller.ui.finderQuery = "is:follow-up "
+        let original = IslandTarget.jump("original")
+        let index = try #require(controller.keyRows().firstIndex(of: original))
+        controller.handle(.move(index))
+        try #require(controller.ui.hovered == original)
+        controller.perform(.settings(.open))
+        try #require(controller.ui.destination == .settings)
+        if !removeAfterBack { rig.store.ingest(envelope("SessionEnd", session: "original", ts: 2)) }
+        controller.perform(.navigationBack(.settings))
+        try #require(controller.ui.destination == .finder)
+        if removeAfterBack {
+            try #require(controller.ui.hovered == original)
+            rig.store.ingest(envelope("SessionEnd", session: "original", ts: 2))
+        }
+
+        try #require(controller.keyRows() == [.jump("replacement")])
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        try #require(controller.ui.finderNeedsSelection)
+        #expect(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        if useMenu {
+            let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
+            _ = (show.target as AnyObject).perform(show.action!)
+        } else {
+            controller.ui.finderQuery = "is:follow-up replacement"
+        }
+        try #require(controller.keyRows() == [.jump("replacement")])
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["replacement"])
     }
 
     @Test func returnJumpsToTheFirstQuestionBeforeAnyExplicitSelection() async {

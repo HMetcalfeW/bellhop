@@ -18,6 +18,8 @@ enum IslandTarget: Hashable {
     case historyToggle     // shows or hides the history list
     case find
     case findQuestions
+    case openUsage
+    case navigationBack(IslandDestination)
     case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
     case newTask(NewTaskAction)
@@ -40,6 +42,16 @@ enum IslandTarget: Hashable {
 
     var isJumpRecoveryAction: Bool {
         self == .retryJump || self == .resumeClosedSession || self == .automationSettings || self == .dismissJumpRecovery
+    }
+
+    var isSafeNavigationOpener: Bool {
+        switch self {
+        case .open, .reviewPeek, .navigationBack, .approval, .approvalCard,
+             .approvalSessionDetails, .approvalSessionDismiss:
+            false
+        default:
+            true
+        }
     }
 
     /// Part of the pinned approval card or its stubs, outside the scrolling list.
@@ -126,7 +138,7 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode: true
-        case .open, .reviewPeek, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
+        case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
         case .settings(let action): action.inList
@@ -142,7 +154,7 @@ enum IslandTarget: Hashable {
             .externalSignals
         case .settings(let action):
             action.inList ? .subMode : nil
-        case .open, .reviewPeek, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
+        case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
              .newTask, .notice, .signalsDisclosure, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil
         }
@@ -293,7 +305,7 @@ struct IslandTargetModifier: ViewModifier {
     @Environment(\.bellhopScrollRegion) private var scrollRegion
 
     func body(content: Content) -> some View {
-        content
+        let button = content
             .background(
                 GeometryReader { g in
                     Color.clear.preference(
@@ -307,6 +319,11 @@ struct IslandTargetModifier: ViewModifier {
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(isToggle ? .isToggle : .isButton)
             .accessibilityAction { perform?(target) }
+        if target.isSafeNavigationOpener {
+            button.modifier(IslandAccessibilityFocus(destination: .target(target)))
+        } else {
+            button
+        }
     }
 }
 

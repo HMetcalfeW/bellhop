@@ -68,18 +68,22 @@ struct IslandSurface: ViewModifier {
             .frame(width: size.width, height: size.height, alignment: .top)
             .padding(.horizontal, ear)
             .background {
-                ZStack(alignment: .top) {
+                ZStack {
                     Theme.surface
                     if let request {
                         field(request)
                             .frame(width: size.width, height: size.height)
-                        if housing.width > 0, housing.height > 0 {
-                            Theme.surface.frame(width: housing.width, height: housing.height)
-                        }
                     }
                 }
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
+            }
+            .overlay(alignment: .top) {
+                if housing.width > 0, housing.height > 0 {
+                    Theme.surface.frame(width: housing.width, height: housing.height)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
             }
             .clipShape(shape)
             .background(shape.fill(Theme.surface).padding(.horizontal, -bleed))
