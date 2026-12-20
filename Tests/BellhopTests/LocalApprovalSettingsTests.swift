@@ -187,7 +187,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func anUnreadablePhoneSettingSkipsRemovalAndPreservesTheLocalOwner(agent: HookAgent) {
+    func anUnreadablePhoneSettingSkipsTheChangeUnlessHooksOrLocalSettleIt(agent: HookAgent) {
         func sync(hooks: Bool, local: Bool, phone: Bool?) -> (ApprovalSyncResult?, [[String]]) {
             let runs = Runs()
             var result: ApprovalSyncResult?
@@ -199,8 +199,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let unknown = sync(hooks: true, local: false, phone: nil)
         #expect(unknown.0 == .skipped && unknown.1.isEmpty, "the entry may still be the phone's: nothing runs")
         #expect(sync(hooks: true, local: true, phone: nil).1 == [["approve-install", agent.rawValue]], "local settles it")
-        let notHooked = sync(hooks: false, local: false, phone: nil)
-        #expect(notHooked.0 == .skipped && notHooked.1.isEmpty)
+        #expect(sync(hooks: false, local: false, phone: nil).1 == [["approve-uninstall", agent.rawValue]], "no hooks settles it")
     }
 
     @Test func codexsUntrustedExitReachesTheCaller() {

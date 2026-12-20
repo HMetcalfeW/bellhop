@@ -39,8 +39,7 @@ private final class Rig {
     /// `startStatus` is what `bellhop-hook status` answers at launch: by default 13 of 13 when the
     /// presence says Claude has the hook, none otherwise. A presence with no matching status is a stale entry.
     init(stored: Bool? = nil, presence: HookPresence = HookPresence(), history: [HistoryEntry] = [],
-         restoredSession: Bool = false, startStatus: Int? = nil, loginOffered: Bool = false, loginOn: Bool = false,
-         phoneNotifications: PhoneNotifications? = nil) {
+         restoredSession: Bool = false, startStatus: Int? = nil, loginOffered: Bool = false, loginOn: Bool = false) {
         _ = TestEnv.support
         let status = startStatus ?? (presence.claude ? 13 : 0)
         claudeAtStart = (status == 13 ? 0 : 1, Rig.status(status))
@@ -59,7 +58,7 @@ private final class Rig {
             })
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         c = IslandController(store: store, history: HistoryStore(preview: history), codexHooks: codex,
-                             taskUsage: tempTaskUsage(), phoneNotifications: phoneNotifications)
+                             taskUsage: tempTaskUsage())
         self.presence = Box(presence)
         self.stored = Box(stored)
         let (runs, pending) = (runs, pending)
@@ -665,16 +664,6 @@ private final class Rig {
         #expect(rig.guide?.login?.on == false)
     }
 
-    @Test func anExplicitLoginOptOutBeforeConnectionSurvivesTheSuccessScreen() {
-        let rig = Rig(loginOn: true)
-        rig.start()
-        rig.c.runSettingsEffect(.setLogin(false))
-        connectClaude(rig)
-        rig.liveSession("first")
-        #expect(rig.loginCalls.value == [false])
-        #expect(rig.guide?.state == .receiving && rig.guide?.login?.on == false)
-    }
-
     @Test func aRefusalShowsInTheRowNotOnlyInTheLog() {
         let rig = Rig()
         rig.loginFails.value = true
@@ -796,13 +785,13 @@ private final class Rig {
 
 @MainActor
 @Suite struct SetupFirstSessionTests {
-    @Test func theFirstLiveSessionShowsSuccessAndPeeksOnceWithItsFuseArmed() {
+    @Test func theFirstLiveSessionStoresTrueAndAPeekShowsItOnceWithItsFuseArmed() {
         let rig = Rig()
         rig.start()
         rig.c.set(.collapsed)
         rig.liveSession("first")
-        #expect(!rig.c.setupDone && rig.stored.value == false)
-        #expect(rig.guide?.receipt == SetupReceipt(agent: .claude, sessionID: "first", time: at(1)))
+        #expect(rig.c.setupDone)
+        #expect(rig.stored.value == true)
         #expect(rig.ui.mode == .peek)
         #expect(rig.ui.peekID == "first")
         #expect(rig.c.peekFuseArmed)
@@ -820,7 +809,7 @@ private final class Rig {
         #expect(rig.ui.mode == .collapsed)
 
         rig.liveSession("first-codex", ts: 2, agent: "codex")
-        #expect(rig.guide?.receipt == SetupReceipt(agent: .codex, sessionID: "first-codex", time: at(2)))
+        #expect(rig.c.setupDone && rig.stored.value == true)
         #expect(rig.ui.mode == .peek && rig.ui.peekID == "first-codex")
         #expect(rig.c.peekFuseArmed)
     }
@@ -837,7 +826,7 @@ private final class Rig {
         #expect(!rig.c.setupDone)
 
         store.ingest(agentEnvelope("UserPromptSubmit", session: "restored-codex", agent: "codex", ts: 3))
-        #expect(rig.guide?.receipt == SetupReceipt(agent: .codex, sessionID: "restored-codex", time: at(3)))
+        #expect(rig.c.setupDone && rig.stored.value == true)
         #expect(rig.ui.mode == .collapsed && !rig.c.peekFuseArmed)
     }
 
@@ -851,31 +840,25 @@ private final class Rig {
 
         rig.c.store.ingest(agentEnvelope("PermissionRequest", session: "first-action", agent: "codex",
                                        extra: ["tool_name": "Read", "tool_use_id": "first-read"]))
-        #expect(rig.guide?.state == .receiving)
+        #expect(rig.c.setupDone)
         #expect(rig.c.store.sessions["first-action"]?.phase == .attention)
         #expect(rig.ui.mode == .peek && rig.ui.peekID == "first-action")
         #expect(rig.ui.peekGeneration == generation + 1)
         #expect(rig.c.peekFuseArmed)
     }
 
-    @Test(arguments: [CGSize(width: 200, height: 37), CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight)])
-    func successAndTheFirstSessionFitOnNotchedAndNonNotchedDisplays(notch: CGSize) throws {
+    @Test func withTheIslandOpenTheListShowsTheRowAndNoPeek() {
         let rig = Rig()
-        rig.ui.notch = notch
-        rig.ui.hasNotch = notch.width > 0
         rig.start()
         #expect(rig.ui.mode == .expanded)
         rig.liveSession("first")
-        #expect(rig.guide?.state == .receiving)
-        #expect(rig.ui.mode == .expanded)
+        #expect(rig.c.setupDone && rig.stored.value == true)
+        #expect(rig.ui.mode == .expanded, "no peek over an open island")
         #expect(!rig.c.peekFuseArmed)
         let sessions = rig.c.store.ordered
-        try #require(sessions.count == 1)
-        let guide = try #require(rig.guide)
-        #expect(Metrics.contentHeight(sessions, [], setup: guide) ==
-                Metrics.contentHeight(sessions, []) + guide.height + Metrics.sectionGap)
-        #expect(Metrics.frameSize(.expanded, rig.ui, sessions, []).height <= Metrics.panelSize(notch: notch).height)
-        #expect(rig.c.keyRows() == [.setup(.connectPhone), .setup(.done), .setup(.toggleLogin), .jump("first")])
+        #expect(sessions.count == 1)
+        #expect(Metrics.contentHeight(sessions, [], setup: rig.guide) == Metrics.contentHeight(sessions, []),
+                "with a session the list is the session list, whatever the guide holds")
     }
 
     @Test func aSecondSessionNeverPeeksForBeingNew() {
@@ -886,7 +869,6 @@ private final class Rig {
         rig.c.set(.collapsed)
         #expect(rig.ui.mode == .collapsed)
         rig.liveSession("second", ts: 2)
-        #expect(rig.guide?.receipt?.sessionID == "first")
         #expect(rig.ui.mode == .collapsed)
         #expect(!rig.c.peekFuseArmed)
     }
@@ -902,74 +884,38 @@ private final class Rig {
         #expect(!rig.c.peekFuseArmed)
     }
 
-    @Test func aLiveUpdateOnARestoredRowShowsSuccessWithoutAPeek() {
+    @Test func anUpdateToAKnownSessionIsNotAFirstSession() {
         let rig = Rig(stored: false, presence: HookPresence(claude: true))
         rig.c.store.ingest(envelope("SessionStart", session: "known"), replay: true)
-        rig.start()
+        rig.start()  // a restored session: done at once
         rig.c.set(.collapsed)
-        rig.c.store.ingest(agentEnvelope("UserPromptSubmit", session: "known", agent: "claude", ts: 5))
-        #expect(rig.guide?.receipt?.sessionID == "known")
+        rig.c.store.ingest(envelope("UserPromptSubmit", session: "known", ts: 5))
         #expect(rig.ui.mode == .collapsed)
     }
 
-    @Test func donePersistsSetupAndRestoresTheOrdinaryHeader() {
+    @Test func theHeaderReadsWelcomeBeforeAndNoSessionsAfter() {
         let rig = Rig()
         rig.start()
         #expect(rig.guide?.header == "Welcome to Bellhop")
-        rig.c.perform(.setup(.done))
-        #expect(rig.stored.value == false)
+        rig.c.set(.collapsed)
         rig.liveSession("first")
         rig.c.dismissSession("first")
-        #expect(rig.guide?.state == .receiving)
-        rig.c.perform(.setup(.done))
-        #expect(rig.c.setupDone && rig.stored.value == true)
-        #expect(rig.saves.value == [false, true])
         #expect(rig.c.store.sessions.isEmpty)
         #expect(rig.guide?.header == nil, "the header is the ordinary one again")
         #expect(RowText.headerLeft(sessionCount: 0, agents: 0) == "No sessions")
     }
 
-    @Test func aFirstLiveSessionFromAnotherAgentIdentifiesThatAgent() {
+    @Test func aFirstLiveSessionFromAnyAgentEndsTheGuide() {
         let rig = Rig()
         rig.start()
         var value = envelope("SessionStart", session: "late", ts: 1)
         value["agent"] = "codex"
         rig.c.store.ingest(value)
-        #expect(rig.c.store.liveHookAgents == [.codex])
-        #expect(rig.guide?.receipt?.agent == .codex)
+        #expect(!rig.c.store.liveHookAgents.isEmpty)
+        #expect(rig.c.setupDone)
     }
 
-    @Test func removingHooksBeforeDoneRestoresConnectUntilAReinstalledHookSendsAnEvent() {
-        let rig = Rig(stored: false, presence: HookPresence(claude: true))
-        rig.start()
-        rig.liveSession("before-removal")
-        #expect(rig.guide?.receipt?.sessionID == "before-removal")
-
-        rig.c.perform(.settings(.openHooks))
-        rig.answer("status", output: Rig.status(13))
-        rig.c.perform(.settings(.toggleHook(.claude)))
-        rig.c.perform(.settings(.confirmHookOff(.claude)))
-        rig.presence.value = HookPresence()
-        rig.answer("uninstall")
-        rig.answer("status", code: 1, output: Rig.status(0))
-        rig.c.runSettingsEffect(.setOpen(false))
-        #expect(rig.guide?.receipt == nil)
-        #expect(rig.row(.claude)?.control == .button(.connect, .primary, live: true))
-        rig.c.perform(.setup(.done))
-        #expect(!rig.c.setupDone)
-
-        rig.connect(.claude)
-        rig.presence.value = HookPresence(claude: true)
-        rig.answer("install")
-        rig.answer("status", output: Rig.status(13))
-        #expect(rig.guide?.receipt == nil)
-        #expect(rig.row(.claude)?.status == "Waiting for the first event…")
-
-        rig.liveSession("after-reinstall", ts: 2)
-        #expect(rig.guide?.receipt?.sessionID == "after-reinstall")
-    }
-
-    @Test func aFirstLiveEventOnARestoredSessionShowsSuccessWithoutAnAddedSession() {
+    @Test func aFirstLiveEventOnARestoredSessionEndsTheGuideWithoutAnAddedSession() {
         // The spool restored the session while setupDone was stored false: the event adds no session,
         // so only the receipt can tell the guide it is stale.
         let rig = Rig(stored: false, presence: HookPresence(claude: true), restoredSession: true)
@@ -980,8 +926,9 @@ private final class Rig {
         value["agent"] = "claude"
         rig.c.store.ingest(value)
         #expect(rig.c.store.liveHookAgents == [.claude])
-        #expect(!rig.c.setupDone && rig.stored.value == false)
-        #expect(rig.guide?.receipt == SetupReceipt(agent: .claude, sessionID: "restored", time: at(50)))
+        #expect(rig.c.setupDone)
+        #expect(rig.stored.value == true)
+        #expect(rig.guide == nil)
     }
 
     @Test func aReplayedEventLeavesTheGuideAlone() {
@@ -990,24 +937,7 @@ private final class Rig {
         var value = envelope("UserPromptSubmit", session: "restored", ts: 50)
         value["agent"] = "claude"
         rig.c.store.ingest(value, replay: true)
-        #expect(!rig.c.setupDone && rig.guide?.receipt == nil)
-        #expect(rig.guide?.showsWithSessions == true)
-    }
-
-    @Test func aSyntheticRowOrTerminalOnlyEventDoesNotConfirmSetup() {
-        let rig = Rig()
-        rig.start()
-        rig.c.set(.collapsed)
-        var synthetic = agentEnvelope("SessionStart", session: "demo", agent: "claude")
-        synthetic["synthetic"] = true
-        rig.c.store.ingest(synthetic)
-        rig.c.store.ingest(agentEnvelope("SessionEnd", session: "gone", agent: "codex", ts: 2))
-        #expect(rig.c.store.sessions["demo"] != nil)
-        #expect(rig.c.store.liveHookAgents == [.codex])
-        #expect(rig.guide?.receipt == nil)
-        #expect(rig.ui.mode == .collapsed && !rig.c.peekFuseArmed)
-        rig.liveSession("first", ts: 3)
-        #expect(rig.guide?.receipt?.sessionID == "first")
+        #expect(!rig.c.setupDone && rig.guide != nil)
     }
 
     @Test func aWaitingGuideStaysUntilAFirstSessionArrives() {
@@ -1016,34 +946,8 @@ private final class Rig {
         #expect(rig.guide != nil)
         #expect(!rig.c.setupDone)
         rig.liveSession("first")
-        #expect(rig.guide?.state == .receiving)
-        #expect(rig.stored.value == false)
-    }
-
-    @Test func connectPhoneOpensTheOptionalInstallPageAndReturnsToTheSameReceipt() throws {
-        let notifications = PhoneNotifications(secrets: MemorySecretStore(), presence: SettablePresence(),
-                                               clock: RelayTestClock(), makeTransport: { _, _ in throw FixtureFailure.refused })
-        let rig = Rig(phoneNotifications: notifications)
-        rig.start()
-        rig.c.perform(.setup(.connectPhone))
-        #expect(!rig.ui.settingsOpen)
-        rig.liveSession("first")
-        #expect(!rig.ui.settingsOpen)
-        rig.c.isApprovalBlockingExternalNavigation = { _ in true }
-        rig.c.perform(.setup(.connectPhone))
-        #expect(!rig.ui.settingsOpen)
-        rig.c.isApprovalBlockingExternalNavigation = { _ in false }
-        rig.c.perform(.setup(.connectPhone))
-        let model = try #require(rig.c.settingsModel)
-        #expect(rig.ui.settingsOpen && model.route == .phoneInstall)
-        #expect(model.phone.setupState == .idle)
-        #expect(rig.stored.value == false)
-        rig.c.runSettingsEffect(.setOpen(false))
-        #expect(rig.guide?.receipt?.sessionID == "first")
-        rig.c.perform(.setup(.done))
+        #expect(rig.c.setupDone)
         #expect(rig.stored.value == true)
-        rig.c.perform(.setup(.connectPhone))
-        #expect(!rig.ui.settingsOpen)
     }
 }
 
@@ -1062,22 +966,6 @@ private final class Rig {
         rig.c.perform(.setup(.openTroubleshooting))
         #expect(rig.opened.value == [SetupLinks.details, SetupLinks.troubleshooting])
         #expect(rig.runs.value.isEmpty && rig.codexRuns.value.isEmpty, "a link runs no command")
-    }
-
-    @Test func rescanUpdatesAgentDetectionWithoutInstallingAnything() {
-        let rig = Rig()
-        rig.found.value = []
-        rig.start()
-        #expect(rig.guide?.canRescan == true)
-        #expect(rig.guide?.link == SetupLink(label: "Setup help", action: .openTroubleshooting))
-        #expect(rig.c.keyRows().contains(.setup(.rescan)))
-        rig.found.value = [.claude]
-        rig.c.perform(.setup(.rescan))
-        #expect(rig.guide?.leadText.hasPrefix("Found Claude Code") == true)
-        #expect(rig.guide?.canRescan == false)
-        #expect(rig.runs.value == ["status"] && rig.codexRuns.value.isEmpty)
-        rig.c.perform(.setup(.rescan))
-        #expect(rig.runs.value == ["status"])
     }
 
     @Test func theSettingsAllowListStillRefusesGitHubLinks() {
@@ -1191,18 +1079,16 @@ private final class Rig {
         #expect(SetupLinks.details.fragment == "what-connect-changes")
     }
 
-    @Test func theReadmeHasOneInstallCommandAndFinderRecovery() {
+    @Test func theReadmeStillHasTheInstallCommandOnceAndNoStaleExitCodeWording() {
         #expect(!Self.readme.isEmpty)
         #expect(Self.readme.components(separatedBy: "brew install --cask hmetcalfew/bellhop/bellhop").count == 2)
-        #expect(Self.readme.contains("open **Bellhop.app** in Finder"))
-        #expect(!Self.readme.contains("open -a Bellhop"))
         #expect(!Self.readme.contains("reload VS Code, 4"))
     }
 
     @Test func theReadmeCoversWhatTheGuideCannotSee() {
         // Remote and editor sessions, the folder prompt, the login item and a Mac without a notch.
         for phrase in ["SSH", "dev container", "cloud", "Developer: Reload Window", ".git/HEAD", "Open at Login",
-                       "without a notch", "Waiting for the first event", "**Rescan**", "BELLHOP_CODEX"] {
+                       "without a notch", "Waiting for the first event", "open -a Bellhop", "BELLHOP_CODEX"] {
             #expect(Self.readme.contains(phrase), "the README should say: \(phrase)")
         }
     }

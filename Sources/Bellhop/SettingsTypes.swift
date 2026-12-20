@@ -19,10 +19,8 @@ enum SettingsRoute: Equatable {
     case root
     case main
     case phone
-    case phoneInstall
     case phonePairing
     case phoneSubscription
-    case phoneAlertSettings
     case phoneAlerts(PhoneAlertAgent)
     case hooks
     case smart
@@ -41,8 +39,7 @@ enum SettingsRoute: Equatable {
         switch self {
         case .root: 1
         case .main, .phone, .hooks, .smart, .general, .appearance, .about: 2
-        case .picker, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlertSettings, .phoneAlerts,
-             .waitingShortcut, .smartModel, .smartSent: 3
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         case .agents(let route):
             switch route {
@@ -188,7 +185,7 @@ enum SettingsAction: Hashable {
         switch self {
         case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
         case .smart(.openModel), .smart(.openSent): true
-        case .phone(.connectCompanion), .phone(.setup), .phone(.subscription), .phone(.alertSettings), .phone(.moments): true
+        case .phone(.setup), .phone(.subscription), .phone(.moments): true
         case .agents(let action): action.hasChevron
         default: false
         }
@@ -246,24 +243,22 @@ enum SettingsLayout {
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
     static let phoneConfigured: CGFloat = 488
-    static let phoneCompanion: CGFloat = 400 + SettingsMetrics.rowHeight
-    static let phoneAlertSettings: CGFloat = 304
     /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
     static var height: CGFloat { full }
 
     /// The body's height under the notch, before the panel shadow.
-    static func height(for route: SettingsRoute?) -> CGFloat {
+    static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
         case .hooks: hooks(question: 0, footerLines: [approvalFooterLines])
-        case .waitingShortcut, .about, .phone, .phoneAlerts: compact
+        case .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
         case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart
-        case .phoneInstall, .phonePairing, .phoneSubscription: phonePairing
-        case .phoneAlertSettings: phoneAlertSettings
+        case .phone: phoneConfigured ? Self.phoneConfigured : compact
+        case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .agents: full
         case .clip: SettingsMetrics.clipHeight(showsOverview: true)
         }

@@ -92,10 +92,8 @@ extension SettingsModel {
         case .main: return "Sounds"
         case .root, nil: return "Settings"
         case .phone: return "Phone"
-        case .phoneInstall: return "Install on iPhone"
-        case .phonePairing: return phone.pairingCompanion ? "Pair iPhone" : "Set up phone"
+        case .phonePairing: return "Set up phone"
         case .phoneSubscription: return "Subscription"
-        case .phoneAlertSettings: return "Alert settings"
         case .phoneAlerts(let agent): return agent.label
         case .hooks: return "Connections"
         case .smart: return SmartCopy.pageTitle
@@ -174,10 +172,8 @@ private struct SettingsContent: View {
         case .root, nil: "root"
         case .main: "main"
         case .phone: "phone"
-        case .phoneInstall: "phone-install"
         case .phonePairing: "phone-pairing"
         case .phoneSubscription: "phone-subscription"
-        case .phoneAlertSettings: "phone-alert-settings"
         case .phoneAlerts: "phone-alerts"
         case .hooks: "hooks"
         case .smart: "smart"
@@ -212,8 +208,8 @@ private struct SettingsContent: View {
         case .clip: ClipEditorView(model: model, ui: ui)
         case .main: SettingsMainPage(model: model, ui: ui)
         case .root, nil: SettingsRootPage(model: model, ui: ui)
-        case .phone, .phoneAlertSettings: PhoneSettingsPage(model: model, ui: ui)
-        case .phoneInstall, .phonePairing, .phoneSubscription: PhonePairingPage(model: model, ui: ui)
+        case .phone: PhoneSettingsPage(model: model, ui: ui)
+        case .phonePairing, .phoneSubscription: PhonePairingPage(model: model, ui: ui)
         case .phoneAlerts(let agent): PhoneAlertMomentsPage(model: model, ui: ui, agent: agent)
         case .hooks: SettingsHooksPage(model: model, ui: ui)
         case .smart: SmartSettingsPage(model: model, ui: ui)

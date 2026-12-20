@@ -20,9 +20,6 @@ enum PhoneSettingsAction: Hashable {
     case togglePaused, retryPause, toggleAway, decreaseAway, increaseAway
     case moments(PhoneAlertAgent), toggleMoment(PhoneAlertAgent, SoundMoment), toggleExternalAlerts
     case sendTest, askDisconnect, cancelDisconnect, confirmDisconnect
-    case connectCompanion, startCompanionPairing, continueCompanion, practiceCompanion, askRepairCompanion
-    case upgradeCompanion, alertSettings
-    case toggleCompanionApproval(PhoneAlertAgent), retryCompanionApprovalOff(PhoneAlertAgent)
 }
 
 /// The Phone page's temporary UI state. The notification service owns the saved settings.
@@ -30,19 +27,9 @@ enum PhoneSettingsAction: Hashable {
 final class PhoneSettingsModel {
     enum TestResult: Equatable { case sending, sent, failed }
 
-    private struct DisconnectQuestion {
-        let service: ObjectIdentifier
-        let targetID: String
-        let repair: Bool
-    }
-
     var notifications: PhoneNotifications?
     private var pairing: PhonePairing?
     private let previewSetup: PhonePairing.State?
-    private let previewCompanionStatus: CompanionStatus?
-    private let previewAwaitingPhone: Bool
-    private let previewUpgradeStatus: CompanionStatus?
-    private let previewUpgradingCompanion: Bool
     private let onComparison: () -> Void
     private let copy: (String) -> Bool
 
@@ -51,23 +38,16 @@ final class PhoneSettingsModel {
         + "Any process under your Mac user account can post a local signal."
 
     var externalAlertsEnabled = false
-    private var disconnectQuestion: DisconnectQuestion?
+    var confirmingDisconnect = false
     var testResult: TestResult?
-    var setCompanionApproval: ((PhoneAlertAgent, Bool) -> Void)?
-    var companionApprovalNotice: SettingsStatus?
     private(set) var notice: SettingsStatus?
     private(set) var copiedTopic = false
-    private(set) var pairingCompanion: Bool
 
-    private var upgradeSourceID: String?
     private var retrySetup: PhonePairing.State?
     @ObservationIgnored private var pendingConfig: RelayConfig?
     @ObservationIgnored private var testAttempt: UUID?
 
     init(pairing: PhonePairing? = nil, previewSetup: PhonePairing.State? = nil,
-         previewCompanionStatus: CompanionStatus? = nil,
-         previewCompanionPairing: Bool = false, previewAwaitingPhone: Bool = false,
-         previewUpgradeStatus: CompanionStatus? = nil, previewUpgradingCompanion: Bool = false,
          externalAlertsEnabled: Bool = false,
          onComparison: @escaping () -> Void = {},
          copy: @escaping (String) -> Bool = { topic in
@@ -78,11 +58,6 @@ final class PhoneSettingsModel {
          }) {
         self.pairing = pairing
         self.previewSetup = previewSetup
-        self.previewCompanionStatus = previewCompanionStatus
-        self.previewAwaitingPhone = previewAwaitingPhone
-        self.previewUpgradeStatus = previewUpgradeStatus
-        self.previewUpgradingCompanion = previewUpgradingCompanion
-        self.pairingCompanion = previewCompanionPairing || previewUpgradingCompanion
         self.externalAlertsEnabled = externalAlertsEnabled
         self.onComparison = onComparison
         self.copy = copy
@@ -105,91 +80,6 @@ final class PhoneSettingsModel {
         return MainActor.assumeIsolated { notifications.pendingStop }
     }
 
-    private var currentDisconnectQuestion: DisconnectQuestion? {
-        guard let question = disconnectQuestion, let notifications,
-              question.service == ObjectIdentifier(notifications),
-              MainActor.assumeIsolated({ notifications.disconnectTargetID }) == question.targetID else { return nil }
-        return question
-    }
-
-    var confirmingDisconnect: Bool { currentDisconnectQuestion != nil }
-    var confirmingRepair: Bool { currentDisconnectQuestion?.repair == true }
-
-    var companionStatus: CompanionStatus? {
-        if let previewCompanionStatus { return previewCompanionStatus }
-        guard let notifications else { return nil }
-        return MainActor.assumeIsolated { notifications.companionStatus }
-    }
-
-    var upgradeStatus: CompanionStatus? {
-        if let previewUpgradeStatus { return previewUpgradeStatus }
-        guard let notifications else { return nil }
-        return MainActor.assumeIsolated { notifications.companionUpgradeStatus }
-    }
-
-    var upgradingCompanion: Bool { upgradeSourceID != nil || previewUpgradingCompanion }
-
-    private var eligibleUpgradeSourceID: String? {
-        guard !confirmingDisconnect, pendingStop == nil, !pairingNeedsVerification,
-              companionStatus == nil, preferences != nil, let notifications else { return nil }
-        return MainActor.assumeIsolated { notifications.companionUpgradeSourceID }
-    }
-
-    var canUpgradeCompanion: Bool {
-        eligibleUpgradeSourceID != nil && preferences?.paused == false
-    }
-
-    var canStartCompanionUpgradePairing: Bool {
-        if previewUpgradingCompanion { return true }
-        guard let upgradeSourceID else { return false }
-        return upgradeSourceID == eligibleUpgradeSourceID && preferences?.paused == false && upgradeStatus == nil
-    }
-
-    var canPracticeUpgradeCompanion: Bool {
-        guard preferences?.paused == false, pendingStop == nil else { return false }
-        if !previewUpgradingCompanion {
-            guard let upgradeSourceID, upgradeSourceID == eligibleUpgradeSourceID else { return false }
-        }
-        return upgradeStatus == .needsPractice || upgradeStatus == .practiceFailed
-    }
-
-    var awaitingCompanion: Bool {
-        if previewAwaitingPhone { return true }
-        guard let pairing else { return false }
-        return MainActor.assumeIsolated { pairing.isAwaitingCompanion }
-    }
-
-    var upgradeNeedsPairingReload: Bool {
-        upgradingCompanion && (pairingNeedsVerification || state == .unavailable)
-    }
-
-    var finishedCompanionPairing: Bool {
-        guard pairingCompanion, setupState == .idle else { return false }
-        if upgradingCompanion {
-            guard !upgradeNeedsPairingReload, upgradeStatus == nil, companionStatus == .ready else { return false }
-            if previewUpgradingCompanion { return true }
-            guard let upgradeSourceID, let notifications else { return false }
-            return MainActor.assumeIsolated { notifications.didCompleteCompanionUpgrade(from: upgradeSourceID) }
-        }
-        return companionStatus != nil || pairingNeedsVerification
-    }
-
-    var canPracticeCompanion: Bool {
-        guard preferences?.paused == false, pendingStop == nil else { return false }
-        return companionStatus == .needsPractice || companionStatus == .practiceFailed
-    }
-
-    func companionApprovalAction(for agent: PhoneAlertAgent) -> PhoneSettingsAction? {
-        guard companionStatus == .ready, pendingStop == nil, let preferences, setCompanionApproval != nil else {
-            return nil
-        }
-        if let notifications, MainActor.assumeIsolated({ notifications.companionApprovalNeedsSave(bucket: agent.rawValue) }) {
-            return .retryCompanionApprovalOff(agent)
-        }
-        guard !preferences.paused || preferences.approvalEnabled(bucket: agent.rawValue) else { return nil }
-        return .toggleCompanionApproval(agent)
-    }
-
     var pairingNeedsVerification: Bool {
         guard let notifications else { return false }
         return MainActor.assumeIsolated { notifications.pairingNeedsVerification }
@@ -209,12 +99,8 @@ final class PhoneSettingsModel {
         case .unpaired: return "Set up"
         case .unavailable: return "Unavailable"
         case .paired(let preferences):
-            if preferences.paused { return pendingStop == nil ? "Paused" : "Paused for now" }
-            switch companionStatus {
-            case .ready, nil: return "On"
-            case .subscriptionExpired: return "Reconnect"
-            default: return "Finish setup"
-            }
+            guard preferences.paused else { return "On" }
+            return pendingStop == nil ? "Paused" : "Paused for now"
         }
     }
 
@@ -239,7 +125,6 @@ final class PhoneSettingsModel {
             return SettingsStatus(text: "Pairing was saved. Reload to check it. Alerts may start after restart.",
                                   isError: true)
         }
-        if companionStatus != nil { return companionApprovalNotice ?? notice }
         switch testResult {
         case .sending: return nil
         case .failed: return SettingsStatus(text: "Couldn’t send test alert. Try again in a moment.", isError: true)
@@ -261,7 +146,7 @@ final class PhoneSettingsModel {
         case .phone:
             if confirmingDisconnect { return [.cancelDisconnect, .confirmDisconnect] }
             switch state {
-            case .unpaired: return [.connectCompanion, .setup]
+            case .unpaired: return [.setup]
             case .unavailable:
                 switch pendingStop {
                 case .pause: return [.retryPause, .reload]
@@ -270,23 +155,13 @@ final class PhoneSettingsModel {
                     if pairingNeedsVerification { return [.askDisconnect, .reload] }
                     return notifications == nil ? [] : [.reload]
                 }
-            case .paired(let preferences):
-                return companionStatus == nil ? deliveryActions(preferences) : companionActions()
+            case .paired(let preferences): return deliveryActions(preferences)
             }
-        case .phoneInstall:
-            if upgradingCompanion {
-                return canStartCompanionUpgradePairing ? [.startCompanionPairing, .cancelPairing] : [.cancelPairing]
-            }
-            return state == .unpaired ? [.startCompanionPairing, .setup] : [.continueCompanion]
-        case .phoneAlertSettings:
-            guard let preferences, companionStatus != nil, pendingStop == nil, !confirmingDisconnect else { return [] }
-            return alertPreferenceActions(preferences)
         case .phoneAlerts(let agent):
             return preferences == nil ? [] : SoundMoment.allCases.map { .toggleMoment(agent, $0) }
         case .phoneSubscription:
-            return subscription == nil ? [.continueCompanion] : [.copyTopic]
+            return subscription == nil ? [] : [.copyTopic]
         case .phonePairing:
-            if pairingCompanion { return companionPairingActions }
             switch setupState {
             case .idle, .failed: return [.restart, .manual, .cancelPairing]
             case .preparing, .scan: return [.manual, .cancelPairing]
@@ -297,49 +172,20 @@ final class PhoneSettingsModel {
         }
     }
 
-    private var companionPairingActions: [PhoneSettingsAction] {
-        if upgradeNeedsPairingReload || finishedCompanionPairing { return [.continueCompanion] }
-        if upgradingCompanion, upgradeStatus != nil {
-            return canPracticeUpgradeCompanion ? [.practiceCompanion, .cancelPairing] : [.cancelPairing]
-        }
-        guard upgradingCompanion ? canStartCompanionUpgradePairing : state == .unpaired else { return [.cancelPairing] }
-        switch setupState {
-        case .idle, .failed: return [.restart, .cancelPairing]
-        case .preparing, .scan, .manual: return [.cancelPairing]
-        case .compare: return awaitingCompanion ? [.cancelPairing] : [.confirmPairing, .cancelPairing]
-        }
-    }
-
-    private func companionActions() -> [PhoneSettingsAction] {
-        var actions: [PhoneSettingsAction] = pendingStop == nil ? [.togglePaused, .alertSettings] : []
-        if canPracticeCompanion { actions.append(.practiceCompanion) }
-        actions += PhoneAlertAgent.allCases.compactMap { companionApprovalAction(for: $0) }
-        if pendingStop == .pause { actions.append(.retryPause) }
-        if pendingStop == nil { actions.append(.askRepairCompanion) }
-        return actions + [.askDisconnect]
-    }
-
     private func deliveryActions(_ preferences: PhoneNotifications.Preferences) -> [PhoneSettingsAction] {
-        var actions: [PhoneSettingsAction] = []
-        if canUpgradeCompanion { actions.append(.upgradeCompanion) }
-        if upgradeStatus != nil, pendingStop == nil { actions.append(.cancelPairing) }
-        actions += [.togglePaused] + alertPreferenceActions(preferences)
+        var actions: [PhoneSettingsAction] = [.togglePaused, .toggleAway]
+        if preferences.onlyWhenAway {
+            if preferences.awayMinutes > 1 { actions.append(.decreaseAway) }
+            if preferences.awayMinutes < Int.max { actions.append(.increaseAway) }
+        }
+        actions += PhoneAlertAgent.allCases.map { .moments($0) }
+        actions.append(.toggleExternalAlerts)
         if pendingStop == .pause {
             actions.append(.retryPause)
         } else if !preferences.paused, testResult != .sending {
             actions.append(.sendTest)
         }
         return actions + [.subscription, .askDisconnect]
-    }
-
-    private func alertPreferenceActions(_ preferences: PhoneNotifications.Preferences) -> [PhoneSettingsAction] {
-        var actions: [PhoneSettingsAction] = [.toggleAway]
-        if preferences.onlyWhenAway {
-            if preferences.awayMinutes > 1 { actions.append(.decreaseAway) }
-            if preferences.awayMinutes < Int.max { actions.append(.increaseAway) }
-        }
-        actions += PhoneAlertAgent.allCases.map { .moments($0) }
-        return actions + [.toggleExternalAlerts]
     }
 
     func summary(for agent: PhoneAlertAgent, preferences: PhoneNotifications.Preferences) -> String {
@@ -352,70 +198,21 @@ final class PhoneSettingsModel {
     }
 
     @MainActor
-    func beginCompanionUpgrade() -> SettingsRoute? {
-        guard canUpgradeCompanion, let sourceID = eligibleUpgradeSourceID else { return nil }
-        upgradeSourceID = sourceID
-        pairingCompanion = true
-        return upgradeStatus == nil ? .phoneInstall : .phonePairing
-    }
-
-    @MainActor
-    func startPairing(manually: Bool = false, companion: Bool = false) {
-        if upgradingCompanion, !companion || !canStartCompanionUpgradePairing { return }
+    func startPairing(manually: Bool = false) {
         clearPairing()
         let service = pairing ?? PhonePairing()
         pairing = service
-        pairingCompanion = companion
         service.onComparison = onComparison
-        if companion {
-            service.startCompanion(upgradingFrom: upgradeSourceID)
-        } else if manually {
-            service.startManual()
-        } else {
-            service.startQR()
-        }
+        if manually { service.startManual() } else { service.startQR() }
     }
 
     @MainActor
-    func clearPairing(keepingUpgradeIntent: Bool = true) {
+    func clearPairing() {
         pairing?.cancel()
-        if !keepingUpgradeIntent { upgradeSourceID = nil }
-        pairingCompanion = keepingUpgradeIntent && upgradingCompanion
         pendingConfig = nil
         retrySetup = nil
         copiedTopic = false
         notice = nil
-    }
-
-    @MainActor
-    func confirmCompanionPairing() {
-        guard pairingCompanion, !awaitingCompanion, let notifications else { return }
-        if upgradingCompanion, !canStartCompanionUpgradePairing { return }
-        pairing?.confirmCompanion(using: notifications)
-    }
-
-    @MainActor
-    func startCompanionPractice() {
-        if upgradingCompanion {
-            guard canPracticeUpgradeCompanion else { return }
-            notifications?.startCompanionUpgradePractice()
-            return
-        }
-        guard canPracticeCompanion else { return }
-        notifications?.startCompanionPractice()
-    }
-
-    @MainActor
-    func cancelCompanionUpgrade() {
-        notifications?.cancelCompanionUpgrade()
-    }
-
-    @MainActor
-    func updateCompanionApproval(_ action: PhoneSettingsAction, for agent: PhoneAlertAgent) {
-        guard companionApprovalAction(for: agent) == action, let preferences else { return }
-        let enabled = action == .toggleCompanionApproval(agent) && !preferences.approvalEnabled(bucket: agent.rawValue)
-        companionApprovalNotice = nil
-        setCompanionApproval?(agent, enabled)
     }
 
     @MainActor
@@ -434,10 +231,9 @@ final class PhoneSettingsModel {
 
     func copyTopic(for route: SettingsRoute?) {
         let setup: PhonePairing.ManualSetup
-        if route == .phoneSubscription {
-            guard let subscription else { return }
+        if route == .phoneSubscription, let subscription {
             setup = subscription
-        } else if route == .phonePairing, case .manual(let manualSetup) = setupState {
+        } else if case .manual(let manualSetup) = setupState {
             setup = manualSetup
         } else {
             return
@@ -456,15 +252,14 @@ final class PhoneSettingsModel {
     }
 
     func clearPageFeedback() {
-        disconnectQuestion = nil
+        confirmingDisconnect = false
         testAttempt = nil
         testResult = nil
         notice = nil
-        companionApprovalNotice = nil
     }
 
     func dismissDisconnect() {
-        disconnectQuestion = nil
+        confirmingDisconnect = false
         notice = nil
     }
 
@@ -473,11 +268,7 @@ final class PhoneSettingsModel {
         let checkingSavedPairing = pairingNeedsVerification
         notifications?.reload()
         if checkingSavedPairing, case .paired = state, pendingStop == nil {
-            if companionStatus == nil {
-                notice = SettingsStatus(text: "Pairing loaded. Send a test alert to check delivery.", isError: false)
-            } else {
-                notice = nil
-            }
+            notice = SettingsStatus(text: "Pairing loaded. Send a test alert to check delivery.", isError: false)
         } else {
             notice = nil
         }
@@ -512,22 +303,14 @@ final class PhoneSettingsModel {
     }
 
     @MainActor
-    func askDisconnect(repair: Bool = false) {
-        guard let notifications, let targetID = notifications.disconnectTargetID else { return }
-        disconnectQuestion = DisconnectQuestion(service: ObjectIdentifier(notifications), targetID: targetID, repair: repair)
-    }
-
-    @MainActor
-    func disconnect() -> Bool {
-        guard currentDisconnectQuestion != nil, let notifications else { return false }
+    func disconnect() {
+        guard let notifications else { return }
         do {
             try notifications.unpair()
             externalAlertsEnabled = false
             clearPageFeedback()
-            return true
         } catch {
             notice = nil
-            return false
         }
     }
 

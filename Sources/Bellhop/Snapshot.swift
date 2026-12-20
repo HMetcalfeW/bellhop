@@ -26,8 +26,6 @@ enum Snapshot {
         var settings: SettingsDemoState? = nil
         fileprivate var usage: UsageDemo? = nil
         var setup: SetupDemo? = nil
-        var setupReceipt: SetupReceipt? = nil
-        var notch: CGSize? = nil
         fileprivate var newTaskUsage: UsageDemo = .fresh
         var newTaskState: NewTaskDemo = .codexDefault
         var tree: AgentTreeDisclosure? = nil
@@ -61,8 +59,6 @@ enum Snapshot {
                 }
             }
             let working = demoStore(only: ["d1"])
-            let firstSession = demoStore(only: ["d5"], now: referenceDate.timeIntervalSince1970)
-            let setupReceipt = SetupReceipt(agent: .claude, sessionID: "d5", time: referenceDate.addingTimeInterval(-600))
             let empty = SessionStore()
             let history = HistoryStore(preview: demoHistory())
             let noHistory = HistoryStore(preview: [])
@@ -120,11 +116,6 @@ enum Snapshot {
                 Shot(name: $0.fileName, store: empty, history: $0.hasHistory ? history : noHistory, mode: .expanded,
                      hover: $0.hover, setup: $0)
             } + [
-                Shot(name: "5-setup-receiving", store: firstSession, history: noHistory, mode: .expanded,
-                     setup: .connected, setupReceipt: setupReceipt, referenceDate: referenceDate),
-                Shot(name: "5-setup-receiving-no-notch", store: firstSession, history: noHistory, mode: .expanded,
-                     setup: .connectedLoginOff, setupReceipt: setupReceipt,
-                     notch: CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight), referenceDate: referenceDate),
                 // A session that has started and not been prompted is quiet, so the first one peeks once.
                 Shot(name: "5-setup-first-session-peek", store: demoStore(only: ["d5"]), history: history, mode: .peek, peek: "d5"),
                 Shot(name: "16-collapsed-notice", store: empty, history: noHistory, mode: .collapsed,
@@ -171,8 +162,7 @@ enum Snapshot {
             }
             for shot in shots {
                 let ui = IslandUI()
-                ui.notch = shot.notch ?? shot.approval?.notch ?? CGSize(width: 200, height: 37)
-                ui.hasNotch = ui.notch.width > 0
+                ui.notch = shot.approval?.notch ?? CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
                 ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
@@ -181,11 +171,7 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
-                ui.setup = shot.setup.map { demo in
-                    var inputs = demo.inputs
-                    inputs.receipt = shot.setupReceipt
-                    return SetupGuide(inputs)
-                }
+                ui.setup = shot.setup.map { SetupGuide($0.inputs) }
                 if let tree = shot.tree { ui.agentTree = tree }
                 if let query = shot.finderQuery {
                     ui.finderOpen = true
@@ -550,8 +536,7 @@ enum Snapshot {
 
     /// Five sessions: four in one folder, one Codex, one working row with two subagents and a
     /// shell, one with a dev server still running, one untitled.
-    static func demoStore(only: Set<String>? = nil, questionBatch: Bool = false,
-                          now: Double = Date().timeIntervalSince1970) -> SessionStore {
+    static func demoStore(only: Set<String>? = nil, questionBatch: Bool = false) -> SessionStore {
         let projects = demoRoot.appendingPathComponent("Projects").path
         let site = "\(projects)/site"
         let store = inlineStore()
@@ -560,6 +545,7 @@ enum Snapshot {
         store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
         defer { store.detailsLookup = nil }
 
+        let now = Date().timeIntervalSince1970
         /// `ago` is seconds before now; each session's events run oldest first.
         func send(_ id: String, _ event: [String: Any], ago: Double, extra: [String: Any] = [:]) {
             if let only, !only.contains(id) { return }
@@ -1143,13 +1129,6 @@ enum PhoneSettingsDemoState: String, CaseIterable {
     case equalCounts = "equal-counts"
     case testError = "test-error"
     case rootPaused = "root-phone-paused"
-    case companionInstall = "companion-install", companionPair = "companion-pair"
-    case companionCompare = "companion-compare", companionAwaiting = "companion-awaiting"
-    case companionSubscribe = "companion-subscribe", companionPractice = "companion-practice"
-    case companionReady = "companion-ready", companionExpired = "companion-expired"
-    case companionAlertSettings = "companion-alert-settings"
-    case upgradeInstall = "upgrade-install", upgradeResume = "upgrade-resume"
-    case upgradePracticing = "upgrade-practicing", upgradeRetry = "upgrade-retry", upgradeReady = "upgrade-ready"
 
     var fileName: String { self == .rootPaused ? "settings-\(rawValue)" : "settings-phone-\(rawValue)" }
 
@@ -1158,28 +1137,19 @@ enum PhoneSettingsDemoState: String, CaseIterable {
         case .externalOn: return .phone(.toggleExternalAlerts)
         case .mixed: return .phone(.toggleMoment(.claude, .finished))
         case .disconnect: return .phone(.cancelDisconnect)
-        case .upgradeResume: return .phone(.cancelPairing)
         default: return nil
         }
     }
 
     @MainActor
     func makeModel() -> SettingsModel {
-        let upgradePairing = [.upgradePracticing, .upgradeRetry, .upgradeReady].contains(self)
         let phone = PhoneSettingsModel(previewSetup: setupFixture,
-                                       previewCompanionStatus: companionStatus,
-                                       previewCompanionPairing: upgradePairing ||
-                                           [.companionPair, .companionCompare, .companionAwaiting].contains(self),
-                                       previewAwaitingPhone: self == .companionAwaiting,
-                                       previewUpgradeStatus: upgradeStatus,
-                                       previewUpgradingCompanion: upgradePairing || self == .upgradeInstall,
                                        externalAlertsEnabled: self == .externalOn,
                                        copy: { _ in false })
         phone.notifications = PhoneNotifications(secrets: FixtureStore(data: configFixture),
                                                  presence: FixturePresence(), clock: FixtureClock(),
                                                  makeTransport: { _, _ in FixtureTransport() })
-        if self == .disconnect { phone.askDisconnect() }
-        if companionStatus != nil { phone.setCompanionApproval = { _, _ in } }
+        phone.confirmingDisconnect = self == .disconnect
         if self == .testError { phone.testResult = .failed }
         return SettingsModel.demo(route: route, phone: phone)
     }
@@ -1187,12 +1157,8 @@ enum PhoneSettingsDemoState: String, CaseIterable {
     private var route: SettingsRoute {
         switch self {
         case .rootPaused: return .root
-        case .companionInstall, .upgradeInstall: return .phoneInstall
-        case .manual, .scan, .compare, .expired, .companionPair, .companionCompare, .companionAwaiting,
-             .upgradePracticing, .upgradeRetry, .upgradeReady:
-            return .phonePairing
+        case .manual, .scan, .compare, .expired: return .phonePairing
         case .mixed: return .phoneAlerts(.claude)
-        case .companionAlertSettings: return .phoneAlertSettings
         case .subscription: return .phoneSubscription
         default: return .phone
         }
@@ -1201,36 +1167,16 @@ enum PhoneSettingsDemoState: String, CaseIterable {
     private var setupFixture: PhonePairing.State? {
         switch self {
         case .manual: return .manual(.init(server: "https://relay.example", topic: "bellhop-example-private-topic"))
-        case .scan, .companionPair: return .scan(URL(string: "https://pairing.example/bellhop/#example-pairing")!)
+        case .scan: return .scan(URL(string: "https://pairing.example/bellhop/#example-pairing")!)
         case .compare: return .compare(code: "241803")
         case .expired: return .failed(.expired)
-        case .companionCompare, .companionAwaiting: return .compare(code: "241803")
         default: return nil
-        }
-    }
-
-    private var companionStatus: CompanionStatus? {
-        switch self {
-        case .companionSubscribe: .waitingForSubscription
-        case .companionPractice: .practiceFailed
-        case .companionReady, .companionAlertSettings, .upgradeReady: .ready
-        case .companionExpired: .subscriptionExpired
-        default: nil
-        }
-    }
-
-    private var upgradeStatus: CompanionStatus? {
-        switch self {
-        case .upgradeResume, .upgradeRetry: .practiceFailed
-        case .upgradePracticing: .practicing
-        default: nil
         }
     }
 
     private var configFixture: Data? {
         switch self {
-        case .setup, .manual, .scan, .compare, .expired, .companionInstall, .companionPair, .companionCompare, .companionAwaiting:
-            return nil
+        case .setup, .manual, .scan, .compare, .expired: return nil
         default:
             var config = RelayConfig(secret: Data(repeating: 0, count: 32))
             config.server = "https://relay.example"

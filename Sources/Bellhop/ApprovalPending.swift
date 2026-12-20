@@ -126,7 +126,7 @@ struct ApprovalPending {
         return .struckOut(rid: rid)
     }
 
-    mutating func firstAcknowledgement(_ rid: String) -> Bool {
+    private mutating func firstAcknowledgement(_ rid: String) -> Bool {
         guard books[rid]?.acknowledged == false else { return false }
         books[rid]?.acknowledged = true
         return true

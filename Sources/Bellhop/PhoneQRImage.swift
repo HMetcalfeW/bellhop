@@ -17,12 +17,7 @@ enum PhoneQRImage {
         return context.createCGImage(output, from: extent) ?? softwareContext.createCGImage(output, from: extent)
     }
 
-    static func companionInstall(for url: URL, maxModules: Int) -> CGImage? {
-        guard url.absoluteString == "https://hmetcalfew.github.io/bellhop/remote/app/" else { return nil }
-        return render(installCode, maxModules: maxModules)
-    }
-
-    /// Only the explicitly selected snapshot route can use the inert demo URLs.
+    /// Only the explicitly selected snapshot route can use the three inert demo URLs.
     static func snapshot(for url: URL, maxModules: Int) -> CGImage? {
         let rows: [UInt64]
         switch url.absoluteString {
@@ -31,10 +26,6 @@ enum PhoneQRImage {
         case "ntfy://relay.example/bhwdwytwbi53m2auvfisyf2otgcl72ylx2": rows = pairedExample
         default: return nil
         }
-        return render(rows, maxModules: maxModules)
-    }
-
-    private static func render(_ rows: [UInt64], maxModules: Int) -> CGImage? {
         // Match the generator's one-module border before the view adds the rest of the quiet zone.
         let side = rows.count + 2
         guard side <= maxModules else { return nil }
@@ -51,16 +42,6 @@ enum PhoneQRImage {
     }
 
     // Version 4/M module rows from qrcode-terminal, without the view's white quiet zone.
-    private static let installCode: [UInt64] = [
-        0x1fd840c7f, 0x10571a041, 0x175e0eb5d, 0x17402295d, 0x17536dc5d,
-        0x104f89641, 0x1fd55557f, 0x0008c7600, 0x13fe7a397, 0x0a257661c,
-        0x19ea7cbdf, 0x17306b6a4, 0x08e0df360, 0x043d1afa0, 0x17e554864,
-        0x029b2649d, 0x0acc036f8, 0x1c92a3455, 0x12c3a3e2d, 0x0232cc05f,
-        0x105541509, 0x1db815638, 0x147f78713, 0x158a98624, 0x1d68733f3,
-        0x001fb5916, 0x1fdf37354, 0x10596231f, 0x17514dbf3, 0x1751c95af,
-        0x174d558bf, 0x1044f4637, 0x1fd7dd370,
-    ]
-
     private static let browserExample: [UInt64] = [
         0x1fd57c27f, 0x104a0b841, 0x174cb0e5d, 0x175b4d15d, 0x17504fa5d,
         0x105512c41, 0x1fd55557f, 0x001478e00, 0x117b0aff9, 0x0fbdb4a8e,

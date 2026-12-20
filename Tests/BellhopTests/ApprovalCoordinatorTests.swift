@@ -141,22 +141,6 @@ private final class ChangingResolver: @unchecked Sendable {
         #expect(opened.detail.place == "screened-folder")
     }
 
-    @Test func thePhoneGetsTheScreenedTitleWhenTheSessionTitleChangesDuringTheCheck() async throws {
-        let gate = CheckGate()
-        defer { gate.open() }
-        let rig = try ApprovalRig(check: gate.check)
-        rig.log.titles["session-1"] = "Sample project"
-        let probe = rig.send(rig.editLine())
-        await gate.waitUntilEntered()
-        rig.log.titles["session-1"] = "A new title"
-        gate.open()
-        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
-        rig.transport.emitOpen()
-        try #require(await approvalEventually { rig.details().count == 1 })
-        #expect(rig.details().first?.detail.title == "Sample project")
-        #expect(probe.finishes.isEmpty)
-    }
-
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
         defer { gate.open() }
