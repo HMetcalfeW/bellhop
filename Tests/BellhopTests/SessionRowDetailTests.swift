@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -28,6 +29,51 @@ import Testing
         #expect(RowText.sessionMark(expired.state) == .idle)
         #expect(RowText.sessionActivity(session, readout: expired, detail: .standard)?.text == "No recent activity")
         #expect(RowText.headerRight([session], now: at(305)) == nil)
+    }
+
+    @MainActor @Test(arguments: AppearancePreferences.Detail.allCases)
+    func optedInClaudeCostRendersInTheLiveRowAndDisappearsOnRevocation(detail: AppearancePreferences.Detail) throws {
+        _ = TestEnv.support
+        let support = soundTempDir("live-row-cost")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let now = at(9)
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .installed, clock: { now })
+        var session = AgentSession(id: "12345678-1234-1234-1234-123456789abc", at: at(1))
+        session.apply("SessionStart", ["session_title": "Review fixtures"], at: at(2))
+        session.apply("UserPromptSubmit", ["prompt": "Review fixtures"], at: at(3))
+        let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
+        if detail == .brief {
+            #expect(RowText.sessionActivity(session, readout: readout, detail: detail) == nil)
+        }
+        let layout = SessionRowLayout(session, detail: detail)
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.taskUsage = usage
+        func render() throws -> Shot {
+            let row = SessionListRow(session: session, readout: readout, labels: RowLabels([session]),
+                                     ui: ui, layout: layout)
+            let renderer = ImageRenderer(content: row.frame(width: Metrics.expandedWidth)
+                .background(Color.black).environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark))
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        let reading: [String: Any] = ["kind": "usage", "agent": "claude", "session_id": session.id,
+                                      "total_cost_usd": 0.84, "ts": now.timeIntervalSince1970]
+        usage.receive(reading)
+        let disabled = try render()
+        try #require(usage.setShowClaudeCost(true))
+        usage.receive(reading)
+        let enabled = try render()
+
+        #expect(CGFloat(disabled.height) == layout.height && enabled.height == disabled.height)
+        let activityEnd = CGRect(x: 300, y: 0, width: 125, height: layout.height)
+        let status = CGRect(x: 430, y: 0, width: Metrics.expandedWidth - 430, height: layout.height)
+        #expect(!enabled.matches(activityEnd, disabled, activityEnd))
+        #expect(enabled.matches(status, disabled, status))
+
+        try #require(usage.setShowClaudeCost(false))
+        let revoked = try render()
+        #expect(revoked.isEqual(to: disabled))
     }
 
     @Test func aDisambiguatedTitleReplacesItsSeparateFolderTag() throws {

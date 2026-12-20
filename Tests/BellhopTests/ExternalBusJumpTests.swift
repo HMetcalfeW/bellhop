@@ -1023,6 +1023,31 @@ private final class ExternalControllerRig {
         #expect(controller.keyRows().filter(\.isExternalNoticeTarget).count == 3)
     }
 
+    @Test func deletingTheLastCollapsedSignalHighlightsTheRevealedSignal() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        rig.addDirectClaudeSession("live")
+        let notices = (1...4).map { i in
+            makeExternalNotice(id: "notice-\(i)", eventID: "event-\(i)", worktree: "", reconcile: true)
+        }
+        #expect(rig.putSnapshot(notices) == .snapshotOK(accepted: 4))
+        let third = rig.renderedTarget(.open(source: "doorman", id: "notice-3"))
+        let fourth = rig.renderedTarget(.open(source: "doorman", id: "notice-4"))
+        #expect(controller.keyRows().contains(.jump("live")))
+        #expect(controller.keyRows().filter(\.isSignalTarget).suffix(2) == [third, .signalsDisclosure])
+        #expect(!controller.keyRows().contains(fourth))
+
+        controller.ui.hovered = third
+        controller.handle(.remove)
+        #expect(controller.ui.hovered == fourth)
+        #expect(controller.ui.scrollRequest?.target == fourth)
+        #expect(!controller.keyRows().contains(.signalsDisclosure))
+
+        controller.handle(.remove)
+        #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == ["notice-1", "notice-2"])
+        #expect(rig.store.sessions["live"] != nil)
+    }
+
     @Test func returnBriefUsesTheSameDoormanTargetOnceAndDismissingItLeavesTheSignalPinned() {
         let rig = ExternalControllerRig()
         let controller = rig.controller

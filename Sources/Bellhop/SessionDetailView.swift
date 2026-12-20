@@ -123,9 +123,7 @@ struct SessionListRow: View {
                 .accessibilityLabel(readout.agent ?? session.harnessLabel)
             VStack(alignment: .leading, spacing: 0) {
                 headline
-                if let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
-                    ActivityLine(activity: activity).frame(height: layout.lineHeight)
-                }
+                activityLine
                 if layout.hasRoomForSupplement {
                     if session.phase == .attention, let attention = session.attention, attention.hasAction {
                         ActionLine(attention: attention,
@@ -148,6 +146,30 @@ struct SessionListRow: View {
         .islandTarget(.jump(session.id))
         .accessibilityHint(shortcut.map { "Press \($0) to jump to this session" } ?? "Open session")
         .id(IslandTarget.jump(session.id))
+    }
+
+    @ViewBuilder
+    private var activityLine: some View {
+        let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail)
+        let estimate = previewPreferences == nil ? ui.taskUsage?.estimatedCostLabel(for: session) : nil
+        if activity != nil || estimate != nil {
+            HStack(spacing: 8) {
+                if let activity {
+                    ActivityLine(activity: activity)
+                } else {
+                    Spacer(minLength: 0)
+                }
+                if let estimate {
+                    Text(estimate)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(Theme.text2)
+                        .fixedSize()
+                        .accessibilityLabel("Estimated Claude session cost \(estimate.dropFirst(5)) in USD")
+                        .help("Estimated Claude session cost in USD. Your bill may differ.")
+                }
+            }
+            .frame(height: layout.lineHeight)
+        }
     }
 
     private var headline: some View {

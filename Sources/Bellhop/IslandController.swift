@@ -2031,9 +2031,10 @@ final class IslandController: NSObject {
 
     /// Dismisses one external signal silently, recording `(id, event_id)` in `externalStore` so
     /// subsequent snapshots do not resurrect it while unexpired.
-    func dismissExternalNotice(source: String, id: String, receivedOrder: UInt64? = nil) {
-        guard !externalActionsBlocked() else { return }
-        guard externalStore.dismiss(source: source, id: id, receivedOrder: receivedOrder) else { return }
+    @discardableResult
+    func dismissExternalNotice(source: String, id: String, receivedOrder: UInt64? = nil) -> Bool {
+        guard !externalActionsBlocked() else { return false }
+        guard externalStore.dismiss(source: source, id: id, receivedOrder: receivedOrder) else { return false }
         let key = ExternalNoticeKey(source: source, id: id)
         if ui.hovered?.externalNoticeKey == key {
             ui.keyHighlighted = false
@@ -2042,6 +2043,7 @@ final class IslandController: NSObject {
         ui.expandedExternalDetails.remove(key)
         externalPeekArrivalTimes.removeValue(forKey: key)
         reconcileExternalPeek(after: key)
+        return true
     }
 
     /// Approval-isolated navigation for an external signal row.
@@ -3454,7 +3456,7 @@ final class IslandController: NSObject {
                }) {
                 return
             }
-            dismissExternalNotice(source: extKey.source, id: extKey.id, receivedOrder: order)
+            guard dismissExternalNotice(source: extKey.source, id: extKey.id, receivedOrder: order) else { return }
             restoreHighlightAfterRemoval(at: index, in: rows)
             return
         }
@@ -3470,7 +3472,16 @@ final class IslandController: NSObject {
     }
 
     private func restoreHighlightAfterRemoval(at index: Int, in rows: [IslandTarget], removingRecovery: Bool = false) {
-        let remaining = Set(keyRows(includeSessionDetails: true).filter { target in
+        let projected = keyRows(includeSessionDetails: true)
+        let revealedSignal: IslandTarget? = if rows[index].isExternalNoticeTarget,
+                                               projected.indices.contains(index),
+                                               projected[index].isExternalNoticeTarget,
+                                               !rows.contains(projected[index]) {
+            projected[index]
+        } else {
+            nil
+        }
+        let remaining = Set(projected.filter { target in
             switch target {
             case .sessionDetails: return false
             case .retryJump, .resumeClosedSession: return !removingRecovery
@@ -3479,7 +3490,7 @@ final class IslandController: NSObject {
             default: return !target.isApprovalSurface
             }
         })
-        let neighbour = rows.dropFirst(index + 1).first(where: remaining.contains)
+        let neighbour = revealedSignal ?? rows.dropFirst(index + 1).first(where: remaining.contains)
             ?? rows.prefix(index).reversed().first(where: remaining.contains)
         if let neighbour {
             selectWithKeyboard(neighbour)

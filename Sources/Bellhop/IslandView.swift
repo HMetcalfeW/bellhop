@@ -1563,25 +1563,10 @@ struct SessionRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
-                Group {
-                    let activity = ActivityLine(activity: RowText.activity(s),
-                                                accessibilityStatus: inPeek ? PeekPolicy.spokenStatus(for: s, waiting: ui.approval.waiting.contains(s.id)) : nil)
-                    if !inPeek, let estimate = ui.taskUsage?.estimatedCostLabel(for: s) {
-                        HStack(spacing: 8) {
-                            activity
-                            Spacer(minLength: 0)
-                            Text(estimate)
-                                .font(.system(size: 11).monospacedDigit())
-                                .foregroundStyle(Theme.text2)
-                                .fixedSize()
-                                .accessibilityLabel("Estimated Claude session cost \(estimate.dropFirst(5)) in USD")
-                                .help("Estimated Claude session cost in USD. Your bill may differ.")
-                        }
-                    } else {
-                        activity
-                    }
-                }
-                .frame(height: 16).padding(.top, compact ? 1 : 4)
+                ActivityLine(activity: RowText.activity(s),
+                             accessibilityStatus: inPeek ? PeekPolicy.spokenStatus(
+                                for: s, waiting: ui.approval.waiting.contains(s.id)) : nil)
+                    .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
                     ActionLine(attention: a, approvalReference: approvalReference)
                         .frame(height: 16).padding(.top, compact ? 1 : 6)
