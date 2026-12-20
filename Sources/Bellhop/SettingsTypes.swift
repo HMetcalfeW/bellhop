@@ -28,7 +28,6 @@ enum SettingsRoute: Equatable {
     case smartModel
     case smartSent
     case general
-    case usageAndCosts
     case appearance
     case waitingShortcut
     case about
@@ -41,7 +40,7 @@ enum SettingsRoute: Equatable {
         switch self {
         case .root: 1
         case .main, .phone, .hooks, .smart, .general, .appearance, .about: 2
-        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent, .usageAndCosts: 3
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         case .agents(let route):
             switch route {
@@ -128,7 +127,6 @@ enum SettingsAction: Hashable {
     case toggleApproval(AgentID), confirmApprovalOn(AgentID), cancelApprovalOn, repairApproval(AgentID)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
     case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage, toggleRefreshUsageWhileIdle
-    case openUsageAndCosts
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
     // About's Updates group.
@@ -140,7 +138,7 @@ enum SettingsAction: Hashable {
     /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
     /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
     /// configured Phone page, whose controls `PhoneSettingsAction.inList` names. The Sounds sections
-    /// scroll under the two master rows, and General and Usage & Costs scroll as a whole.
+    /// scroll under the two master rows, and General scrolls as a whole.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
@@ -152,7 +150,7 @@ enum SettingsAction: Hashable {
              .editSlot, .playSlot,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
-             .toggleRefreshUsageWhileIdle, .openUsageAndCosts, .openWaitingShortcut:
+             .toggleRefreshUsageWhileIdle, .openWaitingShortcut:
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
@@ -185,7 +183,7 @@ enum SettingsAction: Hashable {
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-             .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
@@ -202,7 +200,7 @@ enum SettingsAction: Hashable {
     /// The row opens a page or a list: Right performs it.
     var hasChevron: Bool {
         switch self {
-        case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openUsageAndCosts, .openWaitingShortcut: true
+        case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
         case .smart(.openModel), .smart(.openSent): true
         case .phone(.setup), .phone(.subscription), .phone(.moments): true
         case .agents(let action): action.hasChevron
@@ -225,7 +223,7 @@ enum SettingsLayout {
 
     static func visibleHeight(for route: SettingsRoute?, preferred: CGFloat, available: CGFloat) -> CGFloat {
         switch route {
-        case .root, .appearance, .general, .usageAndCosts, nil: min(preferred, available)
+        case .root, .appearance, .general, nil: min(preferred, available)
         default: preferred
         }
     }
@@ -255,26 +253,18 @@ enum SettingsLayout {
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
-    static let generalGroupGap: CGFloat = 16
-    static let general = SettingsMetrics.pageInset + 8 * SettingsMetrics.rowHeight + 2 * generalGroupGap
-        + SettingsMetrics.pageFoot
-    static let usageDetailRow: CGFloat = 54
-    private static let usageGroupHeight = generalGroupGap + SettingsMetrics.rowHeight + footerGap + footerLineHeight
-
-    static func usage(providerRows: [UsageRow], showsClaudeCost: Bool = true,
-                      costError: Bool = false) -> CGFloat {
-        let providerHeight = providerRows.reduce(CGFloat(0)) { height, row in
-            height + (row.hasDetail ? usageDetailRow : SettingsMetrics.rowHeight)
-        }
-        let estimate = showsClaudeCost ? usageGroupHeight : 0
-        let error = showsClaudeCost && costError ? footerGap + 2 * footerLineHeight : 0
-        let content = SettingsMetrics.pageInset + providerHeight + usageGroupHeight + estimate + error
-        return min(content + SettingsMetrics.pageFoot, full)
-    }
+    static let general: CGFloat = 320 + 4 * SettingsMetrics.rowHeight + footerGap + footerLineHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.
     static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
+    /// The Antigravity row of the Usage group, when it shows.
+    static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
+    /// A dimmed Usage row, and the one-line note under the group that says why.
+    static let usageNoteRow: CGFloat = SettingsMetrics.rowHeight
+    static let usageNote: CGFloat = footerGap + footerLineHeight
+    /// The Usage footnote runs to a second line once it names Antigravity as well.
+    static let usageFootnoteLine: CGFloat = 16
     /// The configured Phone page's content height with two agent rows in its "Alert me when" group.
     private static let phoneConfiguredTwoAgents: CGFloat = 488
     /// The configured Phone page's content: each agent row beyond the first two adds one row's height.
@@ -297,7 +287,6 @@ enum SettingsLayout {
             min(hooks(question: 0, footerLines: [approvalFooterLines], hookRows: roster.count, approvalRows: roster.count), full)
         case .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
-        case .usageAndCosts: usage(providerRows: SystemRows.usageRows(.healthy))
         case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? min(Self.phoneConfigured(agentRows: phoneAgentRows), full) : compact
