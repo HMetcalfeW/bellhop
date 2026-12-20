@@ -241,6 +241,8 @@ final class SettingsModel {
     let appearance: IslandAppearance
     private var lightDraft: AppearancePreferences.Light?
     private var appearanceReturnFocus = false
+    private var usageReturnFocus = false
+    private(set) var restoresUsageDisclosure = false
     private(set) var customGradientDraft: CustomGradientDraft?
     private(set) var customFieldFocus: CustomGradientStop?
 
@@ -314,19 +316,6 @@ final class SettingsModel {
         phone.onTestFinished = { [weak self] in self?.phoneTestFinished() }
     }
 
-    /// What the Usage group adds to General: Antigravity's row when it shows, the room for what sits under
-    /// the group (a two-line footnote, one error line, or two error lines when both agents were refused),
-    /// and a row and a note line for each dimmed agent.
-    private var usageGroupExtraHeight: CGFloat {
-        let rows = SystemRows.usageRows(systemState)
-        let dimmed = CGFloat(rows.filter { $0.unavailable != nil }.count)
-        let notes = dimmed * (SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
-        guard rows.contains(where: { $0.agent == .agy && $0.unavailable == nil }) else { return notes }
-        let errors = [system.claudeUsageError, system.shownAgyUsageError].compactMap { $0 }.count
-        let under: CGFloat = errors == 0 ? SettingsLayout.usageFootnoteLine : errors == 2 ? SettingsLayout.loginError : 0
-        return SettingsLayout.agyUsageRow + under + notes
-    }
-
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
     var pageHeight: CGFloat {
@@ -341,7 +330,13 @@ final class SettingsModel {
         }
         if route == .general {
             let login = system.loginError == nil ? 0 : SettingsLayout.loginError
-            return min(SettingsLayout.general + login + usageGroupExtraHeight, SettingsLayout.full)
+            let shortcut = system.shortcuts.openIslandAvailable ? 0 : SettingsLayout.footerGap + SettingsLayout.footerLineHeight
+            return SettingsLayout.general + login + shortcut
+        }
+        if route == .usageAndCosts {
+            return SettingsLayout.usage(providerRows: SystemRows.usageRows(systemState),
+                                        showsClaudeCost: SystemRows.claudeCostAvailable(systemState),
+                                        costError: system.claudeCostError != nil)
         }
         if route == .about {
             let updates = system.update == nil ? 0 : SettingsLayout.aboutUpdates
@@ -391,7 +386,7 @@ final class SettingsModel {
         switch route {
         case .picker(let s), .clip(let s): s
         case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
-             .general, .appearance, .waitingShortcut, .about, .agents, nil: nil
+             .general, .usageAndCosts, .appearance, .waitingShortcut, .about, .agents, nil: nil
         }
     }
 
@@ -496,7 +491,7 @@ final class SettingsModel {
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-             .openWaitingShortcut, .setWaitingShortcut,
+             .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .openFeedback, .quit,
              .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
             let before = pageHeight
@@ -536,6 +531,12 @@ final class SettingsModel {
                 let step = backAction
                 if step == .back { go(.main) } else { perform(step) }
             case .waitingShortcut: go(.general)
+            case .usageAndCosts:
+                let restoreKeyboardFocus = usageReturnFocus || keyFocus != nil
+                go(.general)
+                reveal = .openUsageAndCosts
+                if restoreKeyboardFocus { keyFocus = .openUsageAndCosts }
+                usageReturnFocus = false
             case .appearance:
                 go(.root)
                 let row = SettingsAction.openPage(.appearance)
@@ -769,6 +770,7 @@ final class SettingsModel {
         dismissClipDeletion()
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
+        restoresUsageDisclosure = false
         isShown = false
     }
 
@@ -904,6 +906,7 @@ final class SettingsModel {
         if wasPrivate && !isPrivate { MainActor.assumeIsolated { phone.clearPairing() } }
         if r == .root || r == nil { phone.clearPageFeedback() }
         direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
+        restoresUsageDisclosure = route == .usageAndCosts && r == .general
         route = r
         if r == .smart { smart.pageOpened() }
         if r == .smartModel { smart.controls.loadModels() }
@@ -1078,29 +1081,31 @@ extension SettingsModel {
             guard route == .general else { return }
             system.showExternalSignals.toggle()
             effect(.setShowExternalSignals(system.showExternalSignals))
+        case .openUsageAndCosts:
+            guard route == .general else { return }
+            usageReturnFocus = keyFocus == a
+            go(.usageAndCosts)
         case .toggleClaudeUsage:
             // The switch shows what is installed, so it moves when the answer arrives, not on the click.
-            guard route == .general, !system.claudeUsageBusy, let status = system.claudeUsage else { return }
+            guard route == .usageAndCosts, keyRows.contains(a), let status = system.claudeUsage else { return }
             system.claudeUsageBusy = true
             system.claudeUsageError = nil
             effect(.setClaudeUsage(status != .installed))
         case .toggleClaudeCost:
-            guard route == .general,
-                  SystemRows.usageControls(systemState).contains(where: { $0.action == .toggleClaudeCost && $0.enabled })
-            else { return }
+            guard route == .usageAndCosts, keyRows.contains(a) else { return }
             system.showClaudeCost.toggle()
             effect(.setShowClaudeCost(system.showClaudeCost))
         case .toggleAgyUsage:
-            guard route == .general, !system.agyUsageBusy, let status = system.agyUsage else { return }
+            guard route == .usageAndCosts, keyRows.contains(a), let status = system.agyUsage else { return }
             system.agyUsageBusy = true
             system.agyUsageError = nil
             effect(.setAgyUsage(status != .installed))
         case .toggleCodexUsage:
-            guard route == .general else { return }
+            guard route == .usageAndCosts, keyRows.contains(a) else { return }
             system.showCodexUsage.toggle()
             effect(.setShowCodexUsage(system.showCodexUsage))
         case .toggleRefreshUsageWhileIdle:
-            guard route == .general else { return }
+            guard route == .usageAndCosts else { return }
             system.refreshUsageWhileIdle.toggle()
             effect(.setRefreshUsageWhileIdle(system.refreshUsageWhileIdle))
         case .openWaitingShortcut:
@@ -1395,9 +1400,11 @@ extension SettingsModel {
                 .filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
-                + (system.githubCLIFound ? [.togglePullRequests] : []) + [.toggleExternalSignals]
-                + SystemRows.usageControls(systemState).filter(\.enabled).compactMap(\.action)
-                + [.toggleRefreshUsageWhileIdle, .openWaitingShortcut]
+                + (system.githubCLIFound ? [.togglePullRequests] : [])
+                + [.toggleExternalSignals, .openUsageAndCosts, .openWaitingShortcut]
+        case .usageAndCosts:
+            SystemRows.usageRows(systemState).filter(\.enabled).compactMap(\.action)
+                + [.toggleRefreshUsageWhileIdle] + (SystemRows.canSwitchClaudeCost(systemState) ? [.toggleClaudeCost] : [])
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
             updateKeyRows + [.openRepository, .openFeedback] + (system.canQuit ? [.quit] : [])
@@ -1960,7 +1967,7 @@ enum SettingsRows {
         switch route {
         case .picker(let s), .clip(let s): context(s)
         case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
-             .general, .appearance, .waitingShortcut, .about, .agents, nil: ""
+             .general, .usageAndCosts, .appearance, .waitingShortcut, .about, .agents, nil: ""
         }
     }
 
@@ -2549,11 +2556,12 @@ enum SettingsMenuDemoState: String, CaseIterable {
          hooksApprovalClaude = "hooks-approval-claude", hooksApprovalRunning = "hooks-approval-running",
          hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted",
          hooksOverflow = "hooks-overflow", hooksAntigravityApproval = "hooks-antigravity-approval"
-    case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
-         generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
-         generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
-         generalAgyUsageError = "general-usage-agy-error",
-         generalHotKeyInUse = "general-hotkey-in-use", about
+    case general, generalUsageAttention = "general-usage-attention",
+         generalMissingGitHubCLI = "general-without-github-cli"
+    case usageOff = "usage-and-costs-off", usageClaudeError = "usage-and-costs-claude-error",
+         usageChecking = "usage-and-costs-checking", usageThreeProviders = "usage-and-costs-three-providers",
+         usageAgyOff = "usage-and-costs-agy-off", usageAgyError = "usage-and-costs-agy-error"
+    case generalLoginError = "general-login-error", generalHotKeyInUse = "general-hotkey-in-use", about
     case aboutSource = "about-source", aboutUpdateAvailable = "about-update-available",
          aboutUpdateDownloading = "about-update-downloading", aboutUpdateInstalling = "about-update-installing",
          aboutUpdateFailed = "about-update-failed", aboutUpdateHover = "about-update-hover",
@@ -2573,8 +2581,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
              .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
              .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted, .hooksOverflow,
              .hooksAntigravityApproval: .hooks
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
-             .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
+        case .general, .generalUsageAttention, .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .general
+        case .usageOff, .usageClaudeError, .usageChecking, .usageThreeProviders, .usageAgyOff, .usageAgyError: .usageAndCosts
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
         case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateInstalling,
              .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong, .aboutRestore, .aboutRestoreConfirm,
@@ -2598,12 +2606,14 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksApprovalRunning: .approval(on: [.claude], running: [.claude])
         case .hooksApprovalFailed: .approval(failed: [.claude])
         case .hooksApprovalUntrusted: .approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])
-        case .general:
-            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
-        case .generalUsageOff:
+        case .general: Self.usageThreeProviders.system
+        case .generalMissingGitHubCLI:
+            { var s = SystemSettingsState.healthy; s.githubCLIFound = false; return s }()
+        case .generalUsageAttention: Self.usageClaudeError.system
+        case .usageOff:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .absent
               s.showCodexUsage = false; return s }()
-        case .generalUsageChecking:
+        case .usageChecking:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
         case .generalHotKeyInUse:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed
@@ -2613,17 +2623,17 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .generalLoginError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = false
               s.loginError = "Couldn’t add Bellhop to Login Items"; return s }()
-        case .generalAgyUsage:
+        case .usageThreeProviders:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .installed; s.showClaudeCost = true; s.showExternalSignals = true; return s }()
-        case .generalAgyUsageOff:
+        case .usageAgyOff:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .absent; return s }()
-        case .generalAgyUsageError:
+        case .usageAgyError:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .custom
               s.agyUsageError = SystemRows.agyUsageError(status: .custom, installing: true); return s }()
-        case .generalUsageError:
+        case .usageClaudeError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
         case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .aboutSource: .healthy
@@ -2653,8 +2663,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
-             .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .toggleHoverOpen
+        case .general, .generalUsageAttention: .openUsageAndCosts
+        case .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .toggleHoverOpen
         case .about: .openRepository
         case .aboutUpdateHover: .update(.install(Snapshot.updateOffer))
         default: nil
