@@ -27,6 +27,7 @@ struct SystemSettingsState: Equatable {
     /// The agents with a command running, and which. Normally at most one.
     var running: [AgentID: HookCommand] = [:]
     var soundsOn = true
+    var soundsAtZero = false
     var openAtLogin = false
     /// Why the last Open at Login change did not take, shown under the first group on General.
     var loginError: String?
@@ -224,9 +225,10 @@ enum SystemRows {
                          smart: SmartLine = SmartLine("Off"),
                          palette: AppearancePreferences.Palette = .classic) -> [RootRow] {
         let hooks = hooksSummary(state)
+        let sounds = state.soundsOn ? (state.soundsAtZero ? "Muted" : "On") : "Off"
         return [
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
-                    value: state.soundsOn ? "On" : "Off", dot: nil),
+                    value: sounds, dot: nil),
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
             RootRow(kind: .hooks, title: agentConnectionsTitle, symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),

@@ -293,6 +293,12 @@ struct AgentSession: Identifiable, Equatable {
         return sameAgent && request.inputDigest == digest && request.name.utf8.elementsEqual(tool.utf8)
     }
 
+    /// Other attention can be live underneath the permission preview.
+    var hasOnlyPermissionAttention: Bool {
+        pendingAttention.count == 1 && pendingAttention.first?.attention.kind == .permission
+            && codexSubagentRequests.isEmpty
+    }
+
     /// A newer permission may be on top of a question that still needs an answer. Codex workers' questions
     /// count too; a worker request already held as a pending one is counted once.
     var openQuestions: OpenQuestions? {
@@ -1778,7 +1784,7 @@ enum SessionLabels {
         var parts: [String] { [folder, branch, pullRequest, agent].compactMap { $0 } }
     }
 
-    private static let placeholder = "New session"
+    static let placeholder = "New session"
 
     /// id -> title. Untitled rows have no entry (the view shows "New session"), unless they
     /// collide, in which case they are told apart like titled ones.

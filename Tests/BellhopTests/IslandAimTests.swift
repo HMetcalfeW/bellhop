@@ -46,19 +46,36 @@ import Testing
         #expect(ids(Metrics.groups(after, frozen: frozen)) == ["a", "b", "c"])
     }
 
-    @Test func theFrozenYourTurnHeadingCountsOnlyCurrentReadyAndFinishedRows() throws {
-        let before = rows([("done", .yourTurn), ("ready", .idle)])
+    @Test func theFrozenYourTurnSectionKeepsItsRowsAndCountsTheirLiveStates() throws {
+        let before = rows([("done", .yourTurn), ("ready", .idle), ("waiting", .idle),
+                           ("worker", .idle), ("stale", .idle), ("unknown", .idle)])
         let frozen = FrozenOrder(Metrics.groups(before))
-        let after = rows([("ready", .idle), ("done", .working)])
+        var ready = session("ready")
+        ready.apply("SessionStart", [:], at: at(5))
+        var stale = session("stale")
+        stale.phase = .working
+        stale.updatedAt = at(-400)
+        let after = rows([("unknown", .idle), ("worker", .working), ("waiting", .attention), ("done", .yourTurn)])
+            + [stale, ready]
+
+        func counts(_ group: SessionGroup) -> [RowText.SectionCount] {
+            let readouts = SessionReadout.make(group.sessions, now: at(12), home: "/")
+            return RowText.sectionCounts(group, readouts: Dictionary(uniqueKeysWithValues: readouts.map { ($0.id, $0) }))
+        }
+
         let held = try #require(Metrics.groups(after, frozen: frozen).first)
         #expect(held.title == "Your turn")
-        #expect(held.sessions.map(\.id) == ["done", "ready"])
-        #expect(RowText.sectionCounts(held) == [.init(title: "Ready", count: 1)])
+        #expect(held.sessions.map(\.id) == before.map(\.id))
+        #expect(counts(held) == [
+            .init(title: "Your turn", count: 1), .init(title: "Needs you", count: 1),
+            .init(title: "Ready", count: 1), .init(title: "Working", count: 1),
+            .init(title: "Stale", count: 1), .init(title: "Unknown", count: 1),
+        ])
 
-        let working = rows([("ready", .working), ("done", .working)])
+        let working = rows(after.map { ($0.id, .working) })
         let stillHeld = try #require(Metrics.groups(working, frozen: frozen).first)
-        #expect(stillHeld.sessions.map(\.id) == ["done", "ready"])
-        #expect(RowText.sectionCounts(stillHeld) == [.init(title: "Your turn", count: nil)])
+        #expect(stillHeld.sessions.map(\.id) == before.map(\.id))
+        #expect(counts(stillHeld) == [.init(title: "Working", count: before.count)])
     }
 
     @MainActor @Test func jumpHintsMatchFrozenTargetsThroughTheNinthLiveRow() {

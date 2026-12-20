@@ -83,20 +83,28 @@ enum SmartAction: Hashable {
 enum AppearanceAction: Hashable {
     case palette(AppearancePreferences.Palette)
     case finish(AppearancePreferences.Finish)
+    case customColor(CustomGradientStop)
+    case resetCustomColors, applyCustom, cancelCustom
+    case detail(AppearancePreferences.Detail)
     case dim, brighten, reset
 
     var scrollAnchor: AppearanceScrollAnchor {
         switch self {
         case .palette: .palette
+        case .customColor(let stop): .customColor(stop)
+        case .resetCustomColors, .applyCustom, .cancelCustom: .customActions
         case .finish: .finish
         case .dim, .brighten: .light
+        case .detail: .detail
         case .reset: .reset
         }
     }
 }
 
 enum AppearanceScrollAnchor: Hashable {
-    case palette, finish, light, reset
+    case palette, finish, light, detail, reset
+    case customColor(CustomGradientStop)
+    case customActions
 }
 
 enum SettingsAction: Hashable {
@@ -206,7 +214,10 @@ enum SettingsLayout {
     static let root = SettingsMetrics.pageInset + CGFloat(RootRowKind.allCases.count) * SettingsMetrics.playRowHeight
         + 2 * rootGroupGap + SettingsMetrics.pageFoot
     static let rootGroupGap: CGFloat = 16
-    static let appearance: CGFloat = 440
+    static let appearance: CGFloat = full
+    static let customGradientFields: CGFloat = 58
+    static let customGradientActions: CGFloat = 40
+    static let customGradientEditor = customGradientFields + customGradientActions + SettingsMetrics.sectionHeaderHeight + 8
 
     static func visibleHeight(for route: SettingsRoute?, preferred: CGFloat, available: CGFloat) -> CGFloat {
         switch route {

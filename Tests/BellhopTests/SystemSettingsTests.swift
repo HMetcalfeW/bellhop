@@ -686,12 +686,16 @@ private let updateFailed = HookState.updateFailed
         #expect(warned.value == "Prompts off in Codex" && warned.dot == .amber)
     }
 
-    @Test func soundsShowsOnOrOff() {
+    @Test func soundsShowsOnMutedOrOff() {
         var s = SystemSettingsState.healthy
         s.soundsOn = true
         #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "On")
         s.soundsOn = false
         #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Off")
+        s.soundsAtZero = true
+        #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Off")
+        s.soundsOn = true
+        #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Muted")
     }
 
     @Test func hooksCarriesTheSummaryAndItsDot() throws {

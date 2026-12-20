@@ -1841,6 +1841,7 @@ private final class Rig {
     @Test func aDragHoldsFromBeganToEnded() {
         let rig = Rig()
         rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
         rig.effects.list.removeAll()
         rig.model.dragVolume(.began, 0.4)
         #expect(rig.model.holdsOpen && rig.model.dragging)
@@ -1900,7 +1901,6 @@ private final class Rig {
         let rig = Rig()
         rig.openPicker()
         rig.model.setTextFocused(true)
-        rig.model.dragVolume(.began, 0.5)
         rig.player.calls.removeAll()
         rig.model.islandClosed()
         #expect(rig.player.calls == [.stop])
@@ -1933,6 +1933,7 @@ private final class Rig {
     @Test func dragShowsTheVolumeButSavesOnRelease() throws {
         let rig = Rig()
         rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
         rig.model.dragVolume(.began, 0.2)
         rig.model.dragVolume(.changed, 0.8)
         #expect(rig.model.displayVolume == 0.8)
@@ -1947,6 +1948,9 @@ private final class Rig {
     @Test(arguments: [(-1.0, 0.0), (0.456, 0.46), (2.0, 1.0)])
     func theVolumeIsClampedAndRounded(f: Double, expected: Double) {
         let rig = Rig()
+        rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
+        rig.model.dragVolume(.began, f)
         rig.model.dragVolume(.ended, f)
         #expect(abs(rig.store.settings.volume - expected) < 1e-9)
     }
@@ -1954,8 +1958,91 @@ private final class Rig {
     @Test func releasePlaysTheDefaultWhenClaudesChoiceIsGone() {
         let rig = Rig()
         rig.store.update { $0.set(.builtin("system/Gone"), bucket: "claude", moment: .attention) }
+        rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
+        rig.model.dragVolume(.began, 0.5)
         rig.model.dragVolume(.ended, 0.5)
         #expect(rig.player.previews == [.choice(.builtin("system/Glass"), .attention)])
+    }
+
+    @Test func aVolumeDragCannotWriteAfterLeavingSoundsOrClosingSettings() {
+        let rig = Rig()
+        let model = rig.model
+        model.perform(.open)
+        model.perform(.openPage(.sounds))
+        model.dragVolume(.began, 0)
+        #expect(model.displayVolumePercent == 0 && model.holdsOpen)
+        model.perform(.back)
+        model.perform(.openPage(.appearance))
+        model.dragVolume(.changed, 0)
+        model.dragVolume(.ended, 0)
+        model.dragVolume(.began, 0)
+        #expect(!model.holdsOpen && model.displayVolumePercent == 35)
+
+        model.perform(.back)
+        model.perform(.openPage(.sounds))
+        model.dragVolume(.ended, 0)
+        model.dragVolume(.began, 0)
+        model.islandClosed()
+        model.dragVolume(.ended, 0)
+        model.perform(.open)
+        model.dragVolume(.ended, 0)
+        #expect(!model.holdsOpen && model.displayVolumePercent == 35)
+        #expect(rig.store.settings.volume == 0.35)
+        #expect(rig.player.previews.isEmpty)
+    }
+
+    @Test(arguments: [0.0, 0.67])
+    func paletteAndLightKeepTheSavedVolumeForEveryAgent(volume: Double) throws {
+        let rig = Rig()
+        rig.store.update { $0.volume = volume }
+        let file = rig.dir.appendingPathComponent("sound-settings.json")
+        let saved = try Data(contentsOf: file)
+        let store = SoundSettingsStore(file: file, legacySound: { nil })
+        let output = RecordingOutput()
+        let clock = Clock()
+        let tones = rig.model.tones
+        let player = SoundPlayer(store: store, library: tones, output: output, now: { clock.t })
+        let model = SettingsModel(store: store, tones: tones, player: player, search: rig.fetch.search,
+                                  libraries: [], previewsDir: rig.previews, appearance: IslandAppearance(.classic),
+                                  effect: { _ in })
+        model.perform(.open)
+        model.perform(.openPage(.appearance))
+        model.perform(.appearance(.palette(.ember)))
+        model.dragAppearanceLight(.began, 0)
+        model.dragAppearanceLight(.ended, 0)
+        #expect(model.appearance.preferences.palette == .ember)
+        #expect(model.appearance.preferences.light.rawValue == 10)
+        #expect(store.settings.enabled && store.settings.volume == volume)
+        #expect(try Data(contentsOf: file) == saved)
+        #expect(output.plays.isEmpty)
+
+        let buckets = SoundAgent.buckets()
+        for agent in buckets {
+            player.play(agent: agent, moment: .attention)
+            clock.t += 20
+        }
+        #expect(output.plays.map(\.volume) == Array(repeating: Float(volume), count: buckets.count))
+
+        model.perform(.back)
+        let summary = SystemRows.rootRows(model.systemState).first { $0.kind == .sounds }
+        #expect(summary?.value == (volume == 0 ? "Muted" : "On"))
+        model.perform(.openPage(.sounds))
+        #expect(model.displayVolumePercent == (volume == 0 ? 0 : 67))
+        output.events.removeAll()
+        model.dragVolume(.began, 0.83)
+        #expect(model.displayVolumePercent == 83)
+        #expect(output.plays.isEmpty)
+        model.dragVolume(.ended, 0.83)
+        #expect(output.plays.map(\.volume) == [0.83])
+        #expect(SoundSettingsStore(file: file, legacySound: { nil }).settings.volume == 0.83)
+    }
+
+    @Test func aTinyNonzeroStoredVolumeHasANonzeroReadout() {
+        let rig = Rig()
+        rig.store.update { $0.volume = 0.001 }
+        #expect(rig.model.displayVolumePercent == 1)
+        #expect(!rig.model.systemState.soundsAtZero)
     }
 }
 
@@ -2172,7 +2259,7 @@ private final class Rig {
 
     @Test func everyDemoStateBuildsItsModel() {
         let states = SettingsDemoState.allCases
-        #expect(states.count == 27)
+        #expect(states.count == 28)
         #expect(Set(states.map(\.fileName)).count == states.count)
         for state in states {
             let m = SettingsModel.demo(state)
@@ -2189,6 +2276,8 @@ private final class Rig {
         #expect(failed.status.isError && !failed.status.text.isEmpty)
         #expect(failed.tab == .search)
         #expect(SettingsModel.demo(.mainOff).row(for: SoundSlot(bucket: "other", moment: .attention)).missing)
+        let zero = SettingsModel.demo(.mainZero)
+        #expect(zero.settings.enabled && zero.displayVolumePercent == 0)
     }
 
     @Test(arguments: [SettingsDemoState.filesDeleteConfirm, .filesDeleteFailure])
