@@ -77,6 +77,8 @@ final class IslandUI {
     }
     var permissionNotification: LocalRequest?
     var permissionReview: LocalRequest?
+    /// The list enters at full size when it takes over a visible permission card.
+    var returningFromPermissionReview = false
     /// External signals whose inline detail is currently expanded.
     var expandedExternalDetails: Set<ExternalNoticeKey> = []
     var signalsExpanded = false
@@ -698,7 +700,7 @@ struct IslandView: View {
                 .transition(.opacity.animation(Motion.contentIn))
         case .peek:
             if let s = sessions.first(where: { $0.id == ui.peekID }) {
-                PeekView(session: s, sessions: sessions, ui: ui)
+                PeekView(session: s, sessions: sessions, ui: ui, referenceDate: referenceDate)
                     .transition(.reveal)
             } else if case .external = ui.peekSubject {
                 Color.clear
@@ -707,7 +709,8 @@ struct IslandView: View {
             }
         case .expanded where ui.permissionReview != nil:
             if let request = ui.permissionReview {
-                ApprovalNotificationReview(request: request, display: ui.approval, sessions: sessions, ui: ui)
+                ApprovalNotificationReview(request: request, display: ui.approval, sessions: sessions, ui: ui,
+                                           referenceDate: referenceDate)
                     .transition(.identity)
             }
         case .expanded:
@@ -745,7 +748,7 @@ struct IslandView: View {
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
                              signals: signals)
-                    .transition(ui.approval.notificationReviewed && !ui.finderOpen ? .identity : .reveal)
+                    .transition(ui.returningFromPermissionReview ? .identity : .reveal)
             }
         }
     }
@@ -1002,6 +1005,7 @@ struct PeekView: View {
     let session: AgentSession
     let sessions: [AgentSession]
     let ui: IslandUI
+    var referenceDate: Date?
 
     var body: some View {
         let s = session
@@ -1023,7 +1027,7 @@ struct PeekView: View {
                     if s.possiblyStaleApproval && !ui.approval.waiting.contains(s.id) {
                         PossiblyStaleLabel().accessibilityHidden(true)
                     } else {
-                        Elapsed(since: s.phaseSince)
+                        Elapsed(since: s.phaseSince, referenceDate: referenceDate)
                     }
                 }
                 .frame(width: side, alignment: .trailing)

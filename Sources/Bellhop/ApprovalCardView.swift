@@ -19,8 +19,6 @@ struct ApprovalDisplay: Equatable {
     var userOpened = false
     /// The open card has been on screen, unmoved, for the arming second: its buttons are targets.
     var armed = false
-    /// The open card came from a permission notification and uses its stable presentation.
-    var notificationReviewed = false
     /// Sessions with a request waiting, for the peek's hint.
     var waiting: Set<String> = []
     /// When each waiting request first showed, for the time on the card.
@@ -207,6 +205,7 @@ struct ApprovalNotificationReview: View {
     let display: ApprovalDisplay
     let sessions: [AgentSession]
     let ui: IslandUI
+    var referenceDate: Date?
 
     static let showSessions = IslandTarget.approval(.showSessions)
 
@@ -224,7 +223,7 @@ struct ApprovalNotificationReview: View {
             header
             if display.userOpened, display.open == request {
                 ApprovalCardView(request: request, display: display, session: sessions.first { $0.id == request.sessionID },
-                                 labels: RowLabels(sessions), ui: ui)
+                                 labels: RowLabels(sessions), ui: ui, referenceDate: referenceDate)
                     .id(request.id)
                     .padding(.horizontal, 10)
                     .padding(.top, ApprovalLayout.blockTop)
@@ -345,6 +344,7 @@ struct ApprovalCardView: View {
     let session: AgentSession?
     let labels: RowLabels
     let ui: IslandUI
+    var referenceDate: Date?
     var hasSessionControls = false
     var jumpHint: Int?
 
@@ -509,7 +509,7 @@ struct ApprovalCardView: View {
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(Theme.text3)
                 }
-                if let since = ui.approval.since[request.id] { Elapsed(since: since) }
+                if let since = display.since[request.id] { Elapsed(since: since, referenceDate: referenceDate) }
             }
             .fixedSize()
         }

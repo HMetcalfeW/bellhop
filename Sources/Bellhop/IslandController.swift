@@ -1407,7 +1407,10 @@ final class IslandController: NSObject {
             ui.peekSince = nil
             ui.permissionNotification = nil
         }
-        if mode != .expanded { ui.permissionReview = nil }
+        if mode != .expanded {
+            ui.permissionReview = nil
+            ui.returningFromPermissionReview = false
+        }
         if mode != .collapsed {
             openWork?.cancel()
             openWork = nil
@@ -3240,6 +3243,7 @@ final class IslandController: NSObject {
         let finderSelection = finderOpen ? currentFinderSelection() : nil
         let context = opener?.sessionID.flatMap(store.sessionContext(for:))
         guard ui.navigation.push(destination, from: opener, mode: ui.mode, sessionContext: context) else { return false }
+        ui.returningFromPermissionReview = false
         if finderOpen { ui.finderLastResult = finderSelection }
         clearDestinationFocus()
         return true
@@ -3918,7 +3922,6 @@ final class IslandController: NSObject {
         display.position = queues.position
         display.stubs = queues.stubs
         display.userOpened = userOpened
-        display.notificationReviewed = queues.open.map { reviewedPermissions[$0.id] != nil } ?? false
         display.waiting = Set(requests.map(\.sessionID))
         display.since = approvalSeen
         guard display != ui.approval else { return syncArming() }
@@ -4083,6 +4086,7 @@ final class IslandController: NSObject {
     private func showSessionsFromReview() {
         guard ui.permissionReview != nil else { return }
         let height = frameSize.height
+        ui.returningFromPermissionReview = true
         ui.permissionReview = nil
         ui.targets = []
         ui.hovered = nil

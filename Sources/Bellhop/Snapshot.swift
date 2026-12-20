@@ -7,7 +7,7 @@ import SwiftUI
 /// review without needing screen-recording permission. Harness icons use the fallback glyphs;
 /// `--local-icons` reads the icons installed on this Mac instead (never commit those).
 enum Snapshot {
-    private static let fixtureDate = Date(timeIntervalSince1970: 1_800_000_000)
+    fileprivate static let fixtureDate = Date(timeIntervalSince1970: 1_800_000_000)
 
     struct Shot {
         var name: String
@@ -190,7 +190,7 @@ enum Snapshot {
             }
             shots += ApprovalDemo.allCases.map {
                 Shot(name: $0.fileName, store: $0.store, history: noHistory, mode: $0.mode, peek: $0.peek,
-                     hover: $0.hover, notices: $0.notices, approval: $0)
+                     hover: $0.hover, referenceDate: $0.referenceDate, notices: $0.notices, approval: $0)
             }
             shots += SignalDemo.allCases.map {
                 Shot(name: $0.fileName, store: inlineStore(), history: noHistory, mode: $0.mode,
@@ -206,7 +206,7 @@ enum Snapshot {
                 ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
                 if let approval = shot.approval {
-                    ui.approval = approval.display(sessions: shot.store.ordered, at: Date())
+                    ui.approval = approval.display(sessions: shot.store.ordered, at: approval.referenceDate ?? Date())
                     if shot.mode == .peek { ui.permissionNotification = ui.approval.open }
                     if approval.isNotificationReview { ui.permissionReview = ui.approval.open }
                 }
@@ -1611,6 +1611,7 @@ enum ApprovalDemo: String, CaseIterable {
     case editEscape = "edit-escape", queue, codex, peek, highlighted
     case longTitle = "long-title", realNotch = "real-notch", contrast = "increase-contrast"
     case notification = "notification", notificationReview = "notification-open", notificationTooLong = "notification-too-long"
+    case notificationRealNotch = "notification-open-real-notch", notificationLongTitle = "notification-open-long-title"
 
     var fileName: String { "17-approval-\(rawValue)" }
 
@@ -1622,7 +1623,13 @@ enum ApprovalDemo: String, CaseIterable {
         default: nil
         }
     }
-    var isNotificationReview: Bool { self == .notificationReview || self == .notificationTooLong }
+    var isNotificationReview: Bool {
+        switch self {
+        case .notificationReview, .notificationTooLong, .notificationRealNotch, .notificationLongTitle: true
+        default: false
+        }
+    }
+    var referenceDate: Date? { self == .notification || isNotificationReview ? Snapshot.fixtureDate : nil }
     var hover: IslandTarget? { self == .highlighted ? .approvalCard : nil }
     var notices: [StatusNotice] { self == .realNotch ? [.restartAfterUpdate] : [] }
     private var userOpened: Bool { self != .hoverOpened && peek == nil }
@@ -1632,14 +1639,16 @@ enum ApprovalDemo: String, CaseIterable {
     /// (the same fixture as the tests': a 1512 x 982 panel with a 37 pt safe area and 656 pt of
     /// menu bar either side of the housing).
     var notch: CGSize? {
-        guard self == .realNotch else { return nil }
+        guard self == .realNotch || self == .notificationRealNotch else { return nil }
         let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
                                   visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
                                   safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)
         return DisplayGeometry.placement(on: display).notch
     }
 
-    var store: SessionStore { Self.store(sessions, requests: requests, runningChecker: self == .queue) }
+    var store: SessionStore {
+        Self.store(sessions, requests: requests, runningChecker: self == .queue, referenceDate: referenceDate)
+    }
 
     func display(sessions live: [AgentSession], at now: Date) -> ApprovalDisplay {
         let requests = self.requests.enumerated().map { i, spec in
@@ -1695,6 +1704,12 @@ enum ApprovalDemo: String, CaseIterable {
     private static let notificationSession = SessionSpec(id: "p8", title: "Define Apple-like autoupgrade", agent: "codex",
                                                         model: "gpt-6.2-sol", folder: "bellhop", phase: .waiting)
 
+    private var notificationFixtureSession: SessionSpec {
+        var session = Self.notificationSession
+        if self == .notificationLongTitle { session.title = Snapshot.longTitle }
+        return session
+    }
+
     private static let npmTest: [String: Any] = ["command": "npm test -- --filter RetryPolicy"]
     private static let swiftBuild: [String: Any] = ["command": "swift build -c release"]
 
@@ -1707,7 +1722,8 @@ enum ApprovalDemo: String, CaseIterable {
         case .queue: [Self.retry, Self.hero.waiting, Self.notchSession.waiting]
         case .codex: [Self.notchSession.waiting, Self.retry.working]
         case .longTitle: [Self.refactor, Self.notchSession]
-        case .notification, .notificationReview, .notificationTooLong: [Self.notificationSession, Self.retry]
+        case .notification, .notificationReview, .notificationTooLong, .notificationRealNotch, .notificationLongTitle:
+            [notificationFixtureSession, Self.retry]
         }
     }
 
@@ -1738,10 +1754,13 @@ enum ApprovalDemo: String, CaseIterable {
             [RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31)]
         case .longTitle:
             [RequestSpec(session: Self.refactor, tool: "Bash", input: ["command": Self.longLine], age: 6)]
-        case .notification, .notificationReview:
-            [RequestSpec(session: Self.notificationSession, tool: "Bash", input: Self.swiftBuild, age: 12)]
+        case .notification, .notificationReview, .notificationLongTitle:
+            [RequestSpec(session: notificationFixtureSession, tool: "Bash", input: Self.swiftBuild, age: 12)]
+        case .notificationRealNotch:
+            [RequestSpec(session: notificationFixtureSession, tool: "Bash",
+                         input: ["command": "swift build -c release\nswift test --filter ApprovalNotificationReviewTests"], age: 12)]
         case .notificationTooLong:
-            [RequestSpec(session: Self.notificationSession, tool: "Bash",
+            [RequestSpec(session: notificationFixtureSession, tool: "Bash",
                          input: ["command": (1...35).map { "printf '%s\\n' 'fixture \($0)'" }.joined(separator: "\n")], age: 12)]
         }
     }
@@ -1757,11 +1776,13 @@ enum ApprovalDemo: String, CaseIterable {
     /// One line that does not fit the box: it wraps with a mark at the start of each row it spills onto.
     private static let longLine = "swift test --filter 'ClickPolicyTests|KeyPolicyTests|ControllerKeyboardTests|ApprovalCardTests' --parallel --enable-code-coverage --verbose"
 
-    private static func store(_ specs: [SessionSpec], requests: [RequestSpec], runningChecker: Bool) -> SessionStore {
+    private static func store(_ specs: [SessionSpec], requests: [RequestSpec], runningChecker: Bool,
+                              referenceDate: Date?) -> SessionStore {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        if let referenceDate { store.clock = { referenceDate } }
         store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
         defer { store.detailsLookup = nil }
-        let now = Date().timeIntervalSince1970
+        let now = (referenceDate ?? Date()).timeIntervalSince1970
         for (i, spec) in specs.enumerated() {
             func send(_ event: [String: Any], ago: Double) {
                 var ev = event

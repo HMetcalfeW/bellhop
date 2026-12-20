@@ -1906,6 +1906,27 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         try await rig.settle { rig.frame(.approval(.terminal("a"))) != nil }
     }
 
+    @Test func aFreshListOpenRestoresItsTransitionAndKeepsTheOriginalRequestBinding() async throws {
+        let rig = try await peek(one(), pid: 31_001)
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try #require(rig.ui.permissionReview?.id == "r1")
+        rig.controller.perform(.approval(.showSessions))
+        #expect(rig.ui.returningFromPermissionReview)
+
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .hotKey)
+        #expect(!rig.ui.returningFromPermissionReview)
+        #expect(rig.ui.approval.open?.id == "r1")
+
+        let store = rig.controller.store
+        let context = try #require(store.sessionContext(for: "a"))
+        store.ingest(envelope("SessionStart", session: "a", ts: 10, pid: 31_002, cwd: "\(home)/Projects/site"))
+        try #require(store.sessionContext(for: "a") != context)
+        rig.controller.perform(.approval(.terminal("a")))
+        #expect(rig.requests.value == one())
+        #expect(rig.events.value.isEmpty)
+    }
+
     @Test func anOversizedNotificationCanBeDeniedOrHandedBackButCannotBeAllowed() async throws {
         let oversized = request("r1", session: "a", input: ["command": lines(300)])
         for terminal in [false, true] {
