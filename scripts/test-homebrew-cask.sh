@@ -22,16 +22,20 @@ if case == "version": info["CFBundleShortVersionString"] = "1.2.4"
 if case == "build": info["CFBundleVersion"] = "46"
 if case == "integer": info["CFBundleVersion"] = 45
 data = b"<plist><dict>" if case == "malformed" else plistlib.dumps(info)
+sparkle = "Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
 members = {"Bellhop.app/Contents/Info.plist": data,
            "Bellhop.app/Contents/MacOS/Bellhop": b"app",
            "Bellhop.app/Contents/MacOS/bellhop-hook": b"fixture-hook-payload",
+           sparkle: b"fixture-sparkle-payload",
            "__MACOSX/Bellhop.app/._Info.plist": b"metadata"}
 missing = {"missing-plist": "Bellhop.app/Contents/Info.plist",
            "missing-app": "Bellhop.app/Contents/MacOS/Bellhop",
-           "missing-hook": "Bellhop.app/Contents/MacOS/bellhop-hook"}
+           "missing-hook": "Bellhop.app/Contents/MacOS/bellhop-hook",
+           "missing-sparkle": sparkle}
 duplicate = {"duplicate-plist": "Bellhop.app/Contents/Info.plist",
              "duplicate-app": "Bellhop.app/Contents/MacOS/Bellhop",
-             "duplicate-hook": "Bellhop.app/Contents/MacOS/bellhop-hook"}
+             "duplicate-hook": "Bellhop.app/Contents/MacOS/bellhop-hook",
+             "duplicate-sparkle": sparkle}
 if case in missing: del members[missing[case]]
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", UserWarning)
@@ -68,6 +72,7 @@ Path(sys.argv[1]).write_text('''cask "bellhop" do
   desc "Home for coding agents in the MacBook notch"
   homepage "https://github.com/HMetcalfeW/bellhop"
 
+  auto_updates true
   depends_on macos: :sonoma
 
   app "Bellhop.app"
@@ -82,6 +87,8 @@ Path(sys.argv[1]).write_text('''cask "bellhop" do
 
   zap trash: [
     "~/Library/Application Support/Bellhop",
+    "~/Library/Caches/dev.bellhop.app",
+    "~/Library/HTTPStorages/dev.bellhop.app",
     "~/Library/Preferences/dev.bellhop.app.plist",
   ]
 
@@ -148,6 +155,11 @@ for case in identifier version build integer malformed missing-plist missing-app
             duplicate-plist duplicate-app duplicate-hook; do
   fixture "$case"
   assert_failure "$archive" "$tap"
+done
+for case in missing-sparkle duplicate-sparkle; do
+  fixture "$case"
+  assert_failure "$archive" "$tap"
+  grep -qxF 'Cannot generate Bellhop cask: archive must contain exactly one Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle' "$tmp/stderr"
 done
 fixture valid
 python3 - "$archive" <<'PY'

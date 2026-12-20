@@ -66,8 +66,8 @@ private final class RecordingEvents: UpdateEvents {
 
     func checkStarted() { log.append("checkStarted") }
 
-    func found(version: String, alreadyDownloaded: Bool, reply: @escaping (UpdateChoice) -> Void) {
-        log.append("found \(version) downloaded=\(alreadyDownloaded)")
+    func found(version: String, build: String, stage: UpdateStage, reply: @escaping (UpdateChoice) -> Void) {
+        log.append("found \(version) build=\(build) stage=\(stage)")
         replies.append(reply)
     }
 
@@ -86,6 +86,7 @@ private final class RecordingEvents: UpdateEvents {
     func expectedLength(_ bytes: UInt64) { log.append("expectedLength \(bytes)") }
     func received(_ bytes: UInt64) { log.append("received \(bytes)") }
     func extracting() { log.append("extracting") }
+    func extracted(_ fraction: Double) { log.append("extracted \(fraction)") }
 
     func readyToInstall(reply: @escaping (UpdateChoice) -> Void) {
         log.append("readyToInstall")
@@ -93,6 +94,10 @@ private final class RecordingEvents: UpdateEvents {
     }
 
     func installing() { log.append("installing") }
+    func installed(acknowledge: () -> Void) {
+        log.append("installed")
+        if acknowledgeEvents { acknowledge() }
+    }
     func sessionEnded() { log.append("sessionEnded") }
     func focusRequested() { log.append("focusRequested") }
 }
@@ -120,35 +125,36 @@ private final class RecordingEvents: UpdateEvents {
         driver.showDownloadDidReceiveExpectedContentLength(200)
         driver.showDownloadDidReceiveData(ofLength: 50)
         driver.showDownloadDidStartExtractingUpdate()
+        driver.showExtractionReceivedProgress(0.5)
         driver.showReady(toInstallAndRelaunch: { _ in })
         driver.showInstallingUpdate(withApplicationTerminated: false, retryTerminatingApplication: {})
         driver.showUpdateInFocus()
         driver.dismissUpdateInstallation()
 
         #expect(events.log == [
-            "checkStarted", "found 0.3.1 downloaded=false", "notFound", "failed", "downloadStarted",
-            "expectedLength 200", "received 50", "extracting", "readyToInstall", "installing",
+            "checkStarted", "found 0.3.1 build=4 stage=notDownloaded", "notFound", "failed", "downloadStarted",
+            "expectedLength 200", "received 50", "extracting", "extracted 0.5", "readyToInstall", "installing",
             "focusRequested", "sessionEnded",
         ])
         #expect(acknowledged == 2)
     }
 
-    @Test func theFoundVersionIsTheItemsDisplayVersion() throws {
+    @Test func theFoundOfferCarriesBothTheDisplayVersionAndTheBuild() throws {
         try driver.showUpdateFound(with: appcastItem(short: "0.3.1", build: "4"),
                                    state: updateState(.notDownloaded), reply: { _ in })
         try driver.showUpdateFound(with: appcastItem(short: nil, build: "9"),
                                    state: updateState(.notDownloaded), reply: { _ in })
-        #expect(events.log == ["found 0.3.1 downloaded=false", "found 9 downloaded=false"])
+        #expect(events.log == ["found 0.3.1 build=4 stage=notDownloaded", "found 9 build=9 stage=notDownloaded"])
     }
 
-    @Test func aDownloadedOrInstallingUpdateIsAlreadyDownloaded() throws {
+    @Test func resumedDownloadAndInstallationHaveDistinctStages() throws {
         let item = try appcastItem(short: "0.3.1")
         for stage in [SPUUserUpdateStage.downloaded, .installing] {
             driver.showUpdateFound(with: item, state: try updateState(stage), reply: { _ in })
         }
         driver.showUpdateFound(with: item, state: try updateState(.notDownloaded), reply: { _ in })
-        #expect(events.log == ["found 0.3.1 downloaded=true", "found 0.3.1 downloaded=true",
-                               "found 0.3.1 downloaded=false"])
+        #expect(events.log == ["found 0.3.1 build=4 stage=downloaded", "found 0.3.1 build=4 stage=installing",
+                               "found 0.3.1 build=4 stage=notDownloaded"])
     }
 
     @Test func installMapsToInstallNeverSkip() throws {
@@ -209,18 +215,18 @@ private final class RecordingEvents: UpdateEvents {
         #expect(acknowledged == 1)
     }
 
-    @Test func theInstalledAndRelaunchedNoticeIsAcknowledgedWithNoEvent() {
+    @Test func theInstalledCallbackIsForwardedToTheModel() {
         var acknowledged = 0
+        events.acknowledgeEvents = true
         driver.showUpdateInstalledAndRelaunched(true, acknowledgement: { acknowledged += 1 })
         #expect(acknowledged == 1)
-        #expect(events.log.isEmpty)
+        #expect(events.log == ["installed"])
     }
 
     @Test func theIgnoredCallbacksChangeNothing() throws {
         let data = try #require((NSClassFromString("SPUDownloadData") as? NSObject.Type)?.init() as? SPUDownloadData)
         driver.showUpdateReleaseNotes(with: data)
         driver.showUpdateReleaseNotesFailedToDownloadWithError(Rejection())
-        driver.showExtractionReceivedProgress(0.5)
         #expect(events.log.isEmpty)
         #expect(events.replies.isEmpty)
     }
@@ -245,9 +251,9 @@ private final class RecordingEvents: UpdateEvents {
 
         driver.showUpdateFound(with: try appcastItem(short: "0.3.1"), state: try updateState(.notDownloaded),
                                reply: { chosen.append($0) })
-        #expect(model.phase == .available("0.3.1"))
+        #expect(model.phase.pendingOffer?.version == "0.3.1")
         #expect(chosen.isEmpty)
-        model.primary()
+        model.perform(try #require(model.phase.intent))
         #expect(chosen == [.install])
 
         driver.showDownloadInitiated(cancellation: {})
@@ -256,9 +262,7 @@ private final class RecordingEvents: UpdateEvents {
         #expect(model.phase == .downloading("0.3.1", fraction: 0.25))
         driver.showDownloadDidStartExtractingUpdate()
         driver.showReady(toInstallAndRelaunch: { chosen.append($0) })
-        #expect(model.phase == .ready("0.3.1"))
-        #expect(chosen == [.install])
-        model.primary()
+        driver.showReady(toInstallAndRelaunch: { chosen.append($0) })
         #expect(chosen == [.install, .install])
         #expect(model.phase == .installing("0.3.1"))
     }
@@ -267,7 +271,7 @@ private final class RecordingEvents: UpdateEvents {
         let model = UpdateModel(engine: FakeUpdateEngine())
         driver.events = model
         var acknowledged = 0
-        model.primary()
+        model.perform(.check)
         driver.showUserInitiatedUpdateCheck(cancellation: {})
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005), acknowledgement: { acknowledged += 1 })
         driver.dismissUpdateInstallation()

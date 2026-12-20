@@ -111,6 +111,77 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(StatusItemImage.liveWidth(four) < 90, "a menu bar item, not a banner")
     }
 
+    @Test func anIdleOrQuietOfferUsesATemplateWithoutAFalseSessionCount() {
+        let seen = at(0)
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(envelope("SessionStart", session: "quiet", ts: 1))
+        let offer = UpdateOffer(version: "10.10.10")
+        let now = seen.addingTimeInterval(2 * Motion.quietAge + 1)
+        for sessions in [[], store.ordered] {
+            let content = StatusItemContent.make(sessions, now: now, pendingUpdate: offer)
+            #expect(content.isIdle && content.dots.isEmpty && content.count == nil)
+            #expect(content.pendingVersion == "10.10.10")
+            #expect(content.tooltip == "Bellhop: Update 10.10.10 available")
+            #expect(StatusItemImage.make(content).isTemplate)
+        }
+    }
+
+    @Test func anIdleUpdateKeepsTheBellAndAddsATemplateMark() throws {
+        let idle = StatusItemImage.make(StatusItemContent())
+        let update = StatusItemImage.make(StatusItemContent(pendingVersion: "0.3.1"))
+        #expect(idle.isTemplate && update.isTemplate)
+        #expect(update.size.width > idle.size.width)
+        let pixels = try statusPixels(update, appearance: .aqua)
+        let bellEnd = Int(idle.size.width / update.size.width * CGFloat(pixels.pixelsWide))
+        #expect(pixelColors(pixels, in: 0..<bellEnd).contains { $0.alphaComponent > 0.5 })
+        #expect(pixelColors(pixels, in: bellEnd..<pixels.pixelsWide).contains { $0.alphaComponent > 0.5 })
+    }
+
+    @Test func theBusyUpdateMarkAdaptsWhenTheSameImageIsDrawnInLightAndDark() throws {
+        let image = StatusItemImage.make(StatusItemContent(dots: [.working], pendingVersion: "0.3.1"))
+        let light = try statusPixels(image, appearance: .aqua)
+        let dark = try statusPixels(image, appearance: .darkAqua)
+        func markLuminance(_ pixels: NSBitmapImageRep) throws -> CGFloat {
+            let start = Int((image.size.width - 18) / image.size.width * CGFloat(pixels.pixelsWide))
+            let values = pixelColors(pixels, in: start..<pixels.pixelsWide)
+                .filter { $0.alphaComponent > 0.5 }.map(\.redComponent)
+            return try #require(values.max())
+        }
+        #expect(try markLuminance(light) < 0.4)
+        #expect(try markLuminance(dark) > 0.6)
+    }
+
+    private func statusPixels(_ image: NSImage, appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
+        let appearance = try #require(NSAppearance(named: appearance))
+        var imageRect = CGRect(origin: .zero, size: image.size)
+        var pixels: CGImage?
+        appearance.performAsCurrentDrawingAppearance {
+            pixels = image.cgImage(forProposedRect: &imageRect, context: nil, hints: nil)
+        }
+        return try NSBitmapImageRep(cgImage: #require(pixels))
+    }
+
+    private func pixelColors(_ image: NSBitmapImageRep, in columns: Range<Int>) -> [NSColor] {
+        columns.flatMap { x in
+            (0..<image.pixelsHigh).compactMap { y in image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) }
+        }
+    }
+
+    @Test func anOfferGrowsTheBusyItemWithoutReplacingSessionOrSignalContent() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(envelope("SessionStart", session: "working", ts: 1))
+        store.ingest(envelope("UserPromptSubmit", session: "working", ts: 2, extra: ["prompt": "go"]))
+        let now = Date()
+        let busy = StatusItemContent.make(store.ordered, now: now, signalCount: 2)
+        let offer = UpdateOffer(version: "0.3.1")
+        let updating = StatusItemContent.make(store.ordered, now: now, signalCount: 2, pendingUpdate: offer)
+        #expect(updating.dots == busy.dots && updating.count == busy.count && updating.signalCount == busy.signalCount)
+        #expect(updating.tooltip == busy.tooltip + " · Update 0.3.1 available")
+        let image = StatusItemImage.make(updating)
+        #expect(!image.isTemplate && image.size.width == StatusItemImage.liveWidth(updating))
+        #expect(image.size.width > StatusItemImage.liveWidth(busy))
+    }
+
     // MARK: Presentation follows the screens
 
     @Test func aNotchDisplayAddsNoMenuBarItem() {
@@ -337,6 +408,31 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(rig.items[0].contents.last?.dots == [.working])
     }
 
+    @Test func theItemTracksOfferReplacementConsentAndDetachmentWithoutSessionChanges() async throws {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        let model = UpdateModel(engine: FakeUpdateEngine())
+        rig.c.updates = model
+        let item = rig.items[0]
+        let replies = ReplyLog()
+        model.found(version: "0.3.1", stage: .notDownloaded, reply: replies.reply)
+        try await mainActorWait { item.contents.last?.pendingVersion == "0.3.1" }
+        #expect(rig.c.ui.mode == .collapsed)
+        let offerCount = item.contents.count
+        model.found(version: "0.3.1", stage: .notDownloaded, reply: replies.reply)
+        try await mainActorWait { item.contents.count > offerCount }
+        #expect(item.contents.last?.pendingVersion == "0.3.1")
+        rig.c.statusItemClicked(secondary: false)
+        #expect(rig.c.ui.mode == .expanded && replies.answers.isEmpty)
+        rig.c.perform(.notice(.update(try #require(model.phase.intent))))
+        try await mainActorWait { item.contents.last?.pendingVersion == nil }
+        #expect(replies.answers == [.install])
+        model.sessionEnded()
+        model.found(version: "0.3.2", stage: .downloaded, reply: replies.reply)
+        try await mainActorWait { item.contents.last?.pendingVersion == "0.3.2" }
+        rig.c.updates = nil
+        #expect(item.contents.last?.pendingVersion == nil)
+    }
+
     // MARK: No hover-open
 
     @Test func theNotchIslandHoversAndTheMenuBarModeDoesNot() {
@@ -351,6 +447,72 @@ private final class FakeStatusItem: StatusItemPresenting {
         bar.c.refreshPointer()
         #expect(!bar.c.ui.hovering, "the hidden panel has no body to hover")
         #expect(bar.c.ui.mode == .collapsed)
+    }
+
+    @Test(arguments: [true, false])
+    func anOfferCannotStartHoverUntilThePointerMoves(sampleWhileStill: Bool) {
+        let rig = Rig(displays: [notched])
+        var point = NSPoint(x: 880, y: 970)
+        rig.c.pointerLocation = { point }
+        rig.c.refreshPointer()
+        #expect(!rig.c.ui.hovering && !rig.c.hoverFuseArmed)
+
+        let updater = UpdateModel(engine: FakeUpdateEngine())
+        updater.found(version: "0.3.1", stage: .notDownloaded) { _ in }
+        rig.c.updates = updater
+        if sampleWhileStill {
+            rig.c.refreshPointer()
+            #expect(rig.c.ui.hovering, "the new wing can still receive a click")
+            #expect(!rig.c.hoverFuseArmed)
+            rig.c.refreshPointer()
+            #expect(!rig.c.hoverFuseArmed)
+        }
+        point.x += 1
+        rig.c.refreshPointer()
+        #expect(rig.c.ui.mode == .collapsed && rig.c.hoverFuseArmed)
+    }
+
+    @Test func aStaleCollapsedFrameCannotTurnAnUpdateIntoAHover() async throws {
+        let rig = Rig(displays: [notched])
+        let sendFrame = try #require(rig.c.ui.onFrame)
+        rig.c.ui.onFrame = nil  // The test controls the two reports that SwiftUI would send.
+        func report(_ frame: CGSize) async {
+            await withCheckedContinuation { continuation in
+                sendFrame(frame, .collapsed)
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        rig.c.pointerLocation = { NSPoint(x: 880, y: 970) }
+        rig.c.refreshPointer()
+        let oldFrame = Metrics.frameSize(.collapsed, rig.c.ui, [], [])
+
+        let updater = UpdateModel(engine: FakeUpdateEngine())
+        updater.found(version: "0.3.1", stage: .notDownloaded) { _ in }
+        rig.c.updates = updater
+        rig.c.refreshPointer()
+        #expect(rig.c.ui.hovering && !rig.c.hoverFuseArmed)
+
+        await report(oldFrame)
+        #expect(!rig.c.ui.hovering)
+        await report(Metrics.frameSize(.collapsed, rig.c.ui, [], []))
+        #expect(rig.c.ui.hovering && !rig.c.hoverFuseArmed)
+    }
+
+    @Test func anOfferLeavesAnOrdinaryNotchHoverRunning() {
+        let rig = Rig(displays: [notched])
+        var point = NSPoint(x: 880, y: 970)
+        rig.c.pointerLocation = { point }
+        rig.c.refreshPointer()
+        #expect(!rig.c.hoverFuseArmed)
+        point.x = 756
+        rig.c.refreshPointer()
+        #expect(rig.c.hoverFuseArmed)
+        let updater = UpdateModel(engine: FakeUpdateEngine())
+        updater.found(version: "0.3.1", stage: .notDownloaded) { _ in }
+        rig.c.updates = updater
+        rig.c.refreshPointer()
+        #expect(rig.c.hoverFuseArmed)
     }
 
     @Test func anOpenPanelUnderTheItemStillSeesThePointer() {
