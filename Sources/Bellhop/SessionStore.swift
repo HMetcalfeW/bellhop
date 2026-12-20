@@ -47,7 +47,8 @@ final class SessionStore {
     /// Incremented whenever any live session's terminal routing evidence, directory, origin, or pin changes.
     private(set) var routingRevision: UInt64 = 0
     @ObservationIgnored private var sessionRoutingRevisions: [String: UInt64] = [:]
-    @ObservationIgnored private(set) var liveSessionHookAgents: Set<AgentID> = []
+    @ObservationIgnored private(set) var liveSessionHookReceipts: [AgentID: SetupReceipt] = [:]
+    var liveSessionHookAgents: Set<AgentID> { Set(liveSessionHookReceipts.keys) }
     @ObservationIgnored private var hookReceiptRevisions: [AgentID: Int] = [:]
 
     /// Called after a live event moves a session to a new phase.
@@ -314,14 +315,14 @@ final class SessionStore {
         var earliestActivity = Date.distantFuture
         var latestActivity = Date.distantPast
         var announceAdd = false
-        var liveReceipt = false
+        var liveReceipt: SetupReceipt?
         var detachedSession: AgentSession?
         var ancestry: Ancestry?
         var ancestryCutoff = Date.distantPast
         var retriedMetadata = false
         var worker = CodexSubagents()
 
-        var awaitingAnnouncement: Bool { announceAdd || liveReceipt }
+        var awaitingAnnouncement: Bool { announceAdd || liveReceipt != nil }
         var detached: Bool { detachedSession != nil }
 
         func pendingApproval(for id: String) -> CodexSubagents.Request? {
@@ -617,8 +618,9 @@ final class SessionStore {
         let wasAwaiting = provisional.awaitingAnnouncement
         if provisionalRoot {
             if !replay, isNew, onAdd != nil { provisional.announceAdd = true }
-            if receipts != hookReceiptRevision(for: .codex), !liveSessionHookAgents.contains(.codex) {
-                provisional.liveReceipt = true
+            if receipts != hookReceiptRevision(for: .codex), provisional.liveReceipt == nil,
+               liveSessionHookReceipts[.codex] == nil {
+                provisional.liveReceipt = SetupReceipt(agent: .codex, sessionID: id, time: time)
             }
         }
         let snapshot = replay ? CodexWorkerRun.snapshot(in: event.envelope) : nil
@@ -640,9 +642,10 @@ final class SessionStore {
         guard let provisional = codexProvisionalWorkers[id], sessionContexts[id] == provisional.context,
               !provisional.detached, let row = sessions[id] else { return }
         codexProvisionalWorkers[id]?.announceAdd = false
-        codexProvisionalWorkers[id]?.liveReceipt = false
+        codexProvisionalWorkers[id]?.liveReceipt = nil
+        let receipt = provisional.liveReceipt.map(recordSessionHookReceipt) ?? false
         if provisional.announceAdd { onAdd?(row) }
-        if provisional.liveReceipt, liveSessionHookAgents.insert(.codex).inserted { onReceipt?() }
+        if receipt { onReceipt?() }
     }
 
     private func promoteCodexWorker(_ id: String, sessionID: String, inferred: CodexRollout.SubagentMeta?,
@@ -730,7 +733,7 @@ final class SessionStore {
         if provider == "codex" {
             if let accepted = ingestCodexSubagent(name, id: id, ev, at: ts, replay: replay,
                                                   inferred: inferred, snapshot: workerRun, envelope: envelope) {
-                if !replay, accepted { recordHookReceipt(envelope, fromWorker: true) }
+                if !replay, accepted { recordHookReceipt(envelope) }
                 return
             }
             if !rolloutUnclassified, var session = sessions[id],
@@ -739,7 +742,7 @@ final class SessionStore {
                 let old = sessions[id]?.phase ?? .idle
                 sessions[id] = session
                 if !replay, accepted {
-                    recordHookReceipt(envelope, fromWorker: true)
+                    recordHookReceipt(envelope)
                     if old != session.phase, !restored.contains(id) { onTransition?(session, old) }
                 }
                 return
@@ -773,7 +776,7 @@ final class SessionStore {
             runningDismissed.remove(id)
             dismissedProcess[id] = nil
             removeInOrder(id)
-            if !replay { recordHookReceipt(envelope, fromWorker: provisionalRoot) }
+            if !replay { recordHookReceipt(envelope) }
             return
         }
         if dismissed.contains(id) {
@@ -808,7 +811,7 @@ final class SessionStore {
             if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
             let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
             if !replay, applied == .applied || recoveredAttention {
-                recordHookReceipt(envelope, fromWorker: provisionalRoot)
+                recordHookReceipt(envelope, sessionID: provisionalRoot ? nil : id, at: ts)
             }
             if applied != .ignored || recoveredAttention {
                 if isNew || s.lastSessionStartAt != oldSessionStartAt {
@@ -885,7 +888,7 @@ final class SessionStore {
             restored.insert(id)
         } else {
             restored.remove(id)
-            recordHookReceipt(envelope, fromWorker: provisionalRoot)
+            recordHookReceipt(envelope, sessionID: provisionalRoot ? nil : id, at: ts)
         }
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
                         transcriptPath: ev["transcript_path"] as? String)
@@ -1022,14 +1025,13 @@ final class SessionStore {
         return nil
     }
 
-    private func recordHookReceipt(_ envelope: [String: Any], fromWorker: Bool = false) {
+    private func recordHookReceipt(_ envelope: [String: Any], sessionID: String? = nil, at time: Date? = nil) {
         guard envelope["synthetic"] as? Bool != true,
               let name = envelope["agent"] as? String else { return }
         let agent = AgentID(rawValue: name)
         guard agent.support(.hookInstall).isAvailable else { return }
         hookReceiptRevisions[agent, default: 0] += 1
-        if !fromWorker, !liveSessionHookAgents.contains(agent) {
-            liveSessionHookAgents.insert(agent)
+        if let sessionID, let time, recordSessionHookReceipt(SetupReceipt(agent: agent, sessionID: sessionID, time: time)) {
             receiptArrived = true
         }
         if !liveHookAgents.contains(agent) {
@@ -1038,13 +1040,19 @@ final class SessionStore {
         }
     }
 
+    private func recordSessionHookReceipt(_ receipt: SetupReceipt) -> Bool {
+        guard liveSessionHookReceipts[receipt.agent] == nil else { return false }
+        liveSessionHookReceipts[receipt.agent] = receipt
+        return true
+    }
+
     func hookReceiptRevision(for agent: AgentID) -> Int { hookReceiptRevisions[agent] ?? 0 }
 
     /// Keep an event that arrived while the hook command was running.
     func resetHookReceipt(for agent: AgentID, ifUnchangedSince revision: Int) {
         guard hookReceiptRevision(for: agent) == revision, liveHookAgents.contains(agent) else { return }
         liveHookAgents.remove(agent)
-        liveSessionHookAgents.remove(agent)
+        liveSessionHookReceipts[agent] = nil
     }
 
     private func ingestCodexSubagent(_ name: String, id: String, _ ev: [String: Any],

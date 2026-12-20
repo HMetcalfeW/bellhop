@@ -20,8 +20,10 @@ enum SettingsRoute: Equatable {
     case root
     case main
     case phone
+    case phoneInstall
     case phonePairing
     case phoneSubscription
+    case phoneAlertSettings
     case phoneAlerts(AgentID)
     case hooks
     case smart
@@ -40,7 +42,8 @@ enum SettingsRoute: Equatable {
         switch self {
         case .root: 1
         case .main, .phone, .hooks, .smart, .general, .appearance, .about: 2
-        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
+        case .picker, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlertSettings, .phoneAlerts,
+             .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         case .agents(let route):
             switch route {
@@ -200,7 +203,7 @@ enum SettingsAction: Hashable {
         switch self {
         case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
         case .smart(.openModel), .smart(.openSent): true
-        case .phone(.setup), .phone(.subscription), .phone(.moments): true
+        case .phone(.connectCompanion), .phone(.setup), .phone(.subscription), .phone(.alertSettings), .phone(.moments): true
         case .agents(let action): action.hasChevron
         default: false
         }
@@ -265,11 +268,17 @@ enum SettingsLayout {
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
     /// The configured Phone page's content height with two agent rows in its "Alert me when" group.
-    private static let phoneConfiguredTwoAgents: CGFloat = 488
+    private static let phoneConfiguredTwoAgents: CGFloat = 504
     /// The configured Phone page's content: each agent row beyond the first two adds one row's height.
     /// The page shows at most `full` of it and scrolls the rest.
     static func phoneConfigured(agentRows: Int) -> CGFloat {
         phoneConfiguredTwoAgents + CGFloat(agentRows - 2) * SettingsMetrics.playRowHeight
+    }
+    static let phoneCompanion: CGFloat = 400 + SettingsMetrics.rowHeight
+    private static let phoneAlertSettingsTwoAgents: CGFloat = 304
+
+    static func phoneAlertSettings(agentRows: Int) -> CGFloat {
+        phoneAlertSettingsTwoAgents + CGFloat(agentRows - 2) * SettingsMetrics.playRowHeight
     }
     /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
@@ -289,7 +298,8 @@ enum SettingsLayout {
         case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? min(Self.phoneConfigured(agentRows: phoneAgentRows), full) : compact
-        case .phonePairing, .phoneSubscription: phonePairing
+        case .phoneInstall, .phonePairing, .phoneSubscription: phonePairing
+        case .phoneAlertSettings: min(phoneAlertSettings(agentRows: phoneAgentRows), full)
         case .main, .picker, .agents: full
         case .clip: SettingsMetrics.clipHeight(showsOverview: true)
         }

@@ -1,11 +1,6 @@
 import BellhopSupport
 import Foundation
 
-// The first-run guide's model: what the island's empty state says while an agent is not connected,
-// and the rules for when it shows. Pure values and functions.
-// Nothing here draws, runs a command or reads a file; `AgentDetection` reads only
-// through closures. The controller feeds `SetupInputs` in, and the view draws the `SetupGuide`.
-
 // MARK: - Actions
 
 /// What a click in the guide asks for. A target in the island's table, so `Hashable`.
@@ -18,6 +13,9 @@ enum SetupAction: Hashable {
     case openTroubleshooting
     /// The Open at Login switch in the connected guide.
     case toggleLogin
+    case rescan
+    case connectPhone
+    case done
 }
 
 /// Why an install did not take, read from its output.
@@ -64,6 +62,12 @@ struct SetupLogin: Equatable {
     var error: String?
 }
 
+struct SetupReceipt: Equatable {
+    let agent: AgentID
+    let sessionID: String
+    let time: Date
+}
+
 /// Everything the guide's words depend on.
 struct SetupInputs: Equatable {
     /// `bellhop-hook` has 13 events; the count the free check stands in for when nothing is installed.
@@ -75,7 +79,7 @@ struct SetupInputs: Equatable {
     var running: [AgentID: HookCommand] = [:]
     /// The agents detection found on this Mac. A hint, never a gate.
     var found: Set<AgentID> = []
-    /// The user has seen a session, or had hooks when Bellhop first launched.
+    /// The user finished setup, or had hooks when Bellhop first launched.
     var setupDone = false
     /// `CodexHooks.defaultHooksURL()` with the home directory written as `~`.
     var codexPath = SetupInputs.defaultCodexPath
@@ -83,6 +87,7 @@ struct SetupInputs: Equatable {
     var received: Set<AgentID> = []
     /// The Open at Login row; nil leaves it out (it shows only once an agent is connected).
     var login: SetupLogin?
+    var receipt: SetupReceipt?
 
     func hook(_ agent: AgentID) -> HookState { hooks[agent] ?? HookState() }
 
@@ -115,6 +120,7 @@ enum SetupLayout {
     static let lead: CGFloat = 28
     static let row: CGFloat = 48
     static let footer: CGFloat = 24
+    static let success: CGFloat = 56
 
     static func height(rows: Int) -> CGFloat { lead + CGFloat(rows) * row + footer }
 }
@@ -180,7 +186,7 @@ struct SetupLink: Equatable {
 }
 
 enum SetupState: Equatable {
-    case notConnected, connecting, connectedWaiting, failed
+    case notConnected, connecting, connectedWaiting, receiving, failed
 }
 
 struct SetupLoginRow: Equatable {
@@ -204,6 +210,8 @@ struct SetupGuide: Equatable {
     var state: SetupState
     /// Open at Login, under the agents once one is connected.
     var login: SetupLoginRow?
+    var receipt: SetupReceipt?
+    var canRescan: Bool
 
     static let welcome = "Welcome to Bellhop"
 
@@ -212,6 +220,18 @@ struct SetupGuide: Equatable {
 
     init(_ inputs: SetupInputs) {
         header = inputs.setupDone ? nil : Self.welcome
+        receipt = inputs.setupDone ? nil : inputs.receipt
+        if receipt != nil {
+            lead = []
+            rows = []
+            footer = ""
+            footerIsProblem = false
+            link = Self.details
+            state = .receiving
+            login = inputs.login.map(Self.loginRow)
+            canRescan = false
+            return
+        }
         lead = Self.lead(inputs)
         rows = Self.guided.map { Self.row($0, inputs) }
         let footer = Self.footer(inputs)
@@ -220,21 +240,32 @@ struct SetupGuide: Equatable {
         link = footer.link
         state = Self.state(inputs, rows: rows)
         login = inputs.anyConnected ? inputs.login.map(Self.loginRow) : nil
+        canRescan = !inputs.setupDone && !inputs.anyConnected && inputs.found.isEmpty
+            && inputs.hook(.claude).condition != .unknown && inputs.hook(.codex).condition != .unknown
     }
 
-    var height: CGFloat { SetupLayout.height(rows: rows.count + (login == nil ? 0 : 1)) }
+    var showsWithSessions: Bool { header != nil }
+
+    var height: CGFloat {
+        let loginHeight = login == nil ? 0 : SetupLayout.row
+        if receipt != nil { return SetupLayout.success + loginHeight }
+        return SetupLayout.height(rows: rows.count) + loginHeight
+    }
 
     var leadText: String { lead.map(\.text).joined() }
 
     /// The live buttons, top to bottom: the keyboard's order.
     var liveTargets: [IslandTarget] {
-        rows.compactMap(\.action).map { .setup($0) } + (login == nil ? [] : [.setup(.toggleLogin)])
+        let loginTargets: [IslandTarget] = login == nil ? [] : [.setup(.toggleLogin)]
+        if receipt != nil { return [.setup(.connectPhone), .setup(.done)] + loginTargets }
+        let rescanTargets: [IslandTarget] = canRescan ? [.setup(.rescan)] : []
+        return rows.compactMap(\.action).map { .setup($0) } + loginTargets + rescanTargets
     }
 
     private static func loginRow(_ login: SetupLogin) -> SetupLoginRow {
         if let error = login.error { return SetupLoginRow(on: login.on, status: error, dot: .red) }
         return SetupLoginRow(on: login.on,
-                             status: login.on ? "Bellhop opens when you log in" : "Bellhop won’t open after a restart",
+                             status: login.on ? "Bellhop opens when you log in" : "Bellhop stays closed when you log in",
                              dot: nil)
     }
 
@@ -370,10 +401,16 @@ struct SetupGuide: Equatable {
         if i.hook(.codex).condition == .trustUnknown, i.running[.codex] == nil {
             return ("Bellhop couldn’t reach Codex to confirm trust. Try again, or see", true, troubleshooting)
         }
+        if i.hook(.codex).condition == .needsReload {
+            return ("Restart Codex or use Developer: Reload Window in the editor.", false, details)
+        }
         if i.anyConnected {
             return ("Sessions that were already open won’t show until you restart them.", false, details)
         }
-        return ("Bellhop saves a backup first and changes nothing else.", false, details)
+        if !i.setupDone, i.found.isEmpty, i.hook(.claude).condition != .unknown, i.hook(.codex).condition != .unknown {
+            return ("Rescan after installing an agent.", false, SetupLink(label: "Setup help", action: .openTroubleshooting))
+        }
+        return ("Connect backs up existing configuration before installing hooks.", false, details)
     }
 
     // MARK: State

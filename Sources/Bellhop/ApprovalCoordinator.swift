@@ -54,6 +54,12 @@ final class ApprovalCoordinator {
         var phone = false
         var started: TimeInterval = 0
         var timer: Task<Void, Never>?
+        var companionPID: String?
+        var companionGeneration: UUID?
+        var publishedCompanion = false
+        var companionPushAccepted = false
+        var earlyCompanionReply: Data?
+        var publication: Task<Void, Never>?
 
         init(finish: @escaping (ReplyDecision?) -> Void) { self.finish = finish }
     }
@@ -89,15 +95,17 @@ final class ApprovalCoordinator {
         let request: ApprovalRequest
         let config: ApprovalPolicyConfig
         let away: Bool
+        let companionGeneration: UUID?
 
         init(waiter: Waiter, parsed: Parsed, bucket: String, request: ApprovalRequest,
-             config: ApprovalPolicyConfig, away: Bool) {
+             config: ApprovalPolicyConfig, away: Bool, companionGeneration: UUID?) {
             self.waiter = waiter
             self.parsed = parsed
             self.bucket = bucket
             self.request = request
             self.config = config
             self.away = away
+            self.companionGeneration = companionGeneration
         }
     }
 
@@ -136,6 +144,7 @@ final class ApprovalCoordinator {
     private var checksInFlight = 0
     private var awaitingOpen: [String: String] = [:]
     private var lastConfig: RelayConfig?
+    private var lastLinkGeneration: UUID?
     private var armed = false
     private var listening = false
     private var lastLocal: [String: Bool] = [:]
@@ -266,6 +275,10 @@ final class ApprovalCoordinator {
     private func offerToPhone(_ parsed: Parsed, _ waiter: Waiter) -> Bool {
         guard let link = notifications.approvalLink else { return false }
         let bucket = waiter.facts.agent
+        if link.config.companion != nil {
+            let category = ApprovalPolicy.category(for: parsed.tool)
+            guard link.config.approvalEnabled(bucket: bucket), category == .read || category == .edit else { return false }
+        }
         guard checksInFlight < Self.maxChecks else {
             skipped(bucket, parsed, "busy")
             return false
@@ -276,7 +289,7 @@ final class ApprovalCoordinator {
             toolName: parsed.tool, toolInput: parsed.toolInput, oversize: parsed.oversize,
             title: title(parsed.sessionID))
         let pending = Pending(waiter: waiter, parsed: parsed, bucket: bucket, request: request,
-                              config: ApprovalPolicyConfig(link.config), away: away)
+                              config: ApprovalPolicyConfig(link.config), away: away, companionGeneration: link.generation)
         checking[ObjectIdentifier(waiter)] = waiter
         checksInFlight += 1
         let check = self.check
@@ -306,10 +319,16 @@ final class ApprovalCoordinator {
         }
         let request = pending.parsed
         let bucket = pending.bucket
-        guard let link = notifications.approvalLink else { return phoneDeclined(waiter) }
+        guard let link = notifications.approvalLink, pending.companionGeneration == link.generation else {
+            return phoneDeclined(waiter)
+        }
         guard case .eligible(let category, let show) = result.verdict else {
             if case .no(let reason) = result.verdict { skipped(bucket, request, reason.rawValue) }
             return phoneDeclined(waiter)
+        }
+        if link.config.companion != nil {
+            guard link.config.approvalEnabled(bucket: bucket), category == .read || category == .edit,
+                  link.config.categoryEnabled(category.rawValue), isAway(link) else { return phoneDeclined(waiter) }
         }
         if let refusal = limiter.admitApproval(session: request.sessionID) {
             skipped(bucket, request, refusal.rawValue, category: category)
@@ -317,6 +336,7 @@ final class ApprovalCoordinator {
         }
         waiter.admitted = true
         guard let sealed = seal(request, bucket: bucket, category: category, show: show, place: result.place,
+                                screenedTitle: pending.request.title,
                                 link: link, waiter: waiter)
         else { return phoneDeclined(waiter) }
         register(sealed, bucket: bucket, request: request, category: category, link: link, waiter: waiter)
@@ -330,11 +350,11 @@ final class ApprovalCoordinator {
 
     /// A throw (over 2,600 bytes, say) ends the request unanswered.
     private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, place: String,
-                      link: ApprovalLink, waiter: Waiter) -> Sealed? {
+                      screenedTitle: String, link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
         let facts = waiter.facts!
         let detail = RequestDetail(rid: facts.rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
-                                   title: String(title(request.sessionID).prefix(Self.maxTitle)), place: place,
+                                   title: String(screenedTitle.prefix(Self.maxTitle)), place: place,
                                    tool: request.tool, cat: category.rawValue, show: show, digest: digest, exp: facts.exp)
         guard let sealed = try? detail.sealed(keys: link.keys) else {
             skipped(bucket, request, IneligibleReason.tooLarge.rawValue, category: category)
@@ -353,6 +373,10 @@ final class ApprovalCoordinator {
         guard waiters[sealed.rid] == nil || waiters[sealed.rid] === waiter,
               table.insert(sealed.pending, info: info) else { return phoneDeclined(waiter) }
         waiter.phone = true
+        if link.config.companion != nil {
+            waiter.companionPID = link.keys.pid
+            waiter.companionGeneration = link.generation
+        }
         waiter.started = clock.uptime
         track(waiter)
         lingerTask?.cancel()
@@ -362,26 +386,44 @@ final class ApprovalCoordinator {
         } else {
             awaitingOpen[sealed.rid] = sealed.box
         }
-        if bucket == "codex" { ensurePresencePoll() }
+        if bucket == "codex" || waiter.companionPID != nil { ensurePresencePoll() }
     }
 
     /// The detail, then the alert, then the audit entry. Each step checks that the request is still waiting.
     private func publishRequest(rid: String, box: String) {
-        Task { [weak self] in await self?.publishDetailAndAlert(rid: rid, box: box) }
+        let publication = Task<Void, Never> { [weak self] in
+            await self?.publishDetailAndAlert(rid: rid, box: box)
+        }
+        if waiters[rid]?.companionPID != nil { waiters[rid]?.publication = publication }
     }
 
     private func publishDetailAndAlert(rid: String, box: String) async {
         guard table.isWaiting(rid), let link = notifications.approvalLink else { return }
+        if let waiter = waiters[rid], waiter.companionPID != nil {
+            guard !Task.isCancelled, canDeliverCompanion(rid, link: link) else { return declinePhone(rid) }
+            waiter.publishedCompanion = true
+        }
         do {
             try await link.transport.publish(topic: link.keys.dataTopic, json: ["message": box])
         } catch {
             return fail(rid)
         }
         guard table.isWaiting(rid), let sid = table.request(rid)?.sid, let bucket = table.info(rid)?.agent else { return }
+        if link.config.companion != nil, !canDeliverCompanion(rid, link: notifications.approvalLink) {
+            return declinePhone(rid)
+        }
         let sent = await notifications.sendApprovalAlert(sessionID: sid, bucket: bucket, requestID: rid)
         guard table.isWaiting(rid) else { return }
         guard sent else { return fail(rid) }
         log(.approvalRequested, rid: rid)
+        if let waiter = waiters[rid], waiter.companionPID != nil {
+            waiter.companionPushAccepted = true
+            if let early = waiter.earlyCompanionReply, let current = notifications.approvalLink,
+               canDeliverCompanion(rid, link: current) {
+                apply(table.handle(line: early, config: current.config, clock: clock))
+            }
+            waiter.earlyCompanionReply = nil
+        }
     }
 
     /// A publish failed: the phone has no request to answer.
@@ -533,7 +575,14 @@ final class ApprovalCoordinator {
         if waiter.phone {
             table.cancel(waiter.facts.rid)
             awaitingOpen[waiter.facts.rid] = nil
+            if let pid = waiter.companionPID, waiter.publishedCompanion,
+               table.firstAcknowledgement(waiter.facts.rid) {
+                notifications.acknowledgeCompanion(waiter.facts.rid, .late, pid: pid)
+            }
         }
+        waiter.publication?.cancel()
+        waiter.publication = nil
+        waiter.earlyCompanionReply = nil
         waiter.phone = false
         if waiter.admitted {
             waiter.admitted = false
@@ -606,13 +655,15 @@ final class ApprovalCoordinator {
 
     // MARK: - Presence
 
-    private var hasCodexOnPhone: Bool { live.contains { $0.facts.agent == "codex" && $0.phone } }
+    private var pollsPresence: Bool {
+        live.contains { $0.phone && ($0.companionPID != nil || $0.facts.agent == "codex") }
+    }
 
     /// `PresenceSource` only answers `isAway`, so the coordinator asks again while a Codex request
     /// is on the phone. Codex hides its own prompt while a hook waits, so a user back at the Mac
     /// would otherwise watch a prompt that is not there.
     private func ensurePresencePoll() {
-        guard presenceTask == nil, hasCodexOnPhone, let link = notifications.approvalLink else { return }
+        guard presenceTask == nil, pollsPresence, let link = notifications.approvalLink else { return }
         lastAway = isAway(link)
         presenceTask = Task { [weak self] in await self?.pollPresence() }
     }
@@ -622,13 +673,13 @@ final class ApprovalCoordinator {
     }
 
     private func pollPresence() async {
-        while hasCodexOnPhone {
+        while pollsPresence {
             guard await sleepUntil(clock.uptime + Self.presencePoll) else { break }
-            guard hasCodexOnPhone, let link = notifications.approvalLink else { break }
+            guard pollsPresence, let link = notifications.approvalLink else { break }
             let away = isAway(link)
             defer { lastAway = away }
-            guard lastAway, !away else { continue }
-            for waiter in live where waiter.facts.agent == "codex" && waiter.phone {
+            guard !away else { continue }
+            for waiter in live where waiter.phone && (waiter.companionPID != nil || (lastAway && waiter.facts.agent == "codex")) {
                 log(.localAnswer, rid: waiter.facts.rid, waiter: waiter, reason: "returned")
                 phoneDeclined(waiter)
             }
@@ -689,6 +740,21 @@ final class ApprovalCoordinator {
         if NtfyLine.isOpen(line) { return markOpen() }
         guard let link = notifications.approvalLink else { return }
         expireDue()
+        if link.config.companion != nil {
+            guard let reply = Reply.parse(line: line), reply.p == link.keys.pid, table.isWaiting(reply.rid) else { return }
+            if !canDeliverCompanion(reply.rid, link: link) {
+                return declinePhone(reply.rid)
+            }
+            if let waiter = waiters[reply.rid], let request = table.request(reply.rid),
+               waiter.phone, !waiter.companionPushAccepted {
+                if waiter.publishedCompanion, waiter.earlyCompanionReply == nil,
+                   case .accept = ReplyVerifier.check(line: line, pending: [reply.rid: request],
+                                                     config: link.config, clock: clock) {
+                    waiter.earlyCompanionReply = line
+                }
+                return
+            }
+        }
         apply(table.handle(line: line, config: link.config, clock: clock))
     }
 
@@ -713,11 +779,22 @@ final class ApprovalCoordinator {
     private func apply(_ outcome: ApprovalPending.Outcome) {
         switch outcome {
         case .deliver(let rid, let decision):
-            log(.replyAccepted, rid: rid, decision: decision.rawValue)
             let started = waiters[rid]?.started
-            end(rid, decision)
-            log(.decisionDelivered, rid: rid, decision: decision.rawValue, ms: started.map { Int((clock.uptime - $0) * 1000) })
-            acknowledge(rid, .applied)
+            let pid = waiters[rid]?.companionPID
+            let auditDecision = pid == nil ? decision.rawValue : nil
+            log(.replyAccepted, rid: rid, decision: auditDecision)
+            if let pid {
+                guard canDeliverCompanion(rid, link: notifications.approvalLink) else {
+                    end(rid, nil)
+                    return notifications.acknowledgeCompanion(rid, .late, pid: pid)
+                }
+                end(rid, decision == .allow ? .allow : nil)
+                notifications.acknowledgeCompanion(rid, .applied, pid: pid)
+            } else {
+                end(rid, decision)
+                acknowledge(rid, .applied)
+            }
+            log(.decisionDelivered, rid: rid, decision: auditDecision, ms: started.map { Int((clock.uptime - $0) * 1000) })
         case .rejected(let reason, let rid):
             log(.replyRejected, rid: rid, reason: reason.rawValue)
         case .struckOut(let rid):
@@ -734,10 +811,22 @@ final class ApprovalCoordinator {
         }
     }
 
+    private func canDeliverCompanion(_ rid: String, link: ApprovalLink?) -> Bool {
+        guard let link, let waiter = waiters[rid], let info = table.info(rid), !waiter.done, waiter.phone,
+              let pid = waiter.companionPID, pid == link.keys.pid, waiter.companionGeneration == link.generation,
+              link.config.companion?.ready == true, link.config.approvalEnabled(bucket: info.agent),
+              (info.category == "read" || info.category == "edit"), link.config.categoryEnabled(info.category),
+              clock.uptime < waiter.facts.deadline else { return false }
+        return isAway(link)
+    }
+
     /// Published after the waiter is answered; a failure is audited and dropped.
     private func acknowledge(_ rid: String, _ result: Ack.Outcome) {
-        guard let link = notifications.approvalLink,
-              let encoded = try? Ack.make(keys: link.keys, rid: rid, result: result).encoded() else { return }
+        guard let link = notifications.approvalLink else { return }
+        if link.config.companion != nil {
+            return notifications.acknowledgeCompanion(rid, result, pid: link.keys.pid)
+        }
+        guard let encoded = try? Ack.make(keys: link.keys, rid: rid, result: result).encoded() else { return }
         let body = String(decoding: encoded, as: UTF8.self)
         Task { [weak self] in
             do {
@@ -770,8 +859,9 @@ final class ApprovalCoordinator {
     private func linkChanged() {
         let link = notifications.approvalLink
         let isArmed = link.map { Self.armed($0.config) } ?? false
-        if link == nil || link?.config != lastConfig { endPhone() }
+        if link == nil || link?.config != lastConfig || link?.generation != lastLinkGeneration { endPhone() }
         lastConfig = link?.config
+        lastLinkGeneration = link?.generation
         armed = isArmed
         updateListening()
     }

@@ -450,6 +450,8 @@ enum Metrics {
         if ss.isEmpty {
             // The guide carries the hooks prompt itself; history keeps its toggle row under it.
             blocks.append(setup.map { $0.height + (hist.isEmpty ? 0 : noticeRow) } ?? noticeRow + hooksRow)
+        } else if let setup, setup.showsWithSessions {
+            blocks.insert(setup.height, at: 0)
         }
         let recent = historyRows(hist, expanded: historyExpanded)
         if !hist.isEmpty, historyOpen {
@@ -769,7 +771,7 @@ struct HeaderBar: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text((sessions.isEmpty ? ui.setup?.header : nil) ?? RowText.headerLeft(sessionCount: sessions.count, agents: agents))
+            Text(ui.setup?.header ?? RowText.headerLeft(sessionCount: sessions.count, agents: agents))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
@@ -1098,6 +1100,9 @@ struct ExpandedView: View {
         let ranks = Dictionary(uniqueKeysWithValues: jumpOrder.enumerated().map { ($0.element, $0.offset) })
         let next = jumpOrder.count
         return VStack(spacing: Metrics.sectionGap) {
+            if let guide = ui.setup, guide.showsWithSessions, !sessions.isEmpty {
+                SetupGuideView(guide: guide, ui: ui)
+            }
             ForEach(groups) { g in
                 VStack(spacing: 0) {
                     if Metrics.showsListHeading(g, represented: represented, questionSection: questionControl?.sectionID) {

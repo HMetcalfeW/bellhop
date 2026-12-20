@@ -17,7 +17,7 @@ final class PhonePairing {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidServer, invalidPage, invalidToken, unavailable, expired, multipleDevices
+        case invalidServer, invalidPage, invalidToken, unavailable, expired, multipleDevices, companionSaveFailed
 
         var errorDescription: String? {
             switch self {
@@ -27,6 +27,7 @@ final class PhonePairing {
             case .unavailable: return "Pairing was interrupted. Start again or set up by hand."
             case .expired: return "Pairing expired. Start again to get a new code."
             case .multipleDevices: return "More than one device answered. Start again."
+            case .companionSaveFailed: return "Couldn’t verify the pairing in Keychain. Reload or try again."
             }
         }
     }
@@ -47,11 +48,13 @@ final class PhonePairing {
         let transport: AlertTransport
         var commitStarted = false
         var hello: HelloContents?
+        var companionNonce: String?
     }
 
     private struct Attempt {
         let id = UUID()
         let deadline: TimeInterval?
+        let upgradeSourceID: String?
         var config: RelayConfig
         var browser: BrowserAttempt?
     }
@@ -67,7 +70,10 @@ final class PhonePairing {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
     private(set) var state: State = .idle
+    private(set) var isAwaitingCompanion = false
+    static let companionURL = URL(string: RelayConfig.defaultPageURL + "app/")!
     @ObservationIgnored var onComparison: (() -> Void)?
+    @ObservationIgnored private weak var companionInstall: PhoneNotifications?
     @ObservationIgnored private var attempt: Attempt?
     @ObservationIgnored private var timeoutTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
@@ -95,9 +101,20 @@ final class PhonePairing {
     }
 
     func startQR(options: Options = Options()) {
+        startQR(options: options, companion: false)
+    }
+
+    func startCompanion(options: Options = Options(), upgradingFrom sourceID: String? = nil) {
+        var options = options
+        options.pageURL = Self.companionURL.absoluteString
+        startQR(options: options, companion: true, upgradingFrom: sourceID)
+    }
+
+    private func startQR(options: Options, companion: Bool, upgradingFrom sourceID: String? = nil) {
         cancel()
         do {
-            let config = try makeConfig(options, requiresPage: true)
+            var config = try makeConfig(options, requiresPage: true)
+            if companion { config.companion = CompanionEnrollment(vapidKey: P256.Signing.PrivateKey().rawRepresentation) }
             guard let keys = config.keys, let url = Self.pairingURL(config), let server = URL(string: config.server) else {
                 throw Failure.unavailable
             }
@@ -105,7 +122,7 @@ final class PhonePairing {
             guard nonce.count == PairingCode.nonceLength else { throw Failure.unavailable }
             let transport = try makeTransport(server, config.token)
             let browser = BrowserAttempt(url: url, keys: keys, nonce: nonce, transport: transport)
-            let id = begin(config: config, browser: browser, state: .preparing)
+            let id = begin(config: config, browser: browser, state: .preparing, upgradeSourceID: sourceID)
             // Subscribe before publishing the commitment. The QR appears only after the publish succeeds.
             let lines = transport.stream(topic: keys.replyTopic, since: "30s")
             streamTask = Task { [weak self] in
@@ -154,7 +171,7 @@ final class PhonePairing {
 
     /// The caller owns persistence and testing delivery once a new record has been installed.
     func confirm() -> RelayConfig? {
-        guard let id = attempt?.id, let current = activeAttempt(id: id) else { return nil }
+        guard let id = attempt?.id, let current = activeAttempt(id: id), current.config.companion == nil else { return nil }
         switch state {
         case .manual, .compare:
             finish(state: .idle)
@@ -164,10 +181,38 @@ final class PhonePairing {
         }
     }
 
+    func confirmCompanion(using notifications: PhoneNotifications) {
+        guard case .compare = state, let id = attempt?.id, let current = activeAttempt(id: id),
+              current.config.companion != nil, !isAwaitingCompanion else { return }
+        isAwaitingCompanion = true
+        companionInstall = notifications
+        finishCompanionIfConfirmed(id: id)
+    }
+
+    private func finishCompanionIfConfirmed(id: UUID) {
+        guard case .compare = state, let current = activeAttempt(id: id), isAwaitingCompanion,
+              let nonce = current.browser?.companionNonce, let pid = current.config.pairingId,
+              let notifications = companionInstall else { return }
+        do {
+            let installation: PhoneNotifications.Installation
+            if let sourceID = current.upgradeSourceID {
+                try notifications.stageCompanionUpgrade(current.config, from: sourceID)
+                installation = .verified
+            } else {
+                installation = try notifications.installPairing(current.config)
+            }
+            finish(state: .idle)
+            if installation == .verified { notifications.companionPaired(nonce: nonce, pid: pid) }
+        } catch {
+            fail(.companionSaveFailed, id: id)
+        }
+    }
+
     @discardableResult
-    private func begin(config: RelayConfig, browser: BrowserAttempt?, state: State) -> UUID {
+    private func begin(config: RelayConfig, browser: BrowserAttempt?, state: State,
+                       upgradeSourceID: String? = nil) -> UUID {
         let deadline = browser.map { _ in clock.uptime + Self.lifetime }
-        let current = Attempt(deadline: deadline, config: config, browser: browser)
+        let current = Attempt(deadline: deadline, upgradeSourceID: upgradeSourceID, config: config, browser: browser)
         attempt = current
         self.state = state
         let id = current.id
@@ -201,6 +246,8 @@ final class PhonePairing {
 
     private func finish(state: State) {
         attempt = nil
+        isAwaitingCompanion = false
+        companionInstall = nil
         timeoutTask?.cancel()
         timeoutTask = nil
         streamTask?.cancel()
@@ -221,6 +268,12 @@ final class PhonePairing {
         }
 
         if case .preparing = state, browser.hello == nil { return }
+        if let phoneKey = browser.hello?.publicKey, attempt?.config.companion != nil,
+           case .confirm(let nonce) = CompanionControl.open(line, keys: browser.keys, phoneKey: phoneKey) {
+            attempt?.browser?.companionNonce = nonce
+            finishCompanionIfConfirmed(id: id)
+            return
+        }
         guard let hello = Hello.parse(line: line)?.contents(keys: browser.keys) else { return }
         if let first = browser.hello {
             if first != hello { fail(.multipleDevices, id: id) }

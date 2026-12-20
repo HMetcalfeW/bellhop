@@ -33,6 +33,7 @@ struct RelayConfig: Codable, Equatable {
     /// category -> on. Sparse: an absent category takes `defaultCategories`.
     var categories: [String: Bool] = [:]
     var paused = false
+    var companion: CompanionEnrollment?
 
     init(secret: Data, phoneKey: Data? = nil) {
         self.secret = secret
@@ -41,7 +42,7 @@ struct RelayConfig: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case secret, phoneKey, server, token, pageURL, alerts, onlyWhenAway, awayMinutes
-        case sessionNameOnLockScreen, approval, categories, paused
+        case sessionNameOnLockScreen, approval, categories, paused, companion
     }
 
     init(from decoder: Decoder) throws {
@@ -58,18 +59,21 @@ struct RelayConfig: Codable, Equatable {
         approval = try c.decodeIfPresent([String: Bool].self, forKey: .approval) ?? [:]
         categories = try c.decodeIfPresent([String: Bool].self, forKey: .categories) ?? [:]
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        companion = try c.decodeIfPresent(CompanionEnrollment.self, forKey: .companion)
     }
 
     /// Derived on demand; nil only when `secret` is not 32 bytes.
     var keys: RelayKeys? { try? RelayKeys(secret: secret) }
     var pairingId: String? { keys?.pid }
-    var canApprove: Bool { phoneKey != nil }
+    var canApprove: Bool { phoneKey != nil && (companion?.ready ?? true) }
 
     func alertEnabled(bucket: String, moment: String) -> Bool {
         Self.alertEnabled(alerts, bucket: bucket, moment: moment)
     }
 
-    func approvalEnabled(bucket: String) -> Bool { Self.approvalEnabled(approval, bucket: bucket) }
+    func approvalEnabled(bucket: String) -> Bool {
+        (companion?.ready ?? true) && Self.approvalEnabled(approval, bucket: bucket)
+    }
 
     /// The agents whose alerts shipped while an absent moment meant on. An agent added later starts off.
     static let alertsOnUnlessSaved: Set<String> = ["claude", "codex"]
@@ -82,7 +86,8 @@ struct RelayConfig: Codable, Equatable {
 
     static func approvalEnabled(_ approval: [String: Bool], bucket: String) -> Bool { approval[bucket] ?? false }
     func categoryEnabled(_ category: String) -> Bool {
-        categories[category] ?? Self.defaultCategories[category] ?? false
+        if companion != nil, category != "read", category != "edit" { return false }
+        return categories[category] ?? Self.defaultCategories[category] ?? false
     }
 }
 
@@ -120,10 +125,14 @@ enum NtfyLine {
         line.count <= maxLine && (try? JSONDecoder().decode(Event.self, from: line))?.event == "open"
     }
 
-    static func body(_ line: Data) -> Data? {
+    static func body(_ line: Data) -> Data? { body(line, maximum: maxBody) }
+
+    static func companionBody(_ line: Data) -> Data? { body(line, maximum: 3072) }
+
+    private static func body(_ line: Data, maximum: Int) -> Data? {
         guard line.count <= maxLine,
               let wire = try? JSONDecoder().decode(Wire.self, from: line),
-              wire.event == "message", wire.message.utf8.count <= maxBody
+              wire.event == "message", wire.message.utf8.count <= maximum
         else { return nil }
         return Data(wire.message.utf8)
     }
@@ -245,7 +254,8 @@ struct RequestDetail: Codable, Equatable {
 
     func sealed(keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> Sealed {
         let plain = try plaintext()
-        let box = try RelayBox.seal(plain, key: keys.encKey, pid: keys.pid, kind: .req, nonce: nonce)
+        let box = try RelayBox.seal(plain, key: keys.encKey, pid: keys.pid,
+                                    kind: t == "practice" ? .practice : .req, nonce: nonce)
         return Sealed(box: box, ct: contentDigest(plain))
     }
 

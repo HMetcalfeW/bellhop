@@ -1,10 +1,5 @@
 import SwiftUI
 
-// The first-run guide the island's empty list shows. It draws
-// `SetupGuide` and nothing else: every word, dot and button comes from the model, and every click is a
-// `.setup(...)` target the controller routes. Built from the settings kit, so "Connect" here and the
-// switch on Settings → Hooks look like the same thing, which they are.
-
 struct SetupGuideView: View {
     let guide: SetupGuide
     let ui: IslandUI
@@ -12,15 +7,51 @@ struct SetupGuideView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            lead
-            ForEach(Array(guide.rows.enumerated()), id: \.element.agent) { index, row in
-                SetupRowView(row: row, place: RowPlace(index, of: guide.rows.count + (guide.login == nil ? 0 : 1)),
-                             ui: ui, icons: icons)
+            if let receipt = guide.receipt {
+                success(receipt)
+            } else {
+                lead
+                ForEach(Array(guide.rows.enumerated()), id: \.element.agent) { index, row in
+                    SetupRowView(row: row, place: RowPlace(index, of: guide.rows.count + (guide.login == nil ? 0 : 1)),
+                                 ui: ui, icons: icons)
+                }
             }
             if let login = guide.login {
                 SetupLoginRowView(row: login, place: .last, ui: ui)
             }
-            footer
+            if guide.receipt == nil { footer }
+        }
+    }
+
+    private func success(_ receipt: SetupReceipt) -> some View {
+        var format = Date.FormatStyle.dateTime.hour().minute().locale(RowLabels.clockLocale)
+        format.timeZone = RowLabels.clockTimeZone
+        let time = receipt.time.formatted(format)
+        let phone = IslandTarget.setup(.connectPhone)
+        let done = IslandTarget.setup(.done)
+        return SettingsRow(height: SetupLayout.success, place: guide.login == nil ? .only : .first,
+                           ruleFrom: SettingsGrid.tileEdge) {
+            SettingsTile(symbol: "checkmark", fill: Theme.fillTile).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Receiving events")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                Text("\(SystemRows.name(receipt.agent)) · \(time)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+            }
+            .padding(.leading, 12)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 12)
+            SettingsGroupButton(label: "Connect iPhone", hot: ui.hovered == phone)
+                .accessibilityHint("Optional. Opens Phone setup.")
+                .islandTarget(phone)
+                .id(phone)
+            SettingsSmallPrimaryButton(label: "Done", hot: ui.hovered == done)
+                .islandTarget(done)
+                .id(done)
+                .padding(.leading, 8)
         }
     }
 
@@ -56,6 +87,16 @@ struct SetupGuideView: View {
             .islandTarget(target)
             .id(target)
             Spacer(minLength: 0)
+            if guide.canRescan {
+                let rescan = IslandTarget.setup(.rescan)
+                Text("Rescan")
+                    .foregroundStyle(ui.hovered == rescan ? Theme.text1 : Theme.text2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(HoverFill(hot: ui.hovered == rescan, radius: 6))
+                    .islandTarget(rescan)
+                    .id(rescan)
+            }
         }
         .font(.system(size: 11))
         .padding(.horizontal, SettingsGrid.pad)
