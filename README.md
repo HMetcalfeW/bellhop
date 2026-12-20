@@ -4,18 +4,22 @@
 <h1 align="center">Bellhop</h1>
 
 <p align="center">
-  <strong>See agent requests in your MacBook&nbsp;notch.</strong><br>
-  Click a Claude Code or Codex session to return to its terminal or editor.
+  <strong>Follow Claude Code and Codex from your MacBook&nbsp;notch.</strong><br>
+  See which session needs an answer, then click it to jump to its terminal or editor.
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#features">Features</a> ·
+  <a href="#appearance">Appearance</a> ·
+  <a href="#keyboard">Keyboard</a> ·
   <a href="#how-it-works">How it works</a>
 </p>
 
 <p align="center">
-  <a href="docs/screens/3-expanded.png"><img src="docs/screens/3-expanded.png" width="620" alt="Bellhop’s expanded notch showing an agent question above sessions grouped by status"></a>
+  <a href="docs/screens/18-appearance-dune-sessions.png"><img src="docs/screens/18-appearance-dune-sessions.png" width="680" alt="Five sessions in the Dune palette, with a Claude Code question at the top and two subagents working below"></a><br>
+  <em>Dune with a Silk finish and Light at 80%.</em><br>
+  Appearance arrived after v0.2.0. <a href="#from-source">Build from <code>main</code></a> to try it.
 </p>
 
 ## Quick start
@@ -156,30 +160,61 @@ use the feature that needs it.
 
 ## Features
 
+Press **Control-Option-B** to open the island.
+
+- Click the agent count under a session to see its [subagent tree](docs/screens/15-codex-agents-expanded.png).
+- Press **Command-F** to [find a session](#find-a-session) by branch or pull request.
+- Click **+** to open [New task](#start-a-task) and launch Claude or Codex in a folder you choose.
+
+### Appearance
+
+Open **Settings → Appearance** to preview palettes on sample sessions.
+[Classic](docs/screens/18-appearance-classic.png), the default, uses a black background and the
+full set of [status colours](#sessions-and-states). [Focus](docs/screens/18-appearance-focus.png)
+keeps the black background and turns routine status dots grey.
+
+<p align="center">
+  <a href="docs/screens/18-appearance-glacier-sessions.png"><img src="docs/screens/18-appearance-glacier-sessions.png" width="48%" alt="Session list in Glacier, a blue and violet gradient"></a>
+  <a href="docs/screens/18-appearance-ember-sessions.png"><img src="docs/screens/18-appearance-ember-sessions.png" width="48%" alt="Session list in Ember, a warm pink and purple gradient"></a><br>
+  <em>The same five sessions in Glacier and Ember.</em>
+</p>
+
+For a gradient, choose **Glacier**, **Iris**, **Ember**, **Jade**, **Pearl** or **Dune**.
+**Custom** appears only if you have a saved custom palette. Pick a **Silk**,
+[Mist](docs/screens/18-appearance-mist-peek.png) or [Rim](docs/screens/18-appearance-rim-no-notch.png)
+finish and adjust **Light** from 10% to 100% in steps of 5%. **Reset** returns to Classic.
+
+<p align="center">
+  <a href="docs/screens/18-appearance-page-dune.png"><img src="docs/screens/18-appearance-page-dune.png" width="520" alt="Appearance settings with Dune selected, a sample session preview, finish choices and the Light slider at 80%"></a>
+</p>
+
+The camera area stays black. With macOS [Increase Contrast](docs/screens/18-appearance-page-contrast.png)
+on, the whole island turns black and the text and peek countdown brighten. Bellhop keeps your
+palette for when you turn it off.
+
 ### Sessions and states
 
-The island is flat black with white text in four levels, in the spirit of the macOS system UI.
-Colour appears in one place only, a small dot that says what state a session is in, so it reads
-at a glance:
+Each session has a status dot. The count beside the notch uses the same colours.
 
-| State     | Dot            | Meaning                                              |
-|-----------|----------------|------------------------------------------------------|
-| needs you | amber          | a question, a permission prompt, a plan to approve   |
-| your turn | green          | the agent finished; waiting for your next prompt     |
-| working   | blue           | thinking, running tools, or waiting on subagents     |
-| error     | red            | the turn failed (API error, etc.)                    |
-| ready     | grey           | session open, nothing asked yet                      |
+| State     | Classic | Focus and gradients | Meaning                                           |
+|-----------|---------|---------------------|---------------------------------------------------|
+| needs you | amber   | amber               | a question, permission request or plan to approve |
+| your turn | green   | grey                | the agent finished and awaits your next prompt    |
+| working   | blue    | grey                | thinking, running tools or waiting on subagents   |
+| error     | red     | red                 | the turn failed                                   |
+| ready     | grey    | grey                | the session is waiting for its first prompt       |
 
-![collapsed](docs/screens/1-collapsed.png)
+![Collapsed island with session dots on the left and a count on the right](docs/screens/1-collapsed.png)
 
-- **Collapsed**: wings either side of the notch, 44 pt each. Left: one dot per live session
-  (at most four, most urgent first). Right: a dot and one number for the most urgent class:
-  needs you (pulsing amber), else your turn (green), else working (blue). When nothing is working or needs you and every
-  finished session is older than 15 minutes, the wings hide and you see the bare notch.
-- **Peek**: when a session needs you or finishes, the island drops down for a few seconds
-  (needs you and errors 6 s, done 3 s; a thin line along the bottom counts it down) with a
-  sound (see [Sounds](#sounds)). Hovering it holds it open.
-- **Expanded**: click the notch, hover it, or press the hot key. The header counts sessions
+- **Collapsed.** Up to four session dots appear on the left, most urgent first. The right side
+  counts **needs you** and **error** together. Its dot pulses amber if any session needs you,
+  red for errors alone. Otherwise the count shows **your turn**, then **working** if no turn
+  is waiting. The session indicators hide when every session is ready or finished more than
+  15 minutes ago. A separate [grey ring](docs/screens/16-collapsed-notice-sessions.png) marks a notice.
+- **Peek.** The island drops down for six seconds when a session needs you or hits an error,
+  and for three seconds when it finishes. A thin line counts down the time left. Hover to keep
+  it open. Choose an alert for each event in [Sounds](#sounds).
+- **Expanded.** Click the notch, hover over it, or press the hot key. The header counts sessions
   and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title, then the
   worktree, the branch (or the commit, when detached) and the open pull request
   (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
@@ -194,16 +229,14 @@ at a glance:
 
 ![peek](docs/screens/2-peek-question.png)
 
-The agent icon is read at runtime from the apps and editor extensions installed on your Mac
-(Claude, ChatGPT/Codex, Antigravity, and the VS Code and Cursor extensions of the first two); nothing is bundled. Without one,
-a plain glyph shows (an asterisk for Claude, `</>` for Codex, an atom for Antigravity, a terminal for the rest). Icons keep their own colours; apart from them, colour appears only in the state dots. Rows keep their order while the pointer is over the island. With
-*Increase Contrast* on, text and the peek countdown get brighter; with *Reduce Motion* on, the
-collapsed island's pulsing dot holds still (the peek countdown still runs).
+Bellhop uses the icons and colours of the apps and editor extensions installed on your Mac.
+When it can’t find an icon, it shows an asterisk for Claude, `</>` for Codex, an atom for
+Antigravity or a terminal for other agents. Rows keep their order while the pointer is over the
+island. With *Reduce Motion* on, the collapsed dot holds still and the peek countdown still runs.
 
 ### Settings
 
-Click the gear in the open header and the island turns into the settings menu: six rows, each a
-page of its own.
+Click the gear in the open island to see the [settings menu](docs/screens/18-appearance-settings.png).
 
 - **Sounds** is the sound grid below.
 - **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
@@ -221,6 +254,7 @@ page of its own.
 - **General** has Open at Login, Open on hover, Keep history open (the history list starts open
   each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
   installed and stops every `gh` call when you turn it off.
+- [**Appearance**](#appearance) changes the island’s palette, finish and light.
 - **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
