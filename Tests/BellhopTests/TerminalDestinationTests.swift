@@ -40,12 +40,30 @@ import Testing
     @Test func discoveryReportsPermissionRefusalAndMalformedResults() {
         let denied = driver(run: { _, _, reply in reply(1, "Not authorized to send Apple events to Terminal. (-1743)") })
         let malformed = driver(run: { _, _, reply in reply(0, "Terminal diagnostic\n[\"Basic\"]") })
-        let cases: [(TerminalDriver, TerminalDestinationError)] = [(denied, .automationDenied), (malformed, .terminalFailed)]
+        let quit = driver(run: { _, _, reply in reply(0, "bellhop-terminal-not-running\n") })
+        let cases: [(TerminalDriver, TerminalDestinationError)] = [
+            (denied, .automationDenied), (malformed, .terminalFailed), (quit, .terminalNotRunning),
+        ]
         for (driver, error) in cases {
             var result: Result<[String], TerminalDestinationError>?
             driver.discoverProfiles(for: .appleTerminal) { result = $0 }
             #expect(result == .failure(error))
         }
+    }
+
+    @Test func coldProfileOperationsRefuseBeforeStartingTerminal() {
+        let driver = TerminalDriver(isInstalled: { $0 == .appleTerminal }, terminalRunning: { false },
+                                    profileWindowsVerified: true) { _, _, _ in
+            Issue.record("A cold profile operation tried to start Terminal")
+        }
+        var profiles: Result<[String], TerminalDestinationError>?
+        driver.discoverProfiles(for: .appleTerminal) { profiles = $0 }
+        #expect(profiles == .failure(.terminalNotRunning))
+
+        var deliveries: [TerminalDestinationError?] = []
+        driver.deliver("launcher", to: profileWindow("Basic")) { deliveries.append($0) }
+        #expect(deliveries == [.terminalNotRunning])
+        #expect(TerminalDestinationError.terminalNotRunning.message == "Open Terminal and try again.")
     }
 
     @Test func unavailableAndUnverifiedChoicesNeverDispatch() {
@@ -72,8 +90,8 @@ import Testing
         #expect(pendingProfiles == .failure(.unverified(.appleTerminal)))
     }
 
-    @Test(arguments: [false, true])
-    func baselineUsesTheExistingTerminalWindowPlan(running: Bool) {
+    @Test(arguments: [false, true], [Int32(0), SIGTERM])
+    func baselineUsesTheExistingTerminalWindowPlan(running: Bool, status: Int32) {
         let command = TaskLauncher.command(hook: URL(fileURLWithPath: "/a 'quoted'/hook"), id: UUID())
         var calls = 0
         let driver = TerminalDriver(isInstalled: { $0 == .appleTerminal }, terminalRunning: { running },
@@ -81,11 +99,11 @@ import Testing
             calls += 1
             #expect(executable == Jumper.osascript)
             #expect(args == ["-e", Jumper.resumeScript(Jumper.resumePlan(terminalRunning: running), command: command)])
-            reply(0, "")
+            reply(status, "")
         }
         var replies: [TerminalDestinationError?] = []
         driver.deliver(command, to: .default) { replies.append($0) }
-        #expect(replies == [nil])
+        #expect(replies == [status == 0 ? nil : .timedOut])
         #expect(calls == 1)
     }
 
@@ -130,22 +148,49 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: spool.path).isEmpty)
     }
 
-    @Test func profileScriptRequiresAnIdleTabWithTheOriginalTTYBeforeSettingAndDispatching() throws {
+    @Test func profileScriptsCheckThatTerminalIsRunningBeforeSendingEvents() throws {
+        let guardLine = "if not running then return \"bellhop-terminal-not-running\""
+        let discovery = TerminalDriver.profileNamesScript.components(separatedBy: guardLine)
+        try #require(discovery.count == 2)
+        #expect(!discovery[0].contains("every settings set"))
+        #expect(discovery[1].contains("every settings set"))
+
+        let launch = TerminalDriver.profileWindowScript.components(separatedBy: guardLine)
+        try #require(launch.count == 3)
+        #expect(!launch[0].contains("every settings set"))
+        #expect(launch[1].contains("every settings set"))
+        #expect(launch[2].contains("set createdTab to do script \"\""))
+    }
+
+    @Test func profileScriptRequiresTheOriginalWindowAndItsOnlyIdleTabBeforeSettingAndDispatching() throws {
         let script = TerminalDriver.profileWindowScript
-        let gate = "if (busy of createdTab) or (tty of createdTab) is not createdTTY then return \"bellhop-window-unavailable\""
+        let gate = "if targetTab is missing value then return \"bellhop-window-unavailable\""
         let phases = script.components(separatedBy: gate)
         try #require(phases.count == 3)
+        #expect(phases[0].contains("set knownWindowIDs to id of every window"))
         #expect(phases[0].contains("set createdTab to do script \"\"\n"))
         #expect(phases[0].contains("set createdTTY to tty of createdTab"))
-        #expect(phases[1].contains("set current settings of createdTab to chosenSettings"))
-        #expect(phases[1].contains("my textID(name of current settings of createdTab) is not requestedID"))
-        #expect(phases[2].contains("do script launchCommand in createdTab"))
+        #expect(phases[0].contains("(contents of candidateID) is not in knownWindowIDs"))
+        #expect(phases[0].contains("if createdWindowID is not missing value then return \"bellhop-window-unavailable\""))
+        #expect(phases[0].contains("my readyTab(createdWindowID, createdTTY, 30)"))
+        #expect(phases[1].contains("set current settings of targetTab to chosenSettings"))
+        #expect(phases[1].contains("my textID(name of current settings of targetTab) is not requestedID"))
+        #expect(phases[1].contains("my readyTab(createdWindowID, createdTTY, 0)"))
+        #expect(phases[2].contains("do script launchCommand in targetTab"))
+        let validation = try #require(phases[2].components(separatedBy: "on readyTab(").last)
+        #expect(validation.contains("if not (exists window id windowID) then return missing value"))
+        #expect(validation.contains("if (count of tabs of window id windowID) is not 1 then return missing value"))
+        #expect(validation.contains("a reference to tab 1 of window id windowID"))
+        #expect(validation.contains("if (tty of targetTab) is not originalTTY then return missing value"))
+        #expect(validation.contains("if not (busy of targetTab) then return targetTab"))
         #expect(script.components(separatedBy: "do script launchCommand").count == 2)
+        #expect(!script.contains("close "))
         #expect(!script.contains("default settings"))
         #expect(!script.contains("System Events"))
     }
 
-    @MainActor @Test(arguments: [TerminalDestinationError.profileUnavailable, .windowUnavailable, .automationDenied, .timedOut])
+    @MainActor @Test(arguments: [TerminalDestinationError.profileUnavailable, .terminalNotRunning,
+                                 .windowUnavailable, .automationDenied, .timedOut])
     func failedProfileLaunchRevokesTheRequestWithoutFallback(_ error: TerminalDestinationError) throws {
         let folder = try scratch()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -158,6 +203,7 @@ import Testing
             id = launchID(args)
             switch error {
             case .profileUnavailable: reply(0, "bellhop-profile-unavailable\n")
+            case .terminalNotRunning: reply(0, "bellhop-terminal-not-running\n")
             case .windowUnavailable: reply(0, "bellhop-window-unavailable\n")
             case .automationDenied: reply(1, "Not authorized to send Apple events to Terminal. (-1743)")
             case .timedOut: reply(SIGTERM, "")

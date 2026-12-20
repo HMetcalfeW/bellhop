@@ -45,6 +45,7 @@ enum TerminalDestinationError: Error, Equatable {
     case appUnavailable(TerminalDestination.App)
     case unverified(TerminalDestination.App)
     case profileUnavailable
+    case terminalNotRunning
     case windowUnavailable
     case automationDenied
     case timedOut
@@ -55,6 +56,7 @@ enum TerminalDestinationError: Error, Equatable {
         case .appUnavailable(let app): "\(app.name) is unavailable. Choose another terminal and try again."
         case .unverified(let app): "This launch option is unavailable in \(app.name). Choose another destination."
         case .profileUnavailable: "The selected Terminal profile is unavailable. Choose another profile."
+        case .terminalNotRunning: "Open Terminal and try again."
         case .windowUnavailable: "The new Terminal window isn’t ready. Check Terminal and try again."
         case .automationDenied: "Allow Bellhop to control Terminal in Automation settings."
         case .timedOut: "Terminal didn’t start the launcher in time. Try again."
