@@ -1147,6 +1147,9 @@ enum PhoneSettingsDemoState: String, CaseIterable {
     case companionCompare = "companion-compare", companionAwaiting = "companion-awaiting"
     case companionSubscribe = "companion-subscribe", companionPractice = "companion-practice"
     case companionReady = "companion-ready", companionExpired = "companion-expired"
+    case companionAlertSettings = "companion-alert-settings"
+    case upgradeInstall = "upgrade-install", upgradeResume = "upgrade-resume"
+    case upgradePracticing = "upgrade-practicing", upgradeRetry = "upgrade-retry", upgradeReady = "upgrade-ready"
 
     var fileName: String { self == .rootPaused ? "settings-\(rawValue)" : "settings-phone-\(rawValue)" }
 
@@ -1155,22 +1158,27 @@ enum PhoneSettingsDemoState: String, CaseIterable {
         case .externalOn: return .phone(.toggleExternalAlerts)
         case .mixed: return .phone(.toggleMoment(.claude, .finished))
         case .disconnect: return .phone(.cancelDisconnect)
+        case .upgradeResume: return .phone(.cancelPairing)
         default: return nil
         }
     }
 
     @MainActor
     func makeModel() -> SettingsModel {
+        let upgradePairing = [.upgradePracticing, .upgradeRetry, .upgradeReady].contains(self)
         let phone = PhoneSettingsModel(previewSetup: setupFixture,
                                        previewCompanionStatus: companionStatus,
-                                       previewCompanionPairing: [.companionPair, .companionCompare, .companionAwaiting].contains(self),
+                                       previewCompanionPairing: upgradePairing ||
+                                           [.companionPair, .companionCompare, .companionAwaiting].contains(self),
                                        previewAwaitingPhone: self == .companionAwaiting,
+                                       previewUpgradeStatus: upgradeStatus,
+                                       previewUpgradingCompanion: upgradePairing || self == .upgradeInstall,
                                        externalAlertsEnabled: self == .externalOn,
                                        copy: { _ in false })
         phone.notifications = PhoneNotifications(secrets: FixtureStore(data: configFixture),
                                                  presence: FixturePresence(), clock: FixtureClock(),
                                                  makeTransport: { _, _ in FixtureTransport() })
-        phone.confirmingDisconnect = self == .disconnect
+        if self == .disconnect { phone.askDisconnect() }
         if companionStatus != nil { phone.setCompanionApproval = { _, _ in } }
         if self == .testError { phone.testResult = .failed }
         return SettingsModel.demo(route: route, phone: phone)
@@ -1179,10 +1187,12 @@ enum PhoneSettingsDemoState: String, CaseIterable {
     private var route: SettingsRoute {
         switch self {
         case .rootPaused: return .root
-        case .companionInstall: return .phoneInstall
-        case .manual, .scan, .compare, .expired, .companionPair, .companionCompare, .companionAwaiting:
+        case .companionInstall, .upgradeInstall: return .phoneInstall
+        case .manual, .scan, .compare, .expired, .companionPair, .companionCompare, .companionAwaiting,
+             .upgradePracticing, .upgradeRetry, .upgradeReady:
             return .phonePairing
         case .mixed: return .phoneAlerts(.claude)
+        case .companionAlertSettings: return .phoneAlertSettings
         case .subscription: return .phoneSubscription
         default: return .phone
         }
@@ -1203,8 +1213,16 @@ enum PhoneSettingsDemoState: String, CaseIterable {
         switch self {
         case .companionSubscribe: .waitingForSubscription
         case .companionPractice: .practiceFailed
-        case .companionReady: .ready
+        case .companionReady, .companionAlertSettings, .upgradeReady: .ready
         case .companionExpired: .subscriptionExpired
+        default: nil
+        }
+    }
+
+    private var upgradeStatus: CompanionStatus? {
+        switch self {
+        case .upgradeResume, .upgradeRetry: .practiceFailed
+        case .upgradePracticing: .practicing
         default: nil
         }
     }

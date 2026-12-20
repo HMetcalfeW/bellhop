@@ -6,12 +6,14 @@ import Testing
 @Suite
 @MainActor
 struct CompanionTests {
-    @Test(arguments: [false, true])
-    func bothComparisonsAreRequired(macFirst: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func bothComparisonsAreRequired(macFirst: Bool, upgrading: Bool) async throws {
         let rig = try CompanionRig()
+        let source = upgrading ? try rig.installLegacy(approvals: true) : nil
+        let previous = rig.store.data
         let pairing = PhonePairing(clock: rig.clock, randomBytes: { RelayVectors.secret },
                                    sleep: { try await rig.clock.sleep($0) }, makeTransport: { _, _ in rig.relay })
-        pairing.startCompanion()
+        pairing.startCompanion(upgradingFrom: source?.pairingId)
         rig.relay.emitOpen()
         try #require(await approvalEventually {
             if case .scan = pairing.state { return true }
@@ -32,11 +34,19 @@ struct CompanionTests {
         rig.relay.emit(forged)
         if macFirst { pairing.confirmCompanion(using: rig.notifications) } else { rig.relay.emit(confirm) }
         await approvalSettle()
-        #expect(rig.store.data == nil)
+        #expect(rig.store.data == previous)
+        #expect(rig.notifications.companionUpgradeStatus == nil)
         #expect(!rig.responses("paired").contains { $0["nonce"] as? String == nonce })
         #expect(pairing.isAwaitingCompanion == macFirst)
         if macFirst { rig.relay.emit(confirm) } else { pairing.confirmCompanion(using: rig.notifications) }
         try #require(await approvalEventually { rig.responses("paired").count == 1 })
+        if upgrading {
+            #expect(rig.store.data == previous)
+            #expect(rig.notifications.companionUpgradeStatus == .waitingForSubscription)
+            #expect(rig.notifications.companionStatus == nil)
+            #expect(rig.notifications.approvalLink?.config == source)
+            return
+        }
         let stored = try rig.stored()
         #expect(stored.companion?.subscription == nil)
         #expect(stored.approval.isEmpty)
@@ -122,6 +132,246 @@ struct CompanionTests {
         if mode == "readback-failed" { #expect(rig.acknowledgements().isEmpty) }
         #expect(rig.responses("subscribed").count == 1)
         #expect(rig.listening.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func upgradeKeepsLegacyDeliveryUntilTheCurrentSignedPracticeSucceeds(approvals: Bool) async throws {
+        let rig = try CompanionRig()
+        let source = try rig.installLegacy(approvals: approvals)
+        let sourceID = try #require(source.pairingId)
+        let sourceTopic = try #require(source.keys?.alertTopic)
+        let originalSubscription = rig.notifications.subscription
+        var departingOwners: [Set<String>] = []
+        rig.notifications.onCompanionApprovalOwnersChange = { departingOwners.append($0) }
+
+        rig.pushes.suspend = true
+        defer { rig.pushes.finishPendingSend(.failed) }
+        let practice = try await rig.startUpgrade(from: sourceID)
+        let generation = rig.notifications.companionGeneration
+        #expect(try rig.stored() == source)
+        #expect(rig.notifications.subscription == originalSubscription)
+        #expect(rig.notifications.companionPairingID == nil)
+        #expect(rig.notifications.companionStatus == nil)
+        #expect(rig.notifications.approvalLink?.config == (approvals ? source : nil))
+
+        try rig.notifications.setAwayMinutes(9)
+        try rig.notifications.setOnlyWhenAway(false)
+        try rig.notifications.setSessionNameOnLockScreen(true)
+        try rig.notifications.setAlertEnabled(false, bucket: "claude", moment: .attention)
+        let latest = try rig.stored()
+        #expect(rig.notifications.companionGeneration == generation)
+        try await rig.notifications.sendTestAlert()
+        #expect(rig.relay.publishes(on: sourceTopic).count == 1)
+        #expect(rig.pushes.bodies.count == 1)
+        #expect(departingOwners.isEmpty)
+
+        rig.relay.emit(rig.phone.reply(practice))
+        await approvalSettle()
+        #expect(try rig.stored() == latest)
+        #expect(rig.acknowledgements().isEmpty)
+        rig.pushes.suspend = false
+        rig.pushes.finishPendingSend(.accepted)
+
+        try #require(await approvalEventually { rig.acknowledgements().map(\.r) == ["applied"] })
+        let stored = try rig.stored()
+        #expect(stored.companion?.ready == true)
+        #expect(stored.pairingId == rig.keys.pid)
+        #expect(stored.secret != source.secret)
+        #expect(stored.server == RelayConfig.defaultServer)
+        #expect(stored.token == nil)
+        #expect(stored.phoneKey == rig.phone.publicKey)
+        #expect(stored.alerts == latest.alerts)
+        #expect(stored.onlyWhenAway == latest.onlyWhenAway)
+        #expect(stored.awayMinutes == latest.awayMinutes)
+        #expect(stored.sessionNameOnLockScreen == latest.sessionNameOnLockScreen)
+        #expect(stored.categories == latest.categories)
+        #expect(stored.paused == latest.paused)
+        #expect(stored.approval.isEmpty)
+        #expect(rig.notifications.subscription == nil)
+        #expect(rig.notifications.companionUpgradeStatus == nil)
+        #expect(rig.notifications.companionStatus == .ready)
+        #expect(rig.notifications.didCompleteCompanionUpgrade(from: sourceID))
+        #expect(rig.notifications.companionGeneration == generation)
+        #expect(departingOwners == (approvals ? [Set(["claude", "codex"])] : []))
+        try await rig.notifications.sendTestAlert()
+        #expect(rig.relay.publishes(on: sourceTopic).count == 1)
+        #expect(rig.pushes.bodies.last?["kind"] == "bellhop")
+    }
+
+    @Test(arguments: ["deny", "push-failed", "save-failed", "readback-failed", "reconnect", "pause", "sleep"])
+    func upgradeCanRetryWithoutSwitchingOnAnEarlierPractice(mode: String) async throws {
+        let rig = try CompanionRig()
+        let source = try rig.installLegacy(approvals: true)
+        let sourceID = try #require(source.pairingId)
+        if mode == "push-failed" { rig.pushes.result = .failed }
+        let old = try await rig.startUpgrade(from: sourceID)
+        let generation = rig.notifications.companionGeneration
+        switch mode {
+        case "reconnect":
+            rig.relay.failStream(since: "0s")
+            try #require(await approvalEventually {
+                rig.notifications.companionGeneration != generation && rig.clock.sleepRequests.contains(1)
+            })
+            rig.clock.advance(by: 1)
+            try #require(await approvalEventually { rig.relay.streamCalls.count == 2 })
+            rig.relay.emitOpen()
+        case "pause":
+            try rig.notifications.setPaused(true)
+            rig.relay.emit(rig.phone.reply(old))
+            rig.notifications.startCompanionUpgradePractice()
+            #expect(rig.pushes.bodies.count == 1)
+            try rig.notifications.setPaused(false)
+            rig.relay.emitOpen()
+        case "sleep":
+            rig.notifications.companionSleepChanged(true)
+            rig.relay.emit(rig.phone.reply(old))
+            rig.notifications.startCompanionUpgradePractice()
+            #expect(rig.pushes.bodies.count == 1)
+            rig.notifications.companionSleepChanged(false)
+            rig.relay.emitOpen()
+        default:
+            if mode == "save-failed" { rig.store.failSave = true }
+            if mode == "readback-failed" { rig.failUpgradeReadback() }
+            rig.relay.emit(rig.phone.reply(old, decision: mode == "deny" ? "deny" : "allow"))
+            try #require(await approvalEventually {
+                rig.notifications.companionUpgradeStatus == .practiceFailed
+            })
+            rig.store.failSave = false
+            rig.store.onLoad = nil
+            rig.pushes.result = .accepted
+        }
+        #expect(try rig.stored() == source)
+        #expect(rig.acknowledgements().allSatisfy { $0.r != "applied" })
+        rig.notifications.startCompanionUpgradePractice()
+        try #require(await approvalEventually { rig.pushes.bodies.count == 2 })
+        let current = try #require(rig.practice())
+        #expect(current.detail.rid != old.detail.rid)
+        rig.relay.emit(rig.phone.reply(old))
+        rig.relay.emit(rig.phone.reply(current))
+        try #require(await approvalEventually { rig.acknowledgements().last?.r == "applied" })
+        #expect(rig.acknowledgements().filter { $0.r == "applied" }.map(\.rid) == [current.detail.rid])
+    }
+
+    @Test func expiredUpgradeSubscriptionNeedsANewEndpointBeforePractice() async throws {
+        let rig = try CompanionRig()
+        let source = try rig.installLegacy(approvals: false)
+        let sourceID = try #require(source.pairingId)
+        let expired = CompanionRig.subscription()
+        rig.pushes.result = .expired
+        let old = try await rig.startUpgrade(from: sourceID, subscription: expired)
+        try #require(await approvalEventually { rig.notifications.companionUpgradeStatus == .subscriptionExpired })
+        #expect(try rig.stored() == source)
+
+        rig.pushes.result = .accepted
+        let staleChallenge = try await rig.confirm(39)
+        rig.relay.emit(try rig.subscribe(staleChallenge, subscription: expired))
+        await approvalSettle()
+        #expect(rig.notifications.companionUpgradeStatus == .subscriptionExpired)
+        #expect(rig.responses("subscribed").count == 1)
+        #expect(rig.pushes.bodies.count == 1)
+
+        let newChallenge = try await rig.confirm(40)
+        let renewed = CompanionRig.subscription("renewed")
+        rig.relay.emit(try rig.subscribe(newChallenge, subscription: renewed))
+        try #require(await approvalEventually { rig.pushes.bodies.count == 2 })
+        let current = try #require(rig.practice())
+        #expect(current.detail.rid != old.detail.rid)
+        rig.relay.emit(rig.phone.reply(old))
+        rig.relay.emit(rig.phone.reply(current))
+        try #require(await approvalEventually { rig.acknowledgements().map(\.r) == ["applied"] })
+        #expect(try rig.stored().companion?.subscription == renewed)
+    }
+
+    @Test(arguments: ["cancel", "stale-source", "disconnect", "failed-stop"])
+    func discardedOrStoppedUpgradesCannotPromoteWithAnInFlightAllow(mode: String) async throws {
+        let rig = try CompanionRig()
+        let source = try rig.installLegacy(approvals: true)
+        let sourceID = try #require(source.pairingId)
+        rig.pushes.suspend = true
+        defer { rig.pushes.finishPendingSend(.failed) }
+        let practice = try await rig.startUpgrade(from: sourceID)
+        rig.relay.emit(rig.phone.reply(practice))
+        await approvalSettle()
+
+        var replacement: RelayConfig? = source
+        switch mode {
+        case "cancel":
+            rig.notifications.cancelCompanionUpgrade()
+        case "stale-source":
+            replacement = RelayConfig(secret: Data(repeating: 35, count: 32))
+            rig.store.data = try StrictJSON.encode(replacement)
+        case "disconnect":
+            try rig.notifications.unpair()
+            replacement = nil
+        default:
+            rig.store.failSave = true
+            #expect(throws: PhoneNotifications.Failure.pauseFailed) { try rig.notifications.setPaused(true) }
+            #expect(rig.notifications.pendingStop == .pause)
+        }
+        rig.pushes.finishPendingSend(.accepted)
+        rig.relay.emit(rig.phone.reply(practice))
+        if mode == "stale-source" {
+            try #require(await approvalEventually { rig.notifications.companionUpgradeStatus == nil })
+        } else {
+            await approvalSettle()
+        }
+        #expect(rig.notifications.companionStatus == nil)
+        #expect(rig.notifications.companionUpgradeStatus == (mode == "failed-stop" ? .needsPractice : nil))
+        #expect(!rig.notifications.didCompleteCompanionUpgrade(from: sourceID))
+        #expect(rig.acknowledgements().isEmpty)
+        #expect(try rig.store.data.map { try JSONDecoder().decode(RelayConfig.self, from: $0) } == replacement)
+    }
+
+    @Test(arguments: [false, true])
+    func uncertainReadbackWithholdsSuccessAndReloadNeverReplacesAnUnrelatedRecord(unrelated: Bool) async throws {
+        let rig = try CompanionRig()
+        let source = try rig.installLegacy(approvals: false)
+        let sourceID = try #require(source.pairingId)
+        let practice = try await rig.startUpgrade(from: sourceID)
+        let other = RelayConfig(secret: Data(repeating: 35, count: 32))
+        rig.failUpgradeReadback(replacement: unrelated ? try StrictJSON.encode(other) : nil, failRollback: !unrelated)
+        rig.relay.emit(rig.phone.reply(practice))
+
+        try #require(await approvalEventually { rig.notifications.state == .unavailable })
+        #expect(rig.notifications.pairingNeedsVerification)
+        #expect(rig.notifications.companionUpgradeStatus == nil)
+        #expect(rig.notifications.companionPairingID == nil)
+        #expect(rig.acknowledgements().isEmpty)
+        if unrelated { #expect(try rig.stored() == other) }
+
+        rig.store.onLoad = nil
+        rig.store.failSave = false
+        rig.notifications.reload()
+        #expect(try rig.stored() == (unrelated ? other : source))
+        #expect(rig.notifications.companionStatus == nil)
+        #expect(!rig.notifications.pairingNeedsVerification)
+        #expect(!rig.notifications.didCompleteCompanionUpgrade(from: sourceID))
+    }
+
+    @Test func upgradeCannotStageOnFreshOrStaleRecordsOrWithPrearmedCredentials() throws {
+        let rig = try CompanionRig()
+        let source = try rig.installLegacy(approvals: false)
+        let sourceID = try #require(source.pairingId)
+        var candidate = rig.candidateConfig()
+        #expect(throws: PhoneNotifications.Failure.alreadyPaired) { try rig.notifications.installPairing(candidate) }
+        #expect(throws: PhoneNotifications.Failure.notPaired) {
+            try rig.notifications.stageCompanionUpgrade(candidate, from: "stale")
+        }
+        candidate.secret = source.secret
+        #expect(throws: PhoneNotifications.Failure.invalidPairing) {
+            try rig.notifications.stageCompanionUpgrade(candidate, from: sourceID)
+        }
+        candidate = rig.candidateConfig()
+        candidate.approval["claude"] = true
+        #expect(throws: PhoneNotifications.Failure.invalidPairing) {
+            try rig.notifications.stageCompanionUpgrade(candidate, from: sourceID)
+        }
+        candidate = rig.candidateConfig(subscription: CompanionRig.subscription())
+        #expect(throws: PhoneNotifications.Failure.invalidPairing) {
+            try rig.notifications.stageCompanionUpgrade(candidate, from: sourceID)
+        }
+        #expect(try rig.stored() == source)
+        #expect(rig.relay.streamCalls.isEmpty)
     }
 
     @Test func lostResponsesCanBeRetriedWithoutReplacingAReadySubscription() async throws {
@@ -399,11 +649,19 @@ struct CompanionTests {
 }
 
 @MainActor
-private final class CompanionRig {
+final class CompanionRig {
     final class Pushes {
         var bodies: [[String: String]] = []
         var result: WebPushResult = .accepted
         var counter: UInt8 = 20
+        var suspend = false
+        var pending: CheckedContinuation<WebPushResult, Never>?
+
+        func finishPendingSend(_ result: WebPushResult) {
+            let send = pending
+            pending = nil
+            send?.resume(returning: result)
+        }
     }
 
     let clock = ManualScheduler()
@@ -427,6 +685,7 @@ private final class CompanionRig {
                                            }, companionSender: { _, _, data in
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             pushes.bodies.append(json?.mapValues { String(describing: $0) } ?? [:])
+            if pushes.suspend { return await withCheckedContinuation { pushes.pending = $0 } }
             return pushes.result
         })
     }
@@ -439,16 +698,59 @@ private final class CompanionRig {
                             auth: nonce(12))
     }
 
-    func install(subscription: WebPushSubscription? = nil, ready: Bool = false) throws {
+    func candidateConfig(subscription: WebPushSubscription? = nil, ready: Bool = false) -> RelayConfig {
         var config = RelayConfig(secret: RelayVectors.secret, phoneKey: phone.publicKey)
         config.pageURL = PhonePairing.companionURL.absoluteString
         config.companion = CompanionEnrollment(vapidKey: P256.Signing.PrivateKey().rawRepresentation,
                                                subscription: subscription, practiced: ready)
+        return config
+    }
+
+    func install(subscription: WebPushSubscription? = nil, ready: Bool = false) throws {
+        let config = candidateConfig(subscription: subscription, ready: ready)
         if ready {
             store.data = try StrictJSON.encode(config)
             notifications.reload()
         } else {
             #expect(try notifications.installPairing(config) == .verified)
+        }
+    }
+
+    func installLegacy(approvals: Bool) throws -> RelayConfig {
+        var config = RelayConfig(secret: Data(repeating: 33, count: 32),
+                                 phoneKey: approvals ? RelayTestPhone().publicKey : nil)
+        config.server = "https://legacy.example"
+        config.token = "synthetic"
+        config.categories = ["read": false]
+        if approvals { config.approval = ["claude": true, "codex": true] }
+        try #require(notifications.installPairing(config) == .verified)
+        return config
+    }
+
+    func startUpgrade(from sourceID: String, subscription: WebPushSubscription? = nil) async throws -> FakePhone.Opened {
+        try notifications.stageCompanionUpgrade(candidateConfig(), from: sourceID)
+        relay.emitOpen()
+        let challenge = try await confirm(38)
+        relay.emit(try subscribe(challenge, subscription: subscription ?? Self.subscription()))
+        try #require(await approvalEventually { pushes.bodies.count == 1 && (!pushes.suspend || pushes.pending != nil) })
+        return try #require(practice())
+    }
+
+    func failUpgradeReadback(replacement: Data? = nil, failRollback: Bool = false) {
+        var loads = 0
+        var attempted: Data?
+        store.onLoad = { [weak store] in
+            guard let store else { return }
+            loads += 1
+            switch loads {
+            case 2:
+                attempted = store.data
+                store.data = replacement ?? Data()
+            case 3:
+                if replacement == nil { store.data = attempted }
+                if failRollback { store.failSave = true }
+            default: break
+            }
         }
     }
 

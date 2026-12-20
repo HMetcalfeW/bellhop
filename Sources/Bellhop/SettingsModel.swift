@@ -223,6 +223,7 @@ final class SettingsModel {
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
+    private var phoneAlertMomentsParent: SettingsRoute = .phone
     let agents: AgentsSettingsModel
     /// A snapshot cannot scroll: how far down the Agents list is drawn. Only `demo` sets it; a live list ignores it.
     private(set) var agentsScroll = AgentsSnapshotScroll()
@@ -355,7 +356,7 @@ final class SettingsModel {
     var currentSlot: SoundSlot? {
         switch route {
         case .picker(let s), .clip(let s): s
-        case .root, .main, .phone, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
+        case .root, .main, .phone, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlertSettings, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
              .general, .appearance, .waitingShortcut, .about, .agents, nil: nil
         }
     }
@@ -497,8 +498,13 @@ final class SettingsModel {
             switch route {
             case .clip(let slot): go(.picker(slot))
             case .phonePairing:
-                go(phone.pairingCompanion && phone.state == .unpaired ? .phoneInstall : .phone)
-            case .phoneInstall, .phoneSubscription, .phoneAlerts: go(.phone)
+                if phone.upgradingCompanion {
+                    go(phone.canStartCompanionUpgradePairing ? .phoneInstall : .phone)
+                } else {
+                    go(phone.pairingCompanion && phone.state == .unpaired ? .phoneInstall : .phone)
+                }
+            case .phoneInstall, .phoneSubscription, .phoneAlertSettings: go(.phone)
+            case .phoneAlerts: go(phoneAlertMomentsParent)
             case .smartModel, .smartSent: go(.smart)
             case .phone:
                 if phone.confirmingDisconnect { phone.dismissDisconnect() } else { go(.root) }
@@ -719,7 +725,7 @@ final class SettingsModel {
         if !on { smart.commitDrafts() }
     }
 
-    /// The island closed: preserve the sound editor draft, discard any unfinished phone setup.
+    /// The island closed: preserve the sound editor draft and discard private pairing details.
     func islandClosed() {
         if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
         smart.commitDrafts()
@@ -867,9 +873,20 @@ final class SettingsModel {
         let wasPrivate = route?.showsPrivatePhoneDetails == true
         let isPrivate = r?.showsPrivatePhoneDetails == true
         if isPrivate && !wasPrivate { effect(.protectPhonePairing(true)) }
-        if wasPrivate && !isPrivate { MainActor.assumeIsolated { phone.clearPairing() } }
+        if (wasPrivate && !isPrivate) || (route == .phoneInstall && r != .phonePairing) {
+            MainActor.assumeIsolated { phone.clearPairing(keepingUpgradeIntent: r == .phoneInstall) }
+        }
         if r == .root || r == nil { phone.clearPageFeedback() }
-        direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
+        if case .phoneAlerts = r {
+            phoneAlertMomentsParent = route == .phoneAlertSettings ? .phoneAlertSettings : .phone
+        } else {
+            phoneAlertMomentsParent = .phone
+        }
+        if case .phoneAlerts = route, r == .phoneAlertSettings {
+            direction.forward = false
+        } else {
+            direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
+        }
         route = r
         if r == .smart { smart.pageOpened() }
         if r == .smartModel { smart.controls.loadModels() }
@@ -1072,6 +1089,8 @@ extension SettingsModel {
         case .connectCompanion:
             go(phone.state == .unpaired ? .phoneInstall : .phone)
             if !isShown { navigate(.open) }
+        case .upgradeCompanion:
+            if let destination = phone.beginCompanionUpgrade() { go(destination) }
         case .startCompanionPairing:
             go(.phonePairing)
             phone.startPairing(companion: true)
@@ -1093,11 +1112,13 @@ extension SettingsModel {
                 go(.phone)
                 if installation == .verified { sendPairingTest() }
             }
-        case .cancelPairing: go(.phone)
+        case .cancelPairing:
+            if route == .phone || phone.upgradingCompanion { phone.cancelCompanionUpgrade() }
+            if route != .phone { go(.phone) }
+        case .alertSettings: go(.phoneAlertSettings)
         case .moments(let agent): go(.phoneAlerts(agent))
         case .askDisconnect, .askRepairCompanion:
-            phone.confirmingDisconnect = true
-            phone.confirmingRepair = action == .askRepairCompanion
+            phone.askDisconnect(repair: action == .askRepairCompanion)
             clearKeyFocus()
         case .cancelDisconnect: phone.dismissDisconnect()
         case .sendTest:
@@ -1110,8 +1131,7 @@ extension SettingsModel {
             case .retryPause: phone.retryPause()
             default:
                 let repair = phone.confirmingRepair
-                phone.disconnect()
-                if phone.state == .unpaired {
+                if phone.disconnect() {
                     effect(.setExternalPhoneAlerts(false))
                     if repair { performPhoneAction(.startCompanionPairing) }
                 }
@@ -1258,7 +1278,7 @@ extension SettingsModel {
         case .smart: smartKeyRows
         case .smartModel: smart.modelKeyRows
         case .smartSent: []
-        case .phone, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlerts:
+        case .phone, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlertSettings, .phoneAlerts:
             phone.keyActions(for: route).map(SettingsAction.phone)
         case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
@@ -1752,7 +1772,7 @@ enum SettingsRows {
     static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
         case .picker(let s), .clip(let s): context(s)
-        case .root, .main, .phone, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
+        case .root, .main, .phone, .phoneInstall, .phonePairing, .phoneSubscription, .phoneAlertSettings, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
              .general, .appearance, .waitingShortcut, .about, .agents, nil: ""
         }
     }

@@ -196,6 +196,12 @@ pairing. The phone confirmation is issued only after the user confirms the six d
 iPhone. The Mac stores the paired public key, relay pairing material, VAPID signing key and
 verified push subscription in its Keychain. Re-pairing rotates the pairing material and keys.
 
+When upgrading from ntfy, the Mac stages the new pairing in memory. The saved ntfy pairing
+continues handling regular alerts until the Mac verifies a successful signed practice Allow
+and verifies the Keychain replacement. Only the upgrade pairing receives the practice alert.
+Canceling the upgrade or quitting Bellhop before cutover discards the staged pairing. The
+user can begin again with a fresh code.
+
 ### Companion controls
 
 Companion boxes use kind `companion`. The phone sends version 1 `confirm`, `subscribe` and

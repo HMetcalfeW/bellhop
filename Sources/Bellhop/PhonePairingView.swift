@@ -9,6 +9,10 @@ struct PhonePairingPage: View {
         MenuPage {
             if model.route == .phoneInstall {
                 install
+            } else if model.route == .phonePairing, model.phone.upgradeNeedsPairingReload {
+                returnToPhone(
+                    title: "Check the saved pairing",
+                    detail: "Bellhop couldn’t verify the upgrade in Keychain. Open Phone settings and choose Reload to check the saved pairing.")
             } else if model.route == .phonePairing {
                 switch model.phone.setupState {
                 case .preparing:
@@ -22,23 +26,42 @@ struct PhonePairingPage: View {
                 case .failed(let reason):
                     retry(pairingError(reason))
                 case .idle:
-                    if model.phone.finishedCompanionPairing {
+                    if let status = model.phone.upgradeStatus {
+                        upgradeProgress(status)
+                    } else if model.phone.finishedCompanionPairing {
                         pairedCompanion
                     } else {
                         retry("Pairing is ready to start.")
                     }
                 }
                 if let notice = model.phone.notice { PhoneStatusLine(status: notice) }
-            } else if model.route == .phoneSubscription, let setup = model.phone.subscription {
-                subscription(setup, settingUp: false)
-                if let notice = model.phone.notice { PhoneStatusLine(status: notice) }
+            } else if model.route == .phoneSubscription {
+                if let setup = model.phone.subscription {
+                    subscription(setup, settingUp: false)
+                    if let notice = model.phone.notice { PhoneStatusLine(status: notice) }
+                } else {
+                    returnToPhone(title: "Subscription details are unavailable",
+                                  detail: "Open Phone settings to check your current pairing.")
+                }
             }
         }
     }
 
+    private func returnToPhone(title: String, detail: String) -> some View {
+        VStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
+                .modifier(MovesVoiceOverHere())
+            Text(detail)
+                .font(.system(size: 12)).foregroundStyle(Theme.text2)
+            PhoneButton("Continue to Phone", action: .continueCompanion, ui: ui, primary: true)
+        }
+        .padding(.top, 12)
+    }
+
     private var install: some View {
         VStack(spacing: 12) {
-            if model.phone.state == .unpaired {
+            if model.phone.state == .unpaired || model.phone.upgradingCompanion {
                 HStack(alignment: .center, spacing: 18) {
                     if let image = PhoneQRCode.companionInstallImage() {
                         PhoneQRCode(image: image, privateCode: false)
@@ -48,6 +71,9 @@ struct PhonePairingPage: View {
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
                         Text("In Safari, tap Share, then Add to Home Screen. Turn on Open as Web App if shown.")
                         Text("Open Bellhop from your Home Screen. iOS 16.4 or later is required for alerts.")
+                        if model.phone.upgradingCompanion {
+                            Text("Trying again? Choose Forget this Mac in the iPhone app before scanning a new pairing code.")
+                        }
                         Text(PhonePairing.companionURL.absoluteString)
                             .textSelection(.enabled)
                     }
@@ -55,8 +81,13 @@ struct PhonePairingPage: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 8) {
-                    PhoneButton("Already installed", action: .startCompanionPairing, ui: ui, primary: true)
-                    PhoneButton("Use ntfy", action: .setup, ui: ui)
+                    PhoneButton("Already installed", action: .startCompanionPairing, ui: ui,
+                                enabled: canStartPairing, primary: true)
+                    if model.phone.upgradingCompanion {
+                        PhoneButton("Cancel", action: .cancelPairing, ui: ui)
+                    } else {
+                        PhoneButton("Use ntfy", action: .setup, ui: ui)
+                    }
                 }
             } else {
                 PhoneButton("Continue to Phone settings", action: .continueCompanion, ui: ui, primary: true)
@@ -65,13 +96,32 @@ struct PhonePairingPage: View {
         .padding(.top, 4)
     }
 
+    private var canStartPairing: Bool {
+        !model.phone.upgradingCompanion || model.phone.canStartCompanionUpgradePairing
+    }
+
+    private func upgradeProgress(_ status: CompanionStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            PhoneCompanionProgress(status: status, ui: ui, canPractice: model.phone.canPracticeUpgradeCompanion,
+                                   upgrading: true)
+            SettingsGroupFooter(text: model.phone.preferences?.paused == true
+                                ? "Phone alerts are paused. Resume them in Phone settings to finish setup."
+                                : "ntfy alerts continue until this Mac verifies your practice Allow. Approvals are optional.")
+            PhoneButton("Cancel setup", action: .cancelPairing, ui: ui)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
     private var pairedCompanion: some View {
-        VStack(spacing: 12) {
-            Text(model.phone.pairingNeedsVerification ? "Check the saved pairing" : "iPhone paired")
+        let upgraded = model.phone.upgradingCompanion && model.phone.companionStatus == .ready
+        return VStack(spacing: 12) {
+            Text(model.phone.pairingNeedsVerification ? "Check the saved pairing" : upgraded ? "iPhone ready" : "iPhone paired")
                 .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
                 .modifier(MovesVoiceOverHere())
             Text(model.phone.pairingNeedsVerification
                  ? "Reload Phone settings to verify the pairing."
+                 : upgraded
+                 ? "This Mac verified the practice reply. Future alerts go to Bellhop on iPhone."
                  : "Open Bellhop on your iPhone to enable private alerts and try a practice request.")
                 .font(.system(size: 12)).foregroundStyle(Theme.text2)
             PhoneButton("Continue", action: .continueCompanion, ui: ui, primary: true)
@@ -146,7 +196,7 @@ struct PhonePairingPage: View {
                     }
                 } else {
                     PhoneButton(model.phone.pairingCompanion ? "Codes match" : "Confirm",
-                                action: .confirmPairing, ui: ui, primary: true)
+                                action: .confirmPairing, ui: ui, enabled: canStartPairing, primary: true)
                 }
                 alternatives
             }
@@ -226,7 +276,7 @@ struct PhonePairingPage: View {
             PhoneStatusLine(status: SettingsStatus(text: message, isError: model.phone.setupState != .idle))
                 .modifier(MovesVoiceOverHere())
             HStack(spacing: 8) {
-                PhoneButton("Start again", action: .restart, ui: ui, primary: true)
+                PhoneButton("Start again", action: .restart, ui: ui, enabled: canStartPairing, primary: true)
                 alternatives
             }
         }

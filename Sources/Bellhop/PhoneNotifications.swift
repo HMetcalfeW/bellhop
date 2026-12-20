@@ -90,6 +90,17 @@ final class PhoneNotifications {
         let transport: AlertTransport
     }
 
+    private struct CompanionUpgrade {
+        let sourceID: String
+        var candidate: Pairing
+        var expiredSubscription: WebPushSubscription?
+    }
+
+    private struct UpgradeReplacement {
+        let previous: RelayConfig
+        let attempted: RelayConfig
+    }
+
     private struct Event {
         let sessionID: String
         let bucket: String
@@ -135,6 +146,9 @@ final class PhoneNotifications {
     @ObservationIgnored private var expiredCompanionSubscription: WebPushSubscription?
     @ObservationIgnored private var reportedCompanionOwners: Set<String> = []
     @ObservationIgnored private var pairing: Pairing?
+    @ObservationIgnored private var unverifiedUpgrade: UpgradeReplacement?
+    private var companionUpgrade: CompanionUpgrade?
+    private var completedUpgrade: (sourceID: String, companionID: String)?
     @ObservationIgnored private var pending: [Scope: Pending] = [:]
     @ObservationIgnored private var lastRateLimitAudit: TimeInterval = -.infinity
     /// Session id -> `uptime` of the last approval alert sent for it.
@@ -157,7 +171,10 @@ final class PhoneNotifications {
         enroll: { [weak self] in self?.enrollCompanion($0, $1) ?? false },
         makeReady: { [weak self] in self?.verifyPractice($0) ?? false },
         expire: { [weak self] in self?.expireCompanion($0, $1) },
-        onInterruption: { [weak self] in self?.onApprovalLinkChange?() })
+        onInterruption: { [weak self] in
+            guard let self, self.companionPairingID != nil else { return }
+            self.onApprovalLinkChange?()
+        })
 
     private struct Pending {
         let id: UUID
@@ -169,6 +186,7 @@ final class PhoneNotifications {
     private(set) var subscription: Subscription?
     private(set) var pendingStop: PendingStop?
     private(set) var pairingNeedsVerification = false
+    private(set) var disconnectTargetID: String?
     private(set) var deliveryFailed = false
 
     init(secrets: SecretStore, presence: PresenceSource, clock: RelayClock,
@@ -236,6 +254,28 @@ final class PhoneNotifications {
         pairing?.config.companion == nil ? nil : pairing?.config.pairingId
     }
 
+    var companionUpgradeSourceID: String? {
+        _ = state
+        return pendingStop == nil ? legacyPairingID : nil
+    }
+
+    var companionUpgradeStatus: CompanionStatus? {
+        guard let enrollment = companionUpgrade?.candidate.config.companion else { return nil }
+        if enrollment.expired { return .subscriptionExpired }
+        guard enrollment.subscription != nil else { return .waitingForSubscription }
+        return companion.progress ?? .needsPractice
+    }
+
+    func didCompleteCompanionUpgrade(from sourceID: String) -> Bool {
+        _ = state
+        guard let completedUpgrade else { return false }
+        return completedUpgrade.sourceID == sourceID && completedUpgrade.companionID == companionPairingID
+    }
+
+    private var legacyPairingID: String? {
+        pairing?.config.companion == nil ? pairing?.config.pairingId : nil
+    }
+
     var companionGeneration: UUID { companion.generation }
 
     func companionApprovalNeedsSave(bucket: String) -> Bool {
@@ -257,8 +297,9 @@ final class PhoneNotifications {
     }
 
     private func refreshCompanion(restart: Bool = false) {
-        guard let pairing, pairing.config.companion != nil, let keys = pairing.config.keys,
-              !sleeping, pendingStop == nil, !pairing.config.paused else {
+        guard let active = pairing, !sleeping, pendingStop == nil, !active.config.paused,
+              let pairing = companionUpgrade?.candidate ?? (active.config.companion == nil ? nil : active),
+              let keys = pairing.config.keys else {
             return companion.update(nil)
         }
         var config = pairing.config
@@ -268,6 +309,28 @@ final class PhoneNotifications {
             config.approval.removeAll()
         }
         companion.update(ApprovalLink(config: config, keys: keys, transport: pairing.transport), restart: restart)
+    }
+
+    func stageCompanionUpgrade(_ config: RelayConfig, from sourceID: String) throws {
+        guard companionUpgrade == nil, companionUpgradeSourceID == sourceID else { throw Failure.notPaired }
+        let source = try loadPairing()
+        guard companionUpgradeSourceID == sourceID, let source, !sleeping, !source.config.paused,
+              let pid = config.pairingId, pid != sourceID,
+              let enrollment = config.companion, enrollment.subscription == nil,
+              !enrollment.practiced, !enrollment.expired, config.approval.isEmpty else { throw Failure.invalidPairing }
+        companionUpgrade = CompanionUpgrade(sourceID: sourceID, candidate: try makePairing(config))
+        refreshCompanion()
+    }
+
+    func cancelCompanionUpgrade() {
+        guard companionUpgrade != nil else { return }
+        companionUpgrade = nil
+        refreshCompanion()
+    }
+
+    func startCompanionUpgradePractice() {
+        guard companionUpgradeStatus == .needsPractice || companionUpgradeStatus == .practiceFailed else { return }
+        companion.startPractice()
     }
 
     func companionPaired(nonce: String, pid: String) {
@@ -286,6 +349,10 @@ final class PhoneNotifications {
     func companionSleepChanged(_ sleeping: Bool) {
         guard self.sleeping != sleeping else { return }
         self.sleeping = sleeping
+        if companionUpgrade != nil {
+            refreshCompanion(restart: true)
+            return
+        }
         guard pairing?.config.companion != nil else { return }
         cancelPending()
         refreshCompanion(restart: true)
@@ -293,6 +360,15 @@ final class PhoneNotifications {
     }
 
     private func enrollCompanion(_ pid: String, _ subscription: WebPushSubscription) -> Bool {
+        if let upgrade = companionUpgrade, upgrade.candidate.config.pairingId == pid {
+            guard canRunCompanionUpgrade(upgrade), subscription != upgrade.expiredSubscription,
+                  WebPush.valid(subscription) else { return false }
+            if let current = upgrade.candidate.config.companion?.subscription { return current == subscription }
+            companionUpgrade?.candidate.config.companion?.subscription = subscription
+            companionUpgrade?.candidate.config.companion?.expired = false
+            refreshCompanion()
+            return true
+        }
         guard companionPairingID == pid, let enrollment = pairing?.config.companion,
               subscription != expiredCompanionSubscription, WebPush.valid(subscription) else { return false }
         if let current = enrollment.subscription, current != expiredCompanionSubscription { return current == subscription }
@@ -308,6 +384,9 @@ final class PhoneNotifications {
     }
 
     private func verifyPractice(_ pid: String) -> Bool {
+        if let upgrade = companionUpgrade, upgrade.candidate.config.pairingId == pid {
+            return promoteCompanionUpgrade(upgrade)
+        }
         guard companionPairingID == pid, let enrollment = pairing?.config.companion,
               enrollment.subscription != nil, !enrollment.expired, !sleeping, pendingStop == nil,
               pairing?.config.paused == false else { return false }
@@ -318,6 +397,15 @@ final class PhoneNotifications {
     }
 
     private func expireCompanion(_ pid: String, _ subscription: WebPushSubscription) {
+        if let upgrade = companionUpgrade, upgrade.candidate.config.pairingId == pid {
+            guard canRunCompanionUpgrade(upgrade),
+                  upgrade.candidate.config.companion?.subscription == subscription else { return }
+            companionUpgrade?.expiredSubscription = subscription
+            companionUpgrade?.candidate.config.companion?.subscription = nil
+            companionUpgrade?.candidate.config.companion?.expired = true
+            refreshCompanion()
+            return
+        }
         guard companionPairingID == pid, pairing?.config.companion?.subscription == subscription else { return }
         expiredCompanionSubscription = subscription
         do {
@@ -339,6 +427,66 @@ final class PhoneNotifications {
         }
     }
 
+    private func canRunCompanionUpgrade(_ upgrade: CompanionUpgrade) -> Bool {
+        companionUpgradeSourceID == upgrade.sourceID && !sleeping && pairing?.config.paused == false
+    }
+
+    private func promoteCompanionUpgrade(_ upgrade: CompanionUpgrade) -> Bool {
+        guard canRunCompanionUpgrade(upgrade), let previous = pairing?.config,
+              let pid = upgrade.candidate.config.pairingId else { return false }
+        var next = upgrade.candidate
+        next.config.companion?.practiced = true
+        next.config.alerts = previous.alerts
+        next.config.onlyWhenAway = previous.onlyWhenAway
+        next.config.awayMinutes = previous.awayMinutes
+        next.config.sessionNameOnLockScreen = previous.sessionNameOnLockScreen
+        next.config.categories = previous.categories
+        next.config.paused = previous.paused
+        next.config.approval.removeAll()
+        guard next.config.companion?.ready == true, next.config.companion?.valid == true else { return false }
+        guard (try? readStoredConfig()) == previous else {
+            _ = try? loadPairing()
+            cancelCompanionUpgrade()
+            return false
+        }
+        do { try save(next.config) } catch { return false }
+        let replacement = UpgradeReplacement(previous: previous, attempted: next.config)
+        guard (try? readStoredConfig()) == next.config else {
+            recoverCompanionUpgrade(replacement)
+            return false
+        }
+
+        // Keep the control stream alive for the receipt to the phone that completed practice.
+        companionUpgrade = nil
+        completedUpgrade = (upgrade.sourceID, pid)
+        apply(next)
+        let departingOwners = Set(previous.approval.keys.filter { previous.approvalEnabled(bucket: $0) })
+        if !departingOwners.isEmpty { onCompanionApprovalOwnersChange?(departingOwners) }
+        audit(.init(.paired))
+        return true
+    }
+
+    private func recoverCompanionUpgrade(_ replacement: UpgradeReplacement) {
+        do {
+            let stored = try restoreUpgradeSource(replacement)
+            guard stored == replacement.previous else { throw Failure.storageUnavailable }
+        } catch {
+            unverifiedUpgrade = replacement
+            pairingNeedsVerification = true
+            disconnectTargetID = UUID().uuidString
+            apply(nil, unavailable: true)
+        }
+    }
+
+    private func restoreUpgradeSource(_ replacement: UpgradeReplacement) throws -> RelayConfig? {
+        let stored = try readStoredConfig()
+        // The item may have been changed independently since the promotion was attempted.
+        guard stored == replacement.attempted else { return stored }
+        try save(replacement.previous)
+        guard try readStoredConfig() == replacement.previous else { throw Failure.storageUnavailable }
+        return replacement.previous
+    }
+
     @discardableResult
     func installPairing(_ config: RelayConfig) throws -> Installation {
         if state == .unavailable || config.companion != nil { _ = try loadPairing() }
@@ -351,6 +499,7 @@ final class PhoneNotifications {
         try save(config)
         do { try verifyStoredConfig(config) } catch {
             pairingNeedsVerification = true
+            disconnectTargetID = next.config.pairingId
             return .savedNeedsVerification
         }
         pairingNeedsVerification = false
@@ -447,6 +596,7 @@ final class PhoneNotifications {
             try secrets.delete()
             try verifyStoredConfig(nil)
         } catch { throw Failure.unpairFailed }
+        unverifiedUpgrade = nil
         pairingNeedsVerification = false
         failedCompanionDisarms.removeAll()
         apply(nil)
@@ -455,7 +605,14 @@ final class PhoneNotifications {
 
     private func loadPairing() throws -> Pairing? {
         do {
-            let next = try readStoredConfig().map(makePairing)
+            let stored: RelayConfig?
+            if let unverifiedUpgrade {
+                stored = try restoreUpgradeSource(unverifiedUpgrade)
+                self.unverifiedUpgrade = nil
+            } else {
+                stored = try readStoredConfig()
+            }
+            let next = try stored.map(makePairing)
             apply(next)
             return next
         } catch {
@@ -518,7 +675,18 @@ final class PhoneNotifications {
             cancelPending()
             deliveryFailed = false
         }
+        if let upgrade = companionUpgrade,
+           next?.config.companion != nil || next?.config.pairingId != upgrade.sourceID {
+            companionUpgrade = nil
+        }
+        if let completedUpgrade, !unavailable,
+           next?.config.companion == nil || next?.config.pairingId != completedUpgrade.companionID {
+            self.completedUpgrade = nil
+        }
         pairing = next
+        if !unavailable || (pendingStop != .disconnect && !pairingNeedsVerification) {
+            disconnectTargetID = next?.config.pairingId
+        }
         subscription = next?.config.companion == nil ? next?.subscription : nil
         if !unavailable, next == nil || (pendingStop == .pause && next?.config.paused == true) {
             pendingStop = nil
@@ -544,6 +712,7 @@ final class PhoneNotifications {
 
     private func stopPublishing(for intent: PendingStop) {
         pendingStop = intent
+        if intent == .disconnect { companionUpgrade = nil }
         cancelPending()
         if pairing != nil { refreshState() }
         refreshCompanion()

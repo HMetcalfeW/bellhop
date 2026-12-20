@@ -265,7 +265,8 @@ page also says how many open sessions may still use the old one.
 The Home Screen companion is a pilot and requires iOS 16.4 or later. It uses Apple Web Push
 for alerts. You can keep using ntfy on iPhone or Android.
 
-1. On the Mac, open **Settings → Phone → Connect iPhone**. Scan the first QR code with your
+1. On the Mac, open **Settings → Phone → Connect iPhone**. If you already use ntfy, choose
+   **Set up iPhone** under **Upgrade to Bellhop for iPhone**. Scan the first QR code with your
    iPhone Camera. It opens the public installation page in Safari.
 2. In Safari, choose **Share → Add to Home Screen**. Depending on your layout, **Share**
    may be in the page menu. Look under **Edit Actions** if **Add to Home Screen** is missing.
@@ -285,6 +286,14 @@ for alerts. You can keep using ntfy on iPhone or Android.
    signed practice reply before marking the phone ready. Practice runs no tools and changes no
    approval switches. If it times out, use **Retry practice** on the Mac.
 
+During an upgrade, your ntfy settings stay in effect until the Mac verifies your practice
+**Allow**. Resume paused ntfy alerts in **Phone** settings before starting or finishing an
+upgrade. After confirming the codes, you can close settings and choose **Resume setup** when
+you return. **Cancel setup** leaves ntfy in place. If you cancel after confirming the codes or
+restart Bellhop before finishing, choose **Forget this Mac** in the iPhone app before scanning
+a new pairing code. Once the Mac shows the iPhone is ready, unsubscribe from the old topic in
+ntfy.
+
 Once ready, **Settings → Phone → Approve from iPhone** lets you independently opt in for
 Claude Code and Codex. Their approval hooks must be connected. Eligible reads and edits can
 reach the phone while the Mac is away. Shell commands and protected, sensitive, unsupported
@@ -292,6 +301,11 @@ or incomplete requests stay on the Mac. Open the notification to see that exact 
 read its complete contents before choosing **Allow**. **Deny** closes the phone request and
 leaves the agent’s own prompt open. A verified receipt displays **Mac confirmed**. If a receipt
 is missing, use **Check status**. An expired or already answered request cannot be sent again.
+
+Open **Settings → Phone → Alert settings** to choose when alerts arrive. You can set **Only
+when I’m away** and its idle delay, choose alert moments for each agent, and enable
+**External signals** for local PR signals. These selections carry over from ntfy when you
+upgrade.
 
 The lock screen shows a generic alert with no request details or reply buttons. The Mac sends
 the alert directly to Apple, and ntfy relays the encrypted request details and signed replies.
@@ -302,8 +316,7 @@ Use **Pause iPhone alerts and approvals** to stop delivery immediately. Pausing 
 the phone approval switches, so enable them again explicitly if you want them after resuming.
 If a phone is lost, choose **Disconnect iPhone…** on the Mac. To replace the pairing, choose
 **Pair again…**, use **Forget this Mac on iPhone** if you still have the old app, then pair
-with a new code and repeat practice. To migrate from ntfy, first disconnect that pairing on
-the Mac and unsubscribe from its old topic in ntfy. Pair the Home Screen app from scratch.
+with a new code and repeat practice.
 To return to ntfy, disconnect the iPhone companion and use **Set up ntfy alerts**.
 
 #### ntfy alerts
