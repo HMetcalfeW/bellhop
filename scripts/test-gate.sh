@@ -7,7 +7,7 @@ set -euo pipefail
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 # Runs nested inside test.sh and gate.sh, which export these; gate.sh reads some of them.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
-      BELLHOP_TEST_STAGE_DIR BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM \
+      BELLHOP_TEST_STAGE_DIR BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM BELLHOP_TEST_BLOCKING_LIST \
       BELLHOP_SWIFTPM_FLAGS BELLHOP_GATE_SWIFT BELLHOP_GATE_TEST BELLHOP_GATE_GH
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/gate.sh"
@@ -61,7 +61,7 @@ STUB
 # new files there, as a test run that changes the checkout would.
 cat > "$fakes/test.sh" <<'STUB'
 #!/bin/bash
-echo "HOME=$HOME BELLHOP_HOME=$BELLHOP_HOME CODEX_HOME=$CODEX_HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME PROVIDED=${BELLHOP_TEST_HOMES_PROVIDED:-} MIN=${BELLHOP_TEST_MIN_TESTS:-} SEAMS=${BELLHOP_TEST_SWIFT:-}${BELLHOP_TEST_STAGE_DIR:-}" >> "$FAKE_DIR/test.log"
+echo "HOME=$HOME BELLHOP_HOME=$BELLHOP_HOME CODEX_HOME=$CODEX_HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME PROVIDED=${BELLHOP_TEST_HOMES_PROVIDED:-} MIN=${BELLHOP_TEST_MIN_TESTS:-} SEAMS=${BELLHOP_TEST_SWIFT:-}${BELLHOP_TEST_STAGE_DIR:-}${BELLHOP_TEST_BLOCKING_LIST:-}" >> "$FAKE_DIR/test.log"
 [ -z "${FAKE_TEST_COMMIT_IN:-}" ] || git -C "$FAKE_TEST_COMMIT_IN" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved
 if [ -n "${FAKE_TEST_LEAVE_FILE_IN:-}" ]; then
   i=1; while [ "$i" -le "${FAKE_TEST_LEAVE_COUNT:-1}" ]; do : > "$FAKE_TEST_LEAVE_FILE_IN/leftover-$i.txt"; i=$((i + 1)); done
@@ -286,7 +286,7 @@ check "a failed count line prints no ok line for the test step" test "$(grep -c 
 check "no render after a failed count line" test ! -e "$dir/bellhop.log"
 
 # A floor or seam inherited from the caller cannot weaken the gate's test run.
-BELLHOP_TEST_MIN_TESTS=0 BELLHOP_TEST_SWIFT=/bin/true BELLHOP_TEST_STAGE_DIR=/nowhere run
+BELLHOP_TEST_MIN_TESTS=0 BELLHOP_TEST_SWIFT=/bin/true BELLHOP_TEST_STAGE_DIR=/nowhere BELLHOP_TEST_BLOCKING_LIST=/nowhere.txt run
 check "an inherited test floor is not passed on" grep -q " MIN= " "$dir/test.log"
 check "inherited test seams are not passed on" grep -q "SEAMS=\$" "$dir/test.log"
 
@@ -654,6 +654,20 @@ regression_checks() {
   check "$t a real count line behind the check mark is a success too" posted_as success "gate.sh: release 0 warnings, 4683 tests, snapshots rendered"
   FAKE_TEST_LINE='Test run with 4683 tests in 451 suites failed after 12.345 seconds with 1 issue.' run --post-status
   check "$t a real failed count line posts failure" posted_as failure "gate.sh: tests printed no pass count (run 1 of 1)"
+  # test.sh runs swift test in two processes, so a run prints two count lines. The status carries their sum.
+  FAKE_TEST_LINE=$'Test run with 4683 tests in 451 suites passed after 12.345 seconds.\nTest run with 615 tests in 46 suites passed after 16.362 seconds.' run --post-status
+  check "$t two count lines post their sum" posted_as success "gate.sh: release 0 warnings, 5298 tests, snapshots rendered"
+  check "$t two count lines show both ok lines" test "$(grep -c '^ok   Test run with ' <<<"$out")" -eq 2
+  check "$t two count lines show the pass A line" has "ok   Test run with 4683 tests in 451 suites passed"
+  check "$t two count lines show the pass B line" has "ok   Test run with 615 tests in 46 suites passed"
+  FAKE_TEST_LINE=$'\xe2\x9c\x94 Test run with 3,129 tests in 451 suites passed after 12.345 seconds.\n\xe2\x9c\x94 Test run with 1,200 tests in 46 suites passed after 16.362 seconds.' run --post-status
+  check "$t two comma-grouped count lines post their plain-digit sum" posted_as success "gate.sh: release 0 warnings, 4329 tests, snapshots rendered"
+  FAKE_TEST_LINE='Test run with 3,129 tests in 451 suites passed after 12.345 seconds.' run --post-status
+  check "$t one count line is still posted as printed" posted_as success "gate.sh: release 0 warnings, 3,129 tests, snapshots rendered"
+  FAKE_TEST_LINE=$'Test run with 4683 tests in 451 suites passed after 12.345 seconds.\nTest run with 1 test in 1 suite passed after 0.1 seconds.' run --post-status
+  check "$t a count line of one test is added too" posted_as success "gate.sh: release 0 warnings, 4684 tests, snapshots rendered"
+  FAKE_TEST_LINE=$'Test run with 4683 tests in 451 suites failed after 12.345 seconds with 1 issue.\nTest run with 615 tests in 46 suites failed after 16.362 seconds with 1 issue.' run --post-status
+  check "$t two failed count lines post failure" posted_as failure "gate.sh: tests printed no pass count (run 1 of 1)"
 
   # The lookup of the release binary passes its status on like the other steps.
   FAKE_BINPATH_EXIT=130 run --post-status

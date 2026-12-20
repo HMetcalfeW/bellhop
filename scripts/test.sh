@@ -2,7 +2,7 @@
 # Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
 #   scripts/test.sh                       everything
 #   scripts/test.sh unit                  Swift tests only
-#   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
+#   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs, in one process
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
 #   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, ci-changes, test-entry, hang-guard)
 #
@@ -13,10 +13,25 @@
 # line, a summary table closes the run, and the exit status is non-zero if any stage failed or was
 # not run (the two hook stages need the hook build, and show NOT RUN if it fails).
 #
-# The Swift stage also fails unless its output has a "Test run with N tests" line with N at or above
-# a floor: BELLHOP_TEST_MIN_TESTS (default 2000, at least 1; the full run is over 3,000), or 1 with
-# --filter. The count line must also say "passed", so a run that prints a failed count fails.
-# This catches the Command Line Tools trap where `swift test` passes having run nothing.
+# The Swift stage runs `swift test` twice against one build, in two processes, so that a test that
+# blocks a thread cannot starve the rest of the suite. Each process has its own cooperative thread
+# pool and main thread: tests that wait synchronously on a socket, a child process, a semaphore or
+# the main queue are slow to schedule, and several of them at once on a small runner leave the pool
+# that Swift Testing itself runs on with no free thread.
+#   pass A  every test except the suites named in scripts/blocking-test-suites.txt, in parallel
+#   pass B  only those suites, one test at a time (--no-parallel)
+# Pass B runs even when pass A fails. Each pass has its own log, event file, exit status and hang
+# guard, and every message names its pass. A new test file that blocks a thread has to list its
+# suites in that file; Tests/BellhopTests/BlockingTestRulesTests.swift fails until it does.
+# The list holds one Swift Testing suite name per line; `#` starts a comment and blank lines are
+# ignored. test.sh turns it into one regex that matches a whole suite name, so `Foo` does not match
+# `FooBar`, against the id Swift Testing prints, `Module.Suite/test()`.
+#
+# The Swift stage also fails unless each pass has a "Test run with N tests" line that says "passed"
+# with N of at least 1, and the two counts add up to at least a floor: BELLHOP_TEST_MIN_TESTS
+# (default 2000, at least 1; the full run is over 3,000). A focused run (--filter) is one process
+# with a floor of 1. A run that prints a failed count fails. This catches the Command Line Tools trap
+# where `swift test` passes having run nothing.
 #
 # Homes: every stage runs under a throwaway HOME, CFFIXED_USER_HOME, BELLHOP_HOME and CODEX_HOME in
 # a temp dir that is removed on exit, so a run never reads the owner's ~/.claude or ~/.codex.
@@ -29,7 +44,7 @@
 # BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
 # call here. In a sandbox that blocks SwiftPM's nested sandbox, use BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
 #
-# BELLHOP_TEST_HANG_SECONDS (default 300) is how long swift test and each script stage may print nothing
+# BELLHOP_TEST_HANG_SECONDS (default 300) is how long each swift test pass and each script stage may print nothing
 # before scripts/hang-guard.sh stops it, names the tests that did not finish and exits 124. For swift
 # test, silence is counted from "Test run started", not from the start of the build; for a script
 # stage, from its start. The hook build is guarded only for signals: silence before its "Build complete"
@@ -39,8 +54,9 @@
 # Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
 # silently runs nothing. The extra flags below fix that; with Xcode they are harmless.
 #
-# Test seams (scripts/test-test-entry.sh): BELLHOP_TEST_SWIFT (default swift) and
-# BELLHOP_TEST_STAGE_DIR (default scripts), the directory the stage scripts are read from, and the
+# Test seams (scripts/test-test-entry.sh): BELLHOP_TEST_SWIFT (default swift), BELLHOP_TEST_BLOCKING_LIST
+# (default scripts/blocking-test-suites.txt), BELLHOP_TEST_STAGE_DIR (default scripts), the directory the
+# stage scripts are read from, and the
 # cleanup commands BELLHOP_TEST_MOUNT (lists mounts, default mount), BELLHOP_TEST_DETACH (default
 # hdiutil) and BELLHOP_TEST_RM (default rm). Before the temp home is removed, any mount under it
 # is detached; a removal that still fails prints one warning and never changes the exit status.
@@ -65,8 +81,33 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 [ "$((10#$min_tests))" -ge 1 ] || { echo "BELLHOP_TEST_MIN_TESTS must be a number of at least 1" >&2; exit 2; }
 [ ${#filter[@]} -eq 0 ] || min_tests=1
 
-swift_log=""
-events_file=""
+# The blocking suites as one regex over Swift Testing's `Module.Suite/test()` ids. Each name must
+# follow a dot and be followed by a dot or a slash, so `Foo` never matches `FooBar`.
+blocking_list="${BELLHOP_TEST_BLOCKING_LIST:-scripts/blocking-test-suites.txt}"
+blocking_regex=""
+if [ "$what" != hook ] && [ ${#filter[@]} -eq 0 ]; then
+  [ -r "$blocking_list" ] || { echo "cannot read the blocking suite list $blocking_list" >&2; exit 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [ -n "$line" ] || continue
+    case "$line" in
+      [0-9]*|*[!A-Za-z0-9_]*) echo "$blocking_list: \"$line\" is not a Swift suite name" >&2; exit 2 ;;
+    esac
+    blocking_regex="${blocking_regex:+$blocking_regex|}$line"
+  done <"$blocking_list"
+  [ -n "$blocking_regex" ] || { echo "$blocking_list names no suite, so pass B would run nothing" >&2; exit 2; }
+  blocking_regex="\\.($blocking_regex)[./]"
+fi
+
+# One slot per swift test process: pass A and pass B, or the one focused run in slot 0.
+pass_n=0
+pass_log=()
+pass_events=()
+pass_exit=()
+pass_watchdog=()
+pass_failure=()
+pass_count=()
 fifo_dir=""
 guard_pid=""
 tee_pid=""
@@ -137,12 +178,21 @@ stop_guard() { # SIGNAL
   fi
 }
 
+remove_pass_files() {
+  local i
+  for ((i = 0; i < pass_n; i++)); do
+    [ -z "${pass_log[i]:-}" ] || rm -f "${pass_log[i]}" || true
+    [ -z "${pass_events[i]:-}" ] || rm -f "${pass_events[i]}" || true
+    pass_log[i]=""
+    pass_events[i]=""
+  done
+}
+
 cleanup() {
   local status=$?
   stop_guard TERM
   [ -z "$fifo_dir" ] || rm -rf "$fifo_dir"
-  [ -z "$swift_log" ] || rm -f "$swift_log"
-  [ -z "$events_file" ] || rm -f "$events_file"
+  remove_pass_files
   [ -z "$tmp_home" ] || remove_tmp_home || true
   exit "$status"
 }
@@ -243,8 +293,8 @@ guarded_stage() { guarded /dev/null -- "$@" || return 1; return "$guard_code"; }
 
 # Prefer Swift Testing's source fields. Older or incomplete event streams can fall back to
 # verified console locations or suite declarations. The annotation messages are fixed.
-annotate_swift_failures() {
-  python3 -I - "$events_file" "$swift_log" "$swift_watchdog" "$swift_exit" 2>/dev/null <<'PY'
+annotate_swift_failures() { # EVENTS_FILE LOG WATCHDOG_FLAG EXIT_CODE
+  python3 -I - "$1" "$2" "$3" "$4" 2>/dev/null <<'PY'
 import json
 from pathlib import Path
 import re
@@ -407,56 +457,113 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
 PY
 }
 
-# Swift tests, streamed to the terminal and kept in a temp file to read the count from.
-unit_stage() {
-  local code count last
+# One swift test process, streamed to the terminal and kept in a temp file to read the count from.
+# swift_pass SLOT LABEL MIN SHOW_FLOOR SWIFT_TEST_ARGS...: the result goes in the pass_* slot. Returns
+# non-zero, with pass_failure set, when the process failed, printed no passing count line or ran
+# fewer than MIN tests. SHOW_FLOOR=1 puts the floor in the count message, for a run that is one process.
+swift_pass() {
+  local i="$1" label="$2" min="$3" show_floor="$4" code count last
+  shift 4
   local flags=()
   local CLT=/Library/Developer/CommandLineTools/Library/Developer
-  swift_failure="swift test could not start."
+  pass_n=$((i + 1))
+  pass_exit[i]=0
+  pass_watchdog[i]=0
+  pass_count[i]=""
+  pass_log[i]=""
+  pass_events[i]=""
+  pass_failure[i]="$label could not start."
   if [ -d "$CLT/Frameworks/Testing.framework" ]; then
     flags=(-Xswiftc -F"$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
-  swift_log="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || return 1
+  pass_log[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || { pass_log[i]=""; return 1; }
   # swift test prints in large blocks when stdout is a pipe, so the guard watches Swift Testing's
   # event file, which is written as the events happen. A hang exits 124 and names the tests.
-  events_file="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || return 1
-  guarded "$swift_log" --after 'Test run started' --events "$events_file" -- \
-    "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} \
-    --event-stream-output-path "$events_file" --event-stream-version 0 || return 1
+  pass_events[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || { pass_events[i]=""; return 1; }
+  guarded "${pass_log[i]}" --after 'Test run started' --events "${pass_events[i]}" -- \
+    "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} "$@" ${flags[@]+"${flags[@]}"} \
+    --event-stream-output-path "${pass_events[i]}" --event-stream-version 0 || return 1
   code=$guard_code
-  swift_exit=$code
+  pass_exit[i]=$code
   # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
   # it carries no colour codes) and drop thousands separators.
-  last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
+  last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "${pass_log[i]}" | tail -n 1 || true)"
   count="$(grep -Eo 'with [0-9,]+' <<<"$last" | tr -dc '0-9' || true)"
   if [ "$code" -ne 0 ]; then
-    swift_failure="swift test exited $code."
-    if [ "$code" -eq 124 ] && grep -Eq '^FAIL: no output for [0-9]+ s$' "$swift_log"; then
-      swift_failure="swift test exited 124 after the test watchdog timed out."
-      swift_watchdog=1
+    pass_failure[i]="$label exited $code."
+    if [ "$code" -eq 124 ] && grep -Eq '^FAIL: no output for [0-9]+ s$' "${pass_log[i]}"; then
+      pass_failure[i]="$label exited 124 after the test watchdog timed out."
+      pass_watchdog[i]=1
     fi
-    note "swift test exited $code"
+    note "$label exited $code"
     return 1
   fi
   if [ -z "$count" ]; then
-    swift_failure="swift test exited 0 without reporting a test count."
-    note "FAIL: swift test printed no \"Test run with N tests\" line, so it may have run nothing (see the Command Line Tools note in AGENTS.md)"
+    pass_failure[i]="$label exited 0 without reporting a test count."
+    note "FAIL: $label printed no \"Test run with N tests\" line, so it may have run nothing (see the Command Line Tools note in AGENTS.md)"
     return 1
   fi
   case "$last" in *" passed"*) ;; *)
-    swift_failure="swift test exited 0 but reported a failed test run."
-    note "FAIL: swift test exited 0 but its last count line does not say passed: $last"
+    pass_failure[i]="$label exited 0 but reported a failed test run."
+    note "FAIL: $label exited 0 but its last count line does not say passed: $last"
     return 1 ;;
   esac
-  if [ "$count" -lt "$min_tests" ]; then
+  if [ "$count" -lt "$min" ]; then
+    pass_failure[i]="$label exited 0 but ran fewer tests than the configured minimum."
+    if [ "$show_floor" -eq 1 ]; then
+      note "FAIL: $label ran $count tests, below the floor of $min (BELLHOP_TEST_MIN_TESTS)"
+    else
+      note "FAIL: $label ran $count tests: a pass that runs nothing is not a pass"
+    fi
+    return 1
+  fi
+  pass_failure[i]=""
+  pass_count[i]="$count"
+  if [ "$show_floor" -eq 1 ]; then
+    note "$label ran $count tests (floor $min)"
+  else
+    note "$label ran $count tests"
+  fi
+}
+
+# The failures of every pass that failed, in order, in one line for the CI summary.
+join_pass_failures() {
+  local i text=""
+  for ((i = 0; i < pass_n; i++)); do
+    [ -z "${pass_failure[i]:-}" ] || text="${text:+$text }${pass_failure[i]}"
+  done
+  printf '%s' "$text"
+}
+
+# The Swift tests. A focused run is one process. The full run is pass A (everything but the blocking
+# suites, in parallel) and pass B (those suites, one at a time), both against one build. Pass B runs
+# even when pass A fails, so that one run shows every failure.
+unit_stage() {
+  local a=0 b=0 sum
+  swift_failure="swift test could not start."
+  if [ ${#filter[@]} -gt 0 ]; then
+    swift_pass 0 "swift test" "$min_tests" 1 "${filter[@]}" || a=1
+    swift_failure="$(join_pass_failures)"
+    return "$a"
+  fi
+  note "swift test pass A: every test except the suites in $blocking_list"
+  swift_pass 0 "swift test pass A" 1 0 --skip "$blocking_regex" || a=1
+  note "swift test pass B: only the suites in $blocking_list, one test at a time"
+  swift_pass 1 "swift test pass B" 1 0 --no-parallel --filter "$blocking_regex" || b=1
+  if [ "$a" -ne 0 ] || [ "$b" -ne 0 ]; then
+    swift_failure="$(join_pass_failures)"
+    return 1
+  fi
+  sum=$((10#${pass_count[0]} + 10#${pass_count[1]}))
+  if [ "$sum" -lt "$min_tests" ]; then
     swift_failure="swift test exited 0 but ran fewer tests than the configured minimum."
-    note "FAIL: swift test ran $count tests, below the floor of $min_tests (BELLHOP_TEST_MIN_TESTS)"
+    note "FAIL: swift test ran $sum tests (pass A ${pass_count[0]}, pass B ${pass_count[1]}), below the floor of $min_tests (BELLHOP_TEST_MIN_TESTS)"
     return 1
   fi
   swift_failure=""
-  note "swift test ran $count tests (floor $min_tests)"
+  note "swift test ran $sum tests (floor $min_tests): pass A ${pass_count[0]}, pass B ${pass_count[1]}"
 }
 
 # Run through the guard so that a signal reaches the build at once; the marker is the build's last
@@ -468,22 +575,20 @@ hook_build_stage() {
 }
 
 swift_failure=""
-swift_watchdog=0
-swift_exit=0
 if [ "$what" != hook ]; then
   stage "swift tests" unit_stage
   if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$swift_failure" ]; then
-    if [ "$swift_exit" -eq 124 ]; then
-      printf '::error::%s\n' "$swift_failure"
-    fi
-    if [ -s "$events_file" ] || [ -s "$swift_log" ]; then
-      annotate_swift_failures || true
-    fi
+    for ((pass = 0; pass < pass_n; pass++)); do
+      [ -n "${pass_failure[pass]}" ] || continue
+      if [ "${pass_exit[pass]}" -eq 124 ]; then
+        printf '::error::%s\n' "${pass_failure[pass]}"
+      fi
+      if [ -s "${pass_events[pass]}" ] || [ -s "${pass_log[pass]}" ]; then
+        annotate_swift_failures "${pass_events[pass]}" "${pass_log[pass]}" "${pass_watchdog[pass]}" "${pass_exit[pass]}" || true
+      fi
+    done
   fi
-  [ -z "$swift_log" ] || rm -f "$swift_log" || true
-  swift_log=""
-  [ -z "$events_file" ] || rm -f "$events_file" || true
-  events_file=""
+  remove_pass_files
 fi
 
 if [ "$what" != unit ]; then

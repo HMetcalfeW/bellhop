@@ -1,0 +1,86 @@
+# Swift Testing suites that block a thread: a semaphore or condition wait, waitUntilExit, readToEnd,
+# a read from a FileHandle or a descriptor, recv, accept, poll with a timeout, sleep, or a synchronous
+# hop on a DispatchQueue. scripts/test.sh runs them in their own
+# `swift test` process (pass B), one test at a time, so that they cannot starve the thread pool
+# the rest of the suite runs on.
+#
+# One suite name per line, as it is written in the source; `#` starts a comment. Every suite in a
+# test file that holds a blocking call belongs here, and every name here must be a suite that
+# exists and still blocks: Tests/BellhopTests/BlockingTestRulesTests.swift checks all three. A suite
+# declared inside another type is listed by the outermost type, never by its own name.
+
+# ApprovalCoordinatorTests.swift
+ApprovalCoordinatorTests
+ApprovalCoordinatorLocalTests
+
+# ApprovalEndToEndTests.swift
+ApprovalEndToEndTests
+LocalApprovalEndToEndTests
+
+# DecisionServerBoundaryTests.swift
+DecisionServerBoundaryTests
+
+# DecisionServerTests.swift
+DecisionServerTests
+SocketDirectoryTests
+
+# EventServerTests.swift
+EventServerTests
+
+# ExternalEventServerTests.swift
+ExternalEventServerTests
+
+# ExternalNoticeStoreTests.swift
+ExternalNoticeStoreTests
+
+# ExternalNotifyCLITests.swift
+ExternalNotifyCLITests
+
+# JumperTests.swift
+RunTests
+JumperResumeTests
+JumperJumpTests
+CodexLocatorTests
+NoBlockingCallsTests
+JumperProcessSafetyTests
+
+# NtfyTransportTests.swift
+NtfyTransportTests
+
+# SessionFollowupTests.swift
+HeadlineTests
+TitleOrderTests
+MetaTests
+ChildTimingTests
+ShellProbeTests
+ShellStepTests
+ShellPruneTests
+ProcessTreeTests
+
+# SharedHookSupportTests.swift
+HookEnvironmentReadTests
+SharedProcessTableTests
+SharedCodexLocatorTests
+
+# StatusNoticeTests.swift
+UpdateWatchTests
+BundleVersionTests
+AppRelauncherTests
+StatusNoticesTests
+UpdateNoticeTests
+SocketNoticeTests
+NoticesAreNotSessionsTests
+HotKeyLineTests
+VersionOrderTests
+DifferentVersionNoticeTests
+LaunchGuardTests
+RelaunchScriptRunTests
+SocketRetryTests
+EventServerRetryTests
+ExternalSocketNoticeTests
+
+# UnixSocketAddressTests.swift
+UnixSocketAddressTests
+
+# UsageStripTests.swift
+AgyUsageStatusLineTests

@@ -66,18 +66,19 @@ enum LocalAgent: CaseIterable, CustomTestStringConvertible {
     }
 }
 
-/// One run of the hook. The result is read off the main actor so the server, which answers on the
-/// main queue, is never starved by the wait.
+/// One run of the hook. The result is read on a thread of its own, off the main actor and off the
+/// cooperative pool: the server answers on the main queue, so the wait must not starve it, and a
+/// blocking read inside a task would hold one of the pool's few threads for the hook's whole life.
 private final class HookRun: @unchecked Sendable {
     struct Result {
         let stdout: String
         let status: Int32
     }
 
-    private var task: Task<Result, Never>!
     private let process: Process
     private let lock = NSLock()
     private var finished: Result?
+    private var waiters: [CheckedContinuation<Result, Never>] = []
     private var finishedAt: ContinuousClock.Instant?
 
     /// When the hook was started. Instants are for the failure report only, never asserted.
@@ -103,19 +104,35 @@ private final class HookRun: @unchecked Sendable {
         try process.run()
         try input.fileHandleForWriting.write(contentsOf: stdin)
         try input.fileHandleForWriting.close()
-        task = Task.detached { [weak self] in
+        let reader = Thread { [weak self] in
             let data = (try? output.fileHandleForReading.readToEnd()) ?? Data()
             process.waitUntilExit()
             let result = Result(stdout: String(decoding: data, as: UTF8.self), status: process.terminationStatus)
-            self?.lock.withLock {
-                self?.finished = result
-                self?.finishedAt = ContinuousClock.now
-            }
-            return result
+            self?.finish(result)
         }
+        reader.name = "bellhop.test.hook-run"
+        reader.start()
     }
 
-    func result() async -> Result { await task.value }
+    private func finish(_ result: Result) {
+        let resumed: [CheckedContinuation<Result, Never>] = lock.withLock {
+            finished = result
+            finishedAt = ContinuousClock.now
+            defer { waiters = [] }
+            return waiters
+        }
+        for waiter in resumed { waiter.resume(returning: result) }
+    }
+
+    func result() async -> Result {
+        await withCheckedContinuation { continuation in
+            let ready: Result? = lock.withLock {
+                if finished == nil { waiters.append(continuation) }
+                return finished
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
+    }
 
     /// The hook is killed, which is how a user closing the terminal or an agent giving up looks to the app.
     func terminate() { process.terminate() }

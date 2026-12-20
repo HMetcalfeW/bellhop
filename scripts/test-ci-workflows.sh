@@ -659,6 +659,10 @@ check "the cache key hashes Package.swift and Package.resolved" \
   grep -Fq "hashFiles('Package.swift', 'Package.resolved')" <<<"$cache_key"
 check "the toolchain step that feeds the key writes the id output" \
   grep -Fq 'echo "id=$(' <<<"$(step_block "$MACOS" "Toolchain versions")"
+check "the toolchain step prints the runner's CPU count and memory" \
+  grep -Fq 'sysctl -n hw.ncpu hw.memsize' <<<"$(step_block "$MACOS" "Toolchain versions")"
+check "the toolchain step tolerates a runner without performance levels" \
+  grep -Fq 'sysctl -n hw.perflevel0.physicalcpu || true' <<<"$(step_block "$MACOS" "Toolchain versions")"
 check "'Run tests' passes the same directory as --cache-path" \
   grep -Fqx '          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache' <<<"$(step_block "$MACOS" "Run tests")"
 check "the release build passes --cache-path with the same directory" \
