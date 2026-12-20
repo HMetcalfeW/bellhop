@@ -9,10 +9,12 @@ struct QuestionIndex {
 
         init?(_ raw: String) {
             // Judge the whole string before cutting it, so a cut cannot hide part of a secret.
-            guard raw.utf8.count <= 16_384,
-                  let safe = SmartText.sanitize(raw, limit: .max), !safe.isEmpty else { return nil }
+            guard raw.utf8.count <= 16_384 else { return nil }
+            let hookClipped = HookDialect.isClippedToolInputString(raw)
+            guard let safe = SmartText.sanitize(raw, limit: .max, trailingMarkIsCut: hookClipped),
+                  !safe.isEmpty else { return nil }
             text = String(safe.prefix(Self.limit)).trimmingCharacters(in: .whitespaces)
-            isClipped = safe.count > Self.limit || Redactor.prepared(raw).hasSuffix(SmartText.truncationMark)
+            isClipped = hookClipped || safe.count > Self.limit
         }
 
         static func capture(_ questions: [Any]) -> [Wording]? {

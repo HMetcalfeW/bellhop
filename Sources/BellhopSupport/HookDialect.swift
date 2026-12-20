@@ -153,6 +153,14 @@ public enum HookDialect: Equatable, Sendable {
     private static let listLimit = 20
     private static let depthLimit = 4
     private static let messageKeys = ["last_assistant_message", "prompt", "message", "error"]
+    private static let truncationMark: Unicode.Scalar = "…"
+
+    /// A tool-input cut is the full allowed prefix followed by the hook's mark. Count the prefix
+    /// separately because a trailing Unicode prepend character can join the mark into its grapheme.
+    public static func isClippedToolInputString(_ text: String) -> Bool {
+        guard text.unicodeScalars.last == truncationMark else { return false }
+        return String(text.unicodeScalars.dropLast()).count == stringLimit
+    }
 
     static func trimmed(_ event: [String: Any]) -> [String: Any] {
         var event = event
@@ -204,7 +212,9 @@ public enum HookDialect: Equatable, Sendable {
         s.count > messageLimit ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
     }
 
-    private static func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+    private static func clip(_ s: String, _ n: Int) -> String {
+        s.count > n ? String(s.prefix(n)) + String(truncationMark) : s
+    }
 
     private static func trim(_ v: Any, depth: Int = 0) -> Any {
         switch v {

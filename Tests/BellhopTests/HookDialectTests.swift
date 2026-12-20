@@ -90,12 +90,22 @@ import Testing
         let command = text((out["tool_input"] as? [String: Any])?["command"])
         #expect(command.count == expected)
         #expect(command.hasSuffix("…") == (length > 1500))
+        #expect(HookDialect.isClippedToolInputString(command) == (length > 1500))
     }
 
     @Test func aClippedStringCountsCharactersNotBytes() {
         let out = claude(["tool_input": ["command": String(repeating: "😀", count: 1501)]])
         let command = text((out["tool_input"] as? [String: Any])?["command"])
         #expect(command == String(repeating: "😀", count: 1500) + "…")
+    }
+
+    @Test func theClippingMarkCanJoinTheLastGraphemeOfThePrefix() {
+        let prefix = String(repeating: "x", count: 1499) + "\u{0600}"
+        let out = claude(["tool_input": ["command": prefix + "\nmore"]])
+        let command = text((out["tool_input"] as? [String: Any])?["command"])
+        #expect(command == prefix + "…")
+        #expect(command.count == prefix.count)
+        #expect(HookDialect.isClippedToolInputString(command))
     }
 
     @Test(arguments: ["e\u{301}", "🇺🇸", "👨\u{200D}👩\u{200D}👧"])

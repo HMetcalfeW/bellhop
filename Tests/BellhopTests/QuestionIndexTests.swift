@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -138,13 +139,34 @@ import Testing
         #expect(QuestionIndex.Wording(exact + " --password fixture-value") == nil)
     }
 
-    @Test func theTruncationMarkIsDetectedAfterRemovingControls() {
-        let truncated = QuestionIndex.Wording("Choose the target…\u{202e}")
-        let complete = QuestionIndex.Wording("Choose the target?\u{202e}")
-        #expect(truncated?.text == "Choose the")
-        #expect(truncated?.isClipped == true)
-        #expect(complete?.text == "Choose the target?")
-        #expect(complete?.isClipped == false)
+    @Test func aGenuineEllipsisKeepsTheWholeBatchWording() throws {
+        let input = ask("words", ["Keep the old cache, or…", "Continue…\u{202e}", "Which cache?"])
+        let event = try #require(HookDialect.claudeV1.event(from: input))
+        var row = session()
+        row.apply("PreToolUse", event, at: at(1))
+        let entries = QuestionIndex(sessions: [row]).entries
+        #expect(entries.map(\.text) == ["Keep the old cache, or…", "Continue…", "Which cache?"])
+        #expect(entries.map(\.isClipped) == [false, false, false])
+    }
+
+    @Test func anEllipsisAtTheHookLimitIsWordingButTheHooksOwnMarkIsACut() throws {
+        let start = "Choose the"
+        let end = "target\u{202e}"
+        let prefix = start + String(repeating: " ", count: 1_500 - start.count - end.count) + end
+        let whole = String(prefix.dropLast()) + "…"
+        let event = try #require(HookDialect.claudeV1.event(from: ask("words", [whole, prefix + "ing details?"])))
+        var row = session()
+        row.apply("PreToolUse", event, at: at(1))
+        let entries = QuestionIndex(sessions: [row]).entries
+        #expect(entries.map(\.text) == ["Choose the target…", "Choose the"])
+        #expect(entries.map(\.isClipped) == [false, true])
+    }
+
+    @Test func aGenuineEllipsisStillGoesThroughSecretAndPathChecks() {
+        #expect(QuestionIndex.Wording("Use --pass\u{202e}word fixture-value…") == nil)
+        let wording = QuestionIndex.Wording("Use ./.npmrc…")
+        #expect(wording?.text == "Use [path]…")
+        #expect(wording?.isClipped == false)
     }
 
     @Test func missingWordingKeepsTheGroupCountAndDoesNotUseSummaryText() {

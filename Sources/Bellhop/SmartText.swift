@@ -140,14 +140,24 @@ enum SmartText {
     /// Stored prompts and messages are cut with a trailing `truncationMark`, and a token cut in two
     /// can be too short for the Redactor to see. So text that ends with the mark loses its last,
     /// partial word before the secret check, and `startsMidText` drops the first word the same way.
-    static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false) -> String? {
+    /// Callers that can identify a cut on the original string pass `trailingMarkIsCut` explicitly.
+    static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false,
+                         trailingMarkIsCut: Bool? = nil) -> String? {
         guard let raw else { return "" }
         var clean = Redactor.prepared(raw)
-        if clean.hasSuffix(truncationMark) { clean = dropLastWord(of: String(clean.dropLast(truncationMark.count))) }
+        if trailingMarkIsCut ?? clean.hasSuffix(truncationMark) {
+            clean = dropLastWord(of: String(clean.unicodeScalars.dropLast()))
+        }
         if startsMidText { clean = dropFirstWord(of: clean) }
         // Control characters go before the secret check, so one hidden inside a token cannot hide it.
         guard Redactor.scrub(clean).hits == 0 else { return nil }
-        let text = maskHome(protectPaths(clean))
+        var suffix = clean.endIndex
+        if trailingMarkIsCut == false, clean.hasSuffix(truncationMark) {
+            // Punctuation stays outside path checks so a trailing ellipsis cannot hide a protected name.
+            suffix = clean.lastIndex { $0 != "…" && $0 != " " }
+                .map { clean.index(after: $0) } ?? clean.startIndex
+        }
+        let text = maskHome(protectPaths(String(clean[..<suffix]))) + clean[suffix...]
         guard text.count > limit else { return text }
         let cut = keepTail ? String(text.suffix(limit)) : String(text.prefix(limit))
         return cut.trimmingCharacters(in: .whitespaces)
