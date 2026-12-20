@@ -45,6 +45,32 @@ import Testing
         #expect(controller.ui.navigationFocus?.focus == .heading)
     }
 
+    @Test func questionsThatArriveAfterReturnAreNewWithoutExtendingTheBriefing() {
+        let controller = makeController()
+        let store = controller.store
+        let brief = controller.ui.returnBrief
+        let external = controller.externalStore
+        store.ingest(agentEnvelope("PreToolUse", session: "older", ts: 1, extra: ask("older", ["Before sleep?"])))
+        let initialIndex = store.questionIndex
+        let initial = QuestionFocusQueue(index: initialIndex, newIDs: brief.newQuestionIDs(in: initialIndex))
+        #expect(initial.ids.map { initial.label(for: $0) } == ["Waiting"])
+
+        store.clock = { at(5) }
+        brief.willSleep(store: store, external: external)
+        store.ingest(agentEnvelope("PreToolUse", session: "away", ts: 6, extra: ask("away", ["While away?"])))
+        store.clock = { at(7) }
+        brief.sample(isAway: false, store: store, external: external)
+        store.clock = { at(8) }
+        store.ingest(agentEnvelope("PreToolUse", session: "present", ts: 8, extra: ask("present", ["After return?"])))
+        store.ingest(agentEnvelope("PreToolUse", session: "late", ts: 3, extra: ask("late", ["Delayed delivery?"])))
+
+        let index = store.questionIndex
+        let queue = QuestionFocusQueue(index: index, newIDs: brief.newQuestionIDs(in: index))
+        #expect(queue.entries.map(\.text) == ["While away?", "After return?", "Before sleep?", "Delayed delivery?"])
+        #expect(queue.ids.map { queue.label(for: $0) } == ["New", "New", "Waiting", "Waiting"])
+        #expect(brief.rows(store: store, external: external) == [.ask("away")])
+    }
+
     @Test func exactJumpByKeyboardRetainsSelectionOnTheNextIntentionalOpen() throws {
         let controller = makeController()
         let store = controller.store
@@ -82,6 +108,39 @@ import Testing
         controller.set(.expanded, opener: .hotKey)
         #expect(controller.ui.destination == .questions)
         #expect(controller.ui.questionSelection.selected == second)
+    }
+
+    @Test(arguments: [true, false])
+    func anAbsenceAfterAReaderJumpReturnsToGlance(withActivity: Bool) throws {
+        let controller = makeController()
+        let store = controller.store
+        let brief = controller.ui.returnBrief
+        let external = controller.externalStore
+        let request = ask("source", ["Proceed?"])
+        store.clock = { at(1) }
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: request))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        controller.runExternalStrictJump = { _, _, _, done in done(.activated) }
+        controller.perform(.question(.open(selected)))
+        try #require(controller.ui.mode == .collapsed)
+        store.ingest(agentEnvelope("PostToolUse", session: "source", ts: 2, extra: request))
+
+        store.clock = { at(5) }
+        brief.willSleep(store: store, external: external)
+        if withActivity {
+            store.ingest(agentEnvelope("StopFailure", session: "failed", ts: 10))
+            store.ingest(agentEnvelope("Stop", session: "finished", ts: 11))
+        }
+        store.clock = { at(5 + 47 * 60) }
+        brief.sample(isAway: false, store: store, external: external)
+
+        controller.set(.expanded, opener: .click)
+        #expect(controller.ui.destination == .glance)
+        #expect(brief.rows(store: store, external: external) == (withActivity ? [.completed("finished"), .failed("failed")] : []))
+        controller.set(.collapsed)
+        controller.set(.expanded, opener: .hotKey)
+        #expect(controller.ui.destination == .glance)
     }
 
     @Test func aFailedJumpKeepsTheQueueAndOffersAnIdentityBoundRetry() throws {

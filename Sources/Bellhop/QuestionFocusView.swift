@@ -73,6 +73,8 @@ struct QuestionFocusQueue {
 
     var ids: [ID] { entries.map(\.id) }
 
+    func label(for id: ID) -> String { newIDs.contains(id) ? "New" : "Waiting" }
+
     func neighbour(of id: ID, by delta: Int) -> ID? {
         guard let offset = entries.firstIndex(where: { $0.id == id }), entries.indices.contains(offset + delta) else { return nil }
         return entries[offset + delta].id
@@ -179,6 +181,7 @@ struct QuestionFocusView: View {
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 6) {
                             countHeading
+                                .padding(.leading, 8)
                             IslandList(ui: ui, height: nil, scrollRegion: .questions) { rows(selected: selected.id) }
                         }
                         .frame(width: 184)
@@ -191,6 +194,7 @@ struct QuestionFocusView: View {
                     IslandList(ui: ui, height: height, scrollRegion: .questions) {
                         VStack(alignment: .leading, spacing: 8) {
                             countHeading
+                                .padding(.leading, 8)
                             rows(selected: selected.id)
                             detail(selected, scrollWording: false)
                         }
@@ -229,7 +233,6 @@ struct QuestionFocusView: View {
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Theme.text2)
             .accessibilityAddTraits(.isHeader)
-            .padding(.leading, 8)
     }
 
     private func rows(selected: QuestionIndex.Entry.ID) -> some View {
@@ -247,7 +250,7 @@ struct QuestionFocusView: View {
                             .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
                             .foregroundStyle(Theme.text1)
-                        Text("\(queue.newIDs.contains(entry.id) ? "New" : "Earlier") · \(age(entry))")
+                        Text("\(queue.label(for: entry.id)) · \(age(entry))")
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.text2)
                     }

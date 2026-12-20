@@ -43,8 +43,9 @@ final class ReturnBrief {
 
     @ObservationIgnored private var lastPresent: Boundary?
     @ObservationIgnored private var awaySince: Boundary?
+    @ObservationIgnored private(set) var absenceGeneration: UInt64 = 0
     private var published: Absence?
-    private var latestQuestionAbsence: Absence?
+    private var latestAbsenceStart: Boundary?
 
     func sample(isAway: Bool, store: SessionStore, external: ExternalNoticeStore) {
         if isAway {
@@ -54,9 +55,9 @@ final class ReturnBrief {
         } else {
             let boundary = Boundary(store: store, external: external)
             if let start = awaySince {
-                let absence = Absence(start: start, end: boundary)
-                published = absence
-                latestQuestionAbsence = absence
+                published = Absence(start: start, end: boundary)
+                latestAbsenceStart = start
+                absenceGeneration &+= 1
                 awaySince = nil
             }
             lastPresent = boundary
@@ -71,10 +72,10 @@ final class ReturnBrief {
     func dismiss() { published = nil }
 
     func newQuestionIDs(in index: QuestionIndex) -> Set<QuestionIndex.Entry.ID> {
-        guard let absence = latestQuestionAbsence else { return [] }
+        guard let start = latestAbsenceStart else { return [] }
+        // The questions list keeps counting arrivals after return. The briefing has a fixed end.
         return Set(index.entries.compactMap { entry in
-            guard let receiptOrder = entry.receiptOrder,
-                  absence.includes(.init(receiptOrder: receiptOrder, at: entry.at)) else { return nil }
+            guard let receiptOrder = entry.receiptOrder, receiptOrder > start.receiptOrder, entry.at >= start.at else { return nil }
             return entry.id
         })
     }

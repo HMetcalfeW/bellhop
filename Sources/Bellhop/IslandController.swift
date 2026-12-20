@@ -344,7 +344,7 @@ final class IslandController: NSObject {
     private var updateHoverAnchor: CGPoint?
     private var jumpAttempt: UUID?
     private var questionJumpAttempt: UUID?
-    private var returnToQuestions = false
+    private var questionReturnGeneration: UInt64?
     private var signalJumpAttempt: UUID?
     private var runningJump: UUID?
     private var runningJumpCancellation: JumpCancellation?
@@ -1433,8 +1433,10 @@ final class IslandController: NSObject {
             // The card and queue must enter the list with the same interaction state as the new mode.
             approvalsChanged()
         }
-        if mode == .expanded, previous != .expanded, returnToQuestions, opener == .click || opener == .hotKey {
-            openQuestions(restoring: true)
+        if mode == .expanded, previous != .expanded, opener == .click || opener == .hotKey,
+           let generation = questionReturnGeneration {
+            questionReturnGeneration = nil
+            if generation == ui.returnBrief.absenceGeneration { openQuestions(restoring: true) }
         }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
@@ -3160,7 +3162,7 @@ final class IslandController: NSObject {
         if ui.destination == .questions {
             // An ordinary waiting jump has its own recovery controls in Glance.
             navigateBack(from: .questions)
-            returnToQuestions = true
+            questionReturnGeneration = ui.returnBrief.absenceGeneration
         }
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
     }
@@ -3180,7 +3182,7 @@ final class IslandController: NSObject {
         ensureKeyForTyping()
         cancelCollapse()
         guard beginDestination(.questions, opener: .findQuestions) else { return }
-        returnToQuestions = false
+        questionReturnGeneration = nil
         ui.questionSelection.reconcile(queue.ids)
         ui.navigationFocus = IslandFocusRequest(focus: .heading)
         if let selected = ui.questionSelection.selected {
@@ -3331,7 +3333,7 @@ final class IslandController: NSObject {
         guard questionRouteIsCurrent(id) else { return }
         switch (result, activationValid) {
         case (.activated, true):
-            returnToQuestions = true
+            questionReturnGeneration = ui.returnBrief.absenceGeneration
             set(.collapsed)
         case (.unavailable(let issue), true), (.postActivationTimeout(let issue), true):
             ui.questionRecovery = QuestionFocusRecovery(id: id, issue: issue)
