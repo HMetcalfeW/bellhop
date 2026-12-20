@@ -747,6 +747,42 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(model.systemState.claudeUsageBusy && !model.systemState.showCodexUsage)
     }
 
+    @Test func closingGeneralClearsTheVoiceOverRestoreRequest() {
+        let model = usage(Log())
+        model.perform(.back)
+        #expect(model.route == .general)
+        #expect(model.restoresUsageDisclosure)
+        #expect(model.reveal == .openUsageAndCosts)
+        #expect(model.keyFocus == nil)
+
+        model.islandClosed()
+        model.perform(.open)
+        #expect(model.route == .general)
+        #expect(!model.restoresUsageDisclosure)
+
+        model.perform(.openUsageAndCosts)
+        model.perform(.back)
+        #expect(model.restoresUsageDisclosure)
+    }
+
+    @Test(arguments: [TaskUsage.ClaudeStatus.absent, .installed])
+    func usageReservesOneLinePerFootnoteAndRoomForAnError(claude: TaskUsage.ClaudeStatus) {
+        let model = usage(Log(), claude: claude, agy: .installed, agyHooks: .installed)
+        let footnoteWidth = Metrics.expandedWidth - 2 * SettingsGrid.marginEdge
+        let attributes = [NSAttributedString.Key.font: NSFont.systemFont(ofSize: 11)]
+        let costFootnote = SystemRows.claudeCostDetail(model.systemState)
+        #expect(ceil((costFootnote as NSString).size(withAttributes: attributes).width) <= footnoteWidth)
+
+        let providerRows = 2 * SettingsLayout.usageDetailRow + SettingsMetrics.rowHeight
+        let footnotes = 2 * (SettingsLayout.footerGap + SettingsLayout.footerLineHeight)
+        let switches = 2 * (SettingsLayout.generalGroupGap + SettingsMetrics.rowHeight)
+        let height = SettingsMetrics.pageInset + providerRows + footnotes + switches + SettingsMetrics.pageFoot
+        #expect(model.pageHeight == height)
+
+        model.updateSystem { $0.claudeCostError = "Could not update estimated-cost sharing." }
+        #expect(model.pageHeight == height + SettingsLayout.footerGap + 2 * SettingsLayout.footerLineHeight)
+    }
+
     @Test func theAgyRowChangesUsageHeightAndLeavesGeneralCompact() {
         let model = usage(Log(), agy: .absent)
         let twoProviders = model.pageHeight

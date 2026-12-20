@@ -259,17 +259,17 @@ enum SettingsLayout {
     static let general = SettingsMetrics.pageInset + 8 * SettingsMetrics.rowHeight + 2 * generalGroupGap
         + SettingsMetrics.pageFoot
     static let usageDetailRow: CGFloat = 54
-    static let usageGroupFoot = footerGap + 2 * footerLineHeight
-    static let usageGroupHeight = generalGroupGap + SettingsMetrics.rowHeight + usageGroupFoot
-    static let usageBase = SettingsMetrics.pageInset + usageGroupHeight + SettingsMetrics.pageFoot
+    private static let usageGroupHeight = generalGroupGap + SettingsMetrics.rowHeight + footerGap + footerLineHeight
 
     static func usage(providerRows: [UsageRow], showsClaudeCost: Bool = true,
                       costError: Bool = false) -> CGFloat {
         let providerHeight = providerRows.reduce(CGFloat(0)) { height, row in
             height + (row.hasDetail ? usageDetailRow : SettingsMetrics.rowHeight)
         }
-        let estimate = showsClaudeCost ? usageGroupHeight + (costError ? usageGroupFoot : 0) : 0
-        return min(usageBase + providerHeight + estimate, full)
+        let estimate = showsClaudeCost ? usageGroupHeight : 0
+        let error = showsClaudeCost && costError ? footerGap + 2 * footerLineHeight : 0
+        let content = SettingsMetrics.pageInset + providerHeight + usageGroupHeight + estimate + error
+        return min(content + SettingsMetrics.pageFoot, full)
     }
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22

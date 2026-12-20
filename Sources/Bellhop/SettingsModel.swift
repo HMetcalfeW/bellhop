@@ -757,6 +757,7 @@ final class SettingsModel {
         dismissClipDeletion()
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
+        restoresUsageDisclosure = false
         isShown = false
     }
 
