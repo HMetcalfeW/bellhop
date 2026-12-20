@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/test.sh"
 # This script runs as a stage of scripts/test.sh (and of gate.sh), which export their own homes and
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
-unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
+unset GITHUB_ACTIONS FAKE_SWIFT_EVENTS \
+      BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
       FAKE_BUILD_FAILS FAKE_BUILD_SILENT FAKE_BUILD_KILL FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
       FAKE_MKFIFO_SIGNAL \
@@ -28,6 +29,10 @@ cat > "$fakes/swift" <<'STUB'
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
 case "$1" in
   test) printf '%s\n' "$@" > "$FAKE_DIR/test.args"  # one argument per line, which "$*" in the log cannot show
+        if [ -n "${FAKE_SWIFT_EVENTS:-}" ]; then
+          while [ "$1" != --event-stream-output-path ]; do shift; done
+          printf '%s\n' "$FAKE_SWIFT_EVENTS" > "$2"
+        fi
         printf '%b' "$FAKE_SWIFT_OUTPUT"; [ -n "${FAKE_SWIFT_NO_NEWLINE:-}" ] || echo
         # test.sh runs swift test through scripts/hang-guard.sh (the guard and its pipeline subshell),
         # so the signal goes to the first ancestor that is not the guard.
@@ -249,6 +254,53 @@ FAKE_SWIFT_OUTPUT="Test run with 2870 tests in 100 suites failed after 3.2 secon
 check "a failed count line exits non-zero" test "$code" -ne 0
 check "a failed count line says so" has "does not say passed"
 check "a failed count line still runs the later stages" test "$(stage_count)" -eq "$n_stages"
+
+# CI annotations come from structured Swift Testing issues and the fixed stage list.
+issue_event() {
+  printf '{"kind":"event","payload":{"kind":"issueRecorded","issue":{"isKnown":%s,"sourceLocation":{"fileID":"%s","line":%s%s}},"messages":[{"text":"Untrusted test message and argument"}]},"version":0}' \
+    "${4:-false}" "$1" "$2" "${3:-}"
+}
+test_file=BellhopTests/IslandSurfaceTests.swift
+location_fields=",\"column\":9,\"_filePath\":\"$PWD/Tests/$test_file\""
+swift_events="$(issue_event "$test_file" 29 "$location_fields")"
+swift_events="$swift_events
+broken JSON
+[]
+$(issue_event "$test_file" 29 "$location_fields")
+$(issue_event "$test_file" 30 ',"column":9' true)
+$(issue_event "$test_file" '"31"')
+$(issue_event "$test_file" true)
+$(issue_event "$test_file" 31 ',"column":0')
+$(issue_event "$test_file" 31 ',"_filePath":"/outside/IslandSurfaceTests.swift"')
+$(issue_event 'BellhopTests/../IslandSurfaceTests.swift' 31)
+$(issue_event 'BellhopTests/IslandSurfaceTests.swift%0A' 31)
+$(issue_event 'BellhopTests/DoesNotExist.swift' 31)
+$(issue_event "$test_file" 32 ",\"_filePath\":\"Tests/$test_file\"")"
+for line in 33 34 35 36 37; do
+  swift_events="$swift_events
+$(issue_event "$test_file" "$line")"
+done
+swift_noise='✘ Test spoof() recorded an issue at IslandSurfaceTests.swift:42:9: Console noise'
+RUN_ENV=(GITHUB_ACTIONS=true)
+FAKE_SWIFT_EVENTS="$swift_events" FAKE_SWIFT_OUTPUT="$swift_noise" FAKE_SWIFT_EXIT=1 run unit
+check "CI Swift failure preserves exit 1" test "$code" -eq 1
+expected_annotations="::error file=Tests/$test_file,line=29,col=9::Swift Testing recorded a failure."
+for line in 32 33 34 35; do
+  expected_annotations="$expected_annotations
+::error file=Tests/$test_file,line=$line::Swift Testing recorded a failure."
+done
+expected_annotations="$expected_annotations
+::error::Failed test stages: swift tests"
+check "CI uses only bounded unique test source locations and a fixed summary" \
+  test "$(grep '^::error' <<<"$out")" = "$expected_annotations"
+FAKE_SWIFT_EVENTS="$swift_events" run unit
+check "CI passing Swift run emits no annotations" test -z "$(grep '^::error' <<<"$out")"
+FAKE_BUILD_FAILS=1 run hook
+check "CI hook failure emits one stage summary even without Swift" \
+  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: hook build, task-hook, hook'
+RUN_ENV=()
+FAKE_SWIFT_EVENTS="$swift_events" FAKE_SWIFT_EXIT=1 run unit
+check "local Swift failure emits no annotations" test -z "$(grep '^::error' <<<"$out")"
 
 # (d) A focused run needs only one test, runs only the Swift stage, and passes the filter on.
 FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo

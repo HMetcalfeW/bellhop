@@ -241,6 +241,55 @@ guarded() {
 # a signal and by the guard.
 guarded_stage() { guarded /dev/null -- "$@" || return 1; return "$guard_code"; }
 
+# Read source fields from Swift Testing's events so console output, test arguments and issue
+# messages never become annotation text. Keep room for the stage summary and later CI steps.
+annotate_swift_failures() {
+  python3 -I - "$events_file" 2>/dev/null <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+def field(value, key):
+    return value.get(key) if isinstance(value, dict) else None
+
+def coordinate(value):
+    return type(value) is int and 1 <= value <= 999999
+
+seen = set()
+with open(sys.argv[1], "rb") as events:
+    for raw in events:
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        payload = field(record, "payload")
+        if field(record, "kind") != "event" or field(payload, "kind") != "issueRecorded":
+            continue
+        issue = field(payload, "issue")
+        if field(issue, "isKnown") is True:
+            continue
+        source = field(issue, "sourceLocation")
+        file_id = field(source, "fileID")
+        if not isinstance(file_id, str) or not re.fullmatch(r"BellhopTests/[A-Za-z0-9_]+\.swift", file_id):
+            continue
+        file = Path("Tests") / file_id
+        source_path = field(source, "_filePath")
+        if source_path not in (None, str(file), str(file.absolute())) or file.is_symlink() or not file.is_file():
+            continue
+        line, column = field(source, "line"), field(source, "column")
+        if not coordinate(line) or (column is not None and not coordinate(column)):
+            continue
+        location = f"file={file},line={line}" + (f",col={column}" if column is not None else "")
+        if location in seen:
+            continue
+        seen.add(location)
+        print(f"::error {location}::Swift Testing recorded a failure.")
+        if len(seen) == 5:
+            break
+PY
+}
+
 # Swift tests, streamed to the terminal and kept in a temp file to read the count from.
 unit_stage() {
   local code count last
@@ -259,7 +308,6 @@ unit_stage() {
     "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} \
     --event-stream-output-path "$events_file" --event-stream-version 0 || return 1
   code=$guard_code
-  rm -f "$events_file"; events_file=""
   # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
   # it carries no colour codes) and drop thousands separators.
   last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
@@ -294,6 +342,11 @@ hook_build_stage() {
 
 if [ "$what" != hook ]; then
   stage "swift tests" unit_stage
+  if [ "${GITHUB_ACTIONS:-}" = true ] && [ ${#failed[@]} -gt 0 ] && [ -s "$events_file" ]; then
+    annotate_swift_failures || true
+  fi
+  [ -z "$events_file" ] || rm -f "$events_file" || true
+  events_file=""
 fi
 
 if [ "$what" != unit ]; then
@@ -333,6 +386,9 @@ if [ ${#failed[@]} -gt 0 ]; then
   names=""
   for n in "${failed[@]}"; do names="${names:+$names, }$n"; done
   echo "FAILED: $names"
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    printf '::error::Failed test stages: %s\n' "$names"
+  fi
   exit 1
 fi
 echo "all stages passed"
