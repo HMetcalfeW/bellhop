@@ -1029,7 +1029,8 @@ extension AgentSession {
                 ? AttentionTool(event, isRequest: name == "PermissionRequest") : nil
             saved.restore(into: &toolRequests, after: cutoff, latestTool: latestTool) { tool, hasInput in
                 let input = hasInput ? event["tool_input"] as? [String: Any] : nil
-                var attention = Self.blockingAttention(tool.name, input ?? [:]) ?? Self.permissionAttention(tool.name, input)
+                var attention = Self.blockingAttention(tool.name, input ?? [:], event: event)
+                    ?? Self.permissionAttention(tool.name, input)
                 if !attention.hasDetail {
                     attention.detailsUnavailableAfterRestart = true
                     attention.detail = nil
@@ -1081,7 +1082,7 @@ extension AgentSession {
                                              from agentID: String?, at ts: Date, isWorkerState: Bool = false) -> Bool {
         let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
         let input = event["tool_input"] as? [String: Any] ?? [:]
-        let blocking = Self.blockingAttention(tool.name, input)
+        let blocking = Self.blockingAttention(tool.name, input, event: event)
         if name == "PermissionRequest", blocking == nil, !isCodexSession, !isWorkerState,
            Self.unattendedModes.contains(event["permission_mode"] as? String ?? "") {
             return false
@@ -1408,7 +1409,7 @@ extension AgentSession {
     }
 
     /// Tools that stop and wait for the human.
-    static func blockingAttention(_ tool: String, _ input: [String: Any]) -> Attention? {
+    static func blockingAttention(_ tool: String, _ input: [String: Any], event: [String: Any] = [:]) -> Attention? {
         switch tool {
         case "AskUserQuestion":
             let items = input["questions"] as? [Any] ?? []
@@ -1428,7 +1429,8 @@ extension AgentSession {
                 options: Array(opts.prefix(4)),
                 fullText: boundedFullText(all),
                 questionCount: max(1, items.count),
-                questionWording: QuestionIndex.Wording.capture(items)
+                questionWording: QuestionIndex.Wording.capture(
+                    items, wholeEllipses: event[HookDialect.wholeQuestionEllipsesKey] as? UInt32 ?? 0)
             )
         case "ExitPlanMode":
             let plan = (input["plan"] as? String ?? "")

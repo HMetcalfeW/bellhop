@@ -162,10 +162,60 @@ import Testing
         #expect(entries.map(\.isClipped) == [false, true])
     }
 
-    @Test func aGenuineEllipsisStillGoesThroughSecretAndPathChecks() {
+    @Test(arguments: [("\u{0600}", ""), ("\u{0d4e}", "\u{0d4e}")])
+    func hookEvidencePreservesWholeWordingWhenItsGraphemeMatchesACut(prepend: String, displayed: String) throws {
+        let start = "Choose the"
+        let end = "target" + prepend
+        let prefix = start + String(repeating: " ", count: 1_500 - start.count - end.count) + end
+        let whole = prefix + "…"
+        #expect(whole.count == 1_500)
+
+        let key = HookDialect.wholeQuestionEllipsesKey
+        var payload = ask("words", [prefix + "\nmore wording?", whole])
+        payload[key] = 1
+        let hook = try #require(HookDialect.claudeV1.eventWithQuestionEllipses(from: payload))
+        let toolInput = try #require(hook.event["tool_input"] as? [String: Any])
+        let items = try #require(toolInput["questions"] as? [[String: Any]])
+        #expect(items.compactMap { $0["question"] as? String } == [whole, whole])
+        #expect(hook.wholeEllipses == 2)
+        #expect(hook.event[key] == nil)
+
+        var freshEnvelope = agentEnvelope("PreToolUse", session: "fresh", extra: hook.event)
+        freshEnvelope[key] = hook.wholeEllipses
+        let data = try JSONSerialization.data(withJSONObject: freshEnvelope)
+        let received = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let live = store()
+        live.ingest(received)
+        #expect(live.questionIndex.entries.map(\.text) == ["Choose the", "Choose the target\(displayed)…"])
+        #expect(live.questionIndex.entries.map(\.isClipped) == [true, false])
+
+        var legacyEvent = hook.event
+        legacyEvent[key] = 3
+        let legacy = store()
+        legacy.ingest(agentEnvelope("PreToolUse", session: "legacy", extra: legacyEvent), replay: true)
+        #expect(legacy.questionIndex.entries.map(\.text) == ["Choose the", "Choose the"])
+        #expect(legacy.questionIndex.entries.map(\.isClipped) == [true, true])
+
+        let invalid = store()
+        var invalidEnvelope = agentEnvelope("PreToolUse", session: "invalid", extra: legacyEvent)
+        invalidEnvelope[key] = "2"
+        invalid.ingest(invalidEnvelope)
+        #expect(invalid.questionIndex.entries.map(\.text) == ["Choose the", "Choose the"])
+        #expect(invalid.questionIndex.entries.map(\.isClipped) == [true, true])
+    }
+
+    @Test func aGenuineEllipsisStillGoesThroughSecretChecks() {
         #expect(QuestionIndex.Wording("Use --pass\u{202e}word fixture-value…") == nil)
-        let wording = QuestionIndex.Wording("Use ./.npmrc…")
-        #expect(wording?.text == "Use [path]…")
+    }
+
+    @Test(arguments: [
+        ("Use ./.npmrc…", "Use [path]…"),
+        ("Use ./team/.npmrc…?", "Use [path]…?"),
+        ("Use ./team/.npmrc… or cancel?", "Use [path]… or cancel?"),
+    ])
+    func anEllipsisAfterAProtectedPathStaysOutsideItsMask(raw: String, expected: String) {
+        let wording = QuestionIndex.Wording(raw)
+        #expect(wording?.text == expected)
         #expect(wording?.isClipped == false)
     }
 

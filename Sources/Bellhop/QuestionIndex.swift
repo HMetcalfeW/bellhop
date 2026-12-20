@@ -7,20 +7,21 @@ struct QuestionIndex {
         let text: String
         let isClipped: Bool
 
-        init?(_ raw: String) {
+        init?(_ raw: String, knownWhole: Bool = false) {
             // Judge the whole string before cutting it, so a cut cannot hide part of a secret.
             guard raw.utf8.count <= 16_384 else { return nil }
-            let hookClipped = HookDialect.isClippedToolInputString(raw)
+            let hookClipped = HookDialect.isClippedToolInputString(raw, knownWhole: knownWhole)
             guard let safe = SmartText.sanitize(raw, limit: .max, trailingMarkIsCut: hookClipped),
                   !safe.isEmpty else { return nil }
             text = String(safe.prefix(Self.limit)).trimmingCharacters(in: .whitespaces)
             isClipped = hookClipped || safe.count > Self.limit
         }
 
-        static func capture(_ questions: [Any]) -> [Wording]? {
+        static func capture(_ questions: [Any], wholeEllipses: UInt32) -> [Wording]? {
             guard (1...8).contains(questions.count) else { return nil }
-            let items = questions.compactMap { question in
-                ((question as? [String: Any])?["question"] as? String).flatMap(Wording.init)
+            let items = questions.enumerated().compactMap { (index, question) -> Wording? in
+                guard let raw = (question as? [String: Any])?["question"] as? String else { return nil }
+                return Wording(raw, knownWhole: wholeEllipses & (1 << index) != 0)
             }
             return items.count == questions.count ? items : nil
         }

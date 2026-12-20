@@ -805,10 +805,16 @@ final class SessionStore {
                 onReceipt?()
             }
         }
-        guard let ev = envelope["event"] as? [String: Any],
+        guard var ev = envelope["event"] as? [String: Any],
               let id = ev["session_id"] as? String, !id.isEmpty,
               let name = ev["hook_event_name"] as? String, !name.isEmpty
         else { return }
+        if ev["tool_name"] as? String == "AskUserQuestion" {
+            // The event came from the harness. Only the hook-created envelope supplies evidence.
+            let key = HookDialect.wholeQuestionEllipsesKey
+            let mask = HookDialect.wholeQuestionEllipsisMask(envelope[key])
+            ev[key] = mask == 0 ? nil : mask
+        }
         let replay = source.isReplay
         let receipt = source.briefReceipt
         let ts = time ?? Self.envelopeTime(envelope, fallback: receipt?.at ?? Date())

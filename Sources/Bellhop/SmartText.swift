@@ -151,13 +151,7 @@ enum SmartText {
         if startsMidText { clean = dropFirstWord(of: clean) }
         // Control characters go before the secret check, so one hidden inside a token cannot hide it.
         guard Redactor.scrub(clean).hits == 0 else { return nil }
-        var suffix = clean.endIndex
-        if trailingMarkIsCut == false, clean.hasSuffix(truncationMark) {
-            // Punctuation stays outside path checks so a trailing ellipsis cannot hide a protected name.
-            suffix = clean.lastIndex { $0 != "…" && $0 != " " }
-                .map { clean.index(after: $0) } ?? clean.startIndex
-        }
-        let text = maskHome(protectPaths(String(clean[..<suffix]))) + clean[suffix...]
+        let text = maskHome(protectPaths(clean))
         guard text.count > limit else { return text }
         let cut = keepTail ? String(text.suffix(limit)) : String(text.prefix(limit))
         return cut.trimmingCharacters(in: .whitespaces)
@@ -177,7 +171,7 @@ enum SmartText {
     }
 
     private static let leadingMarks: Set<Character> = ["\"", "'", "`", "(", "[", "{", "<"]
-    private static let trailingMarks: Set<Character> = ["\"", "'", "`", ")", "]", "}", ">", ",", ".", ";", ":", "!", "?"]
+    private static let trailingMarks: Set<Character> = ["\"", "'", "`", ")", "]", "}", ">", ",", ".", ";", ":", "!", "?", "…"]
 
     /// Each word that looks like a path (it holds `/`, or starts with `~` or `.`) and names a
     /// protected location becomes `[path]`; the punctuation around it stays.
