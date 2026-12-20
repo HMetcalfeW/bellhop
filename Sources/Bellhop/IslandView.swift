@@ -522,7 +522,8 @@ enum Metrics {
         switch m {
         case .collapsed:
             let bell = IslandBellSummary(ss, localWaiting: ui.approval.waiting, now: now)
-            let wings = bell.wingWidth(notice: !ui.notices.isEmpty, signalCount: signals.indicatorCount)
+            let wings = bell.wingWidth(notice: ui.notices.showsNoticeMark, updateAvailable: ui.notices.pendingUpdate != nil,
+                                       signalCount: signals.indicatorCount)
             return CGSize(width: n.width + 2 * wings, height: n.height)
         case .peek:
             let labels = RowLabels(ss)
@@ -677,8 +678,7 @@ struct IslandView: View {
     private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date, signals: PinnedSignals) -> some View {
         switch mode {
         case .collapsed:
-            CollapsedView(sessions: sessions, ui: ui, now: now, notice: !ui.notices.isEmpty,
-                          signalCount: signals.indicatorCount)
+            CollapsedView(sessions: sessions, ui: ui, now: now, signalCount: signals.indicatorCount)
                 .opacity(ui.hovering ? Motion.hoverAckOpacityTo : Motion.hoverAckOpacityFrom)
                 .islandTarget(.open)
                 .transition(.opacity.animation(Motion.contentIn))
@@ -757,13 +757,13 @@ struct CollapsedView: View {
     let sessions: [AgentSession]
     let ui: IslandUI
     let now: Date
-    /// A status notice is showing: a grey ring apart from the session dots, and nothing in the count.
-    var notice = false
     var signalCount = 0
 
     var body: some View {
         let bell = IslandBellSummary(sessions, localWaiting: ui.approval.waiting, now: now)
-        let wing = bell.wingWidth(notice: notice, signalCount: signalCount)
+        let notice = ui.notices.showsNoticeMark
+        let offer = ui.notices.pendingUpdate
+        let wing = bell.wingWidth(notice: notice, updateAvailable: offer != nil, signalCount: signalCount)
         Group {
             if wing > 0 {
                 HStack(spacing: 0) {
@@ -785,6 +785,7 @@ struct CollapsedView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         if notice { NoticeMark() }
+                        if let offer { UpdateMark(offer: offer) }
                         if signalCount > 0 { SignalCountMark(count: signalCount) }
                     }
                     .padding(.trailing, IslandBellSummary.wingInset)
@@ -840,6 +841,19 @@ struct NoticeMark: View {
             .strokeBorder(Theme.text2, lineWidth: 1.25)
             .frame(width: Self.diameter, height: Self.diameter)
             .accessibilityLabel("Bellhop needs attention")
+    }
+}
+
+struct UpdateMark: View {
+    nonisolated static let width: CGFloat = 14
+    let offer: UpdateOffer
+
+    var body: some View {
+        Image(systemName: UpdateOffer.symbol)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Theme.text2)
+            .frame(width: Self.width)
+            .accessibilityLabel(offer.availabilityLabel)
     }
 }
 
@@ -1431,10 +1445,9 @@ private struct StatusNoticeRow: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(notice.title)
+                title
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Theme.text1)
-                    .lineLimit(1)
                 if let detail = notice.detail {
                     Text(detail)
                         .font(.system(size: 11))
@@ -1449,11 +1462,26 @@ private struct StatusNoticeRow: View {
         .frame(height: Metrics.statusNoticeHeight)
     }
 
+    @ViewBuilder private var title: some View {
+        if case .available = notice.update {
+            ViewThatFits(in: .horizontal) {
+                Text(notice.title).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                // SwiftUI treats the dotted version as one word without soft break points.
+                Text(notice.title.replacingOccurrences(of: ".", with: ".\u{200B}"))
+                    .lineLimit(2)
+                    .accessibilityLabel(notice.title)
+            }
+        } else {
+            Text(notice.title).lineLimit(1)
+        }
+    }
+
     private func buttonView(_ button: (label: String, action: NoticeAction)) -> some View {
         let target = IslandTarget.notice(button.action)
         let hot = ui.hovered == target
         return Text(button.label)
             .font(.system(size: 12))
+            .fixedSize()
             .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 9)
             .frame(height: 25)

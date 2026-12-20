@@ -256,7 +256,9 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
   installed and stops every `gh` call when you turn it off. [Show external signals](#doorman-signals)
   is off by default.
 - [**Appearance**](#appearance) changes the island’s palette, finish and light.
-- **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
+- **About** shows the version, GitHub link, license and Quit Bellhop. Choose
+  [**Feedback or Report an Issue**](#feedback-and-issues) to suggest a change or report a bug.
+  Release builds also show [update and restore controls](#updating).
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
 
@@ -605,15 +607,63 @@ startup, check Terminal before trying again.
 
 ## Updating
 
-Quit Bellhop first:
+Starting with the planned 0.3.0 release, Bellhop will check GitHub daily by default.
+In **Settings → About**, turn off **Check Automatically** to disable scheduled checks.
+Choose **Check for Updates** to check manually.
+
+When an update is available, a download badge appears in the menu bar and on the collapsed
+island. **Update & Restart** replaces **Check for Updates**. Bellhop keeps that offer open
+and pauses new checks until you accept it or quit Bellhop. To look for a newer release
+without installing the one shown, quit and reopen Bellhop, then check again.
+
+Click **Update & Restart** in the open island or in **Settings → About**. Sparkle downloads
+and verifies the update, installs it, and reopens Bellhop while your agent sessions keep running.
+
+For the first upgrade from Bellhop 0.2.0 or earlier, quit Bellhop and upgrade the Homebrew
+cask by name once the new release is available:
 
 ```sh
 brew update
 brew upgrade --cask hmetcalfew/bellhop/bellhop
 ```
 
-Then open Bellhop again. Your settings and connections stay in place. If an update adds hook
-events, **Settings → Hooks** shows **Repair**; click it and restart running sessions.
+Then open Bellhop again. A plain `brew upgrade` skips casks that update themselves. If you
+installed from a ZIP, replace your copy using the [release ZIP](#from-a-release).
+
+For a source build, update your checkout and run `scripts/build.sh install`, or use
+`scripts/install-main.sh` to install from `origin/main`.
+
+Your settings and connections stay in place when you update. If an update adds hook events,
+**Settings → Hooks** shows **Repair**. Click it and restart running sessions.
+
+### Restore the previous version
+
+If a new release gets in your way, open **Settings → About**. Choose **Restore Bellhop**
+and check the version shown. **Cancel** keeps your current version. **Restore & Restart**
+puts back the copy you were running before the update, even if you skipped several releases.
+
+Bellhop keeps one previous app on this Mac when it can save and verify the copy during an
+in-app update. The restore option appears only when that copy is available and safe to use.
+The app and its backup must be on the same writable local volume. If Bellhop can't save
+the copy, the update still proceeds.
+Restoring leaves your settings and session files in place. An older version may lack security
+fixes or ignore newer settings. Automatic checks keep your preference. You decide when to
+update again.
+
+If Bellhop won't open or the restore option is missing, quit Bellhop and find the version
+you want in [GitHub Releases](https://github.com/HMetcalfeW/bellhop/releases). Download its
+ZIP and matching `.sha256` file. Compare the ZIP's SHA-256 checksum with the published one
+before [replacing the app in the same folder](#from-a-release). Keep macOS security checks
+enabled. Open Bellhop and check **Settings → Hooks**.
+
+### Feedback and issues
+
+Choose **Settings → About → Feedback or Report an Issue** to open
+[Bellhop's GitHub forms](https://github.com/HMetcalfeW/bellhop/issues/new/choose).
+Pick **Bug report** or **Feature request**. Bellhop attaches no logs or session details.
+You choose what to share and submit it on GitHub. Issues are public, so remove private
+details from screenshots. For security concerns, use the
+[private reporting form](https://github.com/HMetcalfeW/bellhop/security/advisories/new).
 
 ## Uninstalling
 
@@ -657,7 +707,6 @@ Bellhop, then move `Bellhop.app` to your existing install location (usually
 Replacing the app in place keeps your settings. Open Bellhop and check the Claude Code
 and Codex hook status in **Settings → Hooks**. If your previous
 copy used a local signature, macOS may ask for Automation permission again on the first terminal jump.
-Install the first release with an updater manually using these same steps.
 
 ### From source
 
@@ -785,3 +834,6 @@ The tech stack, every dependency and how the pieces fit: [ARCHITECTURE.md](ARCHI
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+Bellhop uses Sparkle for release updates.
+See [Sparkle’s MIT license and third-party notices](Resources/ThirdPartyLicenses/Sparkle.txt).
