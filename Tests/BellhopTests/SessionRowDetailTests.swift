@@ -60,7 +60,12 @@ import Testing
         let reading: [String: Any] = ["kind": "usage", "agent": "claude", "session_id": session.id,
                                       "total_cost_usd": 0.84, "ts": now.timeIntervalSince1970]
         usage.receive(reading)
+        // The row's fallback glyph is drawn slightly differently (edge pixels off by one level) once
+        // the process has drawn it a few times, so the first renders would not match the later ones.
+        // Draw it past that point, and check it has settled, before taking the baseline.
+        for _ in 0..<8 { _ = try render() }
         let disabled = try render()
+        try #require(disabled.isEqual(to: try render()), "the row's pixels have not settled")
         try #require(usage.setShowClaudeCost(true))
         usage.receive(reading)
         let enabled = try render()
