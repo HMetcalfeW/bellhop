@@ -1433,15 +1433,15 @@ final class IslandController: NSObject {
             // The card and queue must enter the list with the same interaction state as the new mode.
             approvalsChanged()
         }
-        if mode == .expanded, previous != .expanded, opener == .click || opener == .hotKey,
-           let generation = questionReturnGeneration {
-            questionReturnGeneration = nil
-            if generation == ui.returnBrief.absenceGeneration { openQuestions(restoring: true) }
-        }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
             scheduleCollapse(after: Motion.jumpRecoveryDwell, byLeave: false)
+        }
+        if mode == .expanded, previous != .expanded, opener == .click || opener == .hotKey,
+           let generation = questionReturnGeneration {
+            questionReturnGeneration = nil
+            if generation == ui.returnBrief.absenceGeneration { openQuestions(restoring: true) }
         }
         if mode != .collapsed, mode != previous || opener == .peek { logOpen(opener) }
     }

@@ -736,12 +736,6 @@ struct IslandView: View {
                     }
                     .transition(.reveal)
                 }
-            case .glance, .finder:
-                ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
-                             ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
-                             matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
-                             signals: signals)
-                    .transition(.reveal)
             case .questions:
                 let index = store.questionIndex
                 let queue = QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
@@ -751,6 +745,12 @@ struct IslandView: View {
                     Color.clear.frame(height: Metrics.footer)
                 }
                 .transition(.reveal)
+            case .glance, .finder:
+                ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
+                             ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
+                             matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
+                             signals: signals)
+                    .transition(.reveal)
             }
         }
     }
