@@ -106,9 +106,19 @@ struct DecisionPeekContent: Equatable {
     let target: IslandTarget
     let spokenValue: String
 
-    init?(_ session: AgentSession, localWaiting: Set<String>) {
+    init?(_ session: AgentSession, localWaiting: Set<String>, permission: LocalRequest? = nil) {
         let local = localWaiting.contains(session.id)
         guard session.phase == .attention || (local && session.phase != .error) else { return nil }
+        if let permission, permission.sessionID == session.id, Self.showsPermission(for: session) {
+            kind = "Permission"
+            let requester = ApprovalCardView.requester(permission, session: session)
+            asker = requester.map { "\($0.display) · \(session.harnessLabel)" } ?? session.harnessLabel
+            request = ApprovalDetail.spoken(permission.detail.question)
+            destination = "Review in Bellhop"
+            target = .reviewPeek(session.id, requestID: permission.id)
+            spokenValue = request
+            return
+        }
         target = local ? .reviewPeek(session.id) : .jump(session.id)
 
         let attention = session.attention
@@ -150,6 +160,10 @@ struct DecisionPeekContent: Equatable {
         } else {
             destination = "Open session"
         }
+    }
+
+    static func showsPermission(for session: AgentSession) -> Bool {
+        session.phase != .error && session.attention?.kind != .question && session.attention?.kind != .plan
     }
 }
 

@@ -205,7 +205,11 @@ enum Snapshot {
                 ui.mode = shot.mode
                 ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
-                if let approval = shot.approval { ui.approval = approval.display(sessions: shot.store.ordered, at: Date()) }
+                if let approval = shot.approval {
+                    ui.approval = approval.display(sessions: shot.store.ordered, at: Date())
+                    if shot.mode == .peek { ui.permissionNotification = ui.approval.open }
+                    if approval.isNotificationReview { ui.permissionReview = ui.approval.open }
+                }
                 ui.peekGeneration = 1
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
@@ -1606,14 +1610,22 @@ enum ApprovalDemo: String, CaseIterable {
     case armed, unarmed, hoverOpened = "hover-opened", longCommand = "long-command", tooLong = "too-long"
     case editEscape = "edit-escape", queue, codex, peek, highlighted
     case longTitle = "long-title", realNotch = "real-notch", contrast = "increase-contrast"
+    case notification = "notification", notificationReview = "notification-open", notificationTooLong = "notification-too-long"
 
     var fileName: String { "17-approval-\(rawValue)" }
 
-    var mode: IslandMode { self == .peek ? .peek : .expanded }
-    var peek: String? { self == .peek ? "p1" : nil }
+    var mode: IslandMode { peek == nil ? .expanded : .peek }
+    var peek: String? {
+        switch self {
+        case .peek: "p1"
+        case .notification: Self.notificationSession.id
+        default: nil
+        }
+    }
+    var isNotificationReview: Bool { self == .notificationReview || self == .notificationTooLong }
     var hover: IslandTarget? { self == .highlighted ? .approvalCard : nil }
     var notices: [StatusNotice] { self == .realNotch ? [.restartAfterUpdate] : [] }
-    private var userOpened: Bool { self != .hoverOpened && self != .peek }
+    private var userOpened: Bool { self != .hoverOpened && peek == nil }
     private var armed: Bool { userOpened && self != .unarmed }
 
     /// The notch of a Mac with a camera housing, from the display geometry the app lays out against
@@ -1680,6 +1692,8 @@ enum ApprovalDemo: String, CaseIterable {
     private static let fixtures = SessionSpec(id: "p5", title: "Regenerate fixtures", folder: "bellhop", phase: .waiting)
     private static let motion = SessionSpec(id: "p6", title: "Tune the open spring", folder: "bellhop", phase: .waiting)
     private static let refactor = SessionSpec(id: "p7", title: Snapshot.longTitle, folder: "site", phase: .waiting)
+    private static let notificationSession = SessionSpec(id: "p8", title: "Define Apple-like autoupgrade", agent: "codex",
+                                                        model: "gpt-6.2-sol", folder: "bellhop", phase: .waiting)
 
     private static let npmTest: [String: Any] = ["command": "npm test -- --filter RetryPolicy"]
     private static let swiftBuild: [String: Any] = ["command": "swift build -c release"]
@@ -1693,6 +1707,7 @@ enum ApprovalDemo: String, CaseIterable {
         case .queue: [Self.retry, Self.hero.waiting, Self.notchSession.waiting]
         case .codex: [Self.notchSession.waiting, Self.retry.working]
         case .longTitle: [Self.refactor, Self.notchSession]
+        case .notification, .notificationReview, .notificationTooLong: [Self.notificationSession, Self.retry]
         }
     }
 
@@ -1723,6 +1738,11 @@ enum ApprovalDemo: String, CaseIterable {
             [RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31)]
         case .longTitle:
             [RequestSpec(session: Self.refactor, tool: "Bash", input: ["command": Self.longLine], age: 6)]
+        case .notification, .notificationReview:
+            [RequestSpec(session: Self.notificationSession, tool: "Bash", input: Self.swiftBuild, age: 12)]
+        case .notificationTooLong:
+            [RequestSpec(session: Self.notificationSession, tool: "Bash",
+                         input: ["command": (1...35).map { "printf '%s\\n' 'fixture \($0)'" }.joined(separator: "\n")], age: 12)]
         }
     }
 

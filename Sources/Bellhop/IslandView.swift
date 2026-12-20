@@ -75,6 +75,8 @@ final class IslandUI {
         get { peekSubject?.sessionID }
         set { peekSubject = newValue.map(PeekSubject.session) }
     }
+    var permissionNotification: LocalRequest?
+    var permissionReview: LocalRequest?
     /// External signals whose inline detail is currently expanded.
     var expandedExternalDetails: Set<ExternalNoticeKey> = []
     var signalsExpanded = false
@@ -148,7 +150,10 @@ final class IslandUI {
     /// The first-run guide the empty list shows, or nil for the ordinary empty line. The controller is its only writer.
     var setup: SetupGuide?
     /// The window is hidden: every animation stops.
-    var occluded = false
+    var occluded = false {
+        didSet { if occluded != oldValue { onOcclusionChanged?() } }
+    }
+    @ObservationIgnored var onOcclusionChanged: (() -> Void)?
     /// Row order frozen while the pointer is inside an open island (nil: sorted live).
     var frozen: FrozenOrder?
     /// The approval card and its stubs. The controller is the only writer.
@@ -534,11 +539,14 @@ enum Metrics {
         case .peek:
             let labels = RowLabels(ss)
             let row = ss.first { $0.id == ui.peekID }.map {
-                DecisionPeekContent($0, localWaiting: ui.approval.waiting) != nil
+                DecisionPeekContent($0, localWaiting: ui.approval.waiting, permission: ui.permissionNotification) != nil
                     ? decisionPeekRow : rowHeight($0, peek: true, labels: labels)
             } ?? rowBase
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
+            if let request = ui.permissionReview {
+                return CGSize(width: expandedWidth, height: n.height + ApprovalLayout.notificationHeight(request))
+            }
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
             switch ui.destination {
             case .newTask:
@@ -697,6 +705,11 @@ struct IslandView: View {
                     .islandTarget(.open)
                     .transition(.reveal)
             }
+        case .expanded where ui.permissionReview != nil:
+            if let request = ui.permissionReview {
+                ApprovalNotificationReview(request: request, display: ui.approval, sessions: sessions, ui: ui)
+                    .transition(.identity)
+            }
         case .expanded:
             let canRetry = ui.jumpRecovery?.canRetry(store: store, history: history) ?? false
             switch ui.destination {
@@ -732,7 +745,7 @@ struct IslandView: View {
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
                              signals: signals)
-                    .transition(.reveal)
+                    .transition(ui.approval.notificationReviewed && !ui.finderOpen ? .identity : .reveal)
             }
         }
     }
@@ -992,7 +1005,7 @@ struct PeekView: View {
 
     var body: some View {
         let s = session
-        let decision = DecisionPeekContent(s, localWaiting: ui.approval.waiting)
+        let decision = DecisionPeekContent(s, localWaiting: ui.approval.waiting, permission: ui.permissionNotification)
         let fresh = [s] + PeekPolicy.freshAlerts(in: sessions, since: ui.peekSince ?? s.phaseSince, excluding: s.id)
         let waiting = WaitingSessions.ids(in: fresh, localWaiting: ui.approval.waiting)
         let band = RowText.peekBand(s, count: 1)
@@ -1026,7 +1039,13 @@ struct PeekView: View {
                     .padding(.horizontal, 10)
             }
         }
-        .background(Color.clear.islandTarget(.open))
+        .background {
+            if let target = decision?.target, case .reviewPeek(_, .some) = target {
+                Color.clear.islandTarget(target).accessibilityHidden(true)
+            } else {
+                Color.clear.islandTarget(.open)
+            }
+        }
         .overlay(alignment: .bottom) {
             PeekFuse(duration: PeekClock.duration(for: s.phase), paused: ui.hovering)
                 .id(FuseKey(id: s.id, generation: ui.peekGeneration))
