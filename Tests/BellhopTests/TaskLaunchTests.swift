@@ -37,7 +37,7 @@ import Testing
         #expect(results.first?.1 == "")
     }
 
-    @Test func aPlainLauncherPathIsTypedIntoTerminal() {
+    @Test func aPlainLauncherPathUsesTerminalsScriptingCommand() {
         let hook = URL(fileURLWithPath: "/Applications/Bell hop's/bellhop-hook")
         var ran: [(exe: String, args: [String])] = []
         TaskLauncher.openTerminal(TaskLauncher.command(hook: hook, id: UUID()), running: true,
