@@ -271,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.titleLookup = TitleLookup.resolve
         store.generatedTitleLookup = TitleLookup.generated
         store.detailsLookup = TitleLookup.details
+        store.subagentMetaLookup = ClaudeSubagentMeta.read
         store.codexThreads = .live
         store.loadSpool()
 

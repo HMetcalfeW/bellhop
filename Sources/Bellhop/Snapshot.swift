@@ -153,6 +153,11 @@ enum Snapshot {
             shots += newTaskShots(store: full, history: history)
             shots += agentTreeShots(store: agentTree, waitingStore: waitingTree,
                                     history: noHistory, referenceDate: referenceDate)
+            var claudeTree = AgentTreeDisclosure()
+            claudeTree.toggleSession("d1")
+            claudeTree.toggleDetail("a2", in: "d1")
+            shots.append(Shot(name: "15-claude-agents", store: working, history: noHistory, mode: .expanded,
+                              tree: claudeTree))
             shots += UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -472,11 +477,15 @@ enum Snapshot {
         disclosure.toggleSession("tree")
         disclosure.toggleDetail("review", in: "tree")
         disclosure.toggleDetail("tests", in: "tree")
+        // The rows whose model the collapsed line cuts or drops show it whole in their detail.
+        var longModels = disclosure
+        longModels.toggleDetail("fixtures", in: "tree")
+        longModels.toggleDetail("ux", in: "tree")
         return [
             Shot(name: "15-codex-agents", store: store, history: history, mode: .expanded,
                  referenceDate: referenceDate),
             Shot(name: "15-codex-agents-expanded", store: store, history: history, mode: .expanded,
-                 hover: .agentNode(session: "tree", agent: "tests"), tree: disclosure, referenceDate: referenceDate),
+                 hover: .agentNode(session: "tree", agent: "tests"), tree: longModels, referenceDate: referenceDate),
             Shot(name: "15-codex-agents-waiting", store: waitingStore, history: history, mode: .expanded,
                  tree: disclosure, referenceDate: referenceDate),
         ]
@@ -490,7 +499,10 @@ enum Snapshot {
         defer { try? FileManager.default.removeItem(at: home) }
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.codexHome = home
-        store.detailsLookup = { _, _, _ in TitleLookup.Details(originator: "codex-tui") }
+        // The workers' own models, as their thread records would give them; the host's comes from its hook.
+        let workerModels = ["docs": "gpt-6.1-mini", "ux": "gpt-6.2-sol", "build": "gpt-6.1-mini", "review": "gpt-6.2-sol",
+                            "tests": "gpt-6.2-sol", "fixtures": "gpt-6.2-sol-experimental-preview-2026"]
+        store.detailsLookup = { _, id, _ in TitleLookup.Details(model: workerModels[id], originator: "codex-tui") }
         defer { store.detailsLookup = nil }
 
         func send(_ name: String, ago: TimeInterval, _ payload: [String: Any]) {
@@ -503,7 +515,7 @@ enum Snapshot {
         send("SessionStart", ago: 480, ["session_title": "Verify the new history parser", "model": "gpt-6.2-sol"])
         let workers = [
             (id: "docs", parent: "tree", path: "/root/documentation"),
-            (id: "ux", parent: "tree", path: "/root/interface"),
+            (id: "ux", parent: "tree", path: "/root/interface-accessibility-and-keyboard-navigation-review"),
             (id: "build", parent: "tree", path: "/root/release"),
             (id: "review", parent: "tree", path: "/root/parser-review"),
             (id: "tests", parent: "review", path: "/root/parser-review/test-coverage"),
@@ -546,7 +558,14 @@ enum Snapshot {
         store.branchLookup = { $0 == site ? "hero-motion" : nil }
         // The fixture's Codex session represents a terminal rollout.
         store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
-        defer { store.detailsLookup = nil }
+        // What each subagent's metadata file would say; nothing here reads a real home.
+        let subagentMeta = ["a1": ClaudeSubagentMeta.Info(model: "claude-haiku-5-5", effort: nil),
+                            "a2": ClaudeSubagentMeta.Info(model: "claude-sonnet-5-5", effort: "high")]
+        store.subagentMetaLookup = { _, agentID in subagentMeta[agentID] }
+        defer {
+            store.detailsLookup = nil
+            store.subagentMetaLookup = nil
+        }
 
         let now = Date().timeIntervalSince1970
         /// `ago` is seconds before now; each session's events run oldest first.
@@ -565,7 +584,8 @@ enum Snapshot {
             let ago = i == 0 ? 95.0 : 61.0
             send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Agent",
                         "tool_input": ["subagent_type": task.0, "description": task.1, "run_in_background": true]], ago: ago + 1)
-            send("d1", ["hook_event_name": "SubagentStart", "agent_id": "a\(i + 1)", "agent_type": task.0], ago: ago)
+            send("d1", ["hook_event_name": "SubagentStart", "agent_id": "a\(i + 1)", "agent_type": task.0,
+                        "transcript_path": "\(projects)/.claude/d1.jsonl"], ago: ago)
         }
         send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "sh1",
                     "tool_input": ["command": "swift build", "run_in_background": true]], ago: 40)
