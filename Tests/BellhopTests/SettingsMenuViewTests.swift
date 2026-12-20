@@ -166,9 +166,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             let height = route == .clip(slot) ? SettingsMetrics.clipHeight(showsOverview: true) : 488
             #expect(SettingsLayout.height(for: route) == height)
         }
-        for route in [SettingsRoute.phone, .waitingShortcut, .about] {
+        for route in [SettingsRoute.phone, .waitingShortcut] {
             #expect(SettingsLayout.height(for: route) == 216)
         }
+        #expect(SettingsLayout.height(for: .about) == 248, "About has room for the feedback row")
         #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 3, approvalRows: 3),
                 "Hooks holds the Allow and Deny group under its rows")
         #expect(SettingsLayout.height(for: .hooks) == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
@@ -734,8 +735,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(IslandTarget.settings(action).inList)
     }
 
-    @Test func theOtherMenuControlsAreNotListRows() {
-        for action in [SettingsAction.quit, .updatePrimary, .back] {
+    @Test func menuNavigationControlsAreOutsideTheList() {
+        for action in [SettingsAction.open, .back] {
             #expect(!action.inList, "\(action)")
         }
     }
@@ -849,37 +850,38 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func theUpdatesRowsJoinAboutOnlyWhenThereIsAnUpdater() {
         let (withUpdater, _) = aboutWithUpdater()
-        #expect(withUpdater.keyRows == [.updatePrimary, .toggleUpdateChecks, .openReleases, .openRepository, .quit])
+        #expect(withUpdater.keyRows == [.update(.check), .toggleUpdateChecks, .openReleases, .openRepository, .openFeedback, .quit])
         let source = opened(EffectLog())
         source.perform(.openPage(.about))
-        #expect(source.keyRows == [.openRepository, .quit], "without an updater About lists only GitHub and Quit")
-        #expect(source.pageHeight == SettingsLayout.compact, "and keeps the short page height")
-        #expect(withUpdater.pageHeight == SettingsLayout.compact + SettingsLayout.aboutUpdates)
-        #expect(SettingsLayout.compact + SettingsLayout.aboutUpdates <= SettingsLayout.full)
+        #expect(source.keyRows == [.openRepository, .openFeedback, .quit], "both builds include feedback")
+        #expect(source.pageHeight == SettingsLayout.aboutLinks, "and keeps the short page height")
+        #expect(withUpdater.pageHeight == SettingsLayout.aboutLinks + SettingsLayout.aboutUpdates)
+        #expect(SettingsLayout.aboutLinks + SettingsLayout.aboutUpdates <= SettingsLayout.full)
     }
 
     @Test func aDimmedFirstRowIsNotAKeyStopAndTheOtherTwoStillAre() {
         for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .downloading("0.3.1", fraction: nil),
                       .preparing("0.3.1"), .installing("0.3.1")] {
             let (model, _) = aboutWithUpdater(phase)
-            #expect(model.keyRows == [.toggleUpdateChecks, .openReleases, .openRepository, .quit], "\(phase)")
+            #expect(model.keyRows == [.toggleUpdateChecks, .openReleases, .openRepository, .openFeedback, .quit], "\(phase)")
         }
-        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+        for phase in [UpdatePhase.idle, .upToDate, .available(UpdateOffer(version: "0.3.1")), .failed(.unreachable)] {
             let (model, _) = aboutWithUpdater(phase)
-            #expect(model.keyRows.first == .updatePrimary, "\(phase)")
+            #expect(model.keyRows.first == phase.intent.map(SettingsAction.update), "\(phase)")
         }
     }
 
-    @Test func theFirstRowAsksTheUpdaterOnlyWhereThePhaseOffersAnAction() {
-        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+    @Test func theFirstRowAsksTheUpdaterOnlyWhereThePhaseOffersAnAction() throws {
+        for phase in [UpdatePhase.idle, .upToDate, .available(UpdateOffer(version: "0.3.1")), .failed(.unreachable)] {
             let (model, log) = aboutWithUpdater(phase)
-            model.perform(.updatePrimary)
-            #expect(log.list.last == .updatePrimary, "\(phase)")
+            let intent = try #require(phase.intent)
+            model.perform(.update(intent))
+            #expect(log.list.last == .update(intent), "\(phase)")
         }
         for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .preparing("0.3.1"), .installing("0.3.1")] {
             let (model, log) = aboutWithUpdater(phase)
             let before = log.list
-            model.perform(.updatePrimary)
+            model.perform(.update(.check))
             #expect(log.list == before, "\(phase): a dimmed row is not a target, and neither is its key")
         }
     }
@@ -905,7 +907,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(log)
         model.perform(.openPage(.about))
         let before = log.list
-        model.perform(.updatePrimary)
+        model.perform(.update(.check))
         model.perform(.toggleUpdateChecks)
         #expect(log.list == before)
         #expect(model.systemState.updateChecksAutomatically, "the switch did not move either")
@@ -913,9 +915,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func noneOfTheThreeActsOffTheAboutPage() {
         let log = EffectLog()
-        let model = opened(log, .release(.available("0.3.1")))
+        let offer = UpdateOffer(version: "0.3.1")
+        let model = opened(log, .release(.available(offer)))
         let before = log.list
-        let three: [SettingsAction] = [.updatePrimary, .toggleUpdateChecks, .openReleases]
+        let three: [SettingsAction] = [.update(.install(offer)), .toggleUpdateChecks, .openReleases]
         for action in three { model.perform(action) }  // the root
         for kind in [RootRowKind.hooks, .general, .sounds] {
             model.perform(.openPage(kind))
@@ -926,9 +929,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.systemState.updateChecksAutomatically)
     }
 
-    @Test func theUpdatesRowsAreKeyRowsAndNotListRows() {
-        for action in [SettingsAction.updatePrimary, .toggleUpdateChecks, .openReleases] {
-            #expect(action.isRow && !action.inList && !action.hasChevron, "\(action)")
+    @Test func theUpdatesRowsAreScrollingKeyRows() {
+        for action in [SettingsAction.update(.check), .toggleUpdateChecks, .openReleases, .openFeedback, .quit] {
+            #expect(action.isRow && action.inList && !action.hasChevron, "\(action)")
         }
     }
 
@@ -973,7 +976,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                                            .openWaitingShortcut])
         model.perform(.back)
         model.perform(.openPage(.about))
-        #expect(model.keyRows == [.openRepository, .quit])
+        #expect(model.keyRows == [.openRepository, .openFeedback, .quit])
     }
 
     @Test func soundsListsPlaySoundsThenEveryAgentsSlotsAndNoVolumeOrPlayTarget() {
@@ -2097,6 +2100,51 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let height = SettingsModel.demo(state).pageHeight
         #expect(CGFloat(px.width) == Metrics.expandedWidth + 2 * ear, "\(state)")
         #expect(CGFloat(px.height) == notch.height + height, "\(state)")
+    }
+
+    @Test func aboutDrawsTheFullUpdateActionAndTheEndOfTheLongVersion() throws {
+        let ordinary = try shot(.aboutUpdateAvailable)
+        let long = try shot(.aboutUpdateLong)
+        let model = SettingsModel.demo(.aboutUpdateLong)
+        model.updateSystem { $0.update = .available(updateWithDifferentLastDigit) }
+        let changed = try render(model)
+
+        let top = notch.height + 16 + 40 + 16
+        let label = CGRect(x: ear + 20, y: top, width: 110, height: SettingsMetrics.rowHeight)
+        let version = CGRect(x: ear + 130, y: top, width: 410, height: SettingsMetrics.rowHeight)
+        #expect(ordinary.brightest(in: label) > 100)
+        #expect(long.matches(label, ordinary, label), "Update & Restart keeps its full-size label")
+        #expect(!long.matches(version, changed, version), "the last version digit is visible")
+    }
+
+    @Test func theUpdateNoticeDrawsTheFullActionAndTheEndOfTheLongVersion() throws {
+        let ordinary = try updateNoticeShot(Snapshot.updateOffer)
+        let long = try updateNoticeShot(Snapshot.longUpdateOffer)
+        let changed = try updateNoticeShot(updateWithDifferentLastDigit)
+
+        let button = CGRect(x: ear + 420, y: notch.height, width: 120, height: Metrics.statusNoticeHeight)
+        let title = CGRect(x: ear + 20, y: notch.height, width: 400, height: Metrics.statusNoticeHeight)
+        #expect(ordinary.brightest(in: button) > 100)
+        #expect(long.matches(button, ordinary, button), "Update & Restart keeps its full-size button")
+        #expect(!long.matches(title, changed, title), "the last version digit is visible")
+    }
+
+    private var updateWithDifferentLastDigit: UpdateOffer {
+        UpdateOffer(version: String(Snapshot.longUpdateOffer.version.dropLast()) + "7")
+    }
+
+    private func updateNoticeShot(_ offer: UpdateOffer) throws -> Shot {
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.notch = notch
+        ui.notices.raise(Snapshot.updateNotice(.available(offer)))
+        let size = Metrics.frameSize(.expanded, ui, [], [])
+        let view = IslandView(store: SessionStore(), history: HistoryStore(preview: []), ui: ui,
+                              referenceDate: Date(timeIntervalSince1970: 1_800_000_000))
+            .frame(width: size.width, height: size.height)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.colorScheme, .dark)
+        return Shot(try #require(Snapshot.render(view, scale: 1)))
     }
 
     @Test func theHealthyRootHasExactlyFiveColouredTilesInOrder() async throws {

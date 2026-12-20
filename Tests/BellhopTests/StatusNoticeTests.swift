@@ -187,16 +187,17 @@ import Testing
         (.idle, nil, nil, nil, nil),
         (.checking, nil, nil, nil, nil),
         (.upToDate, nil, nil, nil, nil),
-        (.available("0.3.1"), "Bellhop 0.3.1 is available", nil, "Update", "Update Bellhop to 0.3.1"),
+        (.available(UpdateOffer(version: "0.3.1")), "Bellhop 0.3.1 is available",
+         "Your sessions keep running while Bellhop restarts.", "Update & Restart", "Update Bellhop to 0.3.1 and restart"),
         (.downloading("0.3.1", fraction: nil), "Downloading Bellhop 0.3.1…", nil, nil, nil),
-        (.downloading("0.3.1", fraction: 0.42), "Downloading Bellhop 0.3.1…", nil, nil, nil),
+        (.downloading("0.3.1", fraction: 0.42), "Downloading Bellhop 0.3.1…", "42%", nil, nil),
         (.preparing("0.3.1"), "Preparing Bellhop 0.3.1…", nil, nil, nil),
-        (.ready("0.3.1"), "Bellhop 0.3.1 is ready · Restart to finish", nil, "Restart", "Restart Bellhop to finish updating"),
+        (.preparing("0.3.1", fraction: 0.81), "Preparing Bellhop 0.3.1…", "81%", nil, nil),
         (.installing("0.3.1"), "Installing Bellhop 0.3.1…", nil, nil, nil),
         (.failed(.unreachable), "Bellhop couldn't update", "Couldn't reach GitHub to check for updates.", "Try Again",
-         "Try updating Bellhop again"),
+         "Check for Bellhop updates again"),
         (.failed(.other(code: 4005)), "Bellhop couldn't update", "The update couldn't be installed (error 4005).", "Try Again",
-         "Try updating Bellhop again"),
+         "Check for Bellhop updates again"),
     ]
 
     @Test(arguments: appUpdateRows.indices)
@@ -206,7 +207,7 @@ import Testing
         #expect(notice?.title == row.title, "\(row.phase)")
         #expect(notice?.detail == row.detail, "\(row.phase)")
         #expect(notice?.button?.label == row.button, "\(row.phase)")
-        #expect(notice?.button?.action == (row.button == nil ? nil : NoticeAction.update), "\(row.phase)")
+        #expect(notice?.button?.action == (row.button == nil ? nil : row.phase.intent.map(NoticeAction.update)), "\(row.phase)")
         if let voiceOver = row.voiceOver { #expect(notice?.buttonAccessibilityLabel == voiceOver) }
         #expect(notice.map { $0.kind == .appUpdate } ?? true)
     }
@@ -222,22 +223,27 @@ import Testing
 
     @Test func theUpdateNoticeChangesStageInPlaceAndOffersTheButtonOnlyWhereThereIsOne() {
         var notices = StatusNotices()
-        let first = notices.raise(StatusNotice.appUpdate(for: .available("0.3.1"))!)
+        let offer = UpdateOffer(version: "0.3.1")
+        let first = notices.raise(StatusNotice.appUpdate(for: .available(offer))!)
         #expect(first, "new")
-        #expect(notices.targets == [.notice(.update)])
+        #expect(notices.targets == [.notice(.update(.install(offer)))])
+        #expect(notices.pendingUpdate == offer && !notices.showsNoticeMark)
         let second = notices.raise(StatusNotice.appUpdate(for: .downloading("0.3.1", fraction: nil))!)
         #expect(!second, "the same row, changed")
         #expect(notices.targets.isEmpty)
-        let third = notices.raise(StatusNotice.appUpdate(for: .ready("0.3.1"))!)
+        let third = notices.raise(StatusNotice.appUpdate(for: .installing("0.3.1"))!)
         #expect(!third)
-        #expect(notices.targets == [.notice(.update)] && notices.count == 1)
+        #expect(notices.targets.isEmpty && notices.count == 1)
+        #expect(notices.pendingUpdate == nil && notices.showsNoticeMark)
     }
 
     @Test func aNoticeWithAButtonIsATargetAndTheOthersKeepTheirs() {
         var notices = StatusNotices()
         notices.raise(.eventSocketFailed(reason: "x"))
-        notices.raise(StatusNotice.appUpdate(for: .available("10.10.10"))!)
-        #expect(notices.targets == [.notice(.retrySocket), .notice(.update)])
+        let offer = UpdateOffer(version: "10.10.10")
+        notices.raise(StatusNotice.appUpdate(for: .available(offer))!)
+        #expect(notices.targets == [.notice(.retrySocket), .notice(.update(.install(offer)))])
+        #expect(notices.pendingUpdate == offer && notices.showsNoticeMark)
     }
 
     @Test func anUpdateNoticeNeverShowsAPathOrAnErrorText() {
