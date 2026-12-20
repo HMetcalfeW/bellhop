@@ -265,6 +265,7 @@ enum Snapshot {
             writeStatusItemShots(out, full: full, recent: recent)
             writeApprovalStatusItemShot(out)
             writeSessionDetailShots(out, now: referenceDate)
+            writeUsagePanelShots(out, now: referenceDate)
             writeAppearanceShots(out)
             print("Wrote snapshots to \(out.path)")
         }
@@ -371,6 +372,37 @@ enum Snapshot {
             usage.record(UsageReading(windows: limits.compactMap { $0 }, seenAt: seenAt), for: source)
         }
         return usage
+    }
+
+    @MainActor private static func writeUsagePanelShots(_ out: URL, now: Date) {
+        let readings = demoUsage(.staleAgy, now: now)
+        let statuses = demoUsage(.waitingAgy, now: now, omitting: .claude)
+        statuses.receiveClaude(name: "StopFailure", error: "rate_limit", at: now)
+        if let reset = LimitWindow(minutes: 300, used: 84, reset: now.timeIntervalSince1970 - 60) {
+            statuses.record(UsageReading(windows: [reset], seenAt: now), for: .codex)
+        }
+        let notch = ApprovalDemo.realNotch.notch ?? CGSize(width: 200, height: 37)
+        let panelWidth = Metrics.expandedWidth
+        let backdropWidth: CGFloat = 760
+        for (name, usage) in [("readings", readings), ("statuses", statuses)] {
+            let panel = UsagePanel(usage: usage, now: now)
+                .padding(.top, notch.height)
+                .frame(width: panelWidth)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
+            let size = CGSize(width: panelWidth, height: NSHostingView(rootView: panel).fittingSize.height)
+            let backdropHeight = size.height + 60
+            for palette in [AppearancePreferences.Palette.classic, .dune, .focus] {
+                let view = ZStack(alignment: .top) {
+                    Backdrop(notch: notch).frame(width: backdropWidth, height: backdropHeight)
+                    panel.modifier(IslandSurface(size: size, mode: .expanded, housing: notch,
+                                                 preferences: AppearancePreferences(palette: palette)))
+                }
+                .environment(\.colorScheme, .dark)
+                .environment(\.bellhopSnapshot, true)
+                write(view, out.appendingPathComponent("14-usage-panel-\(palette.rawValue)-\(name).png"))
+            }
+        }
     }
 
     @MainActor private static func writeAppearanceShots(_ out: URL) {

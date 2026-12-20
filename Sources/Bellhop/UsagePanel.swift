@@ -2,11 +2,11 @@ import BellhopSupport
 import SwiftUI
 
 enum UsageStripReading: Equatable {
-    case quota(LimitWindow), waiting, reset, stale, limit
+    case quota(LimitWindow), waiting, reset, stale(String), limit
 
-    init(_ summary: UsageSummary) {
+    init(_ summary: UsageSummary, now: Date) {
         if let window = summary.tightestWindow { self = .quota(window) }
-        else if summary.status == .stale { self = .stale }
+        else if summary.status == .stale { self = .stale(UsageLabel.detail(summary, now: now, compact: true)) }
         else if summary.reportedLimit { self = .limit }
         else if summary.status == .reset { self = .reset }
         else { self = .waiting }
@@ -15,9 +15,9 @@ enum UsageStripReading: Equatable {
     var status: String {
         switch self {
         case let .quota(window): usageWindowName(window)
-        case .waiting: UsageLabel.waitingLine.text
+        case .waiting: "Start a new session"
         case .reset: "Window reset"
-        case .stale: "Stale reading"
+        case let .stale(status): status
         case .limit: "Rate limit reported"
         }
     }
@@ -28,7 +28,7 @@ enum UsageStripReading: Equatable {
             let duration = window.minutes == nil ? "Window length unknown" : usageWindowName(window)
             return "\(UsageLabel.spokenPercent(window)) remaining. \(duration)."
         case .waiting:
-            return "\(status). \(UsageLabel.waitingLine.detail)."
+            return "\(UsageLabel.waitingLine.text). \(UsageLabel.waitingLine.detail)."
         case .reset, .stale, .limit:
             return status
         }
@@ -40,8 +40,6 @@ struct UsageStrip: View {
     static let horizontalInset: CGFloat = 14
     let usage: TaskUsage
     let now: Date
-    var openTarget: IslandTarget? = nil
-    var hot = false
     @Environment(\.islandGradientActive) private var gradientActive
 
     /// The strip and its panel reservation both disappear when no provider has a line.
@@ -54,15 +52,9 @@ struct UsageStrip: View {
     var body: some View {
         let sources = usage.stripLines(now: now)
         if !sources.isEmpty {
-            Group {
-                if let openTarget {
-                    strip(sources).islandTarget(openTarget)
-                } else {
-                    strip(sources)
-                }
-            }
-            .padding(.horizontal, Self.horizontalInset)
-            .frame(height: Self.height(lines: sources.count))
+            strip(sources)
+                .padding(.horizontal, Self.horizontalInset)
+                .frame(height: Self.height(lines: sources.count))
         }
     }
 
@@ -74,19 +66,10 @@ struct UsageStrip: View {
                 .foregroundStyle(Theme.text2)
                 .fixedSize()
             providers(sources)
-            if openTarget != nil {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.text2)
-                    .accessibilityHidden(true)
-            }
         }
         .padding(.horizontal, 12)
         .frame(height: 38)
-        .background {
-            shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised)
-            if openTarget != nil { HoverFill(hot: hot) }
-        }
+        .background { shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised) }
         .overlay { shape.strokeBorder(Theme.hairline) }
     }
 
@@ -110,16 +93,30 @@ struct UsageStrip: View {
     }
 
     private func provider(_ source: UsageSource, stacked: Bool) -> some View {
-        UsageStripItem(source: source, reading: UsageStripReading(usage.summary(for: source, now: now)), stacked: stacked)
+        UsageStripItem(detail: usage.providerDetail(for: source, now: now), now: now, stacked: stacked)
     }
 }
 
 private struct UsageStripItem: View {
-    let source: UsageSource
-    let reading: UsageStripReading
+    let detail: UsageProviderDetail
+    let now: Date
     let stacked: Bool
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
 
     var body: some View {
+        if let summary = detail.summary {
+            let reading = UsageStripReading(summary, now: now)
+            let resets = UsagePanelLabel.resetHelp(detail, now: now, locale: locale, timeZone: timeZone)
+            if let resets {
+                item(reading).help(resets)
+            } else {
+                item(reading)
+            }
+        }
+    }
+
+    private func item(_ reading: UsageStripReading) -> some View {
         HStack(spacing: 6) {
             if case let .quota(window) = reading {
                 UsageRing(fraction: window.remainingPercent / 100)
@@ -127,26 +124,26 @@ private struct UsageStripItem: View {
             if stacked {
                 VStack(alignment: .leading, spacing: 1) {
                     name
-                    value
+                    value(reading)
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     name
-                    value
+                    value(reading)
                 }
             }
         }
         .lineLimit(1)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(source.name)
+        .accessibilityLabel(detail.source.name)
         .accessibilityValue(reading.accessibilityValue)
     }
 
     private var name: some View {
-        Text(source.name).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text1)
+        Text(detail.source.name).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text1)
     }
 
-    private var value: some View {
+    private func value(_ reading: UsageStripReading) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             if case let .quota(window) = reading {
                 Text(UsageLabel.percent(window)).fontWeight(.semibold).monospacedDigit().foregroundStyle(Theme.text1)
@@ -341,6 +338,14 @@ private struct UsageWindowCell: View {
 }
 
 enum UsagePanelLabel {
+    static func resetHelp(_ detail: UsageProviderDetail, now: Date, locale: Locale, timeZone: TimeZone) -> String? {
+        guard let windows = detail.reading?.windows, !windows.isEmpty else { return nil }
+        return windows.map { window in
+            let date = reset(window.resetsAt, state: detail.state(of: window, now: now), locale: locale, timeZone: timeZone)
+            return "\(usageWindowName(window)) · \(date)"
+        }.joined(separator: "\n")
+    }
+
     static func reset(_ date: Date?, state: UsageProviderDetail.WindowState, locale: Locale, timeZone: TimeZone) -> String {
         guard let date else { return "Reset time unknown" }
         var style = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().locale(locale)
