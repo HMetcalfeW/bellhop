@@ -2,7 +2,7 @@ import { parsePush, validRid } from "./push.mjs";
 
 const scope = new URL(self.registration.scope);
 const cachePrefix = `bellhop-companion:${scope.pathname}:`;
-const shellCache = `${cachePrefix}v2`;
+const shellCache = `${cachePrefix}v3`;
 const shell = new URL("./", scope).href;
 const assets = [
   "./", "app.css", "app.mjs", "theme.mjs", "push.mjs", "manifest.webmanifest",

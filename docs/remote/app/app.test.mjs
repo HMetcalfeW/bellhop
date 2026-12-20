@@ -5,7 +5,7 @@ import vm from "node:vm";
 import * as relay from "../relay.mjs";
 import * as companion from "./companion.mjs";
 import { parsePush, validRid } from "./push.mjs";
-import { applyTheme, classic, validTheme } from "./theme.mjs";
+import { applyTheme, bindAppearance, classic, validTheme } from "./theme.mjs";
 
 const { deriveAll, fromBase64url, importPublicKey, openBox, sealBox, sha256Hex, sortData } = relay;
 const { matchesControl, pairingLink, pushKey, requestsFor, validChallenge } = companion;
@@ -67,13 +67,13 @@ test("practice is separate and requests reject unsupported categories and invali
 
 test("appearance supports every preset and falls back to Classic for unsupported values", () => {
   let accepted = 0;
-  for (const palette of ["glacier", "iris", "ember", "jade", "pearl"]) {
+  for (const palette of ["glacier", "iris", "ember", "jade", "pearl", "dune"]) {
     for (const finish of ["silk", "mist", "rim"]) {
       assert.ok(validTheme({ ...classic, palette, finish, light: 100 }));
       accepted++;
     }
   }
-  assert.equal(accepted, 15);
+  assert.equal(accepted, 18);
   assert.ok(validTheme({ ...classic, palette: "focus" }));
   const values = new Map();
   const root = { dataset: {}, style: { setProperty: (name, value) => values.set(name, value) } };
@@ -86,6 +86,58 @@ test("appearance supports every preset and falls back to Classic for unsupported
     applyTheme(root, value);
     assert.equal(root.dataset.palette, "classic");
   }
+});
+
+test("Dune follows Pearl and can be chosen locally or matched from a Mac", async (t) => {
+  const html = await readFile(here("index.html"), "utf8");
+  assert.match(html, /<option value="pearl">Pearl<\/option>\s*<option value="dune">Dune<\/option>\s*<\/select>/);
+
+  const saved = new Map();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+  } });
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const controls = { palette: {}, finish: {}, intensity: {}, "follow-mac": {} };
+  const { palette, finish, intensity, "follow-mac": follow } = controls;
+  const styles = new Map();
+  const root = { dataset: {}, style: { setProperty: (key, value) => styles.set(key, value) } };
+  const doc = { getElementById: (id) => controls[id], documentElement: root };
+  const appearance = bindAppearance(doc, () => {});
+  assert.equal(palette.value, "classic");
+  palette.value = "dune";
+  palette.oninput();
+  assert.equal(palette.value, "dune");
+  assert.equal(root.dataset.finish, "silk");
+  assert.equal(finish.disabled, false);
+  assert.equal(intensity.disabled, false);
+  assert.deepEqual(["--base", "--light", "--shadow"].map((key) => styles.get(key)),
+    ["#d0a878", "#ffe3bc", "#725a50"]);
+
+  follow.checked = true;
+  follow.onchange();
+  assert.equal(root.dataset.palette, "classic");
+  assert.equal(palette.disabled, true);
+  appearance.setRemote({ ...classic, palette: "dune", finish: "rim", light: 80 });
+  assert.equal(palette.value, "dune");
+  assert.equal(root.dataset.palette, "dune");
+  assert.equal(root.dataset.finish, "rim");
+  assert.equal(intensity.value, 80);
+  appearance.setRemote({ ...classic, palette: "dune", light: 82 });
+  assert.equal(root.dataset.palette, "classic");
+  assert.equal(root.dataset.finish, "");
+
+  follow.checked = false;
+  follow.onchange();
+  bindAppearance(doc, () => {});
+  assert.equal(root.dataset.palette, "dune");
+  assert.equal(root.dataset.finish, "silk");
+  assert.equal(intensity.value, classic.light);
 });
 
 test("push accepts generic categories and an exact opaque route only", () => {
@@ -101,12 +153,18 @@ test("push accepts generic categories and an exact opaque route only", () => {
 test("worker caches static assets only and shows a generic notification for malformed push", async () => {
   const listeners = new Map();
   const cached = [];
+  const deletedCaches = [];
+  const previousCache = `bellhop-companion:${scope.pathname}:v2`;
   const notifications = [];
   const opened = [];
   const source = (await readFile(here("worker.mjs"), "utf8")).replace(/^import .*;\s*/, "");
   vm.runInNewContext(source, {
     URL, validRid, parsePush,
-    caches: { open: async () => ({ addAll: (assets) => cached.push(...assets), match: async (url) => url }) },
+    caches: {
+      open: async () => ({ addAll: (assets) => cached.push(...assets), match: async (url) => url }),
+      keys: async () => [previousCache, "other-app-cache"],
+      delete: async (name) => deletedCaches.push(name),
+    },
     self: {
       registration: { scope: scope.href, showNotification: (title, options) => notifications.push([title, options]) },
       clients: { openWindow: (url) => opened.push(url) },
@@ -120,7 +178,10 @@ test("worker caches static assets only and shows a generic notification for malf
   }
   await event("install");
   assert.ok(cached.includes(new URL("app.mjs", scope).href));
+  assert.ok(cached.includes(new URL("theme.mjs", scope).href));
   assert.ok(cached.every((url) => new URL(url).origin === scope.origin && !url.includes("?")));
+  await event("activate");
+  assert.deepEqual(deletedCaches, [previousCache]);
   assert.equal(event("fetch", { request: { method: "GET", mode: "cors", url: pairing.server + "/topic/json" } }), undefined);
   assert.equal(event("fetch", { request: { method: "GET", mode: "cors", url: scope.href + "app.mjs?query" } }), undefined);
   assert.equal(await event("fetch", { request: { method: "GET", mode: "navigate", url: scope.href + "?query" } }), scope.href);
