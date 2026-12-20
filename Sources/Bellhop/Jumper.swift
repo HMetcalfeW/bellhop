@@ -43,7 +43,7 @@ enum JumpLog {
         case .dismissReturnBrief?: "dismissReturnBrief"
         case .externalNotice(let action, _)?:
             switch action {
-            case .open(let source, _): "externalNotice(open,\(source))"
+            case .open(let source, _, _): "externalNotice(open,\(source))"
             case .toggleDetail(let source, _): "externalNotice(toggleDetail,\(source))"
             case .dismiss(let source, _): "externalNotice(dismiss,\(source))"
             }

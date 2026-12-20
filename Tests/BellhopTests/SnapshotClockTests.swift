@@ -64,13 +64,21 @@ import Testing
                 #expect(ui.notch.width == 200 && ui.notch.height == 32)
                 #expect(RowText.wingCount(store.ordered) == .init(count: 12, phase: .working, pulses: false))
                 #expect(!ui.notices.isEmpty && signals.count == 12)
-            case .pinned, .disclosed:
+            case .pinned, .disclosed, .detailed:
                 #expect(signals.brief.isEmpty && signals.pinned.count == 4 && signals.hasDisclosure)
-                #expect(signals.shownPinned.count == (demo == .pinned ? 3 : 4))
+                #expect(signals.indicatorCount == 2)
+                #expect(signals.shownPinned.count == (demo == .disclosed ? 4 : 3))
+                #expect(signals.pinned.compactMap(\.date) == [
+                    clock.addingTimeInterval(-60 * 60), clock.addingTimeInterval(-53 * 60),
+                    clock.addingTimeInterval(-12 * 60), clock.addingTimeInterval(-12 * 60),
+                ])
+                #expect(signals.pinned.count { $0.signal?.detailOpen == true } == (demo == .detailed ? 1 : 0))
+                if demo == .detailed { #expect(ui.appearance.preferences.palette == .iris) }
             case .returnBrief:
                 #expect(ui.returnBrief.rows(store: store, external: external).count == 4)
-                #expect(signals.brief.compactMap { $0.notice?.id } == ["pr:43"])
-                #expect(signals.pinned.compactMap { $0.notice?.id } == ["pr:42"])
+                #expect(signals.brief.compactMap { $0.signal?.receipt.key.id } == ["pr:42"])
+                #expect(signals.pinned.compactMap { $0.signal?.receipt.key.id } == ["pr:43", "pr:44", "pr:45"])
+                #expect(signals.indicatorCount == 2)
                 let asking = try #require(store.ordered.first { $0.phase == .attention })
                 #expect(ui.taskUsage?.estimatedCostLabel(for: asking) != nil)
             }

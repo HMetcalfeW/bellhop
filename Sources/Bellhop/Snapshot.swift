@@ -1,6 +1,7 @@
 import AppKit
 import BellhopSupport
 import CoreImage
+import os
 import SwiftUI
 
 /// `Bellhop --snapshot <dir>` renders each island state over a fake menu bar to PNG, for design
@@ -521,7 +522,7 @@ enum Snapshot {
 
     enum SignalDemo: String, CaseIterable {
         case collapsed = "collapsed-real-notch", crowded = "crowded-real-notch"
-        case pinned, disclosed, returnBrief = "return-brief-dune"
+        case pinned, disclosed, detailed = "detail-iris", returnBrief = "return-brief-dune"
 
         var fileName: String { "19-signals-\(rawValue)" }
         var mode: IslandMode { self == .collapsed || self == .crowded ? .collapsed : .expanded }
@@ -530,8 +531,9 @@ enum Snapshot {
 
         @MainActor func prepare(_ ui: IslandUI, sessions: SessionStore, now: Date, support: URL) -> ExternalNoticeStore {
             let unix = Int64(now.timeIntervalSince1970)
+            let clock = OSAllocatedUnfairLock(initialState: unix - 60 * 60)
             let external = ExternalNoticeStore(
-                now: { unix },
+                now: { clock.withLock { $0 } },
                 scheduleFlush: { _, flush in
                     flush()
                     return {}
@@ -550,32 +552,43 @@ enum Snapshot {
                 notice(42, .readyToMerge, .attention,
                        "Ready to merge #42 · Preserve cached build metadata when switching between linked worktrees",
                        "The required checks passed and the pull request has an approval."),
-                notice(43, .ciFailed, .error, "CI failed on #43", "The macOS test job failed."),
-                notice(44, .reviewPassed, .done, "Review passed on #44", "The pinned commit cleared review."),
-                notice(45, .merged, .done, "Merged #45", "The pinned commit merged into main.")
+                notice(43, .changesRequested, .attention, "PR #43 · Palette contrast",
+                       "The reviewer requested another look at the focused row contrast."),
+                notice(44, .info, .done, "PR #44 · Watch controls", "The macOS checks passed."),
+                notice(45, .closed, .done, "PR #45 · Settings metadata", "")
             ]
+            func receive(_ notices: [ExternalNotice], minutesAgo: Int64) {
+                clock.withLock { $0 = unix - minutesAgo * 60 }
+                _ = external.applySnapshot(source: source, notices: notices, generation: generation)
+            }
             if self == .returnBrief {
                 ui.appearance.preferences = AppearancePreferences(palette: .dune)
                 ui.taskUsage = Self.demoCost(now: now, support: support)
-                _ = external.applySnapshot(source: source, notices: Array(notices.prefix(1)), generation: generation)
+                receive(Array(notices.dropFirst()), minutesAgo: 53)
                 populateBrief(ui, sessions: sessions, external: external, now: now)
-                _ = external.applySnapshot(source: source, notices: Array(notices.prefix(2)), generation: generation)
+                receive(notices, minutesAgo: 12)
                 ui.returnBrief.sample(isAway: false, store: sessions, external: external)
             } else {
-                let pinned: [ExternalNotice]
                 switch self {
                 case .collapsed:
-                    pinned = Array(notices.prefix(1))
+                    receive(Array(notices.prefix(1)), minutesAgo: 12)
                     if let notch = ApprovalDemo.realNotch.notch { ui.notch = notch }
                 case .crowded:
-                    pinned = notices + (46...53).map { notice($0, .reviewPassed, .done, "Review passed on #\($0)", "") }
+                    let marked = (46...55).map { notice($0, .reviewPassed, .done, "Review passed on #\($0)", "") }
+                    receive(Array(notices.prefix(2)) + marked, minutesAgo: 12)
                     populateCrowdedNotch(ui, sessions: sessions, now: now)
                 default:
-                    pinned = notices
+                    receive(Array(notices.prefix(1)), minutesAgo: 60)
+                    receive(Array(notices.prefix(2)), minutesAgo: 53)
+                    receive(notices, minutesAgo: 12)
+                    ui.signalsExpanded = self == .disclosed
+                    if self == .detailed, let first = external.activeNoticesSnapshot().first {
+                        ui.appearance.preferences = AppearancePreferences(palette: .iris)
+                        ui.expandedExternalDetails.insert(SignalReceipt(first))
+                    }
                 }
-                _ = external.applySnapshot(source: source, notices: pinned, generation: generation)
-                ui.signalsExpanded = self == .disclosed
             }
+            clock.withLock { $0 = unix }
             return external
         }
 
@@ -603,11 +616,11 @@ enum Snapshot {
                 event["cwd"] = Snapshot.demoRoot.appendingPathComponent("Projects").path
                 sessions.ingest(["ts": now.timeIntervalSince1970 - ago, "event": event])
             }
-            sessions.clock = { now.addingTimeInterval(-300) }
+            sessions.clock = { now.addingTimeInterval(-47 * 60) }
             for (id, title) in [(Self.askingID, Snapshot.longTitle),
                                 ("finished", "Refresh the onboarding copy"),
                                 ("failed", "Validate the fixture bundle")] {
-                send(id, "SessionStart", ago: 400, fields: ["source": "startup", "session_title": title])
+                send(id, "SessionStart", ago: 52 * 60, fields: ["source": "startup", "session_title": title])
             }
             ui.returnBrief.sample(isAway: true, store: sessions, external: external)
             sessions.clock = { now }

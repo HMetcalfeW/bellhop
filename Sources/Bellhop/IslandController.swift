@@ -742,7 +742,12 @@ final class IslandController: NSObject {
         let activeSnapshot = externalStore.activeNoticesSnapshot()
         let activeKeys = Set(activeSnapshot.map { ExternalNoticeKey(source: $0.source, id: $0.id) })
         if !ui.expandedExternalDetails.isEmpty {
-            ui.expandedExternalDetails = ui.expandedExternalDetails.intersection(activeKeys)
+            ui.expandedExternalDetails.formIntersection(activeSnapshot.map(SignalReceipt.init))
+        }
+        if let unavailable = ui.unavailableSignalDestination, !activeSnapshot.contains(where: {
+            SignalReceipt($0).open(to: SignalDestination($0)) == unavailable
+        }) {
+            ui.unavailableSignalDestination = nil
         }
         if let hovered = ui.hovered, hovered.isSignalTarget, !isVisibleSignalTarget(hovered) {
             ui.keyHighlighted = false
@@ -1434,6 +1439,7 @@ final class IslandController: NSObject {
         ui.scrollRegions = [:]
         ui.nativeRegions = []
         ui.expandedExternalDetails.removeAll()
+        ui.unavailableSignalDestination = nil
         ui.signalsExpanded = false
         ui.navigation = IslandNavigation()
         ui.navigationFocus = nil
@@ -2012,7 +2018,7 @@ final class IslandController: NSObject {
 
     private func isVisibleSignalTarget(_ target: IslandTarget) -> Bool {
         guard listViewShowing else { return false }
-        return pinnedSignals.targets.contains { target.isSameRow(as: $0) }
+        return pinnedSignals.targets.contains(target)
     }
 
     private func toggleSignalsDisclosure() {
@@ -2048,11 +2054,11 @@ final class IslandController: NSObject {
     private func performExternalNotice(_ action: ExternalNoticeAction, receivedOrder: UInt64?) {
         guard !externalActionsBlocked() else { return }
         switch action {
-        case .open(let source, let id):
-            startExternalNoticeJump(source: source, id: id, receivedOrder: receivedOrder)
+        case .open(let source, let id, let destination):
+            startExternalNoticeJump(source: source, id: id, receivedOrder: receivedOrder, expectedDestination: destination)
         case .toggleDetail(let source, let id):
-            guard activeExternalNotice(source: source, id: id, receivedOrder: receivedOrder) != nil else { return }
-            ui.toggleExternalNoticeDetail(source: source, id: id)
+            guard let notice = activeExternalNotice(source: source, id: id, receivedOrder: receivedOrder) else { return }
+            toggleExternalNoticeDetail(SignalReceipt(notice))
         case .dismiss(let source, let id):
             dismissExternalNotice(source: source, id: id, receivedOrder: receivedOrder)
         }
@@ -2069,7 +2075,8 @@ final class IslandController: NSObject {
             ui.keyHighlighted = false
             ui.hovered = nil
         }
-        ui.expandedExternalDetails.remove(key)
+        ui.expandedExternalDetails = ui.expandedExternalDetails.filter { $0.key != key }
+        if ui.unavailableSignalDestination?.externalNoticeKey == key { ui.unavailableSignalDestination = nil }
         externalPeekArrivalTimes.removeValue(forKey: key)
         reconcileExternalPeek(after: key)
         return true
@@ -2080,33 +2087,37 @@ final class IslandController: NSObject {
     /// Never calls `startLiveJump` and never calls `approvals.handBack`.
     /// Checks the approval boundary before starting any lookup and inside
     /// `isStillValid()` right before every deferred side effect.
-    /// - If invalidated (approval arrives, notice disappears or changes `eventID`/`listenerGeneration`,
+    /// - If invalidated (approval arrives, notice disappears, its receipt or destination changes,
     ///   or session `lifecycleGeneration`/`routingRevision` changes during async lookup), aborts with
     ///   zero terminal activation, zero `handBack`, and zero browser URL open.
     /// - If unavailable and not invalidated (0 or `>= 2` matching live sessions, empty `worktree`, or
     ///   strict `Jumper` reports an unavailable destination), falls back to validated `notice.url` via
     ///   `openPullRequest`, else highlights the first matching `.jump` row when `>= 2` sessions share
-    ///   `worktree`, else toggles inline `detail`.
-    func startExternalNoticeJump(source: String, id: String, receivedOrder: UInt64? = nil) {
+    ///   `worktree`, else shows unavailability in the inline details.
+    func startExternalNoticeJump(source: String, id: String, receivedOrder: UInt64? = nil,
+                                 expectedDestination: SignalDestination? = nil) {
         let snapshot = externalStore.activeSnapshot()
         guard let stored = snapshot.notices.first(where: {
             $0.source == source && $0.id == id && (receivedOrder == nil || $0.receivedOrder == receivedOrder)
         }) else { return }
+        let destination = SignalDestination(stored)
+        guard expectedDestination == nil || expectedDestination == destination else { return }
 
         guard !externalActionsBlocked() else {
             JumpLog.notice("externalJump source=\(source): blocked by active approval")
             return
         }
 
-        let targetWorktree = Self.normalizedExternalWorktree(of: stored)
+        let targetWorktree = destination.worktree
         let isNoticeStillCurrent: () -> StoredExternalNotice? = { [weak self] in
-            self?.activeExternalNotice(source: source, id: id, receivedOrder: stored.receivedOrder, generation: snapshot.generation)
+            guard let current = self?.activeExternalNotice(source: source, id: id, receivedOrder: stored.receivedOrder,
+                                                           generation: snapshot.generation),
+                  SignalDestination(current) == destination else { return nil }
+            return current
         }
 
         guard let targetWorktree else {
             handleUnavailableExternalNotice(
-                source: source,
-                id: id,
                 targetWorktree: nil,
                 isNoticeStillCurrent: isNoticeStillCurrent
             )
@@ -2120,8 +2131,6 @@ final class IslandController: NSObject {
         }
         guard candidates.count == 1, let candidate = candidates.first else {
             handleUnavailableExternalNotice(
-                source: source,
-                id: id,
                 targetWorktree: targetWorktree,
                 isNoticeStillCurrent: isNoticeStillCurrent
             )
@@ -2131,8 +2140,6 @@ final class IslandController: NSObject {
         let candidateID = candidate.id
         guard store.sessionForJump(candidateID) != nil else {
             handleUnavailableExternalNotice(
-                source: source,
-                id: id,
                 targetWorktree: targetWorktree,
                 isNoticeStillCurrent: isNoticeStillCurrent
             )
@@ -2140,7 +2147,7 @@ final class IslandController: NSObject {
         }
 
         startStrictSignalJump(candidateID, isCurrent: { _ in isNoticeStillCurrent() != nil }) { controller, _ in
-            controller.handleUnavailableExternalNotice(source: source, id: id, targetWorktree: targetWorktree,
+            controller.handleUnavailableExternalNotice(targetWorktree: targetWorktree,
                                                        isNoticeStillCurrent: isNoticeStillCurrent)
         }
     }
@@ -2195,8 +2202,6 @@ final class IslandController: NSObject {
     }
 
     private func handleUnavailableExternalNotice(
-        source: String,
-        id: String,
         targetWorktree: String?,
         isNoticeStillCurrent: () -> StoredExternalNotice?
     ) {
@@ -2207,13 +2212,13 @@ final class IslandController: NSObject {
 
         let liveMatches = targetWorktree.map { matchingSessions(forNormalizedWorktree: $0) } ?? []
         guard !liveMatches.contains(where: { externalActionsBlocked($0.id) }) else {
-            JumpLog.notice("externalJump source=\(source): blocked by candidate session approval")
+            JumpLog.notice("externalJump source=\(current.source): blocked by candidate session approval")
             return
         }
 
         if !current.notice.url.isEmpty {
             guard let validURL = GitHubURL.publicPullOrIssue(current.notice.url) else {
-                JumpLog.notice("externalJump source=\(source): refused non-public-GitHub URL fallback")
+                JumpLog.notice("externalJump source=\(current.source): refused non-public-GitHub URL fallback")
                 return
             }
             guard !externalActionsBlocked(),
@@ -2238,8 +2243,20 @@ final class IslandController: NSObject {
             return
         }
 
-        guard !externalActionsBlocked(), isNoticeStillCurrent() != nil else { return }
-        ui.toggleExternalNoticeDetail(source: source, id: id)
+        guard !externalActionsBlocked(), let liveNotice = isNoticeStillCurrent() else { return }
+        let receipt = SignalReceipt(liveNotice)
+        if targetWorktree != nil {
+            ui.expandedExternalDetails.insert(receipt)
+            ui.unavailableSignalDestination = receipt.open(to: SignalDestination(liveNotice))
+            if ui.mode == .expanded { frameChanged(from: frameSize.height) }
+        } else {
+            toggleExternalNoticeDetail(receipt)
+        }
+    }
+
+    private func toggleExternalNoticeDetail(_ receipt: SignalReceipt) {
+        ui.toggleExternalNoticeDetail(receipt)
+        if ui.mode == .expanded { frameChanged(from: frameSize.height) }
     }
 
     private func activeExternalNotice(source: String, id: String, receivedOrder: UInt64? = nil,
@@ -2251,7 +2268,7 @@ final class IslandController: NSObject {
         }
     }
 
-    private static func normalizedExternalWorktree(of stored: StoredExternalNotice) -> String? {
+    static func normalizedExternalWorktree(of stored: StoredExternalNotice) -> String? {
         guard !stored.notice.worktree.isEmpty else { return nil }
         let raw = stored.resolvedWorktree ?? stored.notice.worktree
         return lexicalNormalizeDirectoryPath(raw)
