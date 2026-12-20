@@ -99,7 +99,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          // The Sounds sections scroll under the two master rows.
          .editSlot, .playSlot,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-         .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut:
+         .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
+         .openWaitingShortcut:
         true
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
@@ -266,7 +267,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test func generalControlsUseTheScrollingViewport() {
         let rows: [SettingsAction] = [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
                                      .toggleExternalSignals, .toggleClaudeUsage, .toggleClaudeCost,
-                                     .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut]
+                                     .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut]
         for row in rows {
             #expect(drawnAsListRow(row))
             #expect(IslandTarget.settings(row).fallbackScrollRegion == .subMode)

@@ -571,14 +571,28 @@ Its model list comes from your account when available, with a labeled built-in l
 Choose **Custom…** to enter a model ID or **Last used** to reuse a previous override for that
 agent. A launch that exits right away keeps your draft, model and effort.
 
-The usage readings show remaining capacity, reset time when reported, and the age of the
-reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
+The **New Task** tiles for Claude and Codex can show up to two allowance windows, their
+reported reset times, and the age of the reading. A stale or missing reading leaves either
+harness available to launch.
+
+The island's **Remaining** footer shows the percentage left and the window length for the
+tightest current allowance reported by each enabled provider. Hover over a provider's reading
+to see reset times for its reported windows. Stale readings display their age. When Antigravity
+usage is enabled and has no reading, its line shows **Start a new session**.
+
+Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Show Claude usage** and start a new interactive Claude session. Bellhop
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
 hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
-Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
-reading, except Antigravity: its line shows "No reading yet" until a new Antigravity session
-reports usage. A stale or missing reading leaves either harness available to launch.
+Antigravity's hooks or Bellhop's status line for it are on, and works the same way.
+
+**Settings → General → Refresh usage while idle** lets Bellhop check quota through the installed
+CLIs for providers whose usage is enabled. It is off by default. With it on, Bellhop checks local
+readings first and may ask the CLI when a reading is missing, at least 11 minutes old, or has a
+window that has reset. Claude and Antigravity still require Bellhop’s status line to be installed.
+Claude Code needs version 2.1.353 or later and Antigravity CLI needs 1.5.22 or later. The CLIs may
+contact their providers. A failed or unsupported check leaves the age of the previous reading as is.
+Bellhop keeps the background results in memory on the Mac.
 
 With **Show Claude usage** on, **Settings → General → Show estimated session cost** adds the USD
 estimate that Claude Code reports for the matching live session. It is off by default, stays in

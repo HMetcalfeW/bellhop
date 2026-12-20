@@ -60,6 +60,10 @@ final class IslandUI {
     }
 
     var mode: IslandMode = .collapsed
+    var navigation = IslandNavigation()
+    var destination: IslandDestination { navigation.destination }
+    var navigationFocus: IslandFocusRequest?
+    var usagePage: ((TaskUsage, Date) -> AnyView)?
     var hovering = false
     var hovered: IslandTarget?
     /// A keyboard highlight stays in place until the pointer moves.
@@ -83,15 +87,22 @@ final class IslandUI {
     var historyOpen = false
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
-    var finderOpen = false
+    var finderOpen: Bool {
+        get { destination == .finder }
+        set { setPreviewDestination(.finder, visible: newValue) }
+    }
     /// The live-filter result initially highlighted by this query.
     var finderInitialSelection: IslandTarget?
+    var finderNeedsSelection = false
+    var finderLastResult: IslandBack?
     @ObservationIgnored var resolveFinderSelection: ((String) -> IslandTarget?)?
     var finderQuery = "" {
         didSet {
             if oldValue != finderQuery {
                 hovered = nil
                 scrollRequest = nil
+                finderLastResult = nil
+                finderNeedsSelection = false
                 finderInitialSelection = resolveFinderSelection?(finderQuery)
             }
         }
@@ -101,7 +112,10 @@ final class IslandUI {
     var agentTree = AgentTreeDisclosure()
     @ObservationIgnored var agentTreeParents: [String: [String: String]] = [:]
     /// The settings view replaces the session list. The mode stays `.expanded`.
-    var settingsOpen = false
+    var settingsOpen: Bool {
+        get { destination == .settings }
+        set { setPreviewDestination(.settings, visible: newValue) }
+    }
     /// The settings state. Nil until the first gear press; the mount reads it from here.
     var settingsModel: SettingsModel?
     var availableSettingsHeight: CGFloat = .infinity
@@ -119,12 +133,15 @@ final class IslandUI {
                                             available: max(0, availableSettingsHeight - recovery))
     }
     var taskUsage: TaskUsage?
-    var newTaskOpen = false
+    var newTaskOpen: Bool {
+        get { destination == .newTask }
+        set { setPreviewDestination(.newTask, visible: newValue) }
+    }
     var newTaskModel: NewTaskModel?
     var jumpRecovery: JumpRecovery?
     /// What Bellhop itself needs to say (an update to finish, a socket that failed). Never sessions.
     var notices = StatusNotices()
-    var editorOpen: Bool { finderOpen || newTaskOpen || settingsOpen }
+    var editorOpen: Bool { destination != .glance }
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
     var cameraHousing: CGSize { hasNotch ? notch : .zero }
@@ -146,7 +163,7 @@ final class IslandUI {
     @ObservationIgnored var scrollRegions: [ScrollRegion: CGRect] = [:]
     @ObservationIgnored var listRegion: CGRect? {
         get {
-            if settingsOpen || finderOpen {
+            if settingsOpen || finderOpen || destination == .usage {
                 return scrollRegions[.subMode] ?? scrollRegions[.sessions]
             }
             return scrollRegions[.sessions] ?? scrollRegions[.subMode]
@@ -167,6 +184,11 @@ final class IslandUI {
     /// Where VoiceOver's cursor went on the card: whether it is on the card now, and whether the
     /// user moved it there (not Bellhop's own move).
     @ObservationIgnored var onApprovalVoiceOver: ((_ onCard: Bool, _ byUser: Bool) -> Void)?
+
+    private func setPreviewDestination(_ page: IslandDestination, visible: Bool) {
+        if visible { navigation = IslandNavigation(destination: page) }
+        else { navigation.back(from: page) }
+    }
 
     func isExternalDetailExpanded(source: String, id: String) -> Bool {
         expandedExternalDetails.contains(ExternalNoticeKey(source: source, id: id))
@@ -277,6 +299,31 @@ enum Metrics {
     static let statusNoticeHeight: CGFloat = 48
     static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.notices.count) * statusNoticeHeight }
     static let finderHeight: CGFloat = 366
+    static let usagePageHeight: CGFloat = 366
+
+    struct GlanceLayout {
+        let pinnedHeight: CGFloat
+        let listLimit: CGFloat
+        let usageHeight: CGFloat
+        let footerHeight: CGFloat
+    }
+
+    static func glanceLayout(_ ui: IslandUI, now: Date, signals: PinnedSignals = .empty) -> GlanceLayout {
+        let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
+        let pinned = recovery + noticesHeight(ui) + approvalHeight(ui) + signals.height
+        let room = max(0, ui.availableSettingsHeight - pinned)
+        let footerHeight = min(footer, room)
+        let contentRoom = room - footerHeight
+        let measuredUsage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
+        let usage = measuredUsage <= contentRoom ? measuredUsage : 0
+        return GlanceLayout(pinnedHeight: pinned, listLimit: min(max(0, maxList - pinned), contentRoom - usage),
+                            usageHeight: usage, footerHeight: footerHeight)
+    }
+
+    static func detailHeight(_ preferred: CGFloat, _ ui: IslandUI) -> CGFloat {
+        let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
+        return max(0, min(preferred, ui.availableSettingsHeight - recovery - footer))
+    }
 
     static let rowBase: CGFloat = 58
     /// A needs-you row with option hints or a command line.
@@ -492,24 +539,28 @@ enum Metrics {
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
-            if ui.newTaskOpen {
+            switch ui.destination {
+            case .newTask:
                 let chooserOpen = ui.newTaskModel?.openList != nil
                 return CGSize(width: expandedWidth, height: n.height + NewTaskView.height(chooserOpen: chooserOpen) + recovery)
-            }
-            if ui.settingsOpen {
+            case .settings:
                 let pageHeight = ui.settingsPageHeight(ui.settingsModel)
                 return SettingsView.bodySize(notch: n, pageHeight: pageHeight + recovery)
+            case .finder:
+                return CGSize(width: expandedWidth, height: n.height + detailHeight(finderHeight, ui) + recovery + footer)
+            case .usage:
+                return CGSize(width: expandedWidth, height: n.height + detailHeight(usagePageHeight, ui) + recovery + footer)
+            case .glance:
+                let approval = ApprovalListPresentation(ui, sessions: ss)
+                let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
+                                      historyExpanded: ui.historyExpanded, frozen: ui.frozen,
+                                      setup: ui.setup, agentTree: ui.agentTree,
+                                      detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
+                                      represented: approval.represented)
+                let layout = glanceLayout(ui, now: now, signals: signals)
+                return CGSize(width: expandedWidth, height: n.height + min(list, layout.listLimit)
+                              + layout.pinnedHeight + layout.usageHeight + layout.footerHeight)
             }
-            if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
-            let approval = ApprovalListPresentation(ui, sessions: ss)
-            let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
-                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen,
-                                  setup: ui.setup, agentTree: ui.agentTree,
-                                  detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
-                                  represented: approval.represented)
-            let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
-            let packed = list + recovery + noticesHeight(ui) + approvalHeight(ui) + signals.height
-            return CGSize(width: expandedWidth, height: n.height + min(packed, maxList) + usage + footer)
         }
     }
 
@@ -615,6 +666,7 @@ struct IslandView: View {
             .ignoresSafeArea()
             .coordinateSpace(name: IslandSpace.name)
             .environment(\.bellhopAnimate, animate)
+            .environment(\.islandFocusRequest, ui.navigationFocus)
             .background { if !snapshot { OcclusionReader(ui: ui) } }
             .onPreferenceChange(TargetFramesKey.self) { ui.targets = $0 }
             .onPreferenceChange(ScrollRegionsKey.self) { ui.scrollRegions = $0 }
@@ -647,20 +699,35 @@ struct IslandView: View {
             }
         case .expanded:
             let canRetry = ui.jumpRecovery?.canRetry(store: store, history: history) ?? false
-            if ui.newTaskOpen, let model = ui.newTaskModel, let usage = ui.taskUsage {
-                VStack(spacing: 0) {
-                    NewTaskView(ui: ui, model: model, usage: usage, now: now)
-                    editorRecovery(canRetry: canRetry)
+            switch ui.destination {
+            case .newTask:
+                if let model = ui.newTaskModel, let usage = ui.taskUsage {
+                    VStack(spacing: 0) {
+                        NewTaskView(ui: ui, model: model, usage: usage, now: now)
+                        editorRecovery(canRetry: canRetry)
+                    }
+                    .transition(.reveal)
                 }
-                .transition(.reveal)
-            } else if ui.settingsOpen {
+            case .settings:
                 VStack(spacing: 0) {
                     SettingsView(ui: ui)
                         .environment(\.settingsModel, ui.settingsModel)
                     editorRecovery(canRetry: canRetry)
                 }
                 .transition(.reveal)
-            } else {
+            case .usage:
+                if let usage = ui.taskUsage, let page = ui.usagePage {
+                    VStack(spacing: 0) {
+                        IslandDestinationHeader(title: "Usage", destination: .usage, ui: ui)
+                        IslandList(ui: ui, height: Metrics.detailHeight(Metrics.usagePageHeight, ui), scrollRegion: .subMode) {
+                            page(usage, now)
+                        }
+                        editorRecovery(canRetry: canRetry)
+                        Color.clear.frame(height: Metrics.footer)
+                    }
+                    .transition(.reveal)
+                }
+            case .glance, .finder:
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
@@ -793,10 +860,16 @@ struct HeaderBar: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text((sessions.isEmpty ? ui.setup?.header : nil) ?? RowText.headerLeft(sessionCount: sessions.count, agents: agents))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.text1)
-                .lineLimit(1)
+            if ui.finderOpen {
+                IslandDestinationTitle(title: "Find sessions", destination: .finder, ui: ui)
+            } else {
+                Text((sessions.isEmpty ? ui.setup?.header : nil) ?? RowText.headerLeft(sessionCount: sessions.count, agents: agents))
+                    .font(Theme.islandDestinationTitle)
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                    .modifier(IslandAccessibilityFocus(destination: .heading))
+            }
             Spacer(minLength: ui.notch.width + 16)
             // The words end 8 pt before the gear's disc, which sits 2 pt inside its 28 pt target.
             HStack(spacing: 6) {
@@ -819,6 +892,40 @@ struct HeaderBar: View {
         .padding(.trailing, 18)
         .frame(height: ui.notch.height)
         .contentShape(Rectangle())
+    }
+}
+
+struct IslandDestinationHeader: View {
+    let title: String
+    let destination: IslandDestination
+    let ui: IslandUI
+
+    var body: some View {
+        IslandDestinationTitle(title: title, destination: destination, ui: ui)
+            .frame(maxWidth: max(0, (Metrics.expandedWidth - ui.notch.width) / 2 - 28), alignment: .leading)
+            .padding(.leading, 20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: ui.notch.height)
+    }
+}
+
+private struct IslandDestinationTitle: View {
+    let title: String
+    let destination: IslandDestination
+    let ui: IslandUI
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HeaderDisc(symbol: "chevron.left", hot: ui.hovered == .navigationBack(destination),
+                       target: .navigationBack(destination), label: "Back", weight: .semibold)
+                .fixedSize()
+            Text(title)
+                .font(Theme.islandDestinationTitle)
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+                .modifier(IslandAccessibilityFocus(destination: .heading))
+        }
     }
 }
 
@@ -1077,9 +1184,8 @@ struct ExpandedView: View {
                                             setup: ui.setup, agentTree: ui.agentTree,
                                             detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
                                             represented: approval.represented)
-        let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
-            - Metrics.approvalHeight(ui) - signals.height
-        let height = min(content, max(maxHeight, 0))
+        let layout = Metrics.glanceLayout(ui, now: now, signals: signals)
+        let height = min(content, layout.listLimit)
         VStack(spacing: 0) {
             if let referenceDate {
                 HeaderBar(ui: ui, sessions: sessions, agents: agents, now: referenceDate)
@@ -1107,8 +1213,8 @@ struct ExpandedView: View {
             if let recovery = ui.jumpRecovery {
                 JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
             }
-            if !ui.finderOpen, let usage = ui.taskUsage { UsageStrip(usage: usage, now: now) }
-            Color.clear.frame(height: Metrics.footer)
+            if !ui.finderOpen, layout.usageHeight > 0, let usage = ui.taskUsage { UsageStrip(usage: usage, now: now) }
+            Color.clear.frame(height: ui.finderOpen ? Metrics.footer : layout.footerHeight)
         }
     }
 
@@ -1223,7 +1329,8 @@ struct IslandList<Content: View>: View {
                         }
                     }
                     .scrollBounceBehavior(.basedOnSize)
-                    .onChange(of: readyScrollRequest) { _, request in
+                    // Back can request a row before its list mounts.
+                    .onChange(of: readyScrollRequest, initial: true) { _, request in
                         guard let request, ui.scrollRequest == request else { return }
                         handledScrollRequest = request.id
                         if usesAgentLayout(request.target) {

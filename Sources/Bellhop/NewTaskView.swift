@@ -11,11 +11,19 @@ enum UsageLabel {
     }
 
     static func window(_ limit: LimitWindow, now: Date) -> Window {
-        let remaining = max(0, 100 - min(max(limit.used, 0), 100))
-        let percent = remaining > 0 && remaining < 1 ? "<1%" : "\(Int(remaining))%"
         let reset = limit.resetsAt.map { "resets in \(duration($0.timeIntervalSince(now)))" } ?? "reset unknown"
-        return Window(remaining: "\(durationLabel(limit.minutes)) \(percent) left", reset: reset,
+        return Window(remaining: "\(durationLabel(limit.minutes)) \(percent(limit)) left", reset: reset,
                       isLow: limit.used >= 80)
+    }
+
+    static func percent(_ limit: LimitWindow) -> String {
+        let remaining = limit.remainingPercent
+        return remaining > 0 && remaining < 1 ? "<1%" : "\(Int(remaining))%"
+    }
+
+    static func spokenPercent(_ limit: LimitWindow) -> String {
+        let value = percent(limit)
+        return value == "<1%" ? "Less than 1%" : value
     }
 
     /// Whether a tile says "More headroom": this agent has at least 15 points more left than the other.
@@ -35,16 +43,18 @@ enum UsageLabel {
         }
     }
 
+    static func readAge(_ seenAt: Date, now: Date) -> String {
+        "Read \(duration(now.timeIntervalSince(seenAt))) ago"
+    }
+
     struct WaitingLine: Equatable {
         let text: String
         let detail: String
-
-        func accessibility(source: UsageSource) -> String { "\(source.name). \(text). \(detail)." }
     }
 
     static let waitingLine = WaitingLine(text: "No reading yet", detail: "Start a new Antigravity session to read it")
 
-    private static func durationLabel(_ minutes: Int?) -> String {
+    static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }
         return minutes == 10_080 ? "Week" : duration(Double(minutes) * 60)
     }
@@ -56,102 +66,6 @@ enum UsageLabel {
         if minutes < 1440 { return "\(minutes / 60)h" + (minutes % 60 == 0 ? "" : " \(minutes % 60)m") }
         let hours = minutes / 60 % 24
         return "\(minutes / 1440)d" + (hours == 0 ? "" : " \(hours)h")
-    }
-}
-
-struct UsageStrip: View {
-    static let lineHeight: CGFloat = 28
-    /// The tallest strip: a hairline and one line for each source.
-    static let height = height(lines: UsageSource.allCases.count)
-    static let horizontalInset: CGFloat = 20
-    static let columnSpacing: CGFloat = 8
-    static let nameWidth: CGFloat = 140
-    static let windowWidth: CGFloat = 128
-    let usage: TaskUsage
-    let now: Date
-    @Environment(\.islandGradientActive) private var gradientActive
-
-    /// The strip's height for that many lines; no lines, no strip.
-    static func height(lines: Int) -> CGFloat { lines == 0 ? 0 : 1 + CGFloat(lines) * lineHeight }
-
-    static func windows(_ summary: UsageSummary, now: Date) -> [UsageLabel.Window] {
-        summary.windows.prefix(2).map { UsageLabel.window($0, now: now) }
-    }
-
-    var body: some View {
-        let lines = usage.stripLines(now: now)
-        if !lines.isEmpty {
-            VStack(spacing: 0) {
-                Hairline(leading: 0, trailing: 0)
-                ForEach(lines, id: \.self) { line($0) }
-            }
-            .padding(.horizontal, Self.horizontalInset)
-            .background {
-                if gradientActive {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Theme.islandGradientUsageBacking)
-                        .padding(.horizontal, Self.horizontalInset / 2)
-                }
-            }
-            .frame(height: Self.height(lines: lines.count))
-        }
-    }
-
-    private func line(_ source: UsageSource) -> some View {
-        let summary = usage.summary(for: source, now: now)
-        let waiting = usage.isWaiting(source, now: now)
-        return HStack(alignment: .firstTextBaseline, spacing: Self.columnSpacing) {
-            provider(source, summary: summary, waiting: waiting)
-            if waiting {
-                Text(UsageLabel.waitingLine.detail).foregroundStyle(Theme.text2)
-            } else if summary.reportedLimit {
-                Text("Rate limit reported").fontWeight(.semibold).foregroundStyle(Theme.text1)
-            } else {
-                ForEach(Array(Self.windows(summary, now: now).enumerated()), id: \.offset) { _, label in
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(label.remaining)
-                            .fontWeight(label.isLow ? .semibold : .regular)
-                            .foregroundStyle(label.isLow ? Theme.text1 : Theme.text2)
-                        Text(label.reset).foregroundStyle(Theme.text3)
-                    }
-                    .frame(width: Self.windowWidth, alignment: .leading)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(label.full)
-                }
-            }
-        }
-        .font(Theme.mono(10))
-        .lineLimit(1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: Self.lineHeight)
-        .modifier(WaitingLabel(source: waiting ? source : nil))
-    }
-
-    private func provider(_ source: UsageSource, summary: UsageSummary, waiting: Bool) -> some View {
-        let outdated = summary.status == .stale || summary.status == .reset
-        return VStack(alignment: .leading, spacing: 0) {
-            Text(source.name)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.text1)
-            Text(waiting ? UsageLabel.waitingLine.text : UsageLabel.detail(summary, now: now, compact: true))
-                .fontWeight(outdated ? .semibold : .regular)
-                .foregroundStyle(outdated ? Theme.text1 : Theme.text2)
-        }
-        .frame(width: Self.nameWidth, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(source.name). \(UsageLabel.detail(summary, now: now)).")
-    }
-}
-
-private struct WaitingLabel: ViewModifier {
-    let source: UsageSource?
-
-    func body(content: Content) -> some View {
-        if let source {
-            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingLine.accessibility(source: source))
-        } else {
-            content
-        }
     }
 }
 

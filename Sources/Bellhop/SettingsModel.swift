@@ -62,6 +62,7 @@ enum SettingsEffect: Equatable {
     case setShowClaudeCost(Bool)
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
+    case setRefreshUsageWhileIdle(Bool)
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
     case updatePrimary       // About's first Updates row: check, update or restart, whichever the phase offers
     case setUpdateChecks(Bool)   // About's Check Automatically switch
@@ -481,7 +482,8 @@ final class SettingsModel {
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
+             .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             // The Hooks page changes height as its questions and footers come and go.
@@ -1072,6 +1074,10 @@ extension SettingsModel {
             guard route == .general else { return }
             system.showCodexUsage.toggle()
             effect(.setShowCodexUsage(system.showCodexUsage))
+        case .toggleRefreshUsageWhileIdle:
+            guard route == .general else { return }
+            system.refreshUsageWhileIdle.toggle()
+            effect(.setRefreshUsageWhileIdle(system.refreshUsageWhileIdle))
         case .openWaitingShortcut:
             guard route == .general else { return }
             go(.waitingShortcut)
@@ -1353,7 +1359,7 @@ extension SettingsModel {
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
                 + (system.githubCLIFound ? [.togglePullRequests] : []) + [.toggleExternalSignals]
                 + SystemRows.usageControls(systemState).filter(\.enabled).compactMap(\.action)
-                + [.openWaitingShortcut]
+                + [.toggleRefreshUsageWhileIdle, .openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
             updateKeyRows + [.openRepository, .quit]

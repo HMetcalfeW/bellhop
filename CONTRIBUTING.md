@@ -35,8 +35,8 @@ Where things live:
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests, hook, release, cask, relaunch and helper scripts
-scripts/test.sh unit                  # Swift tests only
-scripts/test.sh unit --filter <Name>  # a focused Swift run
+scripts/test.sh unit                  # Swift tests only, in two processes (see below)
+scripts/test.sh unit --filter <Name>  # a focused Swift run, in one process
 scripts/gate.sh [--runs 2]            # local release build, full tests under temp homes and snapshot render
 scripts/gate.sh --post-status         # post `local-gate` after testing the exact clean HEAD
 swift build -c release                # must finish with zero warnings
@@ -50,6 +50,14 @@ GitHub Actions runs **Swift and hook tests** and **Static checks** on every pull
 The macOS job runs `scripts/test.sh` and requires a zero-warning release build. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
+
+The Swift tests run as two `swift test` processes: pass A, everything except the suites listed in
+`scripts/blocking-test-suites.txt`, in parallel; pass B, those suites, one test at a time. Suites that
+wait on a socket, a child process or the main queue block a thread of the shared pool, and several at
+once starve the rest of the run on a small machine. If you add a test that blocks a thread, add its
+suite to that file (`BlockingTestRulesTests` tells you which). The count floor applies to both passes
+together, and each pass must print its own passing count.
+
 A documentation-only pull request skips the macOS job; see
 [Pull requests](#pull-requests).
 
@@ -132,7 +140,8 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
 - **Phone approval is opt-in and never auto-allows.** Anything other than a verified, signed
   `allow` produces no decision, and shell commands are never approvable remotely.
 - **Credentials are never read.** No `~/.codex/auth.json`, Keychain items or OAuth tokens, and no
-  calls to usage or OAuth endpoints.
+  direct calls to usage or OAuth endpoints. The default-off idle refresh setting permits only the
+  documented read-only CLI quota checks. Test these with fakes and temporary homes.
 - **No secrets and no third-party logos** in the repository, its logs or pull request text.
 - Do not edit the owner's agent config (`~/.claude/settings.json`, `~/.codex/config.toml`,
   `~/.codex/hooks.json`) from tests or scripts, and do not install certificates in the System keychain.

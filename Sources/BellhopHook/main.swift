@@ -35,6 +35,7 @@ if args.count > 1 {
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
     case "codex-models": exit(CodexModels.run())
+    case "codex-usage": exit(CodexUsageCommand.run(args.dropFirst(2)))
     case "agy-install": exit(AgyInstaller.install())
     case "agy-uninstall": exit(AgyInstaller.uninstall())
     case "agy-status": exit(AgyInstaller.status())
@@ -137,7 +138,8 @@ if let reply = dialect.reply(to: payload) {
     print(reply)
     fflush(stdout)
 }
-guard let event = dialect.event(from: payload) else { exit(0) }
+guard let hookEvent = dialect.eventWithQuestionEllipses(from: payload) else { exit(0) }
+let event = hookEvent.event
 
 // MARK: Which process and terminal is this?
 
@@ -179,6 +181,7 @@ var envelope: [String: Any] = [
     "env": env,
     "event": event,
 ]
+if hookEvent.wholeEllipses != 0 { envelope[HookDialect.wholeQuestionEllipsesKey] = hookEvent.wholeEllipses }
 if let agentEntry {
     envelope["pid_started"] = agentEntry.started
     envelope["pid_started_sec"] = NSNumber(value: agentEntry.startedExact.tvSec)

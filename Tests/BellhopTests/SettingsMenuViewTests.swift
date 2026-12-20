@@ -781,7 +781,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list == before, "no effect is asked for")
         #expect(model.systemState.showPullRequests, "the stored preference is left alone")
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleExternalSignals,
-                                  .toggleCodexUsage, .openWaitingShortcut])
+                                  .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut])
     }
 
     @Test func theSwitchDoesNothingOffTheGeneralPage() {
@@ -820,7 +820,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func theGeneralPageFitsItsGroups() {
         #expect(SettingsLayout.general < SettingsLayout.full)
-        #expect(SettingsLayout.general == 320 + 3 * SettingsMetrics.rowHeight,
+        #expect(SettingsLayout.general == 320 + 4 * SettingsMetrics.rowHeight + SettingsLayout.footerGap + SettingsLayout.footerLineHeight,
                 "the General switches, Usage group and waiting-shortcut row fit")
     }
 
@@ -966,10 +966,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-                                  .toggleExternalSignals, .toggleCodexUsage, .openWaitingShortcut],
+                                  .toggleExternalSignals, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut],
                 "Claude's usage switch joins once its status has been read")
         model.updateSystem { $0.claudeUsage = .absent }
-        #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
+        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle,
+                                           .openWaitingShortcut])
         model.perform(.back)
         model.perform(.openPage(.about))
         #expect(model.keyRows == [.openRepository, .quit])
@@ -2194,10 +2195,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
-        let line = CGRect(x: ear + 20, y: notch.height + 310 + 2 * SettingsMetrics.rowHeight, width: 300, height: 18)
         let with = try shot(.generalHotKeyInUse), without = try shot(.general)
+        // Find the end of the last filled row in the gap between the shortcut label and key caps.
+        let rowX = ear + 0.75 * Metrics.expandedWidth
+        let rowEnd = try #require((Int(notch.height)..<with.height).last { y in
+            with.isColour(rowX, CGFloat(y), Theme.fillRaisedHex)
+        })
+        let line = CGRect(x: ear + SettingsGrid.marginEdge, y: CGFloat(rowEnd + 1) + SettingsLayout.footerGap,
+                          width: 300, height: SettingsLayout.footerLineHeight)
         let (a, b) = (with.brightness(in: line), without.brightness(in: line))
-        #expect(a.contains { $0 > 60 }, "something is drawn there")
+        #expect(a.contains { $0 > 60 } && b.contains { $0 > 60 }, "both footer lines are drawn there")
         #expect(a != b, "a different line from the usual footnote")
         let hue = await with.scan { $0.chroma(in: line, over: 24) }
         #expect(hue.isEmpty, "no dot and no hue: \(hue.prefix(3))")

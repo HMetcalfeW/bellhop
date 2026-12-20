@@ -9,6 +9,7 @@ struct SessionFinderView: View {
     private let placeholder = "Title, project, worktree, branch, or harness"
 
     var selection: IslandTarget? {
+        guard !ui.finderNeedsSelection else { return nil }
         let liveFilter = SessionMatch.liveFilterActive(ui.finderQuery)
         if let hover = ui.hovered {
             if hover.isJumpRecoveryAction { return nil }
@@ -61,7 +62,7 @@ struct SessionFinderView: View {
             }
         }
         .padding(.top, 6)
-        .frame(height: Metrics.finderHeight, alignment: .top)
+        .frame(height: Metrics.detailHeight(Metrics.finderHeight, ui), alignment: .top)
         .onChange(of: results.first?.target, initial: true) { _, first in
             if let first, ui.finderInitialSelection == nil, SessionMatch.liveFilterActive(ui.finderQuery) {
                 ui.finderInitialSelection = first

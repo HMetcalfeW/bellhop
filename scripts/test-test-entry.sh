@@ -8,9 +8,9 @@ SCRIPT="$PWD/scripts/test.sh"
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
 unset GITHUB_ACTIONS FAKE_SWIFT_EVENTS \
       BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
-      BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
+      BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL FAKE_SWIFT_KILL_B FAKE_SWIFT_SILENT_B \
       FAKE_BUILD_FAILS FAKE_BUILD_SILENT FAKE_BUILD_KILL FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
-      FAKE_MKFIFO_SIGNAL \
+      FAKE_MKFIFO_SIGNAL FAKE_SWIFT_OUTPUT_B FAKE_SWIFT_EXIT_B FAKE_SWIFT_EVENTS_B BELLHOP_TEST_BLOCKING_LIST \
       BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
@@ -21,31 +21,38 @@ mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
 
 # Fake swift: logs its args and homes. `test` prints FAKE_SWIFT_OUTPUT (printf %b, so it can hold
 # glyph bytes), with no trailing newline when FAKE_SWIFT_NO_NEWLINE is set, and exits FAKE_SWIFT_EXIT, after sending test.sh the signal named in
-# FAKE_SWIFT_KILL; `build` fails when FAKE_BUILD_FAILS is set. With FAKE_SWIFT_SILENT set, `test`
+# FAKE_SWIFT_KILL. The call with --no-parallel is pass B and reads FAKE_SWIFT_OUTPUT_B, FAKE_SWIFT_EXIT_B,
+# FAKE_SWIFT_EVENTS_B, FAKE_SWIFT_KILL_B and FAKE_SWIFT_SILENT_B instead, so a signal or a silence
+# can be put in pass B alone; its arguments go to test.args.B, and every other call's to test.args.
+# `build` fails when FAKE_BUILD_FAILS is set. With FAKE_SWIFT_SILENT (or _B) set, `test`
 # stays alive and silent after the signal until it is stopped, and records its pid in silent.pid; `build`
 # does the same with FAKE_BUILD_SILENT set, signalling test.sh with FAKE_BUILD_KILL.
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
 case "$1" in
-  test) printf '%s\n' "$@" > "$FAKE_DIR/test.args"  # one argument per line, which "$*" in the log cannot show
-        if [ -n "${FAKE_SWIFT_EVENTS:-}" ]; then
+  test) pass=""
+        for arg in "$@"; do [ "$arg" != --no-parallel ] || pass=_B; done
+        out_var="FAKE_SWIFT_OUTPUT$pass"; exit_var="FAKE_SWIFT_EXIT$pass"; events_var="FAKE_SWIFT_EVENTS$pass"
+        kill_var="FAKE_SWIFT_KILL$pass"; silent_var="FAKE_SWIFT_SILENT$pass"
+        printf '%s\n' "$@" > "$FAKE_DIR/test.args${pass/_/.}"  # one argument per line, which "$*" in the log cannot show
+        if [ -n "${!events_var:-}" ]; then
           while [ "$1" != --event-stream-output-path ]; do shift; done
-          printf '%s\n' "$FAKE_SWIFT_EVENTS" > "$2"
+          printf '%s\n' "${!events_var}" > "$2"
         fi
-        printf '%b' "$FAKE_SWIFT_OUTPUT"; [ -n "${FAKE_SWIFT_NO_NEWLINE:-}" ] || echo
-        [ -z "${FAKE_SWIFT_SILENT:-}" ] || echo $$ > "$FAKE_DIR/silent.pid"
-        if [ -n "${FAKE_SWIFT_KILL:-}" ]; then
+        printf '%b' "${!out_var}"; [ -n "${FAKE_SWIFT_NO_NEWLINE:-}" ] || echo
+        [ -z "${!silent_var:-}" ] || echo $$ > "$FAKE_DIR/silent.pid"
+        if [ -n "${!kill_var:-}" ]; then
           # Send the signal to the first ancestor outside the guard and its pipeline subshell.
           target="$PPID"
           while case "$(ps -o args= -p "$target")" in *hang-guard.sh*) true ;; *) false ;; esac; do
             target="$(ps -o ppid= -p "$target" | tr -d ' ')"
           done
-          kill "-$FAKE_SWIFT_KILL" "$target"
+          kill "-${!kill_var}" "$target"
         fi
         # exec, so that the pid recorded above is the process that sleeps and no child is left behind.
-        [ -z "${FAKE_SWIFT_SILENT:-}" ] || exec /bin/sleep 300
-        exit "${FAKE_SWIFT_EXIT:-0}" ;;
+        [ -z "${!silent_var:-}" ] || exec /bin/sleep 300
+        exit "${!exit_var:-0}" ;;
   build) if [ -n "${FAKE_BUILD_SILENT:-}" ]; then
            echo $$ > "$FAKE_DIR/silent.pid"
            target="$PPID"
@@ -142,15 +149,16 @@ fail=0
 out=""
 code=0
 GOOD="Test run with 2870 tests in 100 suites passed after 3.2 seconds."
+GOOD_B="Test run with 60 tests in 5 suites passed after 1.2 seconds."
 
 # run ARGS... : fresh state; runs test.sh with the fakes as a caller whose real HOME is
 # $dir/caller-home. Extra variables come from the environment of the call (FAKE_*, BELLHOP_*).
 run() {
-  rm -rf "$dir"/{swift.log,stages.log,realhome.log,stagetmp.log,detach.log,rm.log,silent.pid} "$dir/tmp" "$dir/caller-home"
+  rm -rf "$dir"/{swift.log,test.args,test.args.B,stages.log,realhome.log,stagetmp.log,detach.log,rm.log,silent.pid} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
-    FAKE_DIR="$dir" FAKE_SWIFT_OUTPUT="${FAKE_SWIFT_OUTPUT-$GOOD}" \
+    FAKE_DIR="$dir" FAKE_SWIFT_OUTPUT="${FAKE_SWIFT_OUTPUT-$GOOD}" FAKE_SWIFT_OUTPUT_B="${FAKE_SWIFT_OUTPUT_B-$GOOD_B}" \
     HOME="${RUN_HOME:-$dir/caller-home}" CFFIXED_USER_HOME="${RUN_HOME:-$dir/caller-home}" \
     BELLHOP_HOME="${RUN_HOME:-$dir/caller-home}/bellhop" CODEX_HOME="${RUN_HOME:-$dir/caller-home}/codex" \
     TMPDIR="$dir/tmp" BELLHOP_TEST_SWIFT="$fakes/swift" BELLHOP_TEST_STAGE_DIR="$fakes/stages" \
@@ -174,6 +182,8 @@ lacks() { ! has "$1"; }
 ran() { [ -f "$dir/stages.log" ] && grep -q "^$1|" "$dir/stages.log"; }
 # shellcheck disable=SC2329
 never_ran() { ! ran "$1"; }
+# shellcheck disable=SC2329
+leftovers_none() { test -z "$(ls -A "$dir/tmp")"; }
 detach_count() { if [ -f "$dir/detach.log" ]; then wc -l < "$dir/detach.log" | tr -d ' '; else echo 0; fi; }
 stage_count() { if [ -f "$dir/stages.log" ]; then wc -l < "$dir/stages.log" | tr -d ' '; else echo 0; fi; }
 
@@ -194,7 +204,8 @@ check "the python task-hook script is on disk" test -f scripts/test-task-hook.py
 run
 check "all green exits 0" test "$code" -eq 0
 check "all green says so" has "all stages passed"
-check "the count is shown" has "swift test ran 2870 tests (floor 2000)"
+check "all green leaves no temp file or temp home" leftovers_none
+check "the summed count and each pass are shown" has "swift test ran 2930 tests (floor 2000): pass A 2870, pass B 60"
 check "every scripted stage ran once" test "$(stage_count)" -eq "$n_stages"
 check "every script stage ran under the guard (its own TMPDIR)" test "$(grep -Ec '^/tmp/bellhop-run\.[A-Za-z0-9]+/$' "$dir/stagetmp.log")" -eq "$n_stages"
 check "a stage prints one line with name, result and seconds" grep -Eqx '== release: PASS \([0-9]+s\)' <<<"$out"
@@ -203,35 +214,42 @@ check "the summary table has its own row for the swift stage" grep -Eqx 'PASS +[
 check "the summary table follows the per-stage lines" grep -qx '== summary' <<<"$out"
 check "the hook binary is built before the hook stages" grep -q "^build|build --product bellhop-hook|" "$dir/swift.log"
 FAKE_SWIFT_OUTPUT='\xe2\x9c\x94 Test run with 2,870 tests in 100 suites passed after 3.2 seconds.' run
-check "a glyph and a thousands comma still parse" has "swift test ran 2870 tests"
+check "a glyph and a thousands comma still parse" has "swift test pass A ran 2870 tests"
 check "a glyph and comma count passes" test "$code" -eq 0
 FAKE_SWIFT_OUTPUT="Test run with 1 test in 1 suite passed after 0.1 seconds.
 $GOOD" run
-check "the last count line wins" has "swift test ran 2870 tests"
+check "the last count line of a pass wins" has "swift test pass A ran 2870 tests"
 
 # (b) Zero tests, or no count line at all, fails the Swift stage and the run.
 FAKE_SWIFT_OUTPUT="Test run with 0 tests in 0 suites passed after 0.0 seconds." run
 check "zero tests exits non-zero" test "$code" -ne 0
-check "zero tests is below the floor" has "ran 0 tests, below the floor of 2000"
+check "zero tests in a pass says that pass ran nothing" has "swift test pass A ran 0 tests: a pass that runs nothing is not a pass"
 check "zero tests names the swift stage" has "FAILED: swift tests"
 FAKE_SWIFT_OUTPUT="Build complete!" run
 check "no count line exits non-zero" test "$code" -ne 0
-check "no count line says so" has "printed no \"Test run with N tests\" line"
+check "no count line says so, naming the pass" has "swift test pass A printed no \"Test run with N tests\" line"
 check "no count line still runs the later stages" test "$(stage_count)" -eq "$n_stages"
 FAKE_SWIFT_OUTPUT="" run
 check "empty swift output exits non-zero" test "$code" -ne 0
 
 # (c) Below the floor fails; the floor can be overridden.
-FAKE_SWIFT_OUTPUT="Test run with 1999 tests in 90 suites passed after 3.2 seconds." run
+# The floor applies to the sum of the two passes.
+FAKE_SWIFT_OUTPUT="Test run with 1900 tests in 90 suites passed after 3.2 seconds." \
+  FAKE_SWIFT_OUTPUT_B="Test run with 99 tests in 5 suites passed after 1.2 seconds." run
 check "one under the default floor exits non-zero" test "$code" -ne 0
-check "one under the default floor says so" has "ran 1999 tests, below the floor of 2000"
-FAKE_SWIFT_OUTPUT="Test run with 2000 tests in 90 suites passed after 3.2 seconds." run
+check "one under the default floor says so, with both counts" has "ran 1999 tests (pass A 1900, pass B 99), below the floor of 2000"
+check "one under the default floor names the swift stage" has "FAILED: swift tests"
+FAKE_SWIFT_OUTPUT="Test run with 1900 tests in 90 suites passed after 3.2 seconds." \
+  FAKE_SWIFT_OUTPUT_B="Test run with 100 tests in 5 suites passed after 1.2 seconds." run
 check "exactly the default floor passes" test "$code" -eq 0
+FAKE_SWIFT_OUTPUT="Test run with 1999 tests in 90 suites passed after 3.2 seconds." \
+  FAKE_SWIFT_OUTPUT_B="Test run with 1 test in 1 suite passed after 1.2 seconds." run
+check "a pass B of one test counts toward the floor" test "$code" -eq 0
 RUN_ENV=(BELLHOP_TEST_MIN_TESTS=10)
-FAKE_SWIFT_OUTPUT="Test run with 12 tests in 2 suites passed after 0.1 seconds." run
+FAKE_SWIFT_OUTPUT="Test run with 8 tests in 2 suites passed after 0.1 seconds." FAKE_SWIFT_OUTPUT_B="Test run with 4 tests in 1 suite passed after 0.1 seconds." run
 check "BELLHOP_TEST_MIN_TESTS lowers the floor" test "$code" -eq 0
-FAKE_SWIFT_OUTPUT="Test run with 9 tests in 2 suites passed after 0.1 seconds." run
-check "BELLHOP_TEST_MIN_TESTS=10 fails 9 tests" test "$code" -ne 0
+FAKE_SWIFT_OUTPUT="Test run with 5 tests in 2 suites passed after 0.1 seconds." FAKE_SWIFT_OUTPUT_B="Test run with 4 tests in 1 suite passed after 0.1 seconds." run
+check "BELLHOP_TEST_MIN_TESTS=10 fails 9 tests in total" test "$code" -ne 0
 RUN_ENV=(BELLHOP_TEST_MIN_TESTS=many)
 run
 check "a non-numeric floor is a usage error" test "$code" -eq 2
@@ -244,11 +262,11 @@ done
 RUN_ENV=()
 FAKE_SWIFT_EXIT=1 run
 check "a failing swift test exits non-zero" test "$code" -ne 0
-check "a failing swift test reports its exit code" has "swift test exited 1"
+check "a failing swift test reports its exit code, naming the pass" has "swift test pass A exited 1"
 FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="E5RT encountered an exception" FAKE_SWIFT_EXIT=1 run
-check "the exit message starts on its own line after unterminated output" grep -qx "swift test exited 1" <<<"$out"
+check "the exit message starts on its own line after unterminated output" grep -qx "swift test pass A exited 1" <<<"$out"
 FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="$GOOD" run
-check "the count message starts on its own line after unterminated output" grep -qx "swift test ran 2870 tests (floor 2000)" <<<"$out"
+check "the count message starts on its own line after unterminated output" grep -qx "swift test pass A ran 2870 tests" <<<"$out"
 
 # A count line that says failed does not pass, even when swift exits 0.
 FAKE_SWIFT_OUTPUT="Test run with 2870 tests in 100 suites failed after 3.2 seconds with 1 issue." run
@@ -291,7 +309,7 @@ for line in 32 33 34 35; do
 ::error file=Tests/$test_file,line=$line::Swift Testing recorded a failure."
 done
 expected_annotations="$expected_annotations
-::error::Failed test stages: swift tests. swift test exited 1."
+::error::Failed test stages: swift tests. swift test pass A exited 1."
 check "CI uses only bounded unique test source locations and a fixed summary" \
   test "$(grep '^::error' <<<"$out")" = "$expected_annotations"
 FAKE_SWIFT_EVENTS="$swift_events" FAKE_SWIFT_OUTPUT='' FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_EXIT=1 run unit
@@ -311,7 +329,7 @@ FAKE_SWIFT_EVENTS='{"payload":{"kind":"issueRecorded","issue":{"sourceLocation":
 check "CI uses safe deduplicated console locations when Swift issue events have no source" \
   test "$(grep '^::error' <<<"$out")" = "::error file=Tests/$test_file,line=26,col=9::Swift Testing recorded a failure.
 ::error file=Tests/$test_file,line=27,col=5::Swift Testing recorded a failure.
-::error::Failed test stages: swift tests. swift test exited 86."
+::error::Failed test stages: swift tests. swift test pass A exited 86."
 
 suite_failure="✘ Suite UnverifiedTests failed after 0.12 seconds with 1 issue.
 ✘ Suite Defaults failed after 0.12 seconds with 1 issue.
@@ -321,7 +339,7 @@ suite_line="$(awk '/@Suite struct IslandSurfaceTests / { print NR; exit }' "Test
 FAKE_SWIFT_OUTPUT="$suite_failure" FAKE_SWIFT_EXIT=1 run unit
 check "CI links a failed suite to its verified declaration when issue locations are absent" \
   test "$(grep '^::error' <<<"$out")" = "::error file=Tests/$test_file,line=$suite_line::Swift Testing reported a failed suite.
-::error::Failed test stages: swift tests. swift test exited 1."
+::error::Failed test stages: swift tests. swift test pass A exited 1."
 FAKE_SWIFT_OUTPUT='FAIL: no output for 300 s
 Started and not finished:
   Suite IslandSurfaceTests
@@ -330,15 +348,15 @@ Started and not finished:
 Issues recorded before the hang:
   Suite SetupFirstSessionTests' FAKE_SWIFT_EXIT=124 run unit
 check "CI identifies the watchdog and links only a verified suite in its unfinished section" \
-  test "$(grep '^::error' <<<"$out")" = "::error::swift test exited 124 after the test watchdog timed out.
+  test "$(grep '^::error' <<<"$out")" = "::error::swift test pass A exited 124 after the test watchdog timed out.
 ::error file=Tests/$test_file,line=$suite_line::Swift test watchdog reported an unfinished suite.
-::error::Failed test stages: swift tests. swift test exited 124 after the test watchdog timed out."
+::error::Failed test stages: swift tests. swift test pass A exited 124 after the test watchdog timed out."
 FAKE_SWIFT_OUTPUT='' FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_EXIT=124 run
 check "CI reports exit 124 without inventing a watchdog report" \
-  test "$(grep '^::error' <<<"$out")" = '::error::swift test exited 124.
-::error::Failed test stages: swift tests. swift test exited 124.'
+  test "$(grep '^::error' <<<"$out")" = '::error::swift test pass A exited 124.
+::error::Failed test stages: swift tests. swift test pass A exited 124.'
 check "CI reports a Swift exit 124 before later stages and still returns failure" \
-  test "$code:$(awk '/^::error::swift test exited 124\.$/ { swift = NR } /^== hook build:/ && swift && NR > swift { print "early" }' <<<"$out")" = 1:early
+  test "$code:$(awk '/^::error::swift test pass A exited 124\.$/ { swift = NR } /^== hook build:/ && swift && NR > swift { print "early" }' <<<"$out")" = 1:early
 
 lifecycle_event() {
   printf '{"kind":"event","payload":{"kind":"%s","testID":"%s","messages":[{"text":"Untrusted test arguments"}]},"version":0}' "$1" "$2"
@@ -378,19 +396,19 @@ $(lifecycle_event testStarted "$suite_id/invalid()/DoesNotExist.swift:18:6")
 FAKE_SWIFT_EVENTS="$swift_events
 $unfinished_events" FAKE_SWIFT_OUTPUT="$suite_failure" FAKE_SWIFT_EXIT=124 run unit
 check "CI exit 124 prioritizes unfinished functions over earlier issues and omits ended, skipped, suites and invalid records" \
-  test "$(grep '^::error' <<<"$out")" = "::error::swift test exited 124.
+  test "$(grep '^::error' <<<"$out")" = "::error::swift test pass A exited 124.
 ::error file=Tests/$test_file,line=19,col=6::Swift Testing started this test and did not report it finished before exit 124.
 ::error file=Tests/$test_file,line=$partial_line,col=6::Swift Testing started this test and did not report it finished before exit 124.
 ::error file=Tests/$test_file,line=29,col=9::Swift Testing recorded a failure.
 ::error file=Tests/$test_file,line=32::Swift Testing recorded a failure.
 ::error file=Tests/$test_file,line=33::Swift Testing recorded a failure.
-::error::Failed test stages: swift tests. swift test exited 124."
+::error::Failed test stages: swift tests. swift test pass A exited 124."
 FAKE_SWIFT_EVENTS="$unfinished_events" FAKE_SWIFT_OUTPUT='' FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_EXIT=143 run unit
 check "CI does not report unfinished functions on a Swift signal exit" \
-  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test exited 143.'
+  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test pass A exited 143.'
 FAKE_SWIFT_OUTPUT='Build complete!' run unit
 check "CI distinguishes a successful Swift exit with no test count" \
-  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test exited 0 without reporting a test count.'
+  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test pass A exited 0 without reporting a test count.'
 FAKE_SWIFT_OUTPUT='Test run with 1 test passed after 0.1 seconds.' run unit
 check "CI distinguishes a Swift test count below the floor" \
   test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test exited 0 but ran fewer tests than the configured minimum.'
@@ -421,6 +439,134 @@ check "unit without a filter still uses the full floor" test "$code" -ne 0
 run hook
 check "hook runs the two hook stages only" test "$(stage_count)" -eq 2
 check "hook does not run swift test" test "$(grep -c '^test|' "$dir/swift.log" || true)" -eq 0
+
+# (d2) A focused run is one process: no --skip, no --no-parallel, one swift test call.
+FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
+check "unit --filter runs swift test once" test "$(grep -c '^test|' "$dir/swift.log")" -eq 1
+check "unit --filter passes neither --skip nor --no-parallel" test "$(grep -cxE -e '--skip|--no-parallel' "$dir/test.args" || true)" -eq 0
+check "unit --filter needs no blocking list" test ! -e "$dir/test.args.B"
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$dir/no-such-list.txt")
+FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
+check "unit --filter does not read the blocking list" test "$code" -eq 0
+run hook
+check "hook does not read the blocking list" test "$code" -eq 0
+RUN_ENV=()
+
+# (d3) The full Swift stage is two processes against one build: pass A skips the blocking suites, pass B
+# runs only them, one test at a time. The regex comes from the list and matches whole suite names.
+suite_list="$dir/suites.txt"
+printf '# heading\n\nFoo\n  Bar  # trailing\n   \n#Gamma\nBaz_2\n' > "$suite_list"
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$suite_list")
+run unit
+check "two passes exit 0" test "$code" -eq 0
+check "two passes call swift test twice" test "$(grep -c '^test|' "$dir/swift.log")" -eq 2
+check "each pass is named" has "swift test pass A ran 2870 tests"
+check "pass B is named with its count" has "swift test pass B ran 60 tests"
+check "the stage ends with one PASS line" test "$(grep -c '^== swift tests: ' <<<"$out")" -eq 1
+check "the stage line says PASS" has "== swift tests: PASS ("
+check "pass A passes --skip and the regex, and no --filter or --no-parallel" \
+  bash -c 'a="$1"; [ "$(grep -cxF -- --skip "$a")" -eq 1 ] && grep -qxF -- "\.(Foo|Bar|Baz_2)[./]" "$a" && [ "$(grep -cxE -e "--filter|--no-parallel" "$a")" -eq 0 ]' _ "$dir/test.args"
+check "pass B passes --no-parallel, --filter and the same regex, and no --skip" \
+  bash -c 'b="$1"; [ "$(grep -cxF -- --no-parallel "$b")" -eq 1 ] && [ "$(grep -cxF -- --filter "$b")" -eq 1 ] && grep -qxF -- "\.(Foo|Bar|Baz_2)[./]" "$b" && [ "$(grep -cxF -- --skip "$b")" -eq 0 ]' _ "$dir/test.args.B"
+check "a comment, a blank line and a commented name stay out of the regex" bash -c '! grep -qE "Gamma|heading|trailing" "$1" "$2"' _ "$dir/test.args" "$dir/test.args.B"
+check "both passes get their own event file" bash -c '
+  a="$(grep -A1 -xF -- --event-stream-output-path "$1" | tail -n 1)"; b="$(grep -A1 -xF -- --event-stream-output-path "$2" | tail -n 1)"
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]' _ "$dir/test.args" "$dir/test.args.B"
+check "both passes get the same SwiftPM flags and event stream version" bash -c '
+  keep() { grep -vxF -e --skip -e --filter -e --no-parallel -e "\.(Foo|Bar|Baz_2)[./]" "$1" | grep -v "bellhop-test-events"; }
+  [ "$(keep "$1")" = "$(keep "$2")" ] && keep "$1" | grep -qxF -- --event-stream-version' _ "$dir/test.args" "$dir/test.args.B"
+check "both passes run under the same temp home" test "$(grep '^test|' "$dir/swift.log" | awk -F'|' '{ print $(NF - 1) "|" $NF }' | sort -u | wc -l | tr -d ' ')" -eq 1
+re="$(grep -xF -- '\.(Foo|Bar|Baz_2)[./]' "$dir/test.args" | head -n 1)"
+check "the regex matches a suite id" bash -c 'echo "BellhopTests.Foo/test()" | grep -qE -- "$1"' _ "$re"
+check "the regex matches a nested suite id" bash -c 'echo "BellhopTests.Outer.Bar/test(x:)" | grep -qE -- "$1"' _ "$re"
+check "the regex does not match a longer name" bash -c '! echo "BellhopTests.FooBar/test()" | grep -qE -- "$1"' _ "$re"
+check "the regex does not match a name that only ends the same" bash -c '! echo "BellhopTests.SuperFoo/test()" | grep -qE -- "$1"' _ "$re"
+check "the regex does not match a test function of that name" bash -c '! echo "BellhopTests.Other/Foo()" | grep -qE -- "$1"' _ "$re"
+
+# Both counts are summed, and each pass needs a passing count line of its own.
+FAKE_SWIFT_OUTPUT_B="Build complete!" run
+check "a pass B with no count line exits non-zero" test "$code" -ne 0
+check "a pass B with no count line names pass B" has "swift test pass B printed no \"Test run with N tests\" line"
+check "a pass B with no count line fails the swift stage" has "== swift tests: FAIL ("
+check "a pass B with no count line still runs the later stages" test "$(stage_count)" -eq "$n_stages"
+check "a pass B with no count line says nothing about pass A" lacks "swift test pass A printed no"
+FAKE_SWIFT_OUTPUT_B="" run unit
+check "a pass B with empty output exits non-zero" test "$code" -ne 0
+FAKE_SWIFT_OUTPUT_B="Test run with 60 tests in 5 suites failed after 1.2 seconds with 1 issue." run unit
+check "a pass B with a failed count exits non-zero" test "$code" -ne 0
+check "a pass B with a failed count says so" has "swift test pass B exited 0 but its last count line does not say passed"
+FAKE_SWIFT_OUTPUT_B="Test run with 0 tests in 0 suites passed after 0.0 seconds." run unit
+check "a pass B with no tests exits non-zero" test "$code" -ne 0
+check "a pass B with no tests says it ran nothing" has "swift test pass B ran 0 tests: a pass that runs nothing is not a pass"
+FAKE_SWIFT_OUTPUT_B="Test run with 1 test in 1 suite passed after 0.1 seconds." run unit
+check "a pass B with one test passes" test "$code" -eq 0
+FAKE_SWIFT_OUTPUT_B="Test run with 1,200 tests in 9 suites passed after 1.2 seconds." run unit
+check "a thousands comma in pass B's count parses and is summed" has "swift test ran 4070 tests (floor 2000): pass A 2870, pass B 1200"
+FAKE_SWIFT_EXIT_B=1 run unit
+check "a failing pass B exits non-zero" test "$code" -ne 0
+check "a failing pass B names itself" has "swift test pass B exited 1"
+check "a failing pass B leaves pass A reported" has "swift test pass A ran 2870 tests"
+FAKE_SWIFT_OUTPUT="Build complete!" run unit
+check "a pass A with no count line names pass A" has "swift test pass A printed no \"Test run with N tests\" line"
+check "a pass A with no count line still runs pass B" test "$(grep -c '^test|' "$dir/swift.log")" -eq 2
+check "a pass A with no count line still reports pass B" has "swift test pass B ran 60 tests"
+FAKE_SWIFT_EXIT=1 run unit
+check "a failing pass A still runs pass B" test "$(grep -c '^test|' "$dir/swift.log")" -eq 2
+check "a failing pass A still reports pass B's count" has "swift test pass B ran 60 tests"
+check "a failing pass A exits non-zero" test "$code" -ne 0
+check "a failing pass A is named in the failure" has "swift test pass A exited 1"
+FAKE_SWIFT_EXIT=1 FAKE_SWIFT_EXIT_B=1 run unit
+check "two failing passes are both named" test "$(grep -c 'swift test pass [AB] exited 1$' <<<"$out")" -eq 2
+check "two failing passes end in one FAIL line" test "$(grep -c '^== swift tests: FAIL' <<<"$out")" -eq 1
+
+# A hang in either pass is reported naming that pass; the annotations use that pass's own events and log.
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$suite_list" GITHUB_ACTIONS=true)
+hang_output='FAIL: no output for 300 s
+Started and not finished:
+  Suite IslandSurfaceTests
+Issues recorded before the hang:'
+unfinished_b="$(test_definition function "$stalled_id" 19 "$PWD/Tests/$test_file")
+$(lifecycle_event testStarted "$stalled_id")"
+FAKE_SWIFT_OUTPUT_B="$hang_output" FAKE_SWIFT_EVENTS_B="$unfinished_b" FAKE_SWIFT_EXIT_B=124 run
+check "an exit 124 in pass B exits non-zero" test "$code" -ne 0
+check "an exit 124 in pass B is reported naming pass B" \
+  test "$(grep '^::error' <<<"$out")" = "::error::swift test pass B exited 124 after the test watchdog timed out.
+::error file=Tests/$test_file,line=19,col=6::Swift Testing started this test and did not report it finished before exit 124.
+::error::Failed test stages: swift tests. swift test pass B exited 124 after the test watchdog timed out."
+check "an exit 124 in pass B still ran pass A to its count" has "swift test pass A ran 2870 tests"
+check "an exit 124 in pass B still runs the later stages" test "$(stage_count)" -eq "$n_stages"
+FAKE_SWIFT_OUTPUT="$hang_output" FAKE_SWIFT_EXIT=124 FAKE_SWIFT_OUTPUT_B="" FAKE_SWIFT_EXIT_B=124 run unit
+check "an exit 124 in both passes is reported once for each pass" \
+  test "$(grep -c '^::error::swift test pass [AB] exited 124' <<<"$out")" -eq 2
+check "an exit 124 in both passes names both in the summary" \
+  has "Failed test stages: swift tests. swift test pass A exited 124 after the test watchdog timed out. swift test pass B exited 124."
+FAKE_SWIFT_EVENTS="$swift_events" FAKE_SWIFT_OUTPUT="$console_issues
+$GOOD" run unit
+check "a passing two-pass run emits no annotations" test -z "$(grep '^::error' <<<"$out")"
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$suite_list")
+
+# The list has to name at least one suite, with names that are Swift identifiers; a bad list runs nothing.
+for bad in "" "# only a comment" "Foo Bar" "Foo-Bar" "9Foo" 'Foo|Bar' 'Foo.Bar'; do
+  printf '%s\n' "$bad" > "$dir/bad-list.txt"
+  RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$dir/bad-list.txt")
+  run unit
+  check "a list of '$bad' is a usage error" test "$code" -eq 2
+  check "a list of '$bad' runs nothing" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
+done
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$dir/no-such-list.txt")
+run unit
+check "a missing list is a usage error" test "$code" -eq 2
+check "a missing list says so" has "cannot read the blocking suite list"
+check "a missing list runs nothing" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
+RUN_ENV=()
+# The real list is read by default and every name in it reaches the regex.
+run unit
+check "the default list passes both passes" test "$code" -eq 0
+check "the default list reaches the regex" grep -qF -- "DecisionServerTests" "$dir/test.args"
+check "the default list has a regex alternative for every name in it" bash -c '
+  n="$(sed -e "s/#.*//" -e "s/[[:space:]]//g" scripts/blocking-test-suites.txt | grep -c .)"
+  r="$(grep -F -- "\\.(" "$1" | head -n 1)"
+  [ "$n" -gt 10 ] && [ "$(tr -cd "|" <<<"$r" | wc -c | tr -d " ")" -eq "$((n - 1))" ]' _ "$dir/test.args"
 
 # (e) A failing stage no longer hides the later ones.
 FAKE_FAIL_STAGE=test-hook.sh run
@@ -570,8 +716,6 @@ running() { # PID: alive and not a zombie
 silent_fake_started() { [ -s "$dir/silent.pid" ]; }
 # shellcheck disable=SC2329
 silent_fake_gone() { silent_fake_started && ! running "$(cat "$dir/silent.pid")"; }
-# shellcheck disable=SC2329
-leftovers_none() { test -z "$(ls -A "$dir/tmp")"; }
 silent_specs="TERM:143 HUP:129"
 if [ "$(bash -c 'kill -INT $$; echo ignored' 2>/dev/null)" != ignored ]; then silent_specs="INT:130 $silent_specs"; fi
 for spec in $silent_specs; do
@@ -627,6 +771,44 @@ for spec in $silent_specs; do
   if [ -s "$dir/silent.pid" ] && running "$(cat "$dir/silent.pid")"; then kill -KILL "$(cat "$dir/silent.pid")" 2>/dev/null || true; fi
 done
 RUN_WRAP=()
+RUN_ENV=()
+
+# The same two ways of ending, in pass B, which runs after pass A has passed: a signal to test.sh alone
+# (with the fake swift test silent, under a guard of its own, as for pass A) and a pass B that goes
+# silent after its run has started. Pass B is where the blocking suites run, so its cleanup is its own
+# path: pass A's log and event file are already finished when it starts.
+# shellcheck disable=SC2329
+pass_b_reached() { [ -f "$dir/test.args.B" ]; }
+for spec in $silent_specs; do
+  sig="${spec%%:*}"
+  want="${spec#*:}"
+  FAKE_SWIFT_KILL_B="$sig" run
+  check "SIG$sig during pass B exits $want" test "$code" -eq "$want"
+  check "SIG$sig during pass B came after pass A passed" has "swift test pass A ran 2870 tests"
+  check "SIG$sig during pass B was sent in pass B" pass_b_reached
+  check "SIG$sig during pass B runs no stage after it" test "$(stage_count)" -eq 0
+  check "SIG$sig during pass B leaves no temp file or temp home" leftovers_none
+  RUN_WRAP=("$PWD/scripts/hang-guard.sh" -- env "TMPDIR=$dir/tmp")
+  RUN_ENV=(BELLHOP_TEST_HANG_SECONDS=20)
+  FAKE_SWIFT_SILENT_B=1 FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT_B="" FAKE_SWIFT_KILL_B="$sig" run unit
+  check "SIG$sig to test.sh alone, with a silent pass B, exits $want" test "$code" -eq "$want"
+  check "SIG$sig to test.sh alone had a pass B to stop" silent_fake_started
+  check "SIG$sig to test.sh alone stops pass B" silent_fake_gone
+  check "SIG$sig to test.sh alone, in pass B, leaves no temp file or temp home" leftovers_none
+  if [ -s "$dir/silent.pid" ] && running "$(cat "$dir/silent.pid")"; then kill -KILL "$(cat "$dir/silent.pid")" 2>/dev/null || true; fi
+  RUN_WRAP=()
+  RUN_ENV=()
+done
+RUN_ENV=(BELLHOP_TEST_HANG_SECONDS=1)
+FAKE_SWIFT_SILENT_B=1 FAKE_SWIFT_OUTPUT_B="Test run started." run
+check "a pass B that goes silent exits 1" test "$code" -eq 1
+check "a pass B that goes silent is stopped by the guard" has "FAIL: no output for 1 s"
+check "a pass B that goes silent is reported as exit 124 of pass B" has "swift test pass B exited 124"
+check "a pass B that goes silent is not reported against pass A" lacks "swift test pass A exited"
+check "a pass B that goes silent still had a pass A that passed" has "swift test pass A ran 2870 tests"
+check "a pass B that goes silent still runs the later stages" test "$(stage_count)" -eq "$n_stages"
+check "a pass B that goes silent is stopped" silent_fake_gone
+check "a pass B that goes silent leaves no temp file or temp home" leftovers_none
 RUN_ENV=()
 
 # A signal that arrives while a stage is being set up is acted on even when the setup then fails: the

@@ -37,7 +37,7 @@ import Testing
         #expect(results.first?.1 == "")
     }
 
-    @Test func aPlainLauncherPathIsTypedIntoTerminal() {
+    @Test func aPlainLauncherPathUsesTerminalsScriptingCommand() {
         let hook = URL(fileURLWithPath: "/Applications/Bell hop's/bellhop-hook")
         var ran: [(exe: String, args: [String])] = []
         TaskLauncher.openTerminal(TaskLauncher.command(hook: hook, id: UUID()), running: true,
@@ -295,19 +295,25 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
     }
 
-    @MainActor @Test(arguments: ["(-1743)", "Terminal is unavailable"])
-    func terminalDispatchFailureRevokesRequest(output: String) async throws {
+    @MainActor @Test(arguments: [
+        (Int32(1), "Not authorized to send Apple events. (-1743)", "Allow Bellhop to control Terminal in Automation settings."),
+        (Int32(1), "Terminal is unavailable (-17430); diagnostic code -1743", "Could not open Terminal. Check that Terminal is available and try again."),
+        (SIGTERM, "", "Terminal didn’t start the launcher in time. Try again."),
+        (SIGKILL, "", "Terminal didn’t start the launcher in time. Try again."),
+        (Int32(1), "execution error: AppleEvent timed out. (-1712)", "Terminal didn’t start the launcher in time. Try again."),
+    ])
+    func terminalDispatchFailureRevokesRequest(status: Int32, output: String, expected: String) async throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
         let launch = dir.appendingPathComponent("launch")
         let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "hello")
         let message: String? = await withCheckedContinuation { done in
             start(spec, in: launch) { id, deliveryFinished in
-                deliveryFinished(1, output)
+                deliveryFinished(status, output)
                 #expect(throws: TaskLaunch.Failure.unavailable) { try TaskLaunch.consume(id, in: launch) }
             } completion: { done.resume(returning: $0) }
         }
-        #expect(message?.contains(output == "(-1743)" ? "Automation settings" : "Could not open Terminal") == true)
+        #expect(message == expected)
         #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
     }
 
