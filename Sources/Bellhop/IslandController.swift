@@ -2297,6 +2297,7 @@ final class IslandController: NSObject {
         guard !externalActionsBlocked(), let liveNotice = isNoticeStillCurrent() else { return }
         let receipt = SignalReceipt(liveNotice)
         if targetWorktree != nil {
+            cancelInFlightJump()
             ui.expandedExternalDetails.insert(receipt)
             ui.unavailableSignalDestination = receipt.open(to: SignalDestination(liveNotice))
             if ui.mode == .expanded { frameChanged(from: frameSize.height) }

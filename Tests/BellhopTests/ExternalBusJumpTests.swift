@@ -1830,7 +1830,8 @@ private final class ExternalControllerRig {
         #expect(!rig.hasExpandedDetail("n1"))
     }
 
-    @Test func clickingImmediateUnavailableFallbackCancelsPriorInFlightExternalJump() {
+    @Test(arguments: ["https://github.com/acme/widgets/pull/202", "", "https://ghe.example/acme/widgets/pull/202"])
+    func clickingImmediateUnavailableFallbackCancelsPriorInFlightExternalJump(secondURL: String) {
         for firstLookupWouldHaveMatched in [true, false] {
             let rig = ExternalControllerRig()
             rig.addCodexSession(codexThreadExact, cwd: "/tmp/worktrees/feature-a")
@@ -1850,18 +1851,25 @@ private final class ExternalControllerRig {
             let noticeB = makeExternalNotice(
                 id: "notice-b",
                 worktree: "/tmp/worktrees/no-live-session",
-                url: "https://github.com/acme/widgets/pull/202"
+                url: secondURL
             )
             _ = rig.putSnapshot([noticeA, noticeB])
+            rig.controller.perform(rig.renderedTarget(.toggleDetail(source: "doorman", id: noticeB.id)))
 
             // Click Notice A -> suspends inside async proof lookup.
             rig.controller.perform(.externalNotice(.open(source: "doorman", id: "notice-a")))
             #expect(rig.controller.hasRunningJump)
             #expect(pausedProof != nil)
 
-            // Click Notice B -> immediate URL fallback opens Notice B's PR and cancels Notice A.
-            rig.controller.perform(.externalNotice(.open(source: "doorman", id: "notice-b")))
-            #expect(rig.openedPRs.map(\.absoluteString) == ["https://github.com/acme/widgets/pull/202"])
+            let openB = rig.renderedTarget(.open(source: "doorman", id: noticeB.id))
+            #expect(rig.controller.keyRows().contains(openB))
+            rig.controller.perform(openB)
+            let expectedURLs = [noticeB.parsedURL].compactMap { $0 }
+            #expect(rig.openedPRs == expectedURLs)
+            if expectedURLs.isEmpty {
+                #expect(rig.controller.ui.unavailableSignalDestination == openB)
+                #expect(rig.hasExpandedDetail(noticeB.id))
+            }
 
             let match: CodexTerminals.JumpMatch = if firstLookupWouldHaveMatched {
                 .found(
@@ -1881,11 +1889,15 @@ private final class ExternalControllerRig {
 
             #expect(!rig.controller.hasRunningJump)
             #expect(rig.recorder.untouched, "cancelled Notice A must never activate its terminal")
-            #expect(rig.openedPRs.map(\.absoluteString) == ["https://github.com/acme/widgets/pull/202"],
-                    "cancelled Notice A must never open a second browser tab")
+            #expect(rig.openedPRs == expectedURLs, "cancelled Notice A must never open its fallback URL")
+            if expectedURLs.isEmpty {
+                #expect(rig.controller.ui.mode == .expanded)
+                #expect(rig.controller.ui.unavailableSignalDestination == openB)
+            }
         }
+    }
 
-        // Multi-session highlight fallback (`>= 2` sessions, empty URL) also cancels a prior paused jump.
+    @Test func highlightingMultipleMatchesCancelsPriorInFlightExternalJump() {
         do {
             let rig = ExternalControllerRig()
             rig.addCodexSession(codexThreadExact, cwd: "/tmp/worktrees/feature-a")
