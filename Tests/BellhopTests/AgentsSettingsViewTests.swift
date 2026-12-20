@@ -1,9 +1,9 @@
 import AppKit
-import BellhopSupport
 import Foundation
 import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // The Agents pages as drawn: the demo states render at the island body's size, colour sits only
 // in dots, the groups, tabs and rows are where the grid puts them, and only the rows that should
@@ -172,15 +172,17 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     @Test func theSegmentedControlIsAt8To36AndTheShownAgentIsTheSelectedSegment() throws {
         let px = try shot(.claude)
         let mid = pageTop + 14
-        #expect(px.isColour(ear + 240, mid, Theme.fillControlHex), "Claude Code is selected: fillControl")
-        #expect(px.isColour(ear + 500, mid, Theme.fillRaisedHex), "Codex is not: the track")
-        #expect(px.isColour(ear + 240, pageTop - 1, "000000") && px.isColour(ear + 240, pageTop + 1, Theme.fillRaisedHex),
+        #expect(px.isColour(ear + 30, mid, Theme.fillControlHex), "Claude Code is selected: fillControl")
+        #expect(px.isColour(ear + 210, mid, Theme.fillRaisedHex), "Codex is not: the track")
+        #expect(px.isColour(ear + 380, mid, Theme.fillRaisedHex), "nor is the dimmed Antigravity CLI")
+        #expect(px.isColour(ear + 30, pageTop - 1, "000000") && px.isColour(ear + 30, pageTop + 1, Theme.fillRaisedHex),
                 "the track begins at y 8")
-        #expect(px.isColour(ear + 240, pageTop + 27, Theme.fillRaisedHex) && px.isColour(ear + 240, pageTop + 29, "000000"),
+        #expect(px.isColour(ear + 30, pageTop + 27, Theme.fillRaisedHex) && px.isColour(ear + 30, pageTop + 29, "000000"),
                 "and is 28 tall")
 
         let codex = try shot(.codex)
-        #expect(codex.isColour(ear + 240, mid, Theme.fillRaisedHex) && codex.isColour(ear + 500, mid, Theme.fillControlHex))
+        #expect(codex.isColour(ear + 30, mid, Theme.fillRaisedHex) && codex.isColour(ear + 210, mid, Theme.fillControlHex))
+        #expect(codex.isColour(ear + 380, mid, Theme.fillRaisedHex), "the dimmed segment is never selected")
     }
 
     @Test func switchingTheTabMovesTheSelectionAndRefreshesNothingOnAnInertStore() throws {
@@ -189,7 +191,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(agents.perform(.tab(.codex)) == nil)
         let after = try render(agents)
         let mid = pageTop + 14
-        #expect(before.isColour(ear + 240, mid, Theme.fillControlHex) && after.isColour(ear + 500, mid, Theme.fillControlHex))
+        #expect(before.isColour(ear + 30, mid, Theme.fillControlHex) && after.isColour(ear + 210, mid, Theme.fillControlHex))
         let kept = try #require(agents.store.last[.codex])
         #expect(agents.store.load(.codex) == .loaded(kept), "the demo store is untouched")
     }
@@ -505,11 +507,13 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(folder == CGRect(x: 10, y: listTop, width: 540, height: 32), "\(folder)")
     }
 
-    @Test func theTwoSegmentsAreTwentyEightPointTargetsAtY8AboveTheList() async throws {
+    @Test func theLiveSegmentsAreTwentyEightPointTargetsAtY8AboveTheListAndShareTheTrackWithADimmedThird() async throws {
         let probe = try await live(.demo(.claude), until: { $0.frame(.tab(.claude)) != nil && $0.frame(.tab(.codex)) != nil })
         let claude = try #require(probe.frame(.tab(.claude))), codex = try #require(probe.frame(.tab(.codex)))
         #expect(claude.minY == pageTop && claude.height == 28 && codex.minY == pageTop && codex.height == 28)
-        #expect(claude.minX == 12 && codex.maxX == 548 && abs(claude.width - codex.width) < 1)
+        let third = (548 - 12) / 3.0
+        #expect(claude.minX == 12 && abs(claude.width - third) < 1 && abs(codex.width - third) < 1, "\(claude) \(codex)")
+        #expect(abs(codex.maxX - (12 + 2 * third)) < 1, "the third segment is the dimmed one: \(codex)")
         let region = try #require(probe.region)
         #expect(region.minY == listTop && region.maxY == bottom, "the list runs from y 44 to the island's foot: \(region)")
         #expect(!region.contains(CGPoint(x: claude.midX, y: claude.midY)), "a segment is not a row of the list")
@@ -775,5 +779,72 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(mcp.question?.text == "Turn off MCP server · linear for Codex?")
         #expect(mcp.question?.confirm == "Turn Off")
         #expect(mcp.question?.detail == "Open Codex sessions reload it.")
+    }
+}
+
+// MARK: - Tabs from the registry
+
+@MainActor @Suite struct AgentsSettingsViewTabTests {
+    init() { _ = TestEnv.support }
+
+    private static func future(_ harnessSettings: AgentDescriptor.Support?) -> AgentDescriptor {
+        var support = AgentDescriptor.claude.support
+        support[.harnessSettings] = harnessSettings
+        return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                               processModel: .ownProcess, approvalTiming: nil, support: support)
+    }
+
+    /// The targets registered in the segmented control's row.
+    private func segmentTargets(_ probe: LiveProbe) -> [TargetFrame] {
+        probe.targets.filter { $0.rect.minY == pageTop && $0.rect.height == SettingsMetrics.tabRowHeight }
+    }
+
+    @Test func theDimmedAntigravitySegmentRegistersNoTarget() async throws {
+        let probe = try await live(.demo(.claude), until: { $0.frame(.tab(.claude)) != nil && $0.frame(.tab(.codex)) != nil })
+        let targets = segmentTargets(probe)
+        #expect(targets.map(\.target) == [stub(.tab(.claude)), stub(.tab(.codex))], "\(targets.map(\.target))")
+        let codex = try #require(probe.frame(.tab(.codex)))
+        let gap = CGPoint(x: codex.maxX + 20, y: codex.midY)
+        #expect(!probe.targets.contains { $0.rect.contains(gap) }, "nothing answers a click on the third segment")
+    }
+
+    @Test func anAgentWithNoReaderAddsNoTargetWhetherOrNotItDeclaresSettings() async throws {
+        for extra in [Self.future(.native), Self.future(.unsupported("not yet")), Self.future(nil)] {
+            let agents = AgentsSettingsModel(roster: [.claude, .codex, .agy, extra])
+            let probe = try await live(agents, until: { $0.frame(.openFolder) != nil })
+            #expect(segmentTargets(probe).count == 2, "\(extra.support[.harnessSettings] as Any)")
+            #expect(probe.targets.count == 3, "two segments and the Folder row: \(probe.targets.map(\.target))")
+        }
+    }
+
+    @Test func theDimmedSegmentIsDrawnAtFortyPercentInGrey() throws {
+        let px = try render(AgentsSettingsModel())
+        let top = notch.height + SettingsMetrics.pageInset
+        let ear = Metrics.ear(.expanded)
+        let third = CGFloat(548 - 12) / 3
+        func text(_ index: Int) -> Int {
+            px.brightest(in: CGRect(x: ear + 12 + third * CGFloat(index) + 20, y: top + 4, width: third - 40, height: 20))
+        }
+        let (selected, live, dimmed) = (text(0), text(1), text(2))
+        #expect(selected > live && live > dimmed && dimmed > 0, "\(selected) \(live) \(dimmed)")
+        let colours = px.chroma(in: CGRect(x: ear + 12, y: top, width: third * 3, height: 28), over: 12)
+        #expect(colours.isEmpty, "the segments are greys only")
+    }
+
+    @Test func eachNoteIsDrawnAtTheEndOfTheHomeListInEveryPageState() throws {
+        let loaded = HarnessSnapshot(harness: .claude, version: "sha256:t", readings: [])
+        let states: [(String, [AgentHarness: HarnessSettingsStore.Load])] = [
+            ("loading", [:]),
+            ("failed", [.claude: .failed(.unparsable)]),
+            ("loaded", [.claude: .loaded(loaded)]),
+        ]
+        let area = CGRect(x: 0, y: listTop, width: bodyWidth, height: pageHeight - 44)
+        for (name, loads) in states {
+            let both = AgentsSettingsModel(roster: [.claude, .codex], store: HarnessSettingsStore(demo: loads))
+            let three = AgentsSettingsModel(roster: [.claude, .codex, .agy], store: HarnessSettingsStore(demo: loads))
+            let without = try render(both, scrollsToEnd: true).brightness(in: area)
+            let with = try render(three, scrollsToEnd: true).brightness(in: area)
+            #expect(with != without, "\(name): the note is drawn under the page")
+        }
     }
 }

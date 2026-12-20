@@ -248,6 +248,15 @@ struct AgentsRestartLine: Equatable, Identifiable {
     let spoken: String
 }
 
+/// One segment of the Agents page's control: an agent of the roster, and the harness that reads and
+/// writes its settings when this build has one.
+struct AgentsTab: Equatable, Identifiable {
+    let listing: AgentListing
+    let harness: AgentHarness?
+    var title: String { listing.descriptor.name }
+    var id: AgentID { listing.id }
+}
+
 // MARK: - Row text
 
 /// Turns a catalog row and its reading into text. Pure.
@@ -256,9 +265,19 @@ enum AgentRows {
     static let rowLimit = 28
     static let defaultsName = "Your defaults"
 
-    static func agentName(_ harness: AgentHarness) -> String { harness == .claude ? "Claude Code" : "Codex" }
+    static func agentName(_ harness: AgentHarness) -> String {
+        switch harness {
+        case .claude: AgentDescriptor.claude.name
+        case .codex: AgentDescriptor.codex.name
+        }
+    }
 
-    static func userFileName(_ harness: AgentHarness) -> String { harness == .claude ? "settings.json" : "config.toml" }
+    static func userFileName(_ harness: AgentHarness) -> String {
+        switch harness {
+        case .claude: "settings.json"
+        case .codex: "config.toml"
+        }
+    }
 
     static func groupTitle(_ group: HarnessGroup) -> String {
         switch group {
@@ -1074,19 +1093,24 @@ final class AgentsSettingsModel {
     /// The choice page that is open: the page `AgentsAction.pick` means.
     private(set) var openChoice: HarnessRowID?
 
+    /// The agents the page lists, in the registry's order.
+    let roster: [AgentDescriptor]
+
     private let liveFolders: () -> [String]
     private let home: String
     private let fileExists: (String) -> Bool
     private let revealFile: (URL) -> Void
     private let catalog: (String) -> HarnessSetting?
 
-    init(store: HarnessSettingsStore = HarnessSettingsStore(),
+    init(roster: [AgentDescriptor] = AgentDescriptor.all,
+         store: HarnessSettingsStore = HarnessSettingsStore(),
          folders: @escaping () -> [String] = { [] },
          home: String = NSHomeDirectory(),
          fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
          reveal: @escaping (URL) -> Void = { _ in },
          catalog: @escaping (String) -> HarnessSetting? = { HarnessCatalog.setting($0) },
          restart: SessionRestartModel = SessionRestartModel()) {
+        self.roster = roster
         self.store = store
         self.restart = restart
         liveFolders = folders
@@ -1158,8 +1182,15 @@ final class AgentsSettingsModel {
         snapshot.map { AgentRows.groups(tab, $0, writable: canWrite, saving: saving?.row) } ?? []
     }
 
-    var tabTitles: [(harness: AgentHarness, title: String)] {
-        AgentHarness.allCases.map { ($0, AgentRows.agentName($0)) }
+    /// One tab per agent of the roster. An agent with no harness to read is listed, dimmed, with its reason.
+    var tabs: [AgentsTab] {
+        AgentMenu.listings(.harnessSettings, in: roster, built: { AgentHarness(rawValue: $0.rawValue) != nil })
+            .map { AgentsTab(listing: $0, harness: AgentHarness(rawValue: $0.id.rawValue)) }
+    }
+
+    /// "<name>: <reason>" for each tab that cannot be used, for the foot of the home list.
+    var unavailableNotes: [String] {
+        tabs.compactMap { item in item.listing.unavailable.map { "\(item.title): \($0)" } }
     }
 
     var readingText: String { "Reading \(tab == .claude ? "Claude Code's" : "Codex's") settings…" }

@@ -1,3 +1,4 @@
+@testable import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -84,24 +85,44 @@ private func unreadable(in dir: URL) -> [URL] {
     }
 
     @Test func bucketsAndLabelsKeepTheirPersistedNamesAndWords() {
-        #expect(SoundAgent.buckets == ["claude", "codex", "other"])
-        #expect(SoundAgent.label("claude") == "Claude")
-        #expect(SoundAgent.label("codex") == "Codex")
-        #expect(SoundAgent.label("other") == "Other agents")
-        #expect(SoundAgent.label("agy") == "Other agents")
+        #expect(SoundAgent.buckets() == ["claude", "codex", "agy", "other"])
+        #expect(SoundAgent.buckets().map { SoundAgent.label($0) } == ["Claude", "Codex", "Antigravity", "Other agents"])
+        #expect(SoundAgent.other == "other")
     }
 
-    @Test(arguments: ["claude", "codex"])
+    @Test func theBucketsFollowTheRosterAndEndWithOther() {
+        #expect(SoundAgent.buckets([.codex]) == ["codex", "other"])
+        #expect(SoundAgent.buckets([]) == ["other"])
+    }
+
+    @Test func aLabelReadsTheRostersNameForARosterAgent() {
+        let future = AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                                     processModel: .ownProcess, approvalTiming: nil, support: [:])
+        let roster = AgentDescriptor.all + [future]
+        #expect(SoundAgent.label("future", in: roster) == "Future")
+        #expect(SoundAgent.label("claude", in: roster) == "Claude")
+        #expect(SoundAgent.label("future") == "Other agents", "the default roster is the shipped registry")
+        #expect(SoundAgent.label("claude", in: [.codex]) == "Other agents", "an agent off the roster is unknown")
+    }
+
+    @Test(arguments: ["other", "gemini", "", "Claude"])
+    func aLabelForAnUnknownBucketIsOtherAgentsWhateverTheRoster(_ bucket: String) {
+        #expect(SoundAgent.label(bucket, in: AgentDescriptor.all) == "Other agents")
+        #expect(SoundAgent.label(bucket, in: []) == "Other agents")
+    }
+
+    @Test(arguments: ["claude", "codex", "agy"])
     func aKnownAgentKeepsItsOwnBucket(_ agent: String) {
         #expect(SoundAgent.bucket(agent) == agent)
     }
 
-    @Test(arguments: ["agy", "gemini", "other", "", "Claude", "codex "])
+    @Test(arguments: ["gemini", "other", "", "Claude", "codex ", "AGY"])
     func anyOtherAgentSharesTheOtherBucket(_ agent: String) {
         #expect(SoundAgent.bucket(agent) == "other")
+        #expect(SoundAgent.label(agent) == "Other agents")
     }
 
-    @Test func allThreeBucketsDecodeAndEncodeUnderTheSameKeys() throws {
+    @Test func theThreeSavedBucketsDecodeAndEncodeUnderTheSameKeysWithoutAnAgyKey() throws {
         let text = """
         {"version":1,"enabled":true,"volume":0.35,"clips":[],"choices":{
         "claude":{"attention":{"kind":"none"}},
@@ -112,9 +133,23 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(decoded.choice(bucket: "claude", moment: .attention) == SoundChoice.none)
         #expect(decoded.choice(bucket: "codex", moment: .finished) == .builtin("system/Hero"))
         #expect(decoded.choice(bucket: "other", moment: .error) == SoundChoice.none)
+        #expect(decoded.choice(bucket: "agy", moment: .error) == SoundChoice.none, "Antigravity follows Other")
+        #expect(decoded.choice(bucket: "claude", moment: .error) == SoundDefaults.choice(bucket: "claude", moment: .error),
+                "Claude never reads Other")
         let again = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded))
         let choices = try #require((again as? [String: Any])?["choices"] as? [String: Any])
         #expect(Set(choices.keys) == ["claude", "codex", "other"])
+        #expect(try JSONDecoder().decode(SoundSettings.self, from: JSONEncoder().encode(decoded)) == decoded)
+    }
+
+    @Test func aKeyForAntigravityAppearsOnlyOnceASoundIsPickedInItsSection() throws {
+        var s = SoundSettings()
+        s.set(.builtin("system/Hero"), bucket: "other", moment: .finished)
+        #expect(try roundTrip(s).choices.keys.sorted() == ["other"])
+        s.set(.builtin("system/Hero"), bucket: "agy", moment: .error)
+        #expect(try roundTrip(s).choices.keys.sorted() == ["agy", "other"])
+        s.set(nil, bucket: "agy", moment: .error)
+        #expect(s.choices.keys.sorted() == ["other"])
     }
 
     @Test func setNilRemovesTheEntryAndEmptyBucket() {
@@ -166,10 +201,10 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(s.clipDeletion("A") == nil)
     }
 
-    @Test func nineDefaultsAreDistinctWithinAMoment() {
+    @Test func theThreeDefaultSetsAreDistinctWithinAMoment() {
         for moment in SoundMoment.allCases {
-            let picks = SoundAgent.buckets.map { SoundDefaults.choice(bucket: $0, moment: moment) }
-            #expect(Set(picks).count == SoundAgent.buckets.count)
+            let picks = ["claude", "codex", "other"].map { SoundDefaults.choice(bucket: $0, moment: moment) }
+            #expect(Set(picks).count == 3)
             for pick in picks {
                 guard case .builtin(let id) = pick else { Issue.record("default is not a built-in"); continue }
                 #expect(id.hasPrefix("system/"))
@@ -190,8 +225,75 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(SoundAgent.bucket("gemini") == "other")
         #expect(SoundAgent.bucket("") == "other")
         #expect(SoundAgent.bucket("Claude") == "other")
-        #expect(SoundAgent.buckets.map(SoundAgent.label) == ["Claude", "Codex", "Other agents"])
+        #expect(SoundAgent.bucket("agy") == "agy")
+        #expect(SoundAgent.buckets().map { SoundAgent.label($0) } == ["Claude", "Codex", "Antigravity", "Other agents"])
         #expect(SoundDefaults.choice(bucket: "gemini", moment: .error) == SoundDefaults.choice(bucket: "other", moment: .error))
+        #expect(SoundDefaults.own == ["claude", "codex"])
+    }
+
+    // MARK: Antigravity's section starts from Other agents
+
+    @Test func withNothingSavedEveryAgentSoundsAsItDidInTheSharedBucket() {
+        let s = SoundSettings()
+        let shared: [SoundMoment: String] = [.attention: "Submarine", .finished: "Bottle", .error: "Funk"]
+        for moment in SoundMoment.allCases {
+            #expect(s.choice(bucket: "agy", moment: moment) == .builtin("system/\(shared[moment]!)"))
+            #expect(s.choice(bucket: "agy", moment: moment) == s.choice(bucket: "other", moment: moment))
+            #expect(s.defaultChoice(bucket: "agy", moment: moment) == SoundDefaults.choice(bucket: "agy", moment: moment))
+        }
+    }
+
+    @Test func anOtherChoiceIsWhatAnAntigravitySlotWithoutOneOfItsOwnPlays() {
+        var s = SoundSettings()
+        s.set(.clip("C"), bucket: "other", moment: .finished)
+        #expect(s.choice(bucket: "agy", moment: .finished) == .clip("C"))
+        #expect(s.defaultChoice(bucket: "agy", moment: .finished) == .clip("C"), "the picker's Default is the inherited sound")
+        #expect(s.choice(bucket: "agy", moment: .attention) == .builtin("system/Submarine"), "other moments are untouched")
+        #expect(s.choices["agy"] == nil, "inheriting writes nothing")
+    }
+
+    @Test func anAntigravityChoiceOfItsOwnWinsAndDoesNotMoveOther() {
+        var s = SoundSettings()
+        s.set(.clip("C"), bucket: "other", moment: .finished)
+        s.set(SoundChoice.none, bucket: "agy", moment: .finished)
+        #expect(s.choice(bucket: "agy", moment: .finished) == SoundChoice.none)
+        #expect(s.choice(bucket: "other", moment: .finished) == .clip("C"))
+        s.set(nil, bucket: "agy", moment: .finished)
+        #expect(s.choice(bucket: "agy", moment: .finished) == .clip("C"), "reset goes back to inheriting")
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func claudeAndCodexNeverReadOthersChoices(_ bucket: String) {
+        var s = SoundSettings()
+        for moment in SoundMoment.allCases { s.set(.clip("C"), bucket: "other", moment: moment) }
+        for moment in SoundMoment.allCases {
+            #expect(s.choice(bucket: bucket, moment: moment) == SoundDefaults.choice(bucket: bucket, moment: moment))
+            #expect(s.defaultChoice(bucket: bucket, moment: moment) == SoundDefaults.choice(bucket: bucket, moment: moment))
+        }
+    }
+
+    @Test func aClipOtherAgentsUsesAndAntigravityInheritsIsListedAndResetUnderOther() throws {
+        var s = SoundSettings()
+        s.clips = [sampleClip("A")]
+        s.set(.clip("A"), bucket: "other", moment: .error)
+        let deletion = try #require(s.clipDeletion("A"))
+        #expect(deletion.assignments == [SoundSlot(bucket: "other", moment: .error)])
+        #expect(s.choice(bucket: "agy", moment: .error) == .clip("A"))
+        s.removeClip("A")
+        #expect(s.choice(bucket: "agy", moment: .error) == .builtin("system/Funk"), "Antigravity follows the reset")
+    }
+
+    @Test func aClipSavedForAntigravityIsListedBetweenCodexAndOther() throws {
+        var s = SoundSettings()
+        s.clips = [sampleClip("A")]
+        s.set(.clip("A"), bucket: "other", moment: .attention)
+        s.set(.clip("A"), bucket: "agy", moment: .finished)
+        s.set(.clip("A"), bucket: "codex", moment: .error)
+        let deletion = try #require(s.clipDeletion("A"))
+        #expect(deletion.assignments == [
+            SoundSlot(bucket: "codex", moment: .error), SoundSlot(bucket: "agy", moment: .finished),
+            SoundSlot(bucket: "other", moment: .attention),
+        ])
     }
 
     @Test func momentConstants() {
@@ -520,7 +622,7 @@ private func unreadable(in dir: URL) -> [URL] {
         .searchResult(0),
     ]
     static let controls: [SettingsAction] = [
-        .open, .back, .toggleEnabled, .editSlot(slot), .playSlot(slot), .resetSlot(slot),
+        .open, .back, .toggleEnabled, .resetSlot(slot),
         .tab(.builtin), .tab(.library("music")), .librarySongs,
         .submitSearch, .openStore("u"), .playDraft, .saveDraft,
     ]

@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -34,7 +35,7 @@ import Testing
         send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)
         send(store, agent: "future", "UserPromptSubmit", session: "a1", ts: 2, pid: 4242)
         #expect(store.liveHookAgents.isEmpty)
-        for agent in HookAgent.allCases { #expect(store.hookReceiptRevision(for: agent) == 0, "\(agent)") }
+        for agent in AgentID.shipped { #expect(store.hookReceiptRevision(for: agent) == 0, "\(agent)") }
         #expect(store.sessions["a1"] != nil)
     }
 
@@ -45,6 +46,16 @@ import Testing
         #expect(store.liveHookAgents == [.claude])
         #expect(store.hookReceiptRevision(for: .claude) == 1)
         #expect(store.hookReceiptRevision(for: .codex) == 0)
+    }
+
+    @Test func aReceiptFromAntigravityCountsAndOneFromAnUnknownAgentDoesNot() {
+        let store = makeStore()
+        send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)
+        #expect(store.liveHookAgents.isEmpty, "an agent the registry does not list has no hooks to confirm")
+        #expect(store.hookReceiptRevision(for: AgentID(rawValue: "future")) == 0)
+        send(store, agent: "agy", "SessionStart", session: "g1", ts: 2, pid: 4343)
+        #expect(store.liveHookAgents == [.agy])
+        #expect(store.hookReceiptRevision(for: .agy) == 1)
     }
 
     @Test func theRowKeepsTheAgentNameAndTheLabelTheCodeGivesIt() throws {

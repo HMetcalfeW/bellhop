@@ -1149,7 +1149,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
 enum PhoneSettingsDemoState: String, CaseIterable {
     case setup, manual, configured, externalOn = "external-on", subscription, mixed, paused, disconnect, scan, compare, expired
-    case equalCounts = "equal-counts"
+    case equalCounts = "equal-counts", configuredEnd = "configured-end"
     case testError = "test-error"
     case rootPaused = "root-phone-paused"
 
@@ -1164,8 +1164,9 @@ enum PhoneSettingsDemoState: String, CaseIterable {
         }
     }
 
+    /// `fromEnd` overrides where the list is drawn from, to compare a state with its top-of-list render.
     @MainActor
-    func makeModel() -> SettingsModel {
+    func makeModel(fromEnd: Bool? = nil) -> SettingsModel {
         let phone = PhoneSettingsModel(previewSetup: setupFixture,
                                        externalAlertsEnabled: self == .externalOn,
                                        copy: { _ in false })
@@ -1174,8 +1175,12 @@ enum PhoneSettingsDemoState: String, CaseIterable {
                                                  makeTransport: { _, _ in FixtureTransport() })
         phone.confirmingDisconnect = self == .disconnect
         if self == .testError { phone.testResult = .failed }
-        return SettingsModel.demo(route: route, phone: phone)
+        return SettingsModel.demo(route: route, phone: phone, listAtEnd: fromEnd ?? drawsFromEnd)
     }
+
+    /// The states the live page scrolls to the end for: the rest of the list, the open disconnect question
+    /// and a test alert's result.
+    var drawsFromEnd: Bool { [.configuredEnd, .disconnect, .testError].contains(self) }
 
     private var route: SettingsRoute {
         switch self {
