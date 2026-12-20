@@ -275,6 +275,7 @@ final class IslandController: NSObject {
     var smartText: SmartTextService?
     /// Receives every `.settings` target. Nil until the window is built or `wireSettings()` runs; settings controls do nothing before.
     var settingsAction: ((SettingsAction) -> Void)?
+    private var settingsNavigationOpener: IslandTarget?
     /// The settings state the island's settings view reads. Nil until the first gear press (or `wireSettings()`).
     private(set) var settingsModel: SettingsModel?
     /// What the Agents page reads Claude Code's and Codex's settings through. Inert until `App` installs the
@@ -406,6 +407,8 @@ final class IslandController: NSObject {
     private let motionLog = Logger(subsystem: "dev.bellhop.app", category: "motion")
 
     private var lastPointer: CGPoint?
+    private var lastPointerOnScreen: CGPoint?
+    private var restoredKeyboardSelection: IslandBack?
     /// The target under the pointer at the last sample, and when rows last moved under a pointer
     /// that stood still. A click on a session's row soon after is aimed at the row that was there.
     private var targetUnderPointer: IslandTarget?
@@ -1038,6 +1041,8 @@ final class IslandController: NSObject {
         if t.isSignalTarget, externalActionsBlocked() { return }
         if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
         if t.isJumpRecoveryAction, ui.mode != .expanded || !recoveryKeys.contains(t) { return }
+        ui.navigationFocus?.cancel()
+        rememberFinderResult(t)
         switch t {
         case .open:
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
@@ -1089,12 +1094,20 @@ final class IslandController: NSObject {
                 if !ui.historyOpen { ui.historyExpanded = false }
             }
         case .find:
-            setFinderOpen(!ui.finderOpen)
+            if ui.finderOpen { navigateBack(from: .finder) }
+            else { setFinderOpen(true) }
         case .findQuestions:
-            setFinderOpen(true, query: "is:question ")
+            setFinderOpen(true, query: "is:question ", opener: .findQuestions)
+        case .openUsage:
+            openUsage()
+        case .navigationBack(let destination):
+            navigateBack(from: destination)
         case .dismiss(let id):
             dismissSession(id)
         case .settings(let action):
+            let previous = settingsNavigationOpener
+            settingsNavigationOpener = t
+            defer { settingsNavigationOpener = previous }
             settingsAction?(action)
         case .newTask(let action):
             performNewTask(action)
@@ -1172,12 +1185,21 @@ final class IslandController: NSObject {
             pointerReaimed = moved  // arriving or leaving
         }
         lastPointer = p
+        let staleSelection = clearStaleRestoredHighlight()
+        if let lastPointerOnScreen, lastPointerOnScreen != screen {
+            ui.navigationFocus?.cancel()
+            restoredKeyboardSelection = nil
+            rememberFinderResult(target)
+        }
+        lastPointerOnScreen = screen
         if moved {
             ui.keyHighlighted = false
             settingsModel?.clearKeyFocus()
         }
         if inside { leaveHeld = false }
-        if !ui.keyHighlighted, ui.hovered != target { ui.hovered = target }
+        let waitingForSelection = staleSelection && restoredKeyboardSelection != nil
+        let highlight = waitingForSelection || finderRequiresSelection(for: target) ? nil : target
+        if !ui.keyHighlighted, ui.hovered != highlight { ui.hovered = highlight }
         // A different row under a pointer that did not move: the rows moved, not the pointer. The
         // × appearing on the hovered row is the same row.
         // Not when a scroll moved them: the highlight follows the scroll and the owner is watching it.
@@ -1412,9 +1434,11 @@ final class IslandController: NSObject {
         ui.nativeRegions = []
         ui.expandedExternalDetails.removeAll()
         ui.signalsExpanded = false
-        ui.settingsOpen = false
-        ui.newTaskOpen = false
-        ui.finderOpen = false
+        ui.navigation = IslandNavigation()
+        ui.navigationFocus = nil
+        restoredKeyboardSelection = nil
+        ui.finderLastResult = nil
+        ui.finderNeedsSelection = false
         ui.sessionDetails = [:]
         ui.agentTree = AgentTreeDisclosure()
         ui.agentTreeParents = [:]
@@ -2403,13 +2427,13 @@ final class IslandController: NSObject {
         let height = frameSize.height
         settingsRouteChangedAt = now  // a click may be aimed at the old page
         if on {
-            setFinderOpen(false)
             if ui.newTaskOpen { setNewTaskOpen(false) }
             promoteToClickOpened()
             readGeneral()
         }
         withAnimation(Motion.open) {
-            ui.settingsOpen = on
+            if on { _ = beginDestination(.settings, opener: settingsNavigationOpener) }
+            else { endDestination(.settings) }
             syncJumpHints()
         }
         panel?.makeFirstResponder(nil)
@@ -2820,10 +2844,9 @@ final class IslandController: NSObject {
         }
     }
 
-    private func setNewTaskOpen(_ open: Bool) {
+    private func setNewTaskOpen(_ open: Bool, opener: IslandTarget? = .newTask(.open)) {
         recoveryLayoutChangedAt = now
         if open {
-            setFinderOpen(false)
             if ui.settingsOpen {
                 settingsModel?.islandClosed()
                 setSettingsOpen(false)
@@ -2833,7 +2856,8 @@ final class IslandController: NSObject {
         }
         panel?.makeFirstResponder(nil)
         withAnimation(Motion.open) {
-            ui.newTaskOpen = open
+            if open { _ = beginDestination(.newTask, opener: opener) }
+            else { endDestination(.newTask) }
             syncJumpHints()
         }
         if !open {
@@ -2859,7 +2883,7 @@ final class IslandController: NSObject {
         let previousList = newTaskModel.openList
         defer { syncNewTaskList(from: previousList) }
         switch action {
-        case .back: setNewTaskOpen(false)
+        case .back: navigateBack(from: .newTask)
         case .selectHarness(let harness): newTaskModel.select(harness)
         case .recentFolder(let index): newTaskModel.selectRecent(index)
         case .folderList: newTaskModel.toggleList(.folder)
@@ -2942,7 +2966,7 @@ final class IslandController: NSObject {
     func panelResignedKey() {
         panelHasKey = false
         syncJumpHints()
-        if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false) }
+        if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false, restoreFocus: false) }
         preserveFinderOnResign = false
         if ui.newTaskOpen && newTaskModel.textFocused {
             panel?.makeFirstResponder(nil)
@@ -3032,8 +3056,9 @@ final class IslandController: NSObject {
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
     }
 
-    private func setFinderOpen(_ open: Bool, query: String = "", replaceQuery: Bool = false) {
-        guard ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen,
+    private func setFinderOpen(_ open: Bool, query: String = "", replaceQuery: Bool = false,
+                               opener: IslandTarget? = .find, restoreFocus: Bool = true) {
+        guard ui.mode == .expanded, ui.destination == .glance || ui.finderOpen,
               ui.finderOpen != open || (open && replaceQuery) else { return }
         recoveryLayoutChangedAt = now
         preserveFinderOnResign = false
@@ -3045,6 +3070,8 @@ final class IslandController: NSObject {
         }
         ui.keyHighlighted = false
         ui.hovered = nil
+        ui.finderNeedsSelection = false
+        ui.finderLastResult = nil
         if ui.finderQuery == query {
             ui.finderInitialSelection = ui.resolveFinderSelection?(query)
         } else {
@@ -3052,12 +3079,156 @@ final class IslandController: NSObject {
         }
         ui.scrollRequest = nil
         withAnimation(Motion.open) {
-            ui.finderOpen = open
+            if open { _ = beginDestination(.finder, opener: opener) }
+            else { endDestination(.finder, restoreFocus: restoreFocus) }
             syncJumpHints()
         }
         syncFrame(for: ui.mode)
         syncArming()
         if !open { holdsChanged() }
+    }
+
+    private func currentFinderSelection() -> IslandBack? {
+        guard !ui.finderNeedsSelection else { return nil }
+        if let selected = ui.finderLastResult { return selected }
+        let results = keyRows().filter(\.inList)
+        let highlighted = ui.hovered.flatMap { results.contains($0) ? $0 : nil }
+        guard let selected = highlighted ?? defaultFinderTarget(in: results) else { return nil }
+        return IslandBack(opener: selected, sessionContext: selected.sessionID.flatMap(store.sessionContext(for:)))
+    }
+
+    private func rememberFinderResult(_ target: IslandTarget?) {
+        guard ui.finderOpen, let target else { return }
+        switch target {
+        case .jump, .resume:
+            ui.finderNeedsSelection = false
+            ui.finderLastResult = IslandBack(opener: target, sessionContext: target.sessionID.flatMap(store.sessionContext(for:)))
+        default:
+            break
+        }
+    }
+
+    private func finderRequiresSelection(for target: IslandTarget?) -> Bool {
+        ui.finderOpen && ui.finderNeedsSelection && target?.inList == true
+    }
+
+    @discardableResult
+    func beginDestination(_ destination: IslandDestination, opener: IslandTarget?) -> Bool {
+        let finderOpen = ui.finderOpen
+        let finderSelection = finderOpen ? currentFinderSelection() : nil
+        let context = opener?.sessionID.flatMap(store.sessionContext(for:))
+        guard ui.navigation.push(destination, from: opener, mode: ui.mode, sessionContext: context) else { return false }
+        if finderOpen { ui.finderLastResult = finderSelection }
+        clearDestinationFocus()
+        return true
+    }
+
+    func endDestination(_ destination: IslandDestination, restoreFocus: Bool = true) {
+        guard ui.mode == .expanded, let back = ui.navigation.back(from: destination) else { return }
+        clearDestinationFocus()
+        guard restoreFocus else { return }
+        let focus = back.focus(available: keyRows() + navigationHeaderTargets, currentSessionContext: store.sessionContext(for:))
+        if ui.finderOpen {
+            restoreFinderSelection(opener: focus, back: back)
+        } else if case .target(let target) = focus {
+            restoreKeyboardSelection(target, from: back)
+        }
+        ui.navigationFocus = IslandFocusRequest(focus: focus, sessionContext: back.sessionContext) { [weak store] id in
+            store?.sessionContext(for: id)
+        }
+    }
+
+    private func restoreFinderSelection(opener: IslandFocus, back: IslandBack) {
+        let selected = ui.finderLastResult
+        ui.finderLastResult = nil
+        if case .target(let target) = opener, target.inList {
+            restoreKeyboardSelection(target, from: back)
+        } else if let selected {
+            let results = keyRows().filter(\.inList)
+            switch selected.focus(available: results, currentSessionContext: store.sessionContext(for:)) {
+            case .target(let target): restoreKeyboardSelection(target, from: selected)
+            case .heading:
+                // Begin at the current screen position so a remount under this pointer cannot select a row.
+                lastPointerOnScreen = pointerLocation()
+                ui.finderNeedsSelection = true
+            }
+        }
+    }
+
+    private func restoreKeyboardSelection(_ target: IslandTarget, from selection: IslandBack) {
+        selectWithKeyboard(target)
+        if selection.sessionContext != nil {
+            restoredKeyboardSelection = selection
+            lastPointerOnScreen = pointerLocation()
+        }
+    }
+
+    /// Keep a reused ID from inheriting the restored highlight until the user selects again.
+    @discardableResult
+    private func clearStaleRestoredHighlight() -> Bool {
+        guard let selection = restoredKeyboardSelection, let id = selection.opener?.sessionID,
+              store.sessionContext(for: id) != selection.sessionContext else { return false }
+        ui.keyHighlighted = false
+        if ui.hovered != nil { ui.hovered = nil }
+        if ui.scrollRequest != nil { ui.scrollRequest = nil }
+        if ui.finderOpen, !ui.finderNeedsSelection { ui.finderNeedsSelection = true }
+        return true
+    }
+
+    private func clearDestinationFocus() {
+        ui.navigationFocus = nil
+        restoredKeyboardSelection = nil
+        ui.keyHighlighted = false
+        ui.hovered = nil
+        ui.scrollRequest = nil
+        voiceOverOnCard = false
+        syncApprovalFocus()
+    }
+
+    private var navigationHeaderTargets: [IslandTarget] {
+        guard listViewShowing || ui.finderOpen else { return [] }
+        var targets: [IslandTarget] = [.find, .settings(.open)]
+        if ui.newTaskModel != nil { targets.append(.newTask(.open)) }
+        if usageDestinationAvailable {
+            targets.append(.openUsage)
+        }
+        return targets
+    }
+
+    private var usageDestinationAvailable: Bool {
+        listViewShowing && ui.usagePage != nil
+            && Metrics.glanceLayout(ui, now: wallClock(), signals: pinnedSignals).usageHeight > 0
+    }
+
+    private func openUsage() {
+        guard usageDestinationAvailable, ui.targets.contains(where: { $0.target == .openUsage }) else { return }
+        let height = frameSize.height
+        promoteToClickOpened()
+        withAnimation(Motion.open) {
+            beginDestination(.usage, opener: .openUsage)
+            syncJumpHints()
+        }
+        syncArming()
+        frameChanged(from: height)
+    }
+
+    private func navigateBack(from destination: IslandDestination) {
+        guard ui.mode == .expanded, ui.destination == destination else { return }
+        switch destination {
+        case .glance: break
+        case .finder: setFinderOpen(false)
+        case .newTask: setNewTaskOpen(false)
+        case .settings:
+            if let model = settingsModel { settingsBack(model) }
+        case .usage:
+            let height = frameSize.height
+            withAnimation(Motion.open) {
+                endDestination(.usage)
+                syncJumpHints()
+            }
+            syncArming()
+            frameChanged(from: height)
+        }
     }
 
     /// The same groups and disclosure as the list, including rows outside its viewport.
@@ -3066,6 +3237,7 @@ final class IslandController: NSObject {
         if ui.finderOpen {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
+        if ui.destination == .usage { return [.navigationBack(.usage)] + recoveryKeys }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.notices.targets  // above the list, so first
         let approval = ApprovalListPresentation(ui, sessions: sessions)
@@ -3127,6 +3299,7 @@ final class IslandController: NSObject {
 
     func handle(_ action: KeyAction) {
         guard ui.mode == .expanded else { return }
+        if action != .none { ui.navigationFocus?.cancel() }
         if ui.settingsOpen {
             handleSettingsKey(action)
             return
@@ -3135,9 +3308,17 @@ final class IslandController: NSObject {
             handleNewTaskKey(action)
             return
         }
+        if ui.destination == .usage {
+            handleUsageKey(action)
+            return
+        }
+        clearStaleRestoredHighlight()
         if !ui.agentTree.openSessions.isEmpty { ui.reconcileAgentTree(in: store.ordered) }
         let rows = keyRows(includeSessionDetails: true)
-        let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
+        let hovered: IslandTarget? = ui.hovered.flatMap {
+            guard !finderRequiresSelection(for: $0) else { return nil }
+            return rows.contains($0) || (ui.keyHighlighted && navigationHeaderTargets.contains($0)) ? $0 : nil
+        }
         let current = hovered ?? defaultFinderTarget(in: rows)
         switch action {
         case .none:
@@ -3154,7 +3335,7 @@ final class IslandController: NSObject {
             }
         case .close:
             if ui.finderOpen {
-                setFinderOpen(false)
+                navigateBack(from: .finder)
             } else if let id = current?.sessionDetailsID, ui.sessionDetails[id] != nil {
                 toggleSessionDetails(id)
             } else if let id = current?.agentTreeSessionID, ui.agentTree.openSessions[id] != nil {
@@ -3197,8 +3378,20 @@ final class IslandController: NSObject {
         }
     }
 
+    private func handleUsageKey(_ action: KeyAction) {
+        let rows = keyRows()
+        switch action {
+        case .close: navigateBack(from: .usage)
+        case .move(let delta), .tab(let delta):
+            if let next = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) { selectWithKeyboard(next) }
+        case .activate, .space:
+            if ui.keyHighlighted, let target = ui.hovered, rows.contains(target) { perform(target) }
+        default: break
+        }
+    }
+
     private func displayedAgentSession(_ id: String) -> AgentSession? {
-        guard ui.mode == .expanded, !ui.finderOpen, !ui.settingsOpen, !ui.newTaskOpen else { return nil }
+        guard listViewShowing else { return nil }
         return store.sessions[id]
     }
 
@@ -3298,7 +3491,7 @@ final class IslandController: NSObject {
     }
 
     private func defaultFinderTarget(in rows: [IslandTarget]) -> IslandTarget? {
-        guard ui.finderOpen else { return nil }
+        guard ui.finderOpen, !ui.finderNeedsSelection else { return nil }
         if SessionMatch.liveFilterActive(ui.finderQuery) {
             if case .jump? = ui.hovered { return nil }
             if let initial = ui.finderInitialSelection { return rows.contains(initial) ? initial : nil }
@@ -3307,6 +3500,8 @@ final class IslandController: NSObject {
     }
 
     private func selectWithKeyboard(_ target: IslandTarget) {
+        restoredKeyboardSelection = nil
+        rememberFinderResult(target)
         ui.keyHighlighted = true
         ui.hovered = target
         if target.inList || target.fallbackScrollRegion == .externalSignals {
@@ -3328,7 +3523,7 @@ final class IslandController: NSObject {
         switch action {
         case .close:
             let previousList = newTaskModel.openList
-            guard newTaskModel.dismissTransient() else { return setNewTaskOpen(false) }
+            guard newTaskModel.dismissTransient() else { return navigateBack(from: .newTask) }
             syncNewTaskList(from: previousList)
             ui.keyHighlighted = false
             if !newTaskModel.textFocused { panel?.makeFirstResponder(nil) }
@@ -3375,7 +3570,7 @@ final class IslandController: NSObject {
                 panel?.makeFirstResponder(nil)
                 model.setTextFocused(false)
             } else {
-                settingsBack(model)
+                navigateBack(from: .settings)
             }
         case .left:
             if clip { adjustFocusedClipControl(model, .decrease) } else { settingsBack(model) }
@@ -3533,7 +3728,7 @@ final class IslandController: NSObject {
     }
 
     private var listViewShowing: Bool {
-        ui.mode == .expanded && !ui.settingsOpen && !ui.newTaskOpen && !ui.finderOpen
+        ui.mode == .expanded && ui.destination == .glance
     }
 
     private func syncJumpHints() {
@@ -3795,7 +3990,10 @@ final class IslandController: NSObject {
             add("Copy Worktree Path", #selector(menuCopyWorktreePath(_:)))
         }
         if newTaskSeed(for: session) != nil {
-            add("New Task Here…", #selector(menuNewTaskHere(_:)))
+            let item = NSMenuItem(title: "New Task Here…", action: #selector(menuNewTaskHere(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = target
+            menu.addItem(item)
         }
         let marked = session.markedForFollowUp
         let title = marked ? "Clear Follow-up" : "Mark for Follow-up"
@@ -3842,14 +4040,15 @@ final class IslandController: NSObject {
     }
 
     @objc private func menuNewTaskHere(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String, let session = store.sessions[id],
+        guard let target = item.representedObject as? SessionMenuTarget,
+              store.sessionContext(for: target.id) == target.context, let session = store.sessions[target.id],
               let seed = newTaskSeed(for: session) else { return }
         newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
         guard newTaskModel.folder == seed.folder, newTaskModel.harness == seed.harness else { return }
         if ui.mode == .peek { set(.expanded, opener: .click) }
         // A context menu can end outside the composer. Wait for the pointer to return.
         leaveHeld = true
-        setNewTaskOpen(true)
+        setNewTaskOpen(true, opener: .jump(target.id))
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {
