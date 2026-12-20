@@ -279,7 +279,14 @@ enum SoundDefaults {
 
 @Observable
 final class SoundSettingsStore {
-    private(set) var settings: SoundSettings
+    private(set) var settings: SoundSettings {
+        didSet {
+            if settings != oldValue { lastSilentSound = nil }
+        }
+    }
+
+    /// A transient result for the current setup, kept outside the saved settings.
+    var lastSilentSound: SilentSound?
 
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let removeSavedCopy: ((URL) throws -> Void)?

@@ -156,14 +156,15 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     }
 
     @Test func checkingFromTheSoundRowShowsItsLevelWithoutHidingTheNotificationReason() async throws {
-        let model = SettingsModel.demo(route: .main, lastSilentSound: SilentSound(moment: .finished, reason: .disabled),
+        let model = SettingsModel.demo(route: .main,
                                        soundCheckResult: SoundCheckResult(volume: 0.21, outcome: .submitted(usingFallback: false)))
+        model.store.lastSilentSound = SilentSound(moment: .finished, reason: .disabled)
         let lastAlert = "Last silent alert · Finished · Play sounds is off"
         #expect(model.status.text == lastAlert)
         let check = model.spaceAction(of: .editSlot(slot))
         #expect(check == .playSlot(slot))
         model.perform(check)
-        #expect(model.status.text == "\(lastAlert)\nFinished check · 21% · Sent to audio output")
+        #expect(model.status.text == "\(lastAlert)\nFinished check · Effective volume 21% · Sent to audio output")
         model.islandClosed()
         #expect(model.status.text == lastAlert)
 

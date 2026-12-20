@@ -14,7 +14,6 @@ import SwiftUI
 
 /// The part of `SoundPlayer` the settings use.
 protocol SoundPreviewing: AnyObject {
-    var lastSilentSound: SilentSound? { get }
     func checkSound(_ slot: SoundSlot) -> SoundCheckResult?
     func preview(_ c: SoundChoice, as moment: SoundMoment)
     @discardableResult func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) -> Bool
@@ -22,7 +21,6 @@ protocol SoundPreviewing: AnyObject {
 }
 
 extension SoundPreviewing {
-    var lastSilentSound: SilentSound? { nil }
     func checkSound(_ slot: SoundSlot) -> SoundCheckResult? { nil }
 }
 
@@ -381,7 +379,7 @@ final class SettingsModel {
     var displayVolumePercent: Int { SoundSettings.percent(displayVolume) }
 
     var status: SettingsStatus {
-        if route == .main, let silent = player.lastSilentSound {
+        if route == .main, let silent = store.lastSilentSound {
             let text = [silent.message, notice?.text].compactMap { $0 }.joined(separator: "\n")
             return SettingsStatus(text: text, isError: notice?.isError ?? false)
         }
@@ -2218,11 +2216,9 @@ extension EnvironmentValues {
 
 extension SettingsModel {
     private final class SilentPreview: SoundPreviewing {
-        let lastSilentSound: SilentSound?
         let checkResult: SoundCheckResult?
 
-        init(lastSilentSound: SilentSound?, checkResult: SoundCheckResult?) {
-            self.lastSilentSound = lastSilentSound
+        init(checkResult: SoundCheckResult?) {
             self.checkResult = checkResult
         }
 
@@ -2251,7 +2247,7 @@ extension SettingsModel {
                      smart: SmartSettingsModel = SmartSettingsModel(),
                      appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
-                     lastSilentSound: SilentSound? = nil, soundCheckResult: SoundCheckResult? = nil,
+                     soundCheckResult: SoundCheckResult? = nil,
                      liveHookAgents: @escaping () -> Set<AgentID> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
@@ -2263,8 +2259,7 @@ extension SettingsModel {
         store.update { $0 = seeded }
 
         let model = SettingsModel(
-            store: store, tones: tones,
-            player: SilentPreview(lastSilentSound: lastSilentSound, checkResult: soundCheckResult),
+            store: store, tones: tones, player: SilentPreview(checkResult: soundCheckResult),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
             libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
             phone: phone, agents: agents, smart: smart, appearance: appearance,
@@ -2399,9 +2394,10 @@ extension SettingsModel {
         case .main, .mainHover:
             return demo(route: .main)
         case .mainSoundCheck:
-            let m = demo(route: .main, lastSilentSound: SilentSound(moment: .finished, reason: .disabled),
+            let m = demo(route: .main,
                          soundCheckResult: SoundCheckResult(volume: 0.21, outcome: .submitted(usingFallback: false)))
             m.store.update { $0.enabled = false }
+            m.store.lastSilentSound = SilentSound(moment: .finished, reason: .disabled)
             m.perform(.playSlot(slot))
             return m
         case .mainZero:

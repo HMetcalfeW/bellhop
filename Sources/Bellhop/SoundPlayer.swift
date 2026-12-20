@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import Observation
 
 // MARK: - Output seam
 
@@ -53,7 +52,7 @@ struct SoundGate {
 
 // MARK: - Player
 
-@Observable final class SoundPlayer {
+final class SoundPlayer {
     /// Anything longer plays its first three seconds and fades out. Ringtones run to a minute.
     static let maxDuration: TimeInterval = 3.0
     static let tailFade: TimeInterval = 0.25
@@ -70,9 +69,8 @@ struct SoundGate {
     private let library: SoundLibrary
     private let output: SoundOutput
     private let now: () -> TimeInterval
-    @ObservationIgnored private var gate = SoundGate()
-    @ObservationIgnored private var previewUntil: TimeInterval = 0
-    private(set) var lastSilentSound: SilentSound?
+    private var gate = SoundGate()
+    private var previewUntil: TimeInterval = 0
 
     init(store: SoundSettingsStore, library: SoundLibrary, output: SoundOutput = AVSoundOutput(),
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
@@ -104,11 +102,11 @@ struct SoundGate {
         previewUntil = 0
         guard lasting > 0 else { return rememberSilence(moment, because: .playbackFailed) }
         gate.started(bucket: bucket, moment: moment, at: t, lasting: lasting)
-        if volume == 0 { rememberSilence(moment, because: .zeroVolume) }
+        store.lastSilentSound = volume == 0 ? SilentSound(moment: moment, reason: .zeroVolume) : nil
     }
 
     private func rememberSilence(_ moment: SoundMoment, because reason: SoundSilenceReason) {
-        lastSilentSound = SilentSound(moment: moment, reason: reason)
+        store.lastSilentSound = SilentSound(moment: moment, reason: reason)
     }
 
     /// Check the assigned alert, including its fallback, through the explicit preview path.

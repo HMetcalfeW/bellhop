@@ -40,6 +40,6 @@ struct SoundCheckResult: Equatable {
         case .silent(.zeroVolume): message = "Silent at this level"
         case .silent(let reason): message = reason.message
         }
-        return "\(moment.label) check · \(SoundSettings.percent(Double(volume)))% · \(message)"
+        return "\(moment.label) check · Effective volume \(SoundSettings.percent(Double(volume)))% · \(message)"
     }
 }
