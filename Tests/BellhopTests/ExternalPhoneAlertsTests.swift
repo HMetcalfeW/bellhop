@@ -575,6 +575,57 @@ private final class ExternalPhoneRig {
         #expect(rig.transport.attempts.count == 5)
     }
 
+    enum ChangeBeforePhoneDelivery: CaseIterable { case none, dismiss, replace }
+
+    @MainActor
+    @Test(arguments: ChangeBeforePhoneDelivery.allCases)
+    func connectedStoreSendsOnlyWhileTheAlertedNoticeIsCurrent(_ change: ChangeBeforePhoneDelivery) async throws {
+        _ = TestEnv.support
+        let rig = try ExternalPhoneRig()
+        let store = rig.externalStore
+        store.onAlert = nil
+        let controller = IslandController(
+            store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+            history: HistoryStore(preview: []),
+            externalStore: store,
+            codexHooks: fakeCodexHooks(),
+            taskUsage: tempTaskUsage(),
+            phoneNotifications: rig.service
+        )
+        defer { withExtendedLifetime(controller) {} }
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        let sounds = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sounds.json"),
+                                        legacySound: { false })
+        controller.sounds = SoundPlayer(store: sounds, library: SoundLibrary(roots: []), output: RecordingOutput())
+        controller.connectStore()
+
+        let notice = try rig.makeNotice(worktree: "")
+        #expect(store.applySnapshot(source: "doorman", notices: [notice], generation: rig.generation)
+                == .snapshotOK(accepted: 1))
+        let queued = rig.service.pendingExternalAlertTasks
+        #expect(queued.count == 1)
+        let delivery = try #require(queued.first)
+
+        switch change {
+        case .none:
+            try await delivery.value.get()
+            #expect(rig.transport.attempts.map(\.message) == ["Local PR signal \u{00B7} ready to merge"])
+        case .dismiss:
+            #expect(store.dismiss(source: "doorman", id: notice.id))
+        case .replace:
+            let replacement = try rig.makeNotice(id: notice.id, eventID: "replacement", worktree: "", reconcile: true)
+            #expect(store.applySnapshot(source: "doorman", notices: [replacement], generation: rig.generation)
+                    == .snapshotOK(accepted: 1))
+        }
+        if change != .none {
+            await #expect(throws: PhoneNotifications.Failure.cancelled) { try await delivery.value.get() }
+            #expect(rig.transport.attempts.isEmpty)
+        }
+    }
+
     @MainActor
     @Test func queuedDeliveryRechecksTheSignalBeforeStartingTransport() async throws {
         enum Change: CaseIterable { case dismiss, replace, expire, shutdown }

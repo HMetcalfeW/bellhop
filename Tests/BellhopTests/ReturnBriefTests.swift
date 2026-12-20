@@ -6,7 +6,7 @@ import Testing
 
 @Suite struct ReturnBriefTests {
     private final class Fixture {
-        let brief = ReturnBrief()
+        let ui = IslandUI()
         let store: SessionStore
         let external: ExternalNoticeStore
         var time = at(0)
@@ -18,6 +18,7 @@ import Testing
             self.store.clock = { [unowned self] in time }
         }
 
+        var brief: ReturnBrief { ui.returnBrief }
         var rows: [ReturnBriefRow] { brief.rows(store: store, external: external) }
 
         var signals: [StoredExternalNotice] {
@@ -76,6 +77,21 @@ import Testing
         h.brief.dismiss()
         h.sample(false, 20)
         #expect(h.rows.isEmpty)
+    }
+
+    @Test func sessionRecapDoesNotCountTowardExternalIndicators() {
+        let h = Fixture()
+        h.sample(true, 0)
+        h.send("Stop", "finished", 1)
+        h.send("StopFailure", "failed", 2)
+        h.sample(false, 3)
+
+        let recap = PinnedSignals.make(h.ui, store: h.store, snapshot: h.external.activeSnapshot())
+        #expect(recap.brief.map(\.detail) == ["Failed", "Finished"])
+        #expect(recap.pinned.isEmpty)
+        #expect(recap.indicatorCount == 0)
+        #expect(Metrics.bodySize(.collapsed, h.ui, [], [], now: h.time, signals: recap) == h.ui.notch)
+        #expect(StatusItemContent.make([], now: h.time, signalCount: recap.indicatorCount).isIdle)
     }
 
     @Test func equalTimeRequestsKeepTheirIdentityWhenOnlyOneIsAnswered() {
@@ -266,6 +282,11 @@ import Testing
         #expect(h.signals.map(\.id) == ["gh:repo:100:pr:42"])
         h.publish(notices, source: source)
         #expect(h.signals.count == 1)
+        let recap = PinnedSignals.make(h.ui, store: h.store, snapshot: h.external.activeSnapshot())
+        #expect(recap.brief.count == 1)
+        #expect(recap.pinned.isEmpty)
+        #expect(recap.indicatorCount == 1)
+        #expect(!StatusItemContent.make([], now: h.time, signalCount: recap.indicatorCount).isIdle)
         h.external.dismiss(source: source, id: try #require(notices.first?.id))
         #expect(h.signals.isEmpty)
     }

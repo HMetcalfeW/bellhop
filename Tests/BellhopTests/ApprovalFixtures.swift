@@ -160,7 +160,12 @@ final class MemorySecretStore: SecretStore {
 
 final class SettablePresence: PresenceSource {
     var away = true
-    func isAway(threshold: TimeInterval) -> Bool { away }
+    private(set) var thresholds: [TimeInterval] = []
+
+    func isAway(threshold: TimeInterval) -> Bool {
+        thresholds.append(threshold)
+        return away
+    }
 }
 
 // MARK: - The waiter and the phone
