@@ -221,7 +221,8 @@ final class SettingsModel {
     private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
-    private var testsFinishedAtKeyMove = 0           // the Phone test results that had arrived at the last key move
+    private var finishedAtKeyMove: UUID?             // the Phone test that had last come back at the last key move
+    private var sendingAtKeyMove: UUID?              // the Phone test that was still sending at the last key move
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
@@ -1363,8 +1364,10 @@ extension SettingsModel {
     func highlight(_ row: SettingsAction) {
         keyFocus = row
         reveal = row
-        // A test still sending is counted as seen: its result must not scroll the row this key move chose.
-        testsFinishedAtKeyMove = phone.testsFinished + (phone.testResult == .sending ? 1 : 0)
+        // A test still sending is seen by name: its result must not scroll the row this key move chose, but
+        // a later test's must, even when this one was dropped and never came back.
+        finishedAtKeyMove = phone.lastFinishedAttempt
+        sendingAtKeyMove = phone.sendingAttempt
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
         if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
@@ -1388,7 +1391,8 @@ extension SettingsModel {
     }
 
     private var phoneResultReveal: SettingsAction? {
-        guard let result = phone.testResult, result != .sending, testsFinishedAtKeyMove != phone.testsFinished else { return nil }
+        guard let result = phone.testResult, result != .sending, let finished = phone.lastFinishedAttempt,
+              finished != finishedAtKeyMove, finished != sendingAtKeyMove else { return nil }
         return keyRows.last
     }
 

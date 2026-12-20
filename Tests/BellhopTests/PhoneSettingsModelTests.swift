@@ -514,6 +514,43 @@ import Testing
         #expect(moves == 1)
     }
 
+    enum DroppedAttempt: String, CaseIterable { case islandClosed, backToRoot, unpaired }
+
+    @Test(arguments: DroppedAttempt.allCases)
+    func aTestDroppedAfterAKeyMoveDoesNotHideALaterResult(drop: DroppedAttempt) async throws {
+        let rig = try Rig(paired: true, sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.model.highlight(.phone(.toggleAway))
+        #expect(rig.phone.testResult == .sending)
+
+        switch drop {
+        case .islandClosed:
+            rig.model.islandClosed()
+            rig.model.perform(.open)
+        case .backToRoot:
+            rig.model.perform(.back)
+            rig.model.perform(.openPage(.phone))
+        case .unpaired:
+            rig.act(.askDisconnect)
+            rig.act(.confirmDisconnect)
+            rig.startManual()
+        }
+        #expect(rig.phone.testResult == nil, "the dropped test's result is gone")
+        await rig.model.settled()
+        #expect(rig.phone.testResult == nil, "the dropped test's result is discarded when it comes back")
+        #expect(moves == 0)
+
+        // The next test's result is a new one: the key move saw only the dropped test.
+        if drop == .unpaired { rig.act(.confirmPairing) } else { rig.act(.sendTest) }
+        #expect(rig.phone.testResult == .sending)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .sent)
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last, "\(drop): the result's line is scrolled into view")
+        #expect(moves == 1, "\(drop): and the click guard is told once")
+    }
+
     @Test func aResultWithNoKeyMoveSinceSendingScrollsTheListAndSaysSo() async throws {
         let rig = try Rig(paired: true, sends: true)
         var moves = 0
@@ -597,20 +634,32 @@ import Testing
             #expect(top.chroma(in: all, over: 24).isEmpty, "from the top it is below the clip")
             return
         }
-        // The list overflows by a few points, so the last group's bottom edge is above this probe when the
-        // list is drawn from its end and under it, still filled, when drawn from the top.
-        let probe = (x: CGFloat(300), y: CGFloat(end.height - 12))
-        #expect(end.brightest(in: CGRect(x: probe.x, y: probe.y, width: 1, height: 1)) == 0,
-                "\(state): from its end the last group has ended and black shows below it")
-        #expect(top.brightest(in: CGRect(x: probe.x, y: probe.y, width: 1, height: 1)) > 20,
-                "\(state): from the top the last group runs past the probe")
+        // Drawn from its end the list is the top render moved up by what it overflows, so that shift is read
+        // from the two renders: the probes below only mean something while it is more than a few points.
+        let bandTop = 64, bandHeight = end.height - 2 * bandTop
+        let band = CGRect(x: 0, y: CGFloat(bandTop), width: CGFloat(end.width), height: CGFloat(bandHeight))
+        let overflow = try #require((1...48).first { shift in
+            end.matches(band, top, band.offsetBy(dx: 0, dy: CGFloat(shift)))
+        }, "\(state): the top render is the end render shifted down by the list's overflow, which is under 48 pt")
+        let probeNeeds = 4
+        #expect(overflow >= probeNeeds,
+                "\(state): the list overflows by \(overflow) pt, the probes need \(probeNeeds); move them with the layout")
+        // Under the last group, inside the foot: black from the end, still the group's fill from the top.
+        let probe = (x: end.width / 2, y: end.height - Int(SettingsMetrics.pageFoot) + 2)
+        let probeRect = CGRect(x: probe.x, y: probe.y, width: 1, height: 1)
+        #expect(end.brightest(in: probeRect) == 0, "\(state): from its end the last group has ended and black shows below it")
+        #expect(top.brightest(in: probeRect) > 20, "\(state): from the top the last group runs past the probe")
         guard state == .disconnect else { return }
-        // The Cancel button's outline, found in a column left of its label, spans the question row's button.
-        let rows = 440..<end.height
-        let endSpan = try #require(end.litSpan(column: 400, rows: rows, over: 100), "Cancel is drawn from the end")
-        let topSpan = try #require(top.litSpan(column: 400, rows: rows, over: 100))
-        #expect(endSpan.upperBound < Int(probe.y), "from the end the whole question row is in view")
-        #expect(topSpan.lowerBound > endSpan.lowerBound && topSpan.upperBound > Int(probe.y),
+        // The Cancel button's outline: the first column right of the middle with a lit run as tall as that edge.
+        let rows = (end.height - 3 * Int(SettingsMetrics.rowHeight))..<end.height
+        let buttonEdge = 20  // the outline is about 24 pt tall and a glyph of the label is shorter
+        let column = try #require((end.width / 2..<end.width).first {
+            (end.litSpan(column: $0, rows: rows, over: 100)?.count ?? 0) >= buttonEdge
+        }, "Cancel is drawn from the end")
+        let endSpan = try #require(end.litSpan(column: column, rows: rows, over: 100))
+        let topSpan = try #require(top.litSpan(column: column, rows: rows, over: 100))
+        #expect(endSpan.upperBound < probe.y, "from the end the whole question row is in view")
+        #expect(topSpan.lowerBound > endSpan.lowerBound && topSpan.upperBound > probe.y,
                 "from the top the question sits lower, against the bottom edge")
     }
 

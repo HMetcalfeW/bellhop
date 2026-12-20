@@ -43,10 +43,12 @@ final class PhoneSettingsModel {
     var externalAlertsEnabled = false
     var confirmingDisconnect = false
     var testResult: TestResult?
-    /// How many test alerts have come back, sent or failed. A page that scrolls compares it with its own count to
-    /// tell a result that arrived after the last key move.
-    private(set) var testsFinished = 0
-    /// Called once a test's result is in place, after `testsFinished` counts it.
+    /// The test alert that came back last, sent or failed. A page that scrolls compares it with the attempts
+    /// it saw at its last key move to tell a result that arrived after that move.
+    private(set) var lastFinishedAttempt: UUID?
+    /// The test alert still sending. One dropped by `clearPageFeedback` never comes back.
+    var sendingAttempt: UUID? { testAttempt }
+    /// Called once a test's result is in place, after `lastFinishedAttempt` names it.
     @ObservationIgnored var onTestFinished: () -> Void = {}
     private(set) var notice: SettingsStatus?
     private(set) var copiedTopic = false
@@ -376,7 +378,7 @@ final class PhoneSettingsModel {
         guard testAttempt == attempt else { return }
         testAttempt = nil
         testResult = result
-        testsFinished += 1
+        lastFinishedAttempt = attempt
         onTestFinished()
     }
 }
