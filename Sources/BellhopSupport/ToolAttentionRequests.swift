@@ -64,6 +64,8 @@ package struct AttentionTool: Hashable, Codable {
 }
 
 package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
+    // Tool metadata can be filled in after a request opens.
+    package private(set) var briefIdentity = UUID()
     package let agentID: String?
     package var tool: AttentionTool?
     package var attention: Content
@@ -75,7 +77,9 @@ package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
     package var permissionCwd: String?
 
     package init(agentID: String?, tool: AttentionTool? = nil, attention: Content, at: Date = .distantPast,
-                 possibleToolIDs: Set<String>? = nil, thread: String? = nil, permissionCwd: String? = nil) {
+                 possibleToolIDs: Set<String>? = nil, thread: String? = nil, permissionCwd: String? = nil,
+                 briefIdentity: UUID? = nil) {
+        if let briefIdentity { self.briefIdentity = briefIdentity }
         self.agentID = agentID
         self.tool = tool
         self.attention = attention
@@ -84,9 +88,19 @@ package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
         self.thread = thread
         self.permissionCwd = permissionCwd
     }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.agentID == rhs.agentID && lhs.tool == rhs.tool && lhs.attention == rhs.attention &&
+            lhs.at == rhs.at && lhs.possibleToolIDs == rhs.possibleToolIDs && lhs.thread == rhs.thread &&
+            lhs.permissionCwd == rhs.permissionCwd
+    }
 }
 
-extension PendingAttention: Codable where Content: Codable {}
+extension PendingAttention: Codable where Content: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case agentID, tool, attention, at, possibleToolIDs, thread, permissionCwd
+    }
+}
 
 package struct AttentionToolEvent: Equatable, Codable {
     package let agentID: String?
@@ -359,7 +373,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         moved.pending = pending.filter { $0.agentID == agentID }.map { request in
             PendingAttention(agentID: nil, tool: request.tool, attention: request.attention, at: request.at,
                              possibleToolIDs: request.possibleToolIDs, thread: request.thread == agentID ? thread : nil,
-                             permissionCwd: request.permissionCwd)
+                             permissionCwd: request.permissionCwd, briefIdentity: request.briefIdentity)
         }
         func takeEvents(_ events: [AttentionToolEvent]) -> [AttentionToolEvent] {
             events.filter { $0.agentID == agentID }.map { AttentionToolEvent(agentID: nil, tool: $0.tool, at: $0.at) }
@@ -408,7 +422,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
                matchingRequest(tool, from: nil, through: .distantFuture) != nil { continue }
             addRequest(PendingAttention(agentID: nil, tool: tool, attention: attention, at: request.at,
                                         possibleToolIDs: request.possibleToolIDs, thread: request.thread,
-                                        permissionCwd: request.permissionCwd))
+                                        permissionCwd: request.permissionCwd,
+                                        briefIdentity: request.briefIdentity))
         }
     }
 

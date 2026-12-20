@@ -34,7 +34,10 @@ enum JumpLog {
         case .automationSettings?: "automationSettings"
         case .dismissJumpRecovery?: "dismissJumpRecovery"
         case .notice?: "notice"
-        case .externalNotice(let action)?:
+        case .signalsDisclosure?: "signalsDisclosure"
+        case .returnBriefSession?: "returnBriefSession"
+        case .dismissReturnBrief?: "dismissReturnBrief"
+        case .externalNotice(let action, _)?:
             switch action {
             case .open(let source, _): "externalNotice(open,\(source))"
             case .toggleDetail(let source, _): "externalNotice(toggleDetail,\(source))"

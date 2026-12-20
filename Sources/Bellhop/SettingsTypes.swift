@@ -116,8 +116,8 @@ enum SettingsAction: Hashable {
     case appearance(AppearanceAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
-    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
-    case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
+    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
+    case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
     // About's Updates group.
@@ -141,7 +141,8 @@ enum SettingsAction: Hashable {
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
              .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
@@ -165,8 +166,9 @@ enum SettingsAction: Hashable {
              .cancelClipDeletion, .confirmClipDeletion,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
-             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
@@ -232,8 +234,7 @@ enum SettingsLayout {
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
-    /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
-    static let general: CGFloat = 320 + SettingsMetrics.rowHeight
+    static let general: CGFloat = 320 + 3 * SettingsMetrics.rowHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.

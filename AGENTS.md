@@ -69,7 +69,10 @@ swift build -c release                # must finish with zero warnings (CI fails
   framework: no key, no network, and titles only. Never use Claude Code's login, an `ant` profile
   or any other credential, and never call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally and from the status-line payloads
   Claude Code and Antigravity CLI pipe to Bellhop's own `statusline` and `agy-statusline` commands (the hook
-  keeps only the quota windows: no account, plan, model or path).
+  keeps only the quota windows). The separate, default-off Claude Code estimated-cost switch allows
+  the status line to send only its session ID and `cost.total_cost_usd` for the Mac's live row.
+  Bellhop keeps those readings in memory only, forwards none to the phone, and persists only the
+  opt-in marker. Status-line readings exclude account, plan, model and path.
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
   Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
   and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook

@@ -9,12 +9,30 @@ enum ClaudeStatusLine {
         StatusLineTap(
             argument: "statusline", agent: "claude", settingsURL: Installer.settingsURL, flags: [:],
             disabled: UsageReading.claudeDisabled(in:), read: UsageReading.readClaude(in:),
-            parse: reading(from:now:), render: summary)
+            parse: reading(from:now:), render: summary, additionalUsage: costEnvelope)
     }
 
     static func capture() -> Int32 { tap.capture() }
     static func status() -> Status { tap.status() }
-    static func configure(install: Bool) -> Int32 { tap.configure(install: install) }
+    static func configure(install: Bool) -> Int32 {
+        if !install, !removeCostConsent() {
+            FileHandle.standardError.write(Data("Could not remove Claude estimated-cost consent. Check Bellhop's usage folder permissions.\n".utf8))
+            return StatusLineState.unavailable.rawValue
+        }
+        return tap.configure(install: install)
+    }
+
+    static func removeCostConsent() -> Bool {
+        ClaudeCostConsent.setEnabled(false, in: supportDir.appendingPathComponent("usage", isDirectory: true))
+    }
+
+    private static func costEnvelope(data: Data, now: Date, directory: URL, quotaChanged: Bool) -> Data? {
+        guard ClaudeCostConsent.isEnabled(in: directory),
+              let reading = ClaudeCostReading(statusLine: data, seenAt: now),
+              ClaudeCostConsent.isEnabled(in: directory),
+              !FileManager.default.fileExists(atPath: UsageReading.claudeDisabled(in: directory).path) else { return nil }
+        return reading.envelope(refreshQuota: quotaChanged)
+    }
 
     private static func summary(of reading: UsageReading) -> String {
         let parts = reading.windows.map { window in

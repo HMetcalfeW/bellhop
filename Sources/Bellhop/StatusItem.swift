@@ -7,15 +7,23 @@ struct StatusItemContent: Equatable {
     /// The most urgent class and how many sessions are in it. Nil when idle.
     var count: RowText.WingCount?
     var tooltip = "Bellhop"
+    var signalCount = 0
 
-    var isIdle: Bool { dots.isEmpty && count == nil }
+    var isIdle: Bool { dots.isEmpty && count == nil && signalCount == 0 }
 
     /// Idle with no sessions, or when every session is quiet (the island's own rule); otherwise the
     /// island's wing dots and count.
-    static func make(_ sessions: [AgentSession], now: Date) -> StatusItemContent {
-        guard !sessions.isEmpty, !RowText.isQuiet(sessions, now: now) else { return StatusItemContent() }
-        let tooltip = RowText.headerRight(sessions).map { "Bellhop: \($0.text)" } ?? "Bellhop"
-        return StatusItemContent(dots: RowText.wingDots(sessions), count: RowText.wingCount(sessions), tooltip: tooltip)
+    static func make(_ sessions: [AgentSession], now: Date, signalCount: Int = 0) -> StatusItemContent {
+        var content = StatusItemContent(signalCount: signalCount)
+        var parts: [String] = []
+        if !sessions.isEmpty, !RowText.isQuiet(sessions, now: now) {
+            content.dots = RowText.wingDots(sessions)
+            content.count = RowText.wingCount(sessions)
+            if let label = RowText.headerRight(sessions)?.text { parts.append(label) }
+        }
+        if signalCount > 0 { parts.append("\(signalCount) signal\(signalCount == 1 ? "" : "s")") }
+        if !parts.isEmpty { content.tooltip = "Bellhop: " + parts.joined(separator: " · ") }
+        return content
     }
 }
 
@@ -43,14 +51,20 @@ enum StatusItemImage {
 
     /// The width of the live image: padding, the dots, a gap, then the count dot and number.
     static func liveWidth(_ content: StatusItemContent) -> CGFloat {
-        var width = 2 * sidePadding
         let dots = CGFloat(content.dots.count)
-        width += dots * dotDiameter + max(dots - 1, 0) * dotSpacing
-        if let count = content.count {
-            if dots > 0 { width += 8 }
-            width += countDot + 4 + ceil(NSAttributedString(string: "\(count.count)", attributes: [.font: countFont]).size().width)
-        }
+        var width = dots * dotDiameter + max(dots - 1, 0) * dotSpacing
+        if let count = content.count { width += groupWidth(count.count, following: width > 0) }
+        if content.signalCount > 0 { width += groupWidth(content.signalCount, following: width > 0) }
+        width += 2 * sidePadding
         return width
+    }
+
+    private static func groupWidth(_ count: Int, following: Bool) -> CGFloat {
+        (following ? 8 : 0) + countDot + 4 + ceil(countText(count).size().width)
+    }
+
+    private static func countText(_ count: Int, color: NSColor = .labelColor) -> NSAttributedString {
+        NSAttributedString(string: "\(count)", attributes: [.font: countFont, .foregroundColor: color])
     }
 
     private static func live(_ content: StatusItemContent) -> NSImage {
@@ -62,19 +76,35 @@ enum StatusItemImage {
                 NSBezierPath(ovalIn: NSRect(x: x, y: (height - dotDiameter) / 2, width: dotDiameter, height: dotDiameter)).fill()
                 x += dotDiameter + dotSpacing
             }
-            guard let count = content.count else { return true }
-            if !content.dots.isEmpty { x += 8 - dotSpacing }
-            NSColor(count.phase.tint).setFill()
-            NSBezierPath(ovalIn: NSRect(x: x, y: (height - countDot) / 2, width: countDot, height: countDot)).fill()
-            x += countDot + 4
-            let text = NSAttributedString(string: "\(count.count)", attributes: [
-                .font: countFont, .foregroundColor: NSColor(count.phase.tint),
-            ])
-            text.draw(at: NSPoint(x: x, y: (height - text.size().height) / 2))
+            if !content.dots.isEmpty { x -= dotSpacing }
+            if let count = content.count {
+                drawGroup(count.count, color: NSColor(count.phase.tint), hollow: false, at: &x)
+            }
+            if content.signalCount > 0 {
+                drawGroup(content.signalCount, color: .secondaryLabelColor, hollow: true, at: &x)
+            }
             return true
         }
         image.isTemplate = false
         return image
+    }
+
+    private static func drawGroup(_ count: Int, color: NSColor, hollow: Bool, at x: inout CGFloat) {
+        if x > sidePadding { x += 8 }
+        let mark = NSRect(x: x, y: (height - countDot) / 2, width: countDot, height: countDot)
+        if hollow {
+            color.setStroke()
+            let ring = NSBezierPath(ovalIn: mark.insetBy(dx: 0.625, dy: 0.625))
+            ring.lineWidth = 1.25
+            ring.stroke()
+        } else {
+            color.setFill()
+            NSBezierPath(ovalIn: mark).fill()
+        }
+        x += countDot + 4
+        let text = countText(count, color: color)
+        text.draw(at: NSPoint(x: x, y: (height - text.size().height) / 2))
+        x += ceil(text.size().width)
     }
 }
 

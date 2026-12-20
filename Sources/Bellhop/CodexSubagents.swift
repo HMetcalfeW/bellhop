@@ -6,7 +6,13 @@ struct CodexSubagents {
         let id: String
         let time: Date
         let attention: Attention
+        let briefIdentity: UUID
         var possiblyStale = false
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.time == rhs.time && lhs.attention == rhs.attention &&
+                lhs.possiblyStale == rhs.possiblyStale
+        }
     }
 
     private struct Entry {
@@ -175,7 +181,7 @@ struct CodexSubagents {
     func request(for id: String) -> Request? {
         guard let entry = entries[id], entry.child.holds,
               let pending = entry.attention.latestWorkerAttention else { return nil }
-        return Request(id: id, time: pending.time, attention: pending.attention)
+        return Request(id: id, time: pending.time, attention: pending.attention, briefIdentity: pending.briefIdentity)
     }
 
     func approvalIsInactive(for id: String, asOf observed: Date) -> Bool {

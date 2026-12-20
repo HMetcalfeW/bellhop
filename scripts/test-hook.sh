@@ -577,6 +577,13 @@ check "Claude status line setup writes the helper into settings" grep -q 'bellho
 BELLHOP_HOME="$STATUSLINE_HOME" "$HOOK" status >"$T/o" 2>&1; rc=$?
 check "statusline-only settings: hooks status exits 1" test "$rc" -eq 1
 check "statusline-only settings: 0/13 hooks" grep -q 'Bellhop hooks: 0/13 events installed' "$T/o"
+cost_usage="$STATUSLINE_HOME/Library/Application Support/Bellhop/usage"
+check "Claude status line install prepares the usage directory" test -d "$cost_usage"
+cost_marker="$cost_usage/claude-cost-enabled"
+(umask 077; : > "$cost_marker")
+check "Claude cost consent exists before uninstall" test -f "$cost_marker"
+check "Claude status line uninstall succeeds with cost enabled" env BELLHOP_HOME="$STATUSLINE_HOME" "$HOOK" statusline-uninstall
+check "Claude status line uninstall removes cost consent" test ! -e "$cost_marker"
 
 "$HOOK" install >/dev/null 2>&1; rc=$?
 check "install exit 0" test $rc -eq 0
@@ -3190,6 +3197,40 @@ stop_listener
 sl="$(awk -F'\t' '$1=="statusLine"{print $2}' "$T/lc-claude.tsv")"
 out="$(printf '{"rate_limits":{"five_hour":{"used_percentage":12,"resets_at":1}}}' | sh -c "$sl" 2>&1)"; rc=$?
 check "program present: the status line command reads the usage on stdin and prints it" test $rc -eq 0 -a "$out" = "5h 12% used"
+
+start_listener
+cost_id="12345678-1234-1234-1234-123456789abc"
+cost_marker="$SUPPORT/usage/claude-cost-enabled"
+cost_with_quota='{"session_id":"12345678-1234-1234-1234-123456789abc","cost":{"total_cost_usd":0.84,"total_duration_ms":900},"rate_limits":{"five_hour":{"used_percentage":13,"resets_at":1}}}'
+out="$("$HOOK" statusline <<<"$cost_with_quota")"; rc=$?
+check "Claude cost defaults off without changing stdout" test "$rc" -eq 0 -a "$out" = "5h 13% used"
+(umask 077; : > "$cost_marker")
+out="$("$HOOK" statusline <<<"$cost_with_quota")"; rc=$?
+check "Claude cost capture leaves quota-only stdout intact" test "$rc" -eq 0 -a "$out" = "5h 13% used"
+"$HOOK" statusline <<<'{"session_id":"12345678-1234-1234-1234-123456789abc","cost":{"total_cost_usd":true}}'
+"$HOOK" statusline <<<'{"session_id":"not-a-session-id","cost":{"total_cost_usd":0.42}}'
+out="$("$HOOK" statusline <<<'{"session_id":"12345678-1234-1234-1234-123456789abc","cost":{"total_cost_usd":0.005}}')"; rc=$?
+check "Claude cost-only capture prints nothing" test "$rc" -eq 0 -a -z "$out"
+"$HOOK" <<<'{"session_id":"cost-fixture-end","hook_event_name":"Stop"}' >/dev/null
+until grep -q 'cost-fixture-end' "$OUT"; do
+  kill -0 "$LISTENER_PID" 2>/dev/null || break
+  sleep 0.05
+done
+check "Claude usage forwards only opted-in validated cost data, even when quota is unchanged or absent" python3 -I - "$OUT" "$cost_id" <<'PY'
+import json, sys
+path, session = sys.argv[1:]
+frames = [json.loads(line) for line in open(path)]
+assert len(frames) == 4 and frames[-1]["event"]["session_id"] == "cost-fixture-end"
+assert frames[0] == {"kind": "usage", "agent": "claude"}
+for frame, cost in zip(frames[1:-1], [0.84, 0.005]):
+    assert set(frame) == {"kind", "agent", "session_id", "total_cost_usd", "ts", "refresh_quota"}
+    assert frame["kind"] == "usage" and frame["agent"] == "claude"
+    assert frame["session_id"] == session and frame["total_cost_usd"] == cost
+    assert frame["refresh_quota"] is False and frame["ts"] > 0
+PY
+check "Claude quota file contains no per-session data" python3 -I -c 'import json, sys; assert set(json.load(open(sys.argv[1]))) == {"windows", "seenAt"}' "$SUPPORT/usage/claude.json"
+rm -f "$cost_marker"
+stop_listener
 
 # Runs `shell -c cmd` with the payload `producer...` prints on its stdin, merging stderr into stdout,
 # and returns the command's own exit status. A pipeline would also return the producer's status, and
