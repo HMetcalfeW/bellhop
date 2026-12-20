@@ -57,9 +57,7 @@ enum SettingsEffect: Equatable {
     case setLocalApproval(AgentID, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
-    case setShowExternalSignals(Bool)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
-    case setShowClaudeCost(Bool)
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
@@ -479,7 +477,6 @@ final class SettingsModel {
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
-             .toggleExternalSignals, .toggleClaudeCost,
              .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             // The Hooks page changes height as its questions and footers come and go.
@@ -1038,20 +1035,12 @@ extension SettingsModel {
             guard route == .general, system.githubCLIFound else { return }
             system.showPullRequests.toggle()
             effect(.setShowPullRequests(system.showPullRequests))
-        case .toggleExternalSignals:
-            guard route == .general else { return }
-            system.showExternalSignals.toggle()
-            effect(.setShowExternalSignals(system.showExternalSignals))
         case .toggleClaudeUsage:
             // The switch shows what is installed, so it moves when the answer arrives, not on the click.
             guard route == .general, !system.claudeUsageBusy, let status = system.claudeUsage else { return }
             system.claudeUsageBusy = true
             system.claudeUsageError = nil
             effect(.setClaudeUsage(status != .installed))
-        case .toggleClaudeCost:
-            guard route == .general, system.canToggleClaudeCost else { return }
-            system.showClaudeCost.toggle()
-            effect(.setShowClaudeCost(system.showClaudeCost))
         case .toggleAgyUsage:
             guard route == .general, !system.agyUsageBusy, let status = system.agyUsage else { return }
             system.agyUsageBusy = true
@@ -1261,10 +1250,8 @@ extension SettingsModel {
                 + SystemRows.approvalListings(systemState).filter(\.isAvailable).map(\.id)
                 .filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
-            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
-                + (system.githubCLIFound ? [.togglePullRequests] : []) + [.toggleExternalSignals]
-                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage])
-                + (system.canToggleClaudeCost ? [.toggleClaudeCost] : []) + [.toggleCodexUsage]
+            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
+                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
                 + (system.showsAgyUsage ? [.toggleAgyUsage] : []) + [.openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
@@ -2455,7 +2442,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.loginError = "Couldn’t add Bellhop to Login Items"; return s }()
         case .generalAgyUsage:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
-              s.agyUsage = .installed; s.showClaudeCost = true; s.showExternalSignals = true; return s }()
+              s.agyUsage = .installed; return s }()
         case .generalAgyUsageOff:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .absent; return s }()

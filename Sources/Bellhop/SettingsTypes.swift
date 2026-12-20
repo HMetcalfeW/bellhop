@@ -120,7 +120,6 @@ enum SettingsAction: Hashable {
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
-    case toggleExternalSignals, toggleClaudeCost
     case openRepository, quit
     // About's Updates group.
     case updatePrimary, toggleUpdateChecks, openReleases
@@ -151,7 +150,6 @@ enum SettingsAction: Hashable {
              .smart,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
-             .toggleExternalSignals, .toggleClaudeCost,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
         }
@@ -174,9 +172,8 @@ enum SettingsAction: Hashable {
              .cancelClipDeletion, .confirmClipDeletion,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
-             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
@@ -243,7 +240,8 @@ enum SettingsLayout {
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
-    static let general: CGFloat = 320 + 3 * SettingsMetrics.rowHeight
+    /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
+    static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.

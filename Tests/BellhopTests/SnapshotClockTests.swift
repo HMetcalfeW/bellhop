@@ -30,39 +30,6 @@ import Testing
         #expect(RowText.activity(session).text == "test-coverage asks: Allow Bash?")
     }
 
-    @Test func signalShotsProjectOnlyTheIntendedRows() throws {
-        let clock = Date(timeIntervalSince1970: 1_800_000_000)
-        let support = soundTempDir("signal-shots")
-        defer { try? FileManager.default.removeItem(at: support) }
-        for demo in Snapshot.SignalDemo.allCases {
-            let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-            let ui = IslandUI()
-            ui.mode = demo.mode
-            let external = demo.prepare(ui, sessions: store, now: clock, support: support)
-            let signals = PinnedSignals.make(ui, store: store, snapshot: external.activeSnapshot())
-
-            switch demo {
-            case .collapsed:
-                #expect(store.ordered.isEmpty && signals.count == 1)
-                #expect(ui.notch == ApprovalDemo.realNotch.notch)
-            case .crowded:
-                #expect(demo.mode == .collapsed)
-                #expect(ui.notch.width == 200 && ui.notch.height == 32)
-                #expect(RowText.wingCount(store.ordered) == .init(count: 12, phase: .working, pulses: false))
-                #expect(!ui.notices.isEmpty && signals.count == 12)
-            case .pinned, .disclosed:
-                #expect(signals.brief.isEmpty && signals.pinned.count == 4 && signals.hasDisclosure)
-                #expect(signals.shownPinned.count == (demo == .pinned ? 3 : 4))
-            case .returnBrief:
-                #expect(ui.returnBrief.rows(store: store, external: external).count == 4)
-                #expect(signals.brief.compactMap { $0.notice?.id } == ["pr:43"])
-                #expect(signals.pinned.compactMap { $0.notice?.id } == ["pr:42"])
-                let asking = try #require(store.ordered.first { $0.phase == .attention })
-                #expect(ui.taskUsage?.estimatedCostLabel(for: asking) != nil)
-            }
-        }
-    }
-
     @Test func everyNewTaskShotUsesTheUsageFixtureClock() {
         let shots = Snapshot.newTaskShots(store: SessionStore(), history: HistoryStore(preview: []))
         let pickerShots = NewTaskDemo.allCases.filter { $0 != .codexDefault }.map(\.fileName)

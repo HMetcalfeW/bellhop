@@ -477,42 +477,6 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(log.list == [.setClaudeUsage(false)])
     }
 
-    @Test func claudeCostStartsOffAndCanBeToggledAfterInstallation() {
-        let log = Log()
-        let model = general(log, claude: .installed)
-        #expect(!model.systemState.showClaudeCost)
-        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .openWaitingShortcut])
-        #expect(model.pageHeight == SettingsLayout.general)
-        #expect(SettingsAction.toggleClaudeCost.isRow && !SettingsAction.toggleClaudeCost.inList)
-
-        model.perform(.toggleClaudeCost)
-        #expect(model.systemState.showClaudeCost)
-        model.perform(.toggleClaudeCost)
-        #expect(!model.systemState.showClaudeCost)
-        #expect(log.list == [.setShowClaudeCost(true), .setShowClaudeCost(false)])
-    }
-
-    @Test func claudeCostIsUnavailableWhileTheStatusLineIsMissingOrChanging() {
-        let log = Log()
-        let model = general(log, claude: nil)
-        let unavailable: [TaskUsage.ClaudeStatus?] = [nil, .absent, .custom, .unavailable]
-        for status in unavailable {
-            model.updateSystem { $0.claudeUsage = status }
-            #expect(!model.keyRows.contains(.toggleClaudeCost))
-            #expect(model.pageHeight == SettingsLayout.general)
-            model.perform(.toggleClaudeCost)
-        }
-        model.updateSystem { $0.claudeUsage = .installed; $0.claudeUsageBusy = true }
-        #expect(!model.keyRows.contains(.toggleClaudeCost))
-        #expect(model.pageHeight == SettingsLayout.general)
-        model.perform(.toggleClaudeCost)
-        model.updateSystem { $0.claudeUsageBusy = false }
-        model.perform(.back)
-        model.perform(.toggleClaudeCost)
-        #expect(!model.systemState.showClaudeCost)
-        #expect(log.list.isEmpty)
-    }
-
     @Test func aCustomStatusLineStillTriesSoTheRefusalCanBeShown() {
         for status in [TaskUsage.ClaudeStatus.custom, .unavailable] {
             let log = Log()
@@ -768,10 +732,11 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     }
 
     @Test func theFootnoteKeepsItsWordsWhileTheRowIsHiddenAndNamesAntigravityWhenItShows() {
-        #expect(SystemRows.usageFootnote.contains("Estimated session cost requires Show Claude usage"))
-        #expect(SystemRows.usageFootnoteWithAgy.contains("Estimated session cost requires Show Claude usage"))
-        #expect(SystemRows.usageFootnoteWithAgy.contains("Antigravity usage is read when a new session starts."))
-        #expect(SystemRows.claudeCostFootnote.contains("can differ from your bill"))
+        #expect(SystemRows.usageFootnote == "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on.")
+        let note = SystemRows.usageFootnoteWithAgy
+        #expect(note.contains("Antigravity usage needs Antigravity CLI’s"))
+        #expect(note.hasSuffix("Bellhop adds them when switched on. Antigravity usage is read when a new session starts."))
+        #expect(note.contains("Claude usage needs Claude Code’s status line"))
     }
 
     @Test func theAgyErrorWordsNameWhatWentWrong() {

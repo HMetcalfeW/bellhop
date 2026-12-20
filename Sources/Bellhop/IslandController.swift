@@ -183,9 +183,6 @@ final class IslandController: NSObject {
 
     /// Read-only predicate reporting whether an active approval blocks external navigation and suppresses peeks.
     var isApprovalBlockingExternalNavigation: (_ sessionID: String?) -> Bool = { _ in false }
-    private func externalActionsBlocked(_ sessionID: String? = nil) -> Bool {
-        ui.approval.open != nil || !approvals.requests().isEmpty || isApprovalBlockingExternalNavigation(sessionID)
-    }
     /// Whether the island has a rendered external-signal peek view; while false, external alerts chime without opening an empty peek.
     var externalPeekViewReady = false
 
@@ -318,8 +315,7 @@ final class IslandController: NSObject {
     /// Set by `show()`: only the live app adds a menu bar item. Tests turn it on with a fake item.
     var showsStatusItem = false
     private var statusEpoch = 0
-    private var presenceTimer: Timer?
-    var returnBriefPresence: PresenceSource = SystemPresence()
+    private var statusTimer: Timer?
     private var hideWork: DispatchWorkItem?
     /// Runs the delayed hide of the panel under the menu bar item. Tests replace it to fire the hide without waiting.
     var scheduleHide: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
@@ -339,7 +335,6 @@ final class IslandController: NSObject {
     var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
     private var jumpAttempt: UUID?
-    private var signalJumpAttempt: UUID?
     private var runningJump: UUID?
     private var runningJumpCancellation: JumpCancellation?
     var hasRunningJump: Bool { runningJump != nil }
@@ -514,36 +509,8 @@ final class IslandController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         connectStore()
-        sampleReturnPresence()
-        presenceTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            self.sampleReturnPresence()
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(returnBriefWillSleep), name: NSWorkspace.willSleepNotification, object: nil
-        )
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(returnBriefDidWake), name: NSWorkspace.didWakeNotification, object: nil
-        )
         warmUp()
         startSetup()
-    }
-
-    func sampleReturnPresence() {
-        ui.returnBrief.sample(isAway: returnBriefPresence.isAway(threshold: ReturnBrief.idleThreshold),
-                             store: store, external: externalStore)
-        refreshStatusItem()
-    }
-
-    @objc private func returnBriefWillSleep() {
-        ui.returnBrief.sample(isAway: true, store: store, external: externalStore)
-    }
-
-    @objc private func returnBriefDidWake() {
-        sampleReturnPresence()
     }
 
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
@@ -580,10 +547,7 @@ final class IslandController: NSObject {
     }
 
     private func rootView() -> AnyView {
-        let perform: (IslandTarget) -> Void = { [weak self] target in
-            guard let self, !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
-            self.perform(target)
-        }
+        let perform: (IslandTarget) -> Void = { [weak self] in self?.perform($0) }
         return AnyView(
             IslandView(store: store, history: history, externalStore: externalStore, ui: ui)
                 .environment(\.islandPerform, perform)
@@ -736,10 +700,9 @@ final class IslandController: NSObject {
         if !ui.expandedExternalDetails.isEmpty {
             ui.expandedExternalDetails = ui.expandedExternalDetails.intersection(activeKeys)
         }
-        if let hovered = ui.hovered, hovered.isSignalTarget, !isVisibleSignalTarget(hovered) {
+        if let hoveredKey = ui.hovered?.externalNoticeKey, !activeKeys.contains(hoveredKey) {
             ui.keyHighlighted = false
             ui.hovered = nil
-            ui.scrollRequest = nil
         }
         if !externalPeekArrivalTimes.isEmpty {
             externalPeekArrivalTimes = externalPeekArrivalTimes.filter { activeKeys.contains($0.key) }
@@ -747,8 +710,6 @@ final class IslandController: NSObject {
         if case .external(let peekKey) = ui.peekSubject, !activeKeys.contains(peekKey) {
             reconcileExternalPeek(after: peekKey)
         }
-        syncFrame(for: ui.mode)
-        refreshStatusItem()
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
@@ -826,8 +787,13 @@ final class IslandController: NSObject {
             statusItem = makeStatusItem { [weak self] secondary in self?.statusItemClicked(secondary: secondary) }
             statusItem?.setHighlighted(ui.mode != .collapsed)
             trackStatusItem()
+            statusTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] _ in
+                self?.refreshStatusItem()
+            }
         case .notch:
             statusEpoch += 1
+            statusTimer?.invalidate()
+            statusTimer = nil
             statusItem?.remove()
             statusItem = nil
             if old == .statusItem {
@@ -850,11 +816,11 @@ final class IslandController: NSObject {
                 self.trackStatusItem()
             }
         }
-        statusItem?.update(StatusItemContent.make(sessions, now: wallClock(), signalCount: pinnedSignals.indicatorCount))
+        statusItem?.update(StatusItemContent.make(sessions, now: Date()))
     }
 
     private func refreshStatusItem() {
-        statusItem?.update(StatusItemContent.make(store.ordered, now: wallClock(), signalCount: pinnedSignals.indicatorCount))
+        statusItem?.update(StatusItemContent.make(store.ordered, now: Date()))
     }
 
     /// With the menu bar item the panel exists on screen only while the island is open or peeking.
@@ -890,10 +856,10 @@ final class IslandController: NSObject {
     /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
     private func syncFrame(for mode: IslandMode) {
         let sessions = store.ordered
-        let signalSnapshot = externalStore.activeSnapshot()
+        let externalNotices = externalStore.activeNoticesSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        let effective = Metrics.effectiveMode(mode, peekSubject: ui.peekSubject, sessions, externalNotices: signalSnapshot.notices)
-        frameSize = Metrics.frameSize(effective, ui, sessions, hist, now: wallClock(), signals: pinnedSignals(from: signalSnapshot))
+        let effective = Metrics.effectiveMode(mode, peekSubject: ui.peekSubject, sessions, externalNotices: externalNotices)
+        frameSize = Metrics.frameSize(effective, ui, sessions, hist)
         shown = effective
     }
 
@@ -936,7 +902,6 @@ final class IslandController: NSObject {
     func hit(_ p: CGPoint) -> IslandTarget? {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
-            if t.target.isSignalTarget, externalActionsBlocked() { continue }
             if shown == .expanded,
                let sr = t.scrollRegion,
                let r = ui.scrollRegions[sr],
@@ -989,7 +954,6 @@ final class IslandController: NSObject {
         case .none: break
         case .expand: set(.expanded, opener: .click)
         case .perform(let t):
-            if t.isSignalTarget, !isVisibleSignalTarget(t) { return }
             // A click on a card button is its own input kind for the arming check; everything else is a plain perform.
             if case .approval(let action) = t { performApproval(action, input: .buttonClick) } else { perform(t) }
         }
@@ -1031,7 +995,6 @@ final class IslandController: NSObject {
     }
 
     func perform(_ t: IslandTarget) {
-        if t.isSignalTarget, externalActionsBlocked() { return }
         if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
         if t.isJumpRecoveryAction, ui.mode != .expanded || !recoveryKeys.contains(t) { return }
         switch t {
@@ -1109,14 +1072,8 @@ final class IslandController: NSObject {
             if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
         case .notice(let action):
             performNotice(action)
-        case .externalNotice(let action, let receivedOrder):
-            performExternalNotice(action, receivedOrder: receivedOrder)
-        case .signalsDisclosure:
-            toggleSignalsDisclosure()
-        case .returnBriefSession(let id, _):
-            startBriefSessionJump(id, target: t)
-        case .dismissReturnBrief:
-            dismissReturnBrief()
+        case .externalNotice(let action):
+            performExternalNotice(action)
         case .approval(let action):
             // Reached by an accessibility press (clicks go through `click`, keys never reach it).
             performApproval(action, input: .accessibilityPress)
@@ -1310,7 +1267,6 @@ final class IslandController: NSObject {
             openWork = nil
         }
         if mode == .expanded && previous != .expanded {
-            if presenceTimer != nil { sampleReturnPresence() }
             history.refresh()
             checkForUpdate(announce: false)  // before the frame is measured: a notice adds a row
             // The launch open follows `show()`'s own status reads; any other open asks again.
@@ -1393,7 +1349,6 @@ final class IslandController: NSObject {
         ui.scrollRegions = [:]
         ui.nativeRegions = []
         ui.expandedExternalDetails.removeAll()
-        ui.signalsExpanded = false
         ui.settingsOpen = false
         ui.newTaskOpen = false
         ui.finderOpen = false
@@ -1556,21 +1511,23 @@ final class IslandController: NSObject {
 
     // MARK: Session transitions and peeks
 
-    /// Highest-priority peek subject across current sessions and eligible external notices.
+    /// Highest-priority peek subject across current sessions and active external notices,
+    /// returning `nil` whenever `isApprovalBlockingExternalNavigation(nil)` is `true`.
     func preferredPeekSubject() -> PeekSubject? {
         PeekPolicy.selectSubject(
             sessions: store.ordered,
-            externalNotices: externalPeekViewReady && !externalActionsBlocked() ? externalStore.activeNoticesSnapshot() : [],
+            externalNotices: externalPeekViewReady ? externalStore.activeNoticesSnapshot() : [],
             approvalBlocking: isApprovalBlockingExternalNavigation(nil)
         )
     }
 
-    /// A waiting request may open through its own session peek.
+    /// Collapses any active peek immediately when an active approval blocks peeks.
     func reconcileApprovalPeekSuppression() {
-        guard ui.mode == .peek,
-              isApprovalBlockingExternalNavigation(nil) || (ui.peekSubject?.externalKey != nil && externalActionsBlocked()) else { return }
-        ui.peekSubject = nil
-        finishPeek()
+        guard isApprovalBlockingExternalNavigation(nil) else { return }
+        if ui.mode == .peek {
+            ui.peekSubject = nil
+            finishPeek()
+        }
     }
 
     private func currentPeekPriority() -> PeekPriority? {
@@ -1599,7 +1556,6 @@ final class IslandController: NSObject {
             reconcileApprovalPeekSuppression()
             return
         }
-        if ui.peekSubject?.externalKey != nil { reconcileApprovalPeekSuppression() }
         let urgent = new == .attention || new == .error
         if ui.mode == .expanded, recoveryPresentation != .passive || !urgent { return }
 
@@ -1627,24 +1583,17 @@ final class IslandController: NSObject {
 
     /// Handles an admitted, newly alerted external signal on `@MainActor`.
     func externalAlert(_ event: ExternalAlertEvent) {
-        let snapshot = externalStore.activeSnapshot()
-        guard event.generation == snapshot.generation, event.behavior.alertEligible else { return }
-        let activeSnapshot = snapshot.notices
+        guard externalStore.isEnabled,
+              event.generation == externalStore.currentListenerGeneration,
+              event.behavior.alertEligible else { return }
+
+        let activeSnapshot = externalStore.activeNoticesSnapshot()
         let activeKeys = Set(activeSnapshot.map { ExternalNoticeKey(source: $0.source, id: $0.id) })
         externalPeekArrivalTimes = externalPeekArrivalTimes.filter { activeKeys.contains($0.key) }
 
         guard let stored = activeSnapshot.first(where: {
             $0.source == event.source && $0.notice.id == event.notice.id && $0.notice.eventID == event.notice.eventID
         }) else { return }
-        if let phoneNotifications {
-            let source = stored.source, id = stored.id, order = stored.receivedOrder, generation = snapshot.generation
-            MainActor.assumeIsolated {
-                _ = phoneNotifications.externalAlert(event) { [weak externalStore] in
-                    guard let current = externalStore?.activeSnapshot(), current.generation == generation else { return false }
-                    return current.notices.contains { $0.source == source && $0.id == id && $0.receivedOrder == order }
-                }
-            }
-        }
 
         let key = ExternalNoticeKey(source: event.source, id: event.notice.id)
         let arrivedAt = wallClock()
@@ -1661,7 +1610,7 @@ final class IslandController: NSObject {
         }
         sounds.play(agent: event.source, moment: moment)
 
-        if externalActionsBlocked() {
+        if isApprovalBlockingExternalNavigation(nil) {
             reconcileApprovalPeekSuppression()
             return
         }
@@ -1716,7 +1665,7 @@ final class IslandController: NSObject {
 
     /// Reconciles an active external-signal peek after dismissal, omission, or expiry.
     func reconcileExternalPeek(after key: ExternalNoticeKey) {
-        if externalActionsBlocked() {
+        if isApprovalBlockingExternalNavigation(nil) {
             reconcileApprovalPeekSuppression()
             return
         }
@@ -1758,7 +1707,7 @@ final class IslandController: NSObject {
     }
 
     private func freshExternalPeekCandidates(since: Date, excluding: ExternalNoticeKey?) -> [StoredExternalNotice] {
-        guard externalPeekViewReady, !externalActionsBlocked() else { return [] }
+        guard externalPeekViewReady else { return [] }
         return externalStore.activeNoticesSnapshot().filter { item in
             let key = ExternalNoticeKey(source: item.source, id: item.id)
             guard key != excluding,
@@ -1792,7 +1741,7 @@ final class IslandController: NSObject {
 
     private func presentExternalPeek(_ item: StoredExternalNotice, arrivedAt: Date? = nil, at t: TimeInterval) {
         guard externalPeekViewReady else { return }
-        guard !externalActionsBlocked() else {
+        guard !isApprovalBlockingExternalNavigation(nil) else {
             reconcileApprovalPeekSuppression()
             return
         }
@@ -1951,68 +1900,20 @@ final class IslandController: NSObject {
 
     // MARK: Approval-isolated external signal navigation
 
-    private var pinnedSignals: PinnedSignals {
-        pinnedSignals(from: externalStore.activeSnapshot())
-    }
-
-    private func pinnedSignals(from snapshot: ExternalNoticeStore.ActiveSnapshot) -> PinnedSignals {
-        guard !externalActionsBlocked() else { return .empty }
-        return PinnedSignals.make(ui, store: store, snapshot: snapshot)
-    }
-
-    private func isVisibleSignalTarget(_ target: IslandTarget) -> Bool {
-        guard listViewShowing else { return false }
-        return pinnedSignals.targets.contains { target.isSameRow(as: $0) }
-    }
-
-    private func toggleSignalsDisclosure() {
-        guard listViewShowing, pinnedSignals.hasDisclosure else { return }
-        let height = frameSize.height
-        ui.signalsExpanded.toggle()
-        if let hovered = ui.hovered, hovered.isSignalTarget, !pinnedSignals.targets.contains(hovered) {
-            selectWithKeyboard(.signalsDisclosure)
-        }
-        frameChanged(from: height)
-    }
-
-    private func dismissReturnBrief() {
-        guard listViewShowing, !pinnedSignals.brief.isEmpty else { return }
-        let height = frameSize.height
-        ui.returnBrief.dismiss()
-        if ui.hovered?.isSignalTarget == true {
-            ui.hovered = nil
-            ui.keyHighlighted = false
-            ui.scrollRequest = nil
-        }
-        frameChanged(from: height)
-        refreshStatusItem()
-    }
-
-    private func startBriefSessionJump(_ id: String, target: IslandTarget) {
-        guard isVisibleSignalTarget(target) else { return }
-        startStrictSignalJump(id, isCurrent: { $0.pinnedSignals.targets.contains(target) }) { controller, issue in
-            controller.presentJumpIssue(issue, sessionID: id, isRecent: false)
-        }
-    }
-
-    private func performExternalNotice(_ action: ExternalNoticeAction, receivedOrder: UInt64?) {
-        guard !externalActionsBlocked() else { return }
+    private func performExternalNotice(_ action: ExternalNoticeAction) {
         switch action {
         case .open(let source, let id):
-            startExternalNoticeJump(source: source, id: id, receivedOrder: receivedOrder)
+            startExternalNoticeJump(source: source, id: id)
         case .toggleDetail(let source, let id):
-            guard activeExternalNotice(source: source, id: id, receivedOrder: receivedOrder) != nil else { return }
             ui.toggleExternalNoticeDetail(source: source, id: id)
         case .dismiss(let source, let id):
-            dismissExternalNotice(source: source, id: id, receivedOrder: receivedOrder)
+            dismissExternalNotice(source: source, id: id)
         }
     }
 
     /// Dismisses one external signal silently, recording `(id, event_id)` in `externalStore` so
     /// subsequent snapshots do not resurrect it while unexpired.
-    func dismissExternalNotice(source: String, id: String, receivedOrder: UInt64? = nil) {
-        guard !externalActionsBlocked() else { return }
-        guard externalStore.dismiss(source: source, id: id, receivedOrder: receivedOrder) else { return }
+    func dismissExternalNotice(source: String, id: String) {
         let key = ExternalNoticeKey(source: source, id: id)
         if ui.hovered?.externalNoticeKey == key {
             ui.keyHighlighted = false
@@ -2020,13 +1921,14 @@ final class IslandController: NSObject {
         }
         ui.expandedExternalDetails.remove(key)
         externalPeekArrivalTimes.removeValue(forKey: key)
+        externalStore.dismiss(source: source, id: id, generation: externalStore.currentListenerGeneration)
         reconcileExternalPeek(after: key)
     }
 
     /// Approval-isolated navigation for an external signal row.
     ///
     /// Never calls `startLiveJump` and never calls `approvals.handBack`.
-    /// Checks the approval boundary before starting any lookup and inside
+    /// Checks `!isApprovalBlockingExternalNavigation(...)` before starting any lookup and inside
     /// `isStillValid()` right before every deferred side effect.
     /// - If invalidated (approval arrives, notice disappears or changes `eventID`/`listenerGeneration`,
     ///   or session `lifecycleGeneration`/`routingRevision` changes during async lookup), aborts with
@@ -2035,20 +1937,27 @@ final class IslandController: NSObject {
     ///   strict `Jumper` reports an unavailable destination), falls back to validated `notice.url` via
     ///   `openPullRequest`, else highlights the first matching `.jump` row when `>= 2` sessions share
     ///   `worktree`, else toggles inline `detail`.
-    func startExternalNoticeJump(source: String, id: String, receivedOrder: UInt64? = nil) {
-        let snapshot = externalStore.activeSnapshot()
-        guard let stored = snapshot.notices.first(where: {
-            $0.source == source && $0.id == id && (receivedOrder == nil || $0.receivedOrder == receivedOrder)
-        }) else { return }
+    func startExternalNoticeJump(source: String, id: String) {
+        let initialListenerGen = externalStore.currentListenerGeneration
+        guard externalStore.isEnabled,
+              let stored = activeExternalNotice(source: source, id: id) else { return }
+        let expectedEventID = stored.eventID
 
-        guard !externalActionsBlocked() else {
+        guard !isApprovalBlockingExternalNavigation(nil) else {
             JumpLog.notice("externalJump source=\(source): blocked by active approval")
             return
         }
 
         let targetWorktree = Self.normalizedExternalWorktree(of: stored)
         let isNoticeStillCurrent: () -> StoredExternalNotice? = { [weak self] in
-            self?.activeExternalNotice(source: source, id: id, receivedOrder: stored.receivedOrder, generation: snapshot.generation)
+            guard let self,
+                  self.externalStore.isEnabled,
+                  self.externalStore.currentListenerGeneration == initialListenerGen,
+                  let current = self.activeExternalNotice(source: source, id: id),
+                  current.eventID == expectedEventID else {
+                return nil
+            }
+            return current
         }
 
         guard let targetWorktree else {
@@ -2062,7 +1971,7 @@ final class IslandController: NSObject {
         }
 
         let candidates = matchingSessions(forNormalizedWorktree: targetWorktree)
-        guard !candidates.contains(where: { externalActionsBlocked($0.id) }) else {
+        guard !candidates.contains(where: { isApprovalBlockingExternalNavigation($0.id) }) else {
             JumpLog.notice("externalJump source=\(source): blocked by candidate session approval")
             return
         }
@@ -2087,56 +1996,78 @@ final class IslandController: NSObject {
             return
         }
 
-        startStrictSignalJump(candidateID, isCurrent: { _ in isNoticeStillCurrent() != nil }) { controller, _ in
-            controller.handleUnavailableExternalNotice(source: source, id: id, targetWorktree: targetWorktree,
-                                                       isNoticeStillCurrent: isNoticeStillCurrent)
-        }
-    }
+        let expectedLifecycleGen = store.lifecycleGeneration
+        let expectedRoutingRev = store.routingRevision(for: candidateID)
 
-    private func startStrictSignalJump(
-        _ id: String,
-        isCurrent: @escaping (IslandController) -> Bool,
-        unavailable: @escaping (IslandController, JumpIssue) -> Void
-    ) {
-        guard !externalActionsBlocked(), !externalActionsBlocked(id),
-              let context = store.sessionContext(for: id), isCurrent(self) else { return }
-        let lifecycle = store.lifecycleGeneration
-        let revision = store.routingRevision(for: id)
         let attempt = UUID()
         jumpAttempt = attempt
-        signalJumpAttempt = attempt
         pendingJump = nil
         runningJumpCancellation?.cancel()
 
         enqueueSerializedJump(attempt) { [weak self] cancellation, releaseSlot in
-            let isStillValid: () -> Bool = { [weak self] in
-                guard let self, !cancellation.isCancelled, self.jumpAttempt == attempt,
-                      !self.externalActionsBlocked(), !self.externalActionsBlocked(id),
-                      self.store.lifecycleGeneration == lifecycle, self.store.routingRevision(for: id) == revision,
-                      self.store.sessionContext(for: id) == context else { return false }
-                return isCurrent(self)
-            }
-            guard let self, isStillValid(), let session = self.store.sessionForJump(id) else {
+            guard let self else {
                 releaseSlot()
                 return
             }
+
+            let isStillValid: () -> Bool = { [weak self] in
+                guard let self,
+                      !cancellation.isCancelled,
+                      self.jumpAttempt == attempt,
+                      !self.isApprovalBlockingExternalNavigation(nil),
+                      !self.isApprovalBlockingExternalNavigation(candidateID),
+                      isNoticeStillCurrent() != nil,
+                      self.store.lifecycleGeneration == expectedLifecycleGen,
+                      self.store.sessions[candidateID] != nil,
+                      self.store.routingRevision(for: candidateID) == expectedRoutingRev else {
+                    return false
+                }
+                return true
+            }
+
+            guard isStillValid(), let liveCandidate = self.store.sessionForJump(candidateID) else {
+                releaseSlot()
+                return
+            }
+
             let isDestinationValid: (Int32?, ProcessTree.KernelStartTime?, CodexTerminals.Terminal?) -> Bool = {
-                [weak self] pid, start, terminal in
-                guard let self, isStillValid() else { return false }
+                [weak self] resolvedPID, resolvedStart, codexTerminal in
+                guard let self else { return false }
                 return self.store.isResolvedDestinationValid(
-                    for: id, resolvedPID: pid, resolvedStart: start, codexTerminal: terminal,
-                    expectedLifecycleGeneration: lifecycle, expectedRoutingRevision: revision
+                    for: candidateID,
+                    resolvedPID: resolvedPID,
+                    resolvedStart: resolvedStart,
+                    codexTerminal: codexTerminal,
+                    expectedLifecycleGeneration: expectedLifecycleGen,
+                    expectedRoutingRevision: expectedRoutingRev
                 )
             }
-            self.runExternalStrictJump(session, isStillValid, isDestinationValid) { [weak self] result in
-                let valid = isStillValid()
+
+            self.runExternalStrictJump(liveCandidate, isStillValid, isDestinationValid) { [weak self] result in
+                let isCurrentAttempt = self?.jumpAttempt == attempt && !cancellation.isCancelled
+                let stillValidAtCompletion = isCurrentAttempt && isStillValid()
                 releaseSlot()
-                guard let self, valid else { return }
+                guard let self, isCurrentAttempt else { return }
+
                 switch result {
                 case .activated, .postActivationTimeout:
-                    if self.ui.mode != .collapsed, !self.ui.editorOpen { self.set(.collapsed) }
-                case .invalidated: break
-                case .unavailable(let issue): unavailable(self, issue)
+                    if self.ui.mode != .collapsed, !self.ui.editorOpen {
+                        self.set(.collapsed)
+                    }
+                case .invalidated:
+                    JumpLog.notice("externalJump source=\(source) session=\(candidateID): invalidated")
+                case .unavailable(let issue):
+                    guard stillValidAtCompletion else {
+                        JumpLog.notice("externalJump source=\(source) session=\(candidateID): invalidated before fallback")
+                        return
+                    }
+                    JumpLog.notice("externalJump source=\(source) session=\(candidateID): destination unavailable (\(issue))")
+                    self.handleUnavailableExternalNotice(
+                        source: source,
+                        id: id,
+                        targetWorktree: targetWorktree,
+                        isNoticeStillCurrent: isNoticeStillCurrent
+                    )
                 }
             }
         }
@@ -2148,13 +2079,13 @@ final class IslandController: NSObject {
         targetWorktree: String?,
         isNoticeStillCurrent: () -> StoredExternalNotice?
     ) {
-        guard !externalActionsBlocked(),
+        guard !isApprovalBlockingExternalNavigation(nil),
               let current = isNoticeStillCurrent() else {
             return
         }
 
         let liveMatches = targetWorktree.map { matchingSessions(forNormalizedWorktree: $0) } ?? []
-        guard !liveMatches.contains(where: { externalActionsBlocked($0.id) }) else {
+        guard !liveMatches.contains(where: { isApprovalBlockingExternalNavigation($0.id) }) else {
             JumpLog.notice("externalJump source=\(source): blocked by candidate session approval")
             return
         }
@@ -2164,7 +2095,7 @@ final class IslandController: NSObject {
                 JumpLog.notice("externalJump source=\(source): refused non-public-GitHub URL fallback")
                 return
             }
-            guard !externalActionsBlocked(),
+            guard !isApprovalBlockingExternalNavigation(nil),
                   isNoticeStillCurrent() != nil else {
                 return
             }
@@ -2177,7 +2108,7 @@ final class IslandController: NSObject {
         }
 
         if liveMatches.count >= 2, let first = liveMatches.first {
-            guard !externalActionsBlocked(), isNoticeStillCurrent() != nil else { return }
+            guard !isApprovalBlockingExternalNavigation(nil) else { return }
             cancelInFlightJump()
             if ui.mode == .peek {
                 set(.expanded, opener: .click)
@@ -2186,17 +2117,12 @@ final class IslandController: NSObject {
             return
         }
 
-        guard !externalActionsBlocked(), isNoticeStillCurrent() != nil else { return }
+        guard !isApprovalBlockingExternalNavigation(nil) else { return }
         ui.toggleExternalNoticeDetail(source: source, id: id)
     }
 
-    private func activeExternalNotice(source: String, id: String, receivedOrder: UInt64? = nil,
-                                      generation: UInt64? = nil) -> StoredExternalNotice? {
-        let snapshot = externalStore.activeSnapshot()
-        guard generation == nil || snapshot.generation == generation else { return nil }
-        return snapshot.notices.first {
-            $0.source == source && $0.id == id && (receivedOrder == nil || $0.receivedOrder == receivedOrder)
-        }
+    private func activeExternalNotice(source: String, id: String) -> StoredExternalNotice? {
+        externalStore.activeNoticesSnapshot().first { $0.source == source && $0.id == id }
     }
 
     private static func normalizedExternalWorktree(of stored: StoredExternalNotice) -> String? {
@@ -2343,18 +2269,7 @@ final class IslandController: NSObject {
         case .setShowPullRequests(let on):
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
-        case .setShowExternalSignals(let on):
-            general.setShowExternalSignals(on)
-            retryExternalSocket?()
         case .setClaudeUsage(let on): setClaudeUsage(on)
-        case .setShowClaudeCost(let on):
-            let success = taskUsage.setShowClaudeCost(on)
-            let message = "Could not update estimated-cost sharing. Check Bellhop’s usage folder permissions."
-            settingsModel?.updateSystem {
-                $0.showClaudeCost = taskUsage.showClaudeCost
-                if !success { $0.claudeUsageError = message }
-                else if $0.claudeUsageError == message { $0.claudeUsageError = nil }
-            }
         case .setAgyUsage(let on): setAgyUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
@@ -2400,7 +2315,6 @@ final class IslandController: NSObject {
         let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
         let externalPhoneAlerts = general.externalPhoneAlerts()
-        let externalSignals = general.showExternalSignals()
         let approvalOn = Set(LocalApprovalSetting.agents.filter(localApproval.isOn))
         taskUsage.showCodex = codexUsage
         settingsModel?.phone.externalAlertsEnabled = externalPhoneAlerts
@@ -2409,13 +2323,11 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             $0.localApproval.on = approvalOn
             $0.showCodexUsage = codexUsage
-            $0.showClaudeCost = taskUsage.showClaudeCost
             $0.openAtLogin = login
             $0.loginError = self.login.error
             $0.openOnHover = hover
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
-            $0.showExternalSignals = externalSignals
             $0.githubCLIFound = gh
             $0.shortcuts = shortcuts
         }
@@ -2437,11 +2349,7 @@ final class IslandController: NSObject {
     /// Every read of a status line, from the island's own refreshes too, keeps the Usage switches in step.
     private func followClaudeStatus() {
         taskUsage.onClaudeStatus = { [weak self] status in
-            guard let self else { return }
-            self.settingsModel?.updateSystem {
-                $0.claudeStatusRead(status)
-                $0.showClaudeCost = self.taskUsage.showClaudeCost
-            }
+            self?.settingsModel?.updateSystem { $0.claudeStatusRead(status) }
         }
         taskUsage.onAgyStatus = { [weak self] status in
             self?.settingsModel?.updateSystem { $0.agyStatusRead(status) }
@@ -2452,10 +2360,8 @@ final class IslandController: NSObject {
     /// for usage. The switch moves to what the file holds afterwards, and a refusal says why.
     private func setClaudeUsage(_ on: Bool) {
         taskUsage.setClaudeStatusLine(install: on) { [weak self] status, succeeded in
-            guard let self else { return }
-            self.settingsModel?.updateSystem {
+            self?.settingsModel?.updateSystem {
                 $0.claudeUsage = status
-                $0.showClaudeCost = self.taskUsage.showClaudeCost
                 $0.claudeUsageBusy = false
                 $0.claudeUsageError = succeeded ? nil : SystemRows.claudeUsageError(status: status, installing: on)
             }
@@ -2777,7 +2683,7 @@ final class IslandController: NSObject {
         let peeks = SetupPolicy.peeksFirstSession(done: setupDone, collapsed: ui.mode == .collapsed)
         finishSetup()
         rebuildSetup()
-        if peeks { presentPeek(session, at: now) }
+        if peeks, !isApprovalBlockingExternalNavigation(nil) { presentPeek(session, at: now) }
     }
 
     private func performSetup(_ action: SetupAction) {
@@ -3041,7 +2947,11 @@ final class IslandController: NSObject {
         // The card is one stop, after the notices and before the sessions, where it sits on screen. Its
         // buttons, its link and the stubs are never stops: Return acts on a stop, and none of them may be.
         if cardShowsButtons { rows.append(.approvalCard) }
-        rows += pinnedSignals.targets
+        if ui.approval.open == nil, !isApprovalBlockingExternalNavigation(nil) {
+            rows += externalStore.activeNoticesSnapshot().map {
+                .externalNotice(.open(source: $0.source, id: $0.id))
+            }
+        }
         rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
             group.sessions.flatMap {
                 [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen).targets
@@ -3102,13 +3012,10 @@ final class IslandController: NSObject {
         case .none:
             break
         case .left, .right, .space:
-            if action == .space, let current, current.isSignalTarget { perform(current) }
-            else if !ui.finderOpen { handleAgentTreeKey(action, current: current) }
+            if !ui.finderOpen { handleAgentTreeKey(action, current: current) }
         case .close:
             if ui.finderOpen {
                 setFinderOpen(false)
-            } else if ui.signalsExpanded, pinnedSignals.hasDisclosure {
-                toggleSignalsDisclosure()
             } else if let id = current?.agentTreeSessionID, ui.agentTree.openSessions[id] != nil {
                 handleAgentTreeKey(.left, current: current)
             } else {
@@ -3209,7 +3116,7 @@ final class IslandController: NSObject {
     private func selectWithKeyboard(_ target: IslandTarget) {
         ui.keyHighlighted = true
         ui.hovered = target
-        if target.inList || target.fallbackScrollRegion == .externalSignals {
+        if target.inList || target.isExternalNoticeTarget {
             ui.scrollRequest = IslandScrollRequest(target: target)
         }
     }
@@ -3338,19 +3245,27 @@ final class IslandController: NSObject {
     private func removeHighlighted(among rows: [IslandTarget]) {
         guard let hovered = ui.hovered else { return }
         if let extKey = hovered.externalNoticeKey {
-            guard !externalActionsBlocked() else { return }
-            guard let from = rows.firstIndex(where: hovered.isSameRow(as:)), let order = hovered.externalNoticeOrder else { return }
+            let rowTarget = IslandTarget.externalNotice(.open(source: extKey.source, id: extKey.id))
+            guard rows.contains(rowTarget) else { return }
             if let region = ui.scrollRegions[.externalSignals],
                !ui.targets.contains(where: {
-                   $0.target.isSameRow(as: hovered)
+                   $0.target.externalNoticeKey == extKey
                        && $0.scrollRegion == .externalSignals
                        && region.intersects($0.rect)
                }) {
                 return
             }
-            dismissExternalNotice(source: extKey.source, id: extKey.id, receivedOrder: order)
-            let remaining = keyRows()
-            if !remaining.isEmpty { selectWithKeyboard(remaining[min(from, remaining.count - 1)]) }
+            let from = rows.firstIndex(of: rowTarget)
+            let remaining = rows.filter { $0 != rowTarget }
+            let neighbour: IslandTarget? = if let from {
+                remaining.indices.contains(from)
+                    ? remaining[from]
+                    : (from > 0 && remaining.indices.contains(from - 1) ? remaining[from - 1] : nil)
+            } else {
+                nil
+            }
+            dismissExternalNotice(source: extKey.source, id: extKey.id)
+            if let neighbour { selectWithKeyboard(neighbour) }
             return
         }
         guard let id = hovered.sessionID, rows.contains(.jump(id)) else { return }
@@ -3426,16 +3341,6 @@ final class IslandController: NSObject {
         let before = Metrics.approvalHeight(ui)
         let height = frameSize.height
         ui.approval = display
-        if display.open != nil {
-            if signalJumpAttempt != nil, signalJumpAttempt == jumpAttempt { cancelInFlightJump() }
-            ui.signalsExpanded = false
-            if ui.hovered?.isSignalTarget == true {
-                ui.hovered = nil
-                ui.keyHighlighted = false
-                ui.scrollRequest = nil
-            }
-        }
-        refreshStatusItem()
         if Metrics.approvalHeight(ui) != before {
             // The list moved under the pointer, so a click aimed at a row is held back for a moment.
             approvalLayoutChangedAt = now
@@ -3827,8 +3732,6 @@ struct GeneralControls {
     var showPullRequests: () -> Bool
     var setShowPullRequests: (Bool) -> Void
     var githubCLIFound: () -> Bool
-    var showExternalSignals: () -> Bool = { false }
-    var setShowExternalSignals: (Bool) -> Void = { _ in }
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
     var externalPhoneAlerts: () -> Bool = { false }
@@ -3851,8 +3754,6 @@ struct GeneralControls {
         showPullRequests: { Prefs.showPullRequests },
         setShowPullRequests: { Prefs.showPullRequests = $0 },
         githubCLIFound: { GitHubCLI.locate() != nil },
-        showExternalSignals: { Prefs.showExternalSignals },
-        setShowExternalSignals: { Prefs.showExternalSignals = $0 },
         showCodexUsage: { Prefs.showCodexUsage },
         setShowCodexUsage: { Prefs.showCodexUsage = $0 },
         externalPhoneAlerts: { Prefs.externalPhoneAlerts },

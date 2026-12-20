@@ -411,6 +411,7 @@ private struct ApprovalSwitchRow: View {
 
 // MARK: - General
 
+/// Four switches, the Usage group, then the global shortcuts: the hot key is shown and not editable.
 struct SettingsGeneralPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -423,9 +424,7 @@ struct SettingsGeneralPage: View {
                 switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
                 switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .middle)
                 switchRow("Show pull requests (uses GitHub CLI)", on: state.pullRequestsOn,
-                          action: .togglePullRequests, place: .middle, enabled: state.githubCLIFound)
-                switchRow("Show external signals", on: state.showExternalSignals,
-                          action: .toggleExternalSignals, place: .last)
+                          action: .togglePullRequests, place: .last, enabled: state.githubCLIFound)
                 if let error = state.loginError { errorLine(error) }
             }
             usageGroup(state).padding(.top, groupGap)
@@ -455,7 +454,7 @@ struct SettingsGeneralPage: View {
                 if let error = state.claudeUsageError { errorLine(error) }
                 if let error = state.shownAgyUsageError { errorLine(error) }
             } else {
-                SettingsGroupFooter(text: usageFootnote(state, agyRow: agyRow))
+                SettingsGroupFooter(text: agyRow ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote)
             }
             ForEach(SystemRows.usageNotes(state), id: \.self) { note in
                 Text(note)
@@ -476,14 +475,6 @@ struct SettingsGeneralPage: View {
         } else if let action = row.action {
             switchRow(row.title, on: row.on, action: action, place: place, enabled: row.enabled)
         }
-    }
-
-    private func usageFootnote(_ state: SystemSettingsState, agyRow: Bool) -> String {
-        if state.claudeUsageOn {
-            return SystemRows.claudeCostFootnote + (agyRow
-                ? " Antigravity usage is read when a new session starts." : "")
-        }
-        return agyRow ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote
     }
 
     /// A refusal under a group: a red dot and the reason, in the footnote's place.
@@ -507,17 +498,6 @@ struct SettingsGeneralPage: View {
     @ViewBuilder
     private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace,
                            enabled: Bool = true) -> some View {
-        switchControl(title, on: on, action: action, place: place, enabled: enabled)
-        if action == .toggleClaudeUsage {
-            let state = model.systemState
-            switchControl("Show estimated session cost", on: state.claudeUsageOn && state.showClaudeCost,
-                          action: .toggleClaudeCost, place: .middle, enabled: state.canToggleClaudeCost)
-        }
-    }
-
-    @ViewBuilder
-    private func switchControl(_ title: String, on: Bool, action: SettingsAction, place: RowPlace,
-                               enabled: Bool) -> some View {
         let row = SettingsSwitchRow(title: title, on: on, dim: !enabled, hot: enabled && ui.isHot(action), place: place)
             .contentShape(Rectangle())
         if enabled { row.settingsTarget(action) } else { row }

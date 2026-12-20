@@ -780,8 +780,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.togglePullRequests)
         #expect(log.list == before, "no effect is asked for")
         #expect(model.systemState.showPullRequests, "the stored preference is left alone")
-        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleExternalSignals,
-                                  .toggleCodexUsage, .openWaitingShortcut])
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleCodexUsage, .openWaitingShortcut])
     }
 
     @Test func theSwitchDoesNothingOffTheGeneralPage() {
@@ -797,31 +796,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!log.list.contains(.setShowPullRequests(false)))
     }
 
-    @Test func externalSignalsStartOffAndCanBeToggledWithoutGitHubCLI() {
-        let log = EffectLog()
-        let model = opened(log, SystemSettingsState())
-        #expect(!model.systemState.githubCLIFound)
-        #expect(!model.systemState.showExternalSignals)
-        model.perform(.toggleExternalSignals)
-        #expect(!model.systemState.showExternalSignals)
-        #expect(!log.list.contains(.setShowExternalSignals(true)))
-
-        model.perform(.openPage(.general))
-        #expect(model.keyRows.contains(.toggleExternalSignals))
-        let before = log.list.count
-        for enabled in [true, false, true] {
-            model.perform(.toggleExternalSignals)
-            #expect(model.systemState.showExternalSignals == enabled)
-        }
-        #expect(Array(log.list.dropFirst(before)) == [
-            .setShowExternalSignals(true), .setShowExternalSignals(false), .setShowExternalSignals(true)
-        ])
-    }
-
     @Test func theGeneralPageFitsItsGroups() {
         #expect(SettingsLayout.general < SettingsLayout.full)
-        #expect(SettingsLayout.general == 320 + 3 * SettingsMetrics.rowHeight,
-                "the General switches, Usage group and waiting-shortcut row fit")
+        #expect(SettingsLayout.general == 320 + SettingsMetrics.rowHeight, "the Usage group and the waiting-shortcut row both fit")
     }
 
     @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
@@ -966,7 +943,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-                                  .toggleExternalSignals, .toggleCodexUsage, .openWaitingShortcut],
+                                  .toggleCodexUsage, .openWaitingShortcut],
                 "Claude's usage switch joins once its status has been read")
         model.updateSystem { $0.claudeUsage = .absent }
         #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
@@ -1299,7 +1276,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     /// What the General page's fakes hold.
     private final class Prefs_ {
         var login = false, hover = true, history = false, loginFails = false, pullRequests = true, gh = true
-        var externalSignals = false
     }
 
     private struct Rig {
@@ -1349,9 +1325,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 hoverOpen: { prefs.hover }, setHoverOpen: { prefs.hover = $0 },
                 keepHistoryOpen: { prefs.history }, setKeepHistoryOpen: { prefs.history = $0 },
                 showPullRequests: { prefs.pullRequests }, setShowPullRequests: { prefs.pullRequests = $0 },
-                githubCLIFound: { prefs.gh },
-                showExternalSignals: { prefs.externalSignals },
-                setShowExternalSignals: { prefs.externalSignals = $0 })
+                githubCLIFound: { prefs.gh })
             c.openExternal = { opened.value.append($0) }
             c.quitApp = { quits.value += 1 }
             let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic",
@@ -1600,24 +1574,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.togglePullRequests))
         #expect(!rig.prefs.hover && rig.prefs.history && rig.prefs.login && !rig.prefs.pullRequests)
         #expect(rig.model.system.openAtLogin)
-    }
-
-    @Test func theExternalSignalsSwitchAppliesTheStoredPreferenceToTheListener() {
-        let rig = Rig()
-        rig.prefs.externalSignals = true
-        var applied: [Bool] = []
-        let prefs = rig.prefs
-        rig.controller.retryExternalSocket = { applied.append(prefs.externalSignals) }
-        rig.gear()
-        rig.go(.general)
-        #expect(rig.model.systemState.showExternalSignals)
-        #expect(applied.isEmpty)
-
-        rig.controller.perform(.settings(.toggleExternalSignals))
-        #expect(!rig.prefs.externalSignals)
-        rig.controller.perform(.settings(.toggleExternalSignals))
-        #expect(rig.prefs.externalSignals)
-        #expect(applied == [false, true])
     }
 
     @Test func theSettingsReadWhetherGitHubCLIIsFoundAndTheStoredPreference() {
@@ -2167,7 +2123,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
-        let line = CGRect(x: ear + 20, y: notch.height + 310 + 2 * SettingsMetrics.rowHeight, width: 300, height: 18)
+        let line = CGRect(x: ear + 20, y: notch.height + 310, width: 300, height: 18)  // under the shortcut rows
         let with = try shot(.generalHotKeyInUse), without = try shot(.general)
         let (a, b) = (with.brightness(in: line), without.brightness(in: line))
         #expect(a.contains { $0 > 60 }, "something is drawn there")
