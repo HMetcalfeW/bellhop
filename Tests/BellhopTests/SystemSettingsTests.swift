@@ -800,34 +800,72 @@ private let updateFailed = HookState.updateFailed
         #expect(url != AboutInfo.repositoryURL)
     }
 
+    @Test func restoreIdentifiesTheBuildWhenTheVersionsAreTheSame() {
+        let target = RestoreTarget(version: "10.10.10", build: "12345678901", id: UUID())
+        let state = SystemSettingsState.release(.idle, version: "10.10.10", build: "12345678902",
+                                                recovery: .available(target))
+        #expect(state.restoreTarget == target)
+        #expect(SystemRows.restoreVersion(target, state: state) == "10.10.10 (build 12345678901)")
+        #expect(SystemRows.restoreVersion(target, state: .release(.idle)) == target.version)
+        #expect(SystemSettingsState.release(.checking, recovery: .available(target)).restoreTarget == nil)
+        var source = SystemSettingsState.healthy
+        source.recovery = .available(target)
+        #expect(source.restoreTarget == nil)
+    }
+
+    @Test func busyRecoveryHasNoUpdateActionAndFailureKeepsForwardUpdates() {
+        let target = RestoreTarget(version: "0.3.0", build: "3", id: UUID())
+        let offer = UpdateOffer(version: "0.3.4")
+        let phase = UpdatePhase.available(offer)
+        for recovery in [RecoveryPhase.saving, .restoring(target)] {
+            let state = SystemSettingsState.release(phase, recovery: recovery)
+            let row = SystemRows.recoveryUpdateRow(phase, state: state)
+            #expect(!row.isTarget && state.updateIntent == nil)
+            #expect(row.footnote == UpdateOffer.restartDetail)
+        }
+        let failed = SystemSettingsState.release(phase, recovery: .failed)
+        let row = SystemRows.recoveryUpdateRow(phase, state: failed)
+        #expect(row.intent == .install(offer) && row.level == .secondary)
+        #expect(row.footnote.contains("Release Notes"))
+    }
+
     @Test func aStateHasNoUpdaterUntilOneIsGiven() {
         #expect(SystemSettingsState().update == nil, "a source build")
         #expect(SystemSettingsState.healthy.update == nil)
         #expect(SystemSettingsState().updateChecksAutomatically)
     }
 
+    @Test func aRestoreFailureLabelsTheCheckIndependentlyOfAnEarlierUpdateFailure() {
+        let phase = UpdatePhase.failed(.unreachable)
+        let row = SystemRows.recoveryUpdateRow(phase, state: .release(phase, recovery: .failed))
+        #expect(row.title == "Check for Updates" && row.intent == .check)
+        #expect(row.footnote == "Couldn’t restore Bellhop. Open Release Notes for previous versions.")
+        let updateOnly = SystemRows.recoveryUpdateRow(phase, state: .release(phase))
+        #expect(updateOnly.title == "Try Again" && updateOnly.footnote == UpdateFailure.unreachable.sentence)
+    }
+
     // MARK: The Updates group's first row and its footnote, for every phase
 
     private typealias Expected = (title: String, value: String?, target: Bool, footnote: String)
     private static let quiet = "Bellhop checks GitHub once a day."
-    private static let restart = "Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then."
+    private static let restart = "Your sessions keep running while Bellhop restarts."
 
     private static let phaseRows: [(UpdatePhase, Expected)] = [
         (.idle, ("Check for Updates", nil, true, quiet)),
         (.checking, ("Checking…", nil, false, quiet)),
         (.upToDate, ("Check for Updates", "Up to date", true, quiet)),
-        (.available("0.3.1"), ("Update to 0.3.1", "Update", true, quiet)),
+        (.available(UpdateOffer(version: "0.3.1")), ("Update & Restart", "0.3.1", true, restart)),
         (.downloading("0.3.1", fraction: 0.42), ("Downloading 0.3.1…", "42%", false, quiet)),
         (.downloading("0.3.1", fraction: nil), ("Downloading 0.3.1…", nil, false, quiet)),
         (.downloading("0.3.1", fraction: 1), ("Downloading 0.3.1…", "100%", false, quiet)),
         (.preparing("0.3.1"), ("Preparing 0.3.1…", nil, false, quiet)),
-        (.ready("0.3.1"), ("Restart to Update", "0.3.1", true, restart)),
+        (.preparing("0.3.1", fraction: 0.5), ("Preparing 0.3.1…", "50%", false, quiet)),
         (.installing("0.3.1"), ("Installing 0.3.1…", nil, false, restart)),
-        (.failed(.unreachable), ("Check for Updates", nil, true, "Couldn't reach GitHub to check for updates.")),
-        (.failed(.wrongLocation), ("Check for Updates", nil, true, "Move Bellhop to your Applications folder to update it.")),
-        (.failed(.noPermission), ("Check for Updates", nil, true, "Bellhop doesn't have permission to replace itself here.")),
-        (.failed(.other(code: 4005)), ("Check for Updates", nil, true, "The update couldn't be installed (error 4005).")),
-        (.available("10.10.10"), ("Update to 10.10.10", "Update", true, quiet)),
+        (.failed(.unreachable), ("Try Again", nil, true, "Couldn't reach GitHub to check for updates.")),
+        (.failed(.wrongLocation), ("Try Again", nil, true, "Move Bellhop to your Applications folder to update it.")),
+        (.failed(.noPermission), ("Try Again", nil, true, "Bellhop doesn't have permission to replace itself here.")),
+        (.failed(.other(code: 4005)), ("Try Again", nil, true, "The update couldn't be installed (error 4005).")),
+        (.available(Snapshot.longUpdateOffer), ("Update & Restart", Snapshot.longUpdateOffer.version, true, restart)),
     ]
 
     @Test(arguments: phaseRows.indices)
@@ -837,6 +875,10 @@ private let updateFailed = HookState.updateFailed
         #expect(row.title == expected.title, "\(phase)")
         #expect(row.value == expected.value, "\(phase)")
         #expect(row.isTarget == expected.target, "\(phase)")
+        #expect(row.intent == phase.intent)
+        if let offer = phase.pendingOffer {
+            #expect(row.accessibilityLabel == "Update Bellhop to \(offer.version) and restart")
+        }
         #expect(row.footnote == expected.footnote, "\(phase)")
     }
 
@@ -848,11 +890,11 @@ private let updateFailed = HookState.updateFailed
     }
 
     @Test func withTheSwitchOffTheQuietFootnoteSaysSoAndTheOthersAreUnchanged() {
-        for phase in [UpdatePhase.idle, .checking, .upToDate, .available("0.3.1"), .downloading("0.3.1", fraction: 0.5),
+        for phase in [UpdatePhase.idle, .checking, .upToDate, .downloading("0.3.1", fraction: 0.5),
                       .preparing("0.3.1")] {
             #expect(SystemRows.updateRow(phase, automaticChecks: false).footnote == "Automatic checks are off.", "\(phase)")
         }
-        for phase in [UpdatePhase.ready("0.3.1"), .installing("0.3.1"), .failed(.unreachable)] {
+        for phase in [UpdatePhase.available(UpdateOffer(version: "0.3.1")), .installing("0.3.1"), .failed(.unreachable)] {
             #expect(SystemRows.updateRow(phase, automaticChecks: false)
                     == SystemRows.updateRow(phase, automaticChecks: true), "\(phase): about the update, not the checks")
         }
@@ -864,13 +906,36 @@ private let updateFailed = HookState.updateFailed
     }
 
     @Test func theFixtureStateCarriesAnUpdaterAndOnlyTheNamedStatesLackOne() {
-        let state = SystemSettingsState.release(.ready("0.3.1"))
-        #expect(state.update == .ready("0.3.1") && state.version == "0.3.0")
+        let state = SystemSettingsState.release(.installing("0.3.1"))
+        #expect(state.update == .installing("0.3.1") && state.version == "0.3.0")
         #expect(SystemSettingsState.healthy.update == nil)
     }
 }
 
 @Suite struct DemoStateTests {
+    @Test(arguments: [SettingsMenuDemoState.aboutUpdateAvailable, .aboutUpdateLong])
+    func forwardUpdateDemosCarryTheSameFullOfferOnBothSurfaces(demo: SettingsMenuDemoState) throws {
+        let state = demo.system
+        let phase = try #require(state.update)
+        let offer = try #require(phase.pendingOffer)
+        let expected = demo == .aboutUpdateLong ? Snapshot.longUpdateOffer : Snapshot.updateOffer
+        #expect(offer == expected)
+        #expect(offer.version.utf8.count == (demo == .aboutUpdateLong ? 64 : 5))
+        let row = SystemRows.recoveryUpdateRow(phase, state: state)
+        #expect(row.title == "Update & Restart" && row.value == expected.version)
+        #expect(row.intent == .install(expected))
+        let notice = Snapshot.updateNotice(.available(expected))
+        #expect(notice.title == "Bellhop \(expected.version) is available")
+        #expect(notice.button?.label == row.title && notice.button?.action == .update(.install(expected)))
+        #expect(notice.buttonAccessibilityLabel == "Update Bellhop to \(expected.version) and restart")
+        #expect(row.accessibilityLabel == notice.buttonAccessibilityLabel)
+    }
+
+    @Test func theForwardAndRestoreDemosUseTheSameMaximumLengthVersion() {
+        let restore = SettingsMenuDemoState.aboutRestoreConfirmLong.system
+        #expect(restore.restoreTarget?.version == Snapshot.longUpdateOffer.version)
+    }
+
     @Test func theNamedStatesSayWhatTheirNamesSay() {
         #expect(SystemRows.hooksSummary(.healthy).text == "Claude Code, Codex")
         #expect(SystemRows.hooksSummary(.codexUntrusted).text == "Codex needs repair")

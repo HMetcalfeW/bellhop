@@ -675,79 +675,129 @@ private struct ShortcutCaps: View {
 
 // MARK: - About
 
-/// The app, a link and the licence, then Quit. Quit is here and in the right-click menu, never on
-/// the root, so one stray click on the root cannot end the app.
+/// The app, updates, project links and licence, then Quit.
 struct SettingsAboutPage: View {
     let model: SettingsModel
     let ui: IslandUI
 
     var body: some View {
-        MenuPage(top: 16) {
-            HStack(spacing: 12) {
-                AboutIcon()
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Bellhop").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
-                    Text(SystemRows.versionLine(model.systemState)).font(.system(size: 11)).foregroundStyle(Theme.text3)
+        let state = model.systemState
+        SettingsScrollList(keyRows: { model.keyRows }, reveal: model.reveal) {
+            MenuPage(top: 16) {
+                HStack(spacing: 12) {
+                    AboutIcon()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Bellhop").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
+                        Text(SystemRows.versionLine(state))
+                            .font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, SettingsGrid.pad)
-            .frame(height: 40)
-            .accessibilityElement(children: .combine)
-            if let phase = model.systemState.update { updatesGroup(phase, model.systemState).padding(.top, groupGap) }
-            VStack(spacing: 0) {
-                SettingsRow(place: .first, hot: ui.isHot(.openRepository)) {
-                    Text("GitHub").font(.system(size: 13)).foregroundStyle(Theme.text1)
-                    Spacer(minLength: 12)
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(SettingsText.tertiary(hot: ui.isHot(.openRepository)))
+                .padding(.horizontal, SettingsGrid.pad)
+                .frame(minHeight: 40)
+                .accessibilityElement(children: .combine)
+                if let phase = state.update { updatesGroup(phase, state).padding(.top, groupGap) }
+                VStack(spacing: 0) {
+                    externalRow("GitHub", action: .openRepository, place: .first)
+                    externalRow("Feedback or Report an Issue", action: .openFeedback, place: .middle)
+                    SettingsRow(place: .last) {
+                        Text("License").font(.system(size: 13)).foregroundStyle(Theme.text1)
+                        Spacer(minLength: 12)
+                        Text(AboutInfo.license).font(.system(size: 13)).foregroundStyle(Theme.text2)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("License")
+                    .accessibilityValue(AboutInfo.license)
                 }
-                .contentShape(Rectangle())
-                .accessibilityLabel("GitHub")
-                .settingsTarget(.openRepository)
-                SettingsRow(place: .last) {
-                    Text("License").font(.system(size: 13)).foregroundStyle(Theme.text1)
-                    Spacer(minLength: 12)
-                    Text(AboutInfo.license).font(.system(size: 13)).foregroundStyle(Theme.text2)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("License")
-                .accessibilityValue(AboutInfo.license)
+                .padding(.top, groupGap)
+                quitRow(enabled: state.canQuit).padding(.top, groupGap)
             }
-            .padding(.top, groupGap)
-            SettingsRow(hot: ui.isHot(.quit)) {
-                Text("Quit Bellhop").font(.system(size: 13)).foregroundStyle(Theme.text1)
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
-            .accessibilityLabel("Quit Bellhop")
-            .settingsTarget(.quit)
-            .padding(.top, groupGap)
         }
     }
 
-    /// Check for Updates (or Update, or Restart: one row for the phase), the automatic-check switch
-    /// and the notes link, with the line that says what the checks do under them.
+    @ViewBuilder
+    private func quitRow(enabled: Bool) -> some View {
+        let row = SettingsRow(hot: enabled && ui.isHot(.quit)) {
+            Text("Quit Bellhop").font(.system(size: 13)).foregroundStyle(enabled ? Theme.text1 : Theme.text3)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .accessibilityLabel("Quit Bellhop")
+        if enabled { row.settingsTarget(.quit) } else { row.disabled(true) }
+    }
+
+    private func externalRow(_ title: String, action: SettingsAction, place: RowPlace) -> some View {
+        SettingsRow(place: place, hot: ui.isHot(action)) {
+            Text(title).font(.system(size: 13)).foregroundStyle(Theme.text1)
+            Spacer(minLength: 12)
+            Image(systemName: "arrow.up.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(SettingsText.tertiary(hot: ui.isHot(action)))
+                .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .accessibilityLabel(title)
+        .settingsTarget(action)
+    }
+
     private func updatesGroup(_ phase: UpdatePhase, _ state: SystemSettingsState) -> some View {
-        let row = SystemRows.updateRow(phase, automaticChecks: state.updateChecksAutomatically)
+        let row = SystemRows.recoveryUpdateRow(phase, state: state)
         return VStack(spacing: 0) {
             updateRow(row)
             SettingsSwitchRow(title: "Check Automatically", on: state.updateChecksAutomatically,
                               hot: ui.isHot(.toggleUpdateChecks), place: .middle)
                 .contentShape(Rectangle())
                 .settingsTarget(.toggleUpdateChecks)
-            SettingsRow(place: .last, hot: ui.isHot(.openReleases)) {
-                Text("Release Notes").font(.system(size: 13)).foregroundStyle(Theme.text1)
-                Spacer(minLength: 12)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(SettingsText.tertiary(hot: ui.isHot(.openReleases)))
+            externalRow("Release Notes", action: .openReleases, place: state.restoreTarget == nil ? .last : .middle)
+            if let question = model.confirmingRestore {
+                restoreConfirmation(question, state: state)
+            } else if let target = state.restoreTarget {
+                restoreRow(target, state: state)
             }
-            .contentShape(Rectangle())
-            .accessibilityLabel("Release Notes")
-            .settingsTarget(.openReleases)
             footnote(row)
+        }
+    }
+
+    private func restoreRow(_ target: RestoreTarget, state: SystemSettingsState) -> some View {
+        let action = SettingsAction.requestRestore(target)
+        let title = "Restore Bellhop \(SystemRows.restoreVersion(target, state: state))…"
+        return SettingsRow(place: .last, hot: ui.isHot(action)) {
+            Text(title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(2)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .accessibilityLabel(title)
+        .settingsTarget(action)
+    }
+
+    private func restoreConfirmation(_ question: RestoreConfirmation, state: SystemSettingsState) -> some View {
+        let target = question.target
+        let includesBuild = target.version == state.version
+        let exactVersion = SystemRows.restoreVersion(target, state: state)
+        let cancel = SettingsAction.cancelRestore(question)
+        let confirm = SettingsAction.confirmRestore(question)
+        return SettingsRow(height: SettingsLayout.restoreQuestion(includesBuild: includesBuild), place: .last) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Restore Bellhop \(target.version)?")
+                    .font(.system(size: 13)).foregroundStyle(Theme.text1)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                if includesBuild {
+                    Text("Build \(target.build)")
+                        .font(.system(size: 11)).foregroundStyle(Theme.text2)
+                }
+                HStack(spacing: 8) {
+                    Text("Older versions may lack security fixes.")
+                        .font(.system(size: 11)).foregroundStyle(Theme.text2)
+                    Spacer(minLength: 0)
+                    SettingsGroupButton(label: "Cancel", hot: ui.isHot(cancel))
+                        .settingsTarget(cancel)
+                    SettingsSmallPrimaryButton(label: "Restore & Restart", hot: ui.isHot(confirm))
+                        .accessibilityLabel("Restore Bellhop \(exactVersion) and restart")
+                        .settingsTarget(confirm)
+                }
+            }
         }
     }
 
@@ -767,22 +817,28 @@ struct SettingsAboutPage: View {
     /// The row is a target only where the phase offers an action; otherwise it is dimmed like a busy hook switch.
     @ViewBuilder
     private func updateRow(_ row: UpdateRow) -> some View {
-        let action = SettingsAction.updatePrimary
-        let drawn = SettingsRow(place: .first, hot: row.isTarget && ui.isHot(action)) {
-            // Only the words are dimmed: the row keeps its fill, like the group it belongs to.
+        let action = row.intent.map(SettingsAction.update)
+        let offersInstall: Bool = switch row.intent {
+        case .install: true
+        default: false
+        }
+        let drawn = SettingsRow(place: .first, hot: action.map(ui.isHot) ?? false) {
             Group {
-                Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1)
+                    .lineLimit(row.value == nil ? 2 : 1).minimumScaleFactor(0.8)
+                    .layoutPriority(offersInstall ? 1 : 0)
                 Spacer(minLength: 12)
                 if let value = row.value {
                     Text(value).font(.system(size: 13)).foregroundStyle(Theme.text2).lineLimit(1)
+                        .minimumScaleFactor(offersInstall ? 0.75 : 1)
                 }
             }
-            .opacity(row.isTarget ? 1 : 0.4)
+            .opacity(row.isTarget ? 1 : 0.75)
         }
         .contentShape(Rectangle())
-        .accessibilityLabel(row.title)
+        .accessibilityLabel(row.accessibilityLabel)
         .accessibilityValue(row.value ?? "")
-        if row.isTarget { drawn.settingsTarget(action) } else { drawn }
+        if let action { drawn.settingsTarget(action) } else { drawn }
     }
 }
 

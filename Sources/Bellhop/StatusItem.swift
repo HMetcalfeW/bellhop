@@ -8,13 +8,15 @@ struct StatusItemContent: Equatable {
     var count: RowText.WingCount?
     var tooltip = "Bellhop"
     var signalCount = 0
+    var pendingVersion: String?
 
     var isIdle: Bool { dots.isEmpty && count == nil && signalCount == 0 }
 
     /// Idle with no sessions, or when every session is quiet (the island's own rule); otherwise the
     /// island's wing dots and count.
-    static func make(_ sessions: [AgentSession], now: Date, signalCount: Int = 0) -> StatusItemContent {
-        var content = StatusItemContent(signalCount: signalCount)
+    static func make(_ sessions: [AgentSession], now: Date, signalCount: Int = 0,
+                     pendingUpdate: UpdateOffer? = nil) -> StatusItemContent {
+        var content = StatusItemContent(signalCount: signalCount, pendingVersion: pendingUpdate?.version)
         var parts: [String] = []
         if !sessions.isEmpty, !RowText.isQuiet(sessions, now: now) {
             content.dots = RowText.wingDots(sessions)
@@ -22,6 +24,7 @@ struct StatusItemContent: Equatable {
             if let label = RowText.headerRight(sessions)?.text { parts.append(label) }
         }
         if signalCount > 0 { parts.append("\(signalCount) signal\(signalCount == 1 ? "" : "s")") }
+        if let pendingUpdate { parts.append("Update \(pendingUpdate.version) available") }
         if !parts.isEmpty { content.tooltip = "Bellhop: " + parts.joined(separator: " · ") }
         return content
     }
@@ -35,32 +38,54 @@ enum StatusItemImage {
     static let dotSpacing: CGFloat = 4
     static let countDot: CGFloat = 6
     static let sidePadding: CGFloat = 4
+    private static let groupSpacing: CGFloat = 8
+    private static let updateWidth: CGFloat = 14
     private static let countFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
     static func make(_ content: StatusItemContent) -> NSImage {
-        content.isIdle ? idle() : live(content)
+        content.isIdle ? idle(hasUpdate: content.pendingVersion != nil) : live(content)
     }
 
-    private static func idle() -> NSImage {
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        let image = NSImage(systemSymbolName: "bell.fill", accessibilityDescription: "Bellhop")?
-            .withSymbolConfiguration(config) ?? NSImage(size: NSSize(width: 18, height: height))
+    private static func idle(hasUpdate: Bool) -> NSImage {
+        let bell = symbol("bell.fill") ?? NSImage(size: NSSize(width: 18, height: height))
+        guard hasUpdate, let update = symbol(UpdateOffer.symbol) else {
+            bell.isTemplate = true
+            return bell
+        }
+        let updateX = bell.size.width + 4
+        let size = NSSize(width: updateX + updateWidth, height: height)
+        let image = NSImage(size: size, flipped: false) { _ in
+            bell.draw(in: NSRect(x: 0, y: (height - bell.size.height) / 2,
+                                 width: bell.size.width, height: bell.size.height))
+            update.draw(in: updateRect(at: updateX))
+            return true
+        }
         image.isTemplate = true
         return image
     }
 
-    /// The width of the live image: padding, the dots, a gap, then the count dot and number.
+    private static func updateRect(at x: CGFloat) -> NSRect {
+        NSRect(x: x, y: (height - updateWidth) / 2, width: updateWidth, height: updateWidth)
+    }
+
+    private static func symbol(_ name: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    /// Width of the visible groups with spacing and side padding.
     static func liveWidth(_ content: StatusItemContent) -> CGFloat {
         let dots = CGFloat(content.dots.count)
         var width = dots * dotDiameter + max(dots - 1, 0) * dotSpacing
         if let count = content.count { width += groupWidth(count.count, following: width > 0) }
         if content.signalCount > 0 { width += groupWidth(content.signalCount, following: width > 0) }
+        if content.pendingVersion != nil { width += groupSpacing + updateWidth }
         width += 2 * sidePadding
         return width
     }
 
     private static func groupWidth(_ count: Int, following: Bool) -> CGFloat {
-        (following ? 8 : 0) + countDot + 4 + ceil(countText(count).size().width)
+        (following ? groupSpacing : 0) + countDot + 4 + ceil(countText(count).size().width)
     }
 
     private static func countText(_ count: Int, color: NSColor = .labelColor) -> NSAttributedString {
@@ -83,14 +108,23 @@ enum StatusItemImage {
             if content.signalCount > 0 {
                 drawGroup(content.signalCount, color: .secondaryLabelColor, hollow: true, at: &x)
             }
+            if content.pendingVersion != nil {
+                let color = NSColor.labelColor.usingColorSpace(.sRGB) ?? .labelColor
+                let tint = NSImage.SymbolConfiguration(paletteColors: [color])
+                let update = symbol(UpdateOffer.symbol)?.withSymbolConfiguration(tint)
+                update?.isTemplate = false
+                update?.draw(in: updateRect(at: x + groupSpacing))
+            }
             return true
         }
         image.isTemplate = false
+        // AppKit can draw the same status image under a new menu bar appearance.
+        image.cacheMode = .never
         return image
     }
 
     private static func drawGroup(_ count: Int, color: NSColor, hollow: Bool, at x: inout CGFloat) {
-        if x > sidePadding { x += 8 }
+        if x > sidePadding { x += groupSpacing }
         let mark = NSRect(x: x, y: (height - countDot) / 2, width: countDot, height: countDot)
         if hollow {
             color.setStroke()

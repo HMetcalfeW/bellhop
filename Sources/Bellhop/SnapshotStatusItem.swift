@@ -23,9 +23,12 @@ extension Snapshot {
         writeStatusItemShot(url("16-status-item-needs-you"), content: StatusItemContent.make(full.ordered, now: Date()), panel: .none)
         writeStatusItemShot(url("16-status-item-panel"), content: StatusItemContent.make(full.ordered, now: Date()),
                             panel: .island(store: full, history: recent, mode: .expanded, peek: nil))
-        writeStatusItemShot(url("16-status-item-notice"), content: StatusItemContent.make(full.ordered, now: Date()),
+        writeStatusItemShot(url("16-status-item-update-idle"),
+                            content: StatusItemContent.make([], now: Date(), pendingUpdate: updateOffer), panel: .none)
+        writeStatusItemShot(url("16-status-item-notice"),
+                            content: StatusItemContent.make(full.ordered, now: Date(), pendingUpdate: updateOffer),
                             panel: .island(store: full, history: recent, mode: .expanded, peek: nil,
-                                           notices: [updateNotice(.available("0.3.1"))]))
+                                           notices: [updateNotice(.available(updateOffer))]))
         writeStatusItemShot(url("16-status-item-peek"), content: StatusItemContent.make(full.ordered, now: Date()),
                             panel: .island(store: full, history: recent, mode: .peek, peek: "d2"))
         writeStatusItemShot(url("16-status-item-settings"), content: StatusItemContent.make(full.ordered, now: Date()),
@@ -85,7 +88,9 @@ extension Snapshot {
         .frame(width: w, height: h, alignment: .topLeading)
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
-        write(view, url)
+        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+            write(view, url)
+        }
     }
 
     /// A stand-in for wallpaper and a plain menu bar, with Bellhop's item before the clock.

@@ -15,7 +15,12 @@ from xml.parsers.expat import ExpatError
 
 NAME = re.compile(r"Bellhop-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-([1-9][0-9]*)\.zip\Z")
 PLIST = "Bellhop.app/Contents/Info.plist"
-REQUIRED = (PLIST, "Bellhop.app/Contents/MacOS/Bellhop", "Bellhop.app/Contents/MacOS/bellhop-hook")
+REQUIRED = (
+    PLIST,
+    "Bellhop.app/Contents/MacOS/Bellhop",
+    "Bellhop.app/Contents/MacOS/bellhop-hook",
+    "Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle",
+)
 
 # The cask's `uninstall script:` runs this with `sh -c`, the hook program's path as $1. Homebrew runs
 # the same stanza when it replaces the old version on `brew upgrade` or `brew reinstall`, and gives
@@ -73,6 +78,7 @@ def generate(archive, tap):
   desc "Home for coding agents in the MacBook notch"
   homepage "https://github.com/HMetcalfeW/bellhop"
 
+  auto_updates true
   depends_on macos: :sonoma
 
   app "Bellhop.app"
@@ -87,6 +93,8 @@ def generate(archive, tap):
 
   zap trash: [
     "~/Library/Application Support/Bellhop",
+    "~/Library/Caches/dev.bellhop.app",
+    "~/Library/HTTPStorages/dev.bellhop.app",
     "~/Library/Preferences/dev.bellhop.app.plist",
   ]
 

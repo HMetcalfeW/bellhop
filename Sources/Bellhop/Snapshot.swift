@@ -138,20 +138,19 @@ enum Snapshot {
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
                      notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
                 Shot(name: "16-collapsed-notice-app-update", store: full, history: history, mode: .collapsed,
-                     notices: [updateNotice(.available("0.3.1"))]),
+                     notices: [updateNotice(.available(updateOffer))]),
                 Shot(name: "16-notice-app-update-available", store: full, history: recent, mode: .expanded,
-                     notices: [updateNotice(.available("0.3.1"))]),
+                     notices: [updateNotice(.available(updateOffer))]),
                 Shot(name: "16-notice-app-update-available-hover", store: full, history: recent, mode: .expanded,
-                     hover: .notice(.update), notices: [updateNotice(.available("0.3.1"))]),
+                     hover: .notice(.update(.install(updateOffer))), notices: [updateNotice(.available(updateOffer))]),
                 Shot(name: "16-notice-app-update-downloading", store: full, history: recent, mode: .expanded,
                      notices: [updateNotice(.downloading("0.3.1", fraction: 0.42))]),
-                Shot(name: "16-notice-app-update-ready", store: full, history: recent, mode: .expanded,
-                     notices: [updateNotice(.ready("0.3.1"))]),
+                Shot(name: "16-notice-app-update-installing", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.installing("0.3.1"))]),
                 Shot(name: "16-notice-app-update-failed", store: full, history: recent, mode: .expanded,
                      notices: [updateNotice(.failed(.unreachable))]),
-                // The longest version string the title and its button have to share a row with.
                 Shot(name: "16-notice-app-update-long", store: full, history: recent, mode: .expanded,
-                     notices: [updateNotice(.available("10.10.10"))]),
+                     notices: [updateNotice(.available(longUpdateOffer))]),
                 Shot(name: "17-expanded-smart-titles", store: smart, history: noHistory, mode: .expanded),
                 Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
                 Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
@@ -165,6 +164,11 @@ enum Snapshot {
                 visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 958)))
             let failure = demoStore(only: ["d6"])
             shots += [
+                Shot(name: "18-collapsed-update-idle-real-notch", store: empty, history: noHistory,
+                     mode: .collapsed, notices: [updateNotice(.available(updateOffer))], placement: realNotch),
+                Shot(name: "18-collapsed-update-busy-real-notch", store: ApprovalDemo.queue.store, history: noHistory,
+                     mode: .collapsed, notices: [updateNotice(.available(updateOffer))], approval: .queue,
+                     placement: realNotch, signals: .pinned),
                 Shot(name: "18-decision-bell-real-notch", store: ApprovalDemo.queue.store, history: noHistory,
                      mode: .collapsed, approval: .queue, placement: realNotch,
                      appearance: AppearancePreferences(palette: .glacier, finish: .rim)),
@@ -276,6 +280,10 @@ enum Snapshot {
         icons.enabled = localIcons
         if localIcons { for agent in ["claude", "codex", "agy"] { icons.resolveNow(agent: agent) } }
     }
+
+    static let updateOffer = UpdateOffer(version: "0.3.1")
+    // Match the restore verifier's 64-byte version limit.
+    static let longUpdateOffer = UpdateOffer(version: "12345678901234567890.123456789012345678901.123456789012345678901")
 
     /// The updater's notice for a phase in a shot; every phase used here has one.
     static func updateNotice(_ phase: UpdatePhase) -> StatusNotice {

@@ -62,6 +62,24 @@ struct SystemSettingsState: Equatable {
     var build = "1"
     /// The updater's phase. Nil when this build has no updater (a source build): About then draws no Updates group.
     var update: UpdatePhase?
+    var recovery: RecoveryPhase = .unavailable
+
+    var canQuit: Bool {
+        if case .restoring = recovery { return false }
+        return true
+    }
+
+    var updateIntent: UpdateIntent? {
+        switch recovery {
+        case .saving, .restoring: nil
+        default: update?.intent
+        }
+    }
+
+    var restoreTarget: RestoreTarget? {
+        guard updateIntent != nil, case .available(let target) = recovery else { return nil }
+        return target
+    }
     /// The Check Automatically switch, as the updater holds it.
     var updateChecksAutomatically = true
 
@@ -188,6 +206,7 @@ enum AboutInfo {
     /// The https form of the repository's `origin` remote. A compile-time constant: the About row
     /// opens this and never a URL taken from data, so the openURL allow-list is not involved.
     static let repositoryURL = URL(string: "https://github.com/HMetcalfeW/bellhop")!
+    static let feedbackURL = URL(string: "https://github.com/HMetcalfeW/bellhop/issues/new/choose")!
     static let license = "MIT"
     /// The repository's releases page, a compile-time constant like `repositoryURL`: About's Release
     /// Notes row opens this and never a URL from an appcast.
@@ -198,8 +217,12 @@ enum AboutInfo {
 struct UpdateRow: Equatable {
     var title: String
     var value: String?
-    /// False while a step runs: the row is drawn at 40 % and is not a target.
-    var isTarget: Bool
+    var intent: UpdateIntent?
+    var isTarget: Bool { intent != nil }
+    var accessibilityLabel: String {
+        if case .install(let offer) = intent { return offer.accessibilityLabel }
+        return title
+    }
     var footnote: String
     /// A failure's sentence is drawn in secondary grey, every other footnote in tertiary.
     var level: HookStatusLevel
@@ -588,33 +611,54 @@ enum SystemRows {
 
     static let updateChecksFootnote = "Bellhop checks GitHub once a day."
     static let updateChecksOffFootnote = "Automatic checks are off."
-    static let restartFootnote = "Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then."
 
     /// The Check for Updates row for a phase, and the footnote under the group.
     static func updateRow(_ phase: UpdatePhase, automaticChecks: Bool) -> UpdateRow {
         let quiet = automaticChecks ? updateChecksFootnote : updateChecksOffFootnote
-        func row(_ title: String, value: String? = nil, target: Bool, footnote: String? = nil,
+        func row(_ title: String, value: String? = nil, footnote: String? = nil,
                  level: HookStatusLevel = .tertiary) -> UpdateRow {
-            UpdateRow(title: title, value: value, isTarget: target, footnote: footnote ?? quiet, level: level)
+            UpdateRow(title: title, value: value, intent: phase.intent, footnote: footnote ?? quiet, level: level)
         }
         switch phase {
-        case .idle: return row("Check for Updates", target: true)
-        case .checking: return row("Checking…", target: false)
-        case .upToDate: return row("Check for Updates", value: "Up to date", target: true)
-        case .available(let version): return row("Update to \(version)", value: "Update", target: true)
+        case .idle: return row("Check for Updates")
+        case .checking: return row("Checking…")
+        case .upToDate: return row("Check for Updates", value: "Up to date")
+        case .available(let offer):
+            return row("Update & Restart", value: offer.version, footnote: UpdateOffer.restartDetail)
         case .downloading(let version, let fraction):
-            return row("Downloading \(version)…", value: fraction.map { "\(Int(($0 * 100).rounded()))%" }, target: false)
-        case .preparing(let version): return row("Preparing \(version)…", target: false)
-        case .ready(let version):
-            return row("Restart to Update", value: version, target: true, footnote: restartFootnote)
+            return row("Downloading \(version)…", value: UpdatePhase.percentage(fraction))
+        case .preparing(let version, let fraction):
+            return row("Preparing \(version)…", value: UpdatePhase.percentage(fraction))
         case .installing(let version):
-            return row("Installing \(version)…", target: false, footnote: restartFootnote)
+            return row("Installing \(version)…", footnote: UpdateOffer.restartDetail)
         case .failed(let failure):
-            return row("Check for Updates", target: true, footnote: failure.sentence, level: .secondary)
+            return row("Try Again", footnote: failure.sentence, level: .secondary)
         }
     }
 
-    /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
+    static func recoveryUpdateRow(_ phase: UpdatePhase, state: SystemSettingsState) -> UpdateRow {
+        var row = updateRow(phase, automaticChecks: state.updateChecksAutomatically)
+        switch state.recovery {
+        case .saving:
+            row = UpdateRow(title: "Saving Previous Version…", intent: nil,
+                            footnote: UpdateOffer.restartDetail, level: .tertiary)
+        case .restoring(let target):
+            row = UpdateRow(title: "Restoring Bellhop \(restoreVersion(target, state: state))…", intent: nil,
+                            footnote: UpdateOffer.restartDetail, level: .tertiary)
+        case .failed:
+            if case .failed = phase { row.title = "Check for Updates" }
+            row.footnote = "Couldn’t restore Bellhop. Open Release Notes for previous versions."
+            row.level = .secondary
+        default: break
+        }
+        return row
+    }
+
+    static func restoreVersion(_ target: RestoreTarget, state: SystemSettingsState) -> String {
+        target.version == state.version ? "\(target.version) (build \(target.build))" : target.version
+    }
+
+    /// Includes the build number when the bundle carries one.
     static func versionLine(_ state: SystemSettingsState) -> String {
         state.build.isEmpty ? "Version \(state.version)" : "Version \(state.version) (\(state.build))"
     }
@@ -710,11 +754,12 @@ extension SystemSettingsState {
 extension SystemSettingsState {
     /// A release build, which has an updater, in the given phase. The installed version is 0.3.0.
     static func release(_ phase: UpdatePhase, version: String = "0.3.0", build: String = "3",
-                        automaticChecks: Bool = true) -> SystemSettingsState {
+                        automaticChecks: Bool = true, recovery: RecoveryPhase = .unavailable) -> SystemSettingsState {
         var state = SystemSettingsState.healthy
         state.version = version
         state.build = build
         state.update = phase
+        state.recovery = recovery
         state.updateChecksAutomatically = automaticChecks
         return state
     }

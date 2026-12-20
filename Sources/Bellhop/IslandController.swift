@@ -264,7 +264,7 @@ final class IslandController: NSObject {
     /// Bellhop's own updater. Nil in a source build and in tests until one is set: About then has no
     /// Updates group and no update action does anything. Setting it starts following its phase.
     var updates: UpdateModel? {
-        didSet { followUpdates() }
+        didSet { followUpdates(replacingUpdater: oldValue !== updates) }
     }
     private var updatesEpoch = 0
     /// Ends the app. Tests replace it.
@@ -339,6 +339,9 @@ final class IslandController: NSObject {
     /// True while a peek has a close scheduled; a peek held open by the pointer has none.
     var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
+    var hoverFuseArmed: Bool { openWork != nil }
+    /// The screen position where an update widened the collapsed island under a resting pointer.
+    private var updateHoverAnchor: CGPoint?
     private var jumpAttempt: UUID?
     private var signalJumpAttempt: UUID?
     private var runningJump: UUID?
@@ -414,7 +417,7 @@ final class IslandController: NSObject {
     private var targetUnderPointer: IslandTarget?
     private var targetChangedAt: TimeInterval?
     /// Where the pointer stood when the rows last moved under it; moving away from it is a new aim.
-    private var changeAnchor: CGPoint?
+    private var changeAnchor: (local: CGPoint?, screen: CGPoint)?
     /// The last scroll event, so rows that moved with a scroll are not mistaken for a reflow.
     private var lastScrollAt: TimeInterval?
     /// Whether the latest read of the pointer found it moved by more than `Motion.reaimDistance`.
@@ -640,14 +643,41 @@ final class IslandController: NSObject {
         readGeneral()
     }
 
-    /// Gives a freshly built settings model the updater's phase and switch.
     private func readUpdates() {
-        guard let updates else { return }
-        let (phase, automatic) = MainActor.assumeIsolated { (updates.phase, updates.automaticChecks) }
-        settingsModel?.updateSystem {
-            $0.update = phase
-            $0.updateChecksAutomatically = automatic
+        let (phase, automatic, recovery) = MainActor.assumeIsolated {
+            (updates?.phase, updates?.automaticChecks, updates?.recoveryPhase ?? .unavailable)
         }
+        applyUpdateSettings(phase, automatic: automatic, recovery: recovery)
+    }
+
+    private func applyUpdateSettings(_ phase: UpdatePhase?, automatic: Bool?, recovery: RecoveryPhase,
+                                     replacingUpdater: Bool = false) {
+        guard let model = settingsModel else { return }
+        let showingAbout = ui.settingsOpen && model.route == .about
+        let previousRows = showingAbout ? model.keyRows : []
+        let height = frameSize.height
+        let oldPageHeight = model.pageHeight
+        if replacingUpdater { model.dismissRestoreConfirmation() }
+        model.updateSystem {
+            $0.update = phase
+            if let automatic { $0.updateChecksAutomatically = automatic }
+            if case .available = recovery, ui.notices.contains(.restartAfterUpdate) {
+                $0.recovery = .unavailable
+            } else {
+                $0.recovery = recovery
+            }
+        }
+        guard showingAbout else { return }
+        if previousRows != model.keyRows { settingsRouteChangedAt = now }
+        if oldPageHeight != model.pageHeight { frameChanged(from: height) }
+        clearStaleAboutHover(model)
+    }
+
+    private func clearStaleAboutHover(_ model: SettingsModel) {
+        guard case .settings(let action) = ui.hovered,
+              action.requiresOpenAbout, !model.keyRows.contains(action) else { return }
+        ui.keyHighlighted = false
+        ui.hovered = nil
     }
 
     /// The model behind the Agents page's "Restart to apply", over the live store and the live stop and
@@ -858,11 +888,13 @@ final class IslandController: NSObject {
                 self.trackStatusItem()
             }
         }
-        statusItem?.update(StatusItemContent.make(sessions, now: wallClock(), signalCount: pinnedSignals.indicatorCount))
+        refreshStatusItem(sessions)
     }
 
-    private func refreshStatusItem() {
-        statusItem?.update(StatusItemContent.make(store.ordered, now: wallClock(), signalCount: pinnedSignals.indicatorCount))
+    private func refreshStatusItem(_ sessions: [AgentSession]? = nil) {
+        statusItem?.update(StatusItemContent.make(sessions ?? store.ordered, now: wallClock(),
+                                                 signalCount: pinnedSignals.indicatorCount,
+                                                 pendingUpdate: ui.notices.pendingUpdate))
     }
 
     /// With the menu bar item the panel exists on screen only while the island is open or peeking.
@@ -1176,14 +1208,19 @@ final class IslandController: NSObject {
         // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
         let hidden = presentation == .statusItem && shown == .collapsed
         let inside = !hidden && (p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false)
+        if shown != .collapsed || screen != updateHoverAnchor { updateHoverAnchor = nil }
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
-        let previous = lastPointer
-        if let p, let last = lastPointer {
-            pointerReaimed = hypot(p.x - last.x, p.y - last.y) >= Motion.reaimDistance
+        // Moving the panel under a still pointer must not count as aiming at an install.
+        let aimingAtInstall = target?.isUpdateNoticeInstall == true
+        let aimPoint = aimingAtInstall ? screen : p
+        let previousAim = aimingAtInstall ? lastPointerOnScreen : lastPointer
+        let aimMoved = aimPoint != previousAim
+        if let aimPoint, let previousAim {
+            pointerReaimed = hypot(aimPoint.x - previousAim.x, aimPoint.y - previousAim.y) >= Motion.reaimDistance
         } else {
-            pointerReaimed = moved  // arriving or leaving
+            pointerReaimed = aimMoved  // arriving or leaving
         }
         lastPointer = p
         let staleSelection = clearStaleRestoredHighlight()
@@ -1203,22 +1240,24 @@ final class IslandController: NSObject {
         if !ui.keyHighlighted, ui.hovered != highlight { ui.hovered = highlight }
         // A different row under a pointer that did not move: the rows moved, not the pointer. The
         // × appearing on the hovered row is the same row.
-        // Not when a scroll moved them: the highlight follows the scroll and the owner is watching it.
-        let scrolling = lastScrollAt.map { t - $0 < Motion.scrollWindow } ?? false
+        // The highlight follows the scrolling list. The install notice sits outside that list.
+        let scrolling = !aimingAtInstall && (lastScrollAt.map { t - $0 < Motion.scrollWindow } ?? false)
         // A small nudge that crosses a row's edge changed the target by moving the pointer, not the rows:
         // the rows are what moved only if the old spot now holds another target.
         let rowsMoved: Bool
-        if moved, let previous, shown != .collapsed {
+        if aimMoved, let previousAim, shown != .collapsed {
+            let previous = aimingAtInstall ? host.islandPoint(fromWindow: panel.convertPoint(fromScreen: previousAim)) : previousAim
             rowsMoved = !Self.sameRow(hit(previous), targetUnderPointer)
         } else {
             rowsMoved = !Self.sameRow(target, targetUnderPointer)
         }
         if !pointerReaimed, !scrolling, rowsMoved {
             targetChangedAt = t
-            changeAnchor = p
+            changeAnchor = (local: p, screen: screen)
         }
         // The owner moved the pointer after the rows did: that is a new aim, so nothing is held back.
-        if let anchor = changeAnchor, let p, hypot(p.x - anchor.x, p.y - anchor.y) >= Motion.reaimDistance {
+        let anchor = aimingAtInstall ? changeAnchor?.screen : changeAnchor?.local
+        if let anchor, let aimPoint, hypot(aimPoint.x - anchor.x, aimPoint.y - anchor.y) >= Motion.reaimDistance {
             targetChangedAt = nil
             changeAnchor = nil
         }
@@ -1289,7 +1328,7 @@ final class IslandController: NSObject {
         let collapsed = ui.mode == .collapsed
         let timer = hover.sample(
             at: t, point: point,
-            inside: collapsed && ui.hovering,
+            inside: collapsed && ui.hovering && updateHoverAnchor == nil,
             eligible: collapsed && Prefs.hoverOpen && presentation == .notch,
             pinnedTop: (point?.y ?? .infinity) <= Motion.topPin
         )
@@ -1495,21 +1534,43 @@ final class IslandController: NSObject {
     /// Shows a notice. The first time it appears while the island is closed, the island opens
     /// itself for the passive dwell, once; the dot stays until the notice is cleared.
     func raiseNotice(_ notice: StatusNotice, announce: Bool = true) {
+        let outside = notice.kind == .appUpdate ? pointerOutsideCollapsedNotch() : nil
+        if notice.kind == .restartAfterUpdate, isRestoringUpdate { return }
         let isNew = ui.notices.raise(notice)
+        if notice.kind == .restartAfterUpdate { readUpdates() }
         syncFrame(for: ui.mode)
+        // The newly covered point is a layout change. Keep it outside the hover dwell until the
+        // pointer moves on screen, while still letting the user click the wider island.
+        if let outside, bodyRect.contains(outside.point) { updateHoverAnchor = outside.screen }
         guard isNew, announce, ui.mode == .collapsed else { return }
         set(.expanded, opener: .notice)
+    }
+
+    private func pointerOutsideCollapsedNotch() -> (screen: CGPoint, point: CGPoint)? {
+        guard ui.mode == .collapsed, presentation == .notch, let panel, let host else { return nil }
+        let screen = pointerLocation()
+        let point = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: screen))
+        guard !InteractionPolicy.inHitRegion(point, body: bodyRect, wasInside: ui.hovering) else { return nil }
+        return (screen, point)
     }
 
     func clearNotice(_ kind: StatusNotice.Kind) {
         guard ui.notices.contains(kind) else { return }
         ui.notices.clear(kind)
+        if kind == .restartAfterUpdate { readUpdates() }
         syncFrame(for: ui.mode)
+    }
+
+    private var isRestoringUpdate: Bool {
+        MainActor.assumeIsolated {
+            if case .restoring = updates?.recoveryPhase { return true }
+            return false
+        }
     }
 
     /// Re-reads the bundle on disk. Called as the island opens and by the app's timer.
     func checkForUpdate(announce: Bool = true) {
-        guard let updateWatch else { return }
+        guard let updateWatch, !isRestoringUpdate else { return }
         if let notice = updateWatch.notice() {
             raiseNotice(notice, announce: announce)
         } else {
@@ -1536,54 +1597,46 @@ final class IslandController: NSObject {
         raiseNotice(.externalSocketFailed(reason: StatusNotice.socketReason(failure)))
     }
 
-    /// The three buttons of the update notice are one target, so a highlight on one would carry over
-    /// to the next stage (a pre-lit Restart). It is dropped whenever the stage changes.
-    private func dropUpdateHighlight() {
-        guard ui.hovered == .notice(.update) else { return }
-        ui.keyHighlighted = false
-        ui.hovered = nil
-    }
-
-    /// Keeps the notice and About's state in step with the updater, from the moment it is set and after every change.
-    /// The change handler runs before the value changes, so it only hops to the main queue and reads there.
-    private func followUpdates() {
+    /// Keeps the notice and About in step with the updater. Observation fires before the mutation.
+    private func followUpdates(replacingUpdater: Bool = false) {
         updatesEpoch += 1
         let epoch = updatesEpoch
-        guard let updates else {
-            dropUpdateHighlight()
-            clearNotice(.appUpdate)
-            settingsModel?.updateSystem { $0.update = nil }
-            return
-        }
         let weakSelf = WeakController(value: self)
-        let (phase, automatic) = MainActor.assumeIsolated {
-            withObservationTracking { (updates.phase, updates.automaticChecks) } onChange: {
+        let (phase, automatic, recovery) = MainActor.assumeIsolated {
+            withObservationTracking {
+                (updates?.phase, updates?.automaticChecks, updates?.recoveryPhase ?? .unavailable)
+            } onChange: {
                 DispatchQueue.main.async {
                     guard let self = weakSelf.value, self.updatesEpoch == epoch else { return }
                     self.followUpdates()
                 }
             }
         }
-        let shown = ui.notices.items.first { $0.kind == .appUpdate }?.update
-        let next = StatusNotice.appUpdate(for: phase)
-        if next?.update != shown { dropUpdateHighlight() }
+        let oldOffer = ui.notices.pendingUpdate
+        let next: StatusNotice?
+        switch recovery {
+        case .restoring: next = nil
+        case .saving where phase?.intent != nil: next = nil
+        default: next = phase.flatMap(StatusNotice.appUpdate(for:))
+        }
+        if case .notice(.update(let intent)) = ui.hovered, next?.button?.action != .update(intent) {
+            ui.keyHighlighted = false
+            ui.hovered = nil
+        }
         if let notice = next {
-            // The island never opens itself for an update: the grey ring on the collapsed island is the whole announcement.
             raiseNotice(notice, announce: false)
         } else {
             clearNotice(.appUpdate)
         }
-        settingsModel?.updateSystem {
-            $0.update = phase
-            $0.updateChecksAutomatically = automatic
-        }
+        applyUpdateSettings(phase, automatic: automatic, recovery: recovery, replacingUpdater: replacingUpdater)
+        if oldOffer != ui.notices.pendingUpdate { refreshStatusItem() }
     }
 
     private func performNotice(_ action: NoticeAction) {
         guard !ui.settingsOpen else { return }
         switch action {
         case .restart:
-            guard ui.notices.contains(.restartAfterUpdate) else { return }
+            guard ui.notices.contains(.restartAfterUpdate), !isRestoringUpdate else { return }
             restartApp?()
         case .retrySocket:
             guard ui.notices.contains(.eventSocketFailed) else { return }
@@ -1591,10 +1644,9 @@ final class IslandController: NSObject {
         case .retryExternalSocket:
             guard ui.notices.contains(.externalSocketFailed) else { return }
             retryExternalSocket?()
-        case .update:
-            // A step in progress has no button, so a stale press (a key held down) finds nothing to do.
-            guard ui.notices.items.contains(where: { $0.kind == .appUpdate && $0.button != nil }) else { return }
-            MainActor.assumeIsolated { updates?.primary() }
+        case .update(let intent):
+            guard listViewShowing, ui.notices.targets.contains(.notice(action)) else { return }
+            MainActor.assumeIsolated { updates?.perform(intent) }
         }
     }
 
@@ -1855,7 +1907,7 @@ final class IslandController: NSObject {
         // Another row sits under a pointer that may be resting on the peek.
         if ui.mode == .peek, let shownSubject = ui.peekSubject, shownSubject != subject {
             targetChangedAt = t
-            changeAnchor = lastPointer
+            changeAnchor = lastPointerOnScreen.map { (local: lastPointer, screen: $0) }
         }
         ui.peekSubject = subject
         // The series start only ever stays or is set; a stale alert must not pull it earlier.
@@ -2330,8 +2382,16 @@ final class IslandController: NSObject {
     /// A settings control was clicked or pressed. A route change drops the field's keyboard focus,
     /// and one that makes the island shorter holds the leave rule until the pointer is inside again.
     private func performSettings(_ action: SettingsAction) {
+        if action.requiresOpenAbout, ui.mode != .expanded || !ui.settingsOpen || ui.newTaskOpen { return }
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
+        switch action {
+        case .requestRestore(let target):
+            guard canRestore(target, model: model) else { return }
+        case .confirmRestore(let question):
+            guard canRestore(question.target, model: model) else { return }
+        default: break
+        }
         let before = model.route
         let clipDeletion = model.clipDeletion
         let clipDeletionFailure = model.clipDeletionFailure
@@ -2340,9 +2400,11 @@ final class IslandController: NSObject {
         let disconnecting = model.phone.confirmingDisconnect
         let agentsAsking = model.agents.question
         let restartAsking = model.agents.restart.confirmingID
+        let restoreAsking = model.confirmingRestore
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
+        if model.confirmingRestore != restoreAsking { settingsRouteChangedAt = now }
         if model.confirmingHookOff != asking || model.confirmingApprovalOn != askingApproval { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
         if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
@@ -2364,6 +2426,19 @@ final class IslandController: NSObject {
             if !hooksQuestionMoved { settingsRouteChangedAt = now }
             panel?.makeFirstResponder(nil)
             frameChanged(from: height)
+        }
+        if before == .about || model.route == .about { clearStaleAboutHover(model) }
+    }
+
+    private func canRestore(_ target: RestoreTarget, model: SettingsModel) -> Bool {
+        guard model.route == .about, model.system.restoreTarget == target, !ui.notices.contains(.restartAfterUpdate)
+        else { return false }
+        if let notice = updateWatch?.notice() {
+            raiseNotice(notice, announce: false)
+            return false
+        }
+        return MainActor.assumeIsolated {
+            updates?.phase == model.system.update && updates?.recoveryPhase == .available(target)
         }
     }
 
@@ -2417,13 +2492,20 @@ final class IslandController: NSObject {
             let shortcuts = general.setWaitingShortcut(shortcut)
             settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .openRepository: openExternal(AboutInfo.repositoryURL)
-        case .updatePrimary: MainActor.assumeIsolated { updates?.primary() }
+        case .openFeedback: openExternal(AboutInfo.feedbackURL)
+        case .restore(let target): MainActor.assumeIsolated { updates?.restore(target) }
+        case .update(let intent): MainActor.assumeIsolated { updates?.perform(intent) }
         case .setUpdateChecks(let on): MainActor.assumeIsolated { updates?.setAutomaticChecks(on) }
         case .openReleases: openExternal(AboutInfo.releasesURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .setExternalPhoneAlerts(let on): general.setExternalPhoneAlerts(on)
-        case .quit: quitApp()
+        case .quit: requestQuit()
         }
+    }
+
+    private func requestQuit() {
+        guard !isRestoringUpdate else { return }
+        quitApp()
     }
 
     private func setSettingsOpen(_ on: Bool) {
@@ -3378,7 +3460,7 @@ final class IslandController: NSObject {
         case .deny:
             if !ui.finderOpen { decideOpenCard(.deny) }
         case .activate:
-            if let current { perform(current) }
+            if let current, !current.isUpdateNoticeInstall || ui.keyHighlighted { perform(current) }
         case .jumpIndex(let i):
             if !ui.finderOpen {
                 let sessions = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
@@ -3977,7 +4059,7 @@ final class IslandController: NSObject {
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
         item("Open at Login", #selector(menuLogin), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
-        item("Quit Bellhop", #selector(menuQuit))
+        item("Quit Bellhop", #selector(menuQuit), enabled: !isRestoringUpdate)
         return menu
     }
 
@@ -4110,7 +4192,7 @@ final class IslandController: NSObject {
         }
     }
 
-    @objc private func menuQuit() { NSApp.terminate(nil) }
+    @objc private func menuQuit() { requestQuit() }
 }
 
 // MARK: - Small helpers
