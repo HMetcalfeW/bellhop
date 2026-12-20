@@ -65,6 +65,11 @@ enum ApprovalLayout {
         return cardVertical + headLine + questionGap + rowHeight + CGFloat(directoryRows) * rowHeight
             + boxGap + box + notice + footGap + buttonHeight + cardVertical
     }
+
+    static func notificationHeight(_ request: LocalRequest) -> CGFloat {
+        blockTop + cardHeight(directoryRows: request.detail.directory.count, detailRows: request.detail.rows.count,
+                             complete: request.detail.complete) + blockBottom
+    }
 }
 
 /// The height of the card block, and how many stubs it has room to draw.
@@ -195,6 +200,69 @@ struct ApprovalRowView: View {
 
 // MARK: - The block
 
+struct ApprovalNotificationReview: View {
+    let request: LocalRequest
+    let display: ApprovalDisplay
+    let sessions: [AgentSession]
+    let ui: IslandUI
+    var referenceDate: Date?
+
+    static let showSessions = IslandTarget.approval(.showSessions)
+
+    static func keyRows(_ request: LocalRequest) -> [IslandTarget] {
+        [showSessions, .approvalCard, .approval(.reviewTerminal(request.id))]
+    }
+
+    static func contains(_ target: IslandTarget, request: LocalRequest) -> Bool {
+        keyRows(request).contains(target) || target == .approval(.deny(request.id))
+            || (request.canAllow && target == .approval(.allow(request.id)))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            if display.userOpened, display.open == request {
+                ApprovalCardView(request: request, display: display, session: sessions.first { $0.id == request.sessionID },
+                                 labels: RowLabels(sessions), ui: ui, referenceDate: referenceDate)
+                    .id(request.id)
+                    .padding(.horizontal, 10)
+                    .padding(.top, ApprovalLayout.blockTop)
+                    .padding(.bottom, ApprovalLayout.blockBottom)
+            }
+        }
+    }
+
+    private var header: some View {
+        let side = max(0, (Metrics.expandedWidth - ui.cameraHousing.width) / 2 - 20)
+        let target = Self.showSessions
+        let hot = ui.hovered == target
+        return HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                DecisionBell(count: nil)
+                StateWord(text: "Permission", phase: .attention, dot: false)
+            }
+            .frame(width: side, alignment: .leading)
+            Spacer(minLength: ui.cameraHousing.width)
+            HStack(spacing: 5) {
+                Text("All Sessions")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .frame(height: ApprovalLayout.buttonHeight)
+            .background(HoverFill(hot: hot, radius: 6))
+            .islandTarget(target)
+            .frame(width: side, alignment: .trailing)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: ui.notch.height)
+    }
+}
+
 /// The card and its stubs, drawn in the list view only. Settings, the finder and New Task replace
 /// the list, so they never reach this.
 struct ApprovalBlock: View {
@@ -209,7 +277,7 @@ struct ApprovalBlock: View {
             let labels = RowLabels(sessions)
             let size = Metrics.approvalBlock(ui)
             VStack(spacing: ApprovalLayout.stubGap) {
-                ApprovalCardView(request: open, position: display.position,
+                ApprovalCardView(request: open, display: display,
                                  session: sessions.first { $0.id == open.sessionID },
                                  labels: labels, ui: ui, hasSessionControls: presentation.represented.contains(open.sessionID),
                                  jumpHint: shortcut(open.sessionID))
@@ -272,10 +340,11 @@ private enum CardElement: Hashable { case text, deny, allow, terminal }
 
 struct ApprovalCardView: View {
     let request: LocalRequest
-    let position: ApprovalQueues.Position?
+    let display: ApprovalDisplay
     let session: AgentSession?
     let labels: RowLabels
     let ui: IslandUI
+    var referenceDate: Date?
     var hasSessionControls = false
     var jumpHint: Int?
 
@@ -286,6 +355,7 @@ struct ApprovalCardView: View {
     /// The element Bellhop itself asked VoiceOver to move to, until its report arrives.
     @State private var asked: CardElement?
 
+    private var position: ApprovalQueues.Position? { display.position }
     private var title: String { labels.titles[request.sessionID] ?? "New session" }
     private var harness: String {
         if let session, session.agent == request.agent { return session.harnessLabel }
@@ -308,7 +378,7 @@ struct ApprovalCardView: View {
         var spoken: String { ApprovalDetail.spoken(runs) }
     }
 
-    static func requester(_ request: LocalRequest, session: AgentSession?) -> RequesterLabel? {
+    nonisolated static func requester(_ request: LocalRequest, session: AgentSession?) -> RequesterLabel? {
         let threadID = request.agent == "codex" ? CodexRollout.rolloutThreadID(request.transcriptPath) : nil
         let candidates = session?.agent == request.agent ? session?.subagents ?? [] : []
         let child = candidates.first { child in
@@ -324,7 +394,6 @@ struct ApprovalCardView: View {
     }
 
     var body: some View {
-        let display = ui.approval
         let user = display.userOpened
         let lit = Self.isHighlighted(ui.hovered, request: request)
         HStack(alignment: .top, spacing: 12) {
@@ -359,6 +428,7 @@ struct ApprovalCardView: View {
         case .approvalCard: true
         case .approval(.allow(let id)), .approval(.deny(let id)): id == request.id
         case .approval(.terminal(let id)): id == request.sessionID
+        case .approval(.reviewTerminal(let id)): id == request.id
         default: false
         }
     }
@@ -439,7 +509,7 @@ struct ApprovalCardView: View {
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(Theme.text3)
                 }
-                if let since = ui.approval.since[request.id] { Elapsed(since: since) }
+                if let since = display.since[request.id] { Elapsed(since: since, referenceDate: referenceDate) }
             }
             .fixedSize()
         }
@@ -486,7 +556,8 @@ struct ApprovalCardView: View {
     }
 
     private func terminalLink(live: Bool) -> some View {
-        let target = IslandTarget.approval(.terminal(request.sessionID))
+        let target = IslandTarget.approval(ui.permissionReview?.id == request.id
+                                          ? .reviewTerminal(request.id) : .terminal(request.sessionID))
         let hot = ui.hovered == target
         let label = HStack(spacing: 5) {
             Text("Answer in Terminal ↗")

@@ -360,25 +360,28 @@ adds one extra hook to that agent's settings. It applies to sessions started fro
 restart the ones already open. Turning it off takes effect at once. The hook is removed a
 moment later, unless phone approval for that agent still needs it.
 
+**Review.** Choose **Review in Bellhop** on a Permission notification to open that exact request in
+place. Opening it leaves the request waiting. Choose **All Sessions** to return to the list without
+answering.
+
 **Answer.** The request shows its tool, folder and the whole command or change in small
 monospaced type (10.5 pt, about 70 characters a row), up to 24 rows; a character that would
 draw blank, wide, right to left or outside the box shows as a small chip with its code. The
-buttons are dimmed for the first second. A request that does not fit says, in one line, that it
-can only be denied or answered in the terminal.
+buttons become available after the card has been fully visible and still for one second. If the
+request is too long to show in full, the card offers **Deny** and **Answer in Terminal**.
 
 - Click **Allow** or **Deny**.
-- Or, with the card highlighted (move to it with **↓** or **Tab**), press **Command-Return** to
-  allow or **Command-D** to deny. The keys work only after you have used the island since that
-  request appeared: moved the pointer onto it, clicked, or pressed an arrow key or Tab. Opening
-  the island with the hot key and pressing Command-Return at once does nothing, and neither does
-  the key while a session row or a notice is highlighted.
+- After opening the island, move the pointer onto the card or move the keyboard highlight to it
+  with **↓** or **Tab**. With the card highlighted, press **Command-Return** to allow or
+  **Command-D** to deny. The opening click or hot key gives no movement credit. A session row or
+  notice cannot receive either decision shortcut.
 - VoiceOver users press the buttons, which are named for their request.
 - **Answer in Terminal** hands the request back to the agent's own prompt and jumps to it. So does
   clicking that session's row, pressing its digit, or Control-Option-J: any way into the session's
   terminal returns the request to the agent's own prompt, with no answer.
 
 Plain **Return**, **Space**, the digits, hovering, a peek, a double click and a held key never
-answer. A hover or a peek shows **Click to answer** and nothing else; one click takes the card.
+answer. An island opened by hovering shows **Click to answer** on its card. Click it to take the card.
 **Esc** closes the island and answers nothing. When several sessions ask at once, one card shows
 and the others wait as small stubs; a stub only opens its card.
 

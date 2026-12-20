@@ -350,11 +350,12 @@ private final class CardRig {
     var decisions: [String] { events.value.filter { $0.hasPrefix("decide") } }
 
     private static let iconsOff: Void = { AgentIcons.shared.enabled = false }()
+    private static let layoutPassLimit = 240
 
     /// A rig with the island opened the way `opener` says, and its card laid out.
     static func make(_ list: [LocalRequest], sessions: [String]? = nil, opener: Opener? = .click,
-                     agents: [String: String] = [:]) async throws -> CardRig {
-        let rig = CardRig(list, sessions: sessions, agents: agents)
+                     agents: [String: String] = [:], pids: [String: Int] = [:], display: DisplayInfo? = nil) async throws -> CardRig {
+        let rig = CardRig(list, sessions: sessions, agents: agents, pids: pids, display: display)
         if let opener {
             rig.controller.set(.expanded, opener: opener)
             try await rig.settle {
@@ -367,7 +368,7 @@ private final class CardRig {
         return rig
     }
 
-    private init(_ list: [LocalRequest], sessions: [String]?, agents: [String: String]) {
+    private init(_ list: [LocalRequest], sessions: [String]?, agents: [String: String], pids: [String: Int], display: DisplayInfo?) {
         _ = TestEnv.support
         Self.iconsOff
         requests = Box(list)
@@ -377,6 +378,7 @@ private final class CardRig {
         c.approvalHooks = fakeApprovalHooks()
         c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
+        if let display { c.layoutScreens = { [display] } }
         controller = c
         let (pointer, clock, events, requests, accepts, timers) = (pointer, clock, events, requests, accepts, timers)
         c.pointerLocation = { pointer.value }
@@ -408,10 +410,17 @@ private final class CardRig {
         c.buildWindow()
         c.islandPanel?.ordersFront = false
         c.islandPanel?.setFrame(NSRect(origin: c.islandPanel!.frame.origin, size: Metrics.panelSize(notch: c.ui.notch)), display: true)
+        if display != nil, let host = c.islandPanel?.contentView as? IslandHostingView {
+            // The in-place click tests keep real SwiftUI target frames, without display-link animation on a hidden window.
+            host.rootView = AnyView(host.rootView.transaction {
+                $0.animation = nil
+                $0.disablesAnimations = true
+            })
+        }
         c.connectStore()
         let ids = sessions ?? Array(Set(list.map(\.sessionID))).sorted()
         for (i, id) in ids.enumerated() {
-            var e = envelope("SessionStart", session: id, ts: Double(i + 1), cwd: "\(home)/Projects/site")
+            var e = envelope("SessionStart", session: id, ts: Double(i + 1), pid: pids[id], cwd: "\(home)/Projects/site")
             if let agent = agents[id] { e["agent"] = agent }
             store.ingest(e)
         }
@@ -435,55 +444,82 @@ private final class CardRig {
         await turn()
     }
 
-    /// Waits for the frames the view actually reports. The run guard stops a hung wait.
-    func settle(_ until: () -> Bool) async throws {
-        while !until() {
-            try await layoutTurn()
-        }
+    private var layoutState: String {
+        let frames = ui.targets.map { "\($0.target) at \($0.rect)" }
+        return "mode=\(ui.mode), peek=\(ui.peekSubject as Any), notice=\(ui.permissionNotification?.id as Any), "
+            + "review=\(ui.permissionReview?.id as Any), open=\(ui.approval.open?.id as Any), armed=\(ui.approval.armed), "
+            + "userOpened=\(controller.userOpened), displayUserOpened=\(ui.approval.userOpened), occluded=\(ui.occluded), "
+            + "panel=\(panel.frame), targets=\(frames)"
     }
 
-    /// Until the frames stop changing. It waits on state, not on time.
-    func settleStable() async throws {
+    /// Waits for the frames the view reports, with a finite budget of layout passes.
+    func settle(_ condition: String = "the expected layout to appear", sourceLocation: SourceLocation = #_sourceLocation,
+                _ until: () -> Bool) async throws {
+        for _ in 0..<Self.layoutPassLimit {
+            if until() { return }
+            try await layoutTurn()
+        }
+        try #require(until(), "Waited for \(condition). \(layoutState)", sourceLocation: sourceLocation)
+    }
+
+    /// Until the frames stop changing. It waits on state within the layout-pass budget.
+    func settleStable(sourceLocation: SourceLocation = #_sourceLocation) async throws {
         var last = ui.targets, same = 0
-        while same < 6 {
+        for _ in 0..<Self.layoutPassLimit {
             try await layoutTurn()
             same = ui.targets == last ? same + 1 : 0
+            if same == 6 { return }
             last = ui.targets
         }
+        try #require(same == 6, "Target frames never settled. \(layoutState)", sourceLocation: sourceLocation)
     }
 
     func frame(_ target: IslandTarget) -> CGRect? { ui.targets.first { $0.target == target }?.rect }
 
     /// Where the view put a target; a test that needs it fails here, not on a missing value later.
-    func rect(_ target: IslandTarget) throws -> CGRect {
-        try #require(frame(target), "no \(target) on screen")
+    func rect(_ target: IslandTarget, sourceLocation: SourceLocation = #_sourceLocation) throws -> CGRect {
+        try #require(frame(target), "No \(target) on screen. \(layoutState)", sourceLocation: sourceLocation)
+    }
+
+    func permissionRow(_ target: IslandTarget, sourceLocation: SourceLocation = #_sourceLocation) async throws -> CGRect {
+        func row() -> CGRect? { ui.targets.first { $0.target == target && $0.rect.height == Metrics.decisionPeekRow }?.rect }
+        try await settle("permission notification row \(target)", sourceLocation: sourceLocation) { row() != nil }
+        try await settleStable(sourceLocation: sourceLocation)
+        return try #require(row(), "No permission notification row. \(layoutState)", sourceLocation: sourceLocation)
     }
 
     /// The card is on screen and armed or not as the test expects, so a refusal below means the rules
     /// refused and not that nothing was there to answer.
-    func requireCard(armed: Bool = true) throws {
-        try #require(frame(.approvalCard) != nil, "no card on screen")
-        try #require(ui.approval.armed == armed, "the card is \(ui.approval.armed ? "armed" : "not armed")")
+    func requireCard(armed: Bool = true, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        try #require(frame(.approvalCard) != nil, "No card on screen. \(layoutState)", sourceLocation: sourceLocation)
+        try #require(ui.approval.armed == armed, "Expected armed=\(armed). \(layoutState)", sourceLocation: sourceLocation)
     }
 
     /// A second goes by, and the timer the controller set for the end of it fires.
-    func armTheCard(settleAfter: Bool = true, requireArmed: Bool = true) async throws {
+    func armTheCard(settleAfter: Bool = true, requireArmed: Bool = true, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         // Until the card is laid out and still: a frame that moves after the second starts restarts it.
-        if requireArmed { try await settle { self.frame(.approvalCard) != nil } }
-        if settleAfter { try await settleStable() }
+        if requireArmed {
+            try await settle("the approval card before advancing the arming clock", sourceLocation: sourceLocation) { frame(.approvalCard) != nil }
+        }
+        if settleAfter { try await settleStable(sourceLocation: sourceLocation) }
         clock.value += ApprovalArming.delay + 0.01
         for work in timers.value where !work.isCancelled { work.perform() }
         timers.value = []
-        if settleAfter { try await settleStable() }
-        if requireArmed { try requireCard(armed: true) }
+        if settleAfter { try await settleStable(sourceLocation: sourceLocation) }
+        if requireArmed { try requireCard(armed: true, sourceLocation: sourceLocation) }
     }
 
     func advance(_ seconds: TimeInterval) { clock.value += seconds }
 
     /// Island coordinates, top-left origin.
     func point(_ x: CGFloat, _ y: CGFloat) {
-        pointer.value = NSPoint(x: panel.frame.minX + x, y: panel.frame.maxY - y)
+        pointer.value = panel.convertPoint(toScreen: windowPoint(CGPoint(x: x, y: y)))
         controller.refreshPointer()
+    }
+
+    private func windowPoint(_ p: CGPoint) -> CGPoint {
+        let view = panel.contentView!
+        return view.convert(CGPoint(x: p.x, y: view.isFlipped ? p.y : view.bounds.height - p.y), to: nil)
     }
 
     func pointOn(_ target: IslandTarget) throws {
@@ -493,10 +529,13 @@ private final class CardRig {
 
     func click(_ target: IslandTarget, count: Int = 1) throws {
         let r = try rect(target)
-        let v = try #require(panel.contentView)
-        try pointOn(target)
-        controller.click(inWindow: v.convert(CGPoint(x: r.midX, y: v.isFlipped ? r.midY : v.bounds.height - r.midY), to: nil),
-                         timestamp: clock.value, clickCount: count)
+        try click(at: CGPoint(x: r.midX, y: r.midY), count: count)
+    }
+
+    func click(at p: CGPoint, count: Int = 1) throws {
+        try #require(panel.contentView != nil)
+        point(p.x, p.y)
+        controller.click(inWindow: windowPoint(p), timestamp: clock.value, clickCount: count)
     }
 
     func chord(isRepeat: Bool = false) {
@@ -521,6 +560,12 @@ private final class CardRig {
 }
 
 private func one() -> [LocalRequest] { [request("r1", session: "a")] }
+
+private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> DisplayInfo {
+    DisplayInfo(frame: CGRect(x: x, y: 0, width: 1512, height: height),
+                visibleFrame: CGRect(x: x, y: 0, width: 1512, height: height - 37),
+                safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)
+}
 
 // MARK: - The card's size and where it sits
 
@@ -1438,21 +1483,25 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.ui.mode == .expanded)
     }
 
-    @Test func clickingALocalReviewPeekOpensThatSessionsOldestRequestAndStartsArmingAfresh() async throws {
+    @Test func clickingALocalReviewPeekOpensOnlyThatSessionsOldestRequestAndStartsArmingAfresh() async throws {
         let older = request("a1", session: "a", age: 30)
         let head = request("b1", session: "b", age: 20)
         let newer = request("b2", session: "b", age: 10)
-        let rig = try await CardRig.make([older, newer, head], opener: nil)
+        let rig = try await CardRig.make([older, newer, head], opener: nil, display: notificationDisplay())
         rig.ui.peekID = "b"
         rig.controller.set(.peek, opener: .peek)
         #expect(rig.ui.approval.open?.id == older.id)
-        let target = IslandTarget.reviewPeek("b")
-        try await rig.settle { rig.frame(target) != nil }
-        try await rig.settleStable()
+        let target = IslandTarget.reviewPeek("b", requestID: head.id)
+        try #require(rig.ui.permissionNotification == head)
+        let row = try await rig.permissionRow(target)
+        let spot = CGPoint(x: row.midX, y: row.midY)
+        try #require(rig.controller.hit(spot) == target)
+        rig.point(spot.x, spot.y)
         rig.advance(Motion.targetSettle + Motion.rowClickGuard)
-        try rig.click(target)
+        try rig.click(at: spot)
 
         try #require(rig.ui.mode == .expanded)
+        #expect(rig.ui.permissionReview == head)
         #expect(rig.ui.approval.open?.id == head.id)
         #expect(rig.ui.approval.stubs.map(\.id) == [older.id])
         #expect(rig.ui.approval.position?.count == 2)
@@ -1471,15 +1520,17 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test func aStaleLocalReviewTargetDoesNotJumpOrOpenAnUnrelatedRequest() async throws {
         let older = request("a1", session: "a", age: 20)
         let head = request("b1", session: "b", age: 10)
-        let rig = try await CardRig.make([older, head], opener: nil)
+        let next = request("b2", session: "b", age: 5)
+        let rig = try await CardRig.make([older, head, next], opener: nil)
         rig.ui.peekID = "b"
         rig.controller.set(.peek, opener: .peek)
 
-        rig.requests.value = [older]
-        rig.controller.perform(.reviewPeek("b"))
+        rig.requests.value = [older, next]
+        rig.controller.perform(.reviewPeek("b", requestID: head.id))
         await rig.turn()
-        #expect(rig.ui.mode == .peek)
-        #expect(rig.ui.approval.waiting == ["a"])
+        #expect(rig.ui.mode == .collapsed)
+        #expect(rig.ui.permissionReview == nil)
+        #expect(rig.ui.approval.open == older)
         #expect(rig.events.value.isEmpty)
     }
 
@@ -1489,13 +1540,13 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         let rig = try await CardRig.make([older, head], sessions: ["a"], opener: nil)
         rig.ui.peekID = "b"
         rig.controller.set(.peek, opener: .peek)
-        rig.controller.perform(.reviewPeek("b"))
+        rig.controller.perform(.reviewPeek("b", requestID: head.id))
         #expect(rig.ui.mode == .peek)
         #expect(rig.ui.approval.open?.id == older.id)
 
         rig.controller.store.ingest(envelope("SessionStart", session: "b", ts: 3, cwd: "\(home)/Projects/site"))
         rig.ui.peekID = "a"
-        rig.controller.perform(.reviewPeek("b"))
+        rig.controller.perform(.reviewPeek("b", requestID: head.id))
         #expect(rig.ui.mode == .peek)
         #expect(rig.ui.approval.open?.id == older.id)
         #expect(rig.events.value.isEmpty)
@@ -1532,6 +1583,383 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         try rig.click(.jump("a"))
         await rig.turn()
         #expect(rig.events.value.contains { $0.hasSuffix(" a") })
+    }
+}
+
+@MainActor
+@Suite struct ApprovalNotificationReviewTests {
+    private func peek(_ requests: [LocalRequest], height: CGFloat = 900, pid: Int? = nil) async throws -> CardRig {
+        let rig = try await CardRig.make(requests, opener: nil, pids: pid.map { ["a": $0] } ?? [:],
+                                        display: notificationDisplay(height: height))
+        rig.ui.peekID = "a"
+        rig.controller.set(.peek, opener: .peek)
+        return rig
+    }
+
+    @Test func theNotificationHeaderReviewsTheSameRequestAsItsRow() async throws {
+        let rig = try await peek([request("older", session: "b", age: 30)] + one())
+        let target = IslandTarget.reviewPeek("a", requestID: "r1")
+        let header = CGPoint(x: rig.panel.frame.width / 2 - 120, y: rig.ui.notch.height / 2)
+        try await rig.settleStable()
+        #expect(rig.controller.hit(header) == target)
+        rig.controller.perform(.open)
+        #expect(rig.ui.mode == .peek, "a stale generic accessibility target does nothing")
+        rig.point(header.x, header.y)
+        rig.advance(5)
+        try rig.click(at: header)
+        #expect(rig.ui.permissionReview?.id == "r1")
+        #expect(rig.ui.approval.open?.id == "r1")
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func aQuestionCanResolveWhileAWorkersPermissionStaysInTheSameNotification() async throws {
+        let worker = request("r1", session: "a", agentID: "worker")
+        let rig = try await CardRig.make([worker], opener: nil, display: notificationDisplay())
+        let store = rig.controller.store
+        store.ingest(envelope("SubagentStart", session: "a", ts: 2, extra: ["agent_id": "worker", "agent_type": "Explore"]))
+        store.ingest(envelope("PermissionRequest", session: "a", ts: 3, extra: [
+            "agent_id": "worker", "tool_name": "Bash", "tool_input": ["command": "npm test"],
+        ]))
+        store.ingest(envelope("PreToolUse", session: "a", ts: 4, extra: askQuestion.merging(["tool_use_id": "q"]) { _, new in new }))
+        #expect(store.sessions["a"]?.attention?.kind == .question)
+        rig.ui.peekID = "a"
+        rig.controller.set(.peek, opener: .peek)
+        try await rig.settle { rig.frame(.reviewPeek("a")) != nil }
+        #expect(rig.ui.permissionNotification == worker)
+
+        store.ingest(envelope("PostToolUse", session: "a", ts: 5, extra: ["tool_name": "AskUserQuestion", "tool_use_id": "q"]))
+        #expect(store.sessions["a"]?.phase == .attention)
+        #expect(store.sessions["a"]?.attention?.kind == .permission)
+        let target = IslandTarget.reviewPeek("a", requestID: worker.id)
+        try await rig.settle { rig.frame(target) != nil }
+        try await rig.settleStable()
+        rig.advance(5)
+        try rig.click(target)
+        #expect(rig.ui.permissionReview == worker)
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func clippedReviewCannotBeAnsweredByClickChordOrAccessibility() async throws {
+        let long = request("r1", session: "a", input: ["command": lines(12)])
+        let rig = try await peek([long], height: 190)
+        rig.controller.perform(.reviewPeek("a", requestID: long.id))
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.armTheCard(requireArmed: false)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.performApproval(.allow(long.id), input: .buttonClick)
+        rig.controller.perform(.approval(.allow(long.id)))
+        rig.controller.perform(.approval(.deny(long.id)))
+        rig.controller.handle(.tab(1))
+        rig.controller.handle(.tab(1))
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+
+        rig.controller.perform(.approval(.showSessions))
+        #expect(rig.ui.permissionReview == nil)
+        try await rig.settle { rig.frame(.approval(.terminal("a"))) != nil }
+        try await rig.armTheCard(requireArmed: false)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.perform(.approval(.allow(long.id)))
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func movingTheSameSizeReviewRestartsTheVisibleSecond() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let before = try rig.rect(.approvalCard)
+        let origin = rig.panel.frame.origin
+        rig.controller.layoutScreens = { [notificationDisplay(x: 500)] }
+        rig.controller.screensChanged()
+        #expect(rig.panel.frame.origin != origin)
+        #expect(try rig.rect(.approvalCard) == before)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func secondaryStatusClickAndStaleConnectionsActionKeepReviewVisible() async throws {
+        let rig = try await peek(one())
+        let menu = rig.controller.makeMenu()
+        let index = try #require(menu.items.firstIndex { $0.title == "\(SystemRows.agentConnectionsTitle)…" })
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        var menuShown = false
+        rig.controller.presentSettingsMenu = { _ in menuShown = true }
+        rig.controller.statusItemClicked(secondary: true)
+        menu.performActionForItem(at: index)
+        #expect(!menuShown)
+        #expect(!rig.ui.settingsOpen)
+        #expect(rig.ui.permissionReview?.id == "r1")
+    }
+
+    @Test(arguments: [false, true])
+    func aReplacementProcessCannotInheritTheOldWaitersReview(openFirst: Bool) async throws {
+        let rig = try await peek(one(), pid: 31_001)
+        let target = IslandTarget.reviewPeek("a", requestID: "r1")
+        if openFirst {
+            rig.controller.perform(target)
+            try await rig.armTheCard()
+        }
+        let store = rig.controller.store
+        let context = try #require(store.sessionContext(for: "a"))
+        store.ingest(envelope("SessionStart", session: "a", ts: 10, pid: 31_002, cwd: "\(home)/Projects/site"))
+        try #require(store.sessionContext(for: "a") != context)
+        rig.controller.perform(target)
+        rig.controller.perform(.approval(.reviewTerminal("r1")))
+        rig.controller.perform(.approval(.allow("r1")))
+        rig.controller.perform(.approval(.deny("r1")))
+        #expect(rig.ui.permissionReview == nil)
+        #expect(rig.requests.value == one())
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func allSessionsDoesNotUnbindARequestFromItsOriginalProcess() async throws {
+        let rig = try await peek(one(), pid: 31_001)
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let store = rig.controller.store
+        let context = try #require(store.sessionContext(for: "a"))
+        store.ingest(envelope("SessionStart", session: "a", ts: 10, pid: 31_002, cwd: "\(home)/Projects/site"))
+        try #require(store.sessionContext(for: "a") != context)
+        rig.controller.perform(.approval(.showSessions))
+        #expect(rig.ui.permissionReview == nil)
+        try await rig.settle { rig.frame(.approval(.terminal("a"))) != nil }
+        try await rig.armTheCard(requireArmed: false)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.perform(.approval(.allow("r1")))
+        rig.controller.perform(.approval(.terminal("a")))
+        #expect(rig.requests.value == one())
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func occlusionRestartsTheVisibleSecondForTheReviewedRequest(inList: Bool) async throws {
+        let rig = try await peek(one())
+        rig.controller.approvalWindowOccluded = { _, ui in ui.occluded }
+        rig.ui.occluded = false
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        if inList { rig.controller.perform(.approval(.showSessions)) }
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
+        rig.advance(0.75)
+        rig.ui.occluded = true
+        rig.advance(0.75)
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.events.value.isEmpty)
+
+        rig.ui.occluded = false
+        rig.advance(0.75)
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aStationarySecondMouseDownAndBodyClickDoNotCreditTheChord() async throws {
+        let rig = try await peek(one())
+        let target = IslandTarget.reviewPeek("a", requestID: "r1")
+        let row = try await rig.permissionRow(target)
+        let spot = CGPoint(x: row.minX + 18, y: row.midY)
+        try #require(rig.controller.hit(spot) == target)
+        rig.point(spot.x, spot.y)
+        rig.advance(5)
+        try rig.click(at: spot)
+        try #require(rig.ui.permissionReview?.id == "r1")
+        try await rig.settle("the review card") { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
+        let card = try rig.rect(.approvalCard)
+        try #require(card.contains(spot), "The original mouse point \(spot) should overlap the review card \(card)")
+        try #require(rig.controller.hit(spot) == .approvalCard, "The second mouse-down must hit the card at the original point")
+        try rig.click(at: spot, count: 2)
+        rig.advance(Motion.rowClickGuard + 0.01)
+        try rig.click(at: spot)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        rig.point(spot.x + 4, spot.y)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aStationaryMouseDownStillDoesNotCreditTheChordInAllSessions() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        let spot = CGPoint(x: card.midX, y: card.midY)
+        rig.point(spot.x, spot.y)
+        rig.controller.perform(.approval(.showSessions))
+        try await rig.armTheCard()
+        try #require(rig.controller.hit(spot) == .approvalCard)
+        try rig.click(at: spot)
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        rig.point(spot.x + 4, spot.y)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func hoveringAndHoldingReturnLeaveTheNotificationPassive() async throws {
+        let rig = try await peek(one())
+        let target = IslandTarget.reviewPeek("a", requestID: "r1")
+        try await rig.settle { rig.frame(target) != nil }
+        try rig.pointOn(target)
+        rig.advance(5)
+        rig.controller.handle(.activate)
+        rig.chord(isRepeat: true)
+        rig.controller.perform(.approval(.allow("r1")))
+        try await rig.settleStable()
+        #expect(rig.ui.mode == .peek)
+        #expect(rig.ui.permissionReview == nil)
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.frame(.approval(.allow("r1"))) == nil)
+        #expect(rig.frame(.approval(.deny("r1"))) == nil)
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func accessibilityReviewStartsAProtectedCardAndIgnoresHiddenListActions() async throws {
+        let rig = try await peek(one() + [request("other", session: "b")])
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        #expect(rig.ui.permissionReview?.id == "r1")
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+
+        let allSessions = IslandTarget.approval(.showSessions)
+        #expect(rig.controller.keyRows(includeSessionDetails: true) == [allSessions, .approvalCard, .approval(.reviewTerminal("r1"))])
+        #expect(rig.ui.targets.allSatisfy { ApprovalNotificationReview.contains($0.target, request: one()[0]) })
+        rig.controller.handle(.find)
+        rig.controller.handle(.jumpIndex(1))
+        rig.controller.perform(.jump("b"))
+        rig.controller.perform(.approval(.show("b")))
+        rig.controller.perform(.approval(.terminal("b")))
+        #expect(rig.ui.destination == .glance)
+        #expect(rig.ui.permissionReview?.id == "r1")
+        #expect(rig.events.value.isEmpty)
+
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+        #expect(rig.ui.mode == .collapsed)
+        #expect(rig.requests.value.map(\.id) == ["other"])
+    }
+
+    @Test func aHeldPointerAndAutomaticFocusDoNotCountAsMovementInReview() async throws {
+        let rig = try await peek(one())
+        let target = IslandTarget.reviewPeek("a", requestID: "r1")
+        let row = try await rig.permissionRow(target)
+        rig.point(row.midX, row.midY)
+        rig.advance(5)
+        rig.controller.perform(target)
+        try #require(rig.ui.permissionReview?.id == "r1")
+        try await rig.armTheCard()
+        try #require(rig.frame(.approval(.allow("r1"))) != nil, "VoiceOver can press Allow when the card is armed")
+
+        rig.controller.voiceOverArmsChord = true
+        rig.controller.voiceOverMoved(onCard: true, byUser: false)
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        try rig.pointOn(.approvalCard)
+        rig.chord(isRepeat: true)
+        #expect(rig.events.value.isEmpty)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func movingTheKeyboardHighlightAllowsTheExistingChordAfterArming() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        rig.controller.handle(.tab(1))
+        #expect(rig.ui.hovered == .approval(.showSessions))
+        rig.controller.handle(.tab(1))
+        #expect(rig.ui.hovered == .approvalCard)
+        rig.controller.handle(.activate)
+        #expect(rig.events.value.isEmpty)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aResolvedReviewRejectsItsOldButtonsAndLeavesTheNextRequestWaiting() async throws {
+        let rig = try await peek(one() + [request("r2", session: "a", age: 1)])
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        rig.requests.value.removeFirst()
+        rig.controller.perform(.approval(.allow("r1")))
+        rig.controller.perform(.approval(.deny("r2")))
+        rig.controller.perform(.approval(.reviewTerminal("r1")))
+        #expect(rig.events.value.isEmpty)
+        rig.controller.approvalsChanged()
+        #expect(rig.ui.mode == .collapsed)
+        #expect(rig.ui.permissionReview == nil)
+        #expect(rig.ui.approval.open?.id == "r2")
+        #expect(!rig.ui.approval.armed)
+    }
+
+    @Test func allSessionsLeavesTheRequestWaitingAndRestartsTheListCardClock() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        rig.controller.perform(.approval(.showSessions))
+        #expect(rig.ui.mode == .expanded)
+        #expect(rig.ui.permissionReview == nil)
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.requests.value == one())
+        rig.controller.perform(.approval(.reviewTerminal("r1")))
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.settle { rig.frame(.approval(.terminal("a"))) != nil }
+    }
+
+    @Test func aFreshListOpenRestoresItsTransitionAndKeepsTheOriginalRequestBinding() async throws {
+        let rig = try await peek(one(), pid: 31_001)
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try #require(rig.ui.permissionReview?.id == "r1")
+        rig.controller.perform(.approval(.showSessions))
+        #expect(rig.ui.returningFromPermissionReview)
+
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .hotKey)
+        #expect(!rig.ui.returningFromPermissionReview)
+        #expect(rig.ui.approval.open?.id == "r1")
+
+        let store = rig.controller.store
+        let context = try #require(store.sessionContext(for: "a"))
+        store.ingest(envelope("SessionStart", session: "a", ts: 10, pid: 31_002, cwd: "\(home)/Projects/site"))
+        try #require(store.sessionContext(for: "a") != context)
+        rig.controller.perform(.approval(.terminal("a")))
+        #expect(rig.requests.value == one())
+        #expect(rig.events.value.isEmpty)
+    }
+
+    @Test func anOversizedNotificationCanBeDeniedOrHandedBackButCannotBeAllowed() async throws {
+        let oversized = request("r1", session: "a", input: ["command": lines(300)])
+        for terminal in [false, true] {
+            let rig = try await peek([oversized])
+            rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+            try await rig.armTheCard()
+            #expect(rig.frame(.approval(.allow("r1"))) == nil)
+            #expect(rig.frame(.approval(.deny("r1"))) != nil)
+            rig.controller.perform(.approval(.allow("r1")))
+            try rig.pointOn(.approvalCard)
+            rig.chord()
+            #expect(rig.events.value.isEmpty)
+            if terminal {
+                try rig.click(.approval(.reviewTerminal("r1")))
+                await rig.turn()
+                #expect(rig.events.value == ["handBack a", "jump a"])
+            } else {
+                try rig.click(.approval(.deny("r1")))
+                #expect(rig.events.value == ["decide r1 deny"])
+            }
+            #expect(rig.ui.permissionReview == nil)
+        }
     }
 }
 
@@ -1684,7 +2112,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         let r = request("r1", session: "a")
         ui.approval = ApprovalDisplay(open: r, userOpened: true, armed: true)
         ui.hovered = lit ? .approvalCard : nil
-        return ApprovalCardView(request: r, position: nil, session: session, labels: labels, ui: ui)
+        return ApprovalCardView(request: r, display: ui.approval, session: session, labels: labels, ui: ui)
             .frame(width: 540)
             .background(Color.black)
             .environment(\.bellhopSnapshot, true)

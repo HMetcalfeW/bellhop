@@ -72,6 +72,20 @@ import Testing
         #expect(quiet.wingWidth(notice: true) == Metrics.wing)
     }
 
+    @Test func aLocalPermissionSummaryNamesTheBoundRequestRatherThanTheLastObservedTool() throws {
+        let demo = ApprovalDemo.notification
+        let sessions = demo.store.ordered
+        let request = try #require(demo.display(sessions: sessions, at: at(100)).open)
+        var session = try #require(sessions.first { $0.id == request.sessionID })
+        session.attention = Attention(kind: .permission, title: "Allow Edit?")
+
+        let preview = try #require(DecisionPeekContent(session, localWaiting: [session.id], permission: request))
+        #expect(preview.kind == "Permission")
+        #expect(preview.request == "Allow Bash?")
+        #expect(preview.asker == session.harnessLabel)
+        #expect(preview.target == .reviewPeek(session.id, requestID: request.id))
+    }
+
     @Test func collapsedWingsMakeRoomForFailuresDecisionsAndNotices() {
         var failure = AgentSession(id: "failure", at: at(0))
         failure.phase = .error

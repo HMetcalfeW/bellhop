@@ -313,6 +313,10 @@ final class IslandController: NSObject {
     static var systemDisplays: () -> [DisplayInfo] = { NSScreen.screens.map(DisplayInfo.init) }
     /// The displays the island lays itself out against. Tests replace it.
     var layoutScreens: () -> [DisplayInfo] = IslandController.systemDisplays
+    /// An offscreen test panel can exercise arming without appearing in the user's session.
+    var approvalWindowOccluded: (IslandPanel, IslandUI) -> Bool = { panel, ui in
+        panel.ordersFront && (ui.occluded || !panel.occlusionState.contains(.visible))
+    }
     /// Makes the menu bar item for a display without a notch; the argument is its click handler.
     /// Tests replace it so no run adds an item to the real menu bar.
     var makeStatusItem: (@escaping (Bool) -> Void) -> StatusItemPresenting = { StatusBarItem(onClick: $0) }
@@ -384,6 +388,9 @@ final class IslandController: NSObject {
     func revokeUserOpenedForTests() { userOpened = false }
     /// The request id the user opened by clicking a stub, until it ends.
     private var chosenCard: String?
+    private var approvalSessionContexts: [String: UUID] = [:]
+    /// A pending notification's request keeps its review checks in the full list.
+    private var reviewedPermissions: [String: LocalRequest] = [:]
     private var armWork: DispatchWorkItem?
     /// When the card or its stubs last appeared, disappeared or changed height.
     private var approvalLayoutChangedAt: TimeInterval?
@@ -583,6 +590,10 @@ final class IslandController: NSObject {
                 self?.refreshPointer()
                 self?.syncArming()
             }
+        }
+        ui.onOcclusionChanged = { [weak self] in
+            guard let self, self.protectedApproval != nil else { return }
+            self.syncArming()
         }
         ui.onApprovalVoiceOver = { [weak self] onCard, byUser in
             DispatchQueue.main.async { self?.voiceOverMoved(onCard: onCard, byUser: byUser) }
@@ -838,7 +849,10 @@ final class IslandController: NSObject {
     private func layout() {
         let displays = layoutScreens()
         // No display at all (every one asleep or unplugged): keep where the island is.
-        guard let index = DisplayGeometry.chooseScreen(screens: displays) else { return }
+        guard let index = DisplayGeometry.chooseScreen(screens: displays) else {
+            if protectedApproval != nil { syncArming() }
+            return
+        }
         let placement = DisplayGeometry.placement(on: displays[index])
         ui.notch = placement.notch
         ui.hasNotch = placement.hasNotch
@@ -850,6 +864,7 @@ final class IslandController: NSObject {
         syncFrame(for: ui.mode)
         updatePanelVisibility(for: ui.mode)
         refreshPointer()
+        if protectedApproval != nil { syncArming() }
     }
 
     /// Where the panel goes: under the menu bar item when there is one, else on the placement.
@@ -867,6 +882,7 @@ final class IslandController: NSObject {
         })?.visibleFrame.minY {
             ui.availableSettingsHeight = max(0, frame.maxY - bottom - ui.notch.height)
         }
+        if protectedApproval != nil, frame != panel.frame { arming.islandResized() }
         panel.setFrame(frame, display: true)
     }
 
@@ -936,6 +952,7 @@ final class IslandController: NSObject {
     /// A click on the menu bar item opens or closes the island under it; a right click shows the menu.
     func statusItemClicked(secondary: Bool) {
         if secondary {
+            guard ui.permissionReview == nil else { return }
             present(makeMenu(), using: presentSettingsMenu ?? { [weak self] in self?.statusItem?.popUp($0) })
             return
         }
@@ -962,6 +979,7 @@ final class IslandController: NSObject {
         frameSize = size
         shown = mode
         refreshPointer()
+        if protectedApproval != nil { syncArming() }
     }
 
     /// The island body in "island" space (top-left origin, panel-wide).
@@ -993,6 +1011,7 @@ final class IslandController: NSObject {
     func hit(_ p: CGPoint) -> IslandTarget? {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
+            if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t.target, request: review) { continue }
             if t.target.isSignalTarget, externalActionsBlocked() { continue }
             if t.target.isQuestionReaderTarget, ui.destination != .questions || externalActionsBlocked() { continue }
             if shown == .expanded,
@@ -1018,8 +1037,8 @@ final class IslandController: NSObject {
         }
         // Any click that is not on the field or a strip takes typing focus away from the field.
         if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
-        // A click that lands in an open island is the user acting in it. The click that opens one is not.
-        if shown != .collapsed { arming.touched(at: now) }
+        // Review takes movement from pointer samples, including when a click arrives without a prior move event.
+        if shown != .collapsed, protectedApproval == nil { arming.touched(at: now) }
         triggerTime = timestamp
         defer { triggerTime = nil }
         // What the owner saw highlighted, before the pointer is re-read: a layout pass may have
@@ -1045,7 +1064,8 @@ final class IslandController: NSObject {
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
         switch action {
         case .none: break
-        case .expand: set(.expanded, opener: .click)
+        case .expand:
+            if ui.permissionReview == nil, !permissionNotificationShowing { set(.expanded, opener: .click) }
         case .perform(let t):
             if t.isSignalTarget, !isVisibleSignalTarget(t) { return }
             // A click on a card button is its own input kind for the arming check; everything else is a plain perform.
@@ -1089,6 +1109,7 @@ final class IslandController: NSObject {
     }
 
     func perform(_ t: IslandTarget) {
+        if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t, request: review) { return }
         if t.isSignalTarget, externalActionsBlocked() { return }
         if ui.destination == .questions, !t.isQuestionReaderTarget, t != .navigationBack(.questions) { return }
         if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
@@ -1097,11 +1118,10 @@ final class IslandController: NSObject {
         rememberFinderResult(t)
         switch t {
         case .open:
+            guard !permissionNotificationShowing else { return }
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
-        case .reviewPeek(let id):
-            guard ui.mode == .peek, ui.peekID == id, store.sessions[id] != nil else { return }
-            guard chooseCard(of: id) else { return approvalsChanged() }
-            set(.expanded, opener: .click)
+        case .reviewPeek(let id, let requestID):
+            reviewPermissionNotification(sessionID: id, requestID: requestID)
         case .jump(let id):
             guard let s = store.sessions[id] else {
                 JumpLog.notice("jump session=\(id): no such live session")
@@ -1109,6 +1129,7 @@ final class IslandController: NSObject {
             }
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
             // A local request can arrive before the peek reflects its new destination.
+            if permissionNotificationShowing, ui.permissionNotification?.sessionID == id { return }
             if ui.mode == .peek, chooseCard(of: id) {
                 set(.expanded, opener: .click)
                 return
@@ -1389,6 +1410,7 @@ final class IslandController: NSObject {
 
     private func apply(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
         let previous = ui.mode
+        let openingReview = mode == .expanded && previous != .expanded && ui.permissionReview != nil
         let wasPassive = recoveryPresentation == .passive
         if mode != .peek || wasPassive {
             recoveryPresentation = opener == .jumpRecovery || opener == .notice ? .passive : nil
@@ -1406,6 +1428,11 @@ final class IslandController: NSObject {
             peekWork = nil
             peekClock.stop()
             ui.peekSince = nil
+            ui.permissionNotification = nil
+        }
+        if mode != .expanded {
+            ui.permissionReview = nil
+            ui.returningFromPermissionReview = false
         }
         if mode != .collapsed {
             openWork?.cancel()
@@ -1422,7 +1449,7 @@ final class IslandController: NSObject {
         }
         if mode == .collapsed && previous != .collapsed { warmUsage() }
         // A peek is not expanded: it shows what is cached and starts no gh call.
-        pullRequests?.expanded = mode == .expanded
+        pullRequests?.expanded = mode == .expanded && ui.permissionReview == nil
         syncFrame(for: mode)
         if mode == .collapsed {
             if previous != .collapsed {
@@ -1444,11 +1471,17 @@ final class IslandController: NSObject {
             voiceOverOnCard = false
         }
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) {
+            // SwiftUI can lay out the review as soon as the mode changes. Publish its owned card first.
+            if openingReview {
+                approvalsChanged()
+                guard ui.permissionReview != nil else { return }
+            }
             ui.mode = mode
             syncJumpHints()
             // The card and queue must enter the list with the same interaction state as the new mode.
-            approvalsChanged()
+            if !openingReview { approvalsChanged() }
         }
+        if openingReview, ui.mode != .expanded { return }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
@@ -1811,6 +1844,7 @@ final class IslandController: NSObject {
     /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
     /// to act on, so it goes; then the peek is reconciled.
     func sessionRemoved(_ id: String) {
+        if ui.permissionReview?.sessionID == id { set(.collapsed) }
         holdFilteredSelection(of: id)
         ui.sessionDetails.removeValue(forKey: id)
         if ui.hovered?.sessionDetailsID == id {
@@ -1940,6 +1974,7 @@ final class IslandController: NSObject {
         if ui.mode == .peek, let shownSubject = ui.peekSubject, shownSubject != subject {
             targetChangedAt = t
             changeAnchor = lastPointerOnScreen.map { (local: lastPointer, screen: $0) }
+            ui.permissionNotification = nil
         }
         ui.peekSubject = subject
         // The series start only ever stays or is set; a stale alert must not pull it earlier.
@@ -2425,6 +2460,7 @@ final class IslandController: NSObject {
     /// A settings control was clicked or pressed. A route change drops the field's keyboard focus,
     /// and one that makes the island shorter holds the leave rule until the pointer is inside again.
     private func performSettings(_ action: SettingsAction) {
+        guard ui.permissionReview == nil else { return }
         if action.requiresOpenAbout, ui.mode != .expanded || !ui.settingsOpen || ui.newTaskOpen { return }
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
@@ -3427,7 +3463,7 @@ final class IslandController: NSObject {
 
     private func setFinderOpen(_ open: Bool, query: String = "", replaceQuery: Bool = false,
                                opener: IslandTarget? = .find, restoreFocus: Bool = true) {
-        guard ui.mode == .expanded, ui.destination == .glance || ui.finderOpen,
+        guard ui.mode == .expanded, ui.permissionReview == nil, ui.destination == .glance || ui.finderOpen,
               ui.finderOpen != open || (open && replaceQuery) else { return }
         recoveryLayoutChangedAt = now
         preserveFinderOnResign = false
@@ -3487,6 +3523,7 @@ final class IslandController: NSObject {
         let finderSelection = finderOpen ? currentFinderSelection() : nil
         let context = opener?.sessionID.flatMap(store.sessionContext(for:))
         guard ui.navigation.push(destination, from: opener, mode: ui.mode, sessionContext: context) else { return false }
+        ui.returningFromPermissionReview = false
         if finderOpen { ui.finderLastResult = finderSelection }
         clearDestinationFocus()
         return true
@@ -3616,6 +3653,7 @@ final class IslandController: NSObject {
 
     /// The same groups and disclosure as the list, including rows outside its viewport.
     func keyRows(includeSessionDetails: Bool = false) -> [IslandTarget] {
+        if let review = ui.permissionReview { return ApprovalNotificationReview.keyRows(review) }
         let sessions = store.ordered
         if ui.destination == .questions { return questionKeyTargets() }
         if ui.finderOpen {
@@ -3716,7 +3754,7 @@ final class IslandController: NSObject {
         let rows = keyRows(includeSessionDetails: true)
         let hovered: IslandTarget? = ui.hovered.flatMap {
             guard !finderRequiresSelection(for: $0) else { return nil }
-            return rows.contains($0) || (ui.keyHighlighted && navigationHeaderTargets.contains($0)) ? $0 : nil
+            return rows.contains($0) || (ui.permissionReview == nil && ui.keyHighlighted && navigationHeaderTargets.contains($0)) ? $0 : nil
         }
         let current = hovered ?? defaultFinderTarget(in: rows)
         switch action {
@@ -3768,7 +3806,7 @@ final class IslandController: NSObject {
         case .activate:
             if let current, !current.isUpdateNoticeInstall || ui.keyHighlighted { perform(current) }
         case .jumpIndex(let i):
-            if !ui.finderOpen {
+            if listViewShowing {
                 let sessions = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
                 if sessions.indices.contains(i) { perform(.jump(sessions[i].id)) }
             }
@@ -4125,13 +4163,17 @@ final class IslandController: NSObject {
 
     // MARK: Approvals
 
-    /// The card shows its buttons in a user-opened island with the list and an open request visible.
+    /// The card shows its buttons only in an explicitly opened island with the request visible.
     private var cardShowsButtons: Bool {
-        ui.mode == .expanded && userOpened && listViewShowing && ui.approval.open != nil
+        ui.mode == .expanded && userOpened && (listViewShowing || ui.permissionReview != nil) && ui.approval.open != nil
+    }
+
+    private var protectedApproval: LocalRequest? {
+        ui.permissionReview ?? ui.approval.open.flatMap { reviewedPermissions[$0.id] }
     }
 
     private var listViewShowing: Bool {
-        ui.mode == .expanded && ui.destination == .glance
+        ui.mode == .expanded && ui.destination == .glance && ui.permissionReview == nil
     }
 
     private func syncJumpHints() {
@@ -4143,15 +4185,50 @@ final class IslandController: NSObject {
         approvals.requests().contains { $0.sessionID == sessionID }
     }
 
+    private var permissionNotificationShowing: Bool {
+        guard ui.mode == .peek, let request = ui.permissionNotification, request.sessionID == ui.peekID else { return false }
+        guard let session = store.sessions[request.sessionID] else { return true }
+        return DecisionPeekContent.showsPermission(for: session)
+    }
+
+    private func isCurrentApprovalSession(_ request: LocalRequest) -> Bool {
+        guard let context = approvalSessionContexts[request.id] else { return false }
+        return context == store.sessionContext(for: request.sessionID) && store.sessions[request.sessionID]?.agent == request.agent
+    }
+
     /// The set of waiting requests changed (a request arrived or ended, or the user opened another
     /// card): the card, its stubs and the time they show are read again, and the arming clock with them.
     func approvalsChanged() {
         let requests = approvals.requests()
-        let queues = ApprovalQueues(requests: requests, chosen: chosenCard)
-        if chosenCard != nil, queues.open?.id != chosenCard { chosenCard = nil }
         let ids = Set(requests.map(\.id))
         approvalSeen = approvalSeen.filter { ids.contains($0.key) }
-        for id in ids where approvalSeen[id] == nil { approvalSeen[id] = wallClock() }
+        approvalSessionContexts = approvalSessionContexts.filter { ids.contains($0.key) }
+        reviewedPermissions = reviewedPermissions.filter { ids.contains($0.key) }
+        for request in requests where approvalSeen[request.id] == nil {
+            approvalSeen[request.id] = wallClock()
+            if store.sessions[request.sessionID]?.agent == request.agent {
+                approvalSessionContexts[request.id] = store.sessionContext(for: request.sessionID)
+            }
+        }
+        let review = ui.permissionReview
+        let queues = ApprovalQueues(requests: requests, chosen: review?.id ?? chosenCard)
+        if let review, queues.open != review || !isCurrentApprovalSession(review) {
+            // A resolved notification leaves no second request under the decision buttons.
+            set(.collapsed)
+            return
+        }
+        if review == nil, chosenCard != nil, queues.open?.id != chosenCard { chosenCard = nil }
+        if review == nil, ui.mode == .peek, let id = ui.peekID, let session = store.sessions[id] {
+            let head = queues.open?.sessionID == id ? queues.open : queues.stubs.first { $0.sessionID == id }
+            let current = head.flatMap { isCurrentApprovalSession($0) ? $0 : nil }
+            let changed = ui.permissionNotification.map { $0.sessionID == id && $0 != current } ?? false
+            if DecisionPeekContent.showsPermission(for: session), changed || head != current {
+                ui.peekSubject = nil
+                finishPeek()
+                return
+            }
+            if ui.permissionNotification != current { ui.permissionNotification = current }
+        }
 
         var display = ui.approval
         if display.open?.id != queues.open?.id { display.armed = false }
@@ -4185,16 +4262,15 @@ final class IslandController: NSObject {
             if ui.mode == .expanded { frameChanged(from: height) }
         }
         syncArming()
-        reconcileApprovalPeekSuppression()
+        if review == nil { reconcileApprovalPeekSuppression() }
     }
 
-    /// Feeds the arming rules what is on screen. The card counts as shown only with its buttons drawn,
-    /// in the list view, at the frame the view reported; anything else starts the second afresh.
+    /// Feeds the arming rules what is on screen. An offscreen review does not count as shown.
     private func syncArming() {
         armWork?.cancel()
         armWork = nil
         guard cardShowsButtons, let open = ui.approval.open,
-              let frame = ui.targets.first(where: { $0.target == .approvalCard })?.rect else {
+              let frame = approvalFrameForArming() else {
             arming.hidden()
             setArmed(false)
             return
@@ -4210,6 +4286,22 @@ final class IslandController: NSObject {
         }
         armWork = work
         scheduleArm(max(0, at - t), work)
+    }
+
+    private func approvalFrameForArming() -> CGRect? {
+        guard let frame = ui.targets.first(where: { $0.target == .approvalCard })?.rect else { return nil }
+        guard let review = protectedApproval else { return frame }
+        guard review == ui.approval.open, isCurrentApprovalSession(review), let panel, let host,
+              !approvalWindowOccluded(panel, ui), !frame.isEmpty, bodyRect.contains(frame),
+              !panel.ordersFront || panel.isVisible else { return nil }
+        let cardHeight = ApprovalLayout.cardHeight(directoryRows: review.detail.directory.count,
+                                                   detailRows: review.detail.rows.count, complete: review.detail.complete)
+        guard frame.height >= cardHeight, frame.width >= Metrics.expandedWidth - 20 else { return nil }
+        let local = CGRect(x: frame.minX, y: host.isFlipped ? frame.minY : host.bounds.height - frame.maxY,
+                           width: frame.width, height: frame.height)
+        guard host.bounds.contains(local) else { return nil }
+        let screen = panel.convertToScreen(host.convert(local, to: nil))
+        return layoutScreens().contains { $0.visibleFrame.contains(screen) } ? screen : nil
     }
 
     private func setArmed(_ on: Bool) {
@@ -4244,14 +4336,24 @@ final class IslandController: NSObject {
     /// A control of the card or a stub. Allow and Deny are the only ones that decide, and only
     /// through `decide`.
     func performApproval(_ action: ApprovalAction, input: ApprovalInput) {
-        guard listViewShowing else { return }
+        if let review = ui.permissionReview {
+            guard ApprovalNotificationReview.contains(.approval(action), request: review) else { return }
+        } else if !listViewShowing { return }
         switch action {
         case .allow(let id): decide(id, .allow, input: input)
         case .deny(let id): decide(id, .deny, input: input)
         case .claim: claimIsland()
         case .show(let sessionID):
             if chooseCard(of: sessionID) { approvalsChanged() }
-        case .terminal(let sessionID): answerInTerminal(sessionID)
+        case .terminal(let sessionID):
+            let reviewed = reviewedPermissions.values.filter { $0.sessionID == sessionID }
+            guard reviewed.allSatisfy(liveReview) else { return approvalsChanged() }
+            answerInTerminal(sessionID)
+        case .reviewTerminal(let id):
+            guard let review = ui.permissionReview, id == review.id else { return }
+            guard liveReview(review) else { return approvalsChanged() }
+            answerInTerminal(review.sessionID)
+        case .showSessions: showSessionsFromReview()
         }
     }
 
@@ -4259,13 +4361,60 @@ final class IslandController: NSObject {
     /// request that was not shown whole is never allowed, and `ApprovalArming.permits` is asked with
     /// the kind of input that arrived.
     private func decide(_ id: String, _ decision: ReplyDecision, input: ApprovalInput) {
-        guard userOpened, let open = ui.approval.open, open.id == id else { return }
+        guard cardShowsButtons, let open = ui.approval.open, open.id == id else { return }
+        if let review = protectedApproval {
+            guard review == open, liveReview(review) else { return approvalsChanged() }
+            syncArming()
+        }
         if decision == .allow, !open.canAllow { return }
         // The chord needs the card to have focus now, and the highlight may have moved since it last changed.
         syncApprovalFocus()
         guard arming.permits(id: id, input: input, at: now) else { return }
         _ = approvals.decide(id, decision)
         approvalsChanged()
+    }
+
+    private func reviewPermissionNotification(sessionID: String, requestID: String?) {
+        guard ui.mode == .peek, ui.peekID == sessionID, let session = store.sessions[sessionID] else { return }
+        if let requestID {
+            guard let request = ui.permissionNotification, request.id == requestID, request.sessionID == sessionID,
+                  DecisionPeekContent.showsPermission(for: session), liveReview(request) else {
+                return approvalsChanged()
+            }
+            reviewedPermissions[request.id] = request
+            ui.permissionReview = request
+            ui.hovered = nil
+            ui.keyHighlighted = false
+            ui.targets = []
+        } else {
+            // A question or plan still opens the full list when it also has a local waiter.
+            guard !DecisionPeekContent.showsPermission(for: session), chooseCard(of: sessionID) else { return }
+        }
+        set(.expanded, opener: .click)
+    }
+
+    private func liveReview(_ request: LocalRequest) -> Bool {
+        isCurrentApprovalSession(request)
+            && ApprovalQueues(requests: approvals.requests(), chosen: request.id).open == request
+    }
+
+    private func showSessionsFromReview() {
+        guard ui.permissionReview != nil else { return }
+        let height = frameSize.height
+        ui.returningFromPermissionReview = true
+        ui.permissionReview = nil
+        ui.targets = []
+        ui.hovered = nil
+        ui.keyHighlighted = false
+        voiceOverOnCard = false
+        arming.hidden()
+        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        setArmed(false)
+        approvalLayoutChangedAt = now
+        pullRequests?.expanded = true
+        approvalsChanged()
+        syncJumpHints()
+        frameChanged(from: height)
     }
 
     /// "Click to answer": the island becomes the user's and the card starts its second again. The
@@ -4299,13 +4448,14 @@ final class IslandController: NSObject {
 
     /// Right-click and ctrl-click show the menu for the session or for Bellhop itself.
     func showMenu(with event: NSEvent, in view: NSView) {
+        guard ui.permissionReview == nil else { return }
         let id = host.flatMap { shown != .collapsed ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
         present(makeMenu(removing: id), using: presentSettingsMenu ?? { NSMenu.popUpContextMenu($0, with: event, for: view) })
     }
 
     /// The live session whose row (or ×) is under `p`, in island space.
     func removableSession(at p: CGPoint) -> String? {
-        guard let target = hit(p) else { return nil }
+        guard ui.permissionReview == nil, let target = hit(p) else { return nil }
         if let id = target.sessionID ?? target.sessionDetailsID, store.sessions[id] != nil { return id }
         switch target {
         case .approvalCard:
@@ -4484,6 +4634,7 @@ final class IslandController: NSObject {
     }
 
     @objc private func menuOpenConnections(_ item: NSMenuItem) {
+        guard ui.permissionReview == nil else { return }
         if let target = item.representedObject as? SessionMenuTarget,
            store.sessionContext(for: target.id) != target.context { return }
         if ui.mode != .expanded { set(.expanded, opener: .click) }

@@ -8,7 +8,7 @@ import SwiftUI
 enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
     case jump(String)      // live session id
-    case reviewPeek(String) // opens the peeked session's local approval
+    case reviewPeek(String, requestID: String? = nil)
     case sessionDetails(String)
     case agentTree(String)
     case agentNode(session: String, agent: String)
@@ -67,7 +67,7 @@ enum IslandTarget: Hashable {
     /// The live session a row or a pinned session control stands for.
     var sessionID: String? {
         switch self {
-        case .jump(let id), .reviewPeek(let id), .dismiss(let id), .approvalSessionDetails(let id),
+        case .jump(let id), .reviewPeek(let id, _), .dismiss(let id), .approvalSessionDetails(let id),
              .approvalSessionDismiss(let id): id
         default: nil
         }
@@ -192,6 +192,9 @@ enum ApprovalAction: Hashable {
     case claim
     /// "Answer in Terminal": hands this session's requests back, then jumps.
     case terminal(String)
+    /// The compact review is bound to this request even when its session has more waiting.
+    case reviewTerminal(String)
+    case showSessions
     /// A stub: opens this session's card. Decides nothing.
     case show(String)
 }
