@@ -729,8 +729,10 @@ enum Snapshot {
         let sessions = store.ordered
         let history = HistoryStore(preview: [])
         let readouts = SessionReadout.make(sessions, now: now, home: "/")
-        for detail in AppearancePreferences.Detail.allCases {
-            let ui = IslandUI(appearance: IslandAppearance(AppearancePreferences(palette: .iris, detail: detail)))
+        func capture(_ detail: AppearancePreferences.Detail, finish: AppearancePreferences.Finish = .silk,
+                     suffix: String = "") {
+            let appearance = AppearancePreferences(palette: .iris, finish: finish, detail: detail)
+            let ui = IslandUI(appearance: IslandAppearance(appearance))
             ui.notch = CGSize(width: 200, height: 37)
             ui.mode = .expanded
             if detail == .brief {
@@ -755,8 +757,12 @@ enum Snapshot {
             .frame(width: size.width, height: size.height)
             .environment(\.colorScheme, .dark)
             .environment(\.bellhopSnapshot, true)
-            write(view, out.appendingPathComponent("19-session-rows-\(detail.rawValue).png"))
+            write(view, out.appendingPathComponent("19-session-rows-\(detail.rawValue)\(suffix).png"))
         }
+        for detail in AppearancePreferences.Detail.allCases {
+            capture(detail)
+        }
+        capture(.brief, finish: .mist, suffix: "-mist")
     }
 
     static func demoAgentTreeStore(now: Date = Date(), additionalLevels: Int = 0,

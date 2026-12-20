@@ -293,31 +293,45 @@ import Testing
         #expect(phase.islandTintHex(fullStateColors: false) == expected)
     }
 
-    @Test(arguments: [AppearancePreferences.Palette.glacier, .ember, .dune, .custom])
-    func gradientTextMeetsContrastTargetOverHover(palette: AppearancePreferences.Palette) throws {
+    @Test(arguments: [AppearancePreferences.Palette.glacier, .iris, .ember, .dune, .custom],
+          AppearancePreferences.Finish.allCases)
+    func gradientTextMeetsContrastTargetOverNeutralFills(palette: AppearancePreferences.Palette,
+                                                         finish: AppearancePreferences.Finish) throws {
         let white = try #require(AppearancePreferences.GradientStops(base: "FFFFFF", light: "FFFFFF", shadow: "FFFFFF"))
         let light = try #require(AppearancePreferences.Light(rawValue: 100))
-        let appearance = AppearancePreferences(palette: palette, light: light, customStops: white)
+        let appearance = AppearancePreferences(palette: palette, finish: finish, light: light, detail: .brief,
+                                               customStops: white)
         let pixels = try surface(appearance, camera: housing, scale: 2)
         let ear = Int(Metrics.ear(.expanded)) * 2
         // The neutral row backing and header content sit inside the rim, with a 20 pt inset.
         let horizontal = (ear + 40)..<(ear + Int(bounds.width * 2) - 40)
         let vertical = 38 * 2..<(Int(bounds.height) - 10) * 2
-        let alpha = Theme.islandGradientTextOpacity
-        let hover = (0...255).map { Double($0) / 255 * 0.94 + 0.06 }
-        let background = hover.map(ColorMath.linear)
-        let foreground = hover.map { ColorMath.linear(alpha + (1 - alpha) * $0) }
-        var minimum = Double.infinity
-        for y in vertical {
-            for x in horizontal {
-                let i = (y * pixels.width + x) * 4
-                let r = Int(pixels.bytes[i]), g = Int(pixels.bytes[i + 1]), b = Int(pixels.bytes[i + 2])
-                let bg = 0.2126 * background[r] + 0.7152 * background[g] + 0.0722 * background[b]
-                let fg = 0.2126 * foreground[r] + 0.7152 * foreground[g] + 0.0722 * foreground[b]
-                minimum = min(minimum, (fg + 0.05) / (bg + 0.05))
+        var environment = EnvironmentValues()
+        environment.islandGradientActive = true
+        func minimumContrast(_ level: TextLevel, over fill: Color) -> Double {
+            let alpha = Double(level.resolve(in: environment).resolve(in: environment).opacity)
+            let fillAlpha = Double(fill.resolve(in: environment).opacity)
+            let backed = (0...255).map { Double($0) / 255 * (1 - fillAlpha) + fillAlpha }
+            let background = backed.map(ColorMath.linear)
+            let foreground = backed.map { ColorMath.linear(alpha + (1 - alpha) * $0) }
+            var minimum = Double.infinity
+            for y in vertical {
+                for x in horizontal {
+                    let i = (y * pixels.width + x) * 4
+                    let r = Int(pixels.bytes[i]), g = Int(pixels.bytes[i + 1]), b = Int(pixels.bytes[i + 2])
+                    let bg = 0.2126 * background[r] + 0.7152 * background[g] + 0.0722 * background[b]
+                    let fg = 0.2126 * foreground[r] + 0.7152 * foreground[g] + 0.0722 * foreground[b]
+                    minimum = min(minimum, (fg + 0.05) / (bg + 0.05))
+                }
             }
+            return minimum
         }
-        #expect(minimum >= 4.5, "Contrast over the brightest sampled \(palette.rawValue) region was \(minimum)")
+
+        let variant = "\(palette.rawValue) \(finish.rawValue)"
+        let metadata = minimumContrast(Theme.text3, over: Theme.fillHover)
+        #expect(metadata >= 4.5, "Minimum metadata contrast over hover on \(variant) was \(metadata)")
+        let secondary = minimumContrast(Theme.text2, over: Theme.fillWindow)
+        #expect(secondary >= 4.5, "Minimum secondary text contrast over the window fill on \(variant) was \(secondary)")
     }
 
     @Test(arguments: [0, 1, 2, 3])
