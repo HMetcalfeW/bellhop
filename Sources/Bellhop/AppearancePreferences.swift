@@ -2,7 +2,7 @@ import Foundation
 
 struct AppearancePreferences: Codable, Equatable, Sendable {
     enum Palette: String, Codable, CaseIterable, Sendable {
-        case classic, focus, glacier, iris, ember, jade, pearl, custom
+        case classic, focus, glacier, iris, ember, jade, pearl, dune, custom
 
         var title: String { rawValue.capitalized }
     }

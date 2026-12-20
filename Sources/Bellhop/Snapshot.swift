@@ -381,14 +381,14 @@ enum Snapshot {
         }
 
         let comparison = demoStore()
-        for palette in [AppearancePreferences.Palette.glacier, .ember] {
+        for palette in [AppearancePreferences.Palette.glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture("\(palette.rawValue)-sessions", comparison: comparison)
         }
 
         ui.approval = demo.display(sessions: store.ordered, at: now)
         ui.taskUsage = demoUsage(.staleAgy, now: now, nearLimit: true)
-        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember] {
+        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture(palette.rawValue)
         }
@@ -425,16 +425,6 @@ enum Snapshot {
         settings.appearance.preferences = .preview
         writeSettingsShot(settings, hover: nil, to: out.appendingPathComponent("18-appearance-settings.png"))
 
-        let appearance = SettingsModel.demo(route: .appearance)
-        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-classic.png"))
-        appearance.appearance.preferences = AppearancePreferences(palette: .ember, finish: .rim)
-        appearance.highlight(.appearance(.palette(.glacier)))
-        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-ember.png"))
-        appearance.clearKeyFocus()
-        appearance.appearance.preferences = .preview
-        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-glacier.png"))
-        writeSettingsShot(appearance, hover: nil, contrast: true,
-                          to: out.appendingPathComponent("18-appearance-page-contrast.png"))
         let custom = SettingsModel.demo(route: .appearance, appearance: IslandAppearance(.preview))
         custom.perform(.appearance(.palette(.custom)))
         custom.editCustomGradientColor(.base, "#126EFC")
@@ -447,6 +437,20 @@ enum Snapshot {
         custom.editCustomGradientColor(.light, "#59F")
         custom.highlight(.appearance(.customColor(.light)))
         writeSettingsShot(custom, hover: nil, to: out.appendingPathComponent("18-appearance-custom-invalid.png"))
+
+        let appearance = SettingsModel.demo(route: .appearance)
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-classic.png"))
+        appearance.appearance.preferences = AppearancePreferences(palette: .ember, finish: .rim)
+        appearance.highlight(.appearance(.palette(.glacier)))
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-ember.png"))
+        appearance.clearKeyFocus()
+        appearance.appearance.preferences = .preview
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-glacier.png"))
+        writeSettingsShot(appearance, hover: nil, contrast: true,
+                          to: out.appendingPathComponent("18-appearance-page-contrast.png"))
+        appearance.appearance.preferences = AppearancePreferences(palette: .dune,
+            customStops: .init(base: "001122", light: "CCDDEE", shadow: "554433")!)
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-dune.png"))
     }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.

@@ -38,11 +38,15 @@ import Testing
         let appearance = SettingsServices.appearance(defaults: defaults)
         let model = SettingsModel.demo(route: .appearance, appearance: appearance)
         #expect(appearance.preferences == original)
-        #expect(model.keyRows.contains(.appearance(.palette(.custom))))
-        model.perform(.appearance(.palette(.ember)))
+        let dune = SettingsAction.appearance(.palette(.dune))
+        #expect(Array(model.keyRows.dropFirst(6).prefix(3)) == [
+            .appearance(.palette(.pearl)), dune, .appearance(.palette(.custom)),
+        ])
+        model.highlight(dune)
+        model.perform(model.activation(of: dune))
         model.perform(.appearance(.finish(.rim)))
         model.perform(.appearance(.dim))
-        let saved = AppearancePreferences(palette: .ember, finish: .rim, light: .init(rawValue: 75)!,
+        let saved = AppearancePreferences(palette: .dune, finish: .rim, light: .init(rawValue: 75)!,
                                           detail: .detailed, customStops: stops)
         #expect(appearance.preferences == saved && model.appearancePreview == saved)
         #expect(SettingsServices.appearance(defaults: defaults).preferences == saved)
@@ -78,18 +82,19 @@ import Testing
     @Test func blackPalettesSkipGradientControlsAndIgnoreStaleActions() {
         let defaults = Defaults()
         let model = SettingsModel.demo(route: .appearance, appearance: SettingsServices.appearance(defaults: defaults))
-        let offered: [AppearancePreferences.Palette] = [.classic, .focus, .glacier, .iris, .ember, .jade, .pearl, .custom]
+        let offered: [AppearancePreferences.Palette] = [.classic, .focus, .glacier, .iris, .ember, .jade, .pearl, .dune]
         let palettes = offered.map { SettingsAction.appearance(.palette($0)) }
         let details = AppearancePreferences.Detail.allCases.map { SettingsAction.appearance(.detail($0)) }
-        #expect(model.keyRows == palettes + details + [.appearance(.reset)])
+        let palettesWithCustom = palettes + [.appearance(.palette(.custom))]
+        #expect(model.keyRows == palettesWithCustom + details + [.appearance(.reset)])
         model.perform(.appearance(.finish(.rim)))
         model.perform(.appearance(.brighten))
         model.dragAppearanceLight(.began, 0)
         model.dragAppearanceLight(.ended, 0)
         #expect(defaults.writes == 0 && !model.holdsOpen)
         model.perform(.appearance(.palette(.glacier)))
-        #expect(model.keyRows == palettes + [.appearance(.finish(.silk)), .appearance(.finish(.mist)),
-                                              .appearance(.finish(.rim)), .appearance(.dim), .appearance(.brighten)]
+        #expect(model.keyRows == palettesWithCustom + [.appearance(.finish(.silk)), .appearance(.finish(.mist)),
+                                                        .appearance(.finish(.rim)), .appearance(.dim), .appearance(.brighten)]
                     + details + [.appearance(.reset)])
         model.perform(.back)
         model.perform(.appearance(.palette(.classic)))
