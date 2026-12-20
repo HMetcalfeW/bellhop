@@ -3,6 +3,7 @@ import SwiftUI
 enum IslandDestination: Hashable {
     case glance
     case finder
+    case questions
     case settings
     case newTask
     case usage

@@ -22,6 +22,7 @@ enum Snapshot {
         var recovery: JumpIssue? = nil
         var recentRecovery = false
         var finderQuery: String? = nil
+        var questions: QuestionFocusSnapshot? = nil
         var newTask = false
         var settings: SettingsDemoState? = nil
         fileprivate var usage: UsageDemo? = nil
@@ -184,6 +185,7 @@ enum Snapshot {
             shots += UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
+            shots += questionFocusShots(now: referenceDate, history: noHistory)
             shots += ApprovalDemo.allCases.map {
                 Shot(name: $0.fileName, store: $0.store, history: noHistory, mode: $0.mode, peek: $0.peek,
                      hover: $0.hover, notices: $0.notices, approval: $0)
@@ -213,6 +215,7 @@ enum Snapshot {
                     ui.finderQuery = query
                     ui.newTaskModel = NewTaskModel()
                 }
+                shot.questions?.prepare(ui, store: shot.store, now: referenceDate)
                 if let demo = shot.usage {
                     ui.newTaskModel = NewTaskModel()
                     ui.taskUsage = demoUsage(demo, now: referenceDate)
@@ -269,6 +272,21 @@ enum Snapshot {
             writeAppearanceShots(out)
             print("Wrote snapshots to \(out.path)")
         }
+    }
+
+    private static func questionFocusShots(now: Date, history: HistoryStore) -> [Shot] {
+        let palettes: [AppearancePreferences.Palette] = [.classic, .dune, .focus]
+        let standard = palettes.map { palette in
+            Shot(name: "20-questions-\(palette.rawValue)", store: QuestionFocusSnapshot.store(now: now),
+                 history: history, mode: .expanded, questions: .standard, referenceDate: now,
+                 appearance: AppearancePreferences(palette: palette))
+        }
+        let narrow = Shot(name: "20-questions-narrow-excerpt", store: QuestionFocusSnapshot.store(now: now, long: true),
+                          history: history, mode: .expanded, questions: .excerpt, referenceDate: now,
+                          appearance: AppearancePreferences(palette: .dune))
+        let empty = Shot(name: "20-questions-empty", store: inlineStore(),
+                         history: history, mode: .expanded, questions: .empty, referenceDate: now)
+        return standard + [narrow, empty]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.

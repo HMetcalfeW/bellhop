@@ -340,6 +340,8 @@ final class IslandController: NSObject {
     var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
     private var jumpAttempt: UUID?
+    private var questionJumpAttempt: UUID?
+    private var returnToQuestions = false
     private var signalJumpAttempt: UUID?
     private var runningJump: UUID?
     private var runningJumpCancellation: JumpCancellation?
@@ -796,6 +798,7 @@ final class IslandController: NSObject {
         let placement = DisplayGeometry.placement(on: displays[index])
         ui.notch = placement.notch
         ui.hasNotch = placement.hasNotch
+        ui.availableQuestionWidth = max(0, displays[index].frame.width - 2 * Metrics.ear(.expanded))
         centerX = placement.centerX
         screenTop = placement.top
         applyPresentation(placement.presentation)
@@ -945,6 +948,7 @@ final class IslandController: NSObject {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
             if t.target.isSignalTarget, externalActionsBlocked() { continue }
+            if t.target.isQuestionReaderTarget, ui.destination != .questions || externalActionsBlocked() { continue }
             if shown == .expanded,
                let sr = t.scrollRegion,
                let r = ui.scrollRegions[sr],
@@ -1040,6 +1044,7 @@ final class IslandController: NSObject {
 
     func perform(_ t: IslandTarget) {
         if t.isSignalTarget, externalActionsBlocked() { return }
+        if ui.destination == .questions, !t.isQuestionReaderTarget, t != .navigationBack(.questions) { return }
         if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
         if t.isJumpRecoveryAction, ui.mode != .expanded || !recoveryKeys.contains(t) { return }
         ui.navigationFocus?.cancel()
@@ -1098,7 +1103,9 @@ final class IslandController: NSObject {
             if ui.finderOpen { navigateBack(from: .finder) }
             else { setFinderOpen(true) }
         case .findQuestions:
-            setFinderOpen(true, query: "is:question ", opener: .findQuestions)
+            openQuestions()
+        case .question(let action):
+            performQuestionAction(action)
         case .openUsage:
             openUsage()
         case .navigationBack(let destination):
@@ -1387,6 +1394,9 @@ final class IslandController: NSObject {
             // The card and queue must enter the list with the same interaction state as the new mode.
             approvalsChanged()
         }
+        if mode == .expanded, previous != .expanded, returnToQuestions, opener == .click || opener == .hotKey {
+            openQuestions(restoring: true)
+        }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
@@ -1423,6 +1433,9 @@ final class IslandController: NSObject {
     }
 
     private func clearInteractionState() {
+        cancelQuestionJump()
+        ui.questionRecovery = nil
+        ui.questionPageScroll = nil
         ui.keyHighlighted = false
         leaveHeld = false
         ui.frozen = nil
@@ -2428,6 +2441,7 @@ final class IslandController: NSObject {
     }
 
     private func setSettingsOpen(_ on: Bool) {
+        if on, ui.destination == .questions { navigateBack(from: .questions) }
         let height = frameSize.height
         settingsRouteChangedAt = now  // a click may be aimed at the old page
         if on {
@@ -2858,6 +2872,7 @@ final class IslandController: NSObject {
                 settingsModel?.islandClosed()
                 setSettingsOpen(false)
             }
+            if ui.destination == .questions { navigateBack(from: .questions) }
             promoteToClickOpened()
             newTaskModel.opened(sessions: store.ordered, history: history.entries)
         }
@@ -3060,7 +3075,207 @@ final class IslandController: NSObject {
 
     func jumpToNextWaitingSession() {
         guard let target = waitingCycle.next(in: store.ordered) else { return }
+        if ui.destination == .questions {
+            // An ordinary waiting jump has its own recovery controls in Glance.
+            navigateBack(from: .questions)
+            returnToQuestions = true
+        }
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
+    }
+
+    // MARK: Questions
+
+    private var questionQueue: QuestionFocusQueue {
+        let index = store.questionIndex
+        return QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
+    }
+
+    private func openQuestions(restoring: Bool = false) {
+        guard listViewShowing, !externalActionsBlocked() else { return }
+        let queue = questionQueue
+        guard restoring || queue.count > 0 else { return }
+        let height = frameSize.height
+        ensureKeyForTyping()
+        cancelCollapse()
+        guard beginDestination(.questions, opener: .findQuestions) else { return }
+        returnToQuestions = false
+        ui.questionSelection.reconcile(queue.ids)
+        ui.navigationFocus = IslandFocusRequest(focus: .heading)
+        if let selected = ui.questionSelection.selected {
+            ui.scrollRequest = IslandScrollRequest(target: .question(.select(selected)))
+        }
+        syncJumpHints()
+        syncArming()
+        frameChanged(from: height)
+    }
+
+    private func questionKeyTargets() -> [IslandTarget] {
+        guard !externalActionsBlocked() else { return [] }
+        let queue = questionQueue
+        var targets: [IslandTarget] = [.navigationBack(.questions)]
+        targets += queue.ids.map { .question(.select($0)) }
+        guard let id = ui.questionSelection.current(in: queue.ids) else { return targets }
+        for delta in [-1, 1] {
+            if let adjacent = queue.neighbour(of: id, by: delta) {
+                targets.append(.question(.step(from: id, to: adjacent)))
+            }
+        }
+        if ui.questionJumpInProgress != id { targets.append(.question(.open(id))) }
+        if ui.questionRecovery?.id == id, ui.questionRecovery?.offersAutomation == true {
+            targets.append(.question(.automationSettings(id)))
+        }
+        return targets
+    }
+
+    private func handleQuestionKey(_ action: KeyAction) {
+        let rows = questionKeyTargets()
+        switch action {
+        case .close:
+            navigateBack(from: .questions)
+        case .move(let delta):
+            moveQuestionSelection(by: delta)
+        case .left, .right:
+            moveQuestionSelection(by: action == .left ? -1 : 1)
+        case .tab(let delta):
+            if let target = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) { selectWithKeyboard(target) }
+        case .activate, .space:
+            if let target = ui.hovered, ui.keyHighlighted, rows.contains(target) { perform(target) }
+        default:
+            break
+        }
+    }
+
+    private func handleQuestionPageKey(_ keyCode: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard ui.mode == .expanded, ui.destination == .questions,
+              modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
+              let direction = QuestionFocusPageDirection(keyCode: keyCode) else { return false }
+        if !externalActionsBlocked(), questionQueue.count > 0 {
+            ui.navigationFocus?.cancel()
+            ui.questionPageScroll = QuestionFocusPageScroll(direction: direction)
+        }
+        return true
+    }
+
+    private func moveQuestionSelection(by delta: Int) {
+        let queue = questionQueue
+        guard let id = ui.questionSelection.current(in: queue.ids),
+              let adjacent = queue.neighbour(of: id, by: delta) else { return }
+        perform(.question(.step(from: id, to: adjacent)))
+        if !externalActionsBlocked() { selectWithKeyboard(.question(.select(adjacent))) }
+    }
+
+    private func performQuestionAction(_ action: QuestionFocusAction) {
+        guard ui.mode == .expanded, ui.destination == .questions, !externalActionsBlocked() else { return }
+        let queue = questionQueue
+        let selected = ui.questionSelection.current(in: queue.ids)
+        switch action {
+        case .select(let id):
+            selectQuestion(id, in: queue)
+        case .step(let from, let to):
+            guard selected == from,
+                  queue.neighbour(of: from, by: -1) == to || queue.neighbour(of: from, by: 1) == to else { return }
+            selectQuestion(to, in: queue)
+        case .open(let id):
+            guard selected == id, ui.questionJumpInProgress != id else { return }
+            ui.questionSelection.reconcile(queue.ids)
+            startQuestionJump(id)
+        case .automationSettings(let id):
+            guard selected == id, ui.questionRecovery?.id == id, ui.questionRecovery?.offersAutomation == true,
+                  !externalActionsBlocked(id.sessionID), store.session(forQuestion: id) != nil else { return }
+            if openAutomationSettings(Self.automationSettings) { leaveHeld = true }
+        }
+    }
+
+    private func selectQuestion(_ id: QuestionIndex.Entry.ID, in queue: QuestionFocusQueue) {
+        guard queue.ids.contains(id) else { return }
+        if ui.questionSelection.selected != id {
+            cancelQuestionJump()
+            ui.questionRecovery = nil
+            ui.questionPageScroll = nil
+        }
+        ui.questionSelection.select(id, in: queue.ids)
+        ui.scrollRequest = IslandScrollRequest(target: .question(.select(id)))
+    }
+
+    private func startQuestionJump(_ id: QuestionIndex.Entry.ID) {
+        let sessionID = id.sessionID
+        guard !externalActionsBlocked(sessionID), store.session(forQuestion: id) != nil else { return }
+        let lifecycle = store.lifecycleGeneration
+        let revision = store.routingRevision(for: sessionID)
+        let attempt = UUID()
+        cancelInFlightJump()
+        cancelCollapse()
+        leaveHeld = true
+        ui.questionRecovery = nil
+        ui.questionJumpInProgress = id
+        questionJumpAttempt = attempt
+        jumpAttempt = attempt
+
+        enqueueSerializedJump(attempt) { [weak self] cancellation, releaseSlot in
+            guard let self else { return releaseSlot() }
+            let isStillValid: () -> Bool = { [weak self] in
+                guard let self, !cancellation.isCancelled, self.jumpAttempt == attempt,
+                      self.questionRouteIsCurrent(id) else { return false }
+                return self.store.lifecycleGeneration == lifecycle && self.store.routingRevision(for: sessionID) == revision
+            }
+            guard isStillValid(), let session = self.store.session(forQuestion: id) else {
+                return self.completeQuestionJump(.invalidated, id: id, attempt: attempt, activationValid: false, release: releaseSlot)
+            }
+            self.runExternalStrictJump(session, isStillValid, { [weak self] pid, start, terminal in
+                guard let self, isStillValid() else { return false }
+                return self.store.isResolvedDestinationValid(
+                    for: sessionID, resolvedPID: pid, resolvedStart: start, codexTerminal: terminal,
+                    expectedLifecycleGeneration: lifecycle, expectedRoutingRevision: revision
+                )
+            }) { [weak self] result in
+                guard let self else { return releaseSlot() }
+                self.completeQuestionJump(result, id: id, attempt: attempt, activationValid: isStillValid(), release: releaseSlot)
+            }
+        }
+    }
+
+    private func questionRouteIsCurrent(_ id: QuestionIndex.Entry.ID) -> Bool {
+        ui.mode == .expanded && ui.destination == .questions && ui.questionSelection.selected == id
+            && !externalActionsBlocked() && !externalActionsBlocked(id.sessionID) && store.session(forQuestion: id) != nil
+    }
+
+    private func completeQuestionJump(_ result: StrictJumpResult, id: QuestionIndex.Entry.ID, attempt: UUID,
+                                      activationValid: Bool, release: () -> Void) {
+        let ownsResult = questionJumpAttempt == attempt && jumpAttempt == attempt
+        release()
+        guard ownsResult else { return }
+        questionJumpAttempt = nil
+        ui.questionJumpInProgress = nil
+        guard questionRouteIsCurrent(id) else { return }
+        switch (result, activationValid) {
+        case (.activated, true):
+            returnToQuestions = true
+            set(.collapsed)
+        case (.unavailable(let issue), true), (.postActivationTimeout(let issue), true):
+            ui.questionRecovery = QuestionFocusRecovery(id: id, issue: issue)
+        default:
+            ui.questionRecovery = QuestionFocusRecovery(id: id)
+        }
+    }
+
+    private func cancelQuestionJump() {
+        if let attempt = questionJumpAttempt, jumpAttempt == attempt { cancelInFlightJump() }
+        questionJumpAttempt = nil
+        ui.questionJumpInProgress = nil
+    }
+
+    private func interruptQuestionsForApproval() {
+        guard ui.destination == .questions else { return }
+        cancelQuestionJump()
+        ui.questionRecovery = nil
+        ui.navigationFocus?.cancel()
+        endDestination(.questions, restoreFocus: false)
+        // The interrupted page cannot report the arriving request's card frame.
+        ui.targets.removeAll { $0.target.isApprovalSurface }
+        arming.hidden()
+        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        approvalLayoutChangedAt = now
+        syncJumpHints()
     }
 
     private func setFinderOpen(_ open: Bool, query: String = "", replaceQuery: Bool = false,
@@ -3188,6 +3403,7 @@ final class IslandController: NSObject {
         ui.keyHighlighted = false
         ui.hovered = nil
         ui.scrollRequest = nil
+        ui.questionPageScroll = nil
         voiceOverOnCard = false
         syncApprovalFocus()
     }
@@ -3224,6 +3440,14 @@ final class IslandController: NSObject {
         switch destination {
         case .glance: break
         case .finder: setFinderOpen(false)
+        case .questions:
+            let height = frameSize.height
+            cancelQuestionJump()
+            ui.questionRecovery = nil
+            endDestination(.questions)
+            syncJumpHints()
+            syncArming()
+            frameChanged(from: height)
         case .newTask: setNewTaskOpen(false)
         case .settings:
             if let model = settingsModel { settingsBack(model) }
@@ -3241,6 +3465,7 @@ final class IslandController: NSObject {
     /// The same groups and disclosure as the list, including rows outside its viewport.
     func keyRows(includeSessionDetails: Bool = false) -> [IslandTarget] {
         let sessions = store.ordered
+        if ui.destination == .questions { return questionKeyTargets() }
         if ui.finderOpen {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
@@ -3258,7 +3483,7 @@ final class IslandController: NSObject {
                                         frozen: ui.frozen, agentTree: ui.agentTree, sessionDetails: ui.sessionDetails)
         let questionControl = Metrics.questionControl(in: groups, live: sessions)
         for group in groups {
-            if listViewShowing, group.id == questionControl?.sectionID { rows.append(.findQuestions) }
+            if listViewShowing, ui.approval.open == nil, group.id == questionControl?.sectionID { rows.append(.findQuestions) }
             for session in group.sessions {
                 if !approval.represented.contains(session.id) {
                     rows.append(.jump(session.id))
@@ -3301,12 +3526,17 @@ final class IslandController: NSObject {
         if isRepeat, action == .activate || action == .space || (action == .right && !clip) || action == .allow || action == .deny {
             return
         }
+        if handleQuestionPageKey(keyCode, modifiers: modifiers) { return }
         handle(action)
     }
 
     func handle(_ action: KeyAction) {
         guard ui.mode == .expanded else { return }
         if action != .none { ui.navigationFocus?.cancel() }
+        if ui.destination == .questions {
+            handleQuestionKey(action)
+            return
+        }
         if ui.settingsOpen {
             handleSettingsKey(action)
             return
@@ -3773,6 +4003,7 @@ final class IslandController: NSObject {
         let height = frameSize.height
         ui.approval = display
         if display.open != nil {
+            interruptQuestionsForApproval()
             if signalJumpAttempt != nil, signalJumpAttempt == jumpAttempt { cancelInFlightJump() }
             ui.signalsExpanded = false
             if ui.hovered?.isSignalTarget == true {
@@ -3962,7 +4193,7 @@ final class IslandController: NSObject {
 
         let followUps = store.followUpCount
         if followUps > 0 {
-            item("Show Follow-ups (\(followUps))", #selector(menuShowFollowUps), enabled: !ui.settingsOpen && !ui.newTaskOpen)
+            item("Show Follow-ups (\(followUps))", #selector(menuShowFollowUps), enabled: followUpMenuEnabled)
             menu.addItem(.separator())
         }
 
@@ -4075,8 +4306,13 @@ final class IslandController: NSObject {
         }
     }
 
+    private var followUpMenuEnabled: Bool {
+        !ui.settingsOpen && !ui.newTaskOpen && (ui.destination != .questions || !externalActionsBlocked())
+    }
+
     @objc private func menuShowFollowUps() {
-        guard !ui.settingsOpen, !ui.newTaskOpen, store.followUpCount > 0 else { return }
+        guard followUpMenuEnabled, store.followUpCount > 0 else { return }
+        if ui.destination == .questions { navigateBack(from: .questions) }
         if ui.mode != .expanded { set(.expanded, opener: .menu) }
         setFinderOpen(true, query: SessionMatch.followUpFilter + " ", replaceQuery: true)
     }

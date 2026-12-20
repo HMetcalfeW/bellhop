@@ -42,7 +42,16 @@ struct SessionFinderView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Theme.fillRaised))
                 .nativeRegion(.text)
                 .accessibilityLabel("Find sessions")
+                .accessibilityHint("Use is:question to find sessions with open questions")
                 .padding(.horizontal, 20)
+            if results.contains(where: { $0.openQuestions != nil }) {
+                Text("\(results.count) \(results.count == 1 ? "session" : "sessions")")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.text2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .accessibilityAddTraits(.isHeader)
+            }
             if results.isEmpty {
                 Text(ui.finderQuery.isEmpty ? "No sessions to find" : "No matching sessions")
                     .font(.system(size: 12))

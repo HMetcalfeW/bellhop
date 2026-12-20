@@ -44,6 +44,7 @@ final class ReturnBrief {
     @ObservationIgnored private var lastPresent: Boundary?
     @ObservationIgnored private var awaySince: Boundary?
     private var published: Absence?
+    private var latestQuestionAbsence: Absence?
 
     func sample(isAway: Bool, store: SessionStore, external: ExternalNoticeStore) {
         if isAway {
@@ -53,7 +54,9 @@ final class ReturnBrief {
         } else {
             let boundary = Boundary(store: store, external: external)
             if let start = awaySince {
-                published = Absence(start: start, end: boundary)
+                let absence = Absence(start: start, end: boundary)
+                published = absence
+                latestQuestionAbsence = absence
                 awaySince = nil
             }
             lastPresent = boundary
@@ -66,6 +69,15 @@ final class ReturnBrief {
     }
 
     func dismiss() { published = nil }
+
+    func newQuestionIDs(in index: QuestionIndex) -> Set<QuestionIndex.Entry.ID> {
+        guard let absence = latestQuestionAbsence else { return [] }
+        return Set(index.entries.compactMap { entry in
+            guard let receiptOrder = entry.receiptOrder,
+                  absence.includes(.init(receiptOrder: receiptOrder, at: entry.at)) else { return nil }
+            return entry.id
+        })
+    }
 
     func rows(store: SessionStore, external: ExternalNoticeStore) -> [ReturnBriefRow] {
         rows(store: store, snapshot: external.activeSnapshot())
