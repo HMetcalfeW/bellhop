@@ -494,14 +494,67 @@ import Testing
         #expect(rig.model.phoneReveal == rig.model.reveal, "with no result the reveal is the key move's")
     }
 
-    @Test func aKeyMoveWhileATestSendsDoesNotHideItsResult() async throws {
+    @Test func aKeyMoveWhileATestSendsKeepsItsRowInViewWhenTheResultArrives() async throws {
         let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
         rig.act(.sendTest)
         rig.model.highlight(.phone(.toggleAway))
         #expect(rig.model.phoneReveal == .phone(.toggleAway), "the key move scrolls while the test sends")
         await rig.model.settled()
         #expect(rig.phone.testResult == .failed)
-        #expect(rig.model.phoneReveal == .phone(.askDisconnect), "the failure arrived after it")
+        #expect(rig.model.phoneReveal == .phone(.toggleAway), "the user took over, so the result leaves the list alone")
+        #expect(moves == 0, "nothing scrolled by itself")
+
+        // A key move after the result still wins, and the next result reveals the end again.
+        rig.model.highlight(.phone(.sendTest))
+        rig.act(.sendTest)
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect))
+        #expect(moves == 1)
+    }
+
+    @Test func aResultWithNoKeyMoveSinceSendingScrollsTheListAndSaysSo() async throws {
+        let rig = try Rig(paired: true, sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.model.highlight(.phone(.togglePaused))
+        rig.act(.sendTest)
+        #expect(moves == 0, "sending moves nothing")
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last)
+        #expect(moves == 1)
+    }
+
+    @Test func aKeyMoveARouteChangeAndAnOpenQuestionDoNotSayTheListScrolledByItself() async throws {
+        let rig = try Rig(paired: true, sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.model.highlight(.phone(.toggleAway))
+        rig.act(.moments(.claude))
+        rig.model.perform(.back)
+        #expect(moves == 0)
+
+        rig.act(.sendTest)
+        rig.act(.askDisconnect)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .sent)
+        #expect(rig.model.phoneReveal == .phone(.confirmDisconnect))
+        #expect(moves == 0, "the open question decides what shows, so the result moves nothing")
+    }
+
+    @Test func aPairingsOwnTestAlertRevealsTheEndOfTheListAndSaysSo() async throws {
+        let rig = try Rig(sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.startManual()
+        rig.act(.confirmPairing)
+        #expect(rig.model.route == .phone && rig.phone.testResult == .sending)
+        #expect(moves == 0)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .sent)
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last && rig.model.keyRows.last == .phone(.askDisconnect))
+        #expect(moves == 1)
     }
 
     @Test func theDisconnectQuestionStillWinsOverATestResult() async throws {
@@ -542,7 +595,23 @@ import Testing
         if state == .testError {
             #expect(!end.chroma(in: all, over: 24).isEmpty, "the failure line's red is drawn")
             #expect(top.chroma(in: all, over: 24).isEmpty, "from the top it is below the clip")
+            return
         }
+        // The list overflows by a few points, so the last group's bottom edge is above this probe when the
+        // list is drawn from its end and under it, still filled, when drawn from the top.
+        let probe = (x: CGFloat(300), y: CGFloat(end.height - 12))
+        #expect(end.brightest(in: CGRect(x: probe.x, y: probe.y, width: 1, height: 1)) == 0,
+                "\(state): from its end the last group has ended and black shows below it")
+        #expect(top.brightest(in: CGRect(x: probe.x, y: probe.y, width: 1, height: 1)) > 20,
+                "\(state): from the top the last group runs past the probe")
+        guard state == .disconnect else { return }
+        // The Cancel button's outline, found in a column left of its label, spans the question row's button.
+        let rows = 440..<end.height
+        let endSpan = try #require(end.litSpan(column: 400, rows: rows, over: 100), "Cancel is drawn from the end")
+        let topSpan = try #require(top.litSpan(column: 400, rows: rows, over: 100))
+        #expect(endSpan.upperBound < Int(probe.y), "from the end the whole question row is in view")
+        #expect(topSpan.lowerBound > endSpan.lowerBound && topSpan.upperBound > Int(probe.y),
+                "from the top the question sits lower, against the bottom edge")
     }
 
     @Test func disconnectNeedsConfirmationAndCanRecoverFromAStorageError() throws {

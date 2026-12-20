@@ -393,6 +393,8 @@ final class IslandController: NSObject {
     /// The same for the question under a session's Restart.
     private var agentsRestartQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
+    /// The Phone list scrolled to a test alert's result with no click or key, so its rows moved under the pointer.
+    private var phoneListMovedAt: TimeInterval?
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -571,6 +573,10 @@ final class IslandController: NSObject {
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
+        model.onPhoneListMoved = { [weak self] in
+            guard let self else { return }
+            self.phoneListMovedAt = self.now
+        }
         wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
@@ -977,6 +983,9 @@ final class IslandController: NSObject {
         // Restart's question stops a process, so it has the same rule.
         if target == .settings(.agents(.confirmRestart)) {
             changed = [changed, agentsRestartQuestionChangedAt].compactMap { $0 }.max()
+        }
+        if case .settings(.phone(let action)) = target, action.inList {
+            changed = [changed, phoneListMovedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {

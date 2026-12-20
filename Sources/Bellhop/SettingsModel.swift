@@ -263,6 +263,8 @@ final class SettingsModel {
     @ObservationIgnored private let makeID: () -> String
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored let liveHookAgents: () -> Set<AgentID>
+    /// The Phone list scrolled by itself, because a test alert's result arrived.
+    @ObservationIgnored var onPhoneListMoved: () -> Void = {}
 
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
     @ObservationIgnored private var draftToken = 0
@@ -306,6 +308,7 @@ final class SettingsModel {
         self.liveHookAgents = liveHookAgents
         self.effect = effect
         system.roster = roster
+        phone.onTestFinished = { [weak self] in self?.phoneTestFinished() }
     }
 
     /// What the Usage group adds to General: Antigravity's row when it shows, the room for what sits under
@@ -1360,7 +1363,8 @@ extension SettingsModel {
     func highlight(_ row: SettingsAction) {
         keyFocus = row
         reveal = row
-        testsFinishedAtKeyMove = phone.testsFinished
+        // A test still sending is counted as seen: its result must not scroll the row this key move chose.
+        testsFinishedAtKeyMove = phone.testsFinished + (phone.testResult == .sending ? 1 : 0)
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
         if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
@@ -1380,11 +1384,18 @@ extension SettingsModel {
     /// otherwise the row a key moved to.
     var phoneReveal: SettingsAction? {
         if phone.confirmingDisconnect { return .phone(.confirmDisconnect) }
-        if let result = phone.testResult, result != .sending,
-           testsFinishedAtKeyMove != phone.testsFinished, let last = keyRows.last {
-            return last
-        }
-        return reveal
+        return phoneResultReveal ?? reveal
+    }
+
+    private var phoneResultReveal: SettingsAction? {
+        guard let result = phone.testResult, result != .sending, testsFinishedAtKeyMove != phone.testsFinished else { return nil }
+        return keyRows.last
+    }
+
+    /// Called when a test alert's result arrives, which can be with no click or key. When that scrolls the
+    /// Phone list, a click aimed at a row of it a moment ago may be over another row now.
+    private func phoneTestFinished() {
+        if !phone.confirmingDisconnect, phoneResultReveal != nil { onPhoneListMoved() }
     }
 
     /// The pointer moved: the keyboard highlight is gone.
@@ -1777,9 +1788,9 @@ enum SettingsRows {
     }
 
     /// The right-hand side of the header band.
-    static func headerContext(_ route: SettingsRoute?, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+    static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
-        case .picker(let s), .clip(let s): context(s, roster: roster)
+        case .picker(let s), .clip(let s): context(s)
         case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
              .general, .appearance, .waitingShortcut, .about, .agents, nil: ""
         }

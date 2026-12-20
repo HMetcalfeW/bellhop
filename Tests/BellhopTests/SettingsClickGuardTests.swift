@@ -1542,8 +1542,23 @@ private struct SilentTransport: AlertTransport {
             let service = PhoneNotifications(secrets: secrets, presence: AwayPresence(), clock: StillClock(),
                                              makeTransport: { _, _ in SilentTransport() })
             rig = SettingsClickGuardTests.Rig(hosted: true, phoneNotifications: service)
+            let clock = clock
+            rig.c.uptime = { clock.value }
             rig.c.perform(.settings(.open))
             rig.c.perform(.settings(.openPage(.phone)))
+        }
+
+        let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
+
+        /// A test alert that was sent and came back, with no click or key at the moment it arrived.
+        func resultArrives(_ result: Result<Void, PhoneNotifications.Failure> = .success(())) async {
+            let attempt = model.phone.beginTest()
+            await model.phone.finishPairingTest(attempt, delivery: Task { result })
+        }
+
+        func click(_ target: IslandTarget, at timestamp: TimeInterval) -> ClickAction {
+            InteractionPolicy.click(ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                                               sinceSettingsChange: c.settingsChangeSince(timestamp, for: target)))
         }
 
         func ready() async throws {
@@ -1589,6 +1604,66 @@ private struct SilentTransport: AlertTransport {
                                             .reload, .toggleMoment(.claude, .finished)] {
             #expect(!action.inList, "\(action)")
         }
+    }
+
+    @Test(arguments: [Result<Void, PhoneNotifications.Failure>.success(()), .failure(.deliveryFailed)])
+    func aClickRightAfterTheListScrollsToATestResultIsDropped(result: Result<Void, PhoneNotifications.Failure>) async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4  // the page itself is old enough, only the scroll is new
+        let rows: [PhoneSettingsAction] = [.togglePaused, .toggleExternalAlerts, .sendTest, .subscription, .askDisconnect]
+        for action in rows {
+            let target = IslandTarget.settings(.phone(action))
+            #expect(s.click(target, at: s.clock.value) == .perform(target), "\(action) before any result")
+        }
+
+        await s.resultArrives(result)
+        #expect(s.model.phoneReveal == .phone(.askDisconnect), "the list scrolls by itself")
+        for action in rows {
+            let target = IslandTarget.settings(.phone(action))
+            #expect(s.click(target, at: s.clock.value) == .none, "\(action) is aimed at what was there before")
+            #expect(s.click(target, at: s.clock.value + Motion.rowClickGuard / 2) == .none)
+            #expect(s.click(target, at: s.clock.value + Motion.rowClickGuard + 0.01) == .perform(target),
+                    "\(action) after the guard")
+        }
+    }
+
+    @Test func theScrollGuardIsScopedToTheListsRowsAndNotOtherPages() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        await s.resultArrives()
+        for target in [IslandTarget.settings(.quit), .settings(.openPage(.about)), .settings(.phone(.confirmPairing)),
+                       .settings(.phone(.setup)), .jump("a"), .open] {
+            let age = try #require(s.c.settingsChangeSince(s.clock.value, for: target))
+            #expect(age > Motion.rowClickGuard, "\(target) is not held for the list's scroll")
+        }
+    }
+
+    @Test func aKeyMoveOrAPointerClickDoesNotStartTheScrollGuard() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        let target = IslandTarget.settings(.phone(.togglePaused))
+        s.c.handle(.move(1))
+        s.model.highlight(.phone(.toggleAway))
+        #expect(try #require(s.c.settingsChangeSince(s.clock.value, for: target)) > Motion.rowClickGuard)
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        s.c.perform(.settings(.phone(.cancelDisconnect)))
+        #expect(try #require(s.c.settingsChangeSince(s.clock.value, for: target)) > Motion.rowClickGuard,
+                "a question opening and closing has its own guard, on its own button")
+    }
+
+    @Test func aKeyMoveWhileATestSendsLeavesTheListAndItsGuardAlone() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        let target = IslandTarget.settings(.phone(.togglePaused))
+        let attempt = s.model.phone.beginTest()
+        s.model.highlight(.phone(.toggleAway))
+        await s.model.phone.finishPairingTest(attempt, delivery: Task { .success(()) })
+        #expect(s.model.phoneReveal == .phone(.toggleAway), "the focused row stays in view")
+        #expect(try #require(s.c.settingsChangeSince(s.clock.value, for: target)) > Motion.rowClickGuard)
     }
 
     @Test func aKeyMoveToARowBelowTheFoldRevealsIt() async throws {

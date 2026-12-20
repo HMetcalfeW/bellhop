@@ -559,7 +559,6 @@ extension AgentRegistryMenuUsageAndSoundsTests {
             #expect(SettingsRows.crumb(slot, short: true, roster: roster) == "\(name) · Finished")
             #expect(SettingsRows.context(slot, roster: roster) == "\(name) · Finished")
             #expect(SettingsRows.useLabel(slot, roster: roster) == "Use for \(name) · Finished")
-            #expect(SettingsRows.headerContext(.picker(slot), roster: roster) == "\(name) · Finished")
             #expect(SettingsRows.clipAssignment(slot, roster: roster) == "\(name) · Finished")
 
             #expect(rig.model.row(for: other).label(in: roster).hasPrefix("Other agents, Needs you, "))

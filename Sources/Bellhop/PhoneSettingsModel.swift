@@ -46,6 +46,8 @@ final class PhoneSettingsModel {
     /// How many test alerts have come back, sent or failed. A page that scrolls compares it with its own count to
     /// tell a result that arrived after the last key move.
     private(set) var testsFinished = 0
+    /// Called once a test's result is in place, after `testsFinished` counts it.
+    @ObservationIgnored var onTestFinished: () -> Void = {}
     private(set) var notice: SettingsStatus?
     private(set) var copiedTopic = false
 
@@ -375,5 +377,6 @@ final class PhoneSettingsModel {
         testAttempt = nil
         testResult = result
         testsFinished += 1
+        onTestFinished()
     }
 }
