@@ -1162,10 +1162,11 @@ private final class ExternalControllerRig {
         #expect(rig.openedPRs == [try #require(changed.parsedURL)])
     }
 
-    @Test func worktreeOnlyOpenKeepsTheDetailsVisibleWhenNoSessionMatches() throws {
+    @Test(arguments: ["", "https://ghe.example/acme/widgets/pull/42"])
+    func openKeepsWorktreeDetailsVisibleWhenNoSessionOrAllowedURLIsAvailable(url: String) throws {
         let rig = ExternalControllerRig()
         let controller = rig.controller
-        let notice = makeExternalNotice(url: "", reconcile: true)
+        let notice = makeExternalNotice(url: url, reconcile: true)
         #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
         let detail = rig.renderedTarget(.toggleDetail(source: "doorman", id: notice.id))
         controller.perform(detail)
@@ -1183,6 +1184,46 @@ private final class ExternalControllerRig {
         controller.perform(detail)
         controller.perform(detail)
         #expect(controller.ui.unavailableSignalDestination == nil)
+    }
+
+    @Test func briefWithoutAnAllowedDestinationOpensDetails() throws {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        controller.ui.returnBrief.sample(isAway: true, store: rig.store, external: rig.externalStore)
+        let notice = makeExternalNotice(worktree: "", url: "https://ghe.example/acme/widgets/pull/42", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        controller.ui.returnBrief.sample(isAway: false, store: rig.store, external: rig.externalStore)
+        let toggle = rig.renderedTarget(.toggleDetail(source: "doorman", id: notice.id))
+        #expect(controller.keyRows().filter(\.isSignalTarget) == [.dismissReturnBrief, toggle])
+        controller.ui.hovered = toggle
+        controller.ui.keyHighlighted = true
+        controller.handle(.activate)
+        let signals = PinnedSignals.make(controller.ui, store: rig.store, snapshot: rig.externalStore.activeSnapshot())
+        let row = try #require(signals.brief.first)
+        #expect(row.signal?.detailOpen == true)
+        #expect(row.signal?.destination == "No destination available")
+        #expect(rig.openedPRs.isEmpty)
+        #expect(rig.recorder.untouched)
+    }
+
+    @Test(arguments: [false, true])
+    func disclosureAccessibilityValueTracksTheVisibleDetail(inBrief: Bool) throws {
+        let rig = ExternalControllerRig()
+        let ui = rig.controller.ui
+        if inBrief { ui.returnBrief.sample(isAway: true, store: rig.store, external: rig.externalStore) }
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        if inBrief { ui.returnBrief.sample(isAway: false, store: rig.store, external: rig.externalStore) }
+        func signal() throws -> PinnedSignals.Signal {
+            let signals = PinnedSignals.make(ui, store: rig.store, snapshot: rig.externalStore.activeSnapshot())
+            return try #require((inBrief ? signals.brief : signals.pinned).first?.signal)
+        }
+        let toggle = rig.renderedTarget(.toggleDetail(source: "doorman", id: notice.id))
+        #expect(try signal().disclosureAccessibilityValue == "Collapsed")
+        rig.controller.perform(toggle)
+        #expect(try signal().disclosureAccessibilityValue == "Expanded")
+        rig.controller.perform(toggle)
+        #expect(try signal().disclosureAccessibilityValue == "Collapsed")
     }
 }
 

@@ -84,6 +84,7 @@ struct PinnedSignals {
         var source: String { receipt.key.source == "doorman" ? "Doorman" : receipt.key.source }
         var hasWorktree: Bool { route.worktree != nil }
         var openTarget: IslandTarget { receipt.open(to: route) }
+        var disclosureAccessibilityValue: String { detailOpen ? "Expanded" : "Collapsed" }
         var canOpen: Bool { hasWorktree || githubDestination != nil }
         var openLabel: String { hasWorktree ? "Open" : "Open on GitHub" }
         var destination: String {
@@ -145,7 +146,7 @@ struct PinnedSignals {
 
         func row(_ notice: StoredExternalNotice, inBrief: Bool = false) -> Row {
             let signal = Signal(notice, detailOpen: ui.expandedExternalDetails.contains(SignalReceipt(notice)))
-            return Row(target: inBrief ? signal.openTarget : signal.receipt.toggle,
+            return Row(target: inBrief && signal.canOpen ? signal.openTarget : signal.receipt.toggle,
                        title: notice.notice.title, detail: notice.notice.detail, date: notice.receivedAt, signal: signal,
                        destinationUnavailable: ui.unavailableSignalDestination == signal.openTarget)
         }
@@ -275,10 +276,12 @@ struct PinnedSignalsView: View {
             .frame(height: PinnedSignals.pinHeight)
             .islandTarget(row.target)
             .accessibilityHint(togglesDetail ? disclosureLabel : "Open signal destination")
+            .accessibilityValue(togglesDetail ? signal.disclosureAccessibilityValue : "")
             if !togglesDetail {
                 chevron(disclosureIcon)
                     .accessibilityLabel(disclosureLabel)
                     .modifier(SignalControl(target: signal.receipt.toggle, hot: ui.hovered == signal.receipt.toggle))
+                    .accessibilityValue(signal.disclosureAccessibilityValue)
                     .id(signal.receipt.toggle)
             }
         }

@@ -2268,11 +2268,7 @@ final class IslandController: NSObject {
             return
         }
 
-        if !current.notice.url.isEmpty {
-            guard let validURL = GitHubURL.publicPullOrIssue(current.notice.url) else {
-                JumpLog.notice("externalJump source=\(current.source): refused non-public-GitHub URL fallback")
-                return
-            }
+        if let validURL = current.notice.parsedURL {
             guard !externalActionsBlocked(),
                   isNoticeStillCurrent() != nil else {
                 return
@@ -2283,6 +2279,9 @@ final class IslandController: NSObject {
                 set(.collapsed)
             }
             return
+        }
+        if !current.notice.url.isEmpty {
+            JumpLog.notice("externalJump source=\(current.source): refused non-public-GitHub URL fallback")
         }
 
         if liveMatches.count >= 2, let first = liveMatches.first {
