@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
-#   scripts/test.sh                       everything
+#   scripts/test.sh                       everything (the same as `all`); what scripts/gate.sh and a local run use
+#   scripts/test.sh mac                   every stage except the three portable ones: what the hosted macOS job runs
+#   scripts/test.sh portable              only check-banned, ci-workflows and ci-changes: no swift, nothing macOS-only,
+#                                         so the hosted Linux job "Static checks" runs it
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs, in one process
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
 #   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, ci-changes, test-entry, hang-guard)
+#
+# `mac` and `portable` together are exactly `all`, with no stage in both: the three portable stages test
+# scripts that behave the same on Linux (and already run there), so the macOS job skips them, while every
+# stage that tests a script run on macOS in production stays in `mac`. A new stage belongs to `mac` unless
+# it is proven on a hosted Linux runner. scripts/test-test-entry.sh pins both lists.
 #
 # Every script stage, and swift test, runs under scripts/hang-guard.sh as a background job whose
 # output goes through a fifo to tee, so that a signal sent to this script alone is acted on at once.
@@ -62,7 +70,7 @@
 # is detached; a removal that still fails prints one warning and never changes the exit status.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage="Usage: scripts/test.sh [all|unit|hook] [--filter PATTERN, unit only]"
+usage="Usage: scripts/test.sh [all|mac|portable|unit|hook] [--filter PATTERN, unit only]"
 what="${1:-all}"
 [ $# -eq 0 ] || shift
 filter=()
@@ -72,7 +80,13 @@ if [ "${1:-}" = --filter ]; then
   shift 2
 fi
 [ $# -eq 0 ] || { echo "$usage" >&2; exit 2; }
-case "$what" in all|unit|hook) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$what" in all|mac|portable|unit|hook) ;; *) echo "$usage" >&2; exit 2 ;; esac
+# Which groups of stages this run covers.
+run_swift=0 run_hook=0 run_mac=0 run_portable=0
+case "$what" in all|mac|unit) run_swift=1 ;; esac
+case "$what" in all|mac|hook) run_hook=1 ;; esac
+case "$what" in all|mac) run_mac=1 ;; esac
+case "$what" in all|portable) run_portable=1 ;; esac
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
 swift_cmd="${BELLHOP_TEST_SWIFT:-swift}"
 stages="${BELLHOP_TEST_STAGE_DIR:-scripts}"
@@ -85,7 +99,7 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 # follow a dot and be followed by a dot or a slash, so `Foo` never matches `FooBar`.
 blocking_list="${BELLHOP_TEST_BLOCKING_LIST:-scripts/blocking-test-suites.txt}"
 blocking_regex=""
-if [ "$what" != hook ] && [ ${#filter[@]} -eq 0 ]; then
+if [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ]; then
   [ -r "$blocking_list" ] || { echo "cannot read the blocking suite list $blocking_list" >&2; exit 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
@@ -575,7 +589,7 @@ hook_build_stage() {
 }
 
 swift_failure=""
-if [ "$what" != hook ]; then
+if [ "$run_swift" -eq 1 ]; then
   stage "swift tests" unit_stage
   if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$swift_failure" ]; then
     for ((pass = 0; pass < pass_n; pass++)); do
@@ -591,7 +605,7 @@ if [ "$what" != hook ]; then
   remove_pass_files
 fi
 
-if [ "$what" != unit ]; then
+if [ "$run_hook" -eq 1 ]; then
   # The two hook stages run the freshly built binary, never a stale one.
   hook_started=$SECONDS
   if hook_build_stage; then
@@ -605,7 +619,7 @@ if [ "$what" != unit ]; then
   fi
 fi
 
-if [ "$what" = all ]; then
+if [ "$run_mac" -eq 1 ]; then
   stage "release" guarded_stage bash "$stages/test-release.sh"
   stage "release-workflow" guarded_stage bash "$stages/test-release-workflow.sh"
   stage "cask" guarded_stage bash "$stages/test-homebrew-cask.sh"
@@ -614,9 +628,13 @@ if [ "$what" = all ]; then
   stage "gate" guarded_stage bash "$stages/test-gate.sh"
   stage "worktree" guarded_stage bash "$stages/test-worktree.sh"
   stage "install-main" guarded_stage bash "$stages/test-install-main.sh"
+fi
+if [ "$run_portable" -eq 1 ]; then
   stage "check-banned" guarded_stage bash "$stages/test-check-banned.sh"
   stage "ci-workflows" guarded_stage bash "$stages/test-ci-workflows.sh"
   stage "ci-changes" guarded_stage bash "$stages/test-ci-changes.sh"
+fi
+if [ "$run_mac" -eq 1 ]; then
   stage "test-entry" guarded_stage bash "$stages/test-test-entry.sh"
   stage "hang-guard" guarded_stage bash "$stages/test-hang-guard.sh"
 fi

@@ -102,16 +102,17 @@ jobs:
           path: ${{ runner.temp }}/swiftpm-cache
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
       - name: Run tests
-        # A hang fails this step and the log is kept. A full run takes roughly 25-28 minutes on a slow
-        # hosted runner, and the run guard stops a stage after 300 s of silence and names what hung. The
-        # limit covers both, so the guard's report reaches the log before this limit cuts it off. bash
-        # runs with pipefail, so the step still fails when scripts/test.sh does, even though its
-        # output goes through tee.
+        # `mac` is every stage except the three Linux-portable ones, which "Static checks" runs
+        # (`scripts/test.sh portable`). A hang fails this step and the log is kept. A full run takes
+        # roughly 25-28 minutes on a slow hosted runner, and the run guard stops a stage after 300 s
+        # of silence and names what hung. The limit covers both, so the guard's report reaches the
+        # log before this limit cuts it off. bash runs with pipefail, so the step still fails when
+        # scripts/test.sh does, even though its output goes through tee.
         timeout-minutes: 40
         shell: bash
         env:
           BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache
-        run: scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+        run: scripts/test.sh mac 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build has no warnings
         timeout-minutes: 10
         shell: bash

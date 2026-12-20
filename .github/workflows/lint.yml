@@ -1,8 +1,9 @@
 name: Lint
 
 # Cheap static checks on a Linux runner: shellcheck, actionlint, the banned-content scan, and the
-# tests of those checks. This job runs on every PR, and the macOS job "Swift and hook tests" on every
-# PR that changes more than docs.
+# tests of those checks (the `portable` stages of scripts/test.sh, which the macOS job leaves out).
+# This job runs on every PR, and the macOS job "Swift and hook tests" on every PR that changes more
+# than docs.
 on:
   pull_request:
     branches: [main]
@@ -72,6 +73,4 @@ jobs:
         # Runs even if an earlier check failed, so each reports on its own; the job still fails if any does.
         if: ${{ !cancelled() }}
         shell: bash
-        run: |
-          scripts/test-check-banned.sh
-          scripts/test-ci-workflows.sh
+        run: scripts/test.sh portable

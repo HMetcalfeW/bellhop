@@ -881,7 +881,80 @@ run hook --filter Foo
 check "--filter outside unit is a usage error" test "$code" -eq 2
 run all --filter Foo
 check "--filter with all is a usage error" test "$code" -eq 2
+run mac --filter Foo
+check "--filter with mac is a usage error" test "$code" -eq 2
+check "--filter with mac runs nothing" test "$(stage_count)" -eq 0
+run portable --filter Foo
+check "--filter with portable is a usage error" test "$code" -eq 2
 check "a usage error runs nothing" test "$(stage_count)" -eq 0
+
+# (i) Stage groups. The hosted macOS job runs `mac` and the hosted Linux job runs `portable`; together they
+# must be exactly `all`, with no stage in both and none lost. The portable three are pinned by name here, and
+# test-ci-workflows.sh pins which job runs which group.
+portable_stages="test-check-banned.sh
+test-ci-changes.sh
+test-ci-workflows.sh"
+# The stages that ran, one name per line, sorted.
+ran_stages() { if [ -f "$dir/stages.log" ]; then cut -d'|' -f1 "$dir/stages.log" | sort; fi; }
+all_stages="$(printf '%s\n' "${shell_stages[@]}" test-task-hook.py | sort)"
+mac_stages="$(comm -23 <(echo "$all_stages") <(echo "$portable_stages"))"
+# shellcheck disable=SC2329  # invoked through check
+ran_exactly() { test "$(ran_stages)" = "$1"; }
+# shellcheck disable=SC2329
+swift_calls() { if [ -f "$dir/swift.log" ]; then wc -l < "$dir/swift.log" | tr -d ' '; else echo 0; fi; }
+
+check "every portable stage is a stage test.sh runs" test "$(comm -12 <(echo "$all_stages") <(echo "$portable_stages") | wc -l | tr -d ' ')" -eq 3
+
+run
+check "all runs every stage" ran_exactly "$all_stages"
+check "all runs each stage once" test "$(stage_count)" -eq "$n_stages"
+all_ran="$(ran_stages)"
+run mac
+check "mac exits 0" test "$code" -eq 0
+check "mac says all stages passed" has "all stages passed"
+check "mac runs every stage except the three portable ones" ran_exactly "$mac_stages"
+check "mac runs each of those once" test "$(stage_count)" -eq "$((n_stages - 3))"
+for name in $portable_stages; do
+  check "mac never runs $name" never_ran "$name"
+done
+check "mac runs the Swift tests" grep -q '^test|' "$dir/swift.log"
+check "mac builds the hook" grep -q '^build|build --product bellhop-hook|' "$dir/swift.log"
+check "mac prints a row for the swift stage" has "== swift tests: PASS ("
+check "mac prints no row for a portable stage" lacks "== check-banned:"
+mac_ran="$(ran_stages)"
+check "mac keeps test-entry" grep -qx 'test-test-entry.sh' <<<"$mac_ran"
+check "mac keeps hang-guard" grep -qx 'test-hang-guard.sh' <<<"$mac_ran"
+check "mac keeps worktree" grep -qx 'test-worktree.sh' <<<"$mac_ran"
+check "mac keeps install-main" grep -qx 'test-install-main.sh' <<<"$mac_ran"
+run portable
+portable_ran="$(ran_stages)"
+check "portable exits 0" test "$code" -eq 0
+check "portable says all stages passed" has "all stages passed"
+check "portable runs exactly the three portable stages" ran_exactly "$portable_stages"
+check "portable runs each once" test "$(stage_count)" -eq 3
+check "portable never calls swift" test "$(swift_calls)" -eq 0
+check "portable prints one row for each of the three stages" test "$(grep -Ec '^== (check-banned|ci-workflows|ci-changes): PASS \(' <<<"$out")" -eq 3
+check "portable prints no swift or hook row" bash -c '! grep -Eq "^== (swift tests|hook build|task-hook|hook):" <<<"$1"' _ "$out"
+check "portable runs its stages under the guard (its own TMPDIR)" test "$(grep -Ec '^/tmp/bellhop-run\.[A-Za-z0-9]+/$' "$dir/stagetmp.log")" -eq 3
+check "portable leaves no temp file or temp home" leftovers_none
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$dir/no-such-list.txt" BELLHOP_TEST_SWIFT=/usr/bin/false)
+run portable
+check "portable does not read the blocking list and needs no working swift" test "$code" -eq 0
+RUN_ENV=()
+FAKE_FAIL_STAGE=test-ci-changes.sh run portable
+check "a failing portable stage fails the run" test "$code" -eq 1
+check "a failing portable stage is named" has "FAILED: ci-changes"
+check "a failing portable stage does not stop the others" ran_exactly "$portable_stages"
+FAKE_FAIL_STAGE=test-ci-changes.sh run mac
+check "a portable stage failing does not matter to mac, which never runs it" test "$code" -eq 0
+# The groups as they actually ran, not as derived above.
+check "the stages mac and portable ran, together, are exactly the stages all ran" \
+  test "$(printf '%s\n%s\n' "$mac_ran" "$portable_ran" | sort)" = "$all_ran"
+check "no stage ran in both mac and portable" test -z "$(comm -12 <(echo "$mac_ran") <(echo "$portable_ran"))"
+# Against the disk, not against test.sh's own list, so a stage dropped from one group is caught even if `all` lost it too.
+disk_stages="$(printf '%s\n' "$disk_list" test-task-hook.py | sort)"
+check "the stages mac and portable ran, together, are every test script on disk" \
+  test "$(printf '%s\n%s\n' "$mac_ran" "$portable_ran" | sort)" = "$disk_stages"
 
 # Self-check: the same script, started the way a nested run is, with the caller's environment full of
 # another test.sh's homes and BELLHOP_TEST_* values, must still pass.
