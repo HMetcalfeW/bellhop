@@ -68,6 +68,26 @@ import Testing
         #expect(rows.map(\.task) == ["Check the menu", "Check the menu · ttys002"])
     }
 
+    @Test func untitledSessionsWithoutAFolderUseDistinctTerminalsOrSafeIDs() {
+        var first = session("one-1")
+        var second = session("two-2")
+        first.tty = "ttys001"
+        second.tty = "ttys002"
+
+        let separate = SessionReadout.make([first, second], now: at(10), home: home)
+        #expect(separate.map(\.project) == [nil, nil])
+        #expect(separate.map(\.task) == ["New session · ttys001", "New session · ttys002"])
+        #expect(separate.allSatisfy { $0.taskIsDisambiguated })
+
+        second.tty = first.tty
+        let shared = SessionReadout.make([first, second], now: at(10), home: home)
+        #expect(shared.map(\.task) == ["New session · one-", "New session · two-"])
+
+        let alone = SessionReadout.make([first], now: at(10), home: home)
+        #expect(alone.map(\.task) == [nil])
+        #expect(alone.map(\.taskIsDisambiguated) == [false])
+    }
+
     @Test func missingContextHasNoActivityOrHistory() throws {
         var s = AgentSession(id: "unknown", at: .distantPast)
         s.agent = ""

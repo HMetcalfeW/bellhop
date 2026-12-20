@@ -54,8 +54,10 @@ struct AppearancePreferences: Codable, Equatable, Sendable {
             self = stops
         }
 
-        private static func isValidHex(_ hex: String) -> Bool {
-            hex.count == 6 && hex.allSatisfy { $0.isASCII && $0.isHexDigit }
+        static func isValidHex(_ hex: String) -> Bool {
+            hex.utf8.count == 6 && hex.utf8.allSatisfy {
+                (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+            }
         }
     }
 

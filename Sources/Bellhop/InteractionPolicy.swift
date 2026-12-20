@@ -63,7 +63,7 @@ enum InteractionPolicy {
         }
         if i.clickCount > 1 { return .none }
         if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
-        if target.inList || target.isExternalNoticeTarget || target.isApprovalSurface,
+        if target.inList || target.requiresRowAim || target.isApprovalSurface,
            let s = i.sinceApprovalChange, s < Motion.rowClickGuard { return .none }
         if target.requiresRowAim, !aimedAtRow(target, i) { return .none }
         if target.isJumpRecoveryAction, let s = i.sinceSettingsChange, s < Motion.rowClickGuard { return .none }

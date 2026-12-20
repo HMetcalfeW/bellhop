@@ -7,6 +7,35 @@ import Testing
 @Suite struct MarkTests {
     init() { _ = TestEnv.support }
 
+    @Test func gradientStateTintsDistinguishRoutineStatesAndKeepSemanticMarks() throws {
+        let iris = AppearancePreferences(palette: .iris)
+        let turn = try #require(Theme.sessionStateTint(.yourTurn, preferences: iris))
+        let working = try #require(Theme.sessionStateTint(.working, preferences: iris))
+        let ready = try #require(Theme.sessionStateTint(.idle, preferences: iris))
+        #expect(Set([turn.label, working.label, ready.label]).count == 3)
+        #expect(ColorMath.rgb(working.label).r < ColorMath.rgb(working.label).b)
+        #expect(ColorMath.luminance(ColorMath.rgb(ready.label)) < ColorMath.luminance(ColorMath.rgb(turn.label)))
+        #expect(Theme.sessionStateTint(.attention, preferences: iris)?.dot == Theme.needsYouHex)
+        #expect(Theme.sessionStateTint(.error, preferences: iris)?.dot == Theme.errorHex)
+        #expect(Theme.sessionStateTint(.working, preferences: .classic) == nil)
+        #expect(Theme.sessionStateTint(.working, preferences: AppearancePreferences(palette: .focus)) == nil)
+    }
+
+    @Test func shortStatusLabelsPassContrastOverTheirBackingEvenForExtremeCustomColors() throws {
+        let custom = ["000000", "FFFFFF", "FF0000", "0000FF"].map { hex in
+            AppearancePreferences(palette: .custom, customStops: .init(base: hex, light: hex, shadow: hex)!)
+        }
+        let palettes = AppearancePreferences.Palette.allCases.map { AppearancePreferences(palette: $0) }
+        let backdrop = ColorMath.luminance(ColorMath.rgb(Theme.sessionStateBackingHex))
+        for appearance in palettes + custom where appearance.gradientStops != nil {
+            for phase in Phase.allCases {
+                let tint = try #require(Theme.sessionStateTint(phase, preferences: appearance))
+                #expect((ColorMath.luminance(ColorMath.rgb(tint.label)) + 0.05) / (backdrop + 0.05) >= 4.5)
+                #expect((ColorMath.luminance(ColorMath.rgb(tint.dot)) + 0.05) / 0.05 >= 3)
+            }
+        }
+    }
+
     // MARK: Agent icon lookup
 
     /// Stubs `AgentIcon.Lookup` and records what was asked, in order.
