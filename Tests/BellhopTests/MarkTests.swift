@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -164,6 +165,25 @@ import Testing
         #expect(Theme.text2.alpha(increased: true) == 0.75)
         #expect(Theme.text4.hexOnBlack(increased: false) == "474747")
         #expect(Theme.text4.hexOnBlack(increased: true) == "757575")
+    }
+
+    @Test func activeGradientsKeepTitlesSecondaryTextAndMetadataDistinct() {
+        let levels = [Theme.text1, Theme.text2, Theme.text3, Theme.text4]
+        var environment = EnvironmentValues()
+        func opacities() -> [Float] {
+            levels.map { $0.resolve(in: environment).resolve(in: environment).opacity }
+        }
+
+        #expect(opacities() == levels.map { Float($0.normal) })
+        environment.islandGradientActive = true
+        let gradient = opacities()
+        #expect(gradient[0] - gradient[1] >= 0.07)
+        #expect(gradient[1] - gradient[2] >= 0.06)
+        #expect(gradient[2] > Float(Theme.text3.normal))
+        #expect(gradient[3] == Float(Theme.text4.normal))
+
+        environment.bellhopSnapshotContrast = true
+        #expect(opacities() == levels.map { Float($0.increased) })
     }
 
     @Test func systemGreenWouldNotSeparateFromRed() {

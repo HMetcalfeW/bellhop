@@ -293,18 +293,24 @@ import Testing
         #expect(phase.islandTintHex(fullStateColors: false) == expected)
     }
 
-    @Test(arguments: [AppearancePreferences.Palette.glacier, .ember, .dune, .custom])
-    func gradientTextMeetsContrastTargetOverHover(palette: AppearancePreferences.Palette) throws {
+    @Test(arguments: [AppearancePreferences.Palette.glacier, .iris, .ember, .dune, .custom],
+          AppearancePreferences.Finish.allCases)
+    func gradientTextMeetsContrastTargetOverHover(palette: AppearancePreferences.Palette,
+                                                  finish: AppearancePreferences.Finish) throws {
         let white = try #require(AppearancePreferences.GradientStops(base: "FFFFFF", light: "FFFFFF", shadow: "FFFFFF"))
         let light = try #require(AppearancePreferences.Light(rawValue: 100))
-        let appearance = AppearancePreferences(palette: palette, light: light, customStops: white)
+        let appearance = AppearancePreferences(palette: palette, finish: finish, light: light, detail: .brief,
+                                               customStops: white)
         let pixels = try surface(appearance, camera: housing, scale: 2)
         let ear = Int(Metrics.ear(.expanded)) * 2
         // The neutral row backing and header content sit inside the rim, with a 20 pt inset.
         let horizontal = (ear + 40)..<(ear + Int(bounds.width * 2) - 40)
         let vertical = 38 * 2..<(Int(bounds.height) - 10) * 2
-        let alpha = Theme.islandGradientTextOpacity
-        let hover = (0...255).map { Double($0) / 255 * 0.94 + 0.06 }
+        var environment = EnvironmentValues()
+        environment.islandGradientActive = true
+        let alpha = Double(Theme.text3.resolve(in: environment).resolve(in: environment).opacity)
+        let hoverAlpha = Double(Theme.fillHover.resolve(in: environment).opacity)
+        let hover = (0...255).map { Double($0) / 255 * (1 - hoverAlpha) + hoverAlpha }
         let background = hover.map(ColorMath.linear)
         let foreground = hover.map { ColorMath.linear(alpha + (1 - alpha) * $0) }
         var minimum = Double.infinity
@@ -317,7 +323,7 @@ import Testing
                 minimum = min(minimum, (fg + 0.05) / (bg + 0.05))
             }
         }
-        #expect(minimum >= 4.5, "Contrast over the brightest sampled \(palette.rawValue) region was \(minimum)")
+        #expect(minimum >= 4.5, "Minimum contrast on \(palette.rawValue) \(finish.rawValue) was \(minimum)")
     }
 
     @Test(arguments: [0, 1, 2, 3])

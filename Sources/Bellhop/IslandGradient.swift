@@ -88,7 +88,7 @@ enum IslandGradient {
 
     // Interpolating before quantizing preserves the subtle transitions in dark sRGB colors.
     private static let linear = (0...256).map { ColorMath.linear(Double($0) / 255) }
-    private static let labelKnee = 0.080
+    private static let labelKnee = 0.055
     private static let labelKneeSRGB = ColorMath.gamma(labelKnee) * 255
 
     private static func linearChannel(_ channel: Double) -> Double {
@@ -285,9 +285,9 @@ enum IslandGradient {
             let light = luminance(rgb)
             let excess = light - labelKnee
             guard excess > 0 else { return rgb }
-            // Preserve dark gradients and ease bright spill below the contrast ceiling for text
-            // and hover fills. The thin reflection along the perimeter remains outside the text.
-            let range = 0.044
+            // Ease bright spill below the contrast ceiling for metadata over a hover fill.
+            // The thin reflection along the perimeter sits outside the text.
+            let range = 0.020
             let target = labelKnee + range * excess / (range + excess)
             let factor = pow(target / light, 1 / 2.2)
             return rgb * (1 - (1 - factor) * smooth(edge / 8))

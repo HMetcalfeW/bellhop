@@ -34,10 +34,11 @@ extension Color {
 struct TextLevel: ShapeStyle {
     let normal: Double
     let increased: Double
+    let gradient: Double?
 
     func resolve(in environment: EnvironmentValues) -> Color {
-        if environment.islandGradientActive, !environment.contrastIncreased, normal >= Theme.text3.normal {
-            return .white.opacity(max(normal, Theme.islandGradientTextOpacity))
+        if environment.islandGradientActive, !environment.contrastIncreased, let gradient {
+            return .white.opacity(gradient)
         }
         return color(increased: environment.contrastIncreased)
     }
@@ -75,7 +76,6 @@ enum Theme {
 
     static let surface = Color.black
     static let decisionBell = Color(hex: needsYouHex)
-    static let islandGradientTextOpacity = 0.90
     static let islandGradientUsageBacking = surface.opacity(0.45)
     static let sessionStateBackingHex = "232328"
     static let sessionStateBacking = Color(hex: sessionStateBackingHex)
@@ -131,13 +131,13 @@ enum Theme {
     }
 
     /// Titles, the question, header counts, selected items.
-    static let text1 = TextLevel(normal: 0.92, increased: 1.0)
+    static let text1 = TextLevel(normal: 0.92, increased: 1.0, gradient: 0.90)
     /// Activity line, state label, history titles, option hints.
-    static let text2 = TextLevel(normal: 0.60, increased: 0.75)
+    static let text2 = TextLevel(normal: 0.60, increased: 0.75, gradient: 0.79)
     /// Meta, times, section headers, glyphs at rest.
-    static let text3 = TextLevel(normal: 0.46, increased: 0.60)
+    static let text3 = TextLevel(normal: 0.46, increased: 0.60, gradient: 0.72)
     /// Never text: the peek fuse, waveform bars outside the clip window.
-    static let text4 = TextLevel(normal: 0.28, increased: 0.46)
+    static let text4 = TextLevel(normal: 0.28, increased: 0.46, gradient: nil)
     static let islandDestinationTitle = Font.system(size: 12, weight: .semibold)
 
     /// Hover and keyboard highlight: one step over whatever surface the row sits on.
