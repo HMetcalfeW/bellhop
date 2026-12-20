@@ -448,7 +448,7 @@ struct NewTaskView: View {
                         .accessibilityHidden(!snapshot)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .frame(height: Self.promptHeight)
             .background(Theme.fillRaised, in: RoundedRectangle(cornerRadius: 6))
             .overlay {

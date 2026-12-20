@@ -115,6 +115,9 @@ final class IslandPanel: NSPanel {
                 controller?.key(keyCode: code, characters: event.charactersIgnoringModifiers,
                                 modifiers: event.modifierFlags, isRepeat: event.isARepeat)
             }
+        case .keyUp:
+            controller?.endPromptKeyPress(keyCode: Int(event.keyCode))
+            super.sendEvent(event)
         case .scrollWheel:
             controller?.noteScroll()
             super.sendEvent(event)
@@ -180,6 +183,7 @@ final class IslandController: NSObject {
     let phoneNotifications: PhoneNotifications?
     let newTaskModel = NewTaskModel()
     var startTask: NewTaskModel.Start?
+    private var repeatingPromptKeys: Set<Int> = []
 
     /// Read-only predicate reporting whether an active approval blocks external navigation and suppresses peeks.
     var isApprovalBlockingExternalNavigation: (_ sessionID: String?) -> Bool = { _ in false }
@@ -3063,6 +3067,7 @@ final class IslandController: NSObject {
     /// focus, so the hold ends and a pointer that is outside starts the leave timer.
     func panelResignedKey() {
         panelHasKey = false
+        repeatingPromptKeys.removeAll()
         syncJumpHints()
         if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false, restoreFocus: false) }
         preserveFinderOnResign = false
@@ -3109,11 +3114,21 @@ final class IslandController: NSObject {
         return true
     }
 
-    /// A held Return may insert newlines in the prompt. Picks, custom model submission and launch
-    /// still take a single key press.
+    /// Repeat only a Return press that began in the prompt. A Return that focused the editor
+    /// cannot start typing when AppKit hands it the rest of that press.
     func swallowsRepeat(keyCode: Int, isRepeat: Bool) -> Bool {
-        isRepeat && ui.newTaskOpen && newTaskModel.focusedField != .prompt
-            && (keyCode == KeyPolicy.returnKey || keyCode == KeyPolicy.enterKey)
+        guard keyCode == KeyPolicy.returnKey || keyCode == KeyPolicy.enterKey else { return false }
+        let editingPrompt = ui.newTaskOpen && newTaskModel.focusedField == .prompt
+        if !isRepeat {
+            if editingPrompt { repeatingPromptKeys.insert(keyCode) }
+            else { repeatingPromptKeys.remove(keyCode) }
+            return false
+        }
+        return ui.newTaskOpen && (!editingPrompt || !repeatingPromptKeys.contains(keyCode))
+    }
+
+    func endPromptKeyPress(keyCode: Int) {
+        repeatingPromptKeys.remove(keyCode)
     }
 
     /// Whether this key-down belongs to the native text editor.
