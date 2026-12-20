@@ -225,12 +225,12 @@ final class IslandController: NSObject {
     lazy var approvalHooks: ApprovalHooking = makeApprovalHooks(run: ApprovalHooks.runner())
     /// Agents with a hook entry change running, and those that must run once more when it ends
     /// because a switch moved meanwhile.
-    private var approvalSyncing: Set<HookAgent> = []
-    private var approvalResync: Set<HookAgent> = []
+    private var approvalSyncing: Set<AgentID> = []
+    private var approvalResync: Set<AgentID> = []
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
-    var detectAgents: () -> Set<HookAgent> = { AgentDetection.found() }
+    var detectAgents: () -> Set<AgentID> = { AgentDetection.found() }
     /// The stored `setupDone` flag.
     var setupStore = SetupStore.live
     /// The Codex hooks path the guide shows, with the home directory written as `~`.
@@ -393,11 +393,8 @@ final class IslandController: NSObject {
     /// The same for the question under a session's Restart.
     private var agentsRestartQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
-    /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
-    /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
-    private var claudeStatusEndsRunning = false
-    /// The same for the Antigravity row.
-    private var agyStatusEndsRunning = false
+    /// The Phone list scrolled to a test alert's result with no click or key, so its rows moved under the pointer.
+    private var phoneListMovedAt: TimeInterval?
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -419,10 +416,9 @@ final class IslandController: NSObject {
     /// close the island until the pointer has been inside again. A click outside, Esc and the hot
     /// key still close it.
     private(set) var leaveHeld = false
-    /// Bumped by each Claude `status` request, so only the latest answer is applied.
-    private var claudeEpoch = 0
-    /// The same for Antigravity's `agy-status`.
-    private var agyEpoch = 0
+    /// What runs and reads each agent's hooks. An agent with none can be listed but never driven.
+    /// `setHookDriver` adds one and wires it.
+    private(set) var hookDrivers: [AgentID: HookDriving] = [:]
     /// The one copy of the hook state. Agent connections and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
@@ -433,7 +429,7 @@ final class IslandController: NSObject {
     private(set) var login = SetupLogin()
     /// False until `startSetup()`: a controller that never showed does no first-run work.
     private var setupStarted = false
-    private var foundAgents: Set<HookAgent> = []
+    private var foundAgents: Set<AgentID> = []
 
     init(store: SessionStore, history: HistoryStore, externalStore: ExternalNoticeStore = ExternalNoticeStore(),
          codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage(),
@@ -453,8 +449,12 @@ final class IslandController: NSObject {
             guard liveFilter else { return nil }
             return SessionMatch.find(query, live: store.ordered, history: []).first?.target
         }
-        sharedHooks.codex = codexHooks.state
-        followCodexHooks()
+        // The closures read `runHooks` when they run: tests replace it after `init`.
+        setHookDriver(CommandHookDriver(.claude, run: { [weak self] command, done in self?.runHooks(command, done) }),
+                      for: .claude)
+        setHookDriver(codexHooks, for: .codex)
+        setHookDriver(CommandHookDriver(.agy, run: { [weak self] command, done in self?.runHooks(command, done) }),
+                      for: .agy)
         followClaudeStatus()
         runJump = { [weak self] session, completion in
             guard let self else { return completion(nil) }
@@ -494,12 +494,10 @@ final class IslandController: NSObject {
     private var now: TimeInterval { uptime() }
 
     func show() {
-        readClaudeStatus(thenEnd: false)
-        readAgyStatus(thenEnd: false)
+        refreshHooks(force: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
-        codexHooks.refresh()
         buildWindow()
         showsStatusItem = true
         layout()
@@ -575,6 +573,10 @@ final class IslandController: NSObject {
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
+        model.onPhoneListMoved = { [weak self] in
+            guard let self else { return }
+            self.phoneListMovedAt = self.now
+        }
         wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
@@ -582,11 +584,7 @@ final class IslandController: NSObject {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         model.updateSystem {
-            $0.claude = sharedHooks.claude
-            $0.codex = sharedHooks.codex
-            $0.agy = sharedHooks.agy
-            $0.claudeOutdated = sharedHooks.claudeOutdated
-            $0.codexOutdated = sharedHooks.codexOutdated
+            $0.hooks = sharedHooks.states
             $0.running = sharedHooks.running
             // A change of the hook entry may already be running (a guide Connect ended
             // before the model existed): its hook row must wait, or a click would strand "Installing…".
@@ -986,6 +984,9 @@ final class IslandController: NSObject {
         if target == .settings(.agents(.confirmRestart)) {
             changed = [changed, agentsRestartQuestionChangedAt].compactMap { $0 }.max()
         }
+        if case .settings(.phone(let action)) = target, action.inList {
+            changed = [changed, phoneListMovedAt].compactMap { $0 }.max()
+        }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {
             changed = [changed, phoneComparisonShownAt].compactMap { $0 }.max()
@@ -999,18 +1000,30 @@ final class IslandController: NSObject {
         switch t {
         case .open:
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
+        case .reviewPeek(let id):
+            guard ui.mode == .peek, ui.peekID == id, store.sessions[id] != nil else { return }
+            guard chooseCard(of: id) else { return approvalsChanged() }
+            set(.expanded, opener: .click)
         case .jump(let id):
             guard let s = store.sessions[id] else {
                 JumpLog.notice("jump session=\(id): no such live session")
                 return
             }
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
-            // A peek's click opens the island so the request can be read; the click never jumps past it.
-            if hasWaitingRequest(id), ui.mode == .peek {
+            // A local request can arrive before the peek reflects its new destination.
+            if ui.mode == .peek, chooseCard(of: id) {
                 set(.expanded, opener: .click)
                 return
             }
             jump(s)
+        case .sessionDetails(let id):
+            toggleSessionDetails(id)
+        case .approvalSessionDetails(let id):
+            guard cardShowsButtons, representsSessionInApproval(id) else { return }
+            toggleSessionDetails(id)
+        case .approvalSessionDismiss(let id):
+            guard cardShowsButtons, representsSessionInApproval(id) else { return }
+            dismissSession(id)
         case .agentTree(let id):
             guard isCurrentAgentTarget(t, sessionID: id) else { return }
             ui.agentTree.toggleSession(id)
@@ -1074,7 +1087,7 @@ final class IslandController: NSObject {
         case .externalNotice(let action):
             performExternalNotice(action)
         case .approval(let action):
-            // Reached by an accessibility press (clicks go through `click`, keys never reach it).
+            // Clicks come through separately. The keyboard order exposes navigation, never a decision.
             performApproval(action, input: .accessibilityPress)
         case .approvalCard:
             break  // the card is a stop for the highlight; Return, Space and Delete on it do nothing
@@ -1165,7 +1178,8 @@ final class IslandController: NSObject {
             return
         }
         if ui.hovering, ui.frozen == nil {
-            ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree)
+            ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree,
+                                    detail: ui.appearance.preferences.detail)
         }
     }
 
@@ -1299,8 +1313,9 @@ final class IslandController: NSObject {
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) {
             ui.mode = mode
             syncJumpHints()
+            // The card and queue must enter the list with the same interaction state as the new mode.
+            approvalsChanged()
         }
-        approvalsChanged()
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
@@ -1351,6 +1366,7 @@ final class IslandController: NSObject {
         ui.settingsOpen = false
         ui.newTaskOpen = false
         ui.finderOpen = false
+        ui.sessionDetails = [:]
         ui.agentTree = AgentTreeDisclosure()
         ui.agentTreeParents = [:]
         ui.finderQuery = ""
@@ -1632,6 +1648,12 @@ final class IslandController: NSObject {
     /// to act on, so it goes; then the peek is reconciled.
     func sessionRemoved(_ id: String) {
         holdFilteredSelection(of: id)
+        ui.sessionDetails.removeValue(forKey: id)
+        if ui.hovered?.sessionDetailsID == id {
+            ui.hovered = nil
+            ui.keyHighlighted = false
+        }
+        if ui.scrollRequest?.target == .sessionDetails(id) { ui.scrollRequest = nil }
         if let phoneNotifications {
             MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
         }
@@ -2402,119 +2424,51 @@ final class IslandController: NSObject {
     /// Settings became visible: every agent's hook status is read again, so the root's Hooks value
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
-        readClaudeStatus(thenEnd: false)
-        readAgyStatus(thenEnd: false)
-        codexHooks.refresh(force: true)
+        refreshHooks(force: true)
     }
 
-    /// Asks Antigravity's `agy-status`. Only the latest request's answer counts. `thenEnd` also ends
-    /// the install or removal that asked, whatever the answer, even when a later read supersedes it.
-    private func readAgyStatus(thenEnd: Bool) {
-        agyEpoch += 1
-        let epoch = agyEpoch
-        if thenEnd { agyStatusEndsRunning = true }
-        runHooks("agy-status") { [weak self] code, _ in
-            guard let self, self.agyEpoch == epoch else { return }
-            let ends = self.agyStatusEndsRunning
-            self.agyStatusEndsRunning = false
-            self.changeHooks {
-                $0.agy = AgyHookState(exitCode: code)
-                if ends { $0.running[.agy] = nil }
-            }
+    /// Every driver reads its agent's hooks again: the registry's agents in its order, then any other.
+    private func refreshHooks(force: Bool) {
+        let known = AgentDescriptor.all.map(\.id)
+        let others = hookDrivers.keys.filter { !known.contains($0) }.sorted { $0.rawValue < $1.rawValue }
+        for agent in known + others { hookDrivers[agent]?.refresh(force: force) }
+    }
+
+    /// Installs and wires one agent's driver: its state and the end of its commands join the shared state.
+    func setHookDriver(_ driver: HookDriving, for agent: AgentID) {
+        hookDrivers[agent] = driver
+        sharedHooks.states[agent] = driver.state
+        driver.onChange = { [weak self, weak driver] in
+            guard let self, let driver else { return }
+            self.changeHooks { $0.states[agent] = driver.state }
         }
-    }
-
-    /// Asks Claude's `status`. Only the latest request's answer counts.
-    private func readClaudeStatus(thenEnd: Bool) {
-        claudeEpoch += 1
-        let epoch = claudeEpoch
-        if thenEnd { claudeStatusEndsRunning = true }
-        runHooks("status") { [weak self] code, output in
-            guard let self, self.claudeEpoch == epoch else { return }
-            let ends = self.claudeStatusEndsRunning
-            self.claudeStatusEndsRunning = false
-            self.changeHooks {
-                let status = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
-                $0.claude = status
-                // A read that failed keeps the installer's words (`Could not parse ...`) for the guide's footer.
-                if case .failed = status { $0.claudeFailure = ConnectFailure(output: output) } else { $0.claudeFailure = nil }
-                $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
-                if ends { $0.running[.claude] = nil }
-            }
+        driver.onFinish = { [weak self] in
+            self?.changeHooks { $0.running[agent] = nil }
         }
     }
 
     /// An install or an uninstall: the Agent connections switches and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
-    func runHook(_ agent: HookAgent, _ command: HookCommand) {
+    func runHook(_ agent: AgentID, _ command: HookCommand) {
+        guard let driver = hookDrivers[agent] else { return }
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
         if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
-        switch (agent, command) {
-        case (.claude, .installing): runClaudeHook("install", command)
-        case (.claude, .removing): runClaudeHook("uninstall", command)
-        case (.codex, _): runCodexHook(command)
-        case (.agy, .installing): runAgyHook("agy-install", command)
-        case (.agy, .removing): runAgyHook("agy-uninstall", command)
-        }
+        let revision = store.hookReceiptRevision(for: agent)
+        driver.run(command) { [store] in store.resetHookReceipt(for: agent, ifUnchangedSince: revision) }
     }
 
     /// Allow and Deny rides on the agent's hooks. When the user removes them the saved switch goes off
     /// too, so putting the hooks back never turns it on without a new confirmation. Only this agent's
     /// local switch: phone approval is a different setting.
-    private func turnApprovalOffWithHooks(_ agent: HookAgent) {
+    private func turnApprovalOffWithHooks(_ agent: AgentID) {
         guard LocalApprovalSetting.agents.contains(agent), localApproval.isOn(agent) else { return }
         localApproval.set(false, agent)
         changeApproval {
             $0.on.remove(agent)
             $0.failed.remove(agent)
             $0.untrusted.remove(agent)
-        }
-    }
-
-    private func runAgyHook(_ name: String, _ command: HookCommand) {
-        let revision = store.hookReceiptRevision(for: .agy)
-        runHooks(name) { [weak self] code, _ in
-            guard let self else { return }
-            guard code == 0 else {
-                // Exit 5: hooks.json is unreadable; 6: the name "bellhop" is somebody else's.
-                self.agyEpoch += 1
-                self.agyStatusEndsRunning = false
-                self.changeHooks {
-                    $0.agy = AgyHookState(failedCommandExitCode: code)
-                    $0.running[.agy] = nil
-                }
-                return
-            }
-            self.store.resetHookReceipt(for: .agy, ifUnchangedSince: revision)
-            self.readAgyStatus(thenEnd: true)
-        }
-    }
-
-    private func runClaudeHook(_ name: String, _ command: HookCommand) {
-        let revision = store.hookReceiptRevision(for: .claude)
-        runHooks(name) { [weak self] code, output in
-            guard let self else { return }
-            if code == 0 {
-                self.store.resetHookReceipt(for: .claude, ifUnchangedSince: revision)
-                self.readClaudeStatus(thenEnd: true)
-            } else {
-                self.changeHooks {
-                    $0.claude = $0.claude.afterUpdateFailure()
-                    $0.claudeFailure = ConnectFailure(output: output)
-                    $0.running[.claude] = nil
-                }
-            }
-        }
-    }
-
-    private func runCodexHook(_ command: HookCommand) {
-        let revision = store.hookReceiptRevision(for: .codex)
-        let configured = { [store] in store.resetHookReceipt(for: .codex, ifUnchangedSince: revision) }
-        switch command {
-        case .installing: codexHooks.install(onConfigured: configured)
-        case .removing: codexHooks.uninstall(onConfigured: configured)
         }
     }
 
@@ -2531,19 +2485,18 @@ final class IslandController: NSObject {
     }
 
     /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
-    private func hooksAreOn(_ agent: HookAgent) -> Bool { hooksStatus(agent) ?? false }
+    private func hooksAreOn(_ agent: AgentID) -> Bool { hooksStatus(agent) ?? false }
 
-    private func hooksStatus(_ agent: HookAgent) -> Bool? {
+    private func hooksStatus(_ agent: AgentID) -> Bool? {
         var state = SystemSettingsState()
-        state.claude = sharedHooks.claude
-        state.codex = sharedHooks.codex
+        state.hooks = sharedHooks.states
         return SystemRows.hooksAreOn(agent: agent, state)
     }
 
     /// Phone approval is on for the agent, in a pairing that can approve. The entry stays while it is.
     /// Nil when the pairing cannot be read (the Keychain is locked or the record is unusable): the
     /// entry may still be the phone's, so nothing is removed on a guess.
-    func phoneApprovalIsOn(_ agent: HookAgent) -> Bool? {
+    func phoneApprovalIsOn(_ agent: AgentID) -> Bool? {
         guard let phone = phoneNotifications else { return false }
         return MainActor.assumeIsolated {
             switch phone.state {
@@ -2557,7 +2510,7 @@ final class IslandController: NSObject {
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
     /// While a hooks command rewrites the same file only the save happens: the entry is synced when
     /// that command ends, and by then it reads the saved switch.
-    private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
+    private func setLocalApproval(_ agent: AgentID, _ on: Bool) {
         localApproval.set(on, agent)
         guard sharedHooks.running[agent] == nil else { return }
         syncApproval(agent, shows: true)
@@ -2566,7 +2519,7 @@ final class IslandController: NSObject {
     /// Brings the agent's entry in line, one change at a time: one asked for while another runs is
     /// run again when that ends, so the entry follows the latest switches. `shows` puts the row in
     /// its running state until the last change ends.
-    private func syncApproval(_ agent: HookAgent, shows: Bool) {
+    private func syncApproval(_ agent: AgentID, shows: Bool) {
         guard LocalApprovalSetting.agents.contains(agent) else { return }
         changeApproval {
             $0.syncing.insert(agent)
@@ -2579,7 +2532,7 @@ final class IslandController: NSObject {
         approvalHooks.sync(agent) { [weak self] result in self?.approvalSynced(agent, result) }
     }
 
-    private func approvalSynced(_ agent: HookAgent, _ result: ApprovalSyncResult) {
+    private func approvalSynced(_ agent: AgentID, _ result: ApprovalSyncResult) {
         approvalSyncing.remove(agent)
         if approvalResync.remove(agent) != nil {
             syncApproval(agent, shows: false)
@@ -2618,7 +2571,7 @@ final class IslandController: NSObject {
 
     /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
     /// once the hooks' state is known, since an unread state would read as off and remove the entry.
-    private func syncApprovalAfterHooks(_ agent: HookAgent) {
+    private func syncApprovalAfterHooks(_ agent: AgentID) {
         guard let hooksOn = hooksStatus(agent) else { return }
         syncApproval(agent, shows: hooksOn && localApproval.isOn(agent))
     }
@@ -2639,30 +2592,12 @@ final class IslandController: NSObject {
         guard sharedHooks != before else { return }
         let now = sharedHooks
         settingsModel?.updateSystem {
-            if now.claude != before.claude { $0.claude = now.claude }
-            if now.codex != before.codex { $0.codex = now.codex }
-            if now.agy != before.agy { $0.agy = now.agy }
-            if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
-            if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
+            for (agent, hook) in now.states where before.states[agent] != hook { $0.hooks[agent] = hook }
             if now.running != before.running { $0.running = now.running }
         }
         rebuildSetup()
         for agent in LocalApprovalSetting.agents where before.running[agent] != nil && now.running[agent] == nil {
             syncApprovalAfterHooks(agent)
-        }
-    }
-
-    /// Codex reports through `CodexHooks`; its state and the end of its commands join the shared state.
-    private func followCodexHooks() {
-        codexHooks.onChange = { [weak self] in
-            guard let self else { return }
-            self.changeHooks {
-                $0.codex = self.codexHooks.state
-                $0.codexOutdated = self.codexHooks.outdated
-            }
-        }
-        codexHooks.onFinish = { [weak self] in
-            self?.changeHooks { $0.running[.codex] = nil }
         }
     }
 
@@ -2714,23 +2649,28 @@ final class IslandController: NSObject {
     /// absent in the status; the status wins.
     private func exactPresence(_ text: HookPresence) -> HookPresence {
         var present = text
-        if case .installed(let count, _) = sharedHooks.claude { present.claude = count > 0 }
-        switch sharedHooks.codex {
-        case .notInstalled: present.codex = false
-        case .active, .needsReload, .untrusted, .trustUnknown: present.codex = true
-        case .unknown, .error: break
+        func exact(_ agent: AgentID, _ text: Bool) -> Bool {
+            switch sharedHooks.states[agent]?.condition ?? .unknown {
+            case .notInstalled: false
+            case .unknown, .failed, .nameTaken: text
+            case .installed, .partial, .untrusted, .needsReload, .trustUnknown: true
+            }
         }
+        present.claude = exact(.claude, text.claude)
+        present.codex = exact(.codex, text.codex)
         return present
     }
 
     private func setupInputs(_ presence: HookPresence) -> SetupInputs {
-        var claude = sharedHooks.claude
-        var codex = sharedHooks.codex
+        var hooks = sharedHooks.states
         // Before the first answer, a file with no mention of the hook is plainly "nothing installed".
-        if claude == .unknown, !presence.claude { claude = .installed(count: 0, total: SetupInputs.eventTotal) }
-        if codex == .unknown, !presence.codex { codex = .notInstalled }
-        return SetupInputs(claude: claude, codex: codex, running: sharedHooks.running,
-                           claudeFailure: sharedHooks.claudeFailure, found: foundAgents,
+        if (hooks[.claude] ?? HookState()).condition == .unknown, !presence.claude {
+            hooks[.claude] = .counted(0, of: SetupInputs.eventTotal)
+        }
+        if (hooks[.codex] ?? HookState()).condition == .unknown, !presence.codex {
+            hooks[.codex] = HookState(condition: .notInstalled)
+        }
+        return SetupInputs(hooks: hooks, running: sharedHooks.running, found: foundAgents,
                            setupDone: setupDone, codexPath: codexHooksPath(),
                            received: store.liveHookAgents, login: login)
     }
@@ -2744,8 +2684,9 @@ final class IslandController: NSObject {
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
         if readStatus {
-            if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
-            codexHooks.refresh()
+            for agent in SetupGuide.guided where sharedHooks.running[agent] == nil {
+                hookDrivers[agent]?.refresh(force: false)
+            }
         }
         rebuildSetup()
     }
@@ -2940,7 +2881,7 @@ final class IslandController: NSObject {
                                                        at: p, regions: ui.nativeRegions,
                                                        scrollRegions: ui.scrollRegions),
               kind == .text || ui.settingsOpen else { return false }
-        if ui.settingsOpen, settingsModel?.route == .appearance, kind == .drag,
+        if ui.settingsOpen, settingsModel?.route == .appearance,
            let region = ui.listRegion, !region.contains(p) { return false }
         if kind == .text { ensureKeyForTyping() } else { panel?.makeFirstResponder(nil) }
         return true
@@ -2963,6 +2904,9 @@ final class IslandController: NSObject {
         if ui.newTaskOpen {
             if case .move = action, !composing, !recoveryKeys.isEmpty { return false }
             return newTaskModel.textFocused && keyCode != KeyPolicy.escape
+        }
+        if ui.settingsOpen, settingsModel?.route == .appearance, keyCode == KeyPolicy.tab, !composing {
+            return false
         }
         return SettingsServices.keyGoesToField(
             settingsOpen: ui.settingsOpen, textFocused: settingsModel?.textFocused ?? false, keyCode: keyCode)
@@ -3017,24 +2961,35 @@ final class IslandController: NSObject {
     }
 
     /// The same groups and disclosure as the list, including rows outside its viewport.
-    func keyRows() -> [IslandTarget] {
+    func keyRows(includeSessionDetails: Bool = false) -> [IslandTarget] {
         let sessions = store.ordered
         if ui.finderOpen {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.notices.targets  // above the list, so first
-        // The card is one stop, after the notices and before the sessions, where it sits on screen. Its
-        // buttons, its link and the stubs are never stops: Return acts on a stop, and none of them may be.
-        if cardShowsButtons { rows.append(.approvalCard) }
+        let approval = ApprovalListPresentation(ui, sessions: sessions)
+        // Return can navigate between requests or jump to a session. Allow and Deny are
+        // deliberately absent from this order.
+        if cardShowsButtons, let open = ui.approval.open {
+            rows += approval.keyRows(open: open, includeSessionDetails: includeSessionDetails)
+        }
         if ui.approval.open == nil, !isApprovalBlockingExternalNavigation(nil) {
             rows += externalStore.activeNoticesSnapshot().map {
                 .externalNotice(.open(source: $0.source, id: $0.id))
             }
         }
-        rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
-            group.sessions.flatMap {
-                [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen).targets
+        let groups = Metrics.listGroups(Metrics.groups(sessions, frozen: ui.frozen), represented: approval.represented,
+                                        frozen: ui.frozen, agentTree: ui.agentTree, sessionDetails: ui.sessionDetails)
+        let questionControl = Metrics.questionControl(in: groups, live: sessions)
+        for group in groups {
+            if listViewShowing, group.id == questionControl?.sectionID { rows.append(.findQuestions) }
+            for session in group.sessions {
+                if !approval.represented.contains(session.id) {
+                    rows.append(.jump(session.id))
+                    if includeSessionDetails { rows.append(.sessionDetails(session.id)) }
+                }
+                rows += AgentTreeLayout(session: session, disclosure: ui.agentTree, frozen: ui.frozen).targets
             }
         }
         // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
@@ -3085,17 +3040,25 @@ final class IslandController: NSObject {
             return
         }
         if !ui.agentTree.openSessions.isEmpty { ui.reconcileAgentTree(in: store.ordered) }
-        let rows = keyRows()
+        let rows = keyRows(includeSessionDetails: true)
         let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
         let current = hovered ?? defaultFinderTarget(in: rows)
         switch action {
         case .none:
             break
         case .left, .right, .space:
-            if !ui.finderOpen { handleAgentTreeKey(action, current: current) }
+            if !ui.finderOpen {
+                if let id = current?.sessionDetailsID {
+                    handleSessionDetailsKey(action, id: id)
+                } else {
+                    handleAgentTreeKey(action, current: current)
+                }
+            }
         case .close:
             if ui.finderOpen {
                 setFinderOpen(false)
+            } else if let id = current?.sessionDetailsID, ui.sessionDetails[id] != nil {
+                toggleSessionDetails(id)
             } else if let id = current?.agentTreeSessionID, ui.agentTree.openSessions[id] != nil {
                 handleAgentTreeKey(.left, current: current)
             } else {
@@ -3104,9 +3067,15 @@ final class IslandController: NSObject {
         case .find:
             setFinderOpen(true)
         case .move(let delta), .tab(let delta):
-            // Tab is Down and Up in the list view; the finder's field keeps it.
+            // Tab visits the disclosures beside live rows and within pinned requests.
             if case .tab = action, ui.finderOpen { break }
-            if let next = KeyPolicy.next(current: current, order: rows, delta: delta) {
+            let order: [IslandTarget]
+            if case .move = action {
+                order = rows.filter { $0.sessionDetailsID == nil || $0 == current }
+            } else {
+                order = rows
+            }
+            if let next = KeyPolicy.next(current: current, order: order, delta: delta) {
                 selectWithKeyboard(next)
                 // The keyboard moving the highlight is the user acting in this open.
                 arming.touched(at: now)
@@ -3119,7 +3088,10 @@ final class IslandController: NSObject {
         case .activate:
             if let current { perform(current) }
         case .jumpIndex(let i):
-            if !ui.finderOpen, let t = KeyPolicy.jumpTarget(index: i, order: rows) { perform(t) }
+            if !ui.finderOpen {
+                let sessions = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
+                if sessions.indices.contains(i) { perform(.jump(sessions[i].id)) }
+            }
         case .remove:
             if !ui.finderOpen { removeHighlighted(among: rows) }
         }
@@ -3128,6 +3100,34 @@ final class IslandController: NSObject {
     private func displayedAgentSession(_ id: String) -> AgentSession? {
         guard ui.mode == .expanded, !ui.finderOpen, !ui.settingsOpen, !ui.newTaskOpen else { return nil }
         return store.sessions[id]
+    }
+
+    private func toggleSessionDetails(_ id: String) {
+        guard let session = displayedAgentSession(id) else { return }
+        if ui.sessionDetails.removeValue(forKey: id) != nil {
+            if ui.scrollRequest?.target == .sessionDetails(id) { ui.scrollRequest = nil }
+            if ui.keyHighlighted, ui.hovered == .sessionDetails(id) { selectWithKeyboard(.jump(id)) }
+            return
+        }
+        guard let readout = SessionReadout.make([session], now: Date(), home: NSHomeDirectory()).first else { return }
+        let layout = SessionDetailLayout(readout)
+        ui.sessionDetails[id] = layout
+        ui.scrollRequest = IslandScrollRequest(target: .sessionDetails(id), detailsHeight: layout.height)
+    }
+
+    private func handleSessionDetailsKey(_ action: KeyAction, id: String) {
+        switch action {
+        case .space: toggleSessionDetails(id)
+        case .right where ui.sessionDetails[id] == nil: toggleSessionDetails(id)
+        case .left:
+            if ui.sessionDetails[id] != nil { toggleSessionDetails(id) }
+            else if ui.hovered == .sessionDetails(id) { selectWithKeyboard(.jump(id)) }
+        default: break
+        }
+    }
+
+    private func representsSessionInApproval(_ id: String) -> Bool {
+        ApprovalListPresentation(ui, sessions: store.ordered).represented.contains(id)
     }
 
     /// Only a line the list draws can be acted on: a frozen tree leaves out what it has no room for.
@@ -3157,7 +3157,12 @@ final class IslandController: NSObject {
     private func handleAgentTreeKey(_ action: KeyAction, current: IslandTarget?) {
         switch current {
         case .jump(let id):
-            if action == .right { setAgentTreeOpen(true, id: id) }
+            guard action == .right else { return }
+            if let tree = agentTreeLayout(id), tree.targets.contains(tree.summary) {
+                setAgentTreeOpen(true, id: id)
+            } else {
+                selectWithKeyboard(.sessionDetails(id))
+            }
         case .agentTree(let id):
             guard let tree = agentTreeLayout(id) else { return }
             if action == .space {
@@ -3168,7 +3173,15 @@ final class IslandController: NSObject {
             } else if tree.isOpen {
                 setAgentTreeOpen(false, id: id)
             } else {
-                selectWithKeyboard(.jump(id))
+                let parent = IslandTarget.jump(id)
+                let rows = keyRows()
+                if rows.contains(parent) {
+                    selectWithKeyboard(parent)
+                } else if ui.approval.open?.sessionID == id, rows.contains(.approvalCard) {
+                    selectWithKeyboard(.approvalCard)
+                } else if rows.contains(.approval(.show(id))) {
+                    selectWithKeyboard(.approval(.show(id)))
+                }
             }
         case .agentNode(let id, let agent):
             guard let tree = agentTreeLayout(id), let row = tree.rows.first(where: { $0.id == agent }) else { return }
@@ -3249,11 +3262,12 @@ final class IslandController: NSObject {
         }
         let isDeletingClip = model.clipDeletion != nil
         let clip = model.isEditingClip
+        let appearancePage = model.route == .appearance
         let recovery = isDeletingClip || (clip && model.keyFocus != nil) ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny:
             break
-        case .tab where !clip:
+        case .tab where !clip && !appearancePage:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
@@ -3272,6 +3286,8 @@ final class IslandController: NSObject {
                 current = model.keyFocus.map(IslandTarget.settings) ?? recovery
             } else if isDeletingClip {
                 current = model.keyFocus.map(IslandTarget.settings)
+            } else if appearancePage, model.textFocused, let stop = model.customFieldFocus {
+                current = .settings(.appearance(.customColor(stop)))
             } else if let focus = highlightedSettingsRow(model),
                       model.route == .root || model.route == .appearance || model.currentSlot != nil {
                 current = .settings(focus)
@@ -3279,10 +3295,18 @@ final class IslandController: NSObject {
                 current = ui.hovered
             }
             guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
+            let leavingColorField = appearancePage && model.textFocused
+            if leavingColorField {
+                panel?.makeFirstResponder(nil)
+                model.setTextFocused(false)
+            }
             if case .settings(let row) = next {
                 ui.keyHighlighted = true
                 ui.hovered = next
                 model.highlight(row)
+                if leavingColorField, case .appearance(.customColor) = row {
+                    performSettings(row)
+                }
             } else {
                 model.clearKeyFocus()
                 selectWithKeyboard(next)
@@ -3326,7 +3350,7 @@ final class IslandController: NSObject {
         guard let hovered = ui.hovered else { return }
         if let extKey = hovered.externalNoticeKey {
             let rowTarget = IslandTarget.externalNotice(.open(source: extKey.source, id: extKey.id))
-            guard rows.contains(rowTarget) else { return }
+            guard let index = rows.firstIndex(of: rowTarget) else { return }
             if let region = ui.scrollRegions[.externalSignals],
                !ui.targets.contains(where: {
                    $0.target.externalNoticeKey == extKey
@@ -3335,37 +3359,51 @@ final class IslandController: NSObject {
                }) {
                 return
             }
-            let from = rows.firstIndex(of: rowTarget)
-            let remaining = rows.filter { $0 != rowTarget }
-            let neighbour: IslandTarget? = if let from {
-                remaining.indices.contains(from)
-                    ? remaining[from]
-                    : (from > 0 && remaining.indices.contains(from - 1) ? remaining[from - 1] : nil)
-            } else {
-                nil
-            }
             dismissExternalNotice(source: extKey.source, id: extKey.id)
-            if let neighbour { selectWithKeyboard(neighbour) }
+            restoreHighlightAfterRemoval(at: index, in: rows)
             return
         }
-        guard let id = hovered.sessionID, rows.contains(.jump(id)) else { return }
-        if let region = ui.scrollRegions[.sessions],
-           !ui.targets.contains(where: { $0.target == .jump(id) && region.intersects($0.rect) }) { return }
-        // The notice's Retry and Resume buttons go with the session they act on, so they cannot take the highlight.
-        let noticeButtons: [IslandTarget] = [.retryJump, .resumeClosedSession]
+        guard let id = hovered.sessionID ?? hovered.sessionDetailsID else { return }
+        let jump = IslandTarget.jump(id)
+        let row = rows.contains(jump) ? jump : .approvalSessionDetails(id)
+        guard hovered.sessionDetailsID == nil || hovered == row, let index = rows.firstIndex(of: row) else { return }
+        if row.inList, let region = ui.scrollRegions[.sessions],
+           !ui.targets.contains(where: { $0.target == row && $0.scrollRegion == .sessions && region.intersects($0.rect) }) { return }
         let ownsRecovery = ui.jumpRecovery.map { !$0.isRecent && $0.sessionID == id } ?? false
-        let left = rows.filter { $0.agentTreeSessionID != id && !(noticeButtons.contains($0) && ownsRecovery) }
-        guard let from = left.firstIndex(of: .jump(id)) else { return }
-        let neighbour = left.indices.contains(from + 1) ? left[from + 1] : (from > 0 ? left[from - 1] : nil)
         dismissSession(id)
-        guard let neighbour else { return }
-        selectWithKeyboard(neighbour)
+        restoreHighlightAfterRemoval(at: index, in: rows, removingRecovery: ownsRecovery)
+    }
+
+    private func restoreHighlightAfterRemoval(at index: Int, in rows: [IslandTarget], removingRecovery: Bool = false) {
+        let remaining = Set(keyRows(includeSessionDetails: true).filter { target in
+            switch target {
+            case .sessionDetails: return false
+            case .retryJump, .resumeClosedSession: return !removingRecovery
+            case .approvalSessionDetails, .approval(.show): return true
+            // A terminal link can become part of the open card when a stub is promoted.
+            default: return !target.isApprovalSurface
+            }
+        })
+        let neighbour = rows.dropFirst(index + 1).first(where: remaining.contains)
+            ?? rows.prefix(index).reversed().first(where: remaining.contains)
+        if let neighbour {
+            selectWithKeyboard(neighbour)
+        } else {
+            ui.keyHighlighted = true
+            ui.hovered = nil
+        }
+        syncApprovalFocus()
     }
 
     /// The user removes a session: no sound, and it stays gone until it is used again.
     func dismissSession(_ id: String) {
         guard store.sessions[id] != nil else { return }
-        if ui.hovered?.sessionID == id, !holdFilteredSelection(of: id) { ui.hovered = nil }
+        if ui.hovered?.sessionDetailsID == id {
+            ui.hovered = nil
+            ui.keyHighlighted = false
+        } else if ui.hovered?.sessionID == id, !holdFilteredSelection(of: id) {
+            ui.hovered = nil
+        }
         store.dismiss(id)
     }
 
@@ -3379,8 +3417,7 @@ final class IslandController: NSObject {
 
     // MARK: Approvals
 
-    /// The card shows its buttons: a user-opened island, in the list view, with a request open. The
-    /// card is the only one of its parts in the keyboard order.
+    /// The card shows its buttons in a user-opened island with the list and an open request visible.
     private var cardShowsButtons: Bool {
         ui.mode == .expanded && userOpened && listViewShowing && ui.approval.open != nil
     }
@@ -3418,10 +3455,12 @@ final class IslandController: NSObject {
         display.since = approvalSeen
         guard display != ui.approval else { return syncArming() }
 
+        let sessions = store.ordered
         let before = Metrics.approvalHeight(ui)
+        let represented = ApprovalListPresentation(ui, sessions: sessions).represented
         let height = frameSize.height
         ui.approval = display
-        if Metrics.approvalHeight(ui) != before {
+        if Metrics.approvalHeight(ui) != before || ApprovalListPresentation(ui, sessions: sessions).represented != represented {
             // The list moved under the pointer, so a click aimed at a row is held back for a moment.
             approvalLayoutChangedAt = now
             if ui.mode == .expanded { frameChanged(from: height) }
@@ -3491,7 +3530,8 @@ final class IslandController: NSObject {
         case .allow(let id): decide(id, .allow, input: input)
         case .deny(let id): decide(id, .deny, input: input)
         case .claim: claimIsland()
-        case .show(let sessionID): showCard(of: sessionID)
+        case .show(let sessionID):
+            if chooseCard(of: sessionID) { approvalsChanged() }
         case .terminal(let sessionID): answerInTerminal(sessionID)
         }
     }
@@ -3521,12 +3561,12 @@ final class IslandController: NSObject {
         approvalsChanged()
     }
 
-    /// A stub: its session's oldest request becomes the open card, and arms afresh.
-    private func showCard(of sessionID: String) {
+    /// Records the queue head before the island updates the visible card and its arming state.
+    private func chooseCard(of sessionID: String) -> Bool {
         let head = approvals.requests().filter { $0.sessionID == sessionID }.min { $0.offeredAt < $1.offeredAt }
-        guard let head else { return }
+        guard let head else { return false }
         chosenCard = head.id
-        approvalsChanged()
+        return true
     }
 
     /// "Answer in Terminal": the session's requests go back to the agent's own prompt, then the jump.
@@ -3546,8 +3586,16 @@ final class IslandController: NSObject {
 
     /// The live session whose row (or ×) is under `p`, in island space.
     func removableSession(at p: CGPoint) -> String? {
-        guard let id = hit(p)?.sessionID, store.sessions[id] != nil else { return nil }
-        return id
+        guard let target = hit(p) else { return nil }
+        if let id = target.sessionID ?? target.sessionDetailsID, store.sessions[id] != nil { return id }
+        switch target {
+        case .approvalCard:
+            guard let id = ui.approval.open?.sessionID, representsSessionInApproval(id) else { return nil }
+            return id
+        case .approval(.show(let id)):
+            return representsSessionInApproval(id) ? id : nil
+        default: return nil
+        }
     }
 
     private func present(_ menu: NSMenu, using show: (NSMenu) -> Void) {

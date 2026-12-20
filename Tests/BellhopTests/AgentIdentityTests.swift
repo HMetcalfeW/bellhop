@@ -1,6 +1,21 @@
-import BellhopSupport
 import Foundation
 import Testing
+@testable import BellhopSupport
+
+/// Problems with the rule that answering in the island needs the agent to report the wait and the
+/// hook to hold the request; empty when every descriptor obeys it.
+private func localApprovalProblems(_ descriptors: [AgentDescriptor]) -> [String] {
+    descriptors.compactMap { descriptor in
+        guard descriptor.support[.localApproval]?.isAvailable == true else { return nil }
+        guard descriptor.support[.permissionRequest]?.isAvailable == true else {
+            return "\(descriptor.id.rawValue): localApproval without permissionRequest"
+        }
+        guard descriptor.approvalTiming != nil else {
+            return "\(descriptor.id.rawValue): localApproval without approvalTiming"
+        }
+        return nil
+    }
+}
 
 @Suite struct AgentIdentityTests {
     // MARK: Raw values and coding
@@ -59,6 +74,24 @@ import Testing
         #expect(AgentDescriptor.agy.approvalTiming == nil)
     }
 
+    @Test func localApprovalNeedsAPermissionRequestAndATiming() {
+        #expect(localApprovalProblems(AgentDescriptor.all).isEmpty)
+    }
+
+    @Test func aDescriptorWithLocalApprovalAndNoPermissionRequestOrTimingIsReported() {
+        func descriptor(unsupported: AgentDescriptor.Feature?, timing: DecisionWire.Timing?) -> AgentDescriptor {
+            var support = AgentDescriptor.claude.support
+            if let unsupported { support[unsupported] = .unsupported("test") }
+            return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future", shortName: "Future",
+                                   processModel: .ownProcess, approvalTiming: timing, support: support)
+        }
+        #expect(localApprovalProblems([descriptor(unsupported: .permissionRequest, timing: DecisionWire.claude)])
+                == ["future: localApproval without permissionRequest"])
+        #expect(localApprovalProblems([descriptor(unsupported: nil, timing: nil)])
+                == ["future: localApproval without approvalTiming"])
+        #expect(localApprovalProblems([descriptor(unsupported: nil, timing: DecisionWire.claude)]).isEmpty)
+    }
+
     @Test func theKnownAgentsAreTheseThreeInOrder() {
         #expect(AgentDescriptor.all.map(\.id) == [.claude, .codex, .agy])
         #expect(AgentID.claude.descriptor == .claude)
@@ -102,6 +135,8 @@ import Testing
         case .launch: .native
         case .resume: .native
         case .harnessSettings: .native
+        case .localApproval: .native
+        case .usage: .native
         }
     }
 
@@ -121,6 +156,8 @@ import Testing
         case .launch: .native
         case .resume: .native
         case .harnessSettings: .native
+        case .localApproval: .native
+        case .usage: .native
         }
     }
 
@@ -140,6 +177,8 @@ import Testing
         case .launch: .unsupported("not offered for Antigravity yet")
         case .resume: .unsupported("not offered for Antigravity yet")
         case .harnessSettings: .unsupported("not offered for Antigravity yet")
+        case .localApproval: .unsupported("Antigravity sends no event while it waits for approval")
+        case .usage: .native
         }
     }
 
@@ -165,7 +204,7 @@ import Testing
 
     @Test func antigravityCanBeSeenButNotLaunchedOrApproved() {
         let available = AgentDescriptor.Feature.allCases.filter { AgentID.agy.support($0).isAvailable }
-        #expect(available == [.sessionStart, .prompt, .shell, .stop, .hookInstall])
+        #expect(available == [.sessionStart, .prompt, .shell, .stop, .hookInstall, .usage])
         #expect(DecisionWire.timing(for: .agy) == nil)
     }
 

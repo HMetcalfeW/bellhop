@@ -26,6 +26,8 @@ struct AgentTreeLayout {
     static let detailHeight: CGFloat = 22
     private static let indentPerLevel: CGFloat = 14
     private static let indentBudget: CGFloat = 196
+    /// Room for real model ids, and a bound against an absurd one.
+    static let modelLimit = 32
 
     struct Row: Identifiable {
         let node: SubagentNode
@@ -53,10 +55,21 @@ struct AgentTreeLayout {
             return "\(level), parent \(AgentTreeLayout.label(parent, harness: harness)), \(details)"
         }
 
+        /// The model's display name, whole. An id longer than `modelLimit` is cut from the end, so what
+        /// shows is always the start of the name.
+        var modelText: String? {
+            guard let label = node.agent.modelLabel else { return nil }
+            guard label.count > AgentTreeLayout.modelLimit else { return label }
+            return String(label.prefix(AgentTreeLayout.modelLimit - 1)) + "…"
+        }
+
+        var effortText: String? { node.agent.effort.map { "\($0) effort" } }
+
         func accessibilityValue(at date: Date) -> String {
             let elapsed = startedAt.map { Elapsed.format(date.timeIntervalSince($0)) }
             let stale = isPossiblyStale ? RowText.possiblyStale : nil
-            return [state, stale, elapsed, accessibilityLocation].compactMap { $0 }.joined(separator: ", ")
+            return [state, stale, node.agent.modelLabel, elapsed, accessibilityLocation].compactMap { $0 }
+                .joined(separator: ", ")
         }
 
         var detailText: String {
@@ -64,7 +77,8 @@ struct AgentTreeLayout {
             let activity = agent.tool.map { [$0.name, $0.summary].filter { !$0.isEmpty }.joined(separator: " · ") }
             let role = agent.type.isEmpty || agent.type == "default" ? nil : agent.type
             let identity = harness == "codex" ? "Thread \(agent.displayIDSuffix ?? String(agent.id.suffix(6)))" : nil
-            let text = [agent.nickname, identity, role, activity, agent.description].compactMap { $0 }
+            let text = [agent.nickname, identity, role, agent.modelLabel, effortText, activity, agent.description]
+                .compactMap { $0 }
                 .filter { !$0.isEmpty && $0 != name }.joined(separator: " · ")
             return text.isEmpty ? "No activity details" : text
         }
@@ -202,6 +216,8 @@ extension IslandUI {
 struct AgentTreeView: View {
     let session: AgentSession
     let ui: IslandUI
+    @Environment(\.islandGradientActive) private var gradientActive
+    @Environment(\.contrastIncreased) private var increasedContrast
     var referenceDate: Date?
 
     var body: some View {
@@ -266,25 +282,11 @@ struct AgentTreeView: View {
     }
 
     private func nodeRow(_ row: AgentTreeLayout.Row, indent: CGFloat, now: Date) -> some View {
-        HStack(spacing: 7) {
-            disclosure(row.isOpen)
-            Circle()
-                .fill(row.phase.tint)
-                .frame(width: 5, height: 5)
-                .accessibilityHidden(true)
-            Text(row.name)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Theme.text1)
-                .lineLimit(1)
-                .help(row.name)
-            Spacer(minLength: 4)
-            Text(row.stateText)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.text2)
-                .fixedSize()
-            if let start = row.startedAt {
-                Elapsed(since: start, referenceDate: now).fixedSize()
-            }
+        // The model is dropped whole, never truncated, when the name needs the width: the first
+        // variant that fits is drawn, and the last variant truncates the name.
+        ViewThatFits(in: .horizontal) {
+            if row.modelText != nil { nodeContent(row, now: now, showsModel: true) }
+            nodeContent(row, now: now, showsModel: false)
         }
         .frame(height: AgentTreeLayout.rowHeight)
         .padding(.leading, indent)
@@ -294,6 +296,44 @@ struct AgentTreeView: View {
         .accessibilityLabel(row.name)
         .accessibilityValue(row.accessibilityValue(at: now))
         .accessibilityHint(row.isOpen ? "Hides agent details" : "Shows agent details")
+    }
+
+    private func nodeContent(_ row: AgentTreeLayout.Row, now: Date, showsModel: Bool) -> some View {
+        let tint = gradientActive && !increasedContrast
+            ? Theme.sessionStateTint(row.phase, preferences: ui.appearance.preferences) : nil
+        return HStack(spacing: 7) {
+            disclosure(row.isOpen)
+            Circle()
+                .fill(tint.map { Color(hex: $0.dot) } ?? row.phase.tint)
+                .frame(width: 5, height: 5)
+                .background {
+                    if tint != nil { Circle().fill(Theme.surface).padding(-2) }
+                }
+                .accessibilityHidden(true)
+            Text(row.name)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+                .help([row.name, row.node.agent.modelLabel].compactMap { $0 }.joined(separator: " · "))
+            Spacer(minLength: 4)
+            if showsModel, let model = row.modelText {
+                Text(model)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help(row.node.agent.modelLabel ?? model)
+            }
+            Text(row.stateText)
+                .font(.system(size: 11))
+                .foregroundStyle(tint.map { Color(hex: $0.label) } ?? Theme.text2.color(increased: increasedContrast))
+                .fixedSize()
+                .padding(.horizontal, tint == nil ? 0 : 5)
+                .background(tint == nil ? Color.clear : Theme.sessionStateBacking, in: Capsule())
+            if let start = row.startedAt {
+                Elapsed(since: start, referenceDate: now).fixedSize()
+            }
+        }
     }
 
     private func detail(_ row: AgentTreeLayout.Row, indent: CGFloat) -> some View {

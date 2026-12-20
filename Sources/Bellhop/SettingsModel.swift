@@ -1,4 +1,5 @@
 import AVFoundation
+import BellhopSupport
 import CoreGraphics
 import Foundation
 import Observation
@@ -52,8 +53,8 @@ enum SettingsEffect: Equatable {
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
     case refreshHookStatus   // settings became visible: read every agent's hook status again
-    case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
-    case setLocalApproval(HookAgent, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
+    case runHook(AgentID, HookCommand)   // the Hooks page asked for an install or an uninstall
+    case setLocalApproval(AgentID, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
@@ -216,31 +217,31 @@ final class SettingsModel {
 
     // The menu
     private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
-    private(set) var confirmingHookOff: HookAgent?   // the Hooks page's open "Turn off ...?" line
-    private(set) var confirmingApprovalOn: HookAgent? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
+    private(set) var confirmingHookOff: AgentID?   // the Hooks page's open "Turn off ...?" line
+    private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
+    private var finishedAtKeyMove: UUID?             // the Phone test that had last come back at the last key move
+    private var sendingAtKeyMove: UUID?              // the Phone test that was still sending at the last key move
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
     let agents: AgentsSettingsModel
     /// A snapshot cannot scroll: how far down the Agents list is drawn. Only `demo` sets it; a live list ignores it.
     private(set) var agentsScroll = AgentsSnapshotScroll()
+    /// A snapshot cannot scroll: the Hooks list is drawn from its end. Only `demo` sets it.
+    private(set) var listAtEnd = false
     let smart: SmartSettingsModel
     let appearance: IslandAppearance
     private var lightDraft: AppearancePreferences.Light?
     private var appearanceReturnFocus = false
+    private(set) var customGradientDraft: CustomGradientDraft?
+    private(set) var customFieldFocus: CustomGradientStop?
 
     var appearancePreview: AppearancePreferences {
-        var preferences = appearance.preferences
+        var preferences = customGradientDraft?.preview(over: appearance.preferences) ?? appearance.preferences
         if let lightDraft { preferences.light = lightDraft }
         return preferences
-    }
-
-    var appearancePalettes: [AppearancePreferences.Palette] {
-        let saved = appearance.preferences
-        let hasCustomPalette = saved.palette == .custom || saved.customStops != Theme.initialCustomStops
-        return AppearancePreferences.Palette.allCases.filter { $0 != .custom || hasCustomPalette }
     }
     var phoneNotifications: PhoneNotifications? {
         get { phone.notifications }
@@ -258,7 +259,9 @@ final class SettingsModel {
     @ObservationIgnored private let previewsDir: URL
     @ObservationIgnored private let makeID: () -> String
     @ObservationIgnored private let now: () -> Date
-    @ObservationIgnored let liveHookAgents: () -> Set<HookAgent>
+    @ObservationIgnored let liveHookAgents: () -> Set<AgentID>
+    /// The Phone list scrolled by itself, because a test alert's result arrived.
+    @ObservationIgnored var onPhoneListMoved: () -> Void = {}
 
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
     @ObservationIgnored private var draftToken = 0
@@ -283,7 +286,8 @@ final class SettingsModel {
          agents: AgentsSettingsModel = AgentsSettingsModel(),
          smart: SmartSettingsModel = SmartSettingsModel(),
          appearance: IslandAppearance = IslandAppearance(),
-         liveHookAgents: @escaping () -> Set<HookAgent> = { [] },
+         liveHookAgents: @escaping () -> Set<AgentID> = { [] },
+         roster: [AgentDescriptor] = AgentDescriptor.all,
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
         self.tones = tones
@@ -300,15 +304,21 @@ final class SettingsModel {
         self.appearance = appearance
         self.liveHookAgents = liveHookAgents
         self.effect = effect
+        system.roster = roster
+        phone.onTestFinished = { [weak self] in self?.phoneTestFinished() }
     }
 
-    /// What the Antigravity row adds to General: the row, and the room for what sits under the group, which
-    /// is a two-line footnote, one error line, or two error lines when both agents were refused.
+    /// What the Usage group adds to General: Antigravity's row when it shows, the room for what sits under
+    /// the group (a two-line footnote, one error line, or two error lines when both agents were refused),
+    /// and a row and a note line for each dimmed agent.
     private var usageGroupExtraHeight: CGFloat {
-        guard system.showsAgyUsage else { return 0 }
+        let rows = SystemRows.usageRows(systemState)
+        let dimmed = CGFloat(rows.filter { $0.unavailable != nil }.count)
+        let notes = dimmed * (SettingsLayout.usageNoteRow + SettingsLayout.usageNote)
+        guard rows.contains(where: { $0.agent == .agy && $0.unavailable == nil }) else { return notes }
         let errors = [system.claudeUsageError, system.shownAgyUsageError].compactMap { $0 }.count
         let under: CGFloat = errors == 0 ? SettingsLayout.usageFootnoteLine : errors == 2 ? SettingsLayout.loginError : 0
-        return SettingsLayout.agyUsageRow + under
+        return SettingsLayout.agyUsageRow + under + notes
     }
 
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
@@ -317,12 +327,18 @@ final class SettingsModel {
         if route == .hooks {
             let question = confirmingApprovalOn != nil ? SettingsLayout.approvalQuestion
                 : confirmingHookOff != nil ? SettingsLayout.hookQuestion : 0
-            return SettingsLayout.hooks(question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines))
+            let content = SettingsLayout.hooks(
+                question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines),
+                hookRows: SystemRows.hookListings(systemState).count,
+                approvalRows: SystemRows.approvalListings(systemState).count)
+            return min(content, SettingsLayout.full)
         }
-        return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
+        return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil,
+                              phoneAgentRows: phone.alertRows.count)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
             + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .general ? usageGroupExtraHeight : 0)
+            + (route == .appearance && customGradientDraft != nil ? SettingsLayout.customGradientEditor : 0)
     }
 
     // MARK: Reading
@@ -337,6 +353,10 @@ final class SettingsModel {
     }
 
     var displayVolume: Double { volumeDraft ?? store.settings.volume }
+    var displayVolumePercent: Int {
+        let volume = displayVolume
+        return volume > 0 ? max(1, Int((volume * 100).rounded())) : 0
+    }
 
     var status: SettingsStatus {
         if let notice { return notice }
@@ -391,7 +411,7 @@ final class SettingsModel {
     }
 
     private func availableDefault(for slot: SoundSlot) -> SoundChoice? {
-        let choice = SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment)
+        let choice = SettingsRows.playableDefault(slot, settings: settings, tones: tones, clipsDir: store.clipsDir)
         guard SettingsRows.isMissing(choice, settings: settings, tones: tones, clipsDir: store.clipsDir) else {
             return choice
         }
@@ -492,7 +512,7 @@ final class SettingsModel {
             case .phonePairing, .phoneSubscription, .phoneAlerts: go(.phone)
             case .smartModel, .smartSent: go(.smart)
             case .phone:
-                if phone.confirmingDisconnect { phone.dismissDisconnect() } else { go(.root) }
+                if phone.confirmingDisconnect { closeDisconnectQuestion() } else { go(.root) }
             case .picker:
                 // Out of an open playlist to Playlists, out of Playlists to the songs, then the main page.
                 let step = backAction
@@ -704,6 +724,7 @@ final class SettingsModel {
     }
 
     func setTextFocused(_ on: Bool) {
+        if !on { customFieldFocus = nil }
         guard on != textFocused else { return }
         changeHolds { textFocused = on }
         // Leaving a Smart Titles field is what commits what was typed in it.
@@ -720,6 +741,8 @@ final class SettingsModel {
         dragging = false
         volumeDraft = nil
         lightDraft = nil
+        customGradientDraft = nil
+        customFieldFocus = nil
         confirmingHookOff = nil
         confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
@@ -751,7 +774,7 @@ final class SettingsModel {
     }
 
     func dragAppearanceLight(_ phase: DragPhase, _ fraction: CGFloat) {
-        guard isShown, route == .appearance, appearance.preferences.gradientStops != nil, fraction.isFinite else { return }
+        guard isShown, route == .appearance, appearancePreview.gradientStops != nil, fraction.isFinite else { return }
         if phase == .began { trackHold(phase) } else if lightDraft == nil { return }
         let range = AppearancePreferences.Light.range
         let step = AppearancePreferences.Light.step
@@ -760,13 +783,14 @@ final class SettingsModel {
         lightDraft = light
         guard phase == .ended else { return }
         lightDraft = nil
-        var updated = appearance.preferences
+        var updated = appearancePreview
         updated.light = light
-        applyAppearance(updated)
+        updateGradientFinishAndLight(updated)
         trackHold(phase)
     }
 
     func dragVolume(_ p: DragPhase, _ f: CGFloat) {
+        guard isShown, route == .main, p == .began || volumeDraft != nil else { return }
         trackHold(p)
         let v = (min(max(Double(f), 0), 1) * 100).rounded() / 100
         volumeDraft = v
@@ -877,6 +901,8 @@ final class SettingsModel {
         changeHolds { textFocused = false; dragging = false }
         volumeDraft = nil
         lightDraft = nil
+        customGradientDraft = nil
+        customFieldFocus = nil
     }
 
     private func resetPickerState() {
@@ -926,7 +952,7 @@ final class SettingsModel {
     private func audible(_ slot: SoundSlot) -> SoundChoice {
         let c = store.settings.choice(bucket: slot.bucket, moment: slot.moment)
         return SettingsRows.isMissing(c, settings: store.settings, tones: tones, clipsDir: store.clipsDir)
-            ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : c
+            ? SettingsRows.playableDefault(slot, settings: store.settings, tones: tones, clipsDir: store.clipsDir) : c
     }
 
     private func spawn(_ body: @escaping @MainActor () async -> Void) {
@@ -955,10 +981,11 @@ final class PageDirection {
 }
 
 extension SettingsModel {
-    /// The hook, login, hover and history state the menu draws, with the sound switch read live.
+    /// The hook, login, hover and history state the menu draws, with the saved sound controls read live.
     var systemState: SystemSettingsState {
         var state = system
         state.soundsOn = store.settings.enabled
+        state.soundsAtZero = store.settings.volume == 0
         return state
     }
 
@@ -978,23 +1005,25 @@ extension SettingsModel {
             guard route == .hooks, confirmingHookOff == agent else { return }
             confirmingHookOff = nil
             let row = SystemRows.hookRow(agent: agent, systemState)
-            guard row.switchOn, row.switchEnabled else { return }
+            guard !row.unavailable, row.switchOn, row.switchEnabled else { return }
             startHook(agent, .removing)
         case .cancelHookOff: confirmingHookOff = nil
         case .toggleApproval(let agent): toggleApproval(agent)
         case .confirmApprovalOn(let agent):
-            guard route == .hooks, confirmingApprovalOn == agent, approvalRow(agent).switchEnabled else { return }
+            let row = approvalRow(agent)
+            guard route == .hooks, !row.unavailable, confirmingApprovalOn == agent, row.switchEnabled else { return }
             confirmingApprovalOn = nil
             startApproval(agent, on: true)
         case .cancelApprovalOn: confirmingApprovalOn = nil
         case .repairApproval(let agent):
-            guard route == .hooks, approvalRow(agent).offersRepair else { return }
+            let row = approvalRow(agent)
+            guard route == .hooks, !row.unavailable, row.offersRepair else { return }
             confirmingApprovalOn = nil
             startApproval(agent, on: true)
         case .repairHook(let agent):
             // The same install runs for Repair and for Update; both are this action.
             let row = SystemRows.hookRow(agent: agent, systemState)
-            guard route == .hooks, row.offersRepair || row.offersUpdate else { return }
+            guard route == .hooks, !row.unavailable, row.offersRepair || row.offersUpdate else { return }
             confirmingHookOff = nil
             confirmingApprovalOn = nil
             startHook(agent, .installing)
@@ -1073,12 +1102,16 @@ extension SettingsModel {
                 if installation == .verified { sendPairingTest() }
             }
         case .cancelPairing: go(.phone)
-        case .moments(let agent): go(.phoneAlerts(agent))
+        case .moments(let agent):
+            guard phone.alertRows.contains(where: { $0.id == agent && $0.isAvailable }) else { return }
+            go(.phoneAlerts(agent))
         case .askDisconnect:
             phone.confirmingDisconnect = true
             clearKeyFocus()
-        case .cancelDisconnect: phone.dismissDisconnect()
+        case .cancelDisconnect: closeDisconnectQuestion()
         case .sendTest:
+            // A row revealed earlier may be the last one, and the result's reveal of it would not change.
+            reveal = nil
             let attempt = phone.beginTest()
             spawn { [phone] in await phone.sendTest(attempt) }
         case .reload, .retryPause, .confirmDisconnect:
@@ -1119,9 +1152,9 @@ extension SettingsModel {
 
     /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
     /// a switch that is asking closes the question. A switch that is dimmed is not a target.
-    private func toggleHook(_ agent: HookAgent) {
+    private func toggleHook(_ agent: AgentID) {
         let row = SystemRows.hookRow(agent: agent, systemState)
-        guard route == .hooks, row.switchEnabled else { return }
+        guard route == .hooks, !row.unavailable, row.switchEnabled else { return }
         confirmingApprovalOn = nil
         if row.switchOn {
             confirmingHookOff = confirmingHookOff == agent ? nil : agent
@@ -1130,14 +1163,14 @@ extension SettingsModel {
         }
     }
 
-    private func approvalRow(_ agent: HookAgent) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
+    private func approvalRow(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
 
     /// A click on an Allow and Deny switch. Off asks first, because on changes the user's config and
     /// lets a click run a command; on needs no question, since turning it off only removes that. A
     /// switch that is dimmed (hooks off, or a change running) is not a target.
-    private func toggleApproval(_ agent: HookAgent) {
+    private func toggleApproval(_ agent: AgentID) {
         let row = approvalRow(agent)
-        guard route == .hooks, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
+        guard route == .hooks, !row.unavailable, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
         confirmingHookOff = nil
         if row.switchOn {
             confirmingApprovalOn = nil
@@ -1151,7 +1184,7 @@ extension SettingsModel {
     /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
     /// while a hooks command runs is only saved: the row shows no change of its own, because the
     /// entry is brought in line when that command ends.
-    private func startApproval(_ agent: HookAgent, on: Bool) {
+    private func startApproval(_ agent: AgentID, on: Bool) {
         guard !system.localApproval.busy(agent) else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
         if on || system.command(for: agent) == nil { system.localApproval.running.insert(agent) }
@@ -1160,45 +1193,123 @@ extension SettingsModel {
         effect(.setLocalApproval(agent, on))
     }
 
-    private func startHook(_ agent: HookAgent, _ command: HookCommand) {
+    private func startHook(_ agent: AgentID, _ command: HookCommand) {
         guard system.running[agent] == nil, !system.localApproval.busy(agent) else { return }
         system.running[agent] = command
         effect(.runHook(agent, command))
     }
 
     private var appearanceKeyRows: [AppearanceAction] {
-        let palettes = appearancePalettes.map(AppearanceAction.palette)
-        let gradientControls: [AppearanceAction] = appearance.preferences.gradientStops == nil
+        let palettes = AppearancePreferences.Palette.allCases.map(AppearanceAction.palette)
+        let editor: [AppearanceAction]
+        if let draft = customGradientDraft {
+            editor = CustomGradientStop.allCases.map(AppearanceAction.customColor) + [.resetCustomColors, .cancelCustom]
+                + (draft.canApply ? [.applyCustom] : [])
+        } else {
+            editor = []
+        }
+        let gradientControls: [AppearanceAction] = appearancePreview.gradientStops == nil
             ? [] : AppearancePreferences.Finish.allCases.map(AppearanceAction.finish) + [.dim, .brighten]
-        return palettes + gradientControls + [.reset]
+        let details = AppearancePreferences.Detail.allCases.map(AppearanceAction.detail)
+        return palettes + editor + gradientControls + details + [.reset]
     }
 
     private func performAppearance(_ action: AppearanceAction) {
         guard isShown, route == .appearance, !dragging, appearanceKeyRows.contains(action) else { return }
         var updated = appearance.preferences
         switch action {
-        case .palette(let palette): updated.palette = palette
-        case .finish(let finish): updated.finish = finish
+        case .palette(.custom):
+            if customGradientDraft == nil {
+                customGradientDraft = CustomGradientDraft(updated)
+                notice = nil
+            }
+            reveal = .appearance(.customColor(.base))
+            return
+        case .palette(let palette):
+            discardCustomGradient()
+            updated.palette = palette
+        case .customColor(let stop):
+            highlight(.appearance(action))
+            customFieldFocus = stop
+            return
+        case .resetCustomColors:
+            customGradientDraft?.resetColors()
+            notice = nil
+            return
+        case .cancelCustom:
+            discardCustomGradient()
+            notice = nil
+            return
+        case .applyCustom:
+            if applyAppearance(appearancePreview) { discardCustomGradient() }
+            return
+        case .finish(let finish):
+            updated = appearancePreview
+            updated.finish = finish
+            updateGradientFinishAndLight(updated)
+            return
         case .dim, .brighten:
+            updated = appearancePreview
             let step = AppearancePreferences.Light.step
             let value = updated.light.rawValue + (action == .dim ? -step : step)
             guard let light = AppearancePreferences.Light(rawValue: value) else { return }
             updated.light = light
+            updateGradientFinishAndLight(updated)
+            return
+        case .detail(let detail): updated.detail = detail
         case .reset:
-            updated.palette = .classic
-            updated.finish = AppearancePreferences.classic.finish
-            updated.light = AppearancePreferences.classic.light
+            discardCustomGradient()
+            updated = .classic
         }
         applyAppearance(updated)
         if let keyFocus, !keyRows.contains(keyFocus) { clearKeyFocus() }
     }
 
-    private func applyAppearance(_ preferences: AppearancePreferences) {
+    func editCustomGradientColor(_ stop: CustomGradientStop, _ input: String) {
+        customGradientDraft?.edit(stop, input)
+        if keyFocus == .appearance(.applyCustom), customGradientDraft?.canApply == false {
+            highlight(.appearance(.customColor(stop)))
+        }
+    }
+
+    func focusCustomGradientColor(_ stop: CustomGradientStop, focused: Bool) {
+        guard customGradientDraft != nil else { return }
+        if focused {
+            customFieldFocus = stop
+            keyFocus = .appearance(.customColor(stop))
+            setTextFocused(true)
+        } else if customFieldFocus == stop {
+            setTextFocused(false)
+        }
+    }
+
+    private func discardCustomGradient() {
+        guard customGradientDraft != nil else { return }
+        customGradientDraft = nil
+        setTextFocused(false)
+        if let keyFocus, !keyRows.contains(keyFocus) {
+            highlight(.appearance(.palette(.custom)))
+        }
+    }
+
+    private func updateGradientFinishAndLight(_ preferences: AppearancePreferences) {
+        if customGradientDraft != nil {
+            customGradientDraft?.finish = preferences.finish
+            customGradientDraft?.light = preferences.light
+        } else {
+            applyAppearance(preferences)
+        }
+    }
+
+    @discardableResult
+    private func applyAppearance(_ preferences: AppearancePreferences) -> Bool {
         do {
             try appearance.apply(preferences)
             notice = nil
+            return true
         } catch {
             notice = SettingsStatus(text: "Couldn’t save your appearance. Try again.", isError: true)
+            return false
         }
     }
 
@@ -1218,12 +1329,12 @@ extension SettingsModel {
         case .root: RootRowKind.allCases.map { .openPage($0) }
         case .appearance: appearanceKeyRows.map(SettingsAction.appearance)
         case .main:
-            [.toggleEnabled] + SoundAgent.buckets.flatMap { bucket in
-                SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
-            }
+            [.toggleEnabled] + slotKeyRows
         case .hooks:
-            HookAgent.allCases.filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
-                + LocalApprovalSetting.agents.filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
+            SystemRows.hookListings(systemState).filter(\.isAvailable).map(\.id)
+                .filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
+                + SystemRows.approvalListings(systemState).filter(\.isAvailable).map(\.id)
+                .filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
@@ -1238,6 +1349,13 @@ extension SettingsModel {
             phone.keyActions(for: route).map(SettingsAction.phone)
         case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
+        }
+    }
+
+    /// The Sounds page's scrolling rows, below its two fixed master rows.
+    var slotKeyRows: [SettingsAction] {
+        SoundAgent.buckets(system.roster).flatMap { bucket in
+            SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
         }
     }
 
@@ -1332,9 +1450,50 @@ extension SettingsModel {
     func highlight(_ row: SettingsAction) {
         keyFocus = row
         reveal = row
+        // A test still sending is seen by name: its result must not scroll the row this key move chose, but
+        // a later test's must, even when this one was dropped and never came back.
+        finishedAtKeyMove = phone.lastFinishedAttempt
+        sendingAtKeyMove = phone.sendingAttempt
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
         if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
+    }
+
+    /// What the Hooks list scrolls into view: the open question's confirm button, so a question that opens
+    /// below the fold shows, and otherwise the row a key moved to.
+    var hooksReveal: SettingsAction? {
+        if let agent = confirmingHookOff { return .confirmHookOff(agent) }
+        if let agent = confirmingApprovalOn { return .confirmApprovalOn(agent) }
+        return reveal
+    }
+
+    /// What the Phone list scrolls into view: the open disconnect question's confirm button, so a question
+    /// that opens below the fold shows; the last row once a test alert's result has arrived since the last key
+    /// move, because its status line sits under that row and a failure's reason can be below the fold; and
+    /// otherwise the row a key moved to.
+    var phoneReveal: SettingsAction? {
+        if phone.confirmingDisconnect { return .phone(.confirmDisconnect) }
+        return phoneResultReveal ?? reveal
+    }
+
+    private var phoneResultReveal: SettingsAction? {
+        guard let result = phone.testResult, result != .sending, let finished = phone.lastFinishedAttempt,
+              finished != finishedAtKeyMove, finished != sendingAtKeyMove else { return nil }
+        return keyRows.last
+    }
+
+    /// Called when a test alert's result arrives, which can be with no click or key. When that scrolls the
+    /// Phone list, a click aimed at a row of it a moment ago may be over another row now.
+    private func phoneTestFinished() {
+        if !phone.confirmingDisconnect, phoneResultReveal != nil { onPhoneListMoved() }
+    }
+
+    /// Closing the question hands the list back to the result's reveal when a result came in under it, and
+    /// that scroll is as unasked as an automatic one.
+    private func closeDisconnectQuestion() {
+        let scrollsToResult = phoneResultReveal != nil
+        phone.dismissDisconnect()
+        if scrollsToResult { onPhoneListMoved() }
     }
 
     /// The pointer moved: the keyboard highlight is gone.
@@ -1718,11 +1877,13 @@ enum SettingsRows {
         root.key == "ring" ? "\(root.title) · first 3 s" : root.title
     }
 
-    static func context(_ slot: SoundSlot) -> String {
-        "\(SoundAgent.label(slot.bucket)) · \(slot.moment.label)"
+    static func context(_ slot: SoundSlot, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        "\(SoundAgent.label(slot.bucket, in: roster)) · \(slot.moment.label)"
     }
 
-    static func useLabel(_ slot: SoundSlot) -> String { "Use for \(context(slot))" }
+    static func useLabel(_ slot: SoundSlot, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        "Use for \(context(slot, roster: roster))"
+    }
 
     /// The right-hand side of the header band.
     static func headerContext(_ route: SettingsRoute?) -> String {
@@ -1736,11 +1897,18 @@ enum SettingsRows {
     static func row(_ slot: SoundSlot, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> SlotRow {
         let choice = settings.choice(bucket: slot.bucket, moment: slot.moment)
         let gone = isMissing(choice, settings: settings, tones: tones, clipsDir: clipsDir)
-        let shown = gone ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : choice
+        let shown = gone ? playableDefault(slot, settings: settings, tones: tones, clipsDir: clipsDir) : choice
         return SlotRow(slot: slot, moment: slot.moment.label,
                        sound: soundName(shown, settings: settings, tones: tones),
                        detail: gone ? missingDetail : detail(choice, settings: settings),
                        missing: gone)
+    }
+
+    /// The slot's default, or the shared default when the default is an inherited clip that is gone.
+    static func playableDefault(_ slot: SoundSlot, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> SoundChoice {
+        let inherited = settings.defaultChoice(bucket: slot.bucket, moment: slot.moment)
+        return isMissing(inherited, settings: settings, tones: tones, clipsDir: clipsDir)
+            ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : inherited
     }
 
     static func isMissing(_ c: SoundChoice, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> Bool {
@@ -1800,8 +1968,8 @@ enum SettingsRows {
         return q.isEmpty || text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
     }
 
-    static func clipAssignment(_ slot: SoundSlot) -> String {
-        let agent = SoundAgent.buckets.contains(slot.bucket) ? SoundAgent.label(slot.bucket) : slot.bucket
+    static func clipAssignment(_ slot: SoundSlot, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        let agent = SoundAgent.buckets(roster).contains(slot.bucket) ? SoundAgent.label(slot.bucket, in: roster) : slot.bucket
         return "\(agent) · \(slot.moment.label)"
     }
 
@@ -1925,10 +2093,11 @@ enum SettingsMetrics {
     /// A fade shorter than this clicks (it does not meet the 20 ms criterion).
     static let minFade: Double = 0.08
 
-    /// The main page without its foot: a gap, the two master rows, and three headed sections of
-    /// three rows. The status line takes no room until it has something to say.
-    static var mainHeight: CGFloat {
-        let sections = CGFloat(SoundAgent.buckets.count)
+    /// The main page without its foot: a gap, the two master rows, and one headed section of three
+    /// rows for each bucket. The status line takes no room until it has something to say. The
+    /// page is `SettingsLayout.full` tall whatever this comes to: the sections scroll.
+    static func mainHeight(sections count: Int) -> CGFloat {
+        let sections = CGFloat(count)
         let perSection = sectionGap + sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
         return pageInset + 2 * playRowHeight + sections * perSection
     }
@@ -1984,10 +2153,11 @@ extension SettingsModel {
                      phone: PhoneSettingsModel = PhoneSettingsModel(),
                      agents: AgentsSettingsModel = AgentsSettingsModel(),
                      agentsScroll: AgentsSnapshotScroll = AgentsSnapshotScroll(),
+                     listAtEnd: Bool = false,
                      smart: SmartSettingsModel = SmartSettingsModel(),
                      appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
-                     liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
+                     liveHookAgents: @escaping () -> Set<AgentID> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
@@ -2005,6 +2175,7 @@ extension SettingsModel {
             liveHookAgents: liveHookAgents, effect: { _ in })
         model.isShown = true
         model.agentsScroll = agentsScroll
+        model.listAtEnd = listAtEnd
         model.route = route
         model.tab = tab
         let slot = model.currentSlot
@@ -2128,6 +2299,16 @@ extension SettingsModel {
         switch state {
         case .main, .mainHover:
             return demo(route: .main)
+        case .mainZero:
+            let m = demo(route: .main)
+            m.store.update { $0.volume = 0 }
+            return m
+        case .mainEnd:
+            return demo(route: .main, listAtEnd: true)
+        case .pickerAntigravity:
+            let m = demo(route: .picker(SoundSlot(bucket: "agy", moment: .attention)), tab: .builtin)
+            m.highlight(.choose(.builtin("system/Bottle")))
+            return m
         case .mainOff:
             let m = demo(route: .main)
             m.store.update {
@@ -2252,8 +2433,9 @@ extension SettingsModel {
 
 /// The settings snapshots, one per state. The raw value is the file name after `settings-`.
 enum SettingsDemoState: String, CaseIterable {
-    case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long"
-    case builtin, builtinNoMatch = "builtin-nomatch"
+    case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long", mainEnd = "main-end"
+    case mainZero = "main-zero"
+    case builtin, pickerAntigravity = "picker-antigravity", builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"
     case filesDeleteConfirm = "files-delete-confirm", filesDeleteFailure = "files-delete-failure"
     case library, libraryPlaylists = "library-playlists", libraryOpen = "library-open"
@@ -2288,7 +2470,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
     case hooksApprovalAsking = "hooks-approval-asking", hooksApprovalOn = "hooks-approval-on",
          hooksApprovalClaude = "hooks-approval-claude", hooksApprovalRunning = "hooks-approval-running",
-         hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted"
+         hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted",
+         hooksOverflow = "hooks-overflow", hooksAntigravityApproval = "hooks-antigravity-approval"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
@@ -2307,7 +2490,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
-             .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted: .hooks
+             .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted, .hooksOverflow,
+             .hooksAntigravityApproval: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -2325,6 +2509,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksUpdate: .outdated
         case .hooksAntigravity: .allInstalled
         case .hooksApprovalOn: .approval(on: [.claude, .codex])
+        case .hooksOverflow: .approval(on: [.codex])
+        case .hooksAntigravityApproval: .approval(base: .allInstalled, on: [.claude, .codex])
         case .hooksApprovalClaude: .approval(on: [.claude])
         case .hooksApprovalAsking: .healthy
         case .hooksApprovalRunning: .approval(on: [.claude], running: [.claude])
@@ -2370,10 +2556,10 @@ enum SettingsMenuDemoState: String, CaseIterable {
     }
 
     /// The Hooks question open in the shot.
-    var confirming: HookAgent? { self == .hooksConfirm ? .claude : nil }
+    var confirming: AgentID? { self == .hooksConfirm || self == .hooksOverflow ? .claude : nil }
 
     /// The Allow and Deny question open in the shot.
-    var confirmingApproval: HookAgent? { self == .hooksApprovalAsking ? .claude : nil }
+    var confirmingApproval: AgentID? { self == .hooksApprovalAsking ? .claude : nil }
 
     /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {

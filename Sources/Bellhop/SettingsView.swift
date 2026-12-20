@@ -1,3 +1,4 @@
+import BellhopSupport
 import SwiftUI
 
 // The settings view that replaces the session list: a per-agent by per-moment grid of sounds, the
@@ -53,12 +54,18 @@ extension IslandUI {
 extension SlotRow {
     /// "Codex, Finished, Blue in Green (0:42), Miles Davis · Apple Music preview": the dot and the
     /// column the eye reads become words.
-    var accessibilityLabel: String {
-        ([SoundAgent.label(slot.bucket), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
+    var accessibilityLabel: String { label(in: AgentDescriptor.all) }
+
+    /// The same words with the section named as the page that draws it names it: `roster` is the agents it lists.
+    func label(in roster: [AgentDescriptor]) -> String {
+        ([SoundAgent.label(slot.bucket, in: roster), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
     }
 }
 
 extension SettingsModel {
+    /// The clip editor's Use button, which names the draft's slot as this page's roster does.
+    func useLabel(for draft: ClipDraft) -> String { SettingsRows.useLabel(draft.slot, roster: system.roster) }
+
     /// The slot has no choice of its own and plays its default.
     func usesDefault(_ slot: SoundSlot) -> Bool {
         settings.choices[slot.bucket]?[slot.moment.rawValue] == nil
@@ -94,7 +101,7 @@ extension SettingsModel {
         case .phone: return "Phone"
         case .phonePairing: return "Set up phone"
         case .phoneSubscription: return "Subscription"
-        case .phoneAlerts(let agent): return agent.label
+        case .phoneAlerts(let agent): return phone.label(agent)
         case .hooks: return "Connections"
         case .smart: return SmartCopy.pageTitle
         case .smartModel: return SmartCopy.modelPageTitle
@@ -133,8 +140,8 @@ extension SettingsModel {
 
 extension SettingsRows {
     /// "Codex · Finished"; with `short`, "Other" stands for "Other agents" so it fits beside the camera.
-    static func crumb(_ slot: SoundSlot, short: Bool = false) -> String {
-        let agent = short && SoundAgent.bucket(slot.bucket) == "other" ? "Other" : SoundAgent.label(slot.bucket)
+    static func crumb(_ slot: SoundSlot, short: Bool = false, roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
+        let agent = short && slot.bucket == SoundAgent.other ? "Other" : SoundAgent.label(slot.bucket, in: roster)
         return "\(agent) · \(slot.moment.label)"
     }
 }
@@ -297,7 +304,7 @@ struct SettingsHeader: View {
                 .padding(.leading, 10)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
-            if let slot = model.currentSlot { Crumb(slot: slot) }
+            if let slot = model.currentSlot { Crumb(slot: slot, roster: model.system.roster) }
         }
         // The disc's 28 pt target starts 2 pt before the disc, which sits on the margin.
         .padding(.leading, SettingsGrid.marginEdge - 2)
@@ -313,15 +320,16 @@ struct SettingsHeader: View {
 /// at most; the longest bucket then says "Other".
 private struct Crumb: View {
     let slot: SoundSlot
+    let roster: [AgentDescriptor]
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            line(SettingsRows.crumb(slot))
-            line(SettingsRows.crumb(slot, short: true))
+            line(SettingsRows.crumb(slot, roster: roster))
+            line(SettingsRows.crumb(slot, short: true, roster: roster))
         }
         .frame(maxWidth: 160, alignment: .trailing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(SettingsRows.crumb(slot).replacingOccurrences(of: " · ", with: ", "))
+        .accessibilityLabel(SettingsRows.crumb(slot, roster: roster).replacingOccurrences(of: " · ", with: ", "))
     }
 
     private func line(_ text: String) -> some View {
@@ -641,32 +649,44 @@ struct QuietButton: View {
 
 // MARK: - Main page
 
-/// Play sounds and the volume in one group, then the agent by moment grid, a group per agent.
-/// With `height` nil the page is as tall as its content, which is what `SettingsMetrics.mainHeight`
-/// plus the foot describes.
+/// Play sounds and the volume in one group that stays put, then the agent by moment grid, a group per
+/// bucket, in a list that scrolls when the groups are taller than what is left of the page. The status
+/// line sits under the list, so a notice is never scrolled out of sight.
 struct SettingsMainPage: View {
     let model: SettingsModel
     let ui: IslandUI
-    var height: CGFloat? = SettingsLayout.full
+
+    /// The header over a bucket's rows: the listed agent's own name, else "Other agents".
+    static func sectionTitle(_ bucket: String, roster: [AgentDescriptor]) -> String {
+        SoundAgent.label(bucket, in: roster)
+    }
 
     var body: some View {
+        let buckets = SoundAgent.buckets(model.system.roster)
         VStack(spacing: 0) {
-            PlaySoundsRow(model: model, ui: ui)
-            VolumeRow(model: model)
-            ForEach(SoundAgent.buckets, id: \.self) { bucket in
-                SettingsGroupHeader(title: SoundAgent.label(bucket))
-                ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
-                    SlotRowView(model: model, ui: ui, row: model.row(for: SoundSlot(bucket: bucket, moment: moment)),
-                                place: RowPlace(index, of: SoundMoment.allCases.count))
-                }
+            VStack(spacing: 0) {
+                PlaySoundsRow(model: model, ui: ui)
+                VolumeRow(model: model)
             }
-            if height != nil { Spacer(minLength: 0) }
+            .padding(.top, SettingsMetrics.pageInset)
+            .padding(.horizontal, SettingsGrid.inset)
+            SettingsScrollList(keyRows: { model.slotKeyRows }, reveal: model.reveal, snapshotAtEnd: model.listAtEnd) {
+                VStack(spacing: 0) {
+                    ForEach(buckets, id: \.self) { bucket in
+                        SettingsGroupHeader(title: Self.sectionTitle(bucket, roster: model.system.roster))
+                        ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
+                            SlotRowView(model: model, ui: ui,
+                                        row: model.row(for: SoundSlot(bucket: bucket, moment: moment)),
+                                        place: RowPlace(index, of: SoundMoment.allCases.count))
+                        }
+                    }
+                }
+                .padding(.horizontal, SettingsGrid.inset)
+            }
             SettingsStatusLine(model: model)
+                .padding(.bottom, model.status.text.isEmpty ? 0 : SettingsMetrics.pageFoot)
         }
-        .padding(.top, SettingsMetrics.pageInset)
-        .padding(.bottom, SettingsMetrics.pageFoot)
-        .padding(.horizontal, SettingsGrid.inset)
-        .frame(height: height, alignment: .top)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -690,26 +710,29 @@ private struct PlaySoundsRow: View {
     }
 }
 
-/// The volume between two speaker glyphs. Off: the row at 40 % and the first glyph slashed.
+/// The speaker and readout follow the live strip, and the row dims when Play sounds is off.
 private struct VolumeRow: View {
     let model: SettingsModel
 
     var body: some View {
         let on = model.settings.enabled
+        let percent = model.displayVolumePercent
         SettingsRow(height: SettingsMetrics.playRowHeight, place: .last) {
             HStack(spacing: SettingsGrid.gap) {
-                Image(systemName: on ? "speaker.fill" : "speaker.slash.fill")
+                Image(systemName: on && percent > 0 ? "speaker.fill" : "speaker.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text3)
                     .frame(width: SettingsGrid.mark)
+                    .accessibilityHidden(true)
                 SettingsDragStrip(fraction: model.displayVolume, onDrag: model.dragVolume)
                     .frame(height: 24)
                     .accessibilityLabel("Volume")
-                    .accessibilityValue("\(Int((model.displayVolume * 100).rounded())) percent")
-                Image(systemName: "speaker.wave.3.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.text3)
-                    .frame(width: 20)
+                    .accessibilityValue("\(percent) percent")
+                Text("\(percent)%")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(percent == 0 ? Theme.text1 : Theme.text2)
+                    .frame(width: 34, alignment: .trailing)
+                    .accessibilityHidden(true)
             }
             .opacity(on ? 1 : 0.4)
         }
@@ -746,7 +769,7 @@ private struct SlotRowView: View {
             SettingsChevron()
         }
         .contentShape(Rectangle())
-        .accessibilityLabel(row.accessibilityLabel)
+        .accessibilityLabel(row.label(in: model.system.roster))
         .settingsTarget(.editSlot(row.slot))
         .overlay(alignment: .leading) {
             if !silent {
@@ -818,7 +841,7 @@ struct SettingsPickerPage: View {
                     HStack {
                         Text("Space  Preview")
                         Spacer()
-                        Text("Return  Use for \(SettingsRows.context(slot))")
+                        Text("Return  Use for \(SettingsRows.context(slot, roster: model.system.roster))")
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text3)
@@ -845,7 +868,9 @@ private struct ClipDeletionView: View {
     let model: SettingsModel
     let deletion: SavedClipDeletion
 
-    private var assignments: [String] { deletion.assignments.map(SettingsRows.clipAssignment) }
+    private var assignments: [String] {
+        deletion.assignments.map { SettingsRows.clipAssignment($0, roster: model.system.roster) }
+    }
 
     var body: some View {
         let cancel = SettingsAction.cancelClipDeletion
@@ -906,7 +931,7 @@ private struct ClipDeletionView: View {
             } else {
                 Text("These alerts will return to their defaults.").foregroundStyle(Theme.text2)
                 ForEach(deletion.assignments, id: \.self) { slot in
-                    Text(SettingsRows.clipAssignment(slot))
+                    Text(SettingsRows.clipAssignment(slot, roster: model.system.roster))
                         .foregroundStyle(Theme.text1)
                 }
             }
@@ -1390,19 +1415,23 @@ struct SettingsIslandFrame<Content: View>: View {
     let ui: IslandUI
     var route: SettingsRoute? = .main
     var pageHeight: CGFloat? = nil
+    var appearancePreview: AppearancePreferences? = nil
     @ViewBuilder let content: Content
 
     var body: some View {
         let size = SettingsView.bodySize(notch: ui.notch, pageHeight: pageHeight ?? SettingsLayout.height(for: route))
         content
             .modifier(IslandSurface(size: size, mode: .expanded, housing: ui.cameraHousing,
-                                    preferences: ui.appearance.preferences))
+                                    preferences: appearancePreview ?? ui.appearance.preferences))
             .coordinateSpace(name: IslandSpace.name)
     }
 }
 
 extension SettingsIslandFrame where Content == SettingsIslandPage {
     init(model: SettingsModel, ui: IslandUI) {
-        self.init(ui: ui, route: model.route, pageHeight: model.pageHeight) { SettingsIslandPage(model: model, ui: ui) }
+        self.init(ui: ui, route: model.route, pageHeight: model.pageHeight,
+                  appearancePreview: model.route == .appearance ? model.appearancePreview : nil) {
+            SettingsIslandPage(model: model, ui: ui)
+        }
     }
 }

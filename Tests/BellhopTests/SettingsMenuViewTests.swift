@@ -1,8 +1,10 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // The settings menu: its model (pages, Hooks, General, About, the keyboard), the controller that
 // runs what it asks for, and the pages as drawn. Everything is faked: no hook binary runs, no login
@@ -56,7 +58,8 @@ private final class FakeLibrary: SongLibrary {
 
 /// A model on fakes, with the effects it asks for recorded.
 private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2,
-                       agents: AgentsSettingsModel = AgentsSettingsModel()) -> SettingsModel {
+                       agents: AgentsSettingsModel = AgentsSettingsModel(),
+                       roster: [AgentDescriptor] = AgentDescriptor.all) -> SettingsModel {
     let dir = soundTempDir("settings-menu")
     let names = (0..<tones).map { String(format: "Tone%02d.aiff", $0) }
     let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(names))])
@@ -65,15 +68,16 @@ private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2,
         store: store, tones: library, player: SilentPlayer(),
         search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
         libraries: [FakeLibrary(playlists: playlists)], previewsDir: dir.appendingPathComponent("previews"),
-        agents: agents, effect: { log.list.append($0) })
+        agents: agents, roster: roster, effect: { log.list.append($0) })
 }
 
 /// The model with settings open and the controller's reads answered.
 private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, tones: Int = 3,
-                    playlists: Int = 2, agents: AgentsSettingsModel = AgentsSettingsModel()) -> SettingsModel {
-    let model = menuModel(log, tones: tones, playlists: playlists, agents: agents)
+                    playlists: Int = 2, agents: AgentsSettingsModel = AgentsSettingsModel(),
+                    roster: [AgentDescriptor] = AgentDescriptor.all) -> SettingsModel {
+    let model = menuModel(log, tones: tones, playlists: playlists, agents: agents, roster: roster)
     model.perform(.open)
-    model.updateSystem { $0 = state }
+    model.updateSystem { var next = state; next.roster = $0.roster; $0 = next }
     return model
 }
 
@@ -165,8 +169,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         for route in [SettingsRoute.phone, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
         }
-        #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2]),
+        #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 3, approvalRows: 3),
                 "Hooks holds the Allow and Deny group under its rows")
+        #expect(SettingsLayout.height(for: .hooks) == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
         #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General holds the Usage group too")
     }
 
@@ -204,6 +209,33 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         return (model, log)
     }
 
+    @Test func aModelGivenTheRegistryRosterDrawsWhatTheDefaultModelDraws() {
+        let states: [SystemSettingsState] = [.healthy, .allInstalled, .codexUntrusted, .nothingInstalled, .checking,
+                                             .approval(on: [.claude, .codex])]
+        for state in states {
+            let given = opened(EffectLog(), state, roster: AgentDescriptor.all)
+            let standard = opened(EffectLog(), state)
+            for model in [given, standard] { model.perform(.openPage(.hooks)) }
+            let (a, b) = (given.systemState, standard.systemState)
+            #expect(a.roster == AgentDescriptor.all && b.roster == AgentDescriptor.all)
+            #expect(SystemRows.hooksSummary(a) == SystemRows.hooksSummary(b))
+            #expect(SystemRows.rootRows(a) == SystemRows.rootRows(b))
+            #expect(SystemRows.approvalFooters(a) == SystemRows.approvalFooters(b))
+            #expect(SystemRows.hookListings(a).map(\.id) == [.claude, .codex, .agy])
+            #expect(SystemRows.hookListings(a).allSatisfy { $0.isAvailable })
+            #expect(SystemRows.approvalListings(a).map(\.id) == [.claude, .codex, .agy])
+            #expect(SystemRows.approvalListings(a).filter(\.isAvailable).map(\.id) == [.claude, .codex])
+            for agent in SystemRows.hookListings(a).map(\.id) {
+                #expect(SystemRows.hookRow(agent: agent, a) == SystemRows.hookRow(agent: agent, b))
+                #expect(SystemRows.connectionRow(agent: agent, a, received: true) == SystemRows.connectionRow(agent: agent, b, received: true))
+                #expect(SystemRows.approvalRow(agent: agent, a) == SystemRows.approvalRow(agent: agent, b))
+                #expect(SystemRows.turnOffPrompt(agent: agent, in: a.roster) == SystemRows.turnOffPrompt(agent: agent))
+            }
+            #expect(given.keyRows == standard.keyRows)
+            #expect(given.pageHeight == standard.pageHeight)
+        }
+    }
+
     @Test func aSwitchThatIsOffRunsTheInstallAndReadsInstallingUntilItReturns() {
         let (model, log) = hooksPage(.nothingInstalled)
         model.perform(.toggleHook(.claude))
@@ -212,7 +244,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.confirmingHookOff == nil, "switching on never asks")
         model.perform(.toggleHook(.claude))
         #expect(log.hookRuns.count == 1, "a dimmed switch is not a target")
-        model.updateSystem { $0.running[.claude] = nil; $0.claude = .installed(count: 13, total: 13) }
+        model.updateSystem { $0.running[.claude] = nil; $0.hooks[.claude] = .counted(13, of: 13) }
         #expect(SystemRows.hookRow(agent: .claude, model.systemState).status == "13 of 13 events")
     }
 
@@ -247,7 +279,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func turnOffIgnoresAQuestionForAHookThatIsAlreadyOff() {
         let (model, log) = hooksPage()
         model.perform(.toggleHook(.codex))
-        model.updateSystem { $0.codex = .notInstalled }
+        model.updateSystem { $0.hooks[.codex] = .notInstalled }
         model.perform(.confirmHookOff(.codex))
         #expect(model.confirmingHookOff == nil && log.hookRuns.isEmpty)
     }
@@ -315,7 +347,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func aFailedClaudeUpdateShowsTheFailedRowUntilTheNextStatus() {
         let (model, _) = hooksPage()
-        model.updateSystem { $0.claude = $0.claude.afterUpdateFailure() }
+        model.updateSystem { $0.hooks[.claude] = $0.hook(.claude).afterUpdateFailure(output: "") }
         let row = SystemRows.hookRow(agent: .claude, model.systemState)
         #expect(row.status == "Couldn’t update settings.json" && row.offersRepair && row.switchOn)
         #expect(SystemRows.rootRows(model.systemState).first { $0.kind == .hooks }?.value == "Claude Code failed")
@@ -332,7 +364,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let untrusted = SystemRows.connectionRow(agent: .codex, .codexUntrusted, received: true)
         #expect(untrusted.status == "Not trusted" && untrusted.detail == nil && untrusted.offersRepair)
         var reloading = SystemSettingsState.healthy
-        reloading.codex = .needsReload
+        reloading.hooks[.codex] = .needsReload
         let restart = SystemRows.connectionRow(agent: .codex, reloading, received: true)
         #expect(restart.status == "Restart Codex to load hooks" && !restart.offersRepair)
     }
@@ -373,7 +405,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func aSwitchThatIsOffAsksFirstAndSavesNothingUntilTurnOn(agent: HookAgent) {
+    func aSwitchThatIsOffAsksFirstAndSavesNothingUntilTurnOn(agent: AgentID) {
         let (model, log) = hooksPage()
         model.perform(.toggleApproval(agent))
         #expect(model.confirmingApprovalOn == agent)
@@ -475,7 +507,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.toggleApproval(.codex))
         #expect(model.confirmingApprovalOn == nil && log.approvalChanges.isEmpty)
         #expect(!model.keyRows.contains(.toggleApproval(.claude)) && !model.keyRows.contains(.toggleApproval(.codex)))
-        model.updateSystem { $0.claude = .installed(count: 13, total: 13) }
+        model.updateSystem { $0.hooks[.claude] = .counted(13, of: 13) }
         #expect(model.keyRows.contains(.toggleApproval(.claude)) && !model.keyRows.contains(.toggleApproval(.codex)),
                 "only the agent whose hooks are on")
     }
@@ -572,19 +604,146 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.pageHeight == off + SettingsLayout.hookQuestion)
         model.perform(.cancelHookOff)
         model.updateSystem { $0.localApproval.on = [.claude, .codex] }
-        #expect(model.pageHeight == SettingsLayout.hooks(question: 0, footerLines: [2, 1, 2]))
+        #expect(model.pageHeight == SettingsLayout.hooks(question: 0, footerLines: [2, 1, 2], hookRows: 3, approvalRows: 3))
         #expect(model.pageHeight > off && model.pageHeight <= SettingsLayout.full)
     }
 
-    @Test func everyApprovalActionIsAClickTargetNotAListRowAndOnlyTheSwitchIsAKeyRow() {
+    @Test func everyApprovalActionIsAListedClickTargetAndOnlyTheSwitchIsAKeyRow() {
         for action in [SettingsAction.toggleApproval(.claude), .confirmApprovalOn(.claude), .cancelApprovalOn,
                        .repairApproval(.codex)] {
-            #expect(!action.inList, "\(action)")
+            #expect(action.inList, "scrolled out of view it cannot be clicked: \(action)")
         }
         #expect(SettingsAction.toggleApproval(.claude).isRow)
         for action in [SettingsAction.confirmApprovalOn(.claude), .cancelApprovalOn, .repairApproval(.codex)] {
             #expect(!action.isRow, "\(action)")
         }
+    }
+}
+
+// MARK: - The Hooks list: every agent, scrolling, and what a dimmed row refuses
+
+@Suite struct SettingsHooksListTests {
+    private static let future = AgentID(rawValue: "future")
+
+    /// A later agent that declares hooks and Allow and Deny, with no hook driver in this build.
+    private static var futureDescriptor: AgentDescriptor {
+        AgentDescriptor(id: future, name: "Future Agent", shortName: "Future", processModel: .ownProcess,
+                        approvalTiming: nil, support: AgentDescriptor.claude.support)
+    }
+
+    private func hooksPage(_ state: SystemSettingsState = .healthy,
+                           roster: [AgentDescriptor] = AgentDescriptor.all) -> (SettingsModel, EffectLog) {
+        let log = EffectLog()
+        let model = opened(log, state, roster: roster)
+        model.perform(.openPage(.hooks))
+        return (model, log)
+    }
+
+    @Test func theKeyRowsAreTheLiveSwitchesAndLeaveOutTheDimmedOne() {
+        let (model, _) = hooksPage()
+        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
+                                  .toggleApproval(.claude), .toggleApproval(.codex)])
+        #expect(!model.keyRows.contains(.toggleApproval(.agy)))
+    }
+
+    @Test(arguments: [SettingsAction.toggleApproval(.agy), .confirmApprovalOn(.agy), .repairApproval(.agy)])
+    func aDimmedApprovalRowDoesNothingEvenWithItsHooksInstalled(action: SettingsAction) {
+        var state = SystemSettingsState.allInstalled
+        state.localApproval.on = [.agy]
+        state.localApproval.untrusted = [.agy]
+        let (model, log) = hooksPage(state)
+        let before = log.list
+        model.perform(action)
+        #expect(log.list == before, "no effect: \(log.list)")
+        #expect(model.confirmingApprovalOn == nil && model.confirmingHookOff == nil, "no question")
+        #expect(model.systemState.localApproval.on == [.agy], "nothing saved or cleared")
+        #expect(model.systemState.localApproval.running.isEmpty)
+    }
+
+    @Test func anAgentWithNoHookDriverIsNeitherAKeyRowNorSwitchable() {
+        let roster = AgentDescriptor.all + [Self.futureDescriptor]
+        var state = SystemSettingsState.healthy
+        state.hooks[Self.future] = .installed
+        let (model, log) = hooksPage(state, roster: roster)
+        let before = log.list
+        for action in [SettingsAction.toggleHook(Self.future), .confirmHookOff(Self.future), .repairHook(Self.future),
+                       .toggleApproval(Self.future), .confirmApprovalOn(Self.future), .repairApproval(Self.future)] {
+            model.perform(action)
+        }
+        #expect(log.list == before)
+        #expect(model.confirmingHookOff == nil && model.confirmingApprovalOn == nil)
+        #expect(!model.keyRows.contains(.toggleHook(Self.future)))
+        #expect(SystemRows.hookRow(agent: Self.future, model.systemState).status == AgentMenu.notBuilt)
+        #expect(model.keyRows.contains(.toggleApproval(Self.future)) == false, "its hooks are not on in a way that matters")
+    }
+
+    @Test func theTopRowsKeepTheirHeightsWhateverFollowsThem() {
+        #expect(SettingsLayout.hookRowHeight == 48)
+        let (model, _) = hooksPage()
+        #expect(model.pageHeight == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
+        #expect(SettingsLayout.height(for: .hooks) == 380)
+    }
+
+    @Test func aFourthAgentGrowsTheContentByTwoRowsAndAFifthOutgrowsThePanel() {
+        let roster = AgentDescriptor.all + [Self.futureDescriptor]
+        let (model, _) = hooksPage(.healthy, roster: roster)
+        #expect(model.pageHeight == 380 + 2 * SettingsLayout.hookRowHeight, "a row in each group")
+        #expect(SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 4, approvalRows: 4) == 476)
+        #expect(SettingsLayout.height(for: .hooks, roster: roster) == 476)
+        let five = roster + [Self.futureDescriptor]
+        #expect(SettingsLayout.height(for: .hooks, roster: five) == SettingsLayout.full, "the page never outgrows the panel")
+    }
+
+    @Test func theTwoOverflowStatesAreClampedToThePanel() {
+        func content(question: CGFloat) -> CGFloat {
+            SettingsLayout.hooks(question: question, footerLines: [2, 1, 2], hookRows: 3, approvalRows: 3)
+        }
+        #expect(content(question: SettingsLayout.approvalQuestion) == 505)
+        #expect(content(question: SettingsLayout.hookQuestion) == 493)
+
+        let (codexOn, _) = hooksPage()
+        codexOn.updateSystem { $0.localApproval.on = [.codex] }
+        codexOn.perform(.toggleApproval(.claude))
+        #expect(codexOn.confirmingApprovalOn == .claude)
+        #expect(codexOn.pageHeight == SettingsLayout.full, "505 of content, 488 of page")
+
+        let (bothOn, _) = hooksPage()
+        bothOn.updateSystem { $0.localApproval.on = [.claude, .codex] }
+        bothOn.perform(.toggleHook(.claude))
+        #expect(bothOn.confirmingHookOff == .claude)
+        #expect(bothOn.pageHeight == SettingsLayout.full, "493 of content, 488 of page")
+    }
+
+    @Test func aQuestionThatOpensIsTheListsRevealAndAKeysRowIsOtherwise() {
+        let (model, _) = hooksPage()
+        #expect(model.hooksReveal == nil)
+        model.highlight(.toggleApproval(.codex))
+        #expect(model.hooksReveal == .toggleApproval(.codex), "the row a key moved to")
+        model.perform(.toggleApproval(.claude))
+        #expect(model.hooksReveal == .confirmApprovalOn(.claude), "the open question's confirm button")
+        model.perform(.cancelApprovalOn)
+        #expect(model.hooksReveal == .toggleApproval(.codex))
+        model.perform(.toggleHook(.claude))
+        #expect(model.hooksReveal == .confirmHookOff(.claude))
+    }
+
+    @Test(arguments: [SettingsAction.toggleHook(.claude), .repairHook(.codex), .confirmHookOff(.claude), .cancelHookOff,
+                      .toggleApproval(.claude), .confirmApprovalOn(.claude), .cancelApprovalOn, .repairApproval(.codex)])
+    func everyHooksControlIsAListRowSoOneScrolledOutOfViewCannotBeClicked(action: SettingsAction) {
+        #expect(action.inList)
+        #expect(IslandTarget.settings(action).inList)
+    }
+
+    @Test func theOtherMenuControlsAreNotListRows() {
+        for action in [SettingsAction.toggleLogin, .toggleCodexUsage, .toggleAgyUsage, .quit, .updatePrimary, .back] {
+            #expect(!action.inList, "\(action)")
+        }
+    }
+
+    @Test func aSnapshotCannotScrollSoOnlyTheDemoDrawsTheEnd() {
+        #expect(!SettingsModel.demo(route: .hooks).listAtEnd)
+        #expect(SettingsModel.demo(route: .hooks, listAtEnd: true).listAtEnd)
+        #expect(!hooksPage().0.listAtEnd)
     }
 }
 
@@ -760,7 +919,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func theRootListsPhoneUnderSoundsAndShowsTheConnectionStatus() {
-        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active, agy: .notInstalled)
+        let state = SystemSettingsState(hooks: [.claude: .counted(9, of: 13), .codex: .installed, .agy: .notInstalled])
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
         #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults",
@@ -793,10 +952,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.openRepository, .quit])
     }
 
-    @Test func soundsListsPlaySoundsThenNineSlotsAndNoVolumeOrPlayTarget() {
+    @Test func soundsListsPlaySoundsThenEveryAgentsSlotsAndNoVolumeOrPlayTarget() {
         let model = opened(EffectLog())
         model.perform(.openPage(.sounds))
-        #expect(model.keyRows.count == 1 + 9)
+        #expect(model.keyRows.count == 1 + SoundAgent.buckets().count * SoundMoment.allCases.count)
         #expect(model.keyRows.first == .toggleEnabled)
         #expect(!model.keyRows.contains(.playSlot(slot)))
     }
@@ -1215,8 +1374,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }?.value == "Checking…",
                 "until the first answers")
         rig.answer(1, "Bellhop hooks: 9/13 events installed")
-        #expect(rig.model.system.claude == .installed(count: 9, total: 13))
-        #expect(rig.model.system.codex == .active, "Codex's answer came through onChange")
+        #expect(rig.model.system.hook(.claude) == .counted(9, of: 13))
+        #expect(rig.model.system.hook(.codex) == .installed, "Codex's answer came through onChange")
         let hooks = SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }
         #expect(hooks?.value == "Claude Code needs repair" && hooks?.dot == .amber)
     }
@@ -1227,9 +1386,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
         rig.controller.perform(.settings(.back))
         rig.gear()
-        #expect(rig.model.system.claude == .installed(count: 13, total: 13))
+        #expect(rig.model.system.hook(.claude) == .counted(13, of: 13))
         rig.answer(0, "garbled")
-        if case .failed(.read, let last) = rig.model.system.claude { #expect(last == 13) } else { Issue.record("not failed") }
+        let after = rig.model.system.hook(.claude)
+        #expect(after.condition == .failed(.read) && after.lastCount == 13)
     }
 
     @Test func onlyTheLatestStatusAnswerCounts() {
@@ -1238,9 +1398,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.back))
         rig.gear()
         rig.answer(0, "Bellhop hooks: 13/13 events installed")  // the older request
-        #expect(rig.model.system.claude == .unknown)
+        #expect(rig.model.system.hook(.claude) == .unknown)
         rig.answer(1, "Bellhop hooks: 2/13 events installed")
-        #expect(rig.model.system.claude == .installed(count: 2, total: 13))
+        #expect(rig.model.system.hook(.claude) == .counted(2, of: 13))
     }
 
     // MARK: Install, uninstall, repair
@@ -1320,10 +1480,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
         rig.gear()
         rig.answer(0, Self.outdatedClaude)
-        #expect(rig.model.system.claude == .installed(count: 13, total: 13))
-        #expect(rig.model.system.codex == .active)
-        #expect(rig.model.system.claudeOutdated && rig.model.system.codexOutdated)
-        for agent in [HookAgent.claude, .codex] {
+        #expect(rig.model.system.hook(.claude).condition == .installed)
+        #expect(rig.model.system.hook(.claude).events == .init(count: 13, total: 13))
+        #expect(rig.model.system.hook(.codex).condition == .installed)
+        #expect(rig.model.system.hook(.claude).outdated && rig.model.system.hook(.codex).outdated)
+        for agent in [AgentID.claude, .codex] {
             let row = SystemRows.hookRow(agent: agent, rig.model.systemState)
             #expect(row.status == "Update available: protects against a deleted Bellhop")
             #expect(row.level == .secondary && row.dot == nil, "quiet: no hue")
@@ -1338,8 +1499,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let rig = Rig(codexMentionsHooks: true, codexOutput: "Codex hooks: 10/10 events installed, trusted")
         rig.gear()
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
-        #expect(!rig.model.system.claudeOutdated && !rig.model.system.codexOutdated)
-        for agent in HookAgent.allCases { #expect(!SystemRows.hookRow(agent: agent, rig.model.systemState).offersUpdate) }
+        #expect(!rig.model.system.hook(.claude).outdated && !rig.model.system.hook(.codex).outdated)
+        for agent in AgentID.shipped { #expect(!SystemRows.hookRow(agent: agent, rig.model.systemState).offersUpdate) }
     }
 
     @Test func updateRunsTheInstallPathAndTheNextStatusClearsTheLine() {
@@ -1353,13 +1514,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.answer(0)
         rig.answer(0, "Bellhop hooks: 13/13 events installed")
         let row = SystemRows.hookRow(agent: .claude, rig.model.systemState)
-        #expect(row.status == "13 of 13 events" && !row.offersUpdate && !rig.model.system.claudeOutdated)
+        #expect(row.status == "13 of 13 events" && !row.offersUpdate && !rig.model.system.hook(.claude).outdated)
     }
 
     @Test func updateOnCodexRunsCodexInstall() {
         let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
         rig.gear()
-        #expect(rig.model.system.codexOutdated)
+        #expect(rig.model.system.hook(.codex).outdated)
         rig.go(.hooks)
         rig.controller.codexHooks.refresh(force: true)
         rig.controller.perform(.settings(.repairHook(.codex)))
@@ -1381,7 +1542,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func aPartialClaudeInstallIsStillARepairEvenIfTheFlagIsStale() {
         var state = SystemSettingsState.claudePartial
-        state.claudeOutdated = true
+        state.hooks[.claude]?.outdated = true
         let row = SystemRows.hookRow(agent: .claude, state)
         #expect(row.offersRepair && !row.offersUpdate && row.dot == .amber)
     }
@@ -1394,7 +1555,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.repairHook(.codex)))
         #expect(rig.codexRuns.value.last == ["codex-install"], "through CodexHooks, like the right-click menu")
         #expect(rig.runs.value == ["status"], "not through the Claude runner")
-        #expect(rig.model.system.codex == .active, "exit 0 is a trusted, active install")
+        #expect(rig.model.system.hook(.codex) == .installed, "exit 0 is a trusted, active install")
         #expect(rig.model.system.running[.codex] == nil)
         rig.controller.perform(.settings(.toggleHook(.codex)))
         rig.controller.perform(.settings(.confirmHookOff(.codex)))
@@ -1527,6 +1688,33 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.route == .root && rig.model.keyFocus == .openPage(.appearance))
         rig.press(.move(1))
         #expect(rig.model.keyFocus == .openPage(.about))
+    }
+
+    @Test func appearanceTabEntersAndLeavesCustomColorFieldsWithoutSaving() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.appearance)
+        rig.light(.appearance(.palette(.custom)))
+        rig.press(.activate)
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus == .appearance(.customColor(.base)))
+        rig.press(.activate)
+        #expect(rig.model.customFieldFocus == .base)
+        rig.model.focusCustomGradientColor(.base, focused: true)
+        rig.model.clearKeyFocus()
+        #expect(!rig.controller.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(1)))
+        #expect(rig.controller.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(1), composing: true))
+        rig.press(.tab(1))
+        #expect(rig.model.customFieldFocus == .light)
+        rig.model.focusCustomGradientColor(.light, focused: true)
+        rig.press(.tab(-1))
+        #expect(rig.model.customFieldFocus == .base)
+        rig.model.focusCustomGradientColor(.base, focused: true)
+        rig.press(.close)
+        #expect(rig.model.customGradientDraft != nil && !rig.model.textFocused)
+        rig.press(.close)
+        #expect(rig.model.route == .root && rig.model.customGradientDraft == nil)
+        #expect(rig.ui.appearance.preferences == .classic)
     }
 
     @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
@@ -1926,7 +2114,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-                      .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude, .hooksApprovalRunning])
+                      .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude, .hooksApprovalRunning,
+                      .hooksOverflow, .hooksAntigravityApproval])
     func hooksPagesWithNothingWrongHaveNoHueAndShowGlyphTiles(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let ear = ear
@@ -1954,6 +2143,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 "Codex adds its own line")
         #expect(SettingsModel.demo(.hooksApprovalFailed).pageHeight == off, "the switch went back off")
         #expect(SettingsModel.demo(.hooksConfirm).pageHeight == off + SettingsLayout.hookQuestion)
+        #expect(SettingsModel.demo(.hooksOverflow).pageHeight == SettingsLayout.full,
+                "Codex's line and Claude's question are taller than the panel: the page is clamped")
+        #expect(SettingsModel.demo(.hooksAntigravityApproval).pageHeight == SettingsModel.demo(.hooksApprovalOn).pageHeight,
+                "Antigravity's rows are listed whether or not it is installed: installing it adds no height")
     }
 
     @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
@@ -1995,7 +2188,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         // A cache miss would look the app up on this Mac, so every other row is resolved against a
         // lookup that finds nothing: it shows the glyph tile, which adds no hue of its own.
         let nothing = AgentIcon.Lookup(app: { _ in nil }, extensionIcon: { _ in nil })
-        for agent in HookAgent.allCases where agent != .claude {
+        for agent in AgentID.shipped where agent != .claude {
             icons.resolveNow(agent: agent.rawValue, lookup: nothing)
         }
         let model = SettingsModel.demo(.hooks)

@@ -29,7 +29,7 @@ import Testing
         #expect(defaults.writes == 0)
     }
 
-    @Test func paletteFinishLightAndResetPersistWhileKeepingDetailAndCustomColors() throws {
+    @Test func paletteFinishAndLightPreserveDetailAndCustomColorsUntilReset() throws {
         let defaults = Defaults()
         let store = AppearancePreferences.Store(defaults: defaults)
         let stops = try #require(AppearancePreferences.GradientStops(base: "001122", light: "CCDDEE", shadow: "554433"))
@@ -38,11 +38,15 @@ import Testing
         let appearance = SettingsServices.appearance(defaults: defaults)
         let model = SettingsModel.demo(route: .appearance, appearance: appearance)
         #expect(appearance.preferences == original)
-        #expect(model.appearancePalettes.contains(.custom))
-        model.perform(.appearance(.palette(.ember)))
+        let dune = SettingsAction.appearance(.palette(.dune))
+        #expect(Array(model.keyRows.dropFirst(6).prefix(3)) == [
+            .appearance(.palette(.pearl)), dune, .appearance(.palette(.custom)),
+        ])
+        model.highlight(dune)
+        model.perform(model.activation(of: dune))
         model.perform(.appearance(.finish(.rim)))
         model.perform(.appearance(.dim))
-        let saved = AppearancePreferences(palette: .ember, finish: .rim, light: .init(rawValue: 75)!,
+        let saved = AppearancePreferences(palette: .dune, finish: .rim, light: .init(rawValue: 75)!,
                                           detail: .detailed, customStops: stops)
         #expect(appearance.preferences == saved && model.appearancePreview == saved)
         #expect(SettingsServices.appearance(defaults: defaults).preferences == saved)
@@ -51,39 +55,58 @@ import Testing
         model.perform(.appearance(.palette(.focus)))
         #expect(appearance.preferences.gradientStops == nil && !appearance.preferences.usesFullStateColors)
         model.perform(.appearance(.reset))
-        let reset = AppearancePreferences(detail: .detailed, customStops: stops)
         #expect(appearance.preferences.usesFullStateColors)
-        #expect(SettingsServices.appearance(defaults: defaults).preferences == reset)
-        #expect(model.appearancePalettes.contains(.custom))
+        #expect(SettingsServices.appearance(defaults: defaults).preferences == .classic)
+        #expect(model.keyRows.contains(.appearance(.palette(.custom))))
+    }
+
+    @Test func detailIsAKeyboardChoiceThatReopensWithOtherAppearanceValuesIntact() throws {
+        let defaults = Defaults()
+        let store = AppearancePreferences.Store(defaults: defaults)
+        var expected = AppearancePreferences(palette: .iris, finish: .rim, light: .init(rawValue: 40)!)
+        try store.save(expected)
+        let model = SettingsModel.demo(route: .appearance, appearance: SettingsServices.appearance(defaults: defaults))
+        let action = SettingsAction.appearance(.detail(.brief))
+        model.highlight(action)
+        #expect(model.reveal == action)
+        model.perform(model.activation(of: action))
+        expected.detail = .brief
+        #expect(model.appearancePreview == expected)
+        #expect(model.keyFocus == action)
+        #expect(SettingsServices.appearance(defaults: defaults).preferences == expected)
+        model.perform(.back)
+        model.perform(.openPage(.appearance))
+        #expect(model.appearancePreview.detail == .brief)
     }
 
     @Test func blackPalettesSkipGradientControlsAndIgnoreStaleActions() {
         let defaults = Defaults()
         let model = SettingsModel.demo(route: .appearance, appearance: SettingsServices.appearance(defaults: defaults))
-        let offered: [AppearancePreferences.Palette] = [.classic, .focus, .glacier, .iris, .ember, .jade, .pearl]
+        let offered: [AppearancePreferences.Palette] = [.classic, .focus, .glacier, .iris, .ember, .jade, .pearl, .dune]
         let palettes = offered.map { SettingsAction.appearance(.palette($0)) }
-        #expect(model.keyRows == palettes + [.appearance(.reset)])
+        let details = AppearancePreferences.Detail.allCases.map { SettingsAction.appearance(.detail($0)) }
+        let palettesWithCustom = palettes + [.appearance(.palette(.custom))]
+        #expect(model.keyRows == palettesWithCustom + details + [.appearance(.reset)])
         model.perform(.appearance(.finish(.rim)))
         model.perform(.appearance(.brighten))
-        model.perform(.appearance(.palette(.custom)))
         model.dragAppearanceLight(.began, 0)
         model.dragAppearanceLight(.ended, 0)
         #expect(defaults.writes == 0 && !model.holdsOpen)
         model.perform(.appearance(.palette(.glacier)))
-        #expect(model.keyRows == palettes + [.appearance(.finish(.silk)), .appearance(.finish(.mist)),
-                                              .appearance(.finish(.rim)), .appearance(.dim), .appearance(.brighten),
-                                              .appearance(.reset)])
+        #expect(model.keyRows == palettesWithCustom + [.appearance(.finish(.silk)), .appearance(.finish(.mist)),
+                                                        .appearance(.finish(.rim)), .appearance(.dim), .appearance(.brighten)]
+                    + details + [.appearance(.reset)])
         model.perform(.back)
         model.perform(.appearance(.palette(.classic)))
         #expect(defaults.writes == 1 && model.appearance.preferences.palette == .glacier)
     }
 
-    @Test func legacyCustomCanBeShownEvenWithTheInitialStops() {
+    @Test func customIsAvailableWithTheInitialStopsFromAnyPalette() {
         let appearance = IslandAppearance(AppearancePreferences(palette: .custom))
         let model = SettingsModel.demo(route: .appearance, appearance: appearance)
-        #expect(model.appearancePalettes.contains(.custom))
+        #expect(model.keyRows.contains(.appearance(.palette(.custom))))
         model.perform(.appearance(.palette(.iris)))
-        #expect(!model.appearancePalettes.contains(.custom))
+        #expect(model.keyRows.contains(.appearance(.palette(.custom))))
         #expect(appearance.preferences.customStops == Theme.initialCustomStops)
     }
 

@@ -84,6 +84,12 @@ struct Subagent: Identifiable, Equatable {
     var taskName: String? = nil
     var nickname: String? = nil
     var displayIDSuffix: String? = nil
+    /// The model id and effort the subagent runs on, from its own metadata (see `ClaudeSubagentMeta`
+    /// and `CodexSubagents`); nil until known, and never guessed from another source.
+    var model: String? = nil
+    var effort: String? = nil
+
+    var modelLabel: String? { ModelNames.display(model) }
 
     var displayLabel: String {
         if let label = taskName ?? nickname ?? Self.meaningful(type) { return String(label.prefix(80)) }
@@ -101,7 +107,7 @@ struct Subagent: Identifiable, Equatable {
     static func == (a: Subagent, b: Subagent) -> Bool {
         a.id == b.id && a.type == b.type && a.description == b.description && a.tool == b.tool &&
             a.parentID == b.parentID && a.taskName == b.taskName && a.nickname == b.nickname &&
-            a.displayIDSuffix == b.displayIDSuffix && a.holds == b.holds
+            a.displayIDSuffix == b.displayIDSuffix && a.holds == b.holds && a.model == b.model && a.effort == b.effort
     }
 }
 
@@ -285,6 +291,12 @@ struct AgentSession: Identifiable, Equatable {
         default: false
         }
         return sameAgent && request.inputDigest == digest && request.name.utf8.elementsEqual(tool.utf8)
+    }
+
+    /// Other attention can be live underneath the permission preview.
+    var hasOnlyPermissionAttention: Bool {
+        pendingAttention.count == 1 && pendingAttention.first?.attention.kind == .permission
+            && codexSubagentRequests.isEmpty
     }
 
     /// A newer permission may be on top of a question that still needs an answer. Codex workers' questions
@@ -1299,6 +1311,8 @@ extension AgentSession {
                     sub.startSeen = known.startSeen
                     sub.foregroundScript = known.foregroundScript
                     sub.description = desc ?? known.description
+                    sub.model = known.model
+                    sub.effort = known.effort
                 }
                 newAgents.append(sub)
             case nil:
@@ -1770,7 +1784,7 @@ enum SessionLabels {
         var parts: [String] { [folder, branch, pullRequest, agent].compactMap { $0 } }
     }
 
-    private static let placeholder = "New session"
+    static let placeholder = "New session"
 
     /// id -> title. Untitled rows have no entry (the view shows "New session"), unless they
     /// collide, in which case they are told apart like titled ones.

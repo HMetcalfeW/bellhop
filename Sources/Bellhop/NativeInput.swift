@@ -180,6 +180,8 @@ struct SearchField: NSViewRepresentable {
     let onSubmit: () -> Void
     let onFocus: (Bool) -> Void
     var focusOnMount: (() -> Bool)?
+    var accessibleName: String?
+    var requestedFocus: Bool?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -189,6 +191,7 @@ struct SearchField: NSViewRepresentable {
         f.onFocus = { [weak coordinator = context.coordinator] in coordinator?.parent.onFocus($0) }
         f.applyIslandStyle()
         f.stringValue = text
+        if requestedFocus == true { syncFocus(f, coordinator: context.coordinator, requested: true) }
         if let focusOnMount {
             DispatchQueue.main.async { [weak f] in
                 guard let f, let window = f.window, window.isKeyWindow, focusOnMount() else { return }
@@ -199,8 +202,13 @@ struct SearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ f: SearchTextField, context: Context) {
+        let previousFocus = context.coordinator.parent.requestedFocus
         context.coordinator.parent = self
         if f.stringValue != text { f.stringValue = text }
+        if let accessibleName { f.setAccessibilityLabel(accessibleName) }
+        if let requestedFocus, previousFocus != requestedFocus {
+            syncFocus(f, coordinator: context.coordinator, requested: requestedFocus)
+        }
         f.textColor = SearchTextField.textColor(Theme.text1)
         f.placeholderAttributedString = NSAttributedString(
             string: placeholder,
@@ -209,6 +217,18 @@ struct SearchField: NSViewRepresentable {
                 .font: NSFont.systemFont(ofSize: 12),
             ]
         )
+    }
+
+    private func syncFocus(_ field: SearchTextField, coordinator: Coordinator, requested: Bool) {
+        DispatchQueue.main.async { [weak field, weak coordinator] in
+            guard let field, let window = field.window, window.isKeyWindow,
+                  coordinator?.parent.requestedFocus == requested else { return }
+            if requested, field.currentEditor() == nil {
+                window.makeFirstResponder(field)
+            } else if !requested, field.currentEditor() != nil {
+                window.makeFirstResponder(nil)
+            }
+        }
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {

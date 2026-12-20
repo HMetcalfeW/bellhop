@@ -32,6 +32,8 @@ enum Snapshot {
         var referenceDate: Date? = nil
         var notices: [StatusNotice] = []
         var approval: ApprovalDemo? = nil
+        var placement: IslandPlacement? = nil
+        var appearance: AppearancePreferences = .classic
 
         @MainActor func island(ui: IslandUI) -> IslandView {
             let clock = newTask || usage != nil ? Snapshot.fixtureDate : referenceDate
@@ -150,9 +152,31 @@ enum Snapshot {
                 Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
                 Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
             ]
+            let realNotch = DisplayGeometry.placement(on: DisplayInfo(
+                frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
+                safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656))
+            let flat = DisplayGeometry.placement(on: DisplayInfo(
+                frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 958)))
+            let failure = demoStore(only: ["d6"])
+            shots += [
+                Shot(name: "18-decision-bell-real-notch", store: ApprovalDemo.queue.store, history: noHistory,
+                     mode: .collapsed, approval: .queue, placement: realNotch,
+                     appearance: AppearancePreferences(palette: .glacier, finish: .rim)),
+                Shot(name: "18-decision-peek-no-notch", store: full, history: noHistory, mode: .peek, peek: "d2",
+                     placement: flat, appearance: AppearancePreferences(palette: .ember, finish: .mist)),
+                Shot(name: "18-failed-collapsed", store: failure, history: noHistory, mode: .collapsed),
+                Shot(name: "18-failed-peek", store: failure, history: noHistory, mode: .peek, peek: "d6"),
+            ]
             shots += newTaskShots(store: full, history: history)
             shots += agentTreeShots(store: agentTree, waitingStore: waitingTree,
                                     history: noHistory, referenceDate: referenceDate)
+            var claudeTree = AgentTreeDisclosure()
+            claudeTree.toggleSession("d1")
+            claudeTree.toggleDetail("a2", in: "d1")
+            shots.append(Shot(name: "15-claude-agents", store: working, history: noHistory, mode: .expanded,
+                              tree: claudeTree))
             shots += UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -161,8 +185,9 @@ enum Snapshot {
                      hover: $0.hover, notices: $0.notices, approval: $0)
             }
             for shot in shots {
-                let ui = IslandUI()
-                ui.notch = shot.approval?.notch ?? CGSize(width: 200, height: 37)
+                let ui = IslandUI(appearance: IslandAppearance(shot.appearance))
+                ui.notch = shot.placement?.notch ?? shot.approval?.notch ?? CGSize(width: 200, height: 37)
+                ui.hasNotch = shot.placement?.hasNotch ?? true
                 ui.mode = shot.mode
                 ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
@@ -225,6 +250,7 @@ enum Snapshot {
             writeSettingsShots(out)
             writeStatusItemShots(out, full: full, recent: recent)
             writeApprovalStatusItemShot(out)
+            writeSessionDetailShots(out, now: referenceDate)
             writeAppearanceShots(out)
             print("Wrote snapshots to \(out.path)")
         }
@@ -360,14 +386,14 @@ enum Snapshot {
         }
 
         let comparison = demoStore()
-        for palette in [AppearancePreferences.Palette.glacier, .ember] {
+        for palette in [AppearancePreferences.Palette.glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture("\(palette.rawValue)-sessions", comparison: comparison)
         }
 
         ui.approval = demo.display(sessions: store.ordered, at: now)
         ui.taskUsage = demoUsage(.staleAgy, now: now, nearLimit: true)
-        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember] {
+        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture(palette.rawValue)
         }
@@ -404,6 +430,19 @@ enum Snapshot {
         settings.appearance.preferences = .preview
         writeSettingsShot(settings, hover: nil, to: out.appendingPathComponent("18-appearance-settings.png"))
 
+        let custom = SettingsModel.demo(route: .appearance, appearance: IslandAppearance(.preview))
+        custom.perform(.appearance(.palette(.custom)))
+        custom.editCustomGradientColor(.base, "#126EFC")
+        custom.editCustomGradientColor(.light, "#59F5CC")
+        custom.editCustomGradientColor(.shadow, "#582EEE")
+        custom.highlight(.appearance(.customColor(.base)))
+        writeSettingsShot(custom, hover: nil, to: out.appendingPathComponent("18-appearance-custom-draft.png"))
+        writeSettingsShot(custom, hover: nil, contrast: true,
+                          to: out.appendingPathComponent("18-appearance-custom-contrast.png"))
+        custom.editCustomGradientColor(.light, "#59F")
+        custom.highlight(.appearance(.customColor(.light)))
+        writeSettingsShot(custom, hover: nil, to: out.appendingPathComponent("18-appearance-custom-invalid.png"))
+
         let appearance = SettingsModel.demo(route: .appearance)
         writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-classic.png"))
         appearance.appearance.preferences = AppearancePreferences(palette: .ember, finish: .rim)
@@ -414,6 +453,9 @@ enum Snapshot {
         writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-glacier.png"))
         writeSettingsShot(appearance, hover: nil, contrast: true,
                           to: out.appendingPathComponent("18-appearance-page-contrast.png"))
+        appearance.appearance.preferences = AppearancePreferences(palette: .dune,
+            customStops: .init(base: "001122", light: "CCDDEE", shadow: "554433")!)
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-dune.png"))
     }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
@@ -469,14 +511,85 @@ enum Snapshot {
         disclosure.toggleSession("tree")
         disclosure.toggleDetail("review", in: "tree")
         disclosure.toggleDetail("tests", in: "tree")
+        // The rows whose model the collapsed line cuts or drops show it whole in their detail.
+        var longModels = disclosure
+        longModels.toggleDetail("fixtures", in: "tree")
+        longModels.toggleDetail("ux", in: "tree")
         return [
             Shot(name: "15-codex-agents", store: store, history: history, mode: .expanded,
                  referenceDate: referenceDate),
             Shot(name: "15-codex-agents-expanded", store: store, history: history, mode: .expanded,
-                 hover: .agentNode(session: "tree", agent: "tests"), tree: disclosure, referenceDate: referenceDate),
+                 hover: .agentNode(session: "tree", agent: "tests"), tree: longModels, referenceDate: referenceDate),
+            Shot(name: "15-codex-agents-iris", store: store, history: history, mode: .expanded,
+                 tree: longModels, referenceDate: referenceDate, appearance: AppearancePreferences(palette: .iris)),
             Shot(name: "15-codex-agents-waiting", store: waitingStore, history: history, mode: .expanded,
                  tree: disclosure, referenceDate: referenceDate),
         ]
+    }
+
+    @MainActor
+    private static func writeSessionDetailShots(_ out: URL, now: Date) {
+        let store = inlineStore()
+        let folder = demoRoot.appendingPathComponent("Projects").path
+        func send(_ id: String, _ name: String, ago: TimeInterval, extra: [String: Any]) {
+            var event = extra
+            event["session_id"] = id
+            event["hook_event_name"] = name
+            event["cwd"] = "\(folder)/\(id == "ready" ? "studio" : "bellhop")"
+            store.ingest(["event": event, "ts": now.timeIntervalSince1970 - ago], replay: true)
+        }
+        let titles = [
+            ("child", "Inspect the history cache"), ("failed", "Fix the menu layout"),
+            ("working", "Check the gradient render"), ("turn", "Read the release notes"),
+            ("ready", "Draft the settings copy"), ("stale", "Measure the menu opening"),
+        ]
+        for (id, title) in titles {
+            send(id, "SessionStart", ago: 420, extra: ["session_title": title, "model": "claude-sonnet-4-6"])
+        }
+        send("stale", "UserPromptSubmit", ago: 390, extra: ["prompt": "Measure the menu"])
+        send("child", "UserPromptSubmit", ago: 45, extra: ["prompt": "Check parsing results"])
+        send("child", "SubagentStart", ago: 25, extra: ["agent_id": "review", "agent_type": "Explore"])
+        send("child", "PreToolUse", ago: 9, extra: [
+            "agent_id": "review", "tool_name": "AskUserQuestion",
+            "tool_input": ["questions": [["question": "Which cache fixture should I use?",
+                                           "options": [["label": "Current"], ["label": "Legacy"]]]]],
+        ])
+        send("failed", "StopFailure", ago: 22, extra: ["error_details": "The provider reported a network error"])
+        send("working", "PreToolUse", ago: 11, extra: [
+            "tool_name": "Read", "tool_input": ["file_path": "/project/GradientTests.swift"],
+        ])
+        send("turn", "Stop", ago: 38, extra: ["last_assistant_message": "I found two changes for the release notes."])
+        let sessions = store.ordered
+        let history = HistoryStore(preview: [])
+        let readouts = SessionReadout.make(sessions, now: now, home: "/")
+        for detail in AppearancePreferences.Detail.allCases {
+            let ui = IslandUI(appearance: IslandAppearance(AppearancePreferences(palette: .iris, detail: detail)))
+            ui.notch = CGSize(width: 200, height: 37)
+            ui.mode = .expanded
+            if detail == .brief {
+                let before = sessions.map { session in
+                    var earlier = session
+                    if earlier.id == "child" { earlier.phase = .working; earlier.attention = nil }
+                    return earlier
+                }
+                ui.frozen = FrozenOrder(Metrics.groups(before), detail: .brief)
+            }
+            if detail == .detailed, let child = readouts.first(where: { $0.id == "child" }) {
+                ui.sessionDetails[child.id] = SessionDetailLayout(child)
+                ui.hovered = .sessionDetails(child.id)
+            }
+            let frame = Metrics.frameSize(.expanded, ui, sessions, [], now: now)
+            let size = CGSize(width: 760, height: frame.height + 44)
+            let island = IslandView(store: store, history: history, ui: ui, referenceDate: now)
+            let view = ZStack(alignment: .top) {
+                Backdrop().frame(width: size.width, height: size.height)
+                island.frame(width: size.width, height: size.height, alignment: .top)
+            }
+            .frame(width: size.width, height: size.height)
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+            write(view, out.appendingPathComponent("19-session-rows-\(detail.rawValue).png"))
+        }
     }
 
     static func demoAgentTreeStore(now: Date = Date(), additionalLevels: Int = 0,
@@ -487,7 +600,10 @@ enum Snapshot {
         defer { try? FileManager.default.removeItem(at: home) }
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.codexHome = home
-        store.detailsLookup = { _, _, _ in TitleLookup.Details(originator: "codex-tui") }
+        // The workers' own models, as their thread records would give them; the host's comes from its hook.
+        let workerModels = ["docs": "gpt-6.1-mini", "ux": "gpt-6.2-sol", "build": "gpt-6.1-mini", "review": "gpt-6.2-sol",
+                            "tests": "gpt-6.2-sol", "fixtures": "gpt-6.2-sol-experimental-preview-2026"]
+        store.detailsLookup = { _, id, _ in TitleLookup.Details(model: workerModels[id], originator: "codex-tui") }
         defer { store.detailsLookup = nil }
 
         func send(_ name: String, ago: TimeInterval, _ payload: [String: Any]) {
@@ -500,7 +616,7 @@ enum Snapshot {
         send("SessionStart", ago: 480, ["session_title": "Verify the new history parser", "model": "gpt-6.2-sol"])
         let workers = [
             (id: "docs", parent: "tree", path: "/root/documentation"),
-            (id: "ux", parent: "tree", path: "/root/interface"),
+            (id: "ux", parent: "tree", path: "/root/interface-accessibility-and-keyboard-navigation-review"),
             (id: "build", parent: "tree", path: "/root/release"),
             (id: "review", parent: "tree", path: "/root/parser-review"),
             (id: "tests", parent: "review", path: "/root/parser-review/test-coverage"),
@@ -543,7 +659,14 @@ enum Snapshot {
         store.branchLookup = { $0 == site ? "hero-motion" : nil }
         // The fixture's Codex session represents a terminal rollout.
         store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
-        defer { store.detailsLookup = nil }
+        // What each subagent's metadata file would say; nothing here reads a real home.
+        let subagentMeta = ["a1": ClaudeSubagentMeta.Info(model: "claude-haiku-5-5", effort: nil),
+                            "a2": ClaudeSubagentMeta.Info(model: "claude-sonnet-5-5", effort: "high")]
+        store.subagentMetaLookup = { _, agentID in subagentMeta[agentID] }
+        defer {
+            store.detailsLookup = nil
+            store.subagentMetaLookup = nil
+        }
 
         let now = Date().timeIntervalSince1970
         /// `ago` is seconds before now; each session's events run oldest first.
@@ -562,7 +685,8 @@ enum Snapshot {
             let ago = i == 0 ? 95.0 : 61.0
             send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Agent",
                         "tool_input": ["subagent_type": task.0, "description": task.1, "run_in_background": true]], ago: ago + 1)
-            send("d1", ["hook_event_name": "SubagentStart", "agent_id": "a\(i + 1)", "agent_type": task.0], ago: ago)
+            send("d1", ["hook_event_name": "SubagentStart", "agent_id": "a\(i + 1)", "agent_type": task.0,
+                        "transcript_path": "\(projects)/.claude/d1.jsonl"], ago: ago)
         }
         send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "sh1",
                     "tool_input": ["command": "swift build", "run_in_background": true]], ago: 40)
@@ -577,7 +701,7 @@ enum Snapshot {
         if questionBatch { questions.append(["question": "Keep the current hook settings?"]) }
         send("d2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
                     "tool_input": ["questions": questions]],
-             ago: 75)
+             ago: 75, extra: ["tty": "ttys007"])
 
         send("d3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix flaky history parser test", "model": "gpt-6.2-sol"],
              ago: 13 * 60, extra: ["agent": "codex"])
@@ -592,6 +716,11 @@ enum Snapshot {
                     "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
 
         send("d5", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 10 * 60, extra: ["tty": "ttys007"])
+        if only?.contains("d6") == true {
+            send("d6", ["hook_event_name": "SessionStart", "source": "startup",
+                        "session_title": "Check the sidebar spacing"], ago: 120)
+            send("d6", ["hook_event_name": "StopFailure", "error": "The test runner timed out."], ago: 12)
+        }
         return store
     }
 
@@ -1126,7 +1255,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
 enum PhoneSettingsDemoState: String, CaseIterable {
     case setup, manual, configured, externalOn = "external-on", subscription, mixed, paused, disconnect, scan, compare, expired
-    case equalCounts = "equal-counts"
+    case equalCounts = "equal-counts", configuredEnd = "configured-end"
     case testError = "test-error"
     case rootPaused = "root-phone-paused"
 
@@ -1141,8 +1270,9 @@ enum PhoneSettingsDemoState: String, CaseIterable {
         }
     }
 
+    /// `fromEnd` overrides where the list is drawn from, to compare a state with its top-of-list render.
     @MainActor
-    func makeModel() -> SettingsModel {
+    func makeModel(fromEnd: Bool? = nil) -> SettingsModel {
         let phone = PhoneSettingsModel(previewSetup: setupFixture,
                                        externalAlertsEnabled: self == .externalOn,
                                        copy: { _ in false })
@@ -1151,8 +1281,12 @@ enum PhoneSettingsDemoState: String, CaseIterable {
                                                  makeTransport: { _, _ in FixtureTransport() })
         phone.confirmingDisconnect = self == .disconnect
         if self == .testError { phone.testResult = .failed }
-        return SettingsModel.demo(route: route, phone: phone)
+        return SettingsModel.demo(route: route, phone: phone, listAtEnd: fromEnd ?? drawsFromEnd)
     }
+
+    /// The states the live page scrolls to the end for: the rest of the list, the open disconnect question
+    /// and a test alert's result.
+    var drawsFromEnd: Bool { [.configuredEnd, .disconnect, .testError].contains(self) }
 
     private var route: SettingsRoute {
         switch self {
@@ -1307,7 +1441,7 @@ enum ApprovalDemo: String, CaseIterable {
         return DisplayGeometry.placement(on: display).notch
     }
 
-    var store: SessionStore { Self.store(sessions, requests: requests) }
+    var store: SessionStore { Self.store(sessions, requests: requests, runningChecker: self == .queue) }
 
     func display(sessions live: [AgentSession], at now: Date) -> ApprovalDisplay {
         let requests = self.requests.enumerated().map { i, spec in
@@ -1417,7 +1551,7 @@ enum ApprovalDemo: String, CaseIterable {
     /// One line that does not fit the box: it wraps with a mark at the start of each row it spills onto.
     private static let longLine = "swift test --filter 'ClickPolicyTests|KeyPolicyTests|ControllerKeyboardTests|ApprovalCardTests' --parallel --enable-code-coverage --verbose"
 
-    private static func store(_ specs: [SessionSpec], requests: [RequestSpec]) -> SessionStore {
+    private static func store(_ specs: [SessionSpec], requests: [RequestSpec], runningChecker: Bool) -> SessionStore {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
         defer { store.detailsLookup = nil }
@@ -1431,6 +1565,9 @@ enum ApprovalDemo: String, CaseIterable {
             }
             send(["hook_event_name": "SessionStart", "source": "startup", "session_title": spec.title, "model": spec.model],
                  ago: Double(900 - i * 60))
+            if runningChecker, spec.id == Self.retry.id {
+                send(["hook_event_name": "SubagentStart", "agent_id": "checker", "agent_type": "checker"], ago: 55)
+            }
             switch spec.phase {
             case .waiting:
                 let asked = requests.first { $0.session.id == spec.id }

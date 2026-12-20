@@ -270,6 +270,49 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct ControllerKeyboardTests {
+    @Test func tabReachesSessionDetailsAndClosingRestoresTheSessionRow() async {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.ingest(envelope("SessionStart", session: "a", ts: 1))
+        rig.store.ingest(envelope("SessionStart", session: "b", ts: 2))
+        controller.handle(.move(1))
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.handle(.tab(1))
+        #expect(controller.ui.hovered == .sessionDetails("a"))
+        controller.handle(.activate)
+        #expect(controller.ui.sessionDetails["a"] != nil)
+        #expect(controller.ui.scrollRequest?.target == .sessionDetails("a"))
+        #expect(controller.ui.scrollRequest?.detailsHeight != nil)
+        #expect(controller.ui.agentTree.openSessions.isEmpty && rig.jumps.value.isEmpty)
+        controller.handle(.close)
+        #expect(controller.ui.mode == .expanded)
+        #expect(controller.ui.sessionDetails.isEmpty)
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.handle(.move(1))
+        #expect(controller.ui.hovered == .jump("b"))
+        controller.handle(.jumpIndex(0))
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test func removingTheOwnerClearsDisclosureAndItsPendingFocus() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.onRemove = { [weak controller] id in controller?.sessionRemoved(id) }
+        rig.store.ingest(envelope("SessionStart", session: "a", ts: 1))
+        controller.handle(.tab(1))
+        controller.handle(.tab(1))
+        controller.handle(.space)
+        #expect(controller.ui.sessionDetails["a"] != nil)
+        rig.store.ingest(envelope("SessionEnd", session: "a", ts: 2))
+        #expect(rig.store.sessions["a"] == nil)
+        #expect(controller.ui.sessionDetails.isEmpty)
+        #expect(controller.ui.hovered == nil && controller.ui.scrollRequest == nil)
+        #expect(!controller.ui.keyHighlighted)
+        controller.perform(.sessionDetails("a"))
+        #expect(controller.ui.sessionDetails.isEmpty)
+    }
+
     @Test func hotKeyOpensAndCloses() {
         let rig = Rig()
         rig.controller.set(.collapsed)
@@ -1312,6 +1355,24 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct SessionFinderKeyboardTests {
+    @Test func aQuestionWithoutLocalApprovalHasATabAndArrowStop() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.ingest(envelope("SessionStart", session: "a", ts: 1))
+        rig.store.ingest(envelope("PreToolUse", session: "a", ts: 2, extra: askQuestion))
+        #expect(controller.ui.approval.open == nil && controller.ui.approval.waiting.isEmpty)
+        #expect(controller.keyRows() == [.findQuestions, .jump("a")])
+
+        controller.handle(.tab(1))
+        #expect(controller.ui.hovered == .findQuestions)
+        controller.handle(.move(1))
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.handle(.move(-1))
+        #expect(controller.ui.hovered == .findQuestions)
+        controller.handle(.activate)
+        #expect(controller.ui.finderOpen && controller.ui.finderQuery == "is:question ")
+    }
+
     @Test func theNeedsYouHeaderOpensFinderWithAQuestionQuery() {
         let rig = Rig()
         let controller = rig.controller

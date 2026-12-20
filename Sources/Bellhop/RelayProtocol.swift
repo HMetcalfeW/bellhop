@@ -71,9 +71,13 @@ struct RelayConfig: Codable, Equatable {
 
     func approvalEnabled(bucket: String) -> Bool { Self.approvalEnabled(approval, bucket: bucket) }
 
-    /// The defaults live here once: an absent moment is on, an absent approval is off.
+    /// The agents whose alerts shipped while an absent moment meant on. An agent added later starts off.
+    static let alertsOnUnlessSaved: Set<String> = ["claude", "codex"]
+
+    /// The defaults live here once: an absent moment is on for `alertsOnUnlessSaved` and off for any
+    /// other agent, an absent approval is off.
     static func alertEnabled(_ alerts: [String: [String: Bool]], bucket: String, moment: String) -> Bool {
-        alerts[bucket]?[moment] ?? true
+        alerts[bucket]?[moment] ?? alertsOnUnlessSaved.contains(bucket)
     }
 
     static func approvalEnabled(_ approval: [String: Bool], bucket: String) -> Bool { approval[bucket] ?? false }

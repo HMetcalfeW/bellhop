@@ -1192,6 +1192,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.sounds)))
         rig.model.dragVolume(.began, 0.5)
         rig.panel.resignKey()
         #expect(rig.model.dragging, "only the text focus goes with key")

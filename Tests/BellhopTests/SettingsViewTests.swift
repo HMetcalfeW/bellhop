@@ -93,15 +93,18 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
     case .previewPicker(.defaultSound): false
     case .openPage, .appearance, .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
-         .libraryAction, .searchResult, .previewPicker, .smart(.chooseModel):
+         .libraryAction, .searchResult, .previewPicker, .smart(.chooseModel),
+         .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
+         // The Sounds sections scroll under the two master rows.
+         .editSlot, .playSlot:
         true
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
         action.inList || action == .retry
-    case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs, .clipControl,
+    case .open, .back, .toggleEnabled, .resetSlot, .tab, .librarySongs, .clipControl,
          .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-         .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-         .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
+         .phone, .smart,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
          .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
          .updatePrimary, .toggleUpdateChecks, .openReleases:
@@ -167,25 +170,63 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         }
     }
 
-    @Test func theMainPageIsAsTallAsSettingsMetricsSays() {
+    @Test func theMainPageFillsTheFullBodyWhateverTheSectionsAdd() {
         let ui = notchUI()
-        let page = SettingsMainPage(model: SettingsModel.demo(route: .main), ui: ui, height: nil)
-        // The groups, then a 16 pt foot: the content is 472 and the page fills the 488 body.
-        #expect(hostedHeight(of: page, width: Metrics.expandedWidth) == SettingsMetrics.mainHeight + SettingsMetrics.pageFoot)
-        #expect(SettingsMetrics.mainHeight == 472)
-        #expect(SettingsMetrics.mainHeight + SettingsMetrics.pageFoot == SettingsLayout.full)
+        let model = SettingsModel.demo(route: .main)
+        #expect(model.pageHeight == SettingsLayout.full)
+        #expect(ui.settingsPageHeight(model) == SettingsLayout.full)
+        #expect(SettingsMetrics.mainHeight(sections: SoundAgent.buckets().count) + SettingsMetrics.pageFoot > SettingsLayout.full,
+                "the four sections are taller than the page: they scroll")
+        let view = SettingsView(ui: ui).environment(\.settingsModel, model)
+        #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.full)
     }
 
-    @Test func aNoticeAddsItsLineToTheMainPageAndNothingElseDoes() {
+    @Test func aSnapshotOfTheMainPageDrawsTheListFromItsTopOrFromItsEnd() throws {
         let ui = notchUI()
-        let bare = hostedHeight(of: SettingsMainPage(model: SettingsModel.demo(route: .main), ui: ui, height: nil),
-                                width: Metrics.expandedWidth)
-        // A model that holds a notice (the editor's export error); the main page draws whatever `status` says.
-        let model = SettingsModel.demo(.clipNotice)
-        #expect(!model.status.text.isEmpty)
-        let noted = hostedHeight(of: SettingsMainPage(model: model, ui: ui, height: nil), width: Metrics.expandedWidth)
-        #expect(bare == SettingsMetrics.mainHeight + SettingsMetrics.pageFoot)
-        #expect(noted == bare + SettingsMetrics.statusHeight)
+        func render(atEnd: Bool) throws -> Shot {
+            let model = SettingsModel.demo(route: .main, listAtEnd: atEnd)
+            let renderer = ImageRenderer(content: frame(model, ui).environment(\.colorScheme, .dark))
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        let rest = try render(atEnd: false)
+        let end = try render(atEnd: true)
+        #expect(rest.width == end.width && rest.height == end.height)
+        // Each section's name row is 32 pt tall and the sections repeat every 128 pt, under the play and
+        // volume rows. Three show at once, so the page is drawn from the top when its first three names
+        // are the roster's first three, and from its end when they are the next three: the end shows the
+        // last section, which the top hides, and the first, which the end hides.
+        let ear = Metrics.ear(.expanded)
+        func name(_ section: Int) -> CGRect {
+            CGRect(x: ear + 20, y: pxNotch.height + 88 + 128 * CGFloat(section), width: 200, height: 32)
+        }
+        let shown = 3
+        #expect(SoundAgent.buckets().count == shown + 1, "the names below are the first three at rest and the last three from the end")
+        for section in 0..<shown - 1 {
+            #expect(end.matches(name(section), rest, name(section + 1)),
+                    "from the end the section at rest's position \(section + 1) is drawn \(section) up")
+        }
+        for section in 0..<shown {
+            #expect(!end.matches(name(2), rest, name(section)), "the last section is not the section at rest's position \(section)")
+        }
+        #expect(!end.matches(name(0), rest, name(0)), "the first section is gone from the end")
+        #expect(!rest.matches(name(0), rest, name(1)), "the names are drawn")
+        #expect(try render(atEnd: false).isEqual(to: rest), "a render is repeatable")
+        #expect(try render(atEnd: true).isEqual(to: end), "so is the render from the end")
+    }
+
+    @Test func theMainEndDemoStateIsTheOnlySoundsStateDrawnFromItsEnd() throws {
+        let ui = notchUI()
+        func render(_ state: SettingsDemoState) throws -> Shot {
+            let renderer = ImageRenderer(content: frame(SettingsModel.demo(state), ui).environment(\.colorScheme, .dark))
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        #expect(SettingsModel.demo(.mainEnd).listAtEnd)
+        for state in [SettingsDemoState.main, .mainHover, .mainOff, .mainLong] {
+            #expect(!SettingsModel.demo(state).listAtEnd, "\(state)")
+        }
+        #expect(!(try render(.mainEnd)).isEqual(to: try render(.main)), "the end shot differs from the top shot")
     }
 
     @Test func withoutAModelTheViewIsEmpty() {
@@ -233,7 +274,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .playDraft, .saveDraft, .openPage(.appearance), .appearance(.palette(.iris)),
         ]
         for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 17)
+        #expect(samples.filter(\.inList).count == 19, "the two slot targets are list rows")
+        #expect(!SettingsAction.toggleEnabled.inList, "the master switch stays above the list")
     }
 
     // MARK: Pages and Back
@@ -381,6 +423,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
 
     private static func hasList(_ ui: IslandUI) -> Bool { ui.listRegion != nil }
     private static func hasVolume(_ ui: IslandUI) -> Bool { ui.nativeRegions.contains { $0.kind == .drag } }
+    /// The Sounds page is up: its volume strip and the list under the master rows are both published.
+    private static func hasMainPage(_ ui: IslandUI) -> Bool { hasVolume(ui) && hasList(ui) }
     private static func hasField(_ ui: IslandUI) -> Bool { ui.nativeRegions.contains { $0.kind == .text } }
     private static func hasBack(_ ui: IslandUI) -> Bool { ui.targets.contains { $0.target == .settings(.back) } }
 
@@ -504,7 +548,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     }
 
     @Test func theMarkColumnPlaysAndTheRestOfTheRowEdits() async throws {
-        let c = try await controller(for: SettingsModel.demo(route: .main), ready: Self.hasVolume)
+        let c = try await controller(for: SettingsModel.demo(route: .main), ready: Self.hasMainPage)
         let playable = SoundSlot(bucket: "codex", moment: .finished)
         let row = try #require(frame(of: .editSlot(playable), in: c))
         #expect(row.width == 540 && row.height == 32)
@@ -517,8 +561,11 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     }
 
     @Test func aSilentSlotsMarkColumnEditsBecauseThereIsNothingToPlay() async throws {
-        let c = try await controller(for: SettingsModel.demo(route: .main), ready: Self.hasVolume)
-        let silent = SoundSlot(bucket: "other", moment: .error)
+        // The demo's silent slot is below the fold, so silence one that shows.
+        let model = SettingsModel.demo(route: .main)
+        let silent = SoundSlot(bucket: "claude", moment: .error)
+        model.store.update { $0.set(SoundChoice.none, bucket: silent.bucket, moment: silent.moment) }
+        let c = try await controller(for: model, ready: Self.hasMainPage)
         let row = try #require(frame(of: .editSlot(silent), in: c))
         #expect(frame(of: .playSlot(silent), in: c) == nil)
         #expect(c.hit(CGPoint(x: row.minX + 17, y: row.midY)) == .settings(.editSlot(silent)))
@@ -618,7 +665,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: scrolled.midX, y: scrolled.midY)) == .settings(.librarySongs))
     }
 
-    @Test func aNoticeTakesTheFootBackFromTheListAndTheMainPageHasNoList() async throws {
+    @Test func aNoticeTakesTheFootBackFromTheList() async throws {
         let c = try await controller(for: SettingsModel.demo(.searchError), ready: Self.hasList)       // a picker holding a notice
         let region = try #require(c.ui.listRegion)
         let foot = SettingsMetrics.statusHeight + SettingsMetrics.pageFoot
@@ -626,11 +673,16 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         // Under the notice nothing is a list row any more.
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - foot + 4)) == nil)
+    }
 
-        // The volume strip is the control: it is published by the same update, so the absence of a list is read from it.
-        let main = try await controller(for: SettingsModel.demo(route: .main), ready: Self.hasVolume)
-        #expect(main.ui.listRegion == nil)
-        #expect(main.hit(CGPoint(x: 300, y: bottom - 2)) == nil)
+    @Test func theMainPagesSectionsScrollUnderTheTwoMasterRowsToTheIslandsBottomEdge() async throws {
+        let c = try await controller(for: SettingsModel.demo(route: .main), ready: Self.hasMainPage)
+        let region = try #require(c.ui.listRegion)
+        let masters = SettingsMetrics.pageInset + 2 * SettingsMetrics.playRowHeight
+        #expect(abs(region.minY - (pxNotch.height + masters)) < 0.5, "the list starts under the volume row")
+        #expect(abs(region.maxY - bottom) < 0.5, "and ends at the island's edge")
+        let volume = try #require(c.ui.nativeRegions.first { $0.kind == .drag })
+        #expect(volume.rect.maxY <= region.minY, "the volume strip is not part of the list")
     }
 }
 
@@ -661,6 +713,18 @@ struct Shot: Sendable, CustomStringConvertible {
         height = h
         bytes = data
     }
+
+    /// Whether `rect` of this shot is the same pixels as `other` of another shot, the two the same size.
+    nonisolated func matches(_ rect: CGRect, _ shot: Shot, _ other: CGRect) -> Bool {
+        for dy in 0..<Int(rect.height) { for dx in 0..<Int(rect.width) {
+            let a = at(rect.minX + CGFloat(dx), rect.minY + CGFloat(dy)), b = shot.at(other.minX + CGFloat(dx), other.minY + CGFloat(dy))
+            if a != b { return false }
+        } }
+        return true
+    }
+
+    /// Whether every pixel matches another render's.
+    nonisolated func isEqual(to other: Shot) -> Bool { width == other.width && height == other.height && bytes == other.bytes }
 
     /// The pixel at a point (top-left origin, in points).
     nonisolated func at(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int) {
@@ -767,6 +831,9 @@ struct Shot: Sendable, CustomStringConvertible {
         #expect(activateInk > 80, "the Return hint fits inside the island")
     }
 
+    /// The sections the main page shows at rest: the list scrolls and "Other agents" is below the fold.
+    private let restSections = 3
+
     /// Where a main-page row's dot sits: the mark column's centre at (28, 120 + 128 x section + 32 x row + 16).
     private func dot(section: Int, row: Int) -> CGPoint {
         CGPoint(x: ear + 28, y: pxNotch.height + 120 + 128 * CGFloat(section) + 32 * CGFloat(row) + 16)
@@ -782,7 +849,7 @@ struct Shot: Sendable, CustomStringConvertible {
 
     @Test func aSlotRowDrawsItsMomentDotInTheMarkColumn() throws {
         let px = try shot(.main)
-        for (section, _) in SoundAgent.buckets.enumerated() {
+        for section in 0..<restSections {
             for (row, moment) in SoundMoment.allCases.enumerated() {
                 let p = dot(section: section, row: row)
                 #expect(px.isColour(p.x, p.y, momentHex(moment)), "section \(section) row \(row) \(px.at(p.x, p.y))")
@@ -795,7 +862,7 @@ struct Shot: Sendable, CustomStringConvertible {
     @Test(arguments: [(SettingsDemoState.main, 9), (.mainHover, 8), (.mainOff, 9), (.mainLong, 9)])
     func hueAppearsOnlyInsideSettingsDotsOnTheMainPage(state: SettingsDemoState, lit expected: Int) async throws {
         let px = try shot(state)
-        let dots = SoundAgent.buckets.indices.flatMap { s in SoundMoment.allCases.indices.map { dot(section: s, row: $0) } }
+        let dots = (0..<restSections).flatMap { s in SoundMoment.allCases.indices.map { dot(section: s, row: $0) } }
         #expect(dots.count == 9)
         let body = self.body
         let coloured = await px.scan { $0.chroma(in: body, over: 24) }
@@ -806,7 +873,7 @@ struct Shot: Sendable, CustomStringConvertible {
     }
 
     @Test(arguments: [
-        SettingsDemoState.builtin, .builtinNoMatch, .files, .filesEmpty, .filesDeleteConfirm, .filesDeleteFailure,
+        SettingsDemoState.builtin, .pickerAntigravity, .builtinNoMatch, .files, .filesEmpty, .filesDeleteConfirm, .filesDeleteFailure,
         .library, .libraryPlaylists, .libraryOpen,
         .libraryLoading, .libraryBlocked, .search, .searchIdle, .searchNone, .searchError, .searchFailed,
         .clip, .clipLong, .clipLoading, .clipError, .clipNotice,
@@ -822,7 +889,8 @@ struct Shot: Sendable, CustomStringConvertible {
         #expect(ys.max()! < pxNotch.height, "\(state): the dot is not in the notch band")
         #expect(xs.min()! > body.midX, "\(state): the dot is not on the crumb's side")
         let centre = CGPoint(x: (xs.min()! + xs.max()!) / 2, y: (ys.min()! + ys.max()!) / 2)
-        #expect(px.isColour(centre.x, centre.y, Phase.yourTurn.tintHex), "\(state): the moment is Finished")
+        let moment = state == .pickerAntigravity ? Phase.attention : Phase.yourTurn
+        #expect(px.isColour(centre.x, centre.y, moment.tintHex), "\(state): the crumb's dot is its moment's colour")
     }
 
     // MARK: The header band

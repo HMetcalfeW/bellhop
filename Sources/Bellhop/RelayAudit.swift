@@ -103,7 +103,7 @@ final class RelayAudit: @unchecked Sendable {
             "ts": ISO8601DateFormatter().string(from: date),
             "event": entry.event.rawValue,
         ]
-        if let agent = entry.agent { object["agent"] = SoundAgent.bucket(agent) }
+        if let agent = entry.agent { object["agent"] = AgentID(rawValue: agent).descriptor != nil ? agent : "other" }
         if let sid = clean(entry.sid, allowed: ASCIIName.isURLSafe, limit: 8, prefix: true) { object["sid"] = sid }
         if let rid = clean(entry.rid, allowed: ASCIIName.isURLSafe, limit: 32) { object["rid"] = rid }
         if let tool = entry.tool { object["tool"] = toolLabel(tool) }

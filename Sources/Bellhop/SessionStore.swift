@@ -41,14 +41,14 @@ enum Paths {
 @Observable
 final class SessionStore {
     private(set) var sessions: [String: AgentSession] = [:]
-    private(set) var liveHookAgents: Set<HookAgent> = []
+    private(set) var liveHookAgents: Set<AgentID> = []
     /// Incremented whenever a live session is added, removed, or reset to a new session lifetime.
     private(set) var lifecycleGeneration: UInt64 = 0
     /// Incremented whenever any live session's terminal routing evidence, directory, origin, or pin changes.
     private(set) var routingRevision: UInt64 = 0
     @ObservationIgnored private var sessionRoutingRevisions: [String: UInt64] = [:]
-    @ObservationIgnored private(set) var liveSessionHookAgents: Set<HookAgent> = []
-    @ObservationIgnored private var hookReceiptRevisions: [HookAgent: Int] = [:]
+    @ObservationIgnored private(set) var liveSessionHookAgents: Set<AgentID> = []
+    @ObservationIgnored private var hookReceiptRevisions: [AgentID: Int] = [:]
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
@@ -70,6 +70,9 @@ final class SessionStore {
     @ObservationIgnored var generatedTitleLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> String?)?
     /// Finds a model and a Codex originator outside the hook stream, same arguments as `titleLookup`.
     @ObservationIgnored var detailsLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> TitleLookup.Details?)?
+    /// Finds a Claude subagent's model and effort from the session transcript's path and its agent id.
+    /// Nil (the default, so tests and snapshots never read a real home) turns it off.
+    @ObservationIgnored var subagentMetaLookup: ((_ transcriptPath: String, _ agentID: String) -> ClaudeSubagentMeta.Info?)?
     @ObservationIgnored private var timer: Timer?
     /// Replayed from the spool and not yet confirmed by a live event.
     @ObservationIgnored private var restored: Set<String> = []
@@ -138,6 +141,20 @@ final class SessionStore {
     @ObservationIgnored private var pendingDetails: [String: Int] = [:]
     @ObservationIgnored private var codexSubagents = CodexSubagents()
     @ObservationIgnored private var codexMetadataRequests: [String: UUID] = [:]
+    /// Reads of a subagent's model so far: per Claude session then agent id, and per Codex worker id.
+    /// The counts stay until the session (Claude) or worker (Codex) is removed, so a subagent that
+    /// leaves the list and comes back does not get a fresh allowance.
+    @ObservationIgnored private var claudeSubagentReads: [String: [String: SubagentModelRead]] = [:]
+    @ObservationIgnored private var codexModelReads: [String: SubagentModelRead] = [:]
+    private static let subagentModelReadLimit = 3
+    /// Codex writes a worker's thread row some moments after its first event.
+    private static let codexModelReadSpacing: TimeInterval = 2
+
+    private struct SubagentModelRead {
+        var attempts = 0
+        var inFlight: UUID?
+        var lastStartedAt: Date?
+    }
     @ObservationIgnored private var codexRequestCutoffs: [String: Date] = [:]
     @ObservationIgnored private var codexWorkerCutoffs: [String: Date] = [:]
     @ObservationIgnored private var codexRolloutBatches: [String: CodexRolloutBatch] = [:]
@@ -872,6 +889,7 @@ final class SessionStore {
         }
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
                         transcriptPath: ev["transcript_path"] as? String)
+        readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
         if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
@@ -1006,7 +1024,9 @@ final class SessionStore {
 
     private func recordHookReceipt(_ envelope: [String: Any], fromWorker: Bool = false) {
         guard envelope["synthetic"] as? Bool != true,
-              let name = envelope["agent"] as? String, let agent = HookAgent(rawValue: name) else { return }
+              let name = envelope["agent"] as? String else { return }
+        let agent = AgentID(rawValue: name)
+        guard agent.support(.hookInstall).isAvailable else { return }
         hookReceiptRevisions[agent, default: 0] += 1
         if !fromWorker, !liveSessionHookAgents.contains(agent) {
             liveSessionHookAgents.insert(agent)
@@ -1018,10 +1038,10 @@ final class SessionStore {
         }
     }
 
-    func hookReceiptRevision(for agent: HookAgent) -> Int { hookReceiptRevisions[agent] ?? 0 }
+    func hookReceiptRevision(for agent: AgentID) -> Int { hookReceiptRevisions[agent] ?? 0 }
 
     /// Keep an event that arrived while the hook command was running.
-    func resetHookReceipt(for agent: HookAgent, ifUnchangedSince revision: Int) {
+    func resetHookReceipt(for agent: AgentID, ifUnchangedSince revision: Int) {
         guard hookReceiptRevision(for: agent) == revision, liveHookAgents.contains(agent) else { return }
         liveHookAgents.remove(agent)
         liveSessionHookAgents.remove(agent)
@@ -1094,6 +1114,7 @@ final class SessionStore {
         if let path, meta == nil {
             readCodexChildMetadata(childID, path: path, at: time, retry: name == "SubagentStart" && !replay)
         }
+        readCodexChildModel(childID, at: time)
         return accepted
     }
 
@@ -1203,6 +1224,79 @@ final class SessionStore {
                     self.metadataRetry { [weak self] in
                         deliver { [weak self] in
                             self?.readCodexChildMetadata(id, path: path, at: time, retry: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The worker's id is its rollout thread id (`CodexRollout.subagentMeta` accepts a rollout only when
+    /// its `session_meta` id equals it), which is the key of the thread's row in Codex's database.
+    private func readCodexChildModel(_ id: String, at time: Date) {
+        guard let lookup = detailsLookup, codexSubagents.needsModel(id) else { return }
+        var read = codexModelReads[id] ?? SubagentModelRead()
+        guard read.inFlight == nil, read.attempts < Self.subagentModelReadLimit else { return }
+        let now = clock()
+        if let last = read.lastStartedAt, now.timeIntervalSince(last) < Self.codexModelReadSpacing { return }
+        let token = UUID()
+        read.attempts += 1
+        read.inFlight = token
+        read.lastStartedAt = now
+        codexModelReads[id] = read
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            let model = lookup(CodexHistory.agent, id, nil)?.model
+            deliver { [weak self] in
+                guard let self, self.codexModelReads[id]?.inFlight == token else { return }
+                self.codexModelReads[id]?.inFlight = nil
+                if self.codexSubagents.setModel(id, model) { self.syncCodexSubagents(at: time) }
+            }
+        }
+    }
+
+    /// Reads the model and effort of the subagent `event` names, when its row has no model yet.
+    /// `retry` tries once more after a pause when the first read finds nothing, because Claude Code
+    /// can announce a subagent before it writes the file. A subagent that has ended by the time the
+    /// result arrives is not brought back.
+    private func readClaudeSubagentMeta(session id: String, event ev: [String: Any], retry: Bool) {
+        guard let session = sessions[id], session.agent == "claude" else { return }
+        // A read still out for a subagent that has left the list is abandoned; its count stays.
+        let live = Set(session.subagents.map(\.id))
+        for agentID in claudeSubagentReads[id]?.keys.filter({ !live.contains($0) }) ?? [] {
+            claudeSubagentReads[id]?[agentID]?.inFlight = nil
+        }
+        guard let agentID = AgentSession.agentID(ev), let path = ev["transcript_path"] as? String, !path.isEmpty else { return }
+        readClaudeSubagentMeta(session: id, agentID: agentID, transcriptPath: path, retry: retry)
+    }
+
+    private func readClaudeSubagentMeta(session id: String, agentID: String, transcriptPath path: String, retry: Bool) {
+        guard let lookup = subagentMetaLookup, let context = sessionContexts[id],
+              let subagent = sessions[id]?.subagents.first(where: { $0.id == agentID }), subagent.model == nil else { return }
+        var read = claudeSubagentReads[id]?[agentID] ?? SubagentModelRead()
+        guard read.inFlight == nil, read.attempts < Self.subagentModelReadLimit else { return }
+        let token = UUID()
+        read.attempts += 1
+        read.inFlight = token
+        claudeSubagentReads[id, default: [:]][agentID] = read
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            let info = lookup(path, agentID)
+            deliver { [weak self] in
+                guard let self, self.claudeSubagentReads[id]?[agentID]?.inFlight == token else { return }
+                self.claudeSubagentReads[id]?[agentID]?.inFlight = nil
+                guard self.sessionContexts[id] == context, var current = self.sessions[id],
+                      let i = current.subagents.firstIndex(where: { $0.id == agentID }) else { return }
+                if let info {
+                    let before = current.subagents[i]
+                    if before.model == nil { current.subagents[i].model = info.model }
+                    if before.effort == nil { current.subagents[i].effort = info.effort }
+                    if current.subagents[i] != before { self.sessions[id] = current }
+                }
+                if info == nil, retry {
+                    self.metadataRetry { [weak self] in
+                        deliver { [weak self] in
+                            self?.readClaudeSubagentMeta(session: id, agentID: agentID, transcriptPath: path, retry: false)
                         }
                     }
                 }
@@ -2163,6 +2257,7 @@ final class SessionStore {
 
     private func discardCodexWorker(_ child: Subagent, at time: Date? = nil) {
         codexMetadataRequests[child.id] = nil
+        codexModelReads[child.id] = nil
         // The hook can already have saved its next callback before the store receives it.
         try? CodexSpool.discard(child.id, worker: true, in: codexSpool, home: codexHome,
                                 at: time ?? child.lastSeenAt)
@@ -2177,6 +2272,7 @@ final class SessionStore {
             routingRevision &+= 1
         }
         sessionRoutingRevisions[id] = nil
+        claudeSubagentReads[id] = nil
         codexOwnRolloutChecks.remove(id)
         codexWorkerRollouts[id] = nil
         if !preserveDetachedWorker { codexProvisionalWorkers[id] = nil }

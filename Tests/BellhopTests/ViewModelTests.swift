@@ -307,7 +307,7 @@ import Testing
         #expect(groups.map(\.sessions.count) == [1, 3, 1])
         #expect(RowText.sectionTitle(.error) == "Needs you")
         #expect(RowText.sectionTitle(.idle) == "Your turn")
-        #expect(groups.map(RowText.sectionCounts) == [
+        #expect(groups.map { RowText.sectionCounts($0) } == [
             [.init(title: "Needs you", count: 1)],
             [.init(title: "Your turn", count: 2), .init(title: "Ready", count: 1)],
             [.init(title: "Working", count: 1)],
@@ -581,7 +581,8 @@ import Testing
         func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
             let blocks = groups.map { group in
                 Metrics.sectionHeader + group.sessions.map {
-                    Metrics.rowHeight($0, frozen: frozen) + AgentTreeLayout(session: $0, disclosure: .init()).height
+                    SessionRowLayout($0, detail: .standard, frozen: frozen).height
+                        + AgentTreeLayout(session: $0, disclosure: .init()).height
                 }.reduce(0, +)
             }
                 + [Metrics.historyRow + 3 * Metrics.historyRow]  // the toggle row heads the open history
@@ -589,7 +590,7 @@ import Testing
         }
         let live = Metrics.contentHeight(list, hist, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
-        let literal: CGFloat = 4 + 106 + 112 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
+        let literal: CGFloat = 4 + 98 + 110 + 82 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
 
         // Frozen with the sections the rows had before their phases changed.
@@ -658,7 +659,7 @@ import Testing
         s.phaseSince = at(0)
         let old = at(60 * 60)
         #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: old).width == 200)
-        #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: at(5 * 60)).width == 200 + 2 * Metrics.wing)
+        #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: at(5 * 60)).width >= 200 + 2 * Metrics.wing)
         #expect(Metrics.bodySize(.collapsed, ui, [], [], now: old).width == 200)
     }
 

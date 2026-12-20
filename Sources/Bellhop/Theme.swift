@@ -2,7 +2,7 @@ import CoreGraphics
 import SwiftUI
 
 // Classic uses flat black, with text in white at four levels. State colour belongs to the state
-// dots, the count in the collapsed island and the amber decision bell:
+// dots, short status labels on gradient rows, the count in the collapsed island and the amber decision bell:
 //
 //   needs you  amber   · you have a decision to make
 //   your turn  green   · the agent is done and waiting for you
@@ -77,6 +77,39 @@ enum Theme {
     static let decisionBell = Color(hex: needsYouHex)
     static let islandGradientTextOpacity = 0.90
     static let islandGradientUsageBacking = surface.opacity(0.45)
+    static let sessionStateBackingHex = "232328"
+    static let sessionStateBacking = Color(hex: sessionStateBackingHex)
+
+    struct SessionStateTint: Equatable {
+        let dot: String
+        let label: String
+    }
+
+    static func sessionStateTint(_ phase: Phase, preferences: AppearancePreferences) -> SessionStateTint? {
+        guard let stops = preferences.gradientStops else { return nil }
+        let dot: String
+        let label: String
+        switch phase {
+        case .attention: (dot, label) = (needsYouHex, "FFC362")
+        case .error: (dot, label) = (errorHex, "FF847E")
+        case .yourTurn:
+            label = stateTint(stops.base, neutral: "FFFFFF", amount: 0.78)
+            dot = label
+        case .working:
+            label = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.60)
+            dot = label
+        case .idle:
+            label = stateTint(stops.base, neutral: "C1C1CA", amount: 0.88)
+            dot = label
+        }
+        return SessionStateTint(dot: dot, label: label)
+    }
+
+    private static func stateTint(_ color: String, neutral: String, amount: Double) -> String {
+        let rgb = ColorMath.mix(ColorMath.rgb(color), ColorMath.rgb(neutral), amount)
+        return String(format: "%02X%02X%02X", Int((rgb.r * 255).rounded()),
+                      Int((rgb.g * 255).rounded()), Int((rgb.b * 255).rounded()))
+    }
 
     static let initialCustomStops = AppearancePreferences.GradientStops(base: "566AFF", light: "F7A1BC", shadow: "A42ADE")!
 
@@ -92,6 +125,7 @@ enum Theme {
         case .ember: Stops(base: "E23468", light: "FFB455", shadow: "8B3FFF")
         case .jade: Stops(base: "10977A", light: "B9FC75", shadow: "1381E3")
         case .pearl: Stops(base: "8595BC", light: "FFE6CF", shadow: "C79AB9")
+        case .dune: Stops(base: "D0A878", light: "FFE3BC", shadow: "725A50")
         case .custom: custom
         }
     }

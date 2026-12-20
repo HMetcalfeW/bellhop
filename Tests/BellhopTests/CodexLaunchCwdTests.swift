@@ -151,7 +151,8 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
         owner.openFiles = ["/rollout-fixture-\(thread).jsonl"]
         let sources = codexProcessFixture([owner, owner])
         let found = CodexTerminals.Terminal(pid: 70, tty: "ttys70", bundle: "com.apple.Terminal",
-                                            env: ["__CFBundleIdentifier": "com.apple.Terminal"])
+                                            env: ["__CFBundleIdentifier": "com.apple.Terminal"],
+                                            identity: owner.identity)
         #expect(CodexTerminals.jumpMatch(for: movedSession(), sources: sources) == .found(found, evidence: .exact))
     }
 

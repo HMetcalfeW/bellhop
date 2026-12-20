@@ -222,6 +222,48 @@ final class Clock {
         #expect(r.output.plays.map { $0.url.lastPathComponent } == ["Glass.aiff", "Ping.aiff", "Submarine.aiff"])
     }
 
+    @Test(arguments: [(SoundMoment.attention, "Submarine"), (.finished, "Bottle"), (.error, "Funk")])
+    func anAntigravityEventSoundsAsItDidInTheSharedBucket(moment: SoundMoment, shared: String) {
+        let r = rig()
+        r.player.play(agent: "agy", moment: moment)
+        r.clock.t += 20
+        r.player.play(agent: "gemini", moment: moment)
+        #expect(r.output.plays.map { $0.url.lastPathComponent } == ["\(shared).aiff", "\(shared).aiff"])
+        #expect(r.output.plays[0].volume == r.output.plays[1].volume)
+    }
+
+    @Test(arguments: SoundMoment.allCases)
+    func anAntigravityEventFollowsOthersSavedChoiceExactlyAsUnknownAgentsDo(moment: SoundMoment) {
+        let r = rig()
+        r.store.update { $0.set(.builtin("system/Hero"), bucket: "other", moment: moment) }
+        r.player.play(agent: "agy", moment: moment)
+        r.clock.t += 20
+        r.player.play(agent: "gemini", moment: moment)
+        #expect(r.output.plays.map { $0.url.lastPathComponent } == ["Hero.aiff", "Hero.aiff"])
+        r.store.update { $0.set(.builtin("system/Glass"), bucket: "agy", moment: moment) }
+        r.clock.t += 20
+        r.player.play(agent: "agy", moment: moment)
+        #expect(r.output.plays.last?.url.lastPathComponent == "Glass.aiff", "its own choice wins")
+    }
+
+    @Test func otherAgentsChoiceNeverReachesClaudeOrCodex() {
+        let r = rig()
+        for moment in SoundMoment.allCases { r.store.update { $0.set(.builtin("system/Hero"), bucket: "other", moment: moment) } }
+        r.player.play(agent: "claude", moment: .attention)
+        r.clock.t += 20
+        r.player.play(agent: "codex", moment: .attention)
+        #expect(r.output.plays.map { $0.url.lastPathComponent } == ["Glass.aiff", "Ping.aiff"])
+    }
+
+    @Test func antigravityAndUnknownAgentsHaveSeparateCooldowns() {
+        let r = rig()
+        r.player.play(agent: "agy", moment: .finished)
+        r.clock.t += 5
+        r.player.play(agent: "gemini", moment: .finished)      // another bucket: heard
+        r.player.play(agent: "agy", moment: .finished)         // inside its own 10 s: dropped
+        #expect(r.output.plays.count == 2)
+    }
+
     @Test func aThirteenSecondFileSoundsForThreeSecondsWithTheTailFade() throws {
         let r = rig()
         r.output.durations["Glass.aiff"] = 13

@@ -47,6 +47,7 @@ struct JumpRecovery {
 
 struct IslandScrollRequest: Equatable {
     let target: IslandTarget
+    var detailsHeight: CGFloat? = nil
     let id = UUID()
 }
 
@@ -94,6 +95,7 @@ final class IslandUI {
         }
     }
     var scrollRequest: IslandScrollRequest?
+    var sessionDetails: [String: SessionDetailLayout] = [:]
     var agentTree = AgentTreeDisclosure()
     @ObservationIgnored var agentTreeParents: [String: [String: String]] = [:]
     /// The settings view replaces the session list. The mode stays `.expanded`.
@@ -101,6 +103,13 @@ final class IslandUI {
     /// The settings state. Nil until the first gear press; the mount reads it from here.
     var settingsModel: SettingsModel?
     var availableSettingsHeight: CGFloat = .infinity
+
+    var surfaceAppearance: AppearancePreferences {
+        if settingsOpen, let settingsModel, settingsModel.route == .appearance {
+            return settingsModel.appearancePreview
+        }
+        return appearance.preferences
+    }
 
     func settingsPageHeight(_ model: SettingsModel?) -> CGFloat {
         let recovery = jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight
@@ -226,17 +235,22 @@ struct FrozenOrder: Equatable {
     var slots: [String: Int] = [:]
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
+    var sessionHeights: [String: CGFloat] = [:]
+    let detail: AppearancePreferences.Detail
     var treeHeights: [String: CGFloat] = [:]
     /// The agent rows each tree drew, so an agent started under the freeze takes no row's slot.
     var treeRows: [String: Set<String>] = [:]
 
-    init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init()) {
+    init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init(),
+         detail: AppearancePreferences.Detail = .standard) {
+        self.detail = detail
         let labels = RowLabels(groups.flatMap(\.sessions))
         var slot = 0
         for g in groups {
             for s in g.sessions {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
+                sessionHeights[s.id] = SessionRowLayout(s, detail: detail).height
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 let tree = AgentTreeLayout(session: s, disclosure: agentTree)
                 treeHeights[s.id] = tree.height
@@ -253,6 +267,7 @@ enum Metrics {
     static let wing: CGFloat = 44
     static let expandedWidth: CGFloat = 560
     static let peekWidth: CGFloat = 480
+    static let decisionPeekRow: CGFloat = 78
     static let footer: CGFloat = 18
     static let maxList: CGFloat = 640
     static let jumpRecoveryHeight: CGFloat = 56
@@ -367,11 +382,27 @@ enum Metrics {
         return groups
     }
 
+    /// A pinned request supplies the session row, and the list shows any expanded details or agent tree.
+    static func listGroups(_ groups: [SessionGroup], represented: Set<String>, frozen: FrozenOrder?,
+                           agentTree: AgentTreeDisclosure, sessionDetails: [String: SessionDetailLayout] = [:]) -> [SessionGroup] {
+        groups.compactMap { group in
+            let sessions = group.sessions.filter {
+                !represented.contains($0.id) || sessionDetails[$0.id] != nil
+                    || AgentTreeLayout(session: $0, disclosure: agentTree, frozen: frozen).height > 0
+            }
+            return sessions.isEmpty ? nil : SessionGroup(title: group.title, sessions: sessions)
+        }
+    }
+
     static func questionControl(in groups: [SessionGroup], live: [AgentSession]) -> (sectionID: String, count: Int)? {
         // A freeze can keep a new question outside Needs you, or leave it without that heading entirely.
         guard let section = groups.first(where: { $0.title == RowText.sectionTitle(.attention) }) ?? groups.first else { return nil }
         let count = live.reduce(0) { $0 + ($1.openQuestions?.count ?? 0) }
         return count > 0 ? (section.id, count) : nil
+    }
+
+    static func showsListHeading(_ group: SessionGroup, represented: Set<String>, questionSection: String?) -> Bool {
+        group.id == questionSection || group.sessions.contains { !represented.contains($0.id) }
     }
 
     /// Recent sessions not already live. Unexpanded it returns one past the limit, which is how the
@@ -400,12 +431,20 @@ enum Metrics {
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                               historyOpen: Bool = false, historyExpanded: Bool = false,
                               frozen: FrozenOrder? = nil, setup: SetupGuide? = nil,
-                              agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
-        let labels = RowLabels(ss)
-        var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
-            sectionHeader + g.sessions.map {
-                rowHeight($0, labels: labels, frozen: frozen)
-                    + AgentTreeLayout(session: $0, disclosure: agentTree, frozen: frozen).height
+                              agentTree: AgentTreeDisclosure = .init(),
+                              detail: AppearancePreferences.Detail = .standard,
+                              sessionDetails: [String: SessionDetailLayout] = [:],
+                              represented: Set<String> = []) -> CGFloat {
+        let groups = listGroups(Self.groups(ss, frozen: frozen), represented: represented, frozen: frozen,
+                                agentTree: agentTree, sessionDetails: sessionDetails)
+        let questionSection = questionControl(in: groups, live: ss)?.sectionID
+        var blocks: [CGFloat] = groups.map { g in
+            let heading = showsListHeading(g, represented: represented, questionSection: questionSection) ? sectionHeader : 0
+            return heading + g.sessions.map {
+                let extra = AgentTreeLayout(session: $0, disclosure: agentTree, frozen: frozen).height
+                    + (sessionDetails[$0.id]?.height ?? 0)
+                guard !represented.contains($0.id) else { return extra }
+                return SessionRowLayout($0, detail: detail, frozen: frozen).height + extra
             }.reduce(0, +)
         }
         if ss.isEmpty {
@@ -425,9 +464,13 @@ enum Metrics {
     static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                            historyOpen: Bool = false, historyExpanded: Bool = false,
                            frozen: FrozenOrder? = nil, setup: SetupGuide? = nil,
-                           agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
+                           agentTree: AgentTreeDisclosure = .init(),
+                           detail: AppearancePreferences.Detail = .standard,
+                           sessionDetails: [String: SessionDetailLayout] = [:],
+                           represented: Set<String> = []) -> CGFloat {
         min(contentHeight(ss, hist, historyOpen: historyOpen,
-                          historyExpanded: historyExpanded, frozen: frozen, setup: setup, agentTree: agentTree), maxList)
+                          historyExpanded: historyExpanded, frozen: frozen, setup: setup, agentTree: agentTree,
+                          detail: detail, sessionDetails: sessionDetails, represented: represented), maxList)
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
@@ -435,12 +478,15 @@ enum Metrics {
         let n = ui.notch
         switch m {
         case .collapsed:
-            // A notice lights the island the way a session does, so the wings open for it too.
-            if ui.notices.isEmpty, ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
-            return CGSize(width: n.width + 2 * wing, height: n.height)
+            let bell = IslandBellSummary(ss, localWaiting: ui.approval.waiting, now: now)
+            let wings = bell.wingWidth(notice: !ui.notices.isEmpty)
+            return CGSize(width: n.width + 2 * wings, height: n.height)
         case .peek:
             let labels = RowLabels(ss)
-            let row = ss.first { $0.id == ui.peekID }.map { rowHeight($0, peek: true, labels: labels) } ?? rowBase
+            let row = ss.first { $0.id == ui.peekID }.map {
+                DecisionPeekContent($0, localWaiting: ui.approval.waiting) != nil
+                    ? decisionPeekRow : rowHeight($0, peek: true, labels: labels)
+            } ?? rowBase
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
@@ -453,9 +499,12 @@ enum Metrics {
                 return SettingsView.bodySize(notch: n, pageHeight: pageHeight + recovery)
             }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
+            let approval = ApprovalListPresentation(ui, sessions: ss)
             let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen,
-                                  setup: ui.setup, agentTree: ui.agentTree)
+                                  setup: ui.setup, agentTree: ui.agentTree,
+                                  detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
+                                  represented: approval.represented)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
             return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui) + approvalHeight(ui), maxList) + usage + footer)
         }
@@ -553,11 +602,9 @@ struct IslandView: View {
         // shows between it and the notch's edge.
         let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
-        let quiet = RowText.isQuiet(sessions, now: now)
-
-        return content(mode, sessions, hist, quiet: quiet, now: now)
+        return content(mode, sessions, hist, now: now)
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
-                                    preferences: ui.appearance.preferences, bleed: grow))
+                                    preferences: ui.surfaceAppearance, bleed: grow))
             .animation(spring, value: mode)
             .animation(spring, value: size)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -577,10 +624,10 @@ struct IslandView: View {
     }
 
     @ViewBuilder
-    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], quiet: Bool, now: Date) -> some View {
+    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date) -> some View {
         switch mode {
         case .collapsed:
-            CollapsedView(sessions: sessions, ui: ui, quiet: quiet, notice: !ui.notices.isEmpty)
+            CollapsedView(sessions: sessions, ui: ui, now: now, notice: !ui.notices.isEmpty)
                 .opacity(ui.hovering ? Motion.hoverAckOpacityTo : Motion.hoverAckOpacityFrom)
                 .islandTarget(.open)
                 .transition(.opacity.animation(Motion.contentIn))
@@ -642,34 +689,37 @@ extension AnyTransition {
 struct CollapsedView: View {
     let sessions: [AgentSession]
     let ui: IslandUI
-    var quiet = false
+    let now: Date
     /// A status notice is showing: a grey ring apart from the session dots, and nothing in the count.
     var notice = false
-    static let placement = NoticePlacement.rightEdge
 
     var body: some View {
-        let lit = !sessions.isEmpty && !quiet
-        HStack(spacing: 0) {
-            if lit || notice {
-                HStack(spacing: 4) {
-                    if lit {
-                        ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { _, phase in
-                            StateDot(phase: phase, diameter: 5)
+        let bell = IslandBellSummary(sessions, localWaiting: ui.approval.waiting, now: now)
+        let wing = bell.wingWidth(notice: notice)
+        Group {
+            if wing > 0 {
+                HStack(spacing: 0) {
+                    sessionCount(bell)
+                        .padding(.leading, IslandBellSummary.wingInset)
+                        .frame(width: wing, alignment: .leading)
+
+                    Spacer(minLength: ui.cameraHousing.width)
+
+                    HStack(spacing: IslandBellSummary.wingSpacing) {
+                        if let status = bell.status {
+                            StateWord(text: status.rawValue, phase: status.phase, dot: status == .failed)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(status.rawValue)
                         }
+                        if bell.waitingCount > 0 {
+                            DecisionBell(count: bell.waitingCount)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if notice { NoticeMark() }
                     }
-                    if notice, Self.placement == .leftEnd {
-                        if lit { Color.clear.frame(width: 6, height: 1) }
-                        NoticeMark()
-                    }
-                }
-                .padding(.leading, 14)
-                Spacer(minLength: 0)
-                if lit {
-                    RightWing(sessions: sessions)
-                        .padding(.trailing, notice && Self.placement == .rightEdge ? 10 : 14)
-                }
-                if notice, Self.placement == .rightEdge {
-                    NoticeMark().padding(.trailing, 14)
+                    .padding(.trailing, IslandBellSummary.wingInset)
+                    .frame(width: wing, alignment: .trailing)
                 }
             } else {
                 Color.clear
@@ -677,33 +727,34 @@ struct CollapsedView: View {
         }
         .frame(height: ui.notch.height)
     }
-}
 
-enum NoticePlacement { case leftEnd, rightEdge }
-
-/// A notice, not a session: a hollow grey ring, so it is not read as a state dot or a waiting row.
-struct NoticeMark: View {
-    var body: some View {
-        Circle()
-            .strokeBorder(Theme.text2, lineWidth: 1.25)
-            .frame(width: 6, height: 6)
-            .accessibilityLabel("Bellhop needs attention")
+    private func sessionCount(_ bell: IslandBellSummary) -> some View {
+        HStack(spacing: 5) {
+            if bell.sessionCount > 0 {
+                Image(systemName: "square.stack")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 12)
+                Text("\(bell.sessionCount)")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .foregroundStyle(Theme.text1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(bell.sessionLabel)
+        .accessibilityHidden(bell.sessionCount == 0)
     }
 }
 
-struct RightWing: View {
-    let sessions: [AgentSession]
-    @Environment(\.islandFullStateColors) private var fullStateColors
+/// A notice, not a session: a hollow grey ring, so it is not read as a state dot or a waiting row.
+struct NoticeMark: View {
+    nonisolated static let diameter: CGFloat = 6
 
     var body: some View {
-        if let c = RowText.wingCount(sessions) {
-            HStack(spacing: 5) {
-                StateDot(phase: c.phase, diameter: 6, pulses: c.pulses)
-                Text("\(c.count)")
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(Color(hex: c.phase.islandTintHex(fullStateColors: fullStateColors)))
-            }
-        }
+        Circle()
+            .strokeBorder(Theme.text2, lineWidth: 1.25)
+            .frame(width: Self.diameter, height: Self.diameter)
+            .accessibilityLabel("Bellhop needs attention")
     }
 }
 
@@ -714,6 +765,7 @@ struct HeaderBar: View {
     let sessions: [AgentSession]
     /// Running subagents across all sessions.
     var agents = 0
+    var now: Date? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -724,7 +776,7 @@ struct HeaderBar: View {
             Spacer(minLength: ui.notch.width + 16)
             // The words end 8 pt before the gear's disc, which sits 2 pt inside its 28 pt target.
             HStack(spacing: 6) {
-                if let right = RowText.headerRight(sessions) {
+                if let right = RowText.headerRight(sessions, localWaiting: ui.approval.waiting, now: now) {
                     StateWord(text: right.text, phase: right.phase)
                         .fixedSize(horizontal: true, vertical: false)
                 }
@@ -787,7 +839,7 @@ struct SettingsGear: View {
     }
 }
 
-/// The peek: the state word beside the camera, then the one row. No child line, no right column.
+/// The peek leaves room for the camera and keeps the row's jump target below it.
 struct PeekView: View {
     let session: AgentSession
     let sessions: [AgentSession]
@@ -795,30 +847,39 @@ struct PeekView: View {
 
     var body: some View {
         let s = session
-        let count = PeekPolicy.peekCount(shown: s, since: ui.peekSince, in: sessions)
-        let band = RowText.peekBand(s, count: count)
+        let decision = DecisionPeekContent(s, localWaiting: ui.approval.waiting)
+        let fresh = [s] + PeekPolicy.freshAlerts(in: sessions, since: ui.peekSince ?? s.phaseSince, excluding: s.id)
+        let waiting = WaitingSessions.ids(in: fresh, localWaiting: ui.approval.waiting)
+        let band = RowText.peekBand(s, count: 1)
+        let side = max(0, (Metrics.peekWidth - ui.cameraHousing.width) / 2 - 20)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                StateWord(text: band.text, phase: band.phase, dot: false)
-                Spacer(minLength: ui.notch.width + 16)
-                switch PeekPolicy.trailing(for: s, waiting: ui.approval.waiting.contains(s.id), count: count) {
-                case .clickToAnswer:
-                    Text("Click to answer")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.text2)
-                        .accessibilityHidden(true)
-                case .possiblyStale:
-                    PossiblyStaleLabel().accessibilityHidden(true)
-                case .elapsed:
-                    Elapsed(since: s.phaseSince)
-                case .nothing:
-                    EmptyView()
+                HStack(spacing: 6) {
+                    if waiting.contains(s.id) { DecisionBell(count: waiting.count > 1 ? waiting.count : nil) }
+                    StateWord(text: s.phase == .error ? "Failed" : decision?.kind ?? band.text,
+                              phase: s.phase, dot: s.phase == .error)
                 }
+                .frame(width: side, alignment: .leading)
+                Spacer(minLength: ui.cameraHousing.width)
+                Group {
+                    if s.possiblyStaleApproval && !ui.approval.waiting.contains(s.id) {
+                        PossiblyStaleLabel().accessibilityHidden(true)
+                    } else {
+                        Elapsed(since: s.phaseSince)
+                    }
+                }
+                .frame(width: side, alignment: .trailing)
             }
             .padding(.horizontal, 20)
             .frame(height: ui.notch.height)
-            SessionRow(session: s, ui: ui, labels: RowLabels(sessions), animateIn: false, inPeek: true)
-                .padding(.horizontal, 10)
+            if let decision {
+                DecisionPeekRow(session: s, content: decision, title: RowLabels(sessions).titles[s.id] ?? "New session",
+                                hot: ui.hovered == decision.target)
+                    .padding(.horizontal, 10)
+            } else {
+                SessionRow(session: s, ui: ui, labels: RowLabels(sessions), animateIn: false, inPeek: true)
+                    .padding(.horizontal, 10)
+            }
         }
         .background(Color.clear.islandTarget(.open))
         .overlay(alignment: .bottom) {
@@ -982,20 +1043,40 @@ struct ExpandedView: View {
     var matches: [SessionMatch] = []
 
     var body: some View {
+        let approvalDisplay = ui.approval
+        let approval = ApprovalListPresentation(ui, sessions: sessions)
+        let groups = Metrics.groups(sessions, frozen: ui.frozen)
+        let jumpOrder = groups.flatMap { $0.sessions.map(\.id) }
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen,
-                                            setup: ui.setup, agentTree: ui.agentTree)
+                                            setup: ui.setup, agentTree: ui.agentTree,
+                                            detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
+                                            represented: approval.represented)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
             - Metrics.approvalHeight(ui)
         let height = min(content, max(maxHeight, 0))
         VStack(spacing: 0) {
-            HeaderBar(ui: ui, sessions: sessions, agents: agents)
+            if let referenceDate {
+                HeaderBar(ui: ui, sessions: sessions, agents: agents, now: referenceDate)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                    HeaderBar(ui: ui, sessions: sessions, agents: agents, now: timeline.date)
+                }
+            }
             if ui.finderOpen {
                 SessionFinderView(ui: ui, results: matches, now: now)
             } else {
                 ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
-                ApprovalBlock(ui: ui, sessions: sessions)
-                IslandList(ui: ui, height: height) { list(visibleApproval: ui.approval) }
+                ApprovalBlock(ui: ui, sessions: sessions, display: approvalDisplay, presentation: approval, jumpOrder: jumpOrder)
+                IslandList(ui: ui, height: height) {
+                    if let referenceDate {
+                        list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: referenceDate)
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                            list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: timeline.date)
+                        }
+                    }
+                }
             }
             if let recovery = ui.jumpRecovery {
                 JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
@@ -1005,23 +1086,36 @@ struct ExpandedView: View {
         }
     }
 
-    private func list(visibleApproval: ApprovalDisplay) -> some View {
-        let groups = Metrics.groups(sessions, frozen: ui.frozen)
+    private func list(_ allGroups: [SessionGroup], represented: Set<String>, jumpOrder: [String], at date: Date) -> some View {
+        let groups = Metrics.listGroups(allGroups, represented: represented, frozen: ui.frozen, agentTree: ui.agentTree,
+                                        sessionDetails: ui.sessionDetails)
         let labels = RowLabels(sessions)
+        let detail = ui.appearance.preferences.detail
+        let readouts = Dictionary(uniqueKeysWithValues: SessionReadout.make(sessions, now: date, home: NSHomeDirectory())
+            .map { ($0.id, $0) })
         let recent = Metrics.historyRows(history, expanded: ui.historyExpanded)
         let questionControl = Metrics.questionControl(in: groups, live: sessions)
-        var next = 0
-        let starts: [Int] = groups.map { g in defer { next += g.sessions.count }; return next }
+        let ranks = Dictionary(uniqueKeysWithValues: jumpOrder.enumerated().map { ($0.element, $0.offset) })
+        let next = jumpOrder.count
         return VStack(spacing: Metrics.sectionGap) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { gi, g in
+            ForEach(groups) { g in
                 VStack(spacing: 0) {
-                    SectionHeader(counts: RowText.sectionCounts(g),
-                                  questionCount: questionControl?.sectionID == g.id ? questionControl?.count ?? 0 : 0,
-                                  questionsHot: ui.hovered == .findQuestions)
-                    ForEach(Array(g.sessions.enumerated()), id: \.element.id) { i, s in
-                        SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i,
-                                   referenceDate: referenceDate, visibleApproval: visibleApproval)
-                            .id(IslandTarget.jump(s.id))
+                    if Metrics.showsListHeading(g, represented: represented, questionSection: questionControl?.sectionID) {
+                        SectionHeader(counts: RowText.sectionCounts(g, readouts: readouts),
+                                      questionCount: questionControl?.sectionID == g.id ? questionControl?.count ?? 0 : 0,
+                                      questionsHot: ui.hovered == .findQuestions)
+                    }
+                    ForEach(g.sessions) { s in
+                        if let readout = readouts[s.id] {
+                            if !represented.contains(s.id) {
+                                SessionListRow(session: s, readout: readout, labels: labels, ui: ui,
+                                               layout: SessionRowLayout(s, detail: detail, frozen: ui.frozen),
+                                               order: ranks[s.id] ?? 0, visibleApproval: ui.approval)
+                            }
+                            if let layout = ui.sessionDetails[s.id] {
+                                SessionDetailsView(readout: readout, layout: layout, now: date)
+                            }
+                        }
                         AgentTreeView(session: s, ui: ui, referenceDate: referenceDate)
                     }
                 }
@@ -1081,7 +1175,7 @@ struct IslandList<Content: View>: View {
     private func usesAgentLayout(_ target: IslandTarget) -> Bool {
         guard height != nil else { return false }
         switch target {
-        case .agentTree, .agentNode: return true
+        case .agentTree, .agentNode, .sessionDetails: return true
         case .jump(let session): return ui.agentTree.openSessions[session] != nil
         default: return false
         }
@@ -1108,6 +1202,20 @@ struct IslandList<Content: View>: View {
                         handledScrollRequest = request.id
                         if usesAgentLayout(request.target) {
                             let rect = ui.targets.first { $0.target == request.target }?.rect
+                            if case .sessionDetails(let id) = request.target, let detailHeight = request.detailsHeight {
+                                let anchor = SessionDetailsAnchor(sessionID: id)
+                                if let row = ui.targets.first(where: { $0.target == .jump(id) })?.rect {
+                                    if let region = ui.listRegion, detailHeight + row.height <= region.height {
+                                        if row.minY < region.minY || row.maxY + detailHeight > region.maxY {
+                                            proxy.scrollTo(anchor, anchor: .bottom)
+                                        }
+                                        return
+                                    }
+                                } else {
+                                    proxy.scrollTo(anchor, anchor: .top)
+                                    return
+                                }
+                            }
                             if let rect, let region = ui.listRegion, region.contains(rect) { return }
                             proxy.scrollTo(request.target, anchor: .center)
                         } else {
@@ -1247,8 +1355,8 @@ struct SectionHeader: View {
                         .font(.system(size: 11).monospacedDigit())
                 }
             }
-            if questionCount > 0 { questionsButton }
             Spacer()
+            if questionCount > 0 { questionsButton }
         }
         .foregroundStyle(Theme.text3)
         .padding(.horizontal, 10)
@@ -1265,6 +1373,7 @@ struct SectionHeader: View {
             .background(HoverFill(hot: questionsHot, radius: 6))
             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fillRaised))
             .islandTarget(.findQuestions)
+            .id(IslandTarget.findQuestions)
             .accessibilityLabel("Show \(questionCount) open \(questionCount == 1 ? "question" : "questions")")
     }
 }

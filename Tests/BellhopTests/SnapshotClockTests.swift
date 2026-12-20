@@ -10,8 +10,11 @@ import Testing
         let history = HistoryStore(preview: [])
         let shots = Snapshot.agentTreeShots(store: store, waitingStore: waitingStore,
                                            history: history, referenceDate: clock)
-        #expect(shots.map(\.name) == ["15-codex-agents", "15-codex-agents-expanded", "15-codex-agents-waiting"])
-        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true, true])
+        #expect(shots.map(\.name) == [
+            "15-codex-agents", "15-codex-agents-expanded", "15-codex-agents-iris", "15-codex-agents-waiting",
+        ])
+        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true, true, true])
+        #expect(shots.map { $0.appearance.palette } == [.classic, .classic, .iris, .classic])
 
         var parentTimes: [String] = []
         for shot in shots {
@@ -21,7 +24,18 @@ import Testing
             let session = try #require(view.store.sessions["tree"])
             parentTimes.append(Elapsed.format(now.timeIntervalSince(session.phaseSince)))
         }
-        #expect(parentTimes == ["4m", "4m", "15s"])
+        #expect(parentTimes == ["4m", "4m", "4m", "15s"])
+
+        let iris = try #require(shots.first { $0.name == "15-codex-agents-iris" })
+        #expect(iris.mode == .expanded)
+        let irisSession = try #require(iris.store.sessions["tree"])
+        let irisTree = AgentTreeLayout(session: irisSession, disclosure: try #require(iris.tree))
+        #expect(Set(irisTree.rows.filter(\.isOpen).map(\.id)) == ["review", "tests", "fixtures", "ux"])
+        let fixtures = try #require(irisTree.rows.first { $0.id == "fixtures" })
+        #expect(fixtures.detailText.contains("gpt-6.2-sol-experimental-preview-2026"))
+        #expect(fixtures.modelText?.hasSuffix("…") == true)
+        let ux = try #require(irisTree.rows.first { $0.id == "ux" })
+        #expect(ux.detailText.contains("gpt-6.2-sol"))
 
         let waiting = try #require(shots.last)
         let session = try #require(waiting.store.sessions["tree"])

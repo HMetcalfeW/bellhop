@@ -214,15 +214,22 @@ import Testing
         #expect(Metrics.textInset == 10 + Metrics.markColumn + 12)
     }
 
-    @Test func peekIsFourEightyWideAndHoldsOneRow() {
-        let sessions = store(2).ordered
+    @Test func peekIsFourEightyWideAndHoldsOneRow() throws {
+        let sessions = store(3).ordered
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
         ui.peekID = sessions[0].id
         let body = Metrics.bodySize(.peek, ui, sessions, [])
         #expect(body.width == 480)
-        #expect(body.height == 37 + Metrics.rowAttention + 10)
+        #expect(body.height == 37 + Metrics.decisionPeekRow + 10)
         #expect(Metrics.frameSize(.peek, ui, sessions, []).width == 480 + 2 * Metrics.ear(.peek))
+
+        let working = try #require(sessions.first { $0.phase == .working })
+        ui.peekID = working.id
+        let regular = Metrics.bodySize(.peek, ui, sessions, [])
+        let row = Metrics.rowHeight(working, peek: true, labels: RowLabels(sessions))
+        #expect(regular.width == 480)
+        #expect(regular.height == 37 + row + 10)
     }
 
     @Test func theRecoveryNoticeAddsItsHeightToTheExpandedBody() {

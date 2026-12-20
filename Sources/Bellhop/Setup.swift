@@ -11,7 +11,7 @@ import Foundation
 /// What a click in the guide asks for. A target in the island's table, so `Hashable`.
 enum SetupAction: Hashable {
     /// The row's button: Connect, Try Again and Repair all run the install command.
-    case connect(HookAgent)
+    case connect(AgentID)
     /// Opens the README's "What Connect changes".
     case openDetails
     /// Opens the README's "Nothing showing?".
@@ -45,16 +45,9 @@ enum ConnectFailure: Equatable {
 /// The controller's one copy of the hook state. Settings → Hooks, the right-click menu and the
 /// guide all read it, and one function changes it.
 struct SharedHooks: Equatable {
-    var claude: ClaudeHookStatus = .unknown
-    var codex: CodexHookState = .unknown
-    var agy: AgyHookState = .unknown
-    /// Hooks are installed but an older Bellhop wrote them: Settings offers Update.
-    var claudeOutdated = false
-    var codexOutdated = false
+    var states: [AgentID: HookState] = [:]
     /// The command running for each agent.
-    var running: [HookAgent: HookCommand] = [:]
-    /// Why Claude's last command failed, when its output said.
-    var claudeFailure: ConnectFailure?
+    var running: [AgentID: HookCommand] = [:]
 }
 
 /// Whether each agent's file mentions `bellhop-hook`: the free check, no process started.
@@ -78,30 +71,30 @@ struct SetupInputs: Equatable {
     static let claudePath = "~/.claude/settings.json"
     static let defaultCodexPath = "~/.codex/hooks.json"
 
-    var claude: ClaudeHookStatus = .unknown
-    var codex: CodexHookState = .unknown
-    var running: [HookAgent: HookCommand] = [:]
-    var claudeFailure: ConnectFailure?
+    var hooks: [AgentID: HookState] = [:]
+    var running: [AgentID: HookCommand] = [:]
     /// The agents detection found on this Mac. A hint, never a gate.
-    var found: Set<HookAgent> = []
+    var found: Set<AgentID> = []
     /// The user has seen a session, or had hooks when Bellhop first launched.
     var setupDone = false
     /// `CodexHooks.defaultHooksURL()` with the home directory written as `~`.
     var codexPath = SetupInputs.defaultCodexPath
     /// The agents that have sent a live hook event since they were last connected.
-    var received: Set<HookAgent> = []
+    var received: Set<AgentID> = []
     /// The Open at Login row; nil leaves it out (it shows only once an agent is connected).
     var login: SetupLogin?
 
+    func hook(_ agent: AgentID) -> HookState { hooks[agent] ?? HookState() }
+
     /// Every event installed, by `bellhop-hook status`'s exact count. A partial install is Repair, not Connected.
-    var claudeConnected: Bool { claude.isComplete }
+    var claudeConnected: Bool { hook(.claude).condition == .installed }
 
     /// Installed and trusted, or trusted and waiting for a restart. Trust Bellhop could not confirm
-    /// (`trustUnknown`: no Codex found, no answer), `untrusted` and `error` are not: Connected is proven.
+    /// (`trustUnknown`: no Codex found, no answer), `untrusted` and a failure are not: Connected is proven.
     var codexConnected: Bool {
-        switch codex {
-        case .active, .needsReload: true
-        case .unknown, .notInstalled, .untrusted, .trustUnknown, .error: false
+        switch hook(.codex).condition {
+        case .installed, .needsReload: true
+        case .unknown, .notInstalled, .partial, .untrusted, .trustUnknown, .failed, .nameTaken: false
         }
     }
 
@@ -162,7 +155,7 @@ enum SetupControl: Equatable {
 }
 
 struct SetupRow: Equatable {
-    var agent: HookAgent
+    var agent: AgentID
     var name: String
     var status: String
     var dot: StatusDot?
@@ -214,10 +207,13 @@ struct SetupGuide: Equatable {
 
     static let welcome = "Welcome to Bellhop"
 
+    /// The agents the first-run guide offers. Antigravity is switched on from Settings → Hooks only.
+    static let guided: [AgentID] = [.claude, .codex]
+
     init(_ inputs: SetupInputs) {
         header = inputs.setupDone ? nil : Self.welcome
         lead = Self.lead(inputs)
-        rows = HookAgent.guided.map { Self.row($0, inputs) }
+        rows = Self.guided.map { Self.row($0, inputs) }
         let footer = Self.footer(inputs)
         self.footer = footer.text
         footerIsProblem = footer.problem
@@ -246,7 +242,7 @@ struct SetupGuide: Equatable {
 
     private static func lead(_ i: SetupInputs) -> [SetupPiece] {
         let both = i.claudeConnected && i.codexConnected
-        if both, i.codex == .needsReload {
+        if both, i.hook(.codex).condition == .needsReload {
             return [.init(text: "Connected. Start a new "), .init(text: "claude", mono: true),
                     .init(text: " session, or restart Codex, and it appears here.")]
         }
@@ -259,11 +255,11 @@ struct SetupGuide: Equatable {
                     .init(text: " session in a terminal and it appears here.")]
         }
         if i.codexConnected {
-            return [.init(text: i.codex == .needsReload
+            return [.init(text: i.hook(.codex).condition == .needsReload
                           ? "Connected. Restart Codex and its sessions appear here."
                           : "Connected. Start a new Codex session and it appears here.")]
         }
-        if i.claude == .unknown || i.codex == .unknown {
+        if i.hook(.claude).condition == .unknown || i.hook(.codex).condition == .unknown {
             return [.init(text: "Checking for Claude Code and Codex…")]
         }
         if i.setupDone {
@@ -279,7 +275,7 @@ struct SetupGuide: Equatable {
 
     // MARK: Rows
 
-    private static func row(_ agent: HookAgent, _ i: SetupInputs) -> SetupRow {
+    private static func row(_ agent: AgentID, _ i: SetupInputs) -> SetupRow {
         let style: SetupButtonStyle = i.found.contains(agent) ? .primary : .group
         if let command = i.running[agent] {
             switch command {
@@ -292,48 +288,50 @@ struct SetupGuide: Equatable {
         switch agent {
         case .claude: return claudeRow(i, style: style)
         case .codex: return codexRow(i, style: style)
-        case .agy: return make(.agy, "Connect in Settings", .none)
+        default: return make(agent, "Connect in Settings", .none)
         }
     }
 
-    private static func make(_ agent: HookAgent, _ status: String, _ control: SetupControl,
+    private static func make(_ agent: AgentID, _ status: String, _ control: SetupControl,
                              dot: StatusDot? = nil) -> SetupRow {
-        SetupRow(agent: agent, name: agent.name, status: status, dot: dot,
+        SetupRow(agent: agent, name: SystemRows.name(agent), status: status, dot: dot,
                  level: dot == nil ? .tertiary : .secondary, control: control)
     }
 
-    private static func notConnected(_ agent: HookAgent, _ adds: String, style: SetupButtonStyle) -> SetupRow {
+    private static func notConnected(_ agent: AgentID, _ adds: String, style: SetupButtonStyle) -> SetupRow {
         make(agent, style == .primary ? adds : "Not found on this Mac", .button(.connect, style, live: true))
     }
 
     private static func claudeRow(_ i: SetupInputs, style: SetupButtonStyle) -> SetupRow {
         let adds = "Adds Bellhop’s hooks to \(SetupInputs.claudePath)"
-        switch i.claude {
-        case .unknown:
-            return make(.claude, "Checking…", .none)
-        case .failed(let kind, _):
+        switch i.hook(.claude).condition {
+        case .failed(let kind):
             let status = kind == .read ? "Couldn’t read \(SetupInputs.claudePath)" : "Couldn’t update \(SetupInputs.claudePath)"
             return make(.claude, status, .button(.tryAgain, .primary, live: true), dot: .red)
-        case .installed(let count, let total):
-            if count <= 0 { return notConnected(.claude, adds, style: style) }
-            if count >= total { return make(.claude, receipt(.claude, i), .connected) }
+        case .notInstalled:
+            return notConnected(.claude, adds, style: style)
+        case .installed:
+            return make(.claude, receipt(.claude, i), .connected)
+        case .partial:
             return make(.claude, "Some hooks are missing", .button(.repair, .group, live: true), dot: .amber)
+        case .unknown, .untrusted, .needsReload, .trustUnknown, .nameTaken:
+            return make(.claude, "Checking…", .none)
         }
     }
 
     /// What a connected row says: the hooks are in and trusted, and the receipt says whether an event came.
-    private static func receipt(_ agent: HookAgent, _ i: SetupInputs) -> String {
+    private static func receipt(_ agent: AgentID, _ i: SetupInputs) -> String {
         i.received.contains(agent) ? "Receiving events" : "Waiting for the first event…"
     }
 
     private static func codexRow(_ i: SetupInputs, style: SetupButtonStyle) -> SetupRow {
         let path = i.codexPath
-        switch i.codex {
-        case .unknown:
+        switch i.hook(.codex).condition {
+        case .unknown, .partial, .nameTaken:
             return make(.codex, "Checking…", .none)
         case .notInstalled:
             return notConnected(.codex, "Adds Bellhop’s hooks to \(path) and has Codex trust them", style: style)
-        case .active:
+        case .installed:
             return make(.codex, receipt(.codex, i), .connected)
         case .needsReload:
             return make(.codex, "Restart Codex to load the hooks", .connected, dot: .amber)
@@ -342,7 +340,7 @@ struct SetupGuide: Equatable {
                         .button(.tryAgain, .primary, live: true), dot: .amber)
         case .untrusted:
             return make(.codex, "Codex hasn’t trusted the hooks yet", .button(.tryAgain, .primary, live: true), dot: .amber)
-        case .error:
+        case .failed:
             return make(.codex, "Couldn’t update \(path)", .button(.tryAgain, .primary, live: true), dot: .red)
         }
     }
@@ -353,8 +351,8 @@ struct SetupGuide: Equatable {
     private static let troubleshooting = SetupLink(label: "Troubleshooting", action: .openTroubleshooting)
 
     private static func footer(_ i: SetupInputs) -> (text: String, problem: Bool, link: SetupLink) {
-        if case .failed = i.claude, i.running[.claude] == nil {
-            switch i.claudeFailure ?? .other {
+        if case .failed = i.hook(.claude).condition, i.running[.claude] == nil {
+            switch i.hook(.claude).connectFailure ?? .other {
             case .invalidFile:
                 return ("The file isn’t valid JSON, so Bellhop left it untouched. Fix it, then try again.", true, troubleshooting)
             case .notWritable:
@@ -363,13 +361,13 @@ struct SetupGuide: Equatable {
                 return ("Try again. If it keeps failing, see", true, troubleshooting)
             }
         }
-        if i.codex == .error, i.running[.codex] == nil {
+        if case .failed = i.hook(.codex).condition, i.running[.codex] == nil {
             return ("Check that \(i.codexPath) is valid JSON and writable, then try again.", true, troubleshooting)
         }
-        if i.codex == .untrusted, i.running[.codex] == nil {
+        if i.hook(.codex).condition == .untrusted, i.running[.codex] == nil {
             return ("Try again. If it stays untrusted, see", true, troubleshooting)
         }
-        if i.codex == .trustUnknown, i.running[.codex] == nil {
+        if i.hook(.codex).condition == .trustUnknown, i.running[.codex] == nil {
             return ("Bellhop couldn’t reach Codex to confirm trust. Try again, or see", true, troubleshooting)
         }
         if i.anyConnected {
@@ -382,7 +380,7 @@ struct SetupGuide: Equatable {
 
     private static func state(_ i: SetupInputs, rows: [SetupRow]) -> SetupState {
         // Antigravity's switch lives in Settings, so its command is not the guide's to show.
-        if i.running.keys.contains(where: HookAgent.guided.contains) { return .connecting }
+        if i.running.keys.contains(where: SetupGuide.guided.contains) { return .connecting }
         let failed = rows.contains { row in
             if case .button(let kind, _, _) = row.control { return kind == .tryAgain }
             return false
@@ -432,8 +430,8 @@ enum AgentDetection {
         systemBinDirs: [String] = CodexLocator.systemBinDirs,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> Set<HookAgent> {
-        var agents: Set<HookAgent> = []
+    ) -> Set<AgentID> {
+        var agents: Set<AgentID> = []
         let binDirs = systemBinDirs + CodexLocator.homeBinDirs.map { home.appendingPathComponent($0).path }
         let claudeBinary = binDirs.contains { isExecutable(($0 as NSString).appendingPathComponent("claude")) }
         if claudeBinary || fileExists(home.appendingPathComponent(".claude").path) { agents.insert(.claude) }
@@ -507,17 +505,18 @@ enum SetupDemo: String, CaseIterable {
     }
 
     var inputs: SetupInputs {
-        let both: Set<HookAgent> = [.claude, .codex]
-        let none = ClaudeHookStatus.installed(count: 0, total: SetupInputs.eventTotal)
-        let full = ClaudeHookStatus.installed(count: SetupInputs.eventTotal, total: SetupInputs.eventTotal)
-        let base = SetupInputs(claude: none, codex: .notInstalled, found: both)
+        let both: Set<AgentID> = [.claude, .codex]
+        let none = HookState.counted(0, of: SetupInputs.eventTotal)
+        let full = HookState.counted(SetupInputs.eventTotal, of: SetupInputs.eventTotal)
+        let codexNone = HookState(condition: .notInstalled)
+        let base = SetupInputs(hooks: [.claude: none, .codex: codexNone], found: both)
         switch self {
         case .notConnected, .notConnectedHover, .notConnectedNoHistory:
             return base
         case .oneFound:
-            return SetupInputs(claude: none, codex: .notInstalled, found: [.claude])
+            return SetupInputs(hooks: [.claude: none, .codex: codexNone], found: [.claude])
         case .noneFound:
-            return SetupInputs(claude: none, codex: .notInstalled, found: [])
+            return SetupInputs(hooks: [.claude: none, .codex: codexNone], found: [])
         case .checking:
             return SetupInputs(found: both)
         case .connecting:
@@ -526,56 +525,54 @@ enum SetupDemo: String, CaseIterable {
             return inputs
         case .connected:
             var inputs = base
-            inputs.claude = full
+            inputs.hooks[.claude] = full
             inputs.login = SetupLogin(on: true)
             return inputs
         case .connectedBoth:
             var inputs = base
-            inputs.claude = full
-            inputs.codex = .needsReload
+            inputs.hooks[.claude] = full
+            inputs.hooks[.codex] = HookState(condition: .needsReload)
             inputs.login = SetupLogin(on: true)
             return inputs
         case .connectedCodexOnly:
             var inputs = base
-            inputs.codex = .active
+            inputs.hooks[.codex] = HookState(condition: .installed)
             inputs.login = SetupLogin(on: true)
             return inputs
         case .connectedLoginOff:
             var inputs = base
-            inputs.claude = full
+            inputs.hooks[.claude] = full
             inputs.login = SetupLogin(on: false)
             return inputs
         case .connectedLoginError:
             var inputs = base
-            inputs.claude = full
+            inputs.hooks[.claude] = full
             inputs.login = SetupLogin(on: false, error: "Couldn’t add Bellhop to Login Items")
             return inputs
         case .codexTrustUnconfirmed:
             var inputs = base
-            inputs.claude = full
-            inputs.codex = .trustUnknown
+            inputs.hooks[.claude] = full
+            inputs.hooks[.codex] = HookState(condition: .trustUnknown)
             inputs.login = SetupLogin(on: true)
             return inputs
         case .failed:
             var inputs = base
-            inputs.claude = .failed(.update, last: nil)
-            inputs.claudeFailure = .invalidFile
+            inputs.hooks[.claude] = HookState(condition: .failed(.update), connectFailure: .invalidFile)
             return inputs
         case .failedUnwritable:
             var inputs = base
-            inputs.claude = .failed(.update, last: nil)
-            inputs.claudeFailure = .notWritable
+            inputs.hooks[.claude] = HookState(condition: .failed(.update), connectFailure: .notWritable)
             return inputs
         case .failedCodex:
             var inputs = base
-            inputs.claude = full
-            inputs.codex = .untrusted
+            inputs.hooks[.claude] = full
+            inputs.hooks[.codex] = HookState(condition: .untrusted)
             inputs.login = SetupLogin(on: true)
             return inputs
         case .repairAndCodexError:
             var inputs = base
-            inputs.claude = .installed(count: 9, total: SetupInputs.eventTotal)
-            inputs.codex = .error
+            inputs.hooks[.claude] = .counted(9, of: SetupInputs.eventTotal)
+            inputs.hooks[.codex] = HookState(condition: .failed(.read))
             return inputs
         case .returning:
             var inputs = base
