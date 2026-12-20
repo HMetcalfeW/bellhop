@@ -26,6 +26,9 @@ import Testing
                                           taskUsage: TaskUsage(codexRoot: directory, support: directory,
                                                                hook: directory.appendingPathComponent("unused")),
                                           appearance: SettingsServices.appearance(defaults: defaults))
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         let sound = SoundSettingsStore(file: directory.appendingPathComponent("sound.json"), legacySound: { nil })
         let library = SoundLibrary(roots: [])
