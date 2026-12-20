@@ -573,13 +573,63 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(row.accessibilityValue(at: at(1)) == "Working, Level 1, details collapsed")
     }
 
-    @Test func aLongModelIsCutInTheMiddleLikeTheMainRow() throws {
-        let long = "gpt-6.2-sol-experimental-preview"
-        let row = try #require(rows([agent("a", model: long)]).first)
+    @Test(arguments: [(31, false), (32, false), (33, true), (80, true)])
+    func aModelIsKeptWholeUpToThirtyTwoCharactersThenCutFromTheEnd(length: Int, cut: Bool) throws {
+        // Hyphenated like a real id, ending in a character found nowhere else, so a cut that keeps the
+        // end of the id cannot pass.
+        let filler = "gpt-6.2-sol-experimental-preview-2026-" + String(repeating: "xx-", count: 40)
+        let id = String(filler.prefix(length - 1)) + "Z"
+        #expect(id.count == length)
+        let row = try #require(rows([agent("a", model: id)]).first)
         let text = try #require(row.modelText)
-        #expect(text == RowText.truncateMiddle(long, limit: RowText.modelLimit))
-        #expect(text.count <= RowText.modelLimit)
-        #expect(row.accessibilityValue(at: at(1)).contains(long))
+        if cut {
+            #expect(text.count == AgentTreeLayout.modelLimit)
+            #expect(text.hasSuffix("…"))
+            #expect(text.hasPrefix("gpt-6.2-sol-experimental"))
+            #expect(text == String(id.prefix(AgentTreeLayout.modelLimit - 1)) + "…")
+            #expect(!text.contains("Z") && text.filter { $0 == "…" }.count == 1)
+        } else {
+            #expect(text == id)
+        }
+        #expect(row.accessibilityValue(at: at(1)).contains(id))
+    }
+
+    @Test func aShortOrDisplayNamedModelIsNeverCut() throws {
+        let row = try #require(rows([agent("a", model: "claude-opus-5-5")]).first)
+        #expect(row.modelText == "Opus 5.5")
+    }
+
+    @Test func theMainRowKeepsItsOwnMiddleCut() {
+        let id = "gpt-6.2-sol-experimental-preview-2026"
+        let text = RowText.harnessText(harness: "Codex CLI", model: id)
+        #expect(text == "Codex CLI · " + RowText.truncateMiddle(id, limit: RowText.modelLimit))
+        #expect(RowText.modelLimit == 18)
+        #expect(text.contains("…") && text.hasSuffix(String(id.suffix(8))))
+    }
+
+    @Test func theDetailNamesTheModelAfterTheRoleAndBeforeTheEffort() throws {
+        var withTool = agent("a", model: "claude-haiku-5-5", effort: "high")
+        withTool.tool = ToolActivity(name: "Grep", summary: "foo")
+        let row = try #require(rows([withTool]).first)
+        #expect(row.detailText == "Explore · Haiku 5.5 · high effort · Grep · foo")
+        let noEffort = try #require(rows([agent("b", model: "claude-haiku-5-5")]).first)
+        #expect(noEffort.detailText == "Explore · Haiku 5.5")
+    }
+
+    @Test func theDetailShowsTheWholeModelEvenWhenTheRowCutsIt() throws {
+        let id = "gpt-6.2-sol-experimental-preview-2026"
+        let row = try #require(rows([agent("a", model: id)]).first)
+        #expect(row.modelText != id)
+        #expect(row.detailText == "Explore · \(id)")
+    }
+
+    @Test func aCodexWorkerDetailPutsTheModelAfterTheThreadAndRole() throws {
+        var worker = agent("019aaa111222", model: "gpt-6.1-mini")
+        worker.displayIDSuffix = "111222"
+        worker.taskName = "docs"
+        worker.type = "worker"
+        let row = try #require(rows([worker], harness: "codex").first)
+        #expect(row.detailText == "Thread 111222 · worker · gpt-6.1-mini · Map the timing")
     }
 
     @Test func effortGoesInTheDetailAfterTheRoleAndBeforeTheActivity() throws {
@@ -587,14 +637,20 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         withTool.tool = ToolActivity(name: "Grep", summary: "foo")
         let row = try #require(rows([withTool]).first)
         #expect(row.effortText == "high effort")
-        #expect(row.detailText == "Explore · high effort · Grep · foo")
+        #expect(row.detailText == "Explore · Haiku 5.5 · high effort · Grep · foo")
     }
 
-    @Test func theDetailHasNoEffortWhenNoneIsKnownAndNeverRepeatsTheModel() throws {
+    @Test func theDetailHasNoEffortWhenNoneIsKnown() throws {
         let row = try #require(rows([agent("a", model: "claude-haiku-5-5")]).first)
         #expect(row.effortText == nil)
-        #expect(row.detailText == "Explore")
-        #expect(!row.detailText.contains("Haiku"))
+        #expect(row.detailText == "Explore · Haiku 5.5")
+    }
+
+    @Test func theDetailHasNoModelSegmentWhenTheSubagentHasNone() throws {
+        let row = try #require(rows([agent("a", effort: "high")]).first)
+        #expect(row.modelText == nil)
+        #expect(row.detailText == "Explore · high effort")
+        #expect(try #require(rows([agent("b")]).first).detailText == "Explore")
     }
 
     @Test func theLayoutConstantsAreUnchanged() {

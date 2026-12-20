@@ -474,11 +474,15 @@ enum Snapshot {
         disclosure.toggleSession("tree")
         disclosure.toggleDetail("review", in: "tree")
         disclosure.toggleDetail("tests", in: "tree")
+        // The rows whose model the collapsed line cuts or drops show it whole in their detail.
+        var longModels = disclosure
+        longModels.toggleDetail("fixtures", in: "tree")
+        longModels.toggleDetail("ux", in: "tree")
         return [
             Shot(name: "15-codex-agents", store: store, history: history, mode: .expanded,
                  referenceDate: referenceDate),
             Shot(name: "15-codex-agents-expanded", store: store, history: history, mode: .expanded,
-                 hover: .agentNode(session: "tree", agent: "tests"), tree: disclosure, referenceDate: referenceDate),
+                 hover: .agentNode(session: "tree", agent: "tests"), tree: longModels, referenceDate: referenceDate),
             Shot(name: "15-codex-agents-waiting", store: waitingStore, history: history, mode: .expanded,
                  tree: disclosure, referenceDate: referenceDate),
         ]
@@ -494,7 +498,7 @@ enum Snapshot {
         store.codexHome = home
         // The workers' own models, as their thread records would give them; the host's comes from its hook.
         let workerModels = ["docs": "gpt-6.1-mini", "ux": "gpt-6.2-sol", "build": "gpt-6.1-mini", "review": "gpt-6.2-sol",
-                            "tests": "gpt-6.2-sol", "fixtures": "gpt-6.2-sol-experimental-preview"]
+                            "tests": "gpt-6.2-sol", "fixtures": "gpt-6.2-sol-experimental-preview-2026"]
         store.detailsLookup = { _, id, _ in TitleLookup.Details(model: workerModels[id], originator: "codex-tui") }
         defer { store.detailsLookup = nil }
 

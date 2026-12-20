@@ -26,6 +26,8 @@ struct AgentTreeLayout {
     static let detailHeight: CGFloat = 22
     private static let indentPerLevel: CGFloat = 14
     private static let indentBudget: CGFloat = 196
+    /// Room for real model ids, and a bound against an absurd one.
+    static let modelLimit = 32
 
     struct Row: Identifiable {
         let node: SubagentNode
@@ -53,9 +55,12 @@ struct AgentTreeLayout {
             return "\(level), parent \(AgentTreeLayout.label(parent, harness: harness)), \(details)"
         }
 
-        /// The model's display name, cut in the middle like the main row's. Drawn only when the name leaves room.
+        /// The model's display name, whole. An id longer than `modelLimit` is cut from the end, so what
+        /// shows is always the start of the name.
         var modelText: String? {
-            node.agent.modelLabel.map { RowText.truncateMiddle($0, limit: RowText.modelLimit) }
+            guard let label = node.agent.modelLabel else { return nil }
+            guard label.count > AgentTreeLayout.modelLimit else { return label }
+            return String(label.prefix(AgentTreeLayout.modelLimit - 1)) + "…"
         }
 
         var effortText: String? { node.agent.effort.map { "\($0) effort" } }
@@ -72,7 +77,8 @@ struct AgentTreeLayout {
             let activity = agent.tool.map { [$0.name, $0.summary].filter { !$0.isEmpty }.joined(separator: " · ") }
             let role = agent.type.isEmpty || agent.type == "default" ? nil : agent.type
             let identity = harness == "codex" ? "Thread \(agent.displayIDSuffix ?? String(agent.id.suffix(6)))" : nil
-            let text = [agent.nickname, identity, role, effortText, activity, agent.description].compactMap { $0 }
+            let text = [agent.nickname, identity, role, agent.modelLabel, effortText, activity, agent.description]
+                .compactMap { $0 }
                 .filter { !$0.isEmpty && $0 != name }.joined(separator: " · ")
             return text.isEmpty ? "No activity details" : text
         }
