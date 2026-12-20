@@ -1066,6 +1066,65 @@ private final class ExternalControllerRig {
         #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == [notice.id])
     }
 
+    @Test(arguments: [false, true])
+    func workspaceSleepAndWakeBriefIncludesOnlySignalsFromTheAbsence(wasAlreadyAway: Bool) throws {
+        let rig = ExternalControllerRig()
+        rig.store.clock = { t0 }
+        let controller = rig.controller
+        let notifications = NotificationCenter()
+        let presence = SettablePresence()
+        presence.away = wasAlreadyAway
+        controller.returnBriefPresence = presence
+        let beforeSleep = makeExternalNotice(id: "before-sleep", eventID: "before-sleep", worktree: "", reconcile: true)
+        let duringSleep = makeExternalNotice(id: "during-sleep", eventID: "during-sleep", worktree: "", reconcile: true)
+        let afterWake = makeExternalNotice(id: "after-wake", eventID: "after-wake", worktree: "", reconcile: true)
+        controller.startReturnPresence(notifications: notifications)
+        #expect(presence.thresholds == [300])
+        #expect(rig.putSnapshot([beforeSleep]) == .snapshotOK(accepted: 1))
+
+        notifications.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(rig.putSnapshot([beforeSleep, duringSleep]) == .snapshotOK(accepted: 2))
+        #expect(presence.thresholds == [300])
+        #expect(controller.ui.returnBrief.rows(store: rig.store, external: rig.externalStore).isEmpty)
+
+        presence.away = false
+        notifications.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(presence.thresholds == [300, 300])
+        #expect(rig.putSnapshot([beforeSleep, duringSleep, afterWake]) == .snapshotOK(accepted: 3))
+        let pinned = rig.externalStore.activeNoticesSnapshot()
+        let storedBeforeSleep = try #require(pinned.first { $0.id == beforeSleep.id })
+        let storedDuringSleep = try #require(pinned.first { $0.id == duringSleep.id })
+        let expected: [ReturnBriefRow] = wasAlreadyAway
+            ? [.signal(storedDuringSleep), .signal(storedBeforeSleep)]
+            : [.signal(storedDuringSleep)]
+        #expect(controller.ui.returnBrief.rows(store: rig.store, external: rig.externalStore) == expected)
+    }
+
+    @Test func expandingSamplesReturnPresenceOnlyAfterMonitoringStarts() {
+        let rig = ExternalControllerRig()
+        rig.store.clock = { t0 }
+        let controller = rig.controller
+        let presence = SettablePresence()
+        controller.returnBriefPresence = presence
+        controller.set(.collapsed)
+        controller.set(.expanded)
+        #expect(presence.thresholds.isEmpty)
+        controller.set(.collapsed)
+
+        let notifications = NotificationCenter()
+        controller.startReturnPresence(notifications: notifications)
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        presence.away = false
+        #expect(presence.thresholds == [300])
+        #expect(controller.ui.returnBrief.rows(store: rig.store, external: rig.externalStore).isEmpty)
+
+        controller.set(.expanded)
+        #expect(presence.thresholds == [300, 300])
+        let open = rig.renderedTarget(.open(source: "doorman", id: notice.id))
+        #expect(controller.keyRows().filter(\.isSignalTarget) == [.dismissReturnBrief, open])
+    }
+
     @Test func approvalHidesSignalTargetsAndRejectsStaleOpenDetailAndDismiss() {
         let rig = ExternalControllerRig()
         let controller = rig.controller
