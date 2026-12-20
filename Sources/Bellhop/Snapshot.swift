@@ -356,15 +356,19 @@ enum Snapshot {
         let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
                               claudeStatus: on.contains(.claude) ? .installed : .absent,
                               agyStatus: on.contains(.agy) ? .installed : .absent, showCodex: on.contains(.codex))
-        let used: [UsageSource: Double] = [.claude: nearLimit ? 92 : 78, .codex: 36, .agy: 52]
+        func window(_ minutes: Int, used: Double, resetsIn seconds: TimeInterval) -> LimitWindow? {
+            LimitWindow(minutes: minutes, used: used, reset: now.timeIntervalSince1970 + seconds)
+        }
         for source in demo.readings where source != omitting {
             let stale = demo == .stale || (demo == .staleAgy && source == .agy)
             let seenAt = now.addingTimeInterval(stale ? -3600 : -120)
-            let limits = [
-                LimitWindow(minutes: 300, used: used[source] ?? 0, reset: now.timeIntervalSince1970 + 8700),
-                LimitWindow(minutes: 10_080, used: (used[source] ?? 0) / 2, reset: now.timeIntervalSince1970 + 201_600)
-            ].compactMap { $0 }
-            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: source)
+            let limits: [LimitWindow?] = switch source {
+            case .claude: [window(300, used: nearLimit ? 92 : 78, resetsIn: 8700),
+                           window(10_080, used: 39, resetsIn: 201_600)]
+            case .codex: [window(300, used: 36, resetsIn: 14_100), window(10_080, used: 18, resetsIn: 260_400)]
+            case .agy: [window(10_080, used: 26, resetsIn: 345_600)]
+            }
+            usage.record(UsageReading(windows: limits.compactMap { $0 }, seenAt: seenAt), for: source)
         }
         return usage
     }
@@ -400,17 +404,21 @@ enum Snapshot {
         }
 
         let comparison = demoStore()
+        let freshUsage = demoUsage(.threeLines, now: now)
         for palette in [AppearancePreferences.Palette.glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
+            ui.taskUsage = palette == .dune ? freshUsage : nil
             capture("\(palette.rawValue)-sessions", comparison: comparison)
         }
 
         ui.approval = demo.display(sessions: store.ordered, at: now)
-        ui.taskUsage = demoUsage(.staleAgy, now: now, nearLimit: true)
+        let staleUsage = demoUsage(.staleAgy, now: now, nearLimit: true)
         for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember, .dune] {
+            ui.taskUsage = palette == .dune ? freshUsage : staleUsage
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture(palette.rawValue)
         }
+        ui.taskUsage = staleUsage
         ui.appearance.preferences = .preview
         capture("increase-contrast", contrast: true)
         ui.appearance.preferences = AppearancePreferences(palette: .custom, light: .init(rawValue: 100)!,

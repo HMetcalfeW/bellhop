@@ -340,6 +340,17 @@ final class TaskUsage {
         UsageSummary(reading: readings[source], failure: source == .claude ? claudeFailure : nil, now: now)
     }
 
+    func providerDetail(for source: UsageSource, now: Date) -> UsageProviderDetail {
+        let enablement: UsageProviderDetail.Enablement = switch source {
+        case .codex: showCodex ? .on : .off
+        case .claude: .init(status: claudeStatus)
+        case .agy: .init(status: agyStatus)
+        }
+        return UsageProviderDetail(source: source, enablement: enablement,
+                                   reading: enablement == .on ? readings[source] : nil,
+                                   summary: enablement == .on ? summary(for: source, now: now) : nil)
+    }
+
     // The launcher's tiles ask by harness. Disfavoured so that a bare `.claude` still means a source.
     @_disfavoredOverload func shows(_ harness: TaskHarness) -> Bool { shows(harness.usageSource) }
 
@@ -379,5 +390,50 @@ struct UsageSummary {
         guard status == .fresh else { return nil }
         if reportedLimit { return 0 }
         return windows.map(\.used).max().map { max(0, 100 - $0) }
+    }
+
+    var tightestWindow: LimitWindow? {
+        guard status == .fresh, !reportedLimit else { return nil }
+        return windows.min { lhs, rhs in
+            if lhs.remainingPercent != rhs.remainingPercent { return lhs.remainingPercent < rhs.remainingPercent }
+            if lhs.minutes != rhs.minutes {
+                if let left = lhs.minutes, let right = rhs.minutes { return left < right }
+                return lhs.minutes != nil
+            }
+            if let left = lhs.resetsAt, let right = rhs.resetsAt { return left < right }
+            return lhs.resetsAt != nil && rhs.resetsAt == nil
+        }
+    }
+}
+
+extension LimitWindow {
+    var remainingPercent: Double { 100 - min(max(used, 0), 100) }
+}
+
+struct UsageProviderDetail {
+    enum Enablement: Equatable {
+        case on, off, checking, customStatusLine, unavailable
+
+        init(status: TaskUsage.ClaudeStatus?) {
+            self = switch status {
+            case .installed: .on
+            case .absent: .off
+            case .custom: .customStatusLine
+            case .unavailable: .unavailable
+            case nil: .checking
+            }
+        }
+    }
+
+    enum WindowState: Equatable { case current, previous, reset }
+
+    let source: UsageSource
+    let enablement: Enablement
+    let reading: UsageReading?
+    let summary: UsageSummary?
+
+    func state(of window: LimitWindow, now: Date) -> WindowState {
+        if let reset = window.resetsAt, reset <= now { return .reset }
+        return summary?.status == .fresh && summary?.reportedLimit == false ? .current : .previous
     }
 }

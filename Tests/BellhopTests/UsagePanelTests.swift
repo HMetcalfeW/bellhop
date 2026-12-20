@@ -1,0 +1,267 @@
+import AppKit
+import BellhopSupport
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+@Suite struct UsagePanelTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func window(_ minutes: Int?, used: Double, resetsIn seconds: Double? = nil) throws -> LimitWindow {
+        try #require(LimitWindow(minutes: minutes, used: used, reset: seconds.map { now.timeIntervalSince1970 + $0 }))
+    }
+
+    private func testUsage(claude: TaskUsage.ClaudeStatus? = .installed, codex: Bool = true,
+                           agy: TaskUsage.ClaudeStatus? = .installed) -> TaskUsage {
+        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: claude, agyStatus: agy, showCodex: codex)
+    }
+
+    @Test func providersRetainTheirOwnWindowsAndResetTimes() throws {
+        let usage = testUsage()
+        let claude = try window(300, used: 78, resetsIn: 1800)
+        let codex = try window(300, used: 36, resetsIn: 7200)
+        let weekly = try window(10_080, used: 26, resetsIn: 86_400)
+        let unknown = try window(nil, used: 12)
+        let readings: [(UsageSource, [LimitWindow])] = [(.claude, [claude, weekly, unknown]), (.codex, [codex, weekly]), (.agy, [weekly])]
+        for (source, windows) in readings {
+            usage.record(UsageReading(windows: windows, seenAt: now), for: source)
+            let detail = usage.providerDetail(for: source, now: now)
+            #expect(detail.enablement == .on)
+            #expect(detail.reading?.windows == windows)
+            #expect(detail.reading?.seenAt == now)
+            #expect(windows.allSatisfy { detail.state(of: $0, now: now) == .current })
+        }
+        #expect(usage.stripLines(now: now) == [.claude, .codex, .agy])
+        #expect(usage.summary(for: .claude, now: now).tightestWindow?.resetsAt == claude.resetsAt)
+        #expect(usage.summary(for: .codex, now: now).tightestWindow?.resetsAt == codex.resetsAt)
+        #expect(UsageStripReading(usage.summary(for: .agy, now: now)).accessibilityValue == "74% remaining. Weekly.")
+    }
+
+    @Test func tightestWindowUsesRemainingCapacityAndStableTies() throws {
+        let short = try window(300, used: 40, resetsIn: 1800)
+        let tied = try window(300, used: 40, resetsIn: 600)
+        let unknownReset = try window(300, used: 40)
+        let unknownDuration = try window(nil, used: 40, resetsIn: 300)
+        let tight = try window(10_080, used: 79, resetsIn: 7200)
+        func preferred(_ windows: [LimitWindow]) -> LimitWindow? {
+            UsageSummary(reading: UsageReading(windows: windows, seenAt: now), failure: nil, now: now).tightestWindow
+        }
+        #expect(preferred([tied, tight]) == tight)
+        #expect(preferred([short, tied, unknownReset, unknownDuration]) == tied)
+        #expect(preferred([unknownDuration, unknownReset, tied, short]) == tied)
+        #expect(preferred([unknownDuration, unknownReset]) == unknownReset)
+    }
+
+    @Test func exhaustedAndSubPercentReadingsRemainDistinct() throws {
+        let low = UsageStripReading.quota(try window(nil, used: 99.5))
+        let spent = UsageStripReading.quota(try window(300, used: 101))
+        #expect(low.accessibilityValue == "Less than 1% remaining. Window length unknown.")
+        #expect(spent.accessibilityValue == "0% remaining. 5h.")
+    }
+
+    @Test func resetLabelsUseLocalClockTimeAndKeepAnUnknownResetExplicit() throws {
+        let east = try #require(TimeZone(identifier: "America/New_York"))
+        let locale = Locale(identifier: "en_US")
+        let soon = now.addingTimeInterval(1800)
+        let later = now.addingTimeInterval(7200)
+        func reset(_ date: Date?, state: UsageProviderDetail.WindowState = .current) -> String {
+            UsagePanelLabel.reset(date, state: state, locale: locale, timeZone: east)
+        }
+        #expect(reset(soon).hasPrefix("Resets Jan 15, 2027"))
+        #expect(reset(soon).contains("3:30"))
+        #expect(reset(later).contains("5:00"))
+        #expect(reset(soon, state: .reset).hasPrefix("Reset Jan 15, 2027"))
+        #expect(reset(later, state: .previous).hasPrefix("Reported reset Jan 15, 2027"))
+        #expect(reset(nil) == "Reset time unknown")
+    }
+
+    @Test func longAgesAndDurationsStayReadableWithoutInventingAReset() throws {
+        let minutes = 52_559_999
+        let seenAt = now.addingTimeInterval(-Double(minutes) * 60)
+        let long = try window(minutes, used: 45)
+        let stale = UsageSummary(reading: UsageReading(windows: [long], seenAt: seenAt), failure: nil, now: now)
+        #expect(UsageLabel.detail(stale, now: now) == "Stale · 36499d 23h ago")
+        #expect(UsageStripReading(stale) == .stale)
+        #expect(UsageStripReading.quota(long).status == "36499d 23h")
+        #expect(UsageLabel.window(long, now: now).reset == "reset unknown")
+    }
+
+    @Test func staleResetAndMissingReadingsHaveNoCurrentQuota() throws {
+        let usage = testUsage()
+        let expired = try window(300, used: 99, resetsIn: 0)
+        let active = try window(10_080, used: 20, resetsIn: 86_400)
+        usage.record(UsageReading(windows: [expired], seenAt: now), for: .claude)
+        usage.record(UsageReading(windows: [active], seenAt: now.addingTimeInterval(-901)), for: .codex)
+        usage.record(UsageReading(windows: [], seenAt: now), for: .agy)
+
+        #expect(UsageStripReading(usage.summary(for: .claude, now: now)) == .reset)
+        let reset = usage.providerDetail(for: .claude, now: now)
+        #expect(reset.reading?.windows == [expired])
+        #expect(reset.state(of: expired, now: now) == .reset)
+        #expect(UsageStripReading(usage.summary(for: .codex, now: now)) == .stale)
+        let stale = usage.providerDetail(for: .codex, now: now)
+        #expect(stale.reading?.windows == [active])
+        #expect(stale.state(of: active, now: now) == .previous)
+        let agy = usage.providerDetail(for: .agy, now: now)
+        #expect(agy.reading == nil)
+        #expect(agy.summary?.status == .missing)
+        let waiting = UsageStripReading(usage.summary(for: .agy, now: now))
+        #expect(waiting.accessibilityValue == "No reading yet. Start a new Antigravity session to read it.")
+    }
+
+    @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
+        let usage = testUsage()
+        let active = try window(300, used: 70, resetsIn: 1800)
+        usage.record(UsageReading(windows: [active], seenAt: now.addingTimeInterval(-30)), for: .claude)
+        usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: now)
+        #expect(UsageStripReading(usage.summary(for: .claude, now: now)) == .limit)
+        #expect(usage.providerDetail(for: .claude, now: now).state(of: active, now: now) == .previous)
+        #expect(UsageStripReading(usage.summary(for: .claude, now: now.addingTimeInterval(901))) == .stale)
+    }
+
+    @Test func disabledDetailDropsItsCachedReadingAndLastReadTime() throws {
+        let usage = testUsage(claude: .custom, agy: .absent)
+        let cached = UsageReading(windows: [try window(300, used: 70)], seenAt: now)
+        for source in UsageSource.allCases { usage.record(cached, for: source) }
+        #expect(usage.providerDetail(for: .codex, now: now).reading == cached)
+        #expect(usage.stripLines(now: now) == [.codex])
+        usage.showCodex = false
+        for (source, state) in [(UsageSource.claude, UsageProviderDetail.Enablement.customStatusLine), (.codex, .off), (.agy, .off)] {
+            let detail = usage.providerDetail(for: source, now: now)
+            #expect(detail.enablement == state)
+            #expect(detail.reading == nil)
+            #expect(detail.summary == nil)
+        }
+        #expect(usage.stripLines(now: now).isEmpty)
+    }
+
+    @MainActor @Test func panelDrawsAllWindowsAndHidesDisabledReadings() throws {
+        let usage = testUsage(codex: false, agy: .absent)
+        let short = try window(300, used: 78, resetsIn: 1800)
+        let weekly = try window(10_080, used: 26, resetsIn: 86_400)
+        let unknownReset = try window(1_440, used: 40)
+        let knownReset = try window(1_440, used: 40, resetsIn: 7200)
+        let timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        func render(_ windows: [LimitWindow]) throws -> Shot {
+            usage.record(UsageReading(windows: windows, seenAt: now), for: .claude)
+            let panel = UsagePanel(usage: usage, now: now)
+                .frame(width: Metrics.expandedWidth)
+                .background(Color.black)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .environment(\.timeZone, timeZone)
+            return Shot(try #require(Snapshot.render(panel, scale: 1)))
+        }
+
+        let twoWindows = try render([short, weekly])
+        let threeWindows = try render([short, weekly, unknownReset])
+        #expect(threeWindows.height > twoWindows.height, "the third window gets a new grid row")
+        let dated = try render([short, weekly, knownReset])
+        #expect(!dated.isEqual(to: threeWindows), "a window with no reset draws different text")
+
+        let cached = UsageReading(windows: [short, weekly], seenAt: now)
+        usage.record(cached, for: .codex)
+        usage.record(cached, for: .agy)
+        #expect(try render([short, weekly, unknownReset]).isEqual(to: threeWindows))
+        usage.showCodex = true
+        #expect(try !render([short, weekly, unknownReset]).isEqual(to: threeWindows))
+    }
+
+    @MainActor @Test func aReadOnlyFooterIgnoresHoverStyling() throws {
+        let usage = testUsage()
+        let window = try window(300, used: 78, resetsIn: 3600)
+        usage.record(UsageReading(windows: [window], seenAt: now), for: .claude)
+        func pixels(target: IslandTarget? = nil, hot: Bool = false) throws -> Data {
+            let strip = UsageStrip(usage: usage, now: now, openTarget: target, hot: hot)
+                .frame(width: Metrics.expandedWidth)
+                .environment(\.colorScheme, .dark)
+            let image = try #require(Snapshot.render(strip, scale: 2))
+            return try #require(image.dataProvider?.data) as Data
+        }
+        let idle = try pixels()
+        #expect(try pixels(hot: true) == idle)
+        #expect(try pixels(target: .newTask(.open)) != idle)
+    }
+
+    @MainActor @Test(arguments: [false, true], [false, true])
+    func threeProvidersFitOnOneLine(antigravityWaiting: Bool, withChevron: Bool) throws {
+        let usage = testUsage()
+        usage.record(UsageReading(windows: [try window(300, used: 78, resetsIn: 1800)], seenAt: now), for: .claude)
+        usage.record(UsageReading(windows: [try window(300, used: 36, resetsIn: 1800)], seenAt: now), for: .codex)
+        if !antigravityWaiting {
+            usage.record(UsageReading(windows: [try window(10_080, used: 26, resetsIn: 1800)], seenAt: now), for: .agy)
+        }
+        let bitmap = try footerBitmap(usage, withChevron: withChevron)
+        #expect(bitmap.pixelsHigh == Int(UsageStrip.height * 2))
+        #expect(try foregroundHeight(in: 26..<530, of: bitmap) < 15)
+    }
+
+    @MainActor @Test func wideReadingsStackEveryProvider() throws {
+        let usage = testUsage()
+        let wide = try window(nil, used: 99.5, resetsIn: 1800)
+        for source in UsageSource.allCases {
+            usage.record(UsageReading(windows: [wide], seenAt: now), for: source)
+        }
+        let bitmap = try footerBitmap(usage, withChevron: true)
+        #expect(bitmap.pixelsHigh == Int(UsageStrip.height * 2))
+        for columns in [108..<175, 250..<320, 395..<465] {
+            #expect(try foregroundHeight(in: columns, of: bitmap) > 18)
+        }
+    }
+
+    @MainActor @Test func quotaRingArcStandsOutFromItsTrackOnAGradient() throws {
+        let ring = UsageRing(fraction: 0.25)
+            .environment(\.islandGradientActive, true)
+            .background(Color.black)
+        let image = try #require(Snapshot.render(ring, scale: 4))
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        // Sample at the center of the stroke, midway through each quadrant.
+        let levels = try [(9, 9), (38, 9), (9, 38), (38, 38)].map { x, y in
+            try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)).redComponent
+        }
+        let track = try #require(levels.min())
+        let arc = try #require(levels.max())
+        #expect(track > 0.35)
+        #expect(arc - track > 0.15)
+    }
+
+    @MainActor private func footerBitmap(_ usage: TaskUsage, withChevron: Bool) throws -> NSBitmapImageRep {
+        let strip = UsageStrip(usage: usage, now: now, openTarget: withChevron ? .newTask(.open) : nil)
+            .frame(width: 556)
+            .environment(\.colorScheme, .dark)
+        let image = try #require(Snapshot.render(strip, scale: 2))
+        return NSBitmapImageRep(cgImage: image)
+    }
+
+    private func foregroundHeight(in columns: Range<Int>, of bitmap: NSBitmapImageRep) throws -> CGFloat {
+        let rows = (0..<bitmap.pixelsHigh).filter { y in
+            (columns.lowerBound * 2..<columns.upperBound * 2).contains { x in
+                (bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.45
+            }
+        }
+        return CGFloat(try #require(rows.last) - #require(rows.first) + 1) / 2
+    }
+
+    @MainActor @Test func onlyAFooterWithAnOpenActionRegistersAClickTarget() async throws {
+        let usage = testUsage()
+        let target = IslandTarget.newTask(.open)
+        var frames: [TargetFrame] = []
+        let view = VStack(spacing: 0) {
+            UsageStrip(usage: usage, now: now)
+            UsageStrip(usage: usage, now: now, openTarget: target)
+        }
+        .frame(width: Metrics.expandedWidth, height: UsageStrip.height * 2)
+        .coordinateSpace(name: IslandSpace.name)
+        .onPreferenceChange(TargetFramesKey.self) { frames = $0 }
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: Metrics.expandedWidth, height: UsageStrip.height * 2),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await mainActorWait { frames.contains { $0.target == target } }
+        #expect(frames.map(\.target) == [target])
+        #expect(frames.first?.rect.minY ?? 0 > UsageStrip.height)
+        withExtendedLifetime((window, host)) {}
+    }
+}
