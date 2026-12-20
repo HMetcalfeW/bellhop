@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 @MainActor @Suite struct PhoneSettingsModelTests {
     private enum TestFailure: Error { case unavailable }
@@ -82,14 +83,14 @@ import Testing
         private let copies = Log<String>()
 
         init(paired: Bool = false, sends: Bool = true, failLoad: Bool = false, away: Bool = false,
-             secret: Secret = Secret()) throws {
+             secret: Secret = Secret(), roster: [AgentDescriptor] = AgentDescriptor.all) throws {
             self.secret = secret
             let config = RelayConfig(secret: Data(repeating: 5, count: 32))
             if paired { secret.data = try StrictJSON.encode(config) }
             secret.failLoad = failLoad
             let pairing = PhonePairing(clock: Clock(), randomBytes: { Data(repeating: 6, count: 32) },
                                        makeTransport: { _, _ in throw TestFailure.unavailable })
-            phone = PhoneSettingsModel(pairing: pairing, copy: { [copies] topic in
+            phone = PhoneSettingsModel(roster: roster, pairing: pairing, copy: { [copies] topic in
                 copies.values.append(topic)
                 return copies.succeeds
             })
@@ -182,7 +183,7 @@ import Testing
         rig.secret.failSave = false
         rig.act(.confirmPairing)
         #expect(rig.model.route == .phone && rig.phone.rootValue == "On")
-        #expect(rig.model.pageHeight == SettingsLayout.phoneConfigured)
+        #expect(rig.model.pageHeight == SettingsLayout.full)
         #expect(rig.phone.subscription == expected)
         rig.act(.subscription)
         #expect(rig.model.route == .phoneSubscription)
@@ -315,6 +316,135 @@ import Testing
         #expect(rig.phone.summary(for: .claude, preferences: off) == "All alerts")
     }
 
+    private static func future(phoneAlerts: AgentDescriptor.Support) -> AgentDescriptor {
+        var support = AgentDescriptor.claude.support
+        support[.phoneAlerts] = phoneAlerts
+        return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
+                               processModel: .ownProcess, approvalTiming: nil, support: support)
+    }
+
+    private static let notOffered = "Not offered for Antigravity yet"
+
+    @Test func everyKnownAgentIsARowAndOnlyAntigravityIsDimmed() throws {
+        let rig = try Rig(paired: true)
+        let rows = rig.phone.alertRows
+        #expect(rows.map(\.id) == [.claude, .codex, .agy])
+        #expect(rows.map(\.unavailable) == [nil, nil, Self.notOffered])
+        #expect(rig.phone.label(.agy) == "Antigravity" && rig.phone.label(AgentID(rawValue: "other")) == "other")
+        let preferences = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: .claude, preferences: preferences) == "All alerts")
+        #expect(rig.phone.summary(for: .codex, preferences: preferences) == "All alerts")
+    }
+
+    @Test func togglingAClaudeMomentStillWritesTheRecord() throws {
+        let rig = try Rig(paired: true)
+        let before = try #require(rig.secret.data)
+        rig.act(.moments(.claude))
+        rig.act(.toggleMoment(.claude, .finished))
+        #expect(rig.secret.data != before)
+        #expect(rig.phone.preferences?.alertEnabled(bucket: "claude", moment: .finished) == false)
+    }
+
+    @Test func aDimmedAgentIsNeitherAKeyNorARouteNorAWrite() throws {
+        let rig = try Rig(paired: true)
+        #expect(!rig.phone.keyActions(for: .phone).contains(.moments(.agy)))
+        #expect(rig.phone.keyActions(for: .phone).contains(.moments(.claude)))
+        #expect(!rig.model.keyRows.contains(.phone(.moments(.agy))))
+        rig.act(.moments(.agy))
+        #expect(rig.model.route == .phone)
+        #expect(rig.phone.keyActions(for: .phoneAlerts(.agy)).isEmpty)
+
+        let stored = try #require(rig.secret.data)
+        let saves = rig.secret.saveCount
+        rig.act(.toggleMoment(.agy, .finished))
+        rig.phone.updatePreference(.toggleMoment(.agy, .attention))
+        #expect(rig.secret.data == stored, "the stored record is byte-identical")
+        #expect(rig.secret.saveCount == saves)
+        #expect(rig.phone.notice == nil)
+    }
+
+    @Test func aNewAgentThatDeclaresPhoneAlertsIsALiveRowThatStartsOff() throws {
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all + [Self.future(phoneAlerts: .native)])
+        let future = AgentID(rawValue: "future")
+        let row = try #require(rig.phone.alertRows.first { $0.id == future })
+        #expect(row.isAvailable)
+        #expect(rig.phone.label(future) == "Future")
+        let preferences = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: future, preferences: preferences) == "Off")
+        #expect(rig.phone.summary(for: .claude, preferences: preferences) == "All alerts")
+        #expect(rig.model.keyRows.contains(.phone(.moments(future))))
+        rig.act(.moments(future))
+        #expect(rig.model.route == .phoneAlerts(future))
+        #expect(rig.model.pageHeight == SettingsLayout.compact)
+    }
+
+    @Test func aNewAgentWithoutPhoneAlertsIsDimmedWithItsReason() throws {
+        let reason = "not offered for Future yet"
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all + [Self.future(phoneAlerts: .unsupported(reason))])
+        let future = AgentID(rawValue: "future")
+        let row = try #require(rig.phone.alertRows.first { $0.id == future })
+        #expect(row.unavailable == "Not offered for Future yet")
+        #expect(!rig.model.keyRows.contains(.phone(.moments(future))))
+        let stored = try #require(rig.secret.data)
+        rig.act(.toggleMoment(future, .finished))
+        #expect(rig.secret.data == stored)
+    }
+
+    @Test func thePagePutsOneTargetOnEachLiveAgentRowAndNoneOnTheDimmedOne() async throws {
+        final class Probe { var targets: [TargetFrame] = [] }
+        let rig = try Rig(paired: true)
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        ui.mode = .expanded
+        let probe = Probe()
+        let size = CGSize(width: Metrics.expandedWidth, height: 700)
+        let view = PhoneSettingsPage(model: rig.model, ui: ui)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .coordinateSpace(name: IslandSpace.name)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.colorScheme, .dark)
+            .onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 }
+        let host = NSHostingView(rootView: view)
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        // The last button on the page registers last, so its target means the rows above it have.
+        try await mainActorWait { probe.targets.contains { $0.target == .settings(.phone(.askDisconnect)) } }
+        withExtendedLifetime((window, host)) {}
+
+        func count(_ action: PhoneSettingsAction) -> Int { probe.targets.filter { $0.target == .settings(.phone(action)) }.count }
+        #expect(count(.moments(.claude)) == 1)
+        #expect(count(.moments(.codex)) == 1)
+        #expect(count(.moments(.agy)) == 0)
+        let agentTargets = probe.targets.filter {
+            switch $0.target {
+            case .settings(.phone(.moments)), .settings(.phone(.toggleMoment)): true
+            default: false
+            }
+        }
+        #expect(agentTargets.count == 2, "no target names the dimmed agent in any form")
+    }
+
+    @Test func theConfiguredPageIsTallerThanThePanelSoItsHeightIsClampedAndItScrolls() throws {
+        let content = SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count)
+        #expect(content == 528, "488 for two agents and one more row of 40")
+        #expect(content > SettingsLayout.full)
+        #expect(SettingsLayout.height(for: .phone, phoneConfigured: true) == SettingsLayout.full)
+        #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 2) == SettingsLayout.full)
+        #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 1) < SettingsLayout.full,
+                "a short roster still gets a shorter page")
+        #expect(SettingsLayout.height(for: .phone) == SettingsLayout.compact)
+        let rig = try Rig(paired: true)
+        #expect(rig.model.pageHeight == SettingsLayout.full)
+    }
+
+    @Test func eachAgentRowAddsOneRowOfHeight() {
+        #expect(SettingsLayout.phoneConfigured(agentRows: 3) - SettingsLayout.phoneConfigured(agentRows: 2)
+                == SettingsMetrics.playRowHeight)
+        #expect(SettingsLayout.phoneConfigured(agentRows: 2) == SettingsLayout.full)
+    }
+
     @Test func withoutPairingThePageOnlyOffersSetup() throws {
         let rig = try Rig()
         #expect(rig.phone.preferences == nil)
@@ -332,6 +462,270 @@ import Testing
         #expect(rig.phone.deliveryStatus?.isError == !sends)
         #expect(rig.phone.deliveryStatus?.text.contains(sends ? "Test sent to ntfy" : "Try again") == true)
         #expect(rig.model.keyRows.contains(.phone(.sendTest)))
+    }
+
+    @Test(arguments: [true, false])
+    func aFinishedTestAlertRevealsTheEndOfTheListWhereItsStatusLineIs(sends: Bool) async throws {
+        let rig = try Rig(paired: true, sends: sends)
+        let last = SettingsAction.phone(.askDisconnect)
+        #expect(rig.model.keyRows.last == last)
+        #expect(rig.model.phoneReveal == nil, "nothing to reveal before a test")
+
+        rig.act(.sendTest)
+        #expect(rig.phone.testResult == .sending)
+        #expect(rig.model.phoneReveal == nil, "Sending… is the row's own value: there is no line yet")
+        await rig.model.settled()
+        #expect(rig.phone.testResult == (sends ? .sent : .failed))
+        #expect(rig.phone.deliveryStatus != nil)
+        #expect(rig.model.phoneReveal == last, "the list scrolls to its end, under which the line sits")
+
+        // A key move after the result is the newer intent.
+        rig.model.highlight(.phone(.togglePaused))
+        #expect(rig.model.phoneReveal == .phone(.togglePaused))
+
+        // The next result reveals the end again, from a keyboard highlight on the Send row too.
+        rig.model.highlight(.phone(.sendTest))
+        rig.act(.sendTest)
+        #expect(rig.model.phoneReveal == nil, "a new test starts from no reveal, so the end is a change")
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == last)
+
+        rig.phone.clearPageFeedback()
+        #expect(rig.model.phoneReveal == rig.model.reveal, "with no result the reveal is the key move's")
+    }
+
+    @Test func aKeyMoveWhileATestSendsKeepsItsRowInViewWhenTheResultArrives() async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.model.highlight(.phone(.toggleAway))
+        #expect(rig.model.phoneReveal == .phone(.toggleAway), "the key move scrolls while the test sends")
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .failed)
+        #expect(rig.model.phoneReveal == .phone(.toggleAway), "the user took over, so the result leaves the list alone")
+        #expect(moves == 0, "nothing scrolled by itself")
+
+        // A key move after the result still wins, and the next result reveals the end again.
+        rig.model.highlight(.phone(.sendTest))
+        rig.act(.sendTest)
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect))
+        #expect(moves == 1)
+    }
+
+    enum DroppedAttempt: String, CaseIterable { case islandClosed, backToRoot, unpaired }
+
+    @Test(arguments: DroppedAttempt.allCases)
+    func aTestDroppedAfterAKeyMoveDoesNotHideALaterResult(drop: DroppedAttempt) async throws {
+        let rig = try Rig(paired: true, sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.model.highlight(.phone(.toggleAway))
+        #expect(rig.phone.testResult == .sending)
+
+        switch drop {
+        case .islandClosed:
+            rig.model.islandClosed()
+            rig.model.perform(.open)
+        case .backToRoot:
+            rig.model.perform(.back)
+            rig.model.perform(.openPage(.phone))
+        case .unpaired:
+            rig.act(.askDisconnect)
+            rig.act(.confirmDisconnect)
+            rig.startManual()
+        }
+        #expect(rig.phone.testResult == nil, "the dropped test's result is gone")
+        await rig.model.settled()
+        #expect(rig.phone.testResult == nil, "the dropped test's result is discarded when it comes back")
+        #expect(moves == 0)
+
+        // The next test's result is a new one: the key move saw only the dropped test.
+        if drop == .unpaired { rig.act(.confirmPairing) } else { rig.act(.sendTest) }
+        #expect(rig.phone.testResult == .sending)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .sent)
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last, "\(drop): the result's line is scrolled into view")
+        #expect(moves == 1, "\(drop): and the click guard is told once")
+    }
+
+    @Test func aResultWithNoKeyMoveSinceSendingScrollsTheListAndSaysSo() async throws {
+        let rig = try Rig(paired: true, sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.model.highlight(.phone(.togglePaused))
+        rig.act(.sendTest)
+        #expect(moves == 0, "sending moves nothing")
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last)
+        #expect(moves == 1)
+    }
+
+    @Test func aKeyMoveARouteChangeAndAnOpenQuestionDoNotSayTheListScrolledByItself() async throws {
+        let rig = try Rig(paired: true, sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.model.highlight(.phone(.toggleAway))
+        rig.act(.moments(.claude))
+        rig.model.perform(.back)
+        #expect(moves == 0)
+
+        rig.act(.sendTest)
+        rig.act(.askDisconnect)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .sent)
+        #expect(rig.model.phoneReveal == .phone(.confirmDisconnect))
+        #expect(moves == 0, "the open question decides what shows, so the result moves nothing")
+    }
+
+    @Test func aPairingsOwnTestAlertRevealsTheEndOfTheListAndSaysSo() async throws {
+        let rig = try Rig(sends: true)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.startManual()
+        rig.act(.confirmPairing)
+        #expect(rig.model.route == .phone && rig.phone.testResult == .sending)
+        #expect(moves == 0)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .sent)
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last && rig.model.keyRows.last == .phone(.askDisconnect))
+        #expect(moves == 1)
+    }
+
+    @Test func theDisconnectQuestionStillWinsOverATestResult() async throws {
+        let rig = try Rig(paired: true, sends: false)
+        rig.act(.sendTest)
+        await rig.model.settled()
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect))
+        rig.act(.askDisconnect)
+        #expect(rig.phone.confirmingDisconnect)
+        #expect(rig.model.phoneReveal == .phone(.confirmDisconnect))
+        rig.act(.cancelDisconnect)
+        #expect(rig.model.phoneReveal == .phone(.askDisconnect), "back to the result's end once it is closed")
+    }
+
+    enum QuestionClose: String, CaseIterable { case cancelButton, backAction, escapeKey }
+
+    private func close(_ question: QuestionClose, on rig: Rig) {
+        switch question {
+        case .cancelButton: rig.act(.cancelDisconnect)
+        case .backAction: rig.model.perform(.back)
+        case .escapeKey: rig.model.keyBack().map { rig.model.perform($0) }
+        }
+    }
+
+    @Test(arguments: QuestionClose.allCases)
+    func closingTheQuestionOverAResultThatCameInUnderItSaysTheListScrolled(how: QuestionClose) async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.act(.askDisconnect)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .failed)
+        #expect(moves == 0, "the question holds the list, so the result moves nothing")
+
+        close(how, on: rig)
+        #expect(!rig.phone.confirmingDisconnect)
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last, "\(how): the list goes to the result")
+        #expect(moves == 1, "\(how): and the click guard is told once")
+    }
+
+    @Test(arguments: QuestionClose.allCases)
+    func closingTheQuestionWithNoResultOrOneAKeyMoveSawDoesNotSayTheListScrolled(how: QuestionClose) async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+
+        rig.act(.askDisconnect)
+        close(how, on: rig)
+        #expect(moves == 0, "\(how): no result is shown")
+
+        rig.act(.sendTest)
+        #expect(rig.phone.testResult == .sending)
+        rig.act(.askDisconnect)
+        close(how, on: rig)
+        #expect(moves == 0, "\(how): a result still sending is not one to scroll to")
+
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .failed)
+        #expect(moves == 1, "the result itself scrolled the list once")
+        rig.model.highlight(.phone(.togglePaused))
+        rig.act(.askDisconnect)
+        close(how, on: rig)
+        #expect(rig.model.phoneReveal == .phone(.togglePaused), "the key move saw the result")
+        #expect(moves == 1, "\(how): so closing the question scrolls nothing new")
+    }
+
+    @Test func aKeyMoveWhileTheQuestionIsOpenIsTheUsersOwnAndSaysNothingOnClosing() async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.act(.askDisconnect)
+        await rig.model.settled()
+        rig.model.highlight(.phone(.confirmDisconnect))
+        rig.act(.cancelDisconnect)
+        #expect(moves == 0)
+    }
+
+    @Test func aDemoStateThatTheLivePageScrollsToTheEndOfIsDrawnFromThere() throws {
+        let fromEnd: Set<PhoneSettingsDemoState> = [.configuredEnd, .disconnect, .testError]
+        for state in PhoneSettingsDemoState.allCases {
+            #expect(state.makeModel().listAtEnd == fromEnd.contains(state), "\(state)")
+            #expect(state.makeModel(fromEnd: false).listAtEnd == false, "\(state)")
+        }
+    }
+
+    @Test(arguments: [PhoneSettingsDemoState.disconnect, .testError, .configuredEnd])
+    func theEndShotsShowWhatTheTopOfTheListHides(state: PhoneSettingsDemoState) throws {
+        func render(fromEnd: Bool) throws -> Shot {
+            let ui = IslandUI()
+            ui.hovered = state.hover.map { .settings($0) }
+            let view = SettingsIslandFrame(model: state.makeModel(fromEnd: fromEnd), ui: ui)
+                .environment(\.colorScheme, .dark).environment(\.bellhopSnapshot, true)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        let top = try render(fromEnd: false), end = try render(fromEnd: true)
+        #expect(top.height == end.height)
+        #expect(!top.isEqual(to: end), "\(state) is drawn from its end")
+        let all = CGRect(x: 0, y: 0, width: CGFloat(end.width), height: CGFloat(end.height))
+        if state == .testError {
+            #expect(!end.chroma(in: all, over: 24).isEmpty, "the failure line's red is drawn")
+            #expect(top.chroma(in: all, over: 24).isEmpty, "from the top it is below the clip")
+            return
+        }
+        // Drawn from its end the list is the top render moved up by what it overflows, so that shift is read
+        // from the two renders: the probes below only mean something while it is more than a few points.
+        let bandTop = 64, bandHeight = end.height - 2 * bandTop
+        let band = CGRect(x: 0, y: CGFloat(bandTop), width: CGFloat(end.width), height: CGFloat(bandHeight))
+        let overflow = try #require((1...48).first { shift in
+            end.matches(band, top, band.offsetBy(dx: 0, dy: CGFloat(shift)))
+        }, "\(state): the top render is the end render shifted down by the list's overflow, which is under 48 pt")
+        let probeNeeds = 4
+        #expect(overflow >= probeNeeds,
+                "\(state): the list overflows by \(overflow) pt, the probes need \(probeNeeds); move them with the layout")
+        // Under the last group, inside the foot: black from the end, still the group's fill from the top.
+        let probe = (x: end.width / 2, y: end.height - Int(SettingsMetrics.pageFoot) + 2)
+        let probeRect = CGRect(x: probe.x, y: probe.y, width: 1, height: 1)
+        #expect(end.brightest(in: probeRect) == 0, "\(state): from its end the last group has ended and black shows below it")
+        #expect(top.brightest(in: probeRect) > 20, "\(state): from the top the last group runs past the probe")
+        guard state == .disconnect else { return }
+        // The Cancel button's outline: the first column right of the middle with a lit run as tall as that edge.
+        let rows = (end.height - 3 * Int(SettingsMetrics.rowHeight))..<end.height
+        let buttonEdge = 20  // the outline is about 24 pt tall and a glyph of the label is shorter
+        let column = try #require((end.width / 2..<end.width).first {
+            (end.litSpan(column: $0, rows: rows, over: 100)?.count ?? 0) >= buttonEdge
+        }, "Cancel is drawn from the end")
+        let endSpan = try #require(end.litSpan(column: column, rows: rows, over: 100))
+        let topSpan = try #require(top.litSpan(column: column, rows: rows, over: 100))
+        #expect(endSpan.upperBound < probe.y, "from the end the whole question row is in view")
+        #expect(topSpan.lowerBound > endSpan.lowerBound && topSpan.upperBound > probe.y,
+                "from the top the question sits lower, against the bottom edge")
     }
 
     @Test func disconnectNeedsConfirmationAndCanRecoverFromAStorageError() throws {
@@ -514,14 +908,13 @@ import Testing
     }
 
     @Test func configuredPhonePageFitsWithinPhoneConfiguredHeightAcrossStatusAndDisconnectStates() throws {
-        #expect(SettingsLayout.phoneConfigured <= SettingsLayout.full)
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
 
         func fittingHeight(_ model: SettingsModel) -> CGFloat {
             let host = NSHostingView(
-                rootView: PhoneSettingsPage(model: model, ui: ui)
+                rootView: PhoneSettingsPage(model: model, ui: ui).configuredContent
                     .frame(width: Metrics.expandedWidth)
                     .environment(\.bellhopSnapshot, true)
             )
@@ -531,29 +924,29 @@ import Testing
         for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .equalCounts, .disconnect, .testError] {
             let model = demo.makeModel()
             let height = fittingHeight(model)
-            #expect(height + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured,
-                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(SettingsLayout.phoneConfigured)")
+            #expect(height + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count),
+                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))")
         }
 
         let rig = try Rig(paired: true)
         rig.phone.testResult = .sent
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
 
         rig.act(.askDisconnect)
         #expect(rig.phone.confirmingDisconnect && rig.phone.deliveryStatus != nil)
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
         rig.act(.cancelDisconnect)
 
         rig.secret.failSave = true
         rig.act(.togglePaused)
         #expect(rig.phone.pendingStop == .pause)
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
 
         rig.secret.failDelete = true
         rig.act(.askDisconnect)
         rig.act(.confirmDisconnect)
         #expect(rig.phone.confirmingDisconnect && rig.phone.pendingStop == .disconnect && rig.phone.deliveryStatus != nil)
-        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
+        #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count))
 
         // Verify zero colour decoration on the configured, externalOn, and equalCounts Phone Settings pages.
         for demo in [PhoneSettingsDemoState.configured, .externalOn, .equalCounts] {

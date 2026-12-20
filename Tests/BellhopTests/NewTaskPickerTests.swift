@@ -757,6 +757,20 @@ private let forbiddenFlags: Set<String> = [
         #expect(form.model.modelTitle == "Sonnet" && form.model.effortTitle == "Low")
     }
 
+    @Test func theTilesDoNotChangeWhatTheFormStartsWithOrRemembers() throws {
+        let form = try Form(remembered: [.codex: TaskChoice(model: "gpt-6.2-sol", effort: "low")],
+                            codexAnswer: (0, accountList))
+        #expect(form.model.liveHarnesses == [.claude, .codex])
+        #expect(form.model.notes.map(\.text) == ["Antigravity · Not offered for Antigravity yet"])
+        #expect(form.model.harness == .codex)
+        form.choose("Last used · GPT-6.2-Sol · Low")
+        let launched = form.launch()
+        #expect(launched.spec?.harness == .codex)
+        launched.reply(nil)
+        let saved = TaskChoiceMemory(file: form.memoryFile).load()
+        #expect(saved == [.codex: TaskChoice(model: "gpt-6.2-sol", effort: "low")])
+    }
+
     @Test func aFormWithNoSourcesReadsAndWritesNothing() throws {
         let model = NewTaskModel()
         model.finishChoosing(TestEnv.support)

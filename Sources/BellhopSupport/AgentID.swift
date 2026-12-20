@@ -53,6 +53,8 @@ public struct AgentDescriptor: Equatable, Sendable {
         case sessionStart, prompt, shell, edit, permissionRequest, question, subagent, stop
         // App contracts.
         case hookInstall, phoneAlerts, phoneApprovals, launch, resume, harnessSettings
+        // Answering a request in the island, and reading the agent's usage windows.
+        case localApproval, usage
 
         public static let hookScenarios: [Feature] = [
             .sessionStart, .prompt, .shell, .edit, .permissionRequest, .question, .subagent, .stop,
@@ -90,7 +92,8 @@ public struct AgentDescriptor: Equatable, Sendable {
     private static func claudeSupport(_ feature: Feature) -> Support {
         switch feature {
         case .sessionStart, .prompt, .shell, .edit, .permissionRequest, .question, .subagent, .stop,
-             .hookInstall, .phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings:
+             .hookInstall, .phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings,
+             .localApproval, .usage:
             .native
         }
     }
@@ -98,7 +101,8 @@ public struct AgentDescriptor: Equatable, Sendable {
     private static func codexSupport(_ feature: Feature) -> Support {
         switch feature {
         case .sessionStart, .prompt, .shell, .edit, .permissionRequest, .stop,
-             .hookInstall, .phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings:
+             .hookInstall, .phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings,
+             .localApproval, .usage:
             .native
         case .question:
             .unsupported("Codex sends no question event; Bellhop shows none")
@@ -109,7 +113,7 @@ public struct AgentDescriptor: Equatable, Sendable {
 
     private static func agySupport(_ feature: Feature) -> Support {
         switch feature {
-        case .sessionStart, .stop, .hookInstall:
+        case .sessionStart, .stop, .hookInstall, .usage:
             .native
         case .prompt:
             .emulated("PreInvocation with invocationNum 0 is the user's prompt")
@@ -127,6 +131,8 @@ public struct AgentDescriptor: Equatable, Sendable {
             .unsupported("not offered for Antigravity yet")
         case .phoneApprovals:
             .unsupported("comes with notch approvals")
+        case .localApproval:
+            .unsupported("Antigravity sends no event while it waits for approval")
         }
     }
 

@@ -1,3 +1,4 @@
+import BellhopSupport
 import CoreGraphics
 
 /// One cell of the agent-by-moment grid.
@@ -21,7 +22,7 @@ enum SettingsRoute: Equatable {
     case phone
     case phonePairing
     case phoneSubscription
-    case phoneAlerts(PhoneAlertAgent)
+    case phoneAlerts(AgentID)
     case hooks
     case smart
     case smartModel
@@ -114,8 +115,8 @@ enum SettingsAction: Hashable {
     case agents(AgentsAction)
     case smart(SmartAction)
     case appearance(AppearanceAction)
-    case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
-    case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
+    case toggleHook(AgentID), confirmHookOff(AgentID), cancelHookOff, repairHook(AgentID)
+    case toggleApproval(AgentID), confirmApprovalOn(AgentID), cancelApprovalOn, repairApproval(AgentID)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
@@ -126,21 +127,27 @@ enum SettingsAction: Hashable {
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
     /// scrolls with the songs, so `.libraryPlaylists` is a row. `.libraryAction` is a row too: its
-    /// blocked-state button sits inside the clipped list region (`PickerList`).
+    /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
+    /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
+    /// configured Phone page, whose controls `PhoneSettingsAction.inList` names. The Sounds sections
+    /// scroll under the two master rows, so a slot's edit and play targets are in the list too.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
         case .openPage, .appearance, .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult, .previewPicker,
-             .smart(.chooseModel):
+             .smart(.chooseModel),
+             .toggleHook, .repairHook, .confirmHookOff, .cancelHookOff,
+             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
+             .editSlot, .playSlot:
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
-        case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
+        case .phone(let action): action.inList
+        case .open, .back, .toggleEnabled, .resetSlot, .tab,
              .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-             .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
+             .smart,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
@@ -209,15 +216,16 @@ enum SettingsLayout {
     }
     /// How many lines the standing footer under the Allow and Deny group takes at the page's width.
     static let approvalFooterLines = 2
-    /// The Hooks page: a row for each of the three agents, the Allow and Deny group (its header and two
-    /// rows), the room of an open question, and a footer paragraph of the given line counts, each 6 pt
-    /// under the one before. A line is the footer's 11 pt text and its 2 pt spacing.
-    static func hooks(question: CGFloat, footerLines: [Int]) -> CGFloat {
-        let hookRows = CGFloat(HookAgent.allCases.count) * hookRowHeight
+    /// The Hooks page's content: a row for each hook listing, the Allow and Deny group (its header and
+    /// a row for each approval listing), the room of an open question, and a footer paragraph of the
+    /// given line counts, each 6 pt under the one before. A line is the footer's 11 pt text and its
+    /// 2 pt spacing. The page shows at most `full` of it and scrolls the rest.
+    static func hooks(question: CGFloat, footerLines: [Int], hookRows: Int, approvalRows: Int) -> CGFloat {
+        let hooks = CGFloat(hookRows) * hookRowHeight
         let group = SettingsMetrics.sectionGap + SettingsMetrics.sectionHeaderHeight
-            + CGFloat(LocalApprovalSetting.agents.count) * hookRowHeight
+            + CGFloat(approvalRows) * hookRowHeight
         let footers = footerLines.reduce(CGFloat(0)) { $0 + footerGap + CGFloat($1) * footerLineHeight }
-        return SettingsMetrics.pageInset + hookRows + group + question + footers + SettingsMetrics.pageFoot
+        return SettingsMetrics.pageInset + hooks + group + question + footers + SettingsMetrics.pageFoot
     }
     /// A row on the Hooks page.
     static let hookRowHeight: CGFloat = 48
@@ -240,24 +248,36 @@ enum SettingsLayout {
     static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
     /// The Antigravity row of the Usage group, when it shows.
     static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
+    /// A dimmed Usage row, and the one-line note under the group that says why.
+    static let usageNoteRow: CGFloat = SettingsMetrics.rowHeight
+    static let usageNote: CGFloat = footerGap + footerLineHeight
     /// The Usage footnote runs to a second line once it names Antigravity as well.
     static let usageFootnoteLine: CGFloat = 16
-    static let phoneConfigured: CGFloat = 488
+    /// The configured Phone page's content height with two agent rows in its "Alert me when" group.
+    private static let phoneConfiguredTwoAgents: CGFloat = 488
+    /// The configured Phone page's content: each agent row beyond the first two adds one row's height.
+    /// The page shows at most `full` of it and scrolls the rest.
+    static func phoneConfigured(agentRows: Int) -> CGFloat {
+        phoneConfiguredTwoAgents + CGFloat(agentRows - 2) * SettingsMetrics.playRowHeight
+    }
     /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
     static var height: CGFloat { full }
 
     /// The body's height under the notch, before the panel shadow.
-    static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
+    static func height(for route: SettingsRoute?, phoneConfigured: Bool = false,
+                       phoneAgentRows: Int = AgentDescriptor.all.count,
+                       roster: [AgentDescriptor] = AgentDescriptor.all) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .hooks: hooks(question: 0, footerLines: [approvalFooterLines])
+        case .hooks:
+            min(hooks(question: 0, footerLines: [approvalFooterLines], hookRows: roster.count, approvalRows: roster.count), full)
         case .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
         case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart
-        case .phone: phoneConfigured ? Self.phoneConfigured : compact
+        case .phone: phoneConfigured ? min(Self.phoneConfigured(agentRows: phoneAgentRows), full) : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .agents: full
         case .clip: SettingsMetrics.clipHeight(showsOverview: true)
