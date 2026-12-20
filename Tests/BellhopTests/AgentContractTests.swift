@@ -4,86 +4,26 @@ import Testing
 @testable import Bellhop
 @testable import BellhopSupport
 
-/// One closed enum that opts in to a feature: its raw values must be exactly the known agents whose
-/// descriptor marks that feature available.
-private struct Contract {
-    let name: String
-    let feature: AgentDescriptor.Feature
-    let rawValues: Set<String>
-}
-
-private enum ContractCheck {
-    /// Problems; empty when every contract lists exactly the agents that declare its feature, and
-    /// every agent's approval timing is present exactly when phone approvals are available.
-    static func problems(_ descriptors: [AgentDescriptor], _ contracts: [Contract]) -> [String] {
-        var found: [String] = []
-        for contract in contracts {
-            let declared = Set(descriptors.filter { $0.support[contract.feature]?.isAvailable == true }.map(\.id.rawValue))
-            for missing in declared.subtracting(contract.rawValues).sorted() {
-                found.append("\(contract.name) has no case for \(missing), which declares \(contract.feature)")
-            }
-            for extra in contract.rawValues.subtracting(declared).sorted() {
-                found.append("\(contract.name) has \(extra), which does not declare \(contract.feature)")
-            }
-        }
-        for descriptor in descriptors {
-            let approves = descriptor.support[.phoneApprovals]?.isAvailable == true
-            if approves != (descriptor.approvalTiming != nil) {
-                found.append("\(descriptor.id.rawValue): approvalTiming and phoneApprovals disagree")
-            }
-        }
-        return found
-    }
-}
-
-private func raw<T: RawRepresentable & CaseIterable>(_ type: T.Type) -> Set<String> where T.RawValue == String {
-    Set(T.allCases.map(\.rawValue))
-}
-
-private let contracts = [
-    Contract(name: "HookAgent", feature: .hookInstall, rawValues: raw(HookAgent.self)),
-    Contract(name: "PhoneAlertAgent", feature: .phoneAlerts, rawValues: raw(PhoneAlertAgent.self)),
-    Contract(name: "TaskHarness", feature: .launch, rawValues: raw(TaskHarness.self)),
-    Contract(name: "Harness", feature: .harnessSettings, rawValues: raw(AgentHarness.self)),
-]
-
-/// A copy of Claude's descriptor under another name, as a future agent would be declared.
-private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature> = [],
-                       timing: DecisionWire.Timing? = DecisionWire.claude) -> AgentDescriptor {
-    var support = AgentDescriptor.claude.support
-    for feature in unsupported { support[feature] = .unsupported("test") }
-    return AgentDescriptor(id: AgentID(rawValue: name), name: name, shortName: name, processModel: .ownProcess,
-                           approvalTiming: timing, support: support)
-}
-
 @Suite struct AgentContractTests {
-    @Test func everyContractListsExactlyTheAgentsThatDeclareIt() {
-        #expect(ContractCheck.problems(AgentDescriptor.all, contracts).isEmpty)
-    }
-
     @Test func rawValuesOfEveryContractAreUnchanged() {
-        #expect(HookAgent.allCases.map(\.rawValue) == ["claude", "codex", "agy"])
-        #expect(PhoneAlertAgent.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(AgentHarness.allCases.map(\.rawValue) == ["claude", "codex"])
-        #expect(SoundAgent.buckets == ["claude", "codex", "other"])
-    }
-
-    @Test func eachContractCaseResolvesToTheDescriptorOfTheSameName() {
-        for agent in HookAgent.allCases { #expect(agent.descriptor.id.rawValue == agent.rawValue) }
-        for agent in PhoneAlertAgent.allCases { #expect(agent.descriptor.id.rawValue == agent.rawValue) }
-        for harness in TaskHarness.allCases { #expect(harness.descriptor.id.rawValue == harness.rawValue) }
+        #expect(UsageSource.allCases.map(\.rawValue) == ["claude", "codex", "agy"])
     }
 
     @Test func displayNamesComeFromTheDescriptorAndKeepTheirWords() {
-        #expect(HookAgent.claude.name == "Claude Code" && HookAgent.codex.name == "Codex")
-        #expect(HookAgent.agy.name == "Antigravity CLI")
-        #expect(PhoneAlertAgent.claude.label == "Claude" && PhoneAlertAgent.codex.label == "Codex")
         #expect(TaskHarness.claude.name == "Claude" && TaskHarness.codex.name == "Codex")
         #expect(SoundAgent.label("claude") == "Claude" && SoundAgent.label("codex") == "Codex")
+        #expect(SoundAgent.label("agy") == "Antigravity" && SoundAgent.label("other") == "Other agents")
         #expect(SystemRows.turnOffPrompt(agent: .claude).consequence == "Bellhop will stop seeing Claude sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .codex).consequence == "Bellhop will stop seeing Codex sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .agy).consequence == "Bellhop will stop seeing Antigravity sessions.")
+        #expect(AgentDescriptor.all.map(\.name) == ["Claude Code", "Codex", "Antigravity CLI"])
+        #expect(AgentDescriptor.all.map(\.shortName) == ["Claude", "Codex", "Antigravity"])
+        #expect(AgentDescriptor.all.map { SystemRows.turnOffPrompt(agent: $0.id).question }
+                == ["Turn off Claude Code hooks?", "Turn off Codex hooks?", "Turn off Antigravity CLI hooks?"])
+        #expect(AgentDescriptor.all.map { SoundAgent.label($0.id.rawValue) } == AgentDescriptor.all.map(\.shortName),
+                "a shipped agent's Sounds section is named for its short name")
     }
 
     @Test func timingIsPresentExactlyWhenPhoneApprovalsAre() {
@@ -100,14 +40,17 @@ private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature>
             #expect(!AgentID.agy.support(feature).isAvailable, "\(feature)")
         }
         #expect(AgentID.agy.support(.hookInstall).isAvailable)
-        #expect(PhoneAlertAgent(rawValue: "agy") == nil)
         #expect(TaskHarness(rawValue: "agy") == nil)
         #expect(AgentHarness(rawValue: "agy") == nil)
     }
 
-    @Test func soundsPutAntigravityInTheOtherBucket() {
-        #expect(SoundAgent.bucket("agy") == "other")
-        #expect(SoundAgent.label("agy") == "Other agents")
+    @Test func soundsGiveAntigravityItsOwnBucketAndLeaveUnknownAgentsInOther() {
+        #expect(SoundAgent.bucket("agy") == "agy")
+        #expect(SoundAgent.label("agy") == "Antigravity")
+        for unknown in ["future", "gemini", "", "Claude"] {
+            #expect(SoundAgent.bucket(unknown) == "other", "\(unknown)")
+            #expect(SoundAgent.label(unknown) == "Other agents", "\(unknown)")
+        }
     }
 
     @Test func theIslandNamesAndDrawsAntigravity() {
@@ -124,34 +67,75 @@ private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature>
         #expect(AgentIcon.resolve(agent: "agy", lookup: .init(app: { _ in nil }, extensionIcon: { _ in NSImage() })) == nil)
     }
 
-    // MARK: The check itself must fail when an agent is added without deciding each contract.
+    // MARK: The registry and what drives it agree
 
-    @Test func anAgentDeclaringPhoneAlertsWithoutACaseIsReported() {
-        let problems = ContractCheck.problems(AgentDescriptor.all + [synthetic("future")], contracts)
-        #expect(problems.contains("PhoneAlertAgent has no case for future, which declares phoneAlerts"))
-        #expect(problems.contains("HookAgent has no case for future, which declares hookInstall"))
-        #expect(problems.contains("TaskHarness has no case for future, which declares launch"))
-        #expect(problems.contains("Harness has no case for future, which declares harnessSettings"))
-    }
+    private typealias Feature = AgentDescriptor.Feature
 
-    @Test func anAgentThatDeclaresNothingIsNotReportedForAbsentContracts() {
-        let silent = synthetic("future", unsupported: [.hookInstall, .phoneAlerts, .phoneApprovals, .launch, .harnessSettings],
-                               timing: nil)
-        #expect(ContractCheck.problems(AgentDescriptor.all + [silent], contracts).isEmpty)
-    }
-
-    @Test func aContractCaseForAnAgentThatDoesNotDeclareItIsReported() {
-        let withoutCodexAlerts = AgentDescriptor.all.map { descriptor in
-            descriptor.id == .codex ? synthetic("codex", unsupported: [.phoneAlerts]) : descriptor
+    /// Why a feature the descriptor declares has nothing behind it, or something stands behind a
+    /// feature it does not declare. Nil when the two agree.
+    private func disagreement(_ agent: AgentID, _ feature: Feature, driver: String, present: Bool) -> String? {
+        let declared = agent.support(feature).isAvailable
+        if declared && !present {
+            return "\(agent) declares \(feature.rawValue) but this build has no \(driver) for it"
         }
-        let problems = ContractCheck.problems(withoutCodexAlerts, contracts)
-        #expect(problems.contains("PhoneAlertAgent has codex, which does not declare phoneAlerts"))
+        if !declared && present {
+            return "\(agent) has a \(driver) but its descriptor does not declare \(feature.rawValue)"
+        }
+        return nil
     }
 
-    @Test func timingWithoutApprovalsAndApprovalsWithoutTimingAreBothReported() {
-        let timedOnly = synthetic("future", unsupported: [.phoneApprovals])
-        #expect(ContractCheck.problems([timedOnly], []) == ["future: approvalTiming and phoneApprovals disagree"])
-        let approvesOnly = synthetic("future", timing: nil)
-        #expect(ContractCheck.problems([approvesOnly], []) == ["future: approvalTiming and phoneApprovals disagree"])
+    @MainActor @Test func everyShippedAgentDeclaresAFeatureExactlyWhenThisBuildCanDriveIt() {
+        let controller = AgyAppTests.Rig().c
+        let problems = AgentDescriptor.all.map(\.id).flatMap { agent in
+            [disagreement(agent, .hookInstall, driver: "entry in HookWords.all", present: HookWords.all[agent] != nil),
+             disagreement(agent, .hookInstall, driver: "hook driver in the controller's hookDrivers",
+                          present: controller.hookDrivers[agent] != nil),
+             disagreement(agent, .launch, driver: "TaskHarness case", present: TaskHarness(rawValue: agent.rawValue) != nil),
+             disagreement(agent, .harnessSettings, driver: "Harness case", present: AgentHarness(rawValue: agent.rawValue) != nil),
+             disagreement(agent, .usage, driver: "UsageSource case", present: UsageSource(rawValue: agent.rawValue) != nil)]
+        }.compactMap { $0 }
+        #expect(problems.isEmpty, "\(problems.joined(separator: "; "))")
+    }
+
+    @Test func aDeclaredFeatureWithNothingBehindItAndTheReverseAreEachNamed() {
+        let missing = disagreement(.claude, .launch, driver: "TaskHarness case", present: false)
+        #expect(missing == "claude declares launch but this build has no TaskHarness case for it")
+        let extra = disagreement(.agy, .usage, driver: "UsageSource case", present: false)
+        #expect(extra == "agy declares usage but this build has no UsageSource case for it")
+        let undeclared = disagreement(.agy, .launch, driver: "TaskHarness case", present: true)
+        #expect(undeclared == "agy has a TaskHarness case but its descriptor does not declare launch")
+        #expect(disagreement(.agy, .launch, driver: "TaskHarness case", present: false) == nil)
+        #expect(disagreement(.codex, .launch, driver: "TaskHarness case", present: true) == nil)
+    }
+
+    @Test func eachDriverBelongsToAnAgentThatDeclaresItsFeature() {
+        let driven: [(Feature, String, Set<String>)] = [
+            (.hookInstall, "HookWords", Set(HookWords.all.keys.map(\.rawValue))),
+            (.launch, "TaskHarness", Set(TaskHarness.allCases.map(\.rawValue))),
+            (.harnessSettings, "Harness", Set(AgentHarness.allCases.map(\.rawValue))),
+            (.usage, "UsageSource", Set(UsageSource.allCases.map(\.rawValue))),
+        ]
+        for (feature, driver, names) in driven {
+            let declared = Set(AgentDescriptor.all.filter { $0.support[feature]?.isAvailable == true }.map(\.id.rawValue))
+            #expect(names == declared, "\(driver) \(names.sorted()) and the agents declaring \(feature.rawValue) \(declared.sorted()) differ")
+        }
+    }
+
+    // MARK: Pins that change only on purpose
+
+    @Test func theSoundsPageHasOneSectionForEachShippedAgentThenOtherAgents() {
+        #expect(SoundAgent.buckets() == ["claude", "codex", "agy", "other"])
+        #expect(SoundAgent.buckets() == AgentDescriptor.all.map(\.id.rawValue) + ["other"])
+    }
+
+    @Test func onlyClaudeAndCodexCanBeApprovedAndAddingAnAgentNeedsASecurityReview() {
+        let review = Comment(rawValue: "Who can be approved on the island or from a phone needs a security review "
+            + "(AGENTS.md, Safety: local approval, phone approval). Do not widen these sets to make a menu show a new agent.")
+        let local = AgentDescriptor.all.filter { $0.support[.localApproval]?.isAvailable == true }.map(\.id)
+        let phone = AgentDescriptor.all.filter { $0.support[.phoneApprovals]?.isAvailable == true }.map(\.id)
+        #expect(local == [.claude, .codex], review)
+        #expect(phone == [.claude, .codex], review)
+        #expect(LocalApprovalSetting.agents == [.claude, .codex], review)
+        #expect(AgentDescriptor.all.filter { $0.approvalTiming != nil }.map(\.id) == [.claude, .codex], review)
     }
 }

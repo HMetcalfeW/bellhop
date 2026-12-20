@@ -73,8 +73,8 @@ import Testing
         let rig = Rig(hosted: true)
         let model = try #require(rig.c.settingsModel)
         model.updateSystem {
-            $0.claude = .installed(count: useKeyboard ? 0 : 13, total: 13)
-            $0.codex = useKeyboard ? .active : .notInstalled
+            $0.hooks[.claude] = .counted(useKeyboard ? 0 : 13, of: 13)
+            $0.hooks[.codex] = useKeyboard ? .installed : .notInstalled
         }
         let target = IslandTarget.settings(.openHooks)
         #expect(rig.c.keyRows() == [target], "the other harness can still be set up")
@@ -94,10 +94,10 @@ import Testing
         #expect(rig.runs.value == ["status"])
         #expect(!rig.codexRuns.value.contains("codex-install"))
 
-        let agent: HookAgent = useKeyboard ? .codex : .claude
+        let agent: AgentID = useKeyboard ? .codex : .claude
         rig.completions.value.removeFirst()(useKeyboard ? 1 : 0,
                                              "Bellhop hooks: \(useKeyboard ? 0 : 13)/13 events installed")
-        if useKeyboard { model.updateSystem { $0.codex = .active } }
+        if useKeyboard { model.updateSystem { $0.hooks[.codex] = .installed } }
         let session: [String: Any] = [
             "agent": agent.rawValue,
             "event": ["session_id": "first", "hook_event_name": "SessionStart"],
@@ -114,32 +114,32 @@ import Testing
         case success, eventDuringUpdate, failure
     }
 
-    @Test(arguments: HookAgent.allCases, [HookCommand.installing, .removing])
+    @Test(arguments: AgentID.shipped, [HookCommand.installing, .removing])
     func changingHooksResetsOnlyItsHarnessUnlessAnEventArrivedOrTheCommandFailed(
-        agent: HookAgent, command: HookCommand
+        agent: AgentID, command: HookCommand
     ) throws {
-        let siblings = Set(HookAgent.allCases).subtracting([agent])
+        let siblings = Set(AgentID.shipped).subtracting([agent])
         for outcome in HookConfigurationOutcome.allCases {
             let rig = Rig(holdCodex: true)
-            func deliver(_ harness: HookAgent, at ts: Double) {
+            func deliver(_ harness: AgentID, at ts: Double) {
                 var value = envelope("SessionStart", session: harness.rawValue, ts: ts)
                 value["agent"] = harness.rawValue
                 rig.c.store.ingest(value)
             }
-            for harness in HookAgent.allCases { deliver(harness, at: 1) }
+            for harness in AgentID.shipped { deliver(harness, at: 1) }
             rig.c.runSettingsEffect(.runHook(agent, command))
             if outcome == .eventDuringUpdate { deliver(agent, at: 2) }
 
             switch agent {
-            case .claude, .agy:
-                let finish = try #require(rig.completions.value.first)
-                finish(outcome == .failure ? 1 : 0, "")
             case .codex:
                 let finish = try #require(rig.codexDone.value)
                 finish(outcome == .failure ? 5 : 0, "")
+            default:
+                let finish = try #require(rig.completions.value.first)
+                finish(outcome == .failure ? 1 : 0, "")
             }
 
-            let expected: Set<HookAgent> = outcome == .success ? siblings : siblings.union([agent])
+            let expected: Set<AgentID> = outcome == .success ? siblings : siblings.union([agent])
             #expect(rig.c.store.liveHookAgents == expected, "\(outcome)")
         }
     }
@@ -243,8 +243,8 @@ import Testing
         func delete() throws { saved = nil }
     }
 
-    @Test(arguments: HookAgent.allCases)
-    func theTurnOffQuestionIgnoresAClickAimedAtWhatWasThereBefore(agent: HookAgent) throws {
+    @Test(arguments: AgentID.shipped)
+    func theTurnOffQuestionIgnoresAClickAimedAtWhatWasThereBefore(agent: AgentID) throws {
         let rig = Rig()
         let clock = Box<TimeInterval>(1000)
         rig.c.uptime = { clock.value }
@@ -252,9 +252,9 @@ import Testing
         rig.c.perform(.settings(.openPage(.hooks)))
         let model = try #require(rig.c.settingsModel)
         model.updateSystem {
-            $0.claude = .installed(count: 13, total: 13)
-            $0.codex = .active
-            $0.agy = .installed
+            $0.hooks[.claude] = .counted(13, of: 13)
+            $0.hooks[.codex] = .installed
+            $0.hooks[.agy] = .installed
         }
         clock.value += Motion.rowClickGuard * 4  // the page itself is old enough, only the question is new
         rig.c.perform(.settings(.toggleHook(agent)))
@@ -287,7 +287,7 @@ import Testing
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
-        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .installed }
         rig.c.perform(.settings(.openPage(.hooks)))
         try await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
@@ -307,7 +307,7 @@ import Testing
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
-        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .notInstalled }
         try await rig.settle { rig.rect(.openPage(.hooks)) != nil }
         let row = try #require(rig.rect(.openPage(.hooks)))
         let p = CGPoint(x: row.maxX - 12, y: row.midY - 4)
@@ -398,7 +398,7 @@ import Testing
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")  // stale, dropped
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         #expect(rig.c.settingsModel!.system.running[.claude] == nil)
-        #expect(rig.c.settingsModel!.system.claude == .installed(count: 13, total: 13))
+        #expect(rig.c.settingsModel!.system.hook(.claude) == .counted(13, of: 13))
     }
 
     @Test func aStatusAnswerWhileAnInstallIsStillRunningKeepsTheRow() {
@@ -417,13 +417,13 @@ import Testing
     @Test func codexFromThePageGoesThroughTheSharedCodexOperations() {
         let rig = Rig()
         rig.c.perform(.settings(.open))
-        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .notInstalled }
         rig.c.perform(.settings(.openPage(.hooks)))
         rig.c.perform(.settings(.toggleHook(.codex)))
         #expect(rig.codexRuns.value.contains("codex-install"), "through CodexHooks, like the right-click menu")
         #expect(!rig.runs.value.contains("codex-install"))
         #expect(rig.c.settingsModel?.system.running[.codex] == nil, "a run that ends where it began still ends the row")
-        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .installed }
         rig.c.perform(.settings(.toggleHook(.codex)))
         rig.c.perform(.settings(.confirmHookOff(.codex)))
         #expect(rig.codexRuns.value.contains("codex-uninstall"))
@@ -434,7 +434,7 @@ import Testing
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.hooks)))
         rig.c.codexHooks.refresh(force: true)  // no hooks file: not installed
-        rig.c.settingsModel?.updateSystem { $0.codex = .untrusted }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .untrusted }
         rig.c.perform(.settings(.repairHook(.codex)))
         rig.c.perform(.settings(.repairHook(.codex)))
         #expect(rig.codexRuns.value.filter { $0 == "codex-install" }.count == 2, "the first ended, so a second may start")
@@ -445,12 +445,12 @@ import Testing
         let rig = Rig(codexExit: 5)
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.hooks)))
-        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .installed }
         rig.c.perform(.settings(.toggleHook(.codex)))
         rig.c.perform(.settings(.confirmHookOff(.codex)))
         #expect(rig.codexRuns.value.contains("codex-uninstall"))
         #expect(rig.c.settingsModel?.system.running[.codex] == nil)
-        #expect(rig.c.settingsModel?.system.codex == .error)
+        #expect(rig.c.settingsModel?.system.hook(.codex) == .readFailed)
     }
 
     @Test func theTurnOffGuardRestartsWhenTheQuestionOpens() {
@@ -492,7 +492,7 @@ import Testing
     @Test func reopeningSettingsDuringAHeldCodexRunKeepsTheRowAndStartsNothingNew() {
         let rig = Rig(holdCodex: true)
         rig.c.perform(.settings(.open))
-        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.settingsModel?.updateSystem { $0.hooks[.codex] = .notInstalled }
         rig.c.perform(.settings(.openPage(.hooks)))
         rig.c.perform(.settings(.toggleHook(.codex)))
         #expect(rig.codexRuns.value == ["codex-install"])
@@ -576,7 +576,7 @@ import Testing
         var changes = 0
         h.onChange = { changes += 1 }
         h.install()
-        #expect(h.state == .active && changes == 1)
+        #expect(h.state == .installed && changes == 1)
     }
 }
 
@@ -867,7 +867,7 @@ import Testing
     var c: IslandController { rig.c }
     var model: SettingsModel { rig.c.settingsModel! }
 
-    init(hosted: Bool = false, claudeEvents: Int = 13, codex: CodexHookState = .active) {
+    init(hosted: Bool = false, claudeEvents: Int = 13, codex: HookState = .installed) {
         rig = SettingsClickGuardTests.Rig(hosted: hosted)
         rig.c.localApproval = LocalApprovalControls(defaults: suite.defaults)
         fake.answers = nil
@@ -878,18 +878,18 @@ import Testing
         c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: \(claudeEvents)/13 events installed")
         c.settingsModel?.updateSystem {
-            $0.codex = codex
+            $0.hooks[.codex] = codex
             $0.localApproval = LocalApprovalState()
         }
         c.perform(.settings(.openPage(.hooks)))
         clock.value += Motion.rowClickGuard * 4  // the page itself is old enough
     }
 
-    func saved(_ agent: HookAgent) -> Bool { LocalApprovalSetting.isOn(agent, in: suite.defaults) }
-    func row(_ agent: HookAgent) -> HookRowModel { SystemRows.approvalRow(agent: agent, model.systemState) }
+    func saved(_ agent: AgentID) -> Bool { LocalApprovalSetting.isOn(agent, in: suite.defaults) }
+    func row(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, model.systemState) }
 
     /// Asks and confirms, as the keyboard or a click after the guard does.
-    func turnOn(_ agent: HookAgent) {
+    func turnOn(_ agent: AgentID) {
         c.perform(.settings(.toggleApproval(agent)))
         c.perform(.settings(.confirmApprovalOn(agent)))
     }
@@ -915,7 +915,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func onConfirmsThenSavesThenSyncsAndTheRowReadsOnWhenTheEntryIsIn(agent: HookAgent) {
+    func onConfirmsThenSavesThenSyncsAndTheRowReadsOnWhenTheEntryIsIn(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.c.perform(.settings(.toggleApproval(agent)))
@@ -931,7 +931,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func aNonZeroExitWritesItBackOffAndShowsTheFailedRow(agent: HookAgent) {
+    func aNonZeroExitWritesItBackOffAndShowsTheFailedRow(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(agent)
@@ -939,7 +939,7 @@ import Testing
         r.fake.finish(.failed(1, installing: true))
         #expect(!r.saved(agent), "written back off")
         let row = r.row(agent)
-        #expect(row.status == "Couldn’t update \(agent.name)’s settings" && row.dot == .red)
+        #expect(row.status == "Couldn’t update \(SystemRows.name(agent))’s settings" && row.dot == .red)
         #expect(!row.switchOn && row.switchEnabled)
         r.turnOn(agent)
         #expect(r.row(agent).status == "Turning on…", "the next try clears the failure")
@@ -999,7 +999,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func offIsSavedBeforeTheEntryChanges(agent: HookAgent) {
+    func offIsSavedBeforeTheEntryChanges(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(agent)
@@ -1064,7 +1064,7 @@ import Testing
     }
 
     @Test(arguments: LocalApprovalSetting.agents)
-    func turningAnAgentsHooksBackOnNeverBringsTheSwitchBack(agent: HookAgent) {
+    func turningAnAgentsHooksBackOnNeverBringsTheSwitchBack(agent: AgentID) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         let other = LocalApprovalSetting.agents.first { $0 != agent }!
@@ -1323,12 +1323,12 @@ import Testing
     // MARK: Layout
 
     @Test func theSwitchIsATargetOnlyWhileTheAgentsHooksAreOn() async throws {
-        let r = ApprovalSwitchRig(hosted: true, claudeEvents: 0, codex: .active)
+        let r = ApprovalSwitchRig(hosted: true, claudeEvents: 0, codex: .installed)
         defer { r.suite.remove() }
         try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil }
         #expect(r.rig.rect(.toggleApproval(.claude)) == nil, "Claude's hooks are off: the switch is dimmed and not a target")
         #expect(r.row(.claude).status == "Needs Claude Code hooks")
-        r.c.settingsModel?.updateSystem { $0.claude = .installed(count: 13, total: 13) }
+        r.c.settingsModel?.updateSystem { $0.hooks[.claude] = .counted(13, of: 13) }
         try await r.rig.settle { r.rig.rect(.toggleApproval(.claude)) != nil }
         #expect(r.rig.rect(.repairApproval(.codex)) == nil)
     }
@@ -1351,6 +1351,60 @@ import Testing
         let confirm = try #require(r.rig.rect(.confirmApprovalOn(.claude)))
         #expect(confirm.maxY <= toggle.minY, "the question sits above the second row")
         #expect(toggle.maxY <= r.c.ui.notch.height + r.model.pageHeight, "the group ends inside the island")
+    }
+
+    // MARK: A dimmed row and a row out of view
+
+    private func targets(_ r: ApprovalSwitchRig, _ matches: (SettingsAction) -> Bool) -> [TargetFrame] {
+        r.c.ui.targets.filter { if case .settings(let a) = $0.target { matches(a) } else { false } }
+    }
+
+    @Test func theDimmedAgentHasNoTargetAndEachLiveSwitchHasExactlyOne() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil && r.rig.rect(.toggleHook(.codex)) != nil }
+        func count(_ action: SettingsAction) -> Int { targets(r) { $0 == action }.count }
+        #expect(count(.toggleApproval(.claude)) == 1 && count(.toggleApproval(.codex)) == 1)
+        #expect(count(.toggleHook(.claude)) == 1 && count(.toggleHook(.codex)) == 1)
+        #expect(targets(r) { if case .toggleApproval = $0 { true } else { false } }.count == 2, "none for Antigravity")
+        #expect(targets(r) { if case .repairApproval = $0 { true } else { false } }.isEmpty)
+        #expect(targets(r) { if case .confirmApprovalOn = $0 { true } else { false } }.isEmpty)
+        #expect(!r.model.keyRows.contains(.toggleApproval(.agy)))
+        r.c.perform(.settings(.toggleApproval(.agy)))
+        r.c.perform(.settings(.confirmApprovalOn(.agy)))
+        r.c.perform(.settings(.repairApproval(.agy)))
+        #expect(r.model.confirmingApprovalOn == nil && r.fake.calls.isEmpty && !r.saved(.agy), "no click does anything")
+    }
+
+    @Test func aHooksSwitchOutsideTheListRegionIsNotHit() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil && r.c.ui.listRegion?.height == r.model.pageHeight }
+        let region = try #require(r.c.ui.listRegion)
+        #expect(region.height == r.model.pageHeight, "the list is the whole page")
+        let hook = try #require(r.rig.rect(.toggleHook(.claude)))
+        let approval = try #require(r.rig.rect(.toggleApproval(.codex)))
+        let centre = { (rect: CGRect) in CGPoint(x: rect.midX, y: rect.midY) }
+        #expect(region.contains(centre(hook)) && region.contains(centre(approval)), "at rest everything is in view")
+        #expect(r.c.hit(centre(approval)) == .settings(.toggleApproval(.codex)))
+        // The list scrolled so that the Allow and Deny rows are below its bottom edge.
+        r.c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width, height: approval.minY - region.minY - 1)
+        #expect(r.c.hit(centre(approval)) == nil, "a row scrolled out of view is not a target")
+        #expect(r.c.hit(centre(hook)) == .settings(.toggleHook(.claude)), "a row still in view is")
+        let click = ClickInput(shown: .expanded, target: r.c.hit(centre(approval)), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .none)
+    }
+
+    @Test func aQuestionThatOpensIsTheListsRevealSoItScrollsIntoView() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.codex)) != nil }
+        r.c.perform(.settings(.toggleApproval(.codex)))
+        #expect(r.model.hooksReveal == .confirmApprovalOn(.codex))
+        try await r.rig.settle { r.rig.rect(.confirmApprovalOn(.codex)) != nil }
+        let confirm = try #require(r.rig.rect(.confirmApprovalOn(.codex)))
+        let region = try #require(r.c.ui.listRegion)
+        #expect(region.contains(CGPoint(x: confirm.midX, y: confirm.midY)), "the confirm button is a target in view")
     }
 }
 
@@ -1470,5 +1524,297 @@ private struct SilentTransport: AlertTransport {
     @Test func noPhoneServiceMeansNoPhoneApproval() throws {
         let rig = SettingsClickGuardTests.Rig()
         #expect(rig.c.phoneApprovalIsOn(.claude) == false)
+    }
+}
+
+// MARK: - The configured Phone page scrolls like the Hooks page
+
+@MainActor @Suite(.serialized) struct SettingsClickGuardPhoneListTests {
+    @MainActor private struct Setup {
+        let rig: SettingsClickGuardTests.Rig
+        var c: IslandController { rig.c }
+        var model: SettingsModel { rig.c.settingsModel! }
+
+        init() throws {
+            _ = TestEnv.support
+            let secrets = PairingSecrets()
+            secrets.data = try StrictJSON.encode(RelayConfig(secret: Data(repeating: 0x42, count: 32)))
+            let service = PhoneNotifications(secrets: secrets, presence: AwayPresence(), clock: StillClock(),
+                                             makeTransport: { _, _ in SilentTransport() })
+            rig = SettingsClickGuardTests.Rig(hosted: true, phoneNotifications: service)
+            let clock = clock
+            rig.c.uptime = { clock.value }
+            rig.c.perform(.settings(.open))
+            rig.c.perform(.settings(.openPage(.phone)))
+        }
+
+        let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
+
+        /// A test alert that was sent and came back, with no click or key at the moment it arrived.
+        func resultArrives(_ result: Result<Void, PhoneNotifications.Failure> = .success(())) async {
+            let attempt = model.phone.beginTest()
+            await model.phone.finishPairingTest(attempt, delivery: Task { result })
+        }
+
+        func click(_ target: IslandTarget, at timestamp: TimeInterval) -> ClickAction {
+            InteractionPolicy.click(ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                                               sinceSettingsChange: c.settingsChangeSince(timestamp, for: target)))
+        }
+
+        func ready() async throws {
+            try await rig.settle {
+                rig.rect(.phone(.askDisconnect)) != nil && c.ui.listRegion?.height == model.pageHeight
+            }
+        }
+    }
+
+    @Test func aPhoneControlOutsideTheListRegionIsNotHit() async throws {
+        let s = try Setup()
+        try await s.ready()
+        let region = try #require(s.c.ui.listRegion)
+        #expect(region.height == SettingsLayout.full, "the list is the whole clamped page")
+        let pause = try #require(s.rig.rect(.phone(.togglePaused)))
+        let disconnect = try #require(s.rig.rect(.phone(.askDisconnect)))
+        let centre = { (rect: CGRect) in CGPoint(x: rect.midX, y: rect.midY) }
+        #expect(s.c.hit(centre(disconnect)) == .settings(.phone(.askDisconnect)))
+        // The list scrolled so that Disconnect is below its bottom edge.
+        s.c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width,
+                                   height: disconnect.minY - region.minY - 1)
+        #expect(s.c.hit(centre(disconnect)) == nil, "a row scrolled out of view is not a target")
+        #expect(s.c.hit(centre(pause)) == .settings(.phone(.togglePaused)), "a row still in view is")
+        let click = ClickInput(shown: .expanded, target: s.c.hit(centre(disconnect)), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .none)
+    }
+
+    @Test func everyControlTheListDrawsIsARowOfTheList() async throws {
+        let s = try Setup()
+        try await s.ready()
+        let phone = s.c.ui.targets.compactMap { frame -> (PhoneSettingsAction, TargetFrame)? in
+            if case .settings(.phone(let action)) = frame.target { (action, frame) } else { nil }
+        }
+        #expect(phone.count >= 8, "the page's rows registered")
+        for (action, frame) in phone {
+            #expect(action.inList, "\(action) is drawn in the scrolling list")
+            #expect(frame.scrollRegion == .subMode, "\(action) clips to the list's viewport")
+        }
+    }
+
+    @Test func theControlsOfPagesThatDoNotScrollAreNotListRows() {
+        for action: PhoneSettingsAction in [.setup, .restart, .manual, .copyTopic, .confirmPairing, .cancelPairing,
+                                            .reload, .toggleMoment(.claude, .finished)] {
+            #expect(!action.inList, "\(action)")
+        }
+    }
+
+    @Test(arguments: [Result<Void, PhoneNotifications.Failure>.success(()), .failure(.deliveryFailed)])
+    func aClickRightAfterTheListScrollsToATestResultIsDropped(result: Result<Void, PhoneNotifications.Failure>) async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4  // the page itself is old enough, only the scroll is new
+        let rows: [PhoneSettingsAction] = [.togglePaused, .toggleExternalAlerts, .sendTest, .subscription, .askDisconnect]
+        for action in rows {
+            let target = IslandTarget.settings(.phone(action))
+            #expect(s.click(target, at: s.clock.value) == .perform(target), "\(action) before any result")
+        }
+
+        await s.resultArrives(result)
+        #expect(s.model.phoneReveal == .phone(.askDisconnect), "the list scrolls by itself")
+        for action in rows {
+            let target = IslandTarget.settings(.phone(action))
+            #expect(s.click(target, at: s.clock.value) == .none, "\(action) is aimed at what was there before")
+            #expect(s.click(target, at: s.clock.value + Motion.rowClickGuard / 2) == .none)
+            #expect(s.click(target, at: s.clock.value + Motion.rowClickGuard + 0.01) == .perform(target),
+                    "\(action) after the guard")
+        }
+    }
+
+    @Test func aClickRightAfterTheQuestionClosesOverAResultIsDroppedAndThenPerforms() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        s.clock.value += Motion.rowClickGuard * 4  // the question's own guard is over
+        await s.resultArrives()
+        let row = IslandTarget.settings(.phone(.togglePaused))
+        #expect(s.click(row, at: s.clock.value) == .perform(row), "the open question moved nothing")
+
+        s.c.perform(.settings(.phone(.cancelDisconnect)))
+        #expect(s.model.phoneReveal == .phone(.askDisconnect), "closing the question scrolls to the result")
+        #expect(s.click(row, at: s.clock.value) == .none, "aimed at what was there before the scroll")
+        #expect(s.click(row, at: s.clock.value + Motion.rowClickGuard + 0.01) == .perform(row))
+    }
+
+    @Test func aClickAfterTheQuestionClosesWithNoResultIsNotHeld() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        s.c.perform(.settings(.phone(.cancelDisconnect)))
+        s.clock.value += Motion.rowClickGuard * 4
+        let row = IslandTarget.settings(.phone(.togglePaused))
+        #expect(s.click(row, at: s.clock.value) == .perform(row))
+    }
+
+    @Test func theScrollGuardIsScopedToTheListsRowsAndNotOtherPages() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        await s.resultArrives()
+        for target in [IslandTarget.settings(.quit), .settings(.openPage(.about)), .settings(.phone(.confirmPairing)),
+                       .settings(.phone(.setup)), .jump("a"), .open] {
+            let age = try #require(s.c.settingsChangeSince(s.clock.value, for: target))
+            #expect(age > Motion.rowClickGuard, "\(target) is not held for the list's scroll")
+        }
+    }
+
+    @Test func aKeyMoveOrAPointerClickDoesNotStartTheScrollGuard() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        let target = IslandTarget.settings(.phone(.togglePaused))
+        s.c.handle(.move(1))
+        s.model.highlight(.phone(.toggleAway))
+        #expect(try #require(s.c.settingsChangeSince(s.clock.value, for: target)) > Motion.rowClickGuard)
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        s.c.perform(.settings(.phone(.cancelDisconnect)))
+        #expect(try #require(s.c.settingsChangeSince(s.clock.value, for: target)) > Motion.rowClickGuard,
+                "a question opening and closing has its own guard, on its own button")
+    }
+
+    @Test func aKeyMoveWhileATestSendsLeavesTheListAndItsGuardAlone() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        let target = IslandTarget.settings(.phone(.togglePaused))
+        let attempt = s.model.phone.beginTest()
+        s.model.highlight(.phone(.toggleAway))
+        await s.model.phone.finishPairingTest(attempt, delivery: Task { .success(()) })
+        #expect(s.model.phoneReveal == .phone(.toggleAway), "the focused row stays in view")
+        #expect(try #require(s.c.settingsChangeSince(s.clock.value, for: target)) > Motion.rowClickGuard)
+    }
+
+    @Test func aKeyMoveToARowBelowTheFoldRevealsIt() async throws {
+        let s = try Setup()
+        try await s.ready()
+        let rows = s.model.keyRows
+        #expect(rows.last == .phone(.askDisconnect))
+        for _ in rows { s.c.handle(.move(1)) }
+        #expect(s.model.keyFocus == .phone(.askDisconnect))
+        #expect(s.model.phoneReveal == .phone(.askDisconnect), "the list scrolls to the last row")
+    }
+
+    @Test func theDisconnectQuestionIsTheListsRevealSoItScrollsIntoView() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        #expect(s.model.phone.confirmingDisconnect)
+        #expect(s.model.phoneReveal == .phone(.confirmDisconnect))
+        try await s.rig.settle { s.rig.rect(.phone(.confirmDisconnect)) != nil }
+        let confirm = try #require(s.rig.rect(.phone(.confirmDisconnect)))
+        let region = try #require(s.c.ui.listRegion)
+        #expect(region.contains(CGPoint(x: confirm.midX, y: confirm.midY)), "the confirm button is a target in view")
+    }
+}
+
+// MARK: - The Sounds sections scroll under the two master rows
+
+@MainActor @Suite(.serialized) struct SettingsClickGuardSoundsTests {
+    @MainActor private struct Setup {
+        let rig = SettingsClickGuardTests.Rig(hosted: true)
+        var c: IslandController { rig.c }
+        var model: SettingsModel { rig.c.settingsModel! }
+        static let masterRows = SettingsMetrics.pageInset + 2 * SettingsMetrics.playRowHeight
+
+        init() {
+            rig.c.perform(.settings(.open))
+            rig.c.perform(.settings(.openPage(.sounds)))
+        }
+
+        func ready() async throws {
+            // The page settles when the transition into it has finished and the list fills what the master rows leave.
+            try await rig.settle {
+                rig.rect(.editSlot(SoundSlot(bucket: "claude", moment: .attention))) != nil
+                    && c.ui.listRegion?.height == SettingsLayout.full - Setup.masterRows
+            }
+        }
+
+        func edit(_ bucket: String, _ moment: SoundMoment) -> SettingsAction {
+            .editSlot(SoundSlot(bucket: bucket, moment: moment))
+        }
+    }
+
+    private func centre(_ rect: CGRect) -> CGPoint { CGPoint(x: rect.midX, y: rect.midY) }
+
+    @Test func aSlotRowOutsideTheListRegionIsNotHit() async throws {
+        let s = Setup()
+        try await s.ready()
+        let region = try #require(s.c.ui.listRegion)
+        #expect(region.height == SettingsLayout.full - Setup.masterRows, "the list is what is left under the two master rows")
+        let toggle = try #require(s.rig.rect(.toggleEnabled))
+        #expect(toggle.maxY <= region.minY, "Play sounds sits above the list")
+        #expect(s.c.hit(centre(toggle)) == .settings(.toggleEnabled), "and is still a target")
+
+        let claude = try #require(s.rig.rect(s.edit("claude", .attention)))
+        let antigravity = try #require(s.rig.rect(s.edit("agy", .error)))
+        let other = try #require(s.rig.rect(s.edit("other", .error)))
+        #expect(region.contains(centre(claude)) && region.contains(centre(antigravity)), "three sections show at rest")
+        #expect(!region.contains(centre(other)), "Other agents is below the fold")
+        #expect(s.c.hit(centre(claude)) == .settings(s.edit("claude", .attention)))
+        #expect(s.c.hit(centre(other)) == nil, "a slot scrolled out of view is not a target")
+        let click = ClickInput(shown: .expanded, target: s.c.hit(centre(other)), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .none)
+
+        // The list scrolled so that Antigravity's rows are below its bottom edge.
+        let cut = try #require(s.rig.rect(s.edit("agy", .attention)))
+        s.c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width, height: cut.minY - region.minY - 1)
+        #expect(s.c.hit(centre(cut)) == nil)
+        #expect(s.c.hit(centre(claude)) == .settings(s.edit("claude", .attention)), "a row still in view is")
+    }
+
+    @Test func thePlayColumnOfASlotScrolledOutOfViewIsNotHitEither() async throws {
+        let s = Setup()
+        try await s.ready()
+        let region = try #require(s.c.ui.listRegion)
+        let slot = SoundSlot(bucket: "other", moment: .error)
+        let play = try #require(s.rig.rect(.playSlot(slot)))
+        #expect(!region.contains(centre(play)))
+        #expect(s.c.hit(centre(play)) == nil)
+        let visible = try #require(s.rig.rect(.playSlot(SoundSlot(bucket: "codex", moment: .finished))))
+        #expect(s.c.hit(centre(visible)) == .settings(.playSlot(SoundSlot(bucket: "codex", moment: .finished))))
+    }
+
+    @Test func everySlotControlTheListDrawsIsARowOfTheList() async throws {
+        let s = Setup()
+        try await s.ready()
+        let slots = s.c.ui.targets.compactMap { frame -> (SettingsAction, TargetFrame)? in
+            switch frame.target {
+            case .settings(let action):
+                switch action {
+                case .editSlot, .playSlot: (action, frame)
+                default: nil
+                }
+            default: nil
+            }
+        }
+        #expect(slots.filter { if case .editSlot = $0.0 { true } else { false } }.count == 4 * SoundMoment.allCases.count,
+                "a row for every moment of every section, below the fold included")
+        for (action, frame) in slots {
+            #expect(action.inList, "\(action)")
+            #expect(frame.scrollRegion == .subMode, "\(action) clips to the list's viewport")
+        }
+        let toggle = try #require(s.c.ui.targets.first { $0.target == .settings(.toggleEnabled) })
+        #expect(toggle.scrollRegion == nil, "the master switch is not part of the list")
+    }
+
+    @Test func aKeyMoveToTheLastSlotRevealsIt() async throws {
+        let s = Setup()
+        try await s.ready()
+        let rows = s.model.keyRows
+        let last = SettingsAction.editSlot(SoundSlot(bucket: "other", moment: .error))
+        #expect(rows.last == last)
+        for _ in rows { s.c.handle(.move(1)) }
+        #expect(s.model.keyFocus == last)
+        #expect(s.model.reveal == last, "the list scrolls to the end")
+        #expect(s.model.slotKeyRows.last == last && s.model.slotKeyRows.first == s.edit("claude", .attention))
     }
 }

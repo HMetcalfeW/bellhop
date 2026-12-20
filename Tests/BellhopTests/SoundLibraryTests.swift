@@ -109,7 +109,7 @@ private func root(_ key: String, _ title: String, _ url: URL) -> ToneRoot {
     @Test func realSystemSoundsHoldEveryDefault() throws {
         guard FileManager.default.fileExists(atPath: "/System/Library/Sounds") else { return }
         let lib = SoundLibrary(roots: [SoundLibrary.systemRoots[0]])
-        for bucket in SoundAgent.buckets {
+        for bucket in SoundAgent.buckets() {
             for moment in SoundMoment.allCases {
                 guard case .builtin(let id) = SoundDefaults.choice(bucket: bucket, moment: moment) else { continue }
                 #expect(lib.tone(id) != nil, "\(id) missing")
@@ -228,6 +228,55 @@ private func root(_ key: String, _ title: String, _ url: URL) -> ToneRoot {
         s.set(.clip("C1"), bucket: "claude", moment: .attention)
         #expect(SoundResolver.url(for: .clip("C1"), settings: s, library: lib, clipsDir: clipsDir, exists: { _ in true }) == nil)
         #expect(resolve(lib, s)?.lastPathComponent == "Glass.aiff")
+    }
+
+    // MARK: A bucket without sounds of its own starts from Other agents
+
+    private func sharedLibrary() -> SoundLibrary {
+        let dir = soundToneRoot(["Glass.aiff", "Submarine.aiff", "Bottle.aiff", "Funk.aiff", "Hero.aiff"])
+        return SoundLibrary(roots: [root("system", "Classic", dir)])
+    }
+
+    @Test func anAntigravityEventPlaysOthersSavedClipUntilItHasAChoiceOfItsOwn() {
+        let lib = sharedLibrary()
+        var s = settings()
+        #expect(resolve(lib, s, bucket: "agy", moment: .finished)?.lastPathComponent == "Bottle.aiff", "nothing saved")
+        s.set(.clip("C1"), bucket: "other", moment: .finished)
+        #expect(resolve(lib, s, bucket: "agy", moment: .finished) == clipsDir.appendingPathComponent("C1.m4a"))
+        #expect(resolve(lib, s, bucket: "other", moment: .finished) == clipsDir.appendingPathComponent("C1.m4a"))
+        s.set(.builtin("system/Hero"), bucket: "agy", moment: .finished)
+        #expect(resolve(lib, s, bucket: "agy", moment: .finished)?.lastPathComponent == "Hero.aiff", "its own choice wins")
+        #expect(resolve(lib, s, bucket: "other", moment: .finished) == clipsDir.appendingPathComponent("C1.m4a"))
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func claudeAndCodexIgnoreOthersSavedChoice(bucket: String) {
+        let lib = SoundLibrary(roots: [root("system", "Classic",
+            soundToneRoot(["Glass.aiff", "Tink.aiff", "Basso.aiff", "Ping.aiff", "Pop.aiff", "Sosumi.aiff", "Hero.aiff"]))])
+        var s = settings()
+        let before = resolve(lib, s, bucket: bucket, moment: .finished)
+        for moment in SoundMoment.allCases { s.set(.builtin("system/Hero"), bucket: "other", moment: moment) }
+        #expect(resolve(lib, s, bucket: bucket, moment: .finished) == before)
+        #expect(before?.lastPathComponent != "Hero.aiff")
+    }
+
+    @Test func aMissingInheritedClipFallsToTheSharedDefault() {
+        let lib = sharedLibrary()
+        var s = settings()
+        s.set(.clip("C1"), bucket: "other", moment: .finished)
+        let url = resolve(lib, s, bucket: "agy", moment: .finished, exists: { $0.pathExtension != "m4a" })
+        #expect(url?.lastPathComponent == "Bottle.aiff")
+        #expect(SoundResolver.isMissing(s.defaultChoice(bucket: "agy", moment: .finished), settings: s, library: lib,
+                                        clipsDir: clipsDir, exists: { $0.pathExtension != "m4a" }))
+    }
+
+    @Test func aMissingOwnClipFallsToWhatOtherAgentsPlays() {
+        let lib = sharedLibrary()
+        var s = settings()
+        s.set(.builtin("system/Hero"), bucket: "other", moment: .finished)
+        s.set(.clip("C1"), bucket: "agy", moment: .finished)
+        let url = resolve(lib, s, bucket: "agy", moment: .finished, exists: { $0.pathExtension != "m4a" })
+        #expect(url?.lastPathComponent == "Hero.aiff")
     }
 
     @Test func resolutionNeverRewritesSettings() {

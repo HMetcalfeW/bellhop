@@ -251,11 +251,10 @@ final class ApprovalCoordinator {
     }
 
     private func makeFacts(_ parsed: Parsed) -> Facts {
-        let bucket = SoundAgent.bucket(parsed.agent)
         let lifetime = parsed.timing.expiry
         let matching = parsed.toolInput.map { $0.filter { $0.key != "description" } }
         return Facts(
-            rid: Base64URL.encode(randomBytes(16)), agent: bucket, sessionID: parsed.sessionID,
+            rid: Base64URL.encode(randomBytes(16)), agent: parsed.agent, sessionID: parsed.sessionID,
             agentID: parsed.agentID, tool: parsed.tool, digest: parsed.toolInput.flatMap { canonicalDigest($0) },
             matchDigest: matching.flatMap { canonicalDigest($0) },
             exp: Int(clock.now.timeIntervalSince1970) + lifetime, deadline: clock.uptime + TimeInterval(lifetime))
@@ -472,8 +471,7 @@ final class ApprovalCoordinator {
     /// request that is still open only removes its card, and the terminal prompt is still there.
     func sessionMoved(agent: String, sessionID: String, agentID: String?, event: String, tool: String?,
                       input: [String: Any]?) {
-        let bucket = SoundAgent.bucket(agent)
-        let session = live.filter { $0.facts.agent == bucket && $0.facts.sessionID == sessionID }
+        let session = live.filter { $0.facts.agent == agent && $0.facts.sessionID == sessionID }
         switch event {
         case "PostToolUse", "PostToolUseFailure":
             guard let tool else { return }

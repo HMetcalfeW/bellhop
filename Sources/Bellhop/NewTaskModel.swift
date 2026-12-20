@@ -69,6 +69,17 @@ struct NewTaskListLayout: Equatable {
     }
 }
 
+/// An agent the launcher cannot start, drawn as one dimmed line under the tiles and named by no action.
+struct NewTaskNote: Equatable, Identifiable {
+    let id: AgentID
+    let agent: String
+    let reason: String
+
+    var text: String { "\(agent) · \(reason)" }
+    /// What VoiceOver reads after the agent's name.
+    var accessibilityValue: String { SettingsUnavailable.spoken(reason) }
+}
+
 @Observable
 final class NewTaskModel {
     static let invalidCustomMessage = "Enter a model ID: no spaces, no leading dash."
@@ -104,6 +115,30 @@ final class NewTaskModel {
     private(set) var codexRevision = 0
     @ObservationIgnored private var sources = NewTaskSources()
     @ObservationIgnored private var seededForOpen = false
+
+    @ObservationIgnored private let roster: [AgentDescriptor]
+
+    init(roster: [AgentDescriptor] = AgentDescriptor.all) {
+        self.roster = roster
+    }
+
+    /// The agents that get a tile: the registry offers launch and the wire has a case, in roster order.
+    var liveHarnesses: [TaskHarness] {
+        Self.listings(in: roster).compactMap { $0.isAvailable ? TaskHarness(rawValue: $0.id.rawValue) : nil }
+    }
+
+    /// The agents that get a note line instead, in roster order.
+    var notes: [NewTaskNote] { Self.notes(in: roster) }
+
+    static func notes(in roster: [AgentDescriptor] = AgentDescriptor.all) -> [NewTaskNote] {
+        listings(in: roster).compactMap { listing in
+            listing.unavailable.map { NewTaskNote(id: listing.id, agent: listing.descriptor.shortName, reason: $0) }
+        }
+    }
+
+    private static func listings(in roster: [AgentDescriptor]) -> [AgentListing] {
+        AgentMenu.listings(.launch, in: roster, built: { TaskHarness(rawValue: $0.rawValue) != nil })
+    }
 
     var launching: Bool { launchAttempt != nil }
     var textFocused: Bool { focusedField != nil }

@@ -233,7 +233,8 @@ struct SettingsMenuRow: View {
     }
 }
 
-/// A row with a label and a switch at the end.
+/// A row with a label and a switch at the end. An `unavailable` row names why the switch cannot be used:
+/// it is drawn dimmed and off, and VoiceOver reads it as one element that is neither a toggle nor an action.
 struct SettingsSwitchRow: View {
     let title: String
     let on: Bool
@@ -241,17 +242,34 @@ struct SettingsSwitchRow: View {
     var hot = false
     var height: CGFloat = SettingsMetrics.rowHeight
     var place: RowPlace = .only
+    var unavailable: String?
 
     var body: some View {
-        SettingsRow(height: height, place: place, hot: hot) {
-            Text(title).font(.system(size: 13)).foregroundStyle(dim ? Theme.text3 : Theme.text1)
-            Spacer(minLength: 12)
-            SettingsSwitch(on: on, dim: dim)
+        if let unavailable {
+            SettingsRow(height: height, place: place) {
+                Text(title).font(.system(size: 13)).foregroundStyle(Theme.text3)
+                Spacer(minLength: 12)
+                SettingsSwitch(on: false, dim: true)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityValue(SettingsUnavailable.spoken(unavailable))
+        } else {
+            SettingsRow(height: height, place: place, hot: hot) {
+                Text(title).font(.system(size: 13)).foregroundStyle(dim ? Theme.text3 : Theme.text1)
+                Spacer(minLength: 12)
+                SettingsSwitch(on: on, dim: dim)
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue(on ? "on" : "off")
+            .accessibilityAddTraits(.isToggle)
         }
-        .accessibilityLabel(title)
-        .accessibilityValue(on ? "on" : "off")
-        .accessibilityAddTraits(.isToggle)
     }
+}
+
+enum SettingsUnavailable {
+    /// What VoiceOver reads as the value of a dimmed entry.
+    static func spoken(_ reason: String) -> String { "Unavailable. \(reason)" }
 }
 
 // MARK: - Buttons
@@ -354,6 +372,74 @@ struct SettingsSegment: View {
             .frame(height: SettingsMetrics.tabRowHeight)
             .contentShape(Rectangle())
             .animation(Motion.rowHover, value: selected)
+    }
+}
+
+// MARK: - Scrolling list
+
+/// A page's list that scrolls when it is taller than the page, to the island's bottom edge. It
+/// publishes its visible region, so a row scrolled out of view cannot be clicked. Live it is a vertical
+/// scroll view with a 16 pt foot inside it, and it scrolls the revealed row by the least distance that
+/// shows it: to the top for the first key row and to the end for the last. ImageRenderer cannot draw a
+/// ScrollView, so a snapshot gets a clipped stack drawn from its top, or from its end for the shot that
+/// shows the rest.
+struct SettingsScrollList<Row: Hashable, Content: View>: View {
+    let keyRows: () -> [Row]
+    var reveal: Row?
+    var snapshotAtEnd = false
+    @ViewBuilder let content: Content
+    @Environment(\.bellhopSnapshot) private var snapshot
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Anchor: Hashable { case top, end }
+
+    var body: some View {
+        list
+            .frame(maxHeight: .infinity, alignment: .top)
+            .clipped()
+            .scrollRegionViewport(.subMode)
+    }
+
+    @ViewBuilder
+    private var list: some View {
+        if snapshot {
+            GeometryReader { g in
+                VStack(spacing: 0) { content }
+                    .padding(.bottom, SettingsMetrics.pageFoot)
+                    .frame(width: g.size.width, height: g.size.height, alignment: snapshotAtEnd ? .bottom : .top)
+            }
+            .clipped()
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id(Anchor.top)
+                        content
+                        Color.clear.frame(height: 0).id(Anchor.end)
+                    }
+                    .padding(.bottom, SettingsMetrics.pageFoot)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: reveal) { _, row in
+                    guard let row else { return }
+                    scroll(to: row, with: proxy)
+                }
+            }
+        }
+    }
+
+    private func scroll(to row: Row, with proxy: ScrollViewProxy) {
+        let rows = keyRows()
+        let move = {
+            if row == rows.first {
+                proxy.scrollTo(Anchor.top, anchor: .top)
+            } else if row == rows.last {
+                proxy.scrollTo(Anchor.end, anchor: .bottom)
+            } else {
+                proxy.scrollTo(row)
+            }
+        }
+        if reduceMotion { move() } else { withAnimation(Motion.rowHover, move) }
     }
 }
 

@@ -115,7 +115,8 @@ enum SoundResolver {
     }
 
     /// What a moment for this bucket plays. A choice that is gone falls back to the slot's
-    /// default, then to the first tone there is, then to silence. Never rewrites settings.
+    /// default, then to the shared default (an inherited clip can be gone too), then to the first
+    /// tone there is, then to silence. Never rewrites settings.
     static func resolve(bucket: String, moment: SoundMoment, settings: SoundSettings,
                         library: SoundLibrary, clipsDir: URL, exists: (URL) -> Bool) -> URL? {
         let chosen = settings.choice(bucket: bucket, moment: moment)
@@ -124,9 +125,11 @@ enum SoundResolver {
         case .file(let url): return url
         case .missing: break
         }
-        let fallback = SoundDefaults.choice(bucket: bucket, moment: moment)
-        if case .file(let url) = find(fallback, settings: settings, library: library, clipsDir: clipsDir, exists: exists) {
-            return url
+        for fallback in [settings.defaultChoice(bucket: bucket, moment: moment),
+                         SoundDefaults.choice(bucket: bucket, moment: moment)] {
+            if case .file(let url) = find(fallback, settings: settings, library: library, clipsDir: clipsDir, exists: exists) {
+                return url
+            }
         }
         return library.sections.first?.tones.first { exists($0.url) }?.url
     }
