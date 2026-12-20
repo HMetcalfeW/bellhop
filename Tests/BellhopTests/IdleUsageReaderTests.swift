@@ -1,4 +1,5 @@
 import BellhopSupport
+import Darwin
 import Foundation
 import Testing
 @testable import Bellhop
@@ -20,7 +21,9 @@ import Testing
         return binary
     }
 
-    private func config(_ home: URL, claudeConfigDir: String? = nil, schedule: Run.Schedule? = nil) -> IdleUsageReader.Configuration {
+    // The fake CLI's success never depends on how soon the host schedules its process.
+    private func config(_ home: URL, claudeConfigDir: String? = nil,
+                        schedule: Run.Schedule = Run.Schedule { _, _ in }) -> IdleUsageReader.Configuration {
         let date = now
         var parent = ["PATH": home.path, "CODEX_HOME": home.path,
                       "BELLHOP_CODEX": home.appendingPathComponent("codex").path,
@@ -225,24 +228,47 @@ import Testing
     @Test func cancellationFinishesOnlyItsOwnRequest() async throws {
         let home = try fixture()
         defer { try? FileManager.default.removeItem(at: home) }
+        let fifo = home.appendingPathComponent("release")
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+        let fifoFD = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+        try #require(fifoFD >= 0)
+        let release = FileHandle(fileDescriptor: fifoFD, closeOnDealloc: true)
+        defer {
+            try? release.write(contentsOf: Data("release\n".utf8))
+            try? FileManager.default.removeItem(at: fifo)
+            try? release.close()
+        }
         let hook = try script("hook", in: home, """
-        trap 'touch "$HOME/stopped"; exit 0' TERM
-        touch "$HOME/ready"
-        while :; do :; done
+        trap ': > "$HOME/stopped"; exit 0' TERM
+        : > "$HOME/ready"
+        IFS= read -r _ <> "$HOME/release"
         """)
         let ready = home.appendingPathComponent("ready").path
         let stopped = home.appendingPathComponent("stopped").path
         let finished = AsyncStream.makeStream(of: UsageReading?.self)
+        let changes = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        let directoryFD = open(home.path, O_EVTONLY | O_CLOEXEC)
+        try #require(directoryFD >= 0)
+        let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: directoryFD, eventMask: .write)
+        watch.setRegistrationHandler { changes.continuation.yield(()) }
+        watch.setEventHandler { changes.continuation.yield(()) }
+        watch.setCancelHandler { close(directoryFD) }
+        watch.resume()
+        defer { watch.cancel() }
         var completed = false
         let cancel = try #require(IdleUsageReader.read(.codex, hook: hook, configuration: { config(home) }) {
             #expect(Thread.isMainThread)
             #expect(FileManager.default.fileExists(atPath: stopped), "the reply releases the source after the child exits")
             completed = true
+            changes.continuation.finish()
             finished.continuation.yield($0)
             finished.continuation.finish()
         })
-        while !completed && !FileManager.default.fileExists(atPath: ready) { await Task.yield() }
-        #expect(!completed)
+        var events = changes.stream.makeAsyncIterator()
+        while !completed && !FileManager.default.fileExists(atPath: ready) {
+            guard await events.next() != nil else { break }
+        }
+        try #require(!completed && FileManager.default.fileExists(atPath: ready))
         cancel()
         cancel()
         var results = [UsageReading?]()
@@ -263,20 +289,20 @@ import Testing
         touch "$HOME/usage-was-called"
         printf '%s\\n' '\(agyOutput(currentBuckets))'
         """)
-        let armed = AsyncStream.makeStream(of: Void.self)
-        let proceed = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var cancelProbe: (() -> Void)?
         let finished = AsyncStream.makeStream(of: UsageReading?.self)
-        let schedule = Run.Schedule { _, _ in
-            armed.continuation.yield(())
-            proceed.wait()
+        let schedule = Run.Schedule { seconds, _ in
+            #expect(seconds == 3, "only the version probe should start")
+            lock.withLock { cancelProbe }?()
         }
-        let cancel = try #require(IdleUsageReader.read(.agy, hook: home, configuration: { config(home, schedule: schedule) }) {
-            finished.continuation.yield($0)
-            finished.continuation.finish()
-        })
-        for await _ in armed.stream { break }
-        cancel()
-        proceed.signal()
+        lock.withLock {
+            cancelProbe = IdleUsageReader.read(.agy, hook: home, configuration: { config(home, schedule: schedule) }) {
+                finished.continuation.yield($0)
+                finished.continuation.finish()
+            }
+        }
+        try #require(lock.withLock { cancelProbe } != nil)
         var iterator = finished.stream.makeAsyncIterator()
         let result = try #require(await iterator.next())
         #expect(result == nil)
