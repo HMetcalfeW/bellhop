@@ -176,6 +176,7 @@ struct HarnessMark: View {
     let phase: Phase
     let agent: String
     var size: CGFloat = 32
+    var stateTint: String? = nil
     @Environment(\.islandFullStateColors) private var fullStateColors
 
     var body: some View {
@@ -183,7 +184,7 @@ struct HarnessMark: View {
             .overlay(alignment: .bottomTrailing) {
                 ZStack {
                     Circle().fill(Theme.surface).frame(width: 12, height: 12)
-                    Circle().fill(Color(hex: phase.islandTintHex(fullStateColors: fullStateColors)))
+                    Circle().fill(Color(hex: stateTint ?? phase.islandTintHex(fullStateColors: fullStateColors)))
                         .frame(width: 8, height: 8)
                 }
                 .offset(x: 3, y: 3)
@@ -263,5 +264,50 @@ struct PeekFuse: View {
             }
         }
         .frame(height: 2)
+    }
+}
+
+/// The service bell from the island's decision cue, drawn in points so it stays clear at notch size.
+struct DecisionBell: View {
+    nonisolated static let glyphWidth: CGFloat = 15
+    nonisolated static let countSpacing: CGFloat = 4
+
+    let count: Int?
+
+    var body: some View {
+        HStack(spacing: Self.countSpacing) {
+            ServiceBellShape()
+                .stroke(style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round))
+                .frame(width: Self.glyphWidth, height: 13)
+            if let count {
+                Text("\(count)")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+        }
+        .foregroundStyle(Color(hex: Theme.needsYouHex))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(count.map { $0 == 1 ? "1 session waiting for a decision" : "\($0) sessions waiting for a decision" }
+                            ?? "Decision waiting")
+    }
+
+    private struct ServiceBellShape: Shape {
+        func path(in rect: CGRect) -> Path {
+            let x = rect.width / 15
+            let y = rect.height / 13
+            func point(_ px: CGFloat, _ py: CGFloat) -> CGPoint { CGPoint(x: px * x, y: py * y) }
+            var outline = Path()
+            outline.move(to: point(2.4, 9.6))
+            outline.addCurve(to: point(12.6, 9.6), control1: point(2.7, 2.6), control2: point(12.3, 2.6))
+            outline.closeSubpath()
+            outline.move(to: point(0.9, 12))
+            outline.addLine(to: point(14.1, 12))
+            outline.move(to: point(7.5, 4.1))
+            outline.addLine(to: point(7.5, 1.5))
+            outline.move(to: point(6.1, 1.5))
+            outline.addLine(to: point(8.9, 1.5))
+            return outline
+        }
     }
 }

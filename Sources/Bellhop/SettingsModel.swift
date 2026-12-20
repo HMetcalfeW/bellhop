@@ -235,17 +235,13 @@ final class SettingsModel {
     let appearance: IslandAppearance
     private var lightDraft: AppearancePreferences.Light?
     private var appearanceReturnFocus = false
+    private(set) var customGradientDraft: CustomGradientDraft?
+    private(set) var customFieldFocus: CustomGradientStop?
 
     var appearancePreview: AppearancePreferences {
-        var preferences = appearance.preferences
+        var preferences = customGradientDraft?.preview(over: appearance.preferences) ?? appearance.preferences
         if let lightDraft { preferences.light = lightDraft }
         return preferences
-    }
-
-    var appearancePalettes: [AppearancePreferences.Palette] {
-        let saved = appearance.preferences
-        let hasCustomPalette = saved.palette == .custom || saved.customStops != Theme.initialCustomStops
-        return AppearancePreferences.Palette.allCases.filter { $0 != .custom || hasCustomPalette }
     }
     var phoneNotifications: PhoneNotifications? {
         get { phone.notifications }
@@ -342,6 +338,7 @@ final class SettingsModel {
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
             + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .general ? usageGroupExtraHeight : 0)
+            + (route == .appearance && customGradientDraft != nil ? SettingsLayout.customGradientEditor : 0)
     }
 
     // MARK: Reading
@@ -356,6 +353,10 @@ final class SettingsModel {
     }
 
     var displayVolume: Double { volumeDraft ?? store.settings.volume }
+    var displayVolumePercent: Int {
+        let volume = displayVolume
+        return volume > 0 ? max(1, Int((volume * 100).rounded())) : 0
+    }
 
     var status: SettingsStatus {
         if let notice { return notice }
@@ -723,6 +724,7 @@ final class SettingsModel {
     }
 
     func setTextFocused(_ on: Bool) {
+        if !on { customFieldFocus = nil }
         guard on != textFocused else { return }
         changeHolds { textFocused = on }
         // Leaving a Smart Titles field is what commits what was typed in it.
@@ -739,6 +741,8 @@ final class SettingsModel {
         dragging = false
         volumeDraft = nil
         lightDraft = nil
+        customGradientDraft = nil
+        customFieldFocus = nil
         confirmingHookOff = nil
         confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
@@ -770,7 +774,7 @@ final class SettingsModel {
     }
 
     func dragAppearanceLight(_ phase: DragPhase, _ fraction: CGFloat) {
-        guard isShown, route == .appearance, appearance.preferences.gradientStops != nil, fraction.isFinite else { return }
+        guard isShown, route == .appearance, appearancePreview.gradientStops != nil, fraction.isFinite else { return }
         if phase == .began { trackHold(phase) } else if lightDraft == nil { return }
         let range = AppearancePreferences.Light.range
         let step = AppearancePreferences.Light.step
@@ -779,13 +783,14 @@ final class SettingsModel {
         lightDraft = light
         guard phase == .ended else { return }
         lightDraft = nil
-        var updated = appearance.preferences
+        var updated = appearancePreview
         updated.light = light
-        applyAppearance(updated)
+        updateGradientFinishAndLight(updated)
         trackHold(phase)
     }
 
     func dragVolume(_ p: DragPhase, _ f: CGFloat) {
+        guard isShown, route == .main, p == .began || volumeDraft != nil else { return }
         trackHold(p)
         let v = (min(max(Double(f), 0), 1) * 100).rounded() / 100
         volumeDraft = v
@@ -896,6 +901,8 @@ final class SettingsModel {
         changeHolds { textFocused = false; dragging = false }
         volumeDraft = nil
         lightDraft = nil
+        customGradientDraft = nil
+        customFieldFocus = nil
     }
 
     private func resetPickerState() {
@@ -974,10 +981,11 @@ final class PageDirection {
 }
 
 extension SettingsModel {
-    /// The hook, login, hover and history state the menu draws, with the sound switch read live.
+    /// The hook, login, hover and history state the menu draws, with the saved sound controls read live.
     var systemState: SystemSettingsState {
         var state = system
         state.soundsOn = store.settings.enabled
+        state.soundsAtZero = store.settings.volume == 0
         return state
     }
 
@@ -1192,38 +1200,116 @@ extension SettingsModel {
     }
 
     private var appearanceKeyRows: [AppearanceAction] {
-        let palettes = appearancePalettes.map(AppearanceAction.palette)
-        let gradientControls: [AppearanceAction] = appearance.preferences.gradientStops == nil
+        let palettes = AppearancePreferences.Palette.allCases.map(AppearanceAction.palette)
+        let editor: [AppearanceAction]
+        if let draft = customGradientDraft {
+            editor = CustomGradientStop.allCases.map(AppearanceAction.customColor) + [.resetCustomColors, .cancelCustom]
+                + (draft.canApply ? [.applyCustom] : [])
+        } else {
+            editor = []
+        }
+        let gradientControls: [AppearanceAction] = appearancePreview.gradientStops == nil
             ? [] : AppearancePreferences.Finish.allCases.map(AppearanceAction.finish) + [.dim, .brighten]
-        return palettes + gradientControls + [.reset]
+        let details = AppearancePreferences.Detail.allCases.map(AppearanceAction.detail)
+        return palettes + editor + gradientControls + details + [.reset]
     }
 
     private func performAppearance(_ action: AppearanceAction) {
         guard isShown, route == .appearance, !dragging, appearanceKeyRows.contains(action) else { return }
         var updated = appearance.preferences
         switch action {
-        case .palette(let palette): updated.palette = palette
-        case .finish(let finish): updated.finish = finish
+        case .palette(.custom):
+            if customGradientDraft == nil {
+                customGradientDraft = CustomGradientDraft(updated)
+                notice = nil
+            }
+            reveal = .appearance(.customColor(.base))
+            return
+        case .palette(let palette):
+            discardCustomGradient()
+            updated.palette = palette
+        case .customColor(let stop):
+            highlight(.appearance(action))
+            customFieldFocus = stop
+            return
+        case .resetCustomColors:
+            customGradientDraft?.resetColors()
+            notice = nil
+            return
+        case .cancelCustom:
+            discardCustomGradient()
+            notice = nil
+            return
+        case .applyCustom:
+            if applyAppearance(appearancePreview) { discardCustomGradient() }
+            return
+        case .finish(let finish):
+            updated = appearancePreview
+            updated.finish = finish
+            updateGradientFinishAndLight(updated)
+            return
         case .dim, .brighten:
+            updated = appearancePreview
             let step = AppearancePreferences.Light.step
             let value = updated.light.rawValue + (action == .dim ? -step : step)
             guard let light = AppearancePreferences.Light(rawValue: value) else { return }
             updated.light = light
+            updateGradientFinishAndLight(updated)
+            return
+        case .detail(let detail): updated.detail = detail
         case .reset:
-            updated.palette = .classic
-            updated.finish = AppearancePreferences.classic.finish
-            updated.light = AppearancePreferences.classic.light
+            discardCustomGradient()
+            updated = .classic
         }
         applyAppearance(updated)
         if let keyFocus, !keyRows.contains(keyFocus) { clearKeyFocus() }
     }
 
-    private func applyAppearance(_ preferences: AppearancePreferences) {
+    func editCustomGradientColor(_ stop: CustomGradientStop, _ input: String) {
+        customGradientDraft?.edit(stop, input)
+        if keyFocus == .appearance(.applyCustom), customGradientDraft?.canApply == false {
+            highlight(.appearance(.customColor(stop)))
+        }
+    }
+
+    func focusCustomGradientColor(_ stop: CustomGradientStop, focused: Bool) {
+        guard customGradientDraft != nil else { return }
+        if focused {
+            customFieldFocus = stop
+            keyFocus = .appearance(.customColor(stop))
+            setTextFocused(true)
+        } else if customFieldFocus == stop {
+            setTextFocused(false)
+        }
+    }
+
+    private func discardCustomGradient() {
+        guard customGradientDraft != nil else { return }
+        customGradientDraft = nil
+        setTextFocused(false)
+        if let keyFocus, !keyRows.contains(keyFocus) {
+            highlight(.appearance(.palette(.custom)))
+        }
+    }
+
+    private func updateGradientFinishAndLight(_ preferences: AppearancePreferences) {
+        if customGradientDraft != nil {
+            customGradientDraft?.finish = preferences.finish
+            customGradientDraft?.light = preferences.light
+        } else {
+            applyAppearance(preferences)
+        }
+    }
+
+    @discardableResult
+    private func applyAppearance(_ preferences: AppearancePreferences) -> Bool {
         do {
             try appearance.apply(preferences)
             notice = nil
+            return true
         } catch {
             notice = SettingsStatus(text: "Couldn’t save your appearance. Try again.", isError: true)
+            return false
         }
     }
 
@@ -2213,6 +2299,10 @@ extension SettingsModel {
         switch state {
         case .main, .mainHover:
             return demo(route: .main)
+        case .mainZero:
+            let m = demo(route: .main)
+            m.store.update { $0.volume = 0 }
+            return m
         case .mainEnd:
             return demo(route: .main, listAtEnd: true)
         case .pickerAntigravity:
@@ -2344,6 +2434,7 @@ extension SettingsModel {
 /// The settings snapshots, one per state. The raw value is the file name after `settings-`.
 enum SettingsDemoState: String, CaseIterable {
     case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long", mainEnd = "main-end"
+    case mainZero = "main-zero"
     case builtin, pickerAntigravity = "picker-antigravity", builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"
     case filesDeleteConfirm = "files-delete-confirm", filesDeleteFailure = "files-delete-failure"

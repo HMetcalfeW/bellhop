@@ -160,7 +160,8 @@ swift build -c release                # must finish with zero warnings (CI fails
 - Keep the camera region black. Fall back to opaque black under Increase Contrast or if rendering
   fails, and preserve the saved palette. Reset selects Classic.
 - **Keep colour scoped.** Opt-in island backdrops and palette samples may use decorative colour.
-  Reserve status colours for state dots, the associated collapsed count and the amber decision bell.
+  Reserve status colours for state dots, short state labels on gradient session rows, the associated
+  collapsed count and the amber decision bell.
   Keep the existing colours of provider icons and settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
 - **Render and look.** For any UI change, render locally and open the new and affected PNGs

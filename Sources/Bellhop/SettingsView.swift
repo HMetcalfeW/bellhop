@@ -710,26 +710,29 @@ private struct PlaySoundsRow: View {
     }
 }
 
-/// The volume between two speaker glyphs. Off: the row at 40 % and the first glyph slashed.
+/// The speaker and readout follow the live strip, and the row dims when Play sounds is off.
 private struct VolumeRow: View {
     let model: SettingsModel
 
     var body: some View {
         let on = model.settings.enabled
+        let percent = model.displayVolumePercent
         SettingsRow(height: SettingsMetrics.playRowHeight, place: .last) {
             HStack(spacing: SettingsGrid.gap) {
-                Image(systemName: on ? "speaker.fill" : "speaker.slash.fill")
+                Image(systemName: on && percent > 0 ? "speaker.fill" : "speaker.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text3)
                     .frame(width: SettingsGrid.mark)
+                    .accessibilityHidden(true)
                 SettingsDragStrip(fraction: model.displayVolume, onDrag: model.dragVolume)
                     .frame(height: 24)
                     .accessibilityLabel("Volume")
-                    .accessibilityValue("\(Int((model.displayVolume * 100).rounded())) percent")
-                Image(systemName: "speaker.wave.3.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.text3)
-                    .frame(width: 20)
+                    .accessibilityValue("\(percent) percent")
+                Text("\(percent)%")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(percent == 0 ? Theme.text1 : Theme.text2)
+                    .frame(width: 34, alignment: .trailing)
+                    .accessibilityHidden(true)
             }
             .opacity(on ? 1 : 0.4)
         }
@@ -1412,19 +1415,23 @@ struct SettingsIslandFrame<Content: View>: View {
     let ui: IslandUI
     var route: SettingsRoute? = .main
     var pageHeight: CGFloat? = nil
+    var appearancePreview: AppearancePreferences? = nil
     @ViewBuilder let content: Content
 
     var body: some View {
         let size = SettingsView.bodySize(notch: ui.notch, pageHeight: pageHeight ?? SettingsLayout.height(for: route))
         content
             .modifier(IslandSurface(size: size, mode: .expanded, housing: ui.cameraHousing,
-                                    preferences: ui.appearance.preferences))
+                                    preferences: appearancePreview ?? ui.appearance.preferences))
             .coordinateSpace(name: IslandSpace.name)
     }
 }
 
 extension SettingsIslandFrame where Content == SettingsIslandPage {
     init(model: SettingsModel, ui: IslandUI) {
-        self.init(ui: ui, route: model.route, pageHeight: model.pageHeight) { SettingsIslandPage(model: model, ui: ui) }
+        self.init(ui: ui, route: model.route, pageHeight: model.pageHeight,
+                  appearancePreview: model.route == .appearance ? model.appearancePreview : nil) {
+            SettingsIslandPage(model: model, ui: ui)
+        }
     }
 }

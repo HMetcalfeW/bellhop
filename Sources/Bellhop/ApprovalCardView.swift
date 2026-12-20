@@ -1,3 +1,4 @@
+import BellhopSupport
 import SwiftUI
 
 // The permission card pinned above the session list, and the one-line stubs of other sessions'
@@ -72,6 +73,53 @@ struct ApprovalBlockSize: Equatable {
     var visibleStubs = 0
     var hiddenStubs = 0
     var height: CGFloat = 0
+}
+
+/// The pinned requests that stand in for rows in the scroll view. Both surfaces can display a
+/// session while the hook and local queue disagree about the request it is waiting on.
+struct ApprovalListPresentation {
+    let stubs: [LocalRequest]
+    let overflow: LocalRequest?
+    let represented: Set<String>
+
+    init(_ ui: IslandUI, sessions: [AgentSession]) {
+        let display = ui.approval
+        let count = Metrics.approvalBlock(ui).visibleStubs
+        let visible = Array(display.stubs.prefix(count))
+        stubs = visible
+        guard let open = display.open else {
+            overflow = nil
+            represented = []
+            return
+        }
+        let hidden = display.stubs.dropFirst(count).sorted {
+            ($0.offeredAt, $0.sessionID) < ($1.offeredAt, $1.sessionID)
+        }
+        overflow = hidden.first { ($0.offeredAt, $0.sessionID) > (open.offeredAt, open.sessionID) } ?? hidden.first
+        let pinned = [open] + visible
+        represented = Set(sessions.lazy.filter { session in
+            session.hasOnlyPermissionAttention && pinned.contains { request in
+                request.detail.complete && RowText.approvalMatchesPreview(session, request: request)
+            }
+        }.map(\.id))
+    }
+
+    func keyRows(open: LocalRequest, includeSessionDetails: Bool) -> [IslandTarget] {
+        var targets: [IslandTarget] = [.approvalCard]
+        if represented.contains(open.sessionID) {
+            targets.append(.approval(.terminal(open.sessionID)))
+            if includeSessionDetails { targets.append(.approvalSessionDetails(open.sessionID)) }
+        }
+        for stub in stubs {
+            targets.append(.approval(.show(stub.sessionID)))
+            if represented.contains(stub.sessionID) {
+                targets.append(.approval(.terminal(stub.sessionID)))
+                if includeSessionDetails { targets.append(.approvalSessionDetails(stub.sessionID)) }
+            }
+        }
+        if let overflow { targets.append(.approval(.show(overflow.sessionID))) }
+        return targets
+    }
 }
 
 extension Metrics {
@@ -152,26 +200,42 @@ struct ApprovalRowView: View {
 struct ApprovalBlock: View {
     let ui: IslandUI
     let sessions: [AgentSession]
+    let display: ApprovalDisplay
+    let presentation: ApprovalListPresentation
+    let jumpOrder: [String]
 
     var body: some View {
-        let display = ui.approval
         if let open = display.open {
             let labels = RowLabels(sessions)
             let size = Metrics.approvalBlock(ui)
             VStack(spacing: ApprovalLayout.stubGap) {
                 ApprovalCardView(request: open, position: display.position,
                                  session: sessions.first { $0.id == open.sessionID },
-                                 labels: labels, ui: ui)
+                                 labels: labels, ui: ui, hasSessionControls: presentation.represented.contains(open.sessionID),
+                                 jumpHint: shortcut(open.sessionID))
                     .id(open.id)
-                ForEach(display.stubs.prefix(size.visibleStubs)) { stub in
+                ForEach(presentation.stubs) { stub in
                     ApprovalStubRow(request: stub, session: sessions.first { $0.id == stub.sessionID },
-                                    labels: labels, ui: ui)
+                                    labels: labels, ui: ui, userOpened: display.userOpened,
+                                    offersJump: presentation.represented.contains(stub.sessionID),
+                                    jumpHint: shortcut(stub.sessionID))
                 }
-                if size.hiddenStubs > 0 {
-                    Text("+\(size.hiddenStubs) more waiting")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.text3)
+                if let next = presentation.overflow {
+                    let target = IslandTarget.approval(.show(next.sessionID))
+                    let hot = ui.hovered == target
+                    let label = Text("\(size.hiddenStubs) more waiting")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+                        .padding(.horizontal, 10)
                         .frame(height: ApprovalLayout.overflowLine)
+                        .background(HoverFill(hot: hot, radius: 6))
+                        .contentShape(Rectangle())
+                    if display.userOpened {
+                        label.islandTarget(target)
+                            .accessibilityHint("Review the next waiting session")
+                    } else {
+                        label
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -179,6 +243,12 @@ struct ApprovalBlock: View {
             .padding(.bottom, ApprovalLayout.blockBottom)
             .frame(height: size.height, alignment: .top)
         }
+    }
+
+    private func shortcut(_ id: String) -> Int? {
+        guard ui.showsJumpHints, presentation.represented.contains(id),
+              let index = jumpOrder.firstIndex(of: id), index < 9 else { return nil }
+        return index + 1
     }
 }
 
@@ -206,6 +276,8 @@ struct ApprovalCardView: View {
     let session: AgentSession?
     let labels: RowLabels
     let ui: IslandUI
+    var hasSessionControls = false
+    var jumpHint: Int?
 
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.islandPerform) private var perform
@@ -216,7 +288,39 @@ struct ApprovalCardView: View {
 
     private var title: String { labels.titles[request.sessionID] ?? "New session" }
     private var harness: String {
-        session?.harnessLabel ?? (request.agent == "codex" ? "Codex" : "Claude Code")
+        if let session, session.agent == request.agent { return session.harnessLabel }
+        return request.agent == "codex" ? "Codex" : "Claude Code"
+    }
+
+    struct RequesterLabel {
+        let runs: [ApprovalDetail.Run]
+
+        var display: String {
+            runs.map { run in
+                switch run {
+                case .text(let text): text
+                case .escape(let code): "‹\(ApprovalDetail.chipLabel(code))›"
+                case .wrap: ApprovalDetail.wrapGlyph
+                }
+            }.joined()
+        }
+
+        var spoken: String { ApprovalDetail.spoken(runs) }
+    }
+
+    static func requester(_ request: LocalRequest, session: AgentSession?) -> RequesterLabel? {
+        let threadID = request.agent == "codex" ? CodexRollout.rolloutThreadID(request.transcriptPath) : nil
+        let candidates = session?.agent == request.agent ? session?.subagents ?? [] : []
+        let child = candidates.first { child in
+            if let id = request.agentID { return child.id.utf8.elementsEqual(id.utf8) }
+            return child.isCodexThread && threadID?.caseInsensitiveCompare(child.id) == .orderedSame
+        }
+        guard let id = child?.id ?? request.agentID else { return nil }
+        let name = [child?.nickname, child?.type].compactMap { $0 }.first { !$0.isEmpty } ?? "Subagent"
+        let shortName = name.unicodeScalars.prefix(32)
+        let suffix = child?.displayIDSuffix ?? String(String.UnicodeScalarView(id.unicodeScalars.suffix(8)))
+        let label = String(String.UnicodeScalarView(shortName)) + (shortName.endIndex == name.unicodeScalars.endIndex ? "" : "...")
+        return RequesterLabel(runs: ApprovalDetail.lineRuns("\(label) (\(suffix))", asciiOnly: true))
     }
 
     var body: some View {
@@ -265,8 +369,19 @@ struct ApprovalCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .frame(height: ApprovalLayout.headLine)
-            ApprovalRowView(runs: request.detail.question)
-                .padding(.top, ApprovalLayout.questionGap)
+            HStack(spacing: 8) {
+                ApprovalRowView(runs: request.detail.question)
+                    .layoutPriority(1)
+                if let requester = Self.requester(request, session: session) {
+                    Text("Asked by \(requester.display)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text2)
+                        .lineLimit(1)
+                        .help(requester.display)
+                }
+            }
+            .frame(height: ApprovalLayout.rowHeight, alignment: .leading)
+            .padding(.top, ApprovalLayout.questionGap)
             ForEach(request.detail.directory.indices, id: \.self) { i in
                 ApprovalRowView(runs: request.detail.directory[i], color: Theme.text2)
             }
@@ -291,7 +406,7 @@ struct ApprovalCardView: View {
 
     @ViewBuilder
     private var meta: some View {
-        if let session {
+        if let session, session.agent == request.agent {
             let plan = Self.headerMeta(session, labels: labels)
             MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
                      spokenText: plan.spokenText,
@@ -320,7 +435,7 @@ struct ApprovalCardView: View {
             Spacer(minLength: 0)
             HStack(spacing: 4) {
                 if let position, position.count > 1 {
-                    Text("\(position.index) of \(position.count) ·")
+                    Text("Request \(position.index) of \(position.count)")
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(Theme.text3)
                 }
@@ -354,6 +469,7 @@ struct ApprovalCardView: View {
         HStack(spacing: 8) {
             if user {
                 terminalLink(live: true)
+                if hasSessionControls { ApprovalSessionControls(id: request.sessionID, ui: ui) }
                 Spacer(minLength: 8)
                 buttons(armed: armed)
             } else {
@@ -372,11 +488,16 @@ struct ApprovalCardView: View {
     private func terminalLink(live: Bool) -> some View {
         let target = IslandTarget.approval(.terminal(request.sessionID))
         let hot = ui.hovered == target
-        let label = Text("Answer in Terminal ↗")
-            .font(.system(size: 11))
-            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
-            .lineLimit(1)
-            .fixedSize()
+        let label = HStack(spacing: 5) {
+            Text("Answer in Terminal ↗")
+            if let jumpHint {
+                Text("\(jumpHint)").monospacedDigit().accessibilityHidden(true)
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+        .lineLimit(1)
+        .fixedSize()
         // The target is as tall as a button and reaches `ApprovalLayout.linkSlop` past the label, because a
         // click must land inside the target's exact frame.
         let hit = label
@@ -385,7 +506,9 @@ struct ApprovalCardView: View {
             .contentShape(Rectangle())
         return Group {
             if live {
-                hit.islandTarget(target).modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
+                hit.islandTarget(target)
+                    .accessibilityHint(jumpHint.map { "Press \($0) to jump to this session" } ?? "")
+                    .modifier(VoiceOverFocus(focus: $focus, element: .terminal, live: !snapshot))
             } else {
                 label
             }
@@ -438,7 +561,10 @@ struct ApprovalCardView: View {
 
     private var summary: String {
         let directory = request.detail.directory.map(ApprovalDetail.spoken).joined(separator: " ")
-        return "Permission request. \(title), \(harness). \(ApprovalDetail.spoken(request.detail.question)) \(directory)."
+        let position = position.map { $0.count > 1 ? "Request \($0.index) of \($0.count) in this session." : "" } ?? ""
+        let requester = Self.requester(request, session: session).map { "Requested by \($0.spoken)." } ?? ""
+        return ["Permission request. \(title), \(harness).", position, requester,
+                ApprovalDetail.spoken(request.detail.question), "\(directory)."].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     static func spokenDetail(_ request: LocalRequest) -> String {
@@ -492,11 +618,13 @@ struct ApprovalStubRow: View {
     let session: AgentSession?
     let labels: RowLabels
     let ui: IslandUI
+    let userOpened: Bool
+    var offersJump = false
+    var jumpHint: Int?
 
     var body: some View {
         let target = IslandTarget.approval(.show(request.sessionID))
         let hot = ui.hovered == target
-        let user = ui.approval.userOpened
         let row = HStack(spacing: 12) {
             HarnessMark(phase: session?.phase ?? .attention, agent: request.agent, size: 20)
                 .accessibilityHidden(true)
@@ -515,16 +643,72 @@ struct ApprovalStubRow: View {
                 .foregroundStyle(Theme.text3)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, ApprovalLayout.cardInset)
         .frame(height: ApprovalLayout.stubHeight)
         .background(HoverFill(hot: hot, radius: 12))
         .contentShape(Rectangle())
-        if user {
-            row.islandTarget(target)
-                .accessibilityLabel("\(labels.titles[request.sessionID] ?? "New session"), \(ApprovalDetail.spoken(request.detail.question))")
-        } else {
-            row.accessibilityElement(children: .combine)
+        HStack(spacing: 8) {
+            if userOpened {
+                let provider = session?.agent == request.agent ? session?.harnessLabel : nil
+                row.islandTarget(target)
+                    .accessibilityLabel("\(labels.titles[request.sessionID] ?? "New session"), \(provider ?? (request.agent == "codex" ? "Codex" : "Claude Code")), \(ApprovalDetail.spoken(request.detail.question))")
+                    .accessibilityHint("Review request")
+                if offersJump {
+                    jumpLink
+                    ApprovalSessionControls(id: request.sessionID, ui: ui)
+                }
+            } else {
+                row.accessibilityElement(children: .combine)
+            }
         }
+        .padding(.horizontal, ApprovalLayout.cardInset)
+    }
+
+    private var jumpLink: some View {
+        let jump = IslandTarget.approval(.terminal(request.sessionID))
+        let hot = ui.hovered == jump
+        return HStack(spacing: 5) {
+            Text("Jump ↗")
+            if let jumpHint { Text("\(jumpHint)").monospacedDigit().accessibilityHidden(true) }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+        .fixedSize()
+        .padding(.horizontal, 6)
+        .frame(height: ApprovalLayout.buttonHeight)
+        .background(HoverFill(hot: hot, radius: 6))
+        .contentShape(Rectangle())
+        .islandTarget(jump)
+        .accessibilityLabel("Jump to \(labels.titles[request.sessionID] ?? "session")")
+        .accessibilityHint(jumpHint.map { "Press \($0) to jump to this session" } ?? "")
+    }
+}
+
+private struct ApprovalSessionControls: View {
+    let id: String
+    let ui: IslandUI
+
+    var body: some View {
+        let expanded = ui.sessionDetails[id] != nil
+        HStack(spacing: 2) {
+            button(expanded ? "chevron.down" : "chevron.right", target: .approvalSessionDetails(id))
+                .accessibilityLabel("Session details")
+                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                .help("Session details")
+            button("xmark", target: .approvalSessionDismiss(id))
+                .accessibilityLabel("Remove session")
+                .help("Remove session")
+        }
+    }
+
+    private func button(_ symbol: String, target: IslandTarget) -> some View {
+        let hot = ui.hovered == target
+        return Image(systemName: symbol)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .frame(width: 22, height: ApprovalLayout.buttonHeight)
+            .background(HoverFill(hot: hot, radius: 6))
+            .contentShape(Rectangle())
+            .islandTarget(target)
     }
 }
 
