@@ -520,6 +520,8 @@ enum Snapshot {
                  referenceDate: referenceDate),
             Shot(name: "15-codex-agents-expanded", store: store, history: history, mode: .expanded,
                  hover: .agentNode(session: "tree", agent: "tests"), tree: longModels, referenceDate: referenceDate),
+            Shot(name: "15-codex-agents-iris", store: store, history: history, mode: .expanded,
+                 tree: longModels, referenceDate: referenceDate, appearance: AppearancePreferences(palette: .iris)),
             Shot(name: "15-codex-agents-waiting", store: waitingStore, history: history, mode: .expanded,
                  tree: disclosure, referenceDate: referenceDate),
         ]
