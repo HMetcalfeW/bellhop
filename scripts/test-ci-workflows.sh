@@ -1061,7 +1061,9 @@ lint_test_calls="$(grep -vE '^[[:space:]]*#' "$LINT" | grep -E 'scripts/test\.sh
 check "lint has exactly one run of scripts/test.sh, and it is 'portable'" \
   bash -c "[ \"\$(grep -c . <<<\"\$1\")\" -eq 1 ] && grep -Eq '^ *run: scripts/test\\.sh portable *\$' <<<\"\$1\"" _ "$lint_test_calls"
 # The macOS job runs the `mac` group only; a direct call of a portable stage script would run it a
-# second time. Only a command position counts, so a path handed to `git diff` does not.
+# second time. A tripwire for the usual spellings, not a proof: it treats only line start, `run:`, `bash`/`sh`,
+# `./` and after `;`, `&` or `|` as command positions, so a call after `if`, `then`, `env VAR=` or `time`
+# passes. That is acceptable because a missed call only runs a stage twice and changes no result.
 check_not "macOS workflow does not call a portable stage script directly" \
   bash -c "grep -vE '^[[:space:]]*#' '$MACOS' | grep -Eq '(^[[:space:]]*(- )?(run: )?|[[:space:]](ba)?sh[[:space:]]+|\./|[;&|][[:space:]]*)scripts/test-(check-banned|ci-workflows|ci-changes)\\.sh'"
 for lint_step in "Install shellcheck and actionlint" shellcheck; do
