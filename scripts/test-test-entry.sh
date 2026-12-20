@@ -330,11 +330,64 @@ Started and not finished:
 Issues recorded before the hang:
   Suite SetupFirstSessionTests' FAKE_SWIFT_EXIT=124 run unit
 check "CI identifies the watchdog and links only a verified suite in its unfinished section" \
-  test "$(grep '^::error' <<<"$out")" = "::error file=Tests/$test_file,line=$suite_line::Swift test watchdog reported an unfinished suite.
+  test "$(grep '^::error' <<<"$out")" = "::error::swift test exited 124 after the test watchdog timed out.
+::error file=Tests/$test_file,line=$suite_line::Swift test watchdog reported an unfinished suite.
 ::error::Failed test stages: swift tests. swift test exited 124 after the test watchdog timed out."
-FAKE_SWIFT_OUTPUT='  Suite IslandSurfaceTests' FAKE_SWIFT_EXIT=124 run unit
+FAKE_SWIFT_OUTPUT='' FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_EXIT=124 run
 check "CI reports exit 124 without inventing a watchdog report" \
-  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test exited 124.'
+  test "$(grep '^::error' <<<"$out")" = '::error::swift test exited 124.
+::error::Failed test stages: swift tests. swift test exited 124.'
+check "CI reports a Swift exit 124 before later stages and still returns failure" \
+  test "$code:$(awk '/^::error::swift test exited 124\.$/ { swift = NR } /^== hook build:/ && swift && NR > swift { print "early" }' <<<"$out")" = 1:early
+
+lifecycle_event() {
+  printf '{"kind":"event","payload":{"kind":"%s","testID":"%s","messages":[{"text":"Untrusted test arguments"}]},"version":0}' "$1" "$2"
+}
+test_definition() {
+  printf '{"kind":"test","payload":{"kind":"%s","id":"%s","sourceLocation":{"fileID":"%s","line":%s,"column":6,"_filePath":"%s"}},"version":0}' \
+    "$1" "$2" "$test_file" "$3" "$4"
+}
+suite_id=BellhopTests.IslandSurfaceTests
+stalled_id="$suite_id/loadsBeforeTheFirstGearPressAndSharesAnInstanceWithSettings()/IslandSurfaceTests.swift:19:6"
+partial_test=fullListWithApprovalReservesOnlyTheMeasuredUsageHeight
+partial_line="$(awk -v name="$partial_test" '
+  $1 == "func" && index($2, name "(") == 1 && previous ~ /^[[:blank:]]*@Test\(/ { print NR - 1; exit }
+  { previous = $0 }
+' "Tests/$test_file")"
+partial_id="$suite_id/$partial_test(count:)/${test_file##*/}:$partial_line:6"
+ended_id="$suite_id/ended()/IslandSurfaceTests.swift:26:6"
+skipped_id="$suite_id/skipped()/IslandSurfaceTests.swift:27:6"
+outside_id="$suite_id/outside()/IslandSurfaceTests.swift:28:6"
+unfinished_events="$(test_definition function "$stalled_id" 19 "$PWD/Tests/$test_file")
+$(test_definition function "$outside_id" 28 /outside/IslandSurfaceTests.swift)
+$(test_definition suite "$suite_id" "$suite_line" "$PWD/Tests/$test_file")
+$(lifecycle_event testStarted "$suite_id")
+$(lifecycle_event testStarted "$ended_id")
+$(lifecycle_event testEnded "$ended_id")
+$(lifecycle_event testStarted "$stalled_id")
+$(lifecycle_event testStarted "$stalled_id")
+$(lifecycle_event testStarted "$skipped_id")
+$(lifecycle_event testSkipped "$skipped_id")
+$(lifecycle_event testStarted "$partial_id")
+$(lifecycle_event testCaseEnded "$partial_id")
+$(lifecycle_event testStarted "$outside_id")
+$(lifecycle_event testStarted "$suite_id/invalid()/../IslandSurfaceTests.swift:18:6")
+$(lifecycle_event testStarted "$suite_id/invalid()/DoesNotExist.swift:18:6")
+{\"kind\":\"event\",\"payload\":{\"kind\":\"testStarted\",\"testID\":[]}}
+{\"kind\":\"event\",\"payload\":{\"kind\":\"testEnded\""
+FAKE_SWIFT_EVENTS="$swift_events
+$unfinished_events" FAKE_SWIFT_OUTPUT="$suite_failure" FAKE_SWIFT_EXIT=124 run unit
+check "CI exit 124 prioritizes unfinished functions over earlier issues and omits ended, skipped, suites and invalid records" \
+  test "$(grep '^::error' <<<"$out")" = "::error::swift test exited 124.
+::error file=Tests/$test_file,line=19,col=6::Swift Testing started this test and did not report it finished before exit 124.
+::error file=Tests/$test_file,line=$partial_line,col=6::Swift Testing started this test and did not report it finished before exit 124.
+::error file=Tests/$test_file,line=29,col=9::Swift Testing recorded a failure.
+::error file=Tests/$test_file,line=32::Swift Testing recorded a failure.
+::error file=Tests/$test_file,line=33::Swift Testing recorded a failure.
+::error::Failed test stages: swift tests. swift test exited 124."
+FAKE_SWIFT_EVENTS="$unfinished_events" FAKE_SWIFT_OUTPUT='' FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_EXIT=143 run unit
+check "CI does not report unfinished functions on a Swift signal exit" \
+  test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test exited 143.'
 FAKE_SWIFT_OUTPUT='Build complete!' run unit
 check "CI distinguishes a successful Swift exit with no test count" \
   test "$(grep '^::error' <<<"$out")" = '::error::Failed test stages: swift tests. swift test exited 0 without reporting a test count.'

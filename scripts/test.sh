@@ -244,7 +244,7 @@ guarded_stage() { guarded /dev/null -- "$@" || return 1; return "$guard_code"; }
 # Prefer Swift Testing's source fields. Older or incomplete event streams can fall back to
 # verified console locations or suite declarations. The annotation messages are fixed.
 annotate_swift_failures() {
-  python3 -I - "$events_file" "$swift_log" "$swift_watchdog" 2>/dev/null <<'PY'
+  python3 -I - "$events_file" "$swift_log" "$swift_watchdog" "$swift_exit" 2>/dev/null <<'PY'
 import json
 from pathlib import Path
 import re
@@ -260,6 +260,7 @@ root = Path("Tests/BellhopTests")
 filename = r"[A-Za-z0-9_]+\.swift"
 identifier = r"[A-Za-z_][A-Za-z0-9_]*"
 watchdog = sys.argv[3] == "1"
+exit_124 = sys.argv[4] == "124"
 
 def test_file(name):
     if re.fullmatch(filename, name):
@@ -268,30 +269,63 @@ def test_file(name):
             return file
     return None
 
-def issue_locations(events):
+def records(events):
     for raw in events:
         try:
             record = json.loads(raw)
         except ValueError:
             continue
-        payload = field(record, "payload")
-        if field(record, "kind") != "event" or field(payload, "kind") != "issueRecorded":
+        yield field(record, "kind"), field(record, "payload")
+
+def source_location(source):
+    file_id = field(source, "fileID")
+    if not isinstance(file_id, str) or not file_id.startswith("BellhopTests/"):
+        return None
+    file = test_file(file_id[len("BellhopTests/"):])
+    source_path = field(source, "_filePath")
+    if file is None or source_path not in (None, str(file), str(file.absolute())):
+        return None
+    line, column = field(source, "line"), field(source, "column")
+    if not coordinate(line) or (column is not None and not coordinate(column)):
+        return None
+    return file, line, column
+
+def issue_locations(events):
+    for kind, payload in records(events):
+        if kind != "event" or field(payload, "kind") != "issueRecorded":
             continue
         issue = field(payload, "issue")
-        if field(issue, "isKnown") is True:
+        if field(issue, "isKnown") is not True and (location := source_location(field(issue, "sourceLocation"))):
+            yield location
+
+def unfinished_functions(events):
+    tests, started, finished = {}, {}, set()
+    for kind, payload in records(events):
+        event = field(payload, "kind")
+        if kind == "test" and isinstance(test_id := field(payload, "id"), str):
+            tests[test_id] = payload
+        elif kind == "event" and isinstance(test_id := field(payload, "testID"), str):
+            if event == "testStarted":
+                started[test_id] = None
+            elif event in ("testEnded", "testSkipped"):
+                finished.add(test_id)
+
+    # A function ID ends in its declaration position. A suite ID has no such suffix.
+    function_id = re.compile(
+        rf"BellhopTests(?:\.{identifier})*/{identifier}\([\w:]*\)/({filename}):([1-9][0-9]{{0,5}}):([1-9][0-9]{{0,5}})"
+    )
+    for test_id in started:
+        if test_id in finished:
             continue
-        source = field(issue, "sourceLocation")
-        file_id = field(source, "fileID")
-        if not isinstance(file_id, str) or not file_id.startswith("BellhopTests/"):
+        test = tests.get(test_id)
+        if test is not None and field(test, "kind") != "function":
             continue
-        file = test_file(file_id[len("BellhopTests/"):])
-        source_path = field(source, "_filePath")
-        if file is None or source_path not in (None, str(file), str(file.absolute())):
-            continue
-        line, column = field(source, "line"), field(source, "column")
-        if not coordinate(line) or (column is not None and not coordinate(column)):
-            continue
-        yield file, line, column
+        source = field(test, "sourceLocation")
+        if source is not None:
+            if (location := source_location(source)):
+                yield location
+        elif (match := function_id.fullmatch(test_id)) and (file := test_file(match[1])):
+            yield file, int(match[2]), int(match[3])
 
 def console_locations(log):
     issue = re.compile(r'^✘ Test (?:[\w]+\([\w:]*\)|"[^"\r\n]+") recorded an issue (.*)$')
@@ -352,15 +386,22 @@ def emit(locations):
             break
     return bool(seen)
 
-def emit_issues(locations):
-    return emit((*location, "Swift Testing recorded a failure.") for location in locations)
+def issue_annotations(locations):
+    return ((*location, "Swift Testing recorded a failure.") for location in locations)
+
+def event_annotations(events):
+    if exit_124:
+        for location in unfinished_functions(events):
+            yield (*location, "Swift Testing started this test and did not report it finished before exit 124.")
+        events.seek(0)
+    yield from issue_annotations(issue_locations(events))
 
 if sys.argv[1]:
     with open(sys.argv[1], "rb") as events:
-        if emit_issues(issue_locations(events)):
+        if emit(event_annotations(events)):
             sys.exit(0)
 with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
-    if not emit_issues(console_locations(log)):
+    if not emit(issue_annotations(console_locations(log))):
         log.seek(0)
         emit((file, line, None, message) for file, line, message in suite_locations(log))
 PY
@@ -385,6 +426,7 @@ unit_stage() {
     "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} \
     --event-stream-output-path "$events_file" --event-stream-version 0 || return 1
   code=$guard_code
+  swift_exit=$code
   # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
   # it carries no colour codes) and drop thousands separators.
   last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
@@ -427,11 +469,16 @@ hook_build_stage() {
 
 swift_failure=""
 swift_watchdog=0
+swift_exit=0
 if [ "$what" != hook ]; then
   stage "swift tests" unit_stage
-  if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$swift_failure" ] &&
-    { [ -s "$events_file" ] || [ -s "$swift_log" ]; }; then
-    annotate_swift_failures || true
+  if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$swift_failure" ]; then
+    if [ "$swift_exit" -eq 124 ]; then
+      printf '::error::%s\n' "$swift_failure"
+    fi
+    if [ -s "$events_file" ] || [ -s "$swift_log" ]; then
+      annotate_swift_failures || true
+    fi
   fi
   [ -z "$swift_log" ] || rm -f "$swift_log" || true
   swift_log=""
