@@ -26,6 +26,8 @@ struct AgentTreeLayout {
     static let detailHeight: CGFloat = 22
     private static let indentPerLevel: CGFloat = 14
     private static let indentBudget: CGFloat = 196
+    /// Room for real model ids, and a bound against an absurd one.
+    static let modelLimit = 32
 
     struct Row: Identifiable {
         let node: SubagentNode
@@ -53,10 +55,21 @@ struct AgentTreeLayout {
             return "\(level), parent \(AgentTreeLayout.label(parent, harness: harness)), \(details)"
         }
 
+        /// The model's display name, whole. An id longer than `modelLimit` is cut from the end, so what
+        /// shows is always the start of the name.
+        var modelText: String? {
+            guard let label = node.agent.modelLabel else { return nil }
+            guard label.count > AgentTreeLayout.modelLimit else { return label }
+            return String(label.prefix(AgentTreeLayout.modelLimit - 1)) + "…"
+        }
+
+        var effortText: String? { node.agent.effort.map { "\($0) effort" } }
+
         func accessibilityValue(at date: Date) -> String {
             let elapsed = startedAt.map { Elapsed.format(date.timeIntervalSince($0)) }
             let stale = isPossiblyStale ? RowText.possiblyStale : nil
-            return [state, stale, elapsed, accessibilityLocation].compactMap { $0 }.joined(separator: ", ")
+            return [state, stale, node.agent.modelLabel, elapsed, accessibilityLocation].compactMap { $0 }
+                .joined(separator: ", ")
         }
 
         var detailText: String {
@@ -64,7 +77,8 @@ struct AgentTreeLayout {
             let activity = agent.tool.map { [$0.name, $0.summary].filter { !$0.isEmpty }.joined(separator: " · ") }
             let role = agent.type.isEmpty || agent.type == "default" ? nil : agent.type
             let identity = harness == "codex" ? "Thread \(agent.displayIDSuffix ?? String(agent.id.suffix(6)))" : nil
-            let text = [agent.nickname, identity, role, activity, agent.description].compactMap { $0 }
+            let text = [agent.nickname, identity, role, agent.modelLabel, effortText, activity, agent.description]
+                .compactMap { $0 }
                 .filter { !$0.isEmpty && $0 != name }.joined(separator: " · ")
             return text.isEmpty ? "No activity details" : text
         }
@@ -266,6 +280,23 @@ struct AgentTreeView: View {
     }
 
     private func nodeRow(_ row: AgentTreeLayout.Row, indent: CGFloat, now: Date) -> some View {
+        // The model is dropped whole, never truncated, when the name needs the width: the first
+        // variant that fits is drawn, and the last variant truncates the name.
+        ViewThatFits(in: .horizontal) {
+            if row.modelText != nil { nodeContent(row, now: now, showsModel: true) }
+            nodeContent(row, now: now, showsModel: false)
+        }
+        .frame(height: AgentTreeLayout.rowHeight)
+        .padding(.leading, indent)
+        .padding(.trailing, 10)
+        .background(HoverFill(hot: ui.hovered == row.target))
+        .islandTarget(row.target)
+        .accessibilityLabel(row.name)
+        .accessibilityValue(row.accessibilityValue(at: now))
+        .accessibilityHint(row.isOpen ? "Hides agent details" : "Shows agent details")
+    }
+
+    private func nodeContent(_ row: AgentTreeLayout.Row, now: Date, showsModel: Bool) -> some View {
         HStack(spacing: 7) {
             disclosure(row.isOpen)
             Circle()
@@ -276,8 +307,16 @@ struct AgentTreeView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
-                .help(row.name)
+                .help([row.name, row.node.agent.modelLabel].compactMap { $0 }.joined(separator: " · "))
             Spacer(minLength: 4)
+            if showsModel, let model = row.modelText {
+                Text(model)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help(row.node.agent.modelLabel ?? model)
+            }
             Text(row.stateText)
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
@@ -286,14 +325,6 @@ struct AgentTreeView: View {
                 Elapsed(since: start, referenceDate: now).fixedSize()
             }
         }
-        .frame(height: AgentTreeLayout.rowHeight)
-        .padding(.leading, indent)
-        .padding(.trailing, 10)
-        .background(HoverFill(hot: ui.hovered == row.target))
-        .islandTarget(row.target)
-        .accessibilityLabel(row.name)
-        .accessibilityValue(row.accessibilityValue(at: now))
-        .accessibilityHint(row.isOpen ? "Hides agent details" : "Shows agent details")
     }
 
     private func detail(_ row: AgentTreeLayout.Row, indent: CGFloat) -> some View {
