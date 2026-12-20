@@ -83,6 +83,9 @@ jobs:
         run: |
           swift --version
           xcodebuild -version
+          # The hosted runner's size, so a slow or starved run can be told from a hang.
+          sysctl -n hw.ncpu hw.memsize
+          sysctl -n hw.perflevel0.physicalcpu || true
           echo "id=$({ swift --version; xcodebuild -version; } 2>&1 | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

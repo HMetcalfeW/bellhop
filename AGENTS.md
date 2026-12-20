@@ -26,8 +26,9 @@ Each rule gives its reason, which usually comes from a real incident.
 ## Commands
 
 ```sh
-scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
-scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
+scripts/test.sh                       # the test gate: Swift tests in two processes (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
+scripts/test.sh unit                  # the Swift tests only, in the same two processes
+scripts/test.sh unit --filter <Name>  # a focused Swift run, one process (still adds the CLT flags)
 scripts/gate.sh [--runs 2]            # local check with a fresh zero-warning release build, full tests under temp homes and a snapshot render
 scripts/gate.sh --post-status         # post local-gate for the tested HEAD while live protection requires it
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
@@ -145,6 +146,11 @@ swift build -c release                # must finish with zero warnings (CI fails
 - Never call the live on-device model in a test: inject the `OnDeviceModel` fake.
 - No wall-clock deadlines in tests. Wait on the state change, or inject a clock or a seam. Fixed
   3–4 s waits passed alone and failed under the full parallel run.
+- A test that blocks a thread (a semaphore or condition wait, `waitUntilExit`, `readToEnd`, `poll(-1)`,
+  `accept`, `DispatchQueue.sync`, `Thread.sleep`) lists its suite in `scripts/blocking-test-suites.txt`.
+  `scripts/test.sh` runs those suites in their own `swift test` process, one test at a time, so they
+  cannot starve the thread pool the other ~6,000 tests run on; `BlockingTestRulesTests` fails until the
+  file lists every suite in a test source that blocks, and every listed name exists.
 - Test fixtures use the real command syntax. A fixture that accepted the wrong `lipo` argument
   order let a release script that could never run ship green.
 - Codex fixtures live in `Tests/BellhopTests/Codex*Tests.swift` and the fake `codex` in

@@ -594,10 +594,51 @@ import Testing
 
         func writes() -> [[String]] { fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" } }
 
+        /// What `settle` gives up after. A count of turns, not a clock: the state a wait needs comes from
+        /// main-actor work already queued, so a few turns bring it, and the count only ends a wait whose
+        /// state can never come, so a test that cannot proceed fails with the name of what it waited for.
+        private static let turns = 2000
+
+        private struct NeverCame: Error, CustomStringConvertible {
+            let what: String
+            var description: String { "gave up waiting for \(what)" }
+        }
+
+        /// Waits for `done`, forcing the hosted window's layout on every turn: the island lays out once when
+        /// it is built, and a row that appears later is only found by a layout pass.
+        func settle(_ what: String, _ done: () -> Bool) async throws {
+            let host = rig.host as? NSView
+            for _ in 0..<Self.turns {
+                if done() { return }
+                host?.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            if !done() { throw NeverCame(what: what) }
+        }
+
         func click(_ action: AgentsAction) async throws {
-            try await rig.settle { rig.rect(.agents(action)) != nil }
+            if case .pick(let index) = action { try #require(index >= 0, "\(action) names a choice the page lacks") }
+            try await settle("\(action) to be laid out") { rig.rect(.agents(action)) != nil }
             let rect = try #require(rig.rect(.agents(action)), "\(action) is not laid out")
             rig.click(CGPoint(x: rect.midX, y: rect.midY), count: 1)
+        }
+
+        private func readIndex(_ harness: AgentHarness, from: Int) -> Int? {
+            fake.calls.indices.last {
+                $0 >= from && fake.calls[$0].args.prefix(3) == ["harness-config", "read", harness.rawValue]
+            }
+        }
+
+        /// Answers the newest `harness` read the store started at or after call `from`, once there is one,
+        /// then waits until the shown snapshot holds the reading `id` that the test goes on to use.
+        func answerRead(_ snapshot: HarnessSnapshot, from: Int, holding id: String) async throws {
+            let harness = snapshot.harness
+            try await settle("the \(harness.rawValue) read to start") { readIndex(harness, from: from) != nil }
+            let index = try #require(readIndex(harness, from: from))
+            fake.answer(index, 0, harnessJSON(snapshot))
+            try await settle("the \(harness.rawValue) snapshot to hold \(id)") {
+                agents.tab == harness && agents.snapshot?.readings.contains { $0.id == id } == true
+            }
         }
 
         /// For a test of a key, which needs no layout: the controller performs the action a click on the row
@@ -648,7 +689,7 @@ import Testing
     }
 
     /// An island with the Agents page open on a loaded Claude snapshot.
-    private func setup() -> Setup {
+    private func setup() async throws -> Setup {
         let fake = FakeHarnessRunner()
         let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
         let rig = SettingsClickGuardTests.Rig(hosted: true)
@@ -657,14 +698,15 @@ import Testing
         rig.c.uptime = { clock.value }
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.agents)))
+        let s = Setup(rig: rig, fake: fake, clock: clock)
         // Opening settings reads both harnesses and the page reads Claude again: only the newest read counts.
-        let read = fake.calls.lastIndex { $0.args.prefix(3) == ["harness-config", "read", "claude"] } ?? 0
-        fake.answer(read, 0, harnessJSON(HarnessSnapshot(
+        try await s.answerRead(HarnessSnapshot(
             harness: AgentHarness.claude, version: "sha256:t",
             files: [HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")],
             readings: [HarnessReading(id: "claude.model", value: .string("fable"), origin: .user,
-                                      layers: [HarnessLayerValue(layer: .user, value: .string("fable"))])])))
-        return Setup(rig: rig, fake: fake, clock: clock)
+                                      layers: [HarnessLayerValue(layer: .user, value: .string("fable"))])]),
+            from: 0, holding: "claude.model")
+        return s
     }
 
     private func opus(_ agents: AgentsSettingsModel) -> Int {
@@ -674,7 +716,7 @@ import Testing
     }
 
     @Test func aClickOnAChoiceThenItsConfirmButtonReachesTheStoresWrite() async throws {
-        let s = setup()
+        let s = try await setup()
         try await s.click(.open(modelRow))
         #expect(s.rig.c.settingsModel?.route == .agents(.list(modelRow)))
         try await s.click(.pick(opus(s.agents)))
@@ -688,7 +730,7 @@ import Testing
     }
 
     @Test func aClickOnASwitchAsksUnderItsRowAndTheConfirmButtonWrites() async throws {
-        let s = setup()
+        let s = try await setup()
         try await s.click(.toggle(fast))
         #expect(s.agents.question?.row == fast)
         #expect(s.writes().isEmpty)
@@ -699,18 +741,19 @@ import Testing
 
     /// The same island on the Codex tab, with a web search value and one MCP server in the user's file.
     private func setupCodex(web: String, server on: Bool) async throws -> Setup {
-        let s = setup()
+        let s = try await setup()
+        let before = s.fake.calls.count
         try await s.click(.tab(.codex))
         s.clock.value += Motion.rowClickGuard + 0.05  // a tab change restarts the click guard
-        let read = s.fake.calls.lastIndex { $0.args.prefix(3) == ["harness-config", "read", "codex"] } ?? 0
         var github = HarnessReading(id: "codex.mcp", instance: "github", value: .bool(on), origin: .user,
                                     layers: [HarnessLayerValue(layer: .user, value: .bool(on))])
         github.inUserFile = true
-        s.fake.answer(read, 0, harnessJSON(HarnessSnapshot(
+        try await s.answerRead(HarnessSnapshot(
             harness: AgentHarness.codex, version: "sha256:t",
             files: [HarnessFile(layer: .user, path: "/Users/you/.codex/config.toml", state: "ok")],
             readings: [github, HarnessReading(id: "codex.web", value: .string(web), origin: .user,
-                                              layers: [HarnessLayerValue(layer: .user, value: .string(web))])])))
+                                              layers: [HarnessLayerValue(layer: .user, value: .string(web))])]),
+            from: before, holding: "codex.web")
         return s
     }
 
@@ -802,7 +845,7 @@ import Testing
     }
 
     @Test func aSecondClickOnTheSwitchClosesTheQuestionAndWritesNothing() async throws {
-        let s = setup()
+        let s = try await setup()
         try await s.click(.toggle(fast))
         try await s.click(.toggle(fast))
         #expect(s.agents.question == nil)
@@ -810,7 +853,7 @@ import Testing
     }
 
     @Test func aQuestionOpeningStartsTheGuardForTheConfirmButtonOnly() async throws {
-        let s = setup()
+        let s = try await setup()
         try await s.click(.toggle(fast))
         let confirm = IslandTarget.settings(.agents(.confirm)), quit = IslandTarget.settings(.quit)
         #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! < Motion.rowClickGuard)
@@ -820,7 +863,7 @@ import Testing
     }
 
     @Test func aQuestionThatClosesRestartsTheGuardAndAStepThatLeavesItAloneDoesNot() async throws {
-        let s = setup()
+        let s = try await setup()
         try await s.click(.toggle(fast))
         s.clock.value += 5
         let confirm = IslandTarget.settings(.agents(.confirm))
@@ -832,8 +875,8 @@ import Testing
         #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! < Motion.rowClickGuard)
     }
 
-    @Test func aDroppedActionIsStillDroppedForReadOnlyRowsAndOffPageChoices() {
-        let s = setup()
+    @Test func aDroppedActionIsStillDroppedForReadOnlyRowsAndOffPageChoices() async throws {
+        let s = try await setup()
         for action in [AgentsAction.toggle(HarnessRowID("claude.mode")), .toggle(HarnessRowID("claude.hooks")),
                        .open(HarnessRowID("claude.hooks")), .pick(0), .confirm, .cancel] {
             s.rig.c.perform(.settings(.agents(action)))

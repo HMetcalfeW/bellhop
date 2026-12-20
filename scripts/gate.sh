@@ -182,7 +182,7 @@ if grep -E 'warning: ' "$out/release.log" >"$out/warnings.txt"; then
 fi
 echo "ok   0 warnings"
 
-count_line="" ran=0
+count_line="" tests="" ran=0
 for ((run = 1; run <= runs; run++)); do
   home="$out/run-$run/home"
   mkdir -p "$home/bellhop" "$home/codex"
@@ -191,20 +191,28 @@ for ((run = 1; run <= runs; run++)); do
   # -u: a floor or seam inherited from the caller must not weaken the gate's test run.
   rc=0
   env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR \
-      -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
+      -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM -u BELLHOP_TEST_BLOCKING_LIST BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
       "$test_cmd" >"$out/test-$run.log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; fail_gate "tests failed (run $run of $runs)" "$rc"
   fi
   # A positive count as Swift Testing prints it, plain digits ("4683") or comma-grouped ("4,683"), at
   # most 11 characters. "0", "04683", a lone comma or a long run of digits is not a count the status
-  # could vouch for.
-  count_line="$(grep -Eo 'Test run with ([1-9][0-9]{0,8}|[1-9][0-9]{0,2}(,[0-9]{3}){1,2}) tests?[^.]*passed' "$out/test-$run.log" | tail -n 1 || true)"
-  [ -n "$count_line" ] || {
+  # could vouch for. test.sh runs `swift test` as two processes, each with its own count line, so the
+  # run's count is the sum of every passing count line.
+  count_lines="$(grep -Eo 'Test run with ([1-9][0-9]{0,8}|[1-9][0-9]{0,2}(,[0-9]{3}){1,2}) tests?[^.]*passed' "$out/test-$run.log" || true)"
+  [ -n "$count_lines" ] || {
     tail -n 40 "$out/test-$run.log"
     echo "FAIL $test_cmd run $run printed no \"Test run with N tests ... passed\" line (log: $out/test-$run.log)"
     fail_gate "tests printed no pass count (run $run of $runs)"; }
-  echo "ok   $count_line"
+  tests="" total=0 lines=0
+  while IFS= read -r line; do
+    echo "ok   $line"
+    n="${line#Test run with }"; n="${n%% *}"
+    count_line="$line"; tests="$n"; total=$((total + 10#${n//,/})); lines=$((lines + 1))
+  done <<<"$count_lines"
+  # One line is shown as printed; several are added up.
+  [ "$lines" -eq 1 ] || tests="$total"
   ran=$((ran + 1))
 done
 
@@ -245,8 +253,8 @@ if [ "$post_status" -eq 1 ]; then
     echo "FAIL the run left uncommitted changes: not posting a status"
     printf '%s\n' "$tree" | sed -n '1,5p' | sed 's/^/     /'
     exit 1; }
-  # count_line is the last run's "Test run with N tests ...", N as printed (plain digits, or comma-grouped).
-  tests="${count_line#Test run with }"; tests="${tests%% *}"
+  # tests is the last run's count: N as printed (plain digits, or comma-grouped) for one count line,
+  # plain digits for the sum of several.
   post_result success "gate.sh: release 0 warnings, $tests tests, snapshots rendered" || exit 1
 fi
 echo "PASS $head$dirty"

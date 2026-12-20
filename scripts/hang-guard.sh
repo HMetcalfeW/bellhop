@@ -19,7 +19,17 @@
 # back in large blocks when stdout is a pipe, so the console shows neither the marker nor progress
 # until the end; the event file is written as the events happen.
 #
-# On a hang the guard prints FAIL, stops the process group and every descendant of it (TERM, then
+# On a hang, on macOS only, the guard first samples the process that runs the tests (the first
+# descendant that is `swiftpm-testing-helper` or `xctest`, not the `swift` driver, which only waits)
+# and prints its stacks to stderr between "--- sample ... begin ---" and "--- sample ... end ---"
+# lines, so a hang log shows where its threads were stuck as well as which tests had not finished. A
+# missing `sample`, a failed one, or no such process costs one "sample skipped" or "sample failed"
+# line and changes nothing else: the report and the exit status stay the same. The sample takes
+# BELLHOP_HANG_SAMPLE_SECONDS (default 5) and is cut off ten seconds after that, so a hang costs at
+# most 15 s more than before; at most 2000 lines are printed. BELLHOP_HANG_SAMPLE names the sampling
+# program (default `sample`), and `uname` and `ps` are looked up on PATH like every other tool here.
+#
+# On a hang the guard prints FAIL, samples, stops the process group and every descendant of it (TERM, then
 # KILL after five seconds), prints the tests that started and did not finish to stderr, and exits
 # 124. The stop comes before the report so that a report that fails cannot leave the command running.
 # Descendants are listed again on every pass of the wait, so a helper started while the others shut
@@ -69,12 +79,20 @@ if ! [[ "$limit" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+sample_seconds="${BELLHOP_HANG_SAMPLE_SECONDS-5}"
+if ! [[ "$sample_seconds" =~ ^[1-9][0-9]*$ ]]; then
+  echo "BELLHOP_HANG_SAMPLE_SECONDS must be a positive integer, got '$sample_seconds'" >&2
+  exit 2
+fi
+
 # The log stays in the caller's TMPDIR, outside the directory COMMAND gets, so the report can still
 # read it after the sweep has started.
 log="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-guard.XXXXXXXX")"
 leader=""
 group=""
 run_dir=""
+sample_out=""
+sample_pid=""
 
 # Names whose "started" lines outnumber their "passed after" / "failed after" lines. Names are
 # counted, not paired, because two suites may hold a test of the same name. Cases of a parameterized
@@ -208,6 +226,72 @@ descendants() { # ROOTS
     }' <<<"$listing"
 }
 
+# "PID NAME" of the first descendant of the command that runs the tests: the swiftpm-testing-helper
+# of Swift Testing or the xctest of XCTest. The program is the first word of its command line, or the
+# second when an interpreter runs it as a script. Empty when there is none or `ps` fails.
+sample_target() {
+  local tree listing
+  tree="$(descendants "$leader" | tr '\n' ' ')" || return 0
+  listing="$(ps -axo pid=,args= 2>/dev/null)" || return 0
+  awk -v tree=" $tree" '
+    function base(word) { sub(/.*\//, "", word); return word }
+    index(tree, " " $1 " ") {
+      for (i = 2; i <= 3 && i <= NF; i++) {
+        name = base($i)
+        if (name == "swiftpm-testing-helper" || name == "xctest") { print $1, name; exit }
+      }
+    }' <<<"$listing"
+}
+
+# Stacks of the test process, from macOS's `sample`, printed before the command is stopped. Takes at
+# most sample_seconds + 10 s: the sample runs in the background and is killed if it outlasts that.
+# Best effort: every way it cannot work prints one line and returns 0.
+sample_stacks() {
+  [ "$(uname -s 2>/dev/null)" = Darwin ] || return 0
+  local tool="${BELLHOP_HANG_SAMPLE-sample}" target pid name total status=0 cut_off=0 cap=2000
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "sample skipped: '$tool' not found"
+    return 0
+  fi
+  target="$(sample_target)" || target=""
+  if [ -z "$target" ]; then
+    echo "sample skipped: no swiftpm-testing-helper or xctest process under the command"
+    return 0
+  fi
+  read -r pid name <<<"$target"
+  if ! sample_out="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-sample.XXXXXXXX")"; then
+    echo "sample skipped: no temporary file"
+    sample_out=""
+    return 0
+  fi
+  # Without -file, `sample` also saves a copy of its report in /tmp that nothing would remove.
+  "$tool" "$pid" "$sample_seconds" -file "$sample_out" >/dev/null 2>&1 </dev/null &
+  sample_pid=$!
+  for _ in $(seq $(((sample_seconds + 10) * 5))); do
+    kill -0 "$sample_pid" 2>/dev/null || break
+    sleep 0.2 || break
+  done
+  if kill -0 "$sample_pid" 2>/dev/null; then
+    cut_off=1
+    kill -KILL "$sample_pid" 2>/dev/null || true
+  fi
+  wait "$sample_pid" 2>/dev/null || status=$?
+  sample_pid=""
+  if [ "$cut_off" -eq 1 ]; then
+    echo "sample of $name (pid $pid) stopped: no result within $((sample_seconds + 10)) s"
+  elif [ "$status" -ne 0 ]; then
+    echo "sample of $name (pid $pid) failed (exit $status)"
+  else
+    echo "--- sample of $name (pid $pid), $sample_seconds s: begin ---"
+    head -n "$cap" "$sample_out" || true
+    total="$(wc -l <"$sample_out" | tr -d ' ')"
+    if [ "$total" -gt "$cap" ]; then echo "... and $((total - cap)) more lines not shown"; fi
+    echo "--- sample of $name (pid $pid): end ---"
+  fi
+  rm -f "$sample_out"
+  sample_out=""
+}
+
 all_gone() { # PID...
   local pid
   kill -0 -- "-$leader" 2>/dev/null && return 1
@@ -327,7 +411,8 @@ cleanup() {
   local status=$? ended=0
   trap '' HUP INT TERM
   set +e
-  rm -f "$log"
+  rm -f "$log" ${sample_out:+"$sample_out"}
+  [ -z "$sample_pid" ] || kill -KILL "$sample_pid" 2>/dev/null
   if [ -n "$leader" ]; then
     if kill -0 -- "-$leader" 2>/dev/null; then
       stop_group
@@ -394,6 +479,7 @@ while kill -0 "$leader" 2>/dev/null; do
     # A command that ended during the last tick has not hung.
     kill -0 "$leader" 2>/dev/null || break
     echo "FAIL: no output for $limit s" >&2 || true
+    sample_stacks >&2 || true
     stop_group || true
     report >&2 || true
     settled=1

@@ -217,12 +217,17 @@ executables (both depend on `BellhopSupport`), and `BellhopTests`.
 Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - `scripts/test.sh`: the test gate. Adds the Command Line Tools flags that make Swift Testing run,
-  then runs the Swift tests and the script checks.
+  then runs the Swift tests in two `swift test` processes against one build, and the script checks.
+  Pass A runs every test except the suites in `scripts/blocking-test-suites.txt`, in parallel; pass B
+  runs only those suites, one at a time. A test that waits on a socket, a child process or the main
+  queue holds a thread of Swift's cooperative pool, and a few of them at once on a small runner
+  starve the pool Swift Testing runs on; separate processes have separate pools.
+  `BlockingTestRulesTests` keeps the list true. The floor applies to the sum of the two counts.
 - `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
   tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` runs
-  `swift test`, the hook build and every script stage in it.
-- `scripts/gate.sh` runs a fresh zero-warning release build, the full tests and a snapshot render
-  locally. `--post-status` posts `local-gate` on the exact clean HEAD it tested for use when live
+  each `swift test` pass, the hook build and every script stage in it.
+- `scripts/gate.sh` runs a fresh zero-warning release build, the full tests (the posted count is the
+  sum of both Swift passes) and a snapshot render locally. `--post-status` posts `local-gate` on the exact clean HEAD it tested for use when live
   branch protection requires that status.
 - `scripts/build.sh`: builds `Bellhop.app` and, with `install`, installs it to `~/Applications`.
 - `scripts/release.sh`: builds the universal app, signs, notarizes, staples and zips it. Owner only.

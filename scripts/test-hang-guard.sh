@@ -255,7 +255,7 @@ out="$(cat "$dir/out")"
 err="$(cat "$dir/err")"
 # test.sh records the stage as failed and exits 1; the guard's 124 shows in the stage's note.
 check "test.sh fails a run whose swift test hangs" code_is 1
-check "test.sh says the guard stopped swift test" out_has "swift test exited 124"
+check "test.sh says the guard stopped swift test" out_has "swift test pass A exited 124"
 check "test.sh names the test that did not finish" out_has "wiredThrough()"
 check "test.sh leaves no swift process behind" gone swift
 check "test.sh gives swift test an event file" grep -q -- '--event-stream-output-path .* --event-stream-version 0' "$dir/swift.args"
@@ -911,6 +911,216 @@ check "a failing command that leaves helpers behind keeps its status" code_is 3
 check "the helper it left behind is gone after a failing end" gone straggler
 check "the helper that ignores TERM is gone after a failing end" gone stubborn
 forget straggler stubborn
+
+# 22. On macOS a hang is sampled before the command is stopped. `sample` is replaced through
+# BELLHOP_HANG_SAMPLE and `uname` through PATH, so no real process is sampled and the cases run on any
+# system. The fake `sample` has the real syntax, `sample <pid> <duration> [-file <file>]`, and refuses anything else.
+mkdir -p "$fakes/darwin" "$fakes/linux"
+cat > "$fakes/darwin/uname" <<'STUB'
+#!/bin/bash
+[ "${1:-}" = -s ] || exit 64
+echo Darwin
+STUB
+cat > "$fakes/linux/uname" <<'STUB'
+#!/bin/bash
+[ "${1:-}" = -s ] || exit 64
+echo Linux
+STUB
+cat > "$fakes/sample" <<'STUB'
+#!/bin/bash
+# The real syntax: sample PID DURATION [-file FILE]. Without -file the real tool also saves a copy of
+# the report in a directory of its own choosing (/tmp), which this fake models as $FAKE_DIR/strays.
+if ! [[ "${1:-}" =~ ^[0-9]+$ && "${2:-}" =~ ^[0-9]+$ ]] || { [ $# -ne 2 ] && { [ $# -ne 4 ] || [ "$3" != -file ] || [ -z "$4" ]; }; }; then
+  echo "usage: sample pid duration [-file filename]" >&2; exit 64
+fi
+if [ $# -eq 4 ]; then report="$4"; else mkdir -p "$FAKE_DIR/strays"; report="$FAKE_DIR/strays/helper_sample.txt"; fi
+echo "$*" > "$FAKE_DIR/sample.args"
+if kill -0 "$1" 2>/dev/null; then echo alive > "$FAKE_DIR/sample.state"; else echo gone > "$FAKE_DIR/sample.state"; fi
+case "${FAKE_SAMPLE:-ok}" in
+  ok) echo "Sampling process $1 for $2 seconds"; { echo "Call graph:"; echo "    FAKE-STACK-LINE"; } > "$report" ;;
+  fail) echo "sample: cannot examine process $1" >&2; exit 1 ;;
+  many) for i in $(seq 2100); do echo "stack-line-$i-end"; done > "$report" ;;
+  hang) "$FAKE_DIR/fakes/record" sampler $$; exec /bin/sleep 300 ;;
+esac
+STUB
+# The process that runs the tests, as swiftpm-testing-helper is: a child of the command that has the
+# program's name in its command line. The command here plays the swift driver.
+cat > "$fakes/swiftpm-testing-helper" <<'STUB'
+#!/bin/bash
+"$FAKE_DIR/fakes/record" helper $$
+while :; do /bin/sleep 1; done
+STUB
+cat > "$fakes/test-driver" <<'STUB'
+#!/bin/bash
+"$FAKE_DIR/fakes/record" fake $$
+"$FAKE_DIR/fakes/swiftpm-testing-helper" &
+until [ -s "$FAKE_DIR/helper.pid" ]; do /bin/sleep 0.05; done
+echo "◇ Test run started."
+echo "◇ Test b() started."
+wait
+STUB
+chmod +x "$fakes/darwin/uname" "$fakes/linux/uname" "$fakes/sample" "$fakes/swiftpm-testing-helper" "$fakes/test-driver"
+# shellcheck disable=SC2329  # invoked through check
+in_order() { # TEXT... : each text appears in the guard's stderr, on a later line than the one before
+  local last=0 text n
+  for text in "$@"; do
+    n="$(grep -nF -- "$text" <<<"$err" | head -n 1 | cut -d: -f1)" || n=""
+    { [ -n "$n" ] && [ "$n" -gt "$last" ]; } || return 1
+    last="$n"
+  done
+}
+# shellcheck disable=SC2329
+sample_args_are() { # SECONDS : the pid, the duration, then -file and the guard's own temporary file
+  local pattern
+  pattern="^$(cat "$dir/helper.pid") $1 -file .*/bellhop-hang-sample\.[A-Za-z0-9]+$"
+  [[ "$(cat "$dir/sample.args" 2>/dev/null)" =~ $pattern ]]
+}
+# shellcheck disable=SC2329
+no_strays() { [ -z "$(ls -A "$dir/strays" 2>/dev/null)" ]; }
+# shellcheck disable=SC2329
+sample_ran_before_stop() { [ "$(cat "$dir/sample.state" 2>/dev/null)" = alive ]; }
+# shellcheck disable=SC2329
+sample_not_taken() { [ ! -e "$dir/sample.args" ]; }
+# shellcheck disable=SC2329
+no_sample_files() { local f; for f in "$dir"/bellhop-hang-sample.*; do [ ! -e "$f" ] || return 1; done; }
+reset_sample() { rm -rf "$dir/sample.args" "$dir/sample.state" "$dir/strays"; forget fake helper sampler; }
+
+# (a) A silence stop samples the test process, not the driver, between markers and before the report.
+reset_sample
+TMPDIR="$dir" PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a sampled hang still exits 124" code_is 124
+check "a sampled hang still says how long it was silent" err_has "FAIL: no output for 2 s"
+check "sample is given the test process's pid and 5 seconds" sample_args_are 5
+check "the test process is still running when it is sampled" sample_ran_before_stop
+check "the sample's output is in the log" err_has "FAKE-STACK-LINE"
+check "the sample is between its markers, before the report" in_order \
+  "--- sample of swiftpm-testing-helper (pid $(cat "$dir/helper.pid")), 5 s: begin ---" "FAKE-STACK-LINE" \
+  "--- sample of swiftpm-testing-helper (pid $(cat "$dir/helper.pid")): end ---" "Started and not finished:"
+check "the report still names the unfinished test" err_has "Test b()"
+check "the command is gone after a sampled hang" gone fake
+check "the test process is gone after a sampled hang" gone helper
+check "a sampled hang prints no skip line" err_lacks "sample skipped"
+check "the sample's temporary file is removed" no_sample_files
+check "the sample leaves no copy of its report outside the run" no_strays
+
+# (b) The duration is BELLHOP_HANG_SAMPLE_SECONDS, and only a positive integer is accepted.
+reset_sample
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BELLHOP_HANG_SAMPLE_SECONDS=3 run 2 --after "Test run started" -- "$fakes/test-driver"
+check "the sample duration can be set" sample_args_are 3
+reset_sample
+BELLHOP_HANG_SAMPLE_SECONDS=abc run 5 -- "$fakes/talk"
+check "a non-numeric sample duration is a usage error" code_is 2
+check "a sample duration usage error names the variable" err_has "BELLHOP_HANG_SAMPLE_SECONDS"
+BELLHOP_HANG_SAMPLE_SECONDS=0 run 5 -- "$fakes/talk"
+check "a zero sample duration is a usage error" code_is 2
+
+# (c) A sample that fails costs one line: the exit status and the report are unchanged.
+reset_sample
+FAKE_SAMPLE=fail PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a failing sample still exits 124" code_is 124
+check "a failing sample is reported in one line" err_has "sample of swiftpm-testing-helper (pid $(cat "$dir/helper.pid")) failed (exit 1)"
+check "a failing sample prints no sample markers" err_lacks "begin ---"
+check "a failing sample still gives the unfinished-test report" err_has "Started and not finished:"
+check "a failing sample still names the unfinished test" err_has "Test b()"
+check "a failing sample still stops the command" gone fake
+check "a failing sample still stops the test process" gone helper
+
+# (d) A missing sample costs one line.
+reset_sample
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$dir/no-such-sample" run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a missing sample still exits 124" code_is 124
+check "a missing sample is reported" err_has "sample skipped: '$dir/no-such-sample' not found"
+check "a missing sample still gives the unfinished-test report" err_has "Test b()"
+check "a missing sample still stops the test process" gone helper
+
+# (e) With no test process under the command (the swift driver alone, or another stage), nothing is
+# sampled, and the report is the one it always was.
+reset_sample
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/hang"
+check "a hang with no test process exits 124" code_is 124
+check "a hang with no test process says so in one line" err_has "sample skipped: no swiftpm-testing-helper or xctest process under the command"
+check "a hang with no test process takes no sample" sample_not_taken
+check "a hang with no test process still names the unfinished suite" err_has "Suite Stuck"
+forget fake grandchild
+# A failing ps hides the process tree: the same one-line skip.
+reset_sample
+PATH="$fakes/psfail:$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a hang with a failing ps exits 124 without sampling" code_is 124
+check "a hang with a failing ps takes no sample" sample_not_taken
+check "a hang with a failing ps says the sample was skipped" err_has "sample skipped"
+forget fake helper
+
+# (f) Not on macOS: no sample, no line.
+reset_sample
+PATH="$fakes/linux:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a hang off macOS exits 124" code_is 124
+check "a hang off macOS takes no sample" sample_not_taken
+check "a hang off macOS prints nothing about a sample" err_lacks "sample"
+check "a hang off macOS still names the unfinished test" err_has "Test b()"
+check "a hang off macOS still stops the test process" gone helper
+
+# (g) No hang, no sample: a command that ends by itself, and a signal stop.
+reset_sample
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 5 -- "$fakes/talk"
+check "a command that ends by itself is not sampled" sample_not_taken
+check "a command that ends by itself exits 0" code_is 0
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 5 -- "$fakes/exit3"
+check "a command that fails by itself is not sampled" sample_not_taken
+reset_sample
+code=0
+set -m
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BELLHOP_TEST_HANG_SECONDS=60 FAKE_DIR="$dir" "$GUARD" -- "$fakes/test-driver" >"$dir/out" 2>"$dir/err" </dev/null &
+guard_pid=$!
+set +m
+until [ -s "$dir/helper.pid" ] || ! kill -0 "$guard_pid" 2>/dev/null; do sleep 0.1; done
+kill -TERM "$guard_pid" 2>/dev/null || true
+wait "$guard_pid" || code=$?
+out="$(cat "$dir/out")"
+err="$(cat "$dir/err")"
+check "a signal stop exits 143" code_is 143
+check "a signal stop takes no sample" sample_not_taken
+check "a signal stop prints nothing about a sample" err_lacks "sample"
+check "a signal stop stops the test process" gone helper
+forget fake helper
+
+# (h) A long sample is cut at 2000 lines, and says how many were left out.
+reset_sample
+FAKE_SAMPLE=many PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a long sample still exits 124" code_is 124
+check "the 2000th line of a long sample is printed" err_has "stack-line-2000-end"
+check "the 2001st line of a long sample is not printed" err_lacks "stack-line-2001-end"
+check "a long sample says how many lines were left out" err_has "and 100 more lines not shown"
+check "a long sample still closes its markers" err_has "): end ---"
+check "a long sample is followed by the report" in_order "): end ---" "Started and not finished:"
+
+# (i) A sample that does not finish is killed ten seconds after its duration, and the hang is still
+# stopped and reported.
+reset_sample
+FAKE_SAMPLE=hang PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BELLHOP_HANG_SAMPLE_SECONDS=1 run 2 --after "Test run started" -- "$fakes/test-driver"
+check "a sample that does not finish still exits 124" code_is 124
+check "a sample that does not finish is reported" err_has "stopped: no result within 11 s"
+check "a sample that does not finish is killed" gone sampler
+check "a sample that does not finish still gives the report" err_has "Test b()"
+check "a sample that does not finish still stops the test process" gone helper
+reset_sample
+
+# (j) A signal that arrives while the sample runs stops the sample and removes its temporary file.
+set -m
+TMPDIR="$dir" PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" FAKE_SAMPLE=hang BELLHOP_TEST_HANG_SECONDS=1 FAKE_DIR="$dir" \
+  "$GUARD" --after "Test run started" -- "$fakes/test-driver" >"$dir/out" 2>"$dir/err" </dev/null &
+guard_pid=$!
+set +m
+until [ -e "$dir/sampler.alive" ] || ! kill -0 "$guard_pid" 2>/dev/null; do sleep 0.1; done
+code=0
+kill -TERM "$guard_pid" 2>/dev/null || true
+wait "$guard_pid" || code=$?
+out="$(cat "$dir/out")"
+err="$(cat "$dir/err")"
+check "a signal during the sample exits 143" code_is 143
+check "a signal during the sample stops the sample" gone sampler
+check "a signal during the sample removes its temporary file" no_sample_files
+check "a signal during the sample stops the test process" gone helper
+reset_sample
 
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"
