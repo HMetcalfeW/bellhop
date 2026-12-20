@@ -606,6 +606,71 @@ import Testing
         #expect(rig.model.phoneReveal == .phone(.askDisconnect), "back to the result's end once it is closed")
     }
 
+    enum QuestionClose: String, CaseIterable { case cancelButton, backAction, escapeKey }
+
+    private func close(_ question: QuestionClose, on rig: Rig) {
+        switch question {
+        case .cancelButton: rig.act(.cancelDisconnect)
+        case .backAction: rig.model.perform(.back)
+        case .escapeKey: rig.model.keyBack().map { rig.model.perform($0) }
+        }
+    }
+
+    @Test(arguments: QuestionClose.allCases)
+    func closingTheQuestionOverAResultThatCameInUnderItSaysTheListScrolled(how: QuestionClose) async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.act(.askDisconnect)
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .failed)
+        #expect(moves == 0, "the question holds the list, so the result moves nothing")
+
+        close(how, on: rig)
+        #expect(!rig.phone.confirmingDisconnect)
+        #expect(rig.model.phoneReveal == rig.model.keyRows.last, "\(how): the list goes to the result")
+        #expect(moves == 1, "\(how): and the click guard is told once")
+    }
+
+    @Test(arguments: QuestionClose.allCases)
+    func closingTheQuestionWithNoResultOrOneAKeyMoveSawDoesNotSayTheListScrolled(how: QuestionClose) async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+
+        rig.act(.askDisconnect)
+        close(how, on: rig)
+        #expect(moves == 0, "\(how): no result is shown")
+
+        rig.act(.sendTest)
+        #expect(rig.phone.testResult == .sending)
+        rig.act(.askDisconnect)
+        close(how, on: rig)
+        #expect(moves == 0, "\(how): a result still sending is not one to scroll to")
+
+        await rig.model.settled()
+        #expect(rig.phone.testResult == .failed)
+        #expect(moves == 1, "the result itself scrolled the list once")
+        rig.model.highlight(.phone(.togglePaused))
+        rig.act(.askDisconnect)
+        close(how, on: rig)
+        #expect(rig.model.phoneReveal == .phone(.togglePaused), "the key move saw the result")
+        #expect(moves == 1, "\(how): so closing the question scrolls nothing new")
+    }
+
+    @Test func aKeyMoveWhileTheQuestionIsOpenIsTheUsersOwnAndSaysNothingOnClosing() async throws {
+        let rig = try Rig(paired: true, sends: false)
+        var moves = 0
+        rig.model.onPhoneListMoved = { moves += 1 }
+        rig.act(.sendTest)
+        rig.act(.askDisconnect)
+        await rig.model.settled()
+        rig.model.highlight(.phone(.confirmDisconnect))
+        rig.act(.cancelDisconnect)
+        #expect(moves == 0)
+    }
+
     @Test func aDemoStateThatTheLivePageScrollsToTheEndOfIsDrawnFromThere() throws {
         let fromEnd: Set<PhoneSettingsDemoState> = [.configuredEnd, .disconnect, .testError]
         for state in PhoneSettingsDemoState.allCases {

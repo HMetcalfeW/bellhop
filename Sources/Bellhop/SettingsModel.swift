@@ -511,7 +511,7 @@ final class SettingsModel {
             case .phonePairing, .phoneSubscription, .phoneAlerts: go(.phone)
             case .smartModel, .smartSent: go(.smart)
             case .phone:
-                if phone.confirmingDisconnect { phone.dismissDisconnect() } else { go(.root) }
+                if phone.confirmingDisconnect { closeDisconnectQuestion() } else { go(.root) }
             case .picker:
                 // Out of an open playlist to Playlists, out of Playlists to the songs, then the main page.
                 let step = backAction
@@ -1100,7 +1100,7 @@ extension SettingsModel {
         case .askDisconnect:
             phone.confirmingDisconnect = true
             clearKeyFocus()
-        case .cancelDisconnect: phone.dismissDisconnect()
+        case .cancelDisconnect: closeDisconnectQuestion()
         case .sendTest:
             // A row revealed earlier may be the last one, and the result's reveal of it would not change.
             reveal = nil
@@ -1400,6 +1400,14 @@ extension SettingsModel {
     /// Phone list, a click aimed at a row of it a moment ago may be over another row now.
     private func phoneTestFinished() {
         if !phone.confirmingDisconnect, phoneResultReveal != nil { onPhoneListMoved() }
+    }
+
+    /// Closing the question hands the list back to the result's reveal when a result came in under it, and
+    /// that scroll is as unasked as an automatic one.
+    private func closeDisconnectQuestion() {
+        let scrollsToResult = phoneResultReveal != nil
+        phone.dismissDisconnect()
+        if scrollsToResult { onPhoneListMoved() }
     }
 
     /// The pointer moved: the keyboard highlight is gone.

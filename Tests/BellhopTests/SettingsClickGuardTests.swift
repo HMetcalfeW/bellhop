@@ -1628,6 +1628,33 @@ private struct SilentTransport: AlertTransport {
         }
     }
 
+    @Test func aClickRightAfterTheQuestionClosesOverAResultIsDroppedAndThenPerforms() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        s.clock.value += Motion.rowClickGuard * 4  // the question's own guard is over
+        await s.resultArrives()
+        let row = IslandTarget.settings(.phone(.togglePaused))
+        #expect(s.click(row, at: s.clock.value) == .perform(row), "the open question moved nothing")
+
+        s.c.perform(.settings(.phone(.cancelDisconnect)))
+        #expect(s.model.phoneReveal == .phone(.askDisconnect), "closing the question scrolls to the result")
+        #expect(s.click(row, at: s.clock.value) == .none, "aimed at what was there before the scroll")
+        #expect(s.click(row, at: s.clock.value + Motion.rowClickGuard + 0.01) == .perform(row))
+    }
+
+    @Test func aClickAfterTheQuestionClosesWithNoResultIsNotHeld() async throws {
+        let s = try Setup()
+        try await s.ready()
+        s.clock.value += Motion.rowClickGuard * 4
+        s.c.perform(.settings(.phone(.askDisconnect)))
+        s.c.perform(.settings(.phone(.cancelDisconnect)))
+        s.clock.value += Motion.rowClickGuard * 4
+        let row = IslandTarget.settings(.phone(.togglePaused))
+        #expect(s.click(row, at: s.clock.value) == .perform(row))
+    }
+
     @Test func theScrollGuardIsScopedToTheListsRowsAndNotOtherPages() async throws {
         let s = try Setup()
         try await s.ready()
