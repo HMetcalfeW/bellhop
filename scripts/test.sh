@@ -7,7 +7,9 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs, in one process
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, ci-changes, test-entry, hang-guard)
+#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, sign-update,
+#    check-newer-release, relaunch, build, cask, gate, worktree, install-main, check-banned,
+#    ci-workflows, ci-changes, test-entry, hang-guard)
 #
 # `mac` and `portable` together are exactly `all`, with no stage in both: the three portable stages test
 # scripts that behave the same on Linux (and already run there), so the macOS job skips them, while every
@@ -622,6 +624,8 @@ fi
 if [ "$run_mac" -eq 1 ]; then
   stage "release" guarded_stage bash "$stages/test-release.sh"
   stage "release-workflow" guarded_stage bash "$stages/test-release-workflow.sh"
+  stage "sign-update" guarded_stage bash "$stages/test-sign-update.sh"
+  stage "check-newer-release" guarded_stage bash "$stages/test-check-newer-release.sh"
   stage "cask" guarded_stage bash "$stages/test-homebrew-cask.sh"
   stage "relaunch" guarded_stage bash "$stages/test-relaunch.sh"
   stage "build" guarded_stage bash "$stages/test-build.sh"

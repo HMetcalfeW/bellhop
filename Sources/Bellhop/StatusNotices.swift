@@ -3,7 +3,7 @@ import Foundation
 
 // Notices: things the island itself says about Bellhop, not about a session. A notice is never a
 // session: it is not in the store, not in a count, not a jump row and not a number key's target.
-// Rows are Theme greys; the only hue is the state dot the collapsed island shows while one exists.
+// Rows and their collapsed marks use Theme greys.
 
 /// One thing Bellhop needs the user to know or do.
 struct StatusNotice: Equatable {
@@ -18,12 +18,9 @@ struct StatusNotice: Equatable {
         case appUpdate
     }
 
-    /// Where the update is. The rows are the four the island draws: an offer, a step in progress
-    /// (no button: nothing to click while it runs), a finished download and a step that failed.
     enum UpdateStage: Equatable {
-        case available(String)
+        case available(UpdateOffer)
         case working(UpdateStep, String)
-        case ready(String)
         case failed
     }
 
@@ -66,10 +63,11 @@ struct StatusNotice: Equatable {
         }
         switch phase {
         case .idle, .checking, .upToDate: return nil
-        case .available(let version): return make(.available(version))
-        case .downloading(let version, _): return make(.working(.downloading, version))
-        case .preparing(let version): return make(.working(.preparing, version))
-        case .ready(let version): return make(.ready(version))
+        case .available(let offer): return make(.available(offer), detail: UpdateOffer.restartDetail)
+        case .downloading(let version, let fraction):
+            return make(.working(.downloading, version), detail: UpdatePhase.percentage(fraction))
+        case .preparing(let version, let fraction):
+            return make(.working(.preparing, version), detail: UpdatePhase.percentage(fraction))
         case .installing(let version): return make(.working(.installing, version))
         case .failed(let failure): return make(.failed, detail: failure.sentence)
         }
@@ -84,9 +82,8 @@ struct StatusNotice: Equatable {
         case .externalSocketFailed: "Bellhop can't receive external signals"
         case .appUpdate:
             switch update {
-            case .available(let version): "Bellhop \(version) is available"
+            case .available(let offer): offer.availabilityLabel
             case .working(let step, let version): "\(step.verb) Bellhop \(version)…"
-            case .ready(let version): "Bellhop \(version) is ready · Restart to finish"
             case .failed, nil: "Bellhop couldn't update"
             }
         }
@@ -100,9 +97,8 @@ struct StatusNotice: Equatable {
         case .externalSocketFailed: return ("Try Again", .retryExternalSocket)
         case .appUpdate:
             switch update {
-            case .available: return ("Update", .update)
-            case .ready: return ("Restart", .update)
-            case .failed: return ("Try Again", .update)
+            case .available(let offer): return ("Update & Restart", .update(.install(offer)))
+            case .failed: return ("Try Again", .update(.check))
             case .working, nil: return nil
             }
         }
@@ -116,9 +112,8 @@ struct StatusNotice: Equatable {
         case .externalSocketFailed: "Try again to receive external signals"
         case .appUpdate:
             switch update {
-            case .available(let version): "Update Bellhop to \(version)"
-            case .ready: "Restart Bellhop to finish updating"
-            case .failed, .working, nil: "Try updating Bellhop again"
+            case .available(let offer): offer.accessibilityLabel
+            case .failed, .working, nil: "Check for Bellhop updates again"
             }
         }
     }
@@ -149,8 +144,7 @@ enum NoticeAction: Hashable {
     case restart
     case retrySocket
     case retryExternalSocket
-    /// The updater's one action: Update, Restart or Try Again, whichever its phase offers.
-    case update
+    case update(UpdateIntent)
 }
 
 /// The notices showing now: one per kind, in the order they arrived.
@@ -159,6 +153,13 @@ struct StatusNotices: Equatable {
 
     var isEmpty: Bool { items.isEmpty }
     var count: Int { items.count }
+    var pendingUpdate: UpdateOffer? {
+        guard case .available(let offer) = items.first(where: { $0.kind == .appUpdate })?.update else { return nil }
+        return offer
+    }
+    var showsNoticeMark: Bool {
+        pendingUpdate == nil ? !isEmpty : items.contains { $0.kind != .appUpdate }
+    }
 
     func contains(_ kind: StatusNotice.Kind) -> Bool { items.contains { $0.kind == kind } }
 

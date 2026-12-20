@@ -37,16 +37,60 @@ struct UpdateConfig: Equatable {
 
 // MARK: - Phases and failures
 
+struct UpdateOffer: Hashable {
+    let version: String
+    private let id = UUID()
+
+    var availabilityLabel: String { "Bellhop \(version) is available" }
+    var accessibilityLabel: String { "Update Bellhop to \(version) and restart" }
+
+    static let symbol = "arrow.down.circle"
+    static let restartDetail = "Your sessions keep running while Bellhop restarts."
+}
+
+enum UpdateIntent: Hashable {
+    case check
+    case install(UpdateOffer)
+}
+
+enum UpdateStage: Equatable {
+    case notDownloaded, downloaded, installing
+}
+
 enum UpdatePhase: Equatable {
     case idle
     case checking
     case upToDate
-    case available(String)
+    case available(UpdateOffer)
     case downloading(String, fraction: Double?)
-    case preparing(String)
-    case ready(String)
+    case preparing(String, fraction: Double? = nil)
     case installing(String)
     case failed(UpdateFailure)
+
+    var intent: UpdateIntent? {
+        switch self {
+        case .idle, .upToDate, .failed: .check
+        case .available(let offer): .install(offer)
+        case .checking, .downloading, .preparing, .installing: nil
+        }
+    }
+
+    var pendingOffer: UpdateOffer? {
+        if case .available(let offer) = self { return offer }
+        return nil
+    }
+
+    static func percentage(_ fraction: Double?) -> String? {
+        fraction.map { "\(Int(($0 * 100).rounded()))%" }
+    }
+}
+
+enum RecoveryPhase: Equatable {
+    case unavailable
+    case available(RestoreTarget)
+    case saving
+    case restoring(RestoreTarget)
+    case failed
 }
 
 /// Why an update the user asked for did not happen, as one of four fixed sentences. The error's own
@@ -111,6 +155,7 @@ enum UpdateChoice: Equatable {
 @MainActor
 protocol UpdateEngine: AnyObject {
     func start() throws
+    var canCheck: Bool { get }
     func check()
     var automaticallyChecks: Bool { get set }
 }
@@ -119,59 +164,183 @@ protocol UpdateEngine: AnyObject {
 @MainActor
 protocol UpdateEvents: AnyObject {
     func checkStarted()
-    func found(version: String, alreadyDownloaded: Bool, reply: @escaping (UpdateChoice) -> Void)
+    func found(version: String, build: String, stage: UpdateStage, reply: @escaping (UpdateChoice) -> Void)
     func notFound(acknowledge: () -> Void)
     func failed(_ failure: UpdateFailure, acknowledge: () -> Void)
     func downloadStarted()
     func expectedLength(_ bytes: UInt64)
     func received(_ bytes: UInt64)
     func extracting()
+    func extracted(_ fraction: Double)
     func readyToInstall(reply: @escaping (UpdateChoice) -> Void)
     func installing()
+    func installed(acknowledge: () -> Void)
     func sessionEnded()
     func focusRequested()
 }
 
 // MARK: - The model
 
-/// The phase the island draws, and the one action the user has (`primary`). Nothing moves without a
-/// click: Sparkle's reply is held until `primary` answers it.
+/// Keeps Sparkle's replies tied to the offer the user saw and accepted.
 @MainActor @Observable
 final class UpdateModel: UpdateEvents {
+    private struct HeldOffer {
+        let build: String
+        let stage: UpdateStage
+        let reply: (UpdateChoice) -> Void
+    }
+
     private(set) var phase: UpdatePhase = .idle
     private(set) var automaticChecks: Bool
 
     @ObservationIgnored private let engine: UpdateEngine
-    @ObservationIgnored private var held: ((UpdateChoice) -> Void)?
-    @ObservationIgnored private var asked = false
-    @ObservationIgnored private var version = ""
+    @ObservationIgnored private let recovery: UpdateRecovery?
+    @ObservationIgnored private let restart: @MainActor @Sendable () -> Bool
+    @ObservationIgnored private let quitApp: @MainActor @Sendable () -> Void
+    private var recoveryStatus: RecoveryPhase = .unavailable
+    @ObservationIgnored private var recoveryLookup: UUID?
+    @ObservationIgnored private var restoreRequest: UUID?
+    @ObservationIgnored private var restoreSpawned: Bool?
+    @ObservationIgnored private var held: HeldOffer?
+    @ObservationIgnored private var pendingBackup: UpdateOffer?
+    @ObservationIgnored private var awaitingInstallation: UpdateOffer?
+    @ObservationIgnored private var requestedCheck = false
+    @ObservationIgnored private var receivingDownload = false
     @ObservationIgnored private var expected: UInt64?
     @ObservationIgnored private var receivedBytes: UInt64 = 0
 
-    init(engine: UpdateEngine) {
+    init(engine: UpdateEngine, recovery: UpdateRecovery? = nil,
+         restart: @escaping @MainActor @Sendable () -> Bool = { false },
+         terminate: @escaping @MainActor @Sendable () -> Void = {}) {
         self.engine = engine
+        self.recovery = recovery
+        self.restart = restart
+        quitApp = terminate
         automaticChecks = engine.automaticallyChecks
     }
 
-    // MARK: Actions
+    var recoveryPhase: RecoveryPhase {
+        if recoveryBusy { return recoveryStatus }
+        return permitsRestore ? recoveryStatus : .unavailable
+    }
 
-    /// Check, Update or Restart, whichever the phase offers; anything else does nothing.
-    func primary() {
-        switch phase {
-        case .idle, .upToDate, .failed:
-            asked = true
-            engine.check()
-        case .available(let offered):
-            asked = true
-            answer(.install)
-            begin(downloading: offered)
-        case .ready(let offered):
-            asked = true
-            answer(.install)
-            phase = .installing(offered)
-        case .checking, .downloading, .preparing, .installing:
-            break
+    private var recoveryBusy: Bool {
+        switch recoveryStatus {
+        case .saving, .restoring: true
+        case .unavailable, .available, .failed: false
         }
+    }
+
+    private var permitsRestore: Bool {
+        switch phase {
+        case .idle, .upToDate, .failed: true
+        case .available: held.map { $0.stage != .installing } ?? false
+        case .checking, .downloading, .preparing, .installing: false
+        }
+    }
+
+    func refreshRecovery() {
+        guard let recovery, !recoveryBusy else { return }
+        let lookup = UUID()
+        recoveryLookup = lookup
+        Task { [weak self] in
+            guard self?.recoveryLookup == lookup else { return }
+            let target = await recovery.previous()
+            guard let self, self.recoveryLookup == lookup else { return }
+            self.recoveryLookup = nil
+            self.recoveryStatus = target.map(RecoveryPhase.available) ?? .unavailable
+        }
+    }
+
+    func restore(_ target: RestoreTarget) {
+        guard let recovery, recoveryPhase == .available(target) else { return }
+        let request = UUID()
+        restoreRequest = request
+        restoreSpawned = nil
+        recoveryLookup = nil
+        recoveryStatus = .restoring(target)
+        Task { [weak self] in
+            guard self?.restoreRequest == request, self?.permitsRestore == true else {
+                self?.finishRestore(request, restored: false)
+                return
+            }
+            let restored = await recovery.restore(target) { [weak self] in
+                guard let self, self.restoreRequest == request, self.recoveryStatus == .restoring(target),
+                      self.permitsRestore, self.restoreSpawned == nil else { return false }
+                self.restoreSpawned = false
+                let spawned = self.restart()
+                self.restoreSpawned = spawned
+                return spawned
+            }
+            self?.finishRestore(request, restored: restored)
+        }
+    }
+
+    private func finishRestore(_ request: UUID, restored: Bool) {
+        guard restoreRequest == request else { return }
+        restoreRequest = nil
+        if restored, restoreSpawned == true {
+            quitApp()
+        } else {
+            recoveryStatus = .failed
+        }
+    }
+
+    func perform(_ intent: UpdateIntent) {
+        guard !recoveryBusy, phase.intent == intent else { return }
+        switch intent {
+        case .check:
+            guard engine.canCheck else { return }
+            clearSession()
+            requestedCheck = true
+            phase = .checking
+            if recoveryStatus == .failed {
+                recoveryStatus = .unavailable
+                if recoveryLookup == nil { refreshRecovery() }
+            }
+            engine.check()
+        case .install(let offer):
+            guard let held else { return }
+            clearSession()
+            switch held.stage {
+            case .notDownloaded:
+                phase = .downloading(offer.version, fraction: nil)
+            case .downloaded:
+                phase = .preparing(offer.version)
+            case .installing:
+                phase = .installing(offer.version)
+            }
+            if let recovery {
+                saveAndForward(offer, held: held, recovery: recovery)
+            } else {
+                forward(offer, held: held)
+            }
+        }
+    }
+
+    private func saveAndForward(_ offer: UpdateOffer, held: HeldOffer, recovery: UpdateRecovery) {
+        let restoreFailed = recoveryStatus == .failed
+        let previousStatus: RecoveryPhase = restoreFailed ? .unavailable : recoveryStatus
+        let needsLookup = restoreFailed || recoveryLookup != nil
+        recoveryLookup = nil
+        pendingBackup = offer
+        recoveryStatus = .saving
+        Task { [weak self] in
+            if self?.pendingBackup == offer { _ = await recovery.save(held.build) }
+            guard let self else { return }
+            let shouldForward = self.pendingBackup == offer
+            self.pendingBackup = nil
+            // A pending copy for the offered build leaves the previous slot usable.
+            self.recoveryStatus = previousStatus
+            if needsLookup { self.refreshRecovery() }
+            if shouldForward { self.forward(offer, held: held) }
+        }
+    }
+
+    private func forward(_ offer: UpdateOffer, held: HeldOffer) {
+        if held.stage != .installing { awaitingInstallation = offer }
+        // Sparkle can call back through the driver while handling a reply.
+        held.reply(.install)
     }
 
     func setAutomaticChecks(_ on: Bool) {
@@ -179,54 +348,83 @@ final class UpdateModel: UpdateEvents {
         automaticChecks = on
     }
 
-    // MARK: Events
+    func checkStarted() {
+        guard phase == .checking || phase.intent == .check else { return }
+        requestedCheck = true
+        phase = .checking
+    }
 
-    func checkStarted() { phase = .checking }
-
-    func found(version: String, alreadyDownloaded: Bool, reply: @escaping (UpdateChoice) -> Void) {
-        self.version = version
-        held = reply
-        phase = alreadyDownloaded ? .ready(version) : .available(version)
+    func found(version: String, build: String = "", stage: UpdateStage, reply: @escaping (UpdateChoice) -> Void) {
+        let requested = requestedCheck
+        clearSession()
+        requestedCheck = requested
+        held = HeldOffer(build: build, stage: stage, reply: reply)
+        phase = .available(UpdateOffer(version: version))
     }
 
     func notFound(acknowledge: () -> Void) {
-        acknowledge()
+        clearSession()
         phase = .upToDate
+        acknowledge()
     }
 
     func failed(_ failure: UpdateFailure, acknowledge: () -> Void) {
+        let report: Bool
+        switch phase {
+        case .downloading, .preparing, .installing: report = true
+        default: report = requestedCheck
+        }
+        clearSession()
+        phase = report ? .failed(failure) : .idle
         acknowledge()
-        held = nil
-        // A check nobody asked for fails quietly: the driver logs it, the island says nothing.
-        phase = asked ? .failed(failure) : .idle
     }
 
-    func downloadStarted() { begin(downloading: version) }
+    func downloadStarted() {
+        guard awaitingInstallation != nil, case .downloading = phase else { return }
+        receivingDownload = true
+    }
 
     func expectedLength(_ bytes: UInt64) {
-        guard case .downloading = phase else { return }
+        guard receivingDownload, case .downloading(let version, _) = phase else { return }
         expected = bytes > 0 ? bytes : nil
-        publishDownload()
+        publishDownload(version)
     }
 
     func received(_ bytes: UInt64) {
-        guard case .downloading = phase else { return }
-        receivedBytes += bytes
-        publishDownload()
+        guard receivingDownload, case .downloading(let version, _) = phase else { return }
+        let (total, overflow) = receivedBytes.addingReportingOverflow(bytes)
+        receivedBytes = overflow ? .max : total
+        publishDownload(version)
     }
 
-    func extracting() { phase = .preparing(version) }
+    func extracting() {
+        guard let offer = awaitingInstallation, case .downloading = phase else { return }
+        receivingDownload = false
+        phase = .preparing(offer.version)
+    }
+
+    func extracted(_ fraction: Double) {
+        guard let offer = awaitingInstallation, case .preparing = phase, fraction.isFinite else { return }
+        phase = .preparing(offer.version, fraction: min(1, max(0, fraction)))
+    }
 
     func readyToInstall(reply: @escaping (UpdateChoice) -> Void) {
-        held = reply
-        phase = .ready(version)
+        guard beginInstallation() else { return }
+        reply(.install)
     }
 
-    func installing() { phase = .installing(version) }
+    func installing() {
+        // Sparkle can proceed directly if the app has already quit during preparation.
+        _ = beginInstallation()
+    }
+
+    func installed(acknowledge: () -> Void) {
+        if case .installing = phase { sessionEnded() }
+        acknowledge()
+    }
 
     func sessionEnded() {
-        held = nil
-        asked = false
+        clearSession()
         switch phase {
         case .upToDate, .failed: break
         default: phase = .idle
@@ -235,23 +433,29 @@ final class UpdateModel: UpdateEvents {
 
     func focusRequested() {}
 
-    // MARK: Private
-
-    /// A held reply is answered at most once, and never after the session ended.
-    private func answer(_ choice: UpdateChoice) {
-        guard let reply = held else { return }
+    private func clearSession() {
         held = nil
-        reply(choice)
-    }
-
-    private func begin(downloading offered: String) {
-        version = offered
+        pendingBackup = nil
+        awaitingInstallation = nil
+        requestedCheck = false
+        receivingDownload = false
         expected = nil
         receivedBytes = 0
-        phase = .downloading(offered, fraction: nil)
     }
 
-    private func publishDownload() {
+    private func beginInstallation() -> Bool {
+        guard let offer = awaitingInstallation else { return false }
+        // Sparkle serializes its sessions and may omit extraction callbacks on the way to ready.
+        switch phase {
+        case .downloading, .preparing:
+            clearSession()
+            phase = .installing(offer.version)
+            return true
+        default: return false
+        }
+    }
+
+    private func publishDownload(_ version: String) {
         let fraction = expected.map { min(1, Double(receivedBytes) / Double($0)) }
         phase = .downloading(version, fraction: fraction)
     }
