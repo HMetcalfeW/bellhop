@@ -35,6 +35,8 @@ Where things live:
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests, hook, release, cask, relaunch and helper scripts
+scripts/test.sh mac                   # every stage except the three Linux-portable ones (the hosted macOS job)
+scripts/test.sh portable              # only the check-banned, ci-workflows and ci-changes stages, no Swift (the hosted Static checks)
 scripts/test.sh unit                  # Swift tests only, in two processes (see below)
 scripts/test.sh unit --filter <Name>  # a focused Swift run, in one process
 scripts/gate.sh [--runs 2]            # local release build, full tests under temp homes and snapshot render
@@ -47,7 +49,9 @@ while running nothing. Use `scripts/test.sh`, which passes the flags that make S
 and check that its output reports a non-zero test count. A green run with no count is not a pass.
 
 GitHub Actions runs **Swift and hook tests** and **Static checks** on every pull request to `main`.
-The macOS job runs `scripts/test.sh` and requires a zero-warning release build. After the hosted
+The macOS job runs `scripts/test.sh mac`, which is every stage except the three that test Linux-portable
+scripts (`scripts/test.sh portable`: check-banned, ci-workflows and ci-changes, run by **Static checks** on
+Linux), and requires a zero-warning release build. A bare `scripts/test.sh` runs both groups. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
 

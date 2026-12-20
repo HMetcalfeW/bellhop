@@ -202,7 +202,10 @@ FOREIGN_ID=7654321
 BASES=auto
 # Every run goes through each interpreter and locale below, and must behave identically. macOS's
 # /bin/bash is 3.2, where a bracket range like [0-9a-f] is collated by the locale and can accept
-# uppercase letters under en_US.UTF-8; the hosted macOS runner has exactly that combination.
+# uppercase letters under en_US.UTF-8. Only a Mac has both versions, so the 3.2 leg runs in a local
+# `scripts/test.sh` or `scripts/gate.sh` and is skipped (counted) on the Linux lint job, which has
+# bash 5 alone. Losing it in CI is acceptable: rerun-runner-loss.yml runs on ubuntu-latest, so no
+# production path executes under bash 3.2.
 # Interpreters and locales for the matrix: /bin/bash, the bash on PATH, and Homebrew's bash if it is
 # installed. Shells are de-duplicated by $BASH_VERSION, not by path, so
 # the matrix is only as wide as the distinct bash versions that exist (macOS: 3.2 plus a newer one).
@@ -689,8 +692,10 @@ check "'Release build has no warnings' keeps its limit and command" bash -c "
 
 # Run the real command line with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
 test_cmd="$(sed -n 's/^        run: \(scripts\/test\.sh .*\)$/\1/p' <<<"$run_block")"
-check "'Run tests' invokes scripts/test.sh with no arguments and tees the log" \
-  bash -c "[ \"\$1\" = 'scripts/test.sh 2>&1 | tee \"\$RUNNER_TEMP/test.log\"' ]" _ "$test_cmd"
+# The macOS job runs the `mac` group, which leaves out the three Linux-portable stages that "Static checks"
+# runs (the lint section below). A bare `scripts/test.sh` would run all of them twice.
+check "'Run tests' invokes scripts/test.sh mac and tees the log" \
+  bash -c "[ \"\$1\" = 'scripts/test.sh mac 2>&1 | tee \"\$RUNNER_TEMP/test.log\"' ]" _ "$test_cmd"
 for exit_code in 0 3; do
   work="$TMP/macos-$exit_code"
   mkdir -p "$work/scripts" "$work/rt"
@@ -1043,7 +1048,22 @@ mac_sha="$(grep -o 'actions/checkout@[0-9a-f]\{40\}' "$MACOS" | head -1)"
 check "lint pins checkout to the same SHA as the macOS workflow" bash -c "[ -n '$mac_sha' ] && grep -q '$mac_sha' '$LINT'"
 check "lint checkout does not persist credentials" grep -qx '          persist-credentials: false' "$LINT"
 check "lint downloads are verified with sha256sum -c" bash -c "[ \"\$(grep -c 'sha256sum -c' '$LINT')\" -eq 2 ]"
-check "lint runs actionlint, check-banned and the new tests" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT' && grep -q 'scripts/test-check-banned.sh' '$LINT' && grep -q 'scripts/test-ci-workflows.sh' '$LINT'"
+check "lint runs actionlint and check-banned" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT'"
+# The tests of the checks are the `portable` group of scripts/test.sh (check-banned, ci-workflows, ci-changes),
+# run once here and left out of the macOS job. Calling a stage script directly as well would run it twice.
+check "lint 'Tests of the checks' runs exactly scripts/test.sh portable" \
+  bash -c "[ \"\$(sed -n 's/^        run: //p' <<<\"\$1\")\" = 'scripts/test.sh portable' ]" _ "$(step_block "$LINT" "Tests of the checks")"
+check_not "lint does not also call a portable stage script directly" \
+  grep -Eq 'scripts/test-(check-banned|ci-workflows|ci-changes)\.sh' "$LINT"
+# Every non-comment line that names scripts/test.sh counts, whether a one-line `run:` or a line inside
+# a `run: |` block, so a second invocation cannot hide in a multi-line step.
+lint_test_calls="$(grep -vE '^[[:space:]]*#' "$LINT" | grep -E 'scripts/test\.sh' || true)"
+check "lint has exactly one run of scripts/test.sh, and it is 'portable'" \
+  bash -c "[ \"\$(grep -c . <<<\"\$1\")\" -eq 1 ] && grep -Eq '^ *run: scripts/test\\.sh portable *\$' <<<\"\$1\"" _ "$lint_test_calls"
+# The macOS job runs the `mac` group only; a direct call of a portable stage script would run it a
+# second time. Only a command position counts, so a path handed to `git diff` does not.
+check_not "macOS workflow does not call a portable stage script directly" \
+  bash -c "grep -vE '^[[:space:]]*#' '$MACOS' | grep -Eq '(^[[:space:]]*(- )?(run: )?|[[:space:]](ba)?sh[[:space:]]+|\./|[;&|][[:space:]]*)scripts/test-(check-banned|ci-workflows|ci-changes)\\.sh'"
 for lint_step in "Install shellcheck and actionlint" shellcheck; do
   check_not "lint step '$lint_step' cannot skip or ignore failures" \
     grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$LINT" "$lint_step")"
