@@ -1070,6 +1070,48 @@ extension UsageHookProcessTests {
         #expect(SystemRows.usageSummary(rig.model.systemState).needsAttention == (state == "locked-on"))
     }
 
+    @Test func externalClaudeUninstallClearsTheCostWarningAfterFailedRevocation() async throws {
+        guard geteuid() != 0 else { return }
+        let support = soundTempDir("usage-cost-external-uninstall")
+        let directory = support.appendingPathComponent("usage")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: support)
+        }
+        let rig = Rig(state: "installed", support: support)
+        try #require(await eventually { rig.model.system.claudeUsage == .installed })
+
+        try Data().write(to: directory)
+        rig.controller.perform(.settings(.toggleClaudeCost))
+        let optInWarning = try #require(rig.model.system.claudeCostError)
+        #expect(!rig.model.system.showClaudeCost)
+        _ = await read(rig.usage)
+        #expect(rig.model.system.claudeCostError == optInWarning)
+        try FileManager.default.removeItem(at: directory)
+
+        rig.controller.perform(.settings(.toggleClaudeCost))
+        try #require(rig.model.system.showClaudeCost)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        rig.controller.perform(.settings(.toggleClaudeCost))
+        let revokeWarning = try #require(rig.model.system.claudeCostError)
+        #expect(rig.model.system.showClaudeCost)
+        _ = await read(rig.usage)
+        #expect(rig.model.system.claudeCostError == revokeWarning)
+
+        // The external hook revokes the marker before removing the status line.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try #require(ClaudeCostConsent.setEnabled(false, in: directory))
+        let exitCode: Int32 = await answer { done in
+            Run.detached(rig.fake.hook.path, ["statusline-uninstall"]) { code, _ in done(code) }
+        }
+        try #require(exitCode == 0)
+        rig.controller.warmUsage()
+        #expect(await read(rig.usage) == .absent)
+        #expect(!rig.model.system.showClaudeCost)
+        #expect(rig.model.system.claudeCostError == nil)
+        #expect(!SystemRows.usageSummary(rig.model.systemState).needsAttention)
+    }
+
     @Test func theCodexSwitchStoresThePreferenceAndTheStripFollowsAtOnce() async {
         let rig = Rig(state: "absent")
         #expect(await eventually { rig.model.system.claudeUsage == .absent }, "the read opening settings has ended")

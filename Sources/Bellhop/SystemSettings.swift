@@ -44,7 +44,11 @@ struct SystemSettingsState: Equatable {
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
-    var showClaudeCost = false
+    var showClaudeCost = false {
+        didSet {
+            if oldValue && !showClaudeCost { claudeCostError = nil }
+        }
+    }
     var claudeCostError: String?
     /// An install or a removal is running; the switch waits for it.
     var claudeUsageBusy = false
