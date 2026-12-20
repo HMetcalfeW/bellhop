@@ -46,8 +46,9 @@ import Testing
         #expect(defaults.writes == 1)
     }
 
-    @Test func requestUsesPointBoundsAndDisplayScaleAndFallsBackForBlackModes() throws {
-        let silk = AppearancePreferences.preview
+    @Test(arguments: [AppearancePreferences.Palette.glacier, .dune])
+    func requestUsesPointBoundsAndDisplayScaleAndFallsBackForBlackModes(palette: AppearancePreferences.Palette) throws {
+        let silk = AppearancePreferences(palette: palette)
         func request(_ appearance: AppearancePreferences, scale: CGFloat = 2, contrast: Bool = false) -> IslandGradient.Request? {
             IslandSurface.request(size: bounds, mode: .expanded, housing: housing, preferences: appearance,
                                   scale: scale, increasedContrast: contrast)
@@ -228,7 +229,7 @@ import Testing
         #expect(phase.islandTintHex(fullStateColors: false) == expected)
     }
 
-    @Test(arguments: [AppearancePreferences.Palette.glacier, .ember, .custom])
+    @Test(arguments: [AppearancePreferences.Palette.glacier, .ember, .dune, .custom])
     func gradientTextMeetsContrastTargetOverHover(palette: AppearancePreferences.Palette) throws {
         let white = try #require(AppearancePreferences.GradientStops(base: "FFFFFF", light: "FFFFFF", shadow: "FFFFFF"))
         let light = try #require(AppearancePreferences.Light(rawValue: 100))

@@ -92,6 +92,7 @@ enum Theme {
         case .ember: Stops(base: "E23468", light: "FFB455", shadow: "8B3FFF")
         case .jade: Stops(base: "10977A", light: "B9FC75", shadow: "1381E3")
         case .pearl: Stops(base: "8595BC", light: "FFE6CF", shadow: "C79AB9")
+        case .dune: Stops(base: "D0A878", light: "FFE3BC", shadow: "725A50")
         case .custom: custom
         }
     }

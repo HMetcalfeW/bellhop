@@ -55,6 +55,7 @@ import Testing
         (.ember, "E23468", "FFB455", "8B3FFF"),
         (.jade, "10977A", "B9FC75", "1381E3"),
         (.pearl, "8595BC", "FFE6CF", "C79AB9"),
+        (.dune, "D0A878", "FFE3BC", "725A50"),
         (.custom, "566AFF", "F7A1BC", "A42ADE"),
     ])
     func palettesUseTheSpecifiedSRGBStops(
@@ -121,12 +122,26 @@ import Testing
         #expect(store.load().gradientStops == nil)
     }
 
+    @Test func savedCustomPaletteKeepsItsIdentityEvenWithDuneStops() throws {
+        let defaults = Defaults()
+        defaults.values[Store.key] = Data("""
+            {"palette":"custom","finish":"silk","light":80,"detail":"standard",
+             "customStops":{"base":"D0A878","light":"FFE3BC","shadow":"725A50"}}
+            """.utf8)
+
+        let preferences = Store(defaults: defaults).load()
+        let duneStops = try #require(AppearancePreferences(palette: .dune).gradientStops)
+        #expect(preferences.palette == .custom)
+        #expect(preferences.gradientStops == duneStops)
+        #expect(defaults.writes == 0)
+    }
+
     @Test func resetClearsOnlyAppearanceAndReturnsToClassic() throws {
         let defaults = Defaults()
         defaults.values["unrelated"] = true
         let store = Store(defaults: defaults)
-        try store.save(AppearancePreferences(palette: .pearl, finish: .mist, detail: .detailed))
-        #expect(store.load().palette == .pearl)
+        try store.save(AppearancePreferences(palette: .dune, finish: .mist, detail: .detailed))
+        #expect(store.load().palette == .dune)
         #expect(store.load().finish == .mist)
 
         store.reset()

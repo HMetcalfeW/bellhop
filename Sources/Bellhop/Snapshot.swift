@@ -360,14 +360,14 @@ enum Snapshot {
         }
 
         let comparison = demoStore()
-        for palette in [AppearancePreferences.Palette.glacier, .ember] {
+        for palette in [AppearancePreferences.Palette.glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture("\(palette.rawValue)-sessions", comparison: comparison)
         }
 
         ui.approval = demo.display(sessions: store.ordered, at: now)
         ui.taskUsage = demoUsage(.staleAgy, now: now, nearLimit: true)
-        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember] {
+        for palette in [AppearancePreferences.Palette.classic, .focus, .glacier, .ember, .dune] {
             ui.appearance.preferences = AppearancePreferences(palette: palette)
             capture(palette.rawValue)
         }
@@ -414,6 +414,9 @@ enum Snapshot {
         writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-glacier.png"))
         writeSettingsShot(appearance, hover: nil, contrast: true,
                           to: out.appendingPathComponent("18-appearance-page-contrast.png"))
+        appearance.appearance.preferences = AppearancePreferences(palette: .dune,
+            customStops: .init(base: "001122", light: "CCDDEE", shadow: "554433")!)
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-dune.png"))
     }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
