@@ -9,14 +9,14 @@ SCRIPT="$PWD/scripts/test.sh"
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
       FAKE_BUILD_FAILS FAKE_BUILD_SILENT FAKE_BUILD_KILL FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
-      FAKE_MKFIFO_SIGNAL \
+      FAKE_MKFIFO_SIGNAL FAKE_NODE_FAILS \
       BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
 dir="$(cd "$dir" && pwd)"
 fakes="$dir/fakes"
-mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
+mkdir -p "$fakes/stages" "$fakes/nodebin" "$dir/tmp" "$dir/caller-home"
 
 # Fake swift: logs its args and homes. `test` prints FAKE_SWIFT_OUTPUT (printf %b, so it can hold
 # glyph bytes), with no trailing newline when FAKE_SWIFT_NO_NEWLINE is set, and exits FAKE_SWIFT_EXIT, after sending test.sh the signal named in
@@ -97,7 +97,7 @@ shell_stages=()
 while IFS= read -r name; do shell_stages+=("$name"); done \
   < <(sed -n 's/^.*bash "\$stages\/\(test-[a-z-]*\.sh\)".*$/\1/p' "$SCRIPT")
 n_shell=${#shell_stages[@]}
-n_stages=$((n_shell + 1))
+n_stages=$((n_shell + 2))
 [ "$n_shell" -ge 9 ] || { echo "FAIL could not read the stage list from test.sh (found $n_shell)"; exit 1; }
 for name in "${shell_stages[@]}"; do
   cat > "$fakes/stages/$name" <<'STUB'
@@ -130,7 +130,14 @@ with open(os.environ["FAKE_DIR"] + "/stagetmp.log", "a") as f:
     f.write(os.environ.get("TMPDIR", "UNSET") + "\n")
 sys.exit(1 if os.environ.get("FAKE_FAIL_STAGE") == name else 0)
 STUB
-chmod +x "$fakes/mount" "$fakes/detach" "$fakes/rm" "$fakes/swift" "$fakes"/stages/*
+cat > "$fakes/nodebin/node" <<'STUB'
+#!/bin/bash
+[ "$#" -eq 2 ] && [ "$1" = --test ] && [ "$2" = docs/remote/ ] || exit 9
+echo "node|$HOME|$BELLHOP_HOME|$CODEX_HOME|$CFFIXED_USER_HOME" >> "$FAKE_DIR/stages.log"
+echo "${TMPDIR-UNSET}" >> "$FAKE_DIR/stagetmp.log"
+[ -z "${FAKE_NODE_FAILS:-}" ]
+STUB
+chmod +x "$fakes/mount" "$fakes/detach" "$fakes/rm" "$fakes/swift" "$fakes/nodebin/node" "$fakes"/stages/*
 
 fail=0
 out=""
@@ -144,7 +151,7 @@ run() {
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
-    FAKE_DIR="$dir" FAKE_SWIFT_OUTPUT="${FAKE_SWIFT_OUTPUT-$GOOD}" \
+    PATH="$fakes/nodebin:$PATH" FAKE_DIR="$dir" FAKE_SWIFT_OUTPUT="${FAKE_SWIFT_OUTPUT-$GOOD}" \
     HOME="${RUN_HOME:-$dir/caller-home}" CFFIXED_USER_HOME="${RUN_HOME:-$dir/caller-home}" \
     BELLHOP_HOME="${RUN_HOME:-$dir/caller-home}/bellhop" CODEX_HOME="${RUN_HOME:-$dir/caller-home}/codex" \
     TMPDIR="$dir/tmp" BELLHOP_TEST_SWIFT="$fakes/swift" BELLHOP_TEST_STAGE_DIR="$fakes/stages" \
@@ -190,6 +197,8 @@ check "all green exits 0" test "$code" -eq 0
 check "all green says so" has "all stages passed"
 check "the count is shown" has "swift test ran 2870 tests (floor 2000)"
 check "every scripted stage ran once" test "$(stage_count)" -eq "$n_stages"
+check "the full suite runs the phone browser tests" ran node
+check "the summary includes the phone browser tests" grep -Eqx 'PASS +[0-9]+s  phone browser' <<<"$out"
 check "every script stage ran under the guard (its own TMPDIR)" test "$(grep -Ec '^/tmp/bellhop-run\.[A-Za-z0-9]+/$' "$dir/stagetmp.log")" -eq "$n_stages"
 check "a stage prints one line with name, result and seconds" grep -Eqx '== release: PASS \([0-9]+s\)' <<<"$out"
 check "the summary table has its own row for the release stage" grep -Eqx 'PASS +[0-9]+s  release' <<<"$out"
@@ -269,6 +278,10 @@ check "hook runs the two hook stages only" test "$(stage_count)" -eq 2
 check "hook does not run swift test" test "$(grep -c '^test|' "$dir/swift.log" || true)" -eq 0
 
 # (e) A failing stage no longer hides the later ones.
+FAKE_NODE_FAILS=1 run
+check "a failing phone browser stage exits non-zero" test "$code" -ne 0
+check "the summary names a failing phone browser stage" has "FAILED: phone browser"
+check "the release stage still ran after the phone browser failure" ran test-release.sh
 FAKE_FAIL_STAGE=test-hook.sh run
 check "a failing stage exits non-zero" test "$code" -ne 0
 check "the failing stage is reported FAIL" has "== hook: FAIL ("
@@ -484,7 +497,7 @@ cat > "$fakes/mkfifobin/mkfifo" <<'STUB'
 exit 1
 STUB
 chmod +x "$fakes/mkfifobin/mkfifo"
-RUN_ENV=("PATH=$fakes/mkfifobin:$PATH")
+RUN_ENV=("PATH=$fakes/mkfifobin:$fakes/nodebin:$PATH")
 for spec in TERM:143 HUP:129; do
   sig="${spec%%:*}"
   want="${spec#*:}"

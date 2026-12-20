@@ -227,6 +227,7 @@ final class IslandController: NSObject {
     /// because a switch moved meanwhile.
     private var approvalSyncing: Set<HookAgent> = []
     private var approvalResync: Set<HookAgent> = []
+    private var companionOptIns: [HookAgent: UUID] = [:]
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
@@ -426,13 +427,14 @@ final class IslandController: NSObject {
     /// The one copy of the hook state. Agent connections and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
-    /// Whether the user has seen a session, or had hooks when Bellhop first launched. Decided by `startSetup()`.
+    /// Whether the user finished setup, or had hooks when Bellhop first launched. Decided by `startSetup()`.
     private(set) var setupDone = false
     /// The Open at Login switch as the guide shows it. `setLogin` is its one writer, so the guide, the
     /// General page and the login item itself agree.
     private(set) var login = SetupLogin()
     /// False until `startSetup()`: a controller that never showed does no first-run work.
     private var setupStarted = false
+    private var setupReceipt: SetupReceipt?
     private var foundAgents: Set<HookAgent> = []
 
     init(store: SessionStore, history: HistoryStore, externalStore: ExternalNoticeStore = ExternalNoticeStore(),
@@ -575,6 +577,10 @@ final class IslandController: NSObject {
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
+        model.phone.setCompanionApproval = { [weak self] agent, enabled in
+            guard let agent = HookAgent(rawValue: agent.rawValue) else { return }
+            self?.setCompanionApproval(agent, enabled: enabled)
+        }
         wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
@@ -2262,7 +2268,9 @@ final class IslandController: NSObject {
         case .refreshHookStatus: refreshHookStatus()
         case .runHook(let agent, let command): runHook(agent, command)
         case .setLocalApproval(let agent, let on): setLocalApproval(agent, on)
-        case .setLogin(let on): setLogin(on)
+        case .setLogin(let on):
+            setupStore.markLoginOffered()
+            setLogin(on)
         case .setHoverOpen(let on): general.setHoverOpen(on)
         case .setKeepHistory(let on): general.setKeepHistoryOpen(on)
         case .setShowPullRequests(let on):
@@ -2449,8 +2457,8 @@ final class IslandController: NSObject {
     func runHook(_ agent: HookAgent, _ command: HookCommand) {
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
-        if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
+        if command == .removing { turnApprovalOffWithHooks(agent) }
         switch (agent, command) {
         case (.claude, .installing): runClaudeHook("install", command)
         case (.claude, .removing): runClaudeHook("uninstall", command)
@@ -2461,10 +2469,11 @@ final class IslandController: NSObject {
     }
 
     /// Allow and Deny rides on the agent's hooks. When the user removes them the saved switch goes off
-    /// too, so putting the hooks back never turns it on without a new confirmation. Only this agent's
-    /// local switch: phone approval is a different setting.
+    /// too, so putting the hooks back never turns it on without a new confirmation.
     private func turnApprovalOffWithHooks(_ agent: HookAgent) {
-        guard LocalApprovalSetting.agents.contains(agent), localApproval.isOn(agent) else { return }
+        guard LocalApprovalSetting.agents.contains(agent) else { return }
+        if phoneApprovalIsOn(agent) == true { setCompanionApproval(agent, enabled: false) }
+        guard localApproval.isOn(agent) else { return }
         localApproval.set(false, agent)
         changeApproval {
             $0.on.remove(agent)
@@ -2547,9 +2556,83 @@ final class IslandController: NSObject {
         guard let phone = phoneNotifications else { return false }
         return MainActor.assumeIsolated {
             switch phone.state {
-            case .unavailable: nil
-            case .unpaired: false
-            case .paired(let preferences): preferences.canApprove && preferences.approvalEnabled(bucket: agent.rawValue)
+            case .unavailable: return nil
+            case .unpaired: return false
+            case .paired(let preferences):
+                if let selection = companionOptIns[agent], selection == phone.companionGeneration,
+                   !preferences.paused, phone.companionStatus == .ready { return true }
+                return preferences.canApprove && preferences.approvalEnabled(bucket: agent.rawValue)
+            }
+        }
+    }
+
+    func wireCompanionPhone() {
+        MainActor.assumeIsolated {
+            phoneNotifications?.companionAppearance = { [weak self] in self?.ui.appearance.preferences ?? .classic }
+            phoneNotifications?.onCompanionApprovalOwnersChange = { [weak self] agents in
+                guard let self else { return }
+                for agent in agents.compactMap(HookAgent.init(rawValue:)) where self.companionOptIns[agent] == nil {
+                    guard !self.localApproval.isOn(agent), self.sharedHooks.running[agent] == nil,
+                          self.hooksStatus(agent) != nil else { continue }
+                    self.syncApproval(agent, shows: false)
+                }
+            }
+        }
+    }
+
+    func companionSleepChanged(_ sleeping: Bool) {
+        MainActor.assumeIsolated {
+            if sleeping { settingsModel?.phone.clearPairing() }
+            phoneNotifications?.companionSleepChanged(sleeping)
+        }
+    }
+
+    func setCompanionApproval(_ agent: HookAgent, enabled: Bool) {
+        MainActor.assumeIsolated {
+            guard let phone = phoneNotifications, phone.companionPairingID != nil,
+                  LocalApprovalSetting.agents.contains(agent) else { return }
+            if !enabled {
+                companionOptIns[agent] = nil
+                do {
+                    try phone.setApprovalEnabled(false, bucket: agent.rawValue)
+                    settingsModel?.phone.companionApprovalNotice = nil
+                } catch {
+                    companionApprovalFailed("Approval is off for this run. Retry saving the setting.")
+                }
+                return
+            }
+            guard !phone.companionApprovalNeedsSave(bucket: agent.rawValue) else {
+                return companionApprovalFailed("Save the turn-off before enabling iPhone approval again.")
+            }
+            guard phone.approvalLink != nil, phone.companionStatus == .ready,
+                  hooksStatus(agent) == true, sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else {
+                return companionApprovalFailed("Connect the agent’s hooks before enabling iPhone approval.")
+            }
+            companionOptIns[agent] = phone.companionGeneration
+            settingsModel?.phone.companionApprovalNotice = SettingsStatus(text: "Checking the agent’s approval hook…", isError: false)
+            syncApproval(agent, shows: false)
+        }
+    }
+
+    private func companionApprovalFailed(_ text: String) {
+        settingsModel?.phone.companionApprovalNotice = SettingsStatus(text: text, isError: true)
+    }
+
+    private func finishCompanionOptIn(_ agent: HookAgent, generation: UUID, result: ApprovalSyncResult) {
+        MainActor.assumeIsolated {
+            defer { companionOptIns[agent] = nil }
+            guard let phone = phoneNotifications, phone.approvalLink != nil, generation == phone.companionGeneration,
+                  result == .installed else {
+                let message = result == .untrusted
+                    ? "Trust the approval hook in Codex, then try again."
+                    : "iPhone approval stayed off. Check the agent’s hooks and try again."
+                return companionApprovalFailed(message)
+            }
+            do {
+                try phone.setApprovalEnabled(true, bucket: agent.rawValue)
+                settingsModel?.phone.companionApprovalNotice = nil
+            } catch {
+                companionApprovalFailed("Couldn’t save iPhone approval in Keychain. Try again.")
             }
         }
     }
@@ -2583,6 +2666,18 @@ final class IslandController: NSObject {
         approvalSyncing.remove(agent)
         if approvalResync.remove(agent) != nil {
             syncApproval(agent, shows: false)
+            return
+        }
+        if let generation = companionOptIns[agent] {
+            finishCompanionOptIn(agent, generation: generation, result: result)
+            changeApproval {
+                $0.running.remove(agent)
+                $0.syncing.remove(agent)
+            }
+            if result != .untrusted, phoneApprovalIsOn(agent) == false, !localApproval.isOn(agent),
+               hooksStatus(agent) != nil {
+                syncApproval(agent, shows: false)
+            }
             return
         }
         if result == .skipped {
@@ -2687,11 +2782,14 @@ final class IslandController: NSObject {
         }
     }
 
-    /// Rebuilds `ui.setup` from the shared state: the guide while an empty list needs it, else nil.
     private func rebuildSetup() {
         guard setupStarted else { return }
-        // A detached worker can confirm hooks before the first session arrives and gets its peek.
-        if !setupDone, !store.liveSessionHookAgents.isEmpty { finishSetup() }
+        if let receipt = setupReceipt, store.liveSessionHookReceipts[receipt.agent] != receipt {
+            setupReceipt = nil
+        }
+        if !setupDone, setupReceipt == nil {
+            setupReceipt = store.liveSessionHookReceipts.values.min { $0.time < $1.time }
+        }
         let presence = hookPresence()
         guard SetupPolicy.showsGuide(done: setupDone, hookPresent: exactPresence(presence).any) else {
             if ui.setup != nil { ui.setup = nil }
@@ -2706,7 +2804,11 @@ final class IslandController: NSObject {
                 return
             }
         }
-        if ui.setup != guide { ui.setup = guide }
+        guard ui.setup != guide else { return }
+        let showingReceipt = ui.setup?.receipt == nil && guide.receipt != nil
+        let height = frameSize.height
+        ui.setup = guide
+        if showingReceipt, ui.mode == .expanded { frameChanged(from: height) }
     }
 
     /// The free text check, corrected by the exact status once an answer is in. A hook entry that is
@@ -2732,7 +2834,8 @@ final class IslandController: NSObject {
         return SetupInputs(claude: claude, codex: codex, running: sharedHooks.running,
                            claudeFailure: sharedHooks.claudeFailure, found: foundAgents,
                            setupDone: setupDone, codexPath: codexHooksPath(),
-                           received: store.liveHookAgents, login: login)
+                           received: setupDone ? store.liveHookAgents : store.liveSessionHookAgents,
+                           login: login, receipt: setupReceipt)
     }
 
     /// While the guide is live, each open reads the agents again (an install done in a terminal shows up).
@@ -2740,9 +2843,13 @@ final class IslandController: NSObject {
     private func refreshSetupOnOpen(readStatus: Bool = true) {
         guard setupStarted else { return }
         rebuildSetup()
-        guard ui.setup != nil else { return }
+        guard let guide = ui.setup else { return }
+        login.on = general.loginEnabled()
+        guard guide.receipt == nil else {
+            rebuildSetup()
+            return
+        }
         foundAgents = detectAgents()
-        login = SetupLogin(on: general.loginEnabled())
         if readStatus {
             if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
             codexHooks.refresh()
@@ -2751,31 +2858,48 @@ final class IslandController: NSObject {
     }
 
     private func finishSetup() {
-        guard !setupDone else { return }
+        guard !setupDone, setupReceipt != nil else { return }
+        let height = frameSize.height
         setupDone = true
+        setupReceipt = nil
         setupStore.save(true)
+        rebuildSetup()
+        frameChanged(from: height)
     }
 
-    /// The first session ever seen ends the guide, and a collapsed island peeks it once: a session that has
-    /// started but not been prompted is quiet, so without the peek the notch would stay bare.
+    /// A quiet first session peeks even when it has started without a prompt.
     private func sessionAdded(_ session: AgentSession) {
-        guard setupStarted, !setupDone else { return }
-        let peeks = SetupPolicy.peeksFirstSession(done: setupDone, collapsed: ui.mode == .collapsed)
-        finishSetup()
+        guard setupStarted, !setupDone, setupReceipt == nil,
+              let agent = HookAgent(rawValue: session.agent),
+              let receipt = store.liveSessionHookReceipts[agent], receipt.sessionID == session.id else { return }
+        setupReceipt = receipt
         rebuildSetup()
-        if peeks, !isApprovalBlockingExternalNavigation(nil) { presentPeek(session, at: now) }
+        if SetupPolicy.peeksFirstSession(done: setupDone, collapsed: ui.mode == .collapsed),
+           !isApprovalBlockingExternalNavigation(nil) {
+            presentPeek(session, at: now)
+        }
     }
 
     private func performSetup(_ action: SetupAction) {
         switch action {
         case .connect(let agent):
-            guard ui.setup != nil else { return }
+            guard ui.setup?.liveTargets.contains(.setup(.connect(agent))) == true else { return }
             runHook(agent, .installing)
         case .toggleLogin:
             guard ui.setup?.login != nil else { return }
             setLogin(!login.on)
         case .openDetails: openExternal(SetupLinks.details)
         case .openTroubleshooting: openExternal(SetupLinks.troubleshooting)
+        case .rescan:
+            guard ui.setup?.canRescan == true else { return }
+            refreshSetupOnOpen()
+        case .connectPhone:
+            guard ui.setup?.receipt != nil, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen, !ui.finderOpen,
+                  !isApprovalBlockingExternalNavigation(nil) else { return }
+            performSettings(.phone(.connectCompanion))
+        case .done:
+            guard ui.setup?.receipt != nil, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen, !ui.finderOpen else { return }
+            finishSetup()
         }
     }
 
@@ -3032,13 +3156,14 @@ final class IslandController: NSObject {
                 .externalNotice(.open(source: $0.source, id: $0.id))
             }
         }
+        if let guide = ui.setup, guide.showsWithSessions || sessions.isEmpty {
+            rows += guide.liveTargets
+        }
         rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
             group.sessions.flatMap {
                 [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen).targets
             }
         }
-        // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
-        if sessions.isEmpty { rows += ui.setup?.liveTargets ?? [] }
         if !hist.isEmpty { rows.append(.historyToggle) }
         if sessions.isEmpty, ui.setup == nil { rows.append(EmptyLine.hooksTarget) }
         if ui.historyOpen {

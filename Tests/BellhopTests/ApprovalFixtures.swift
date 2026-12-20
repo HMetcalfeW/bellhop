@@ -131,7 +131,13 @@ final class FakeRelayTransport: AlertTransport, @unchecked Sendable {
     /// Yields one raw line to the newest stream.
     func emit(_ line: Data) { _ = lock.withLock { continuations.last }?.yield(line) }
     func emitOpen() { emit(Data(#"{"id":"o1","time":1796471700,"event":"open","topic":"t"}"#.utf8)) }
-    func failStream() { lock.withLock { continuations.last }?.finish(throwing: FixtureFailure.refused) }
+    func failStream(since: String? = nil) {
+        let continuation: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock {
+            if let since, let index = calls.lastIndex(where: { $0.since == since }) { return continuations[index] }
+            return since == nil ? continuations.last : nil
+        }
+        continuation?.finish(throwing: FixtureFailure.refused)
+    }
     func endStream() { lock.withLock { continuations.last }?.finish() }
 
     func publishes(on topic: String) -> [Published] { published.filter { $0.topic == topic } }

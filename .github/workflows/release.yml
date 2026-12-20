@@ -72,6 +72,9 @@ jobs:
             echo "build=$build"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Test phone browser
+        run: node --test docs/remote/
+
   release:
     name: Sign, notarize and publish
     needs: guard

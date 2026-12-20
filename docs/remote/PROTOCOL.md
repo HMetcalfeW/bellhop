@@ -1,12 +1,12 @@
 # Bellhop Remote wire protocol
 
-How the Bellhop app on a Mac and the Bellhop Remote page on a phone talk through an ntfy server:
-pairing, the messages in each direction, the signed reply, and test vectors. It is written for
-anyone who implements the phone page or another client.
+The Bellhop app on a Mac and the phone clients exchange pairing messages, requests and signed
+replies through an ntfy server. The legacy page uses ntfy for alerts. The iPhone Home Screen
+companion receives alerts directly from Apple Web Push.
 
-Alerts are clear text. Everything else is protected: request details and the pairing messages are
-AES-GCM boxes, a reply is an ECDSA signature made by a key that stays on the phone, and an
-acknowledgement carries a MAC. The ntfy server only carries the messages.
+Legacy ntfy alerts are clear text. Request details and pairing messages are AES-GCM boxes.
+A reply carries an ECDSA signature made by a key that stays on the phone, and an
+acknowledgement carries a MAC.
 
 Screen layout and wording, and the Mac's approval policy (which tools and paths are eligible, and
 how many requests it admits), are not part of the wire protocol and are not described here.
@@ -15,24 +15,25 @@ The code is the reference. Where this document and the code differ, the code is 
 
 | Part | Files |
 |---|---|
-| Phone page | `docs/remote/relay.mjs` (protocol helpers, then page wiring), `docs/remote/index.html` |
-| Page tests and vectors | `docs/remote/relay.test.mjs`; run `node --test docs/remote/` |
+| Legacy phone page | `docs/remote/relay.mjs` (protocol helpers and legacy page wiring), `docs/remote/index.html` |
+| iPhone companion | `docs/remote/app/`, `Sources/Bellhop/CompanionProtocol.swift`, `CompanionConnection.swift`, `WebPush.swift` |
+| Browser tests and vectors | `docs/remote/relay.test.mjs`, `docs/remote/app/app.test.mjs`, `docs/remote/app/interop.json`. Run `node --test docs/remote/` with Node.js 22 or later |
 | Mac: keys, boxes, messages, reply verifier | `Sources/Bellhop/RelayCrypto.swift`, `Sources/Bellhop/RelayProtocol.swift` |
 | Mac: pairing, requests, acknowledgements, transport | `PhonePairing.swift`, `PhoneNotifications.swift`, `ApprovalCoordinator.swift`, `ApprovalPending.swift`, `NtfyTransport.swift`, all in `Sources/Bellhop/` |
 | Mac vectors | `RelayVectors` in `Tests/BellhopTests/RelayCryptoTests.swift` |
 
 ## Channels
 
-Everything goes through one ntfy server: `https://ntfy.sh` unless the user chose another. Its
+Relay messages go through one ntfy server, `https://ntfy.sh` unless the user chose another. Its
 address must be `https` with no userinfo, query or fragment. An optional access token is sent as
 `Authorization: Bearer <token>`. Neither side follows a redirect, because a redirect could carry a
 topic to another host. A pairing has three topics, derived under Keys and topics:
 
 | Topic | Direction | Carries |
 |---|---|---|
-| alert | Mac to phone | Clear-text alerts. The ntfy app on the phone subscribes to it. |
-| data | Mac to phone | Encrypted request details, the pairing commitment and reveal, acknowledgements. Nobody subscribes to it in the ntfy app, so it never notifies; the page polls it. |
-| reply | phone to Mac | The pairing hello and signed replies. The Mac holds a live stream on it. |
+| alert | Mac to phone | Clear-text legacy alerts. The ntfy app on the phone subscribes to it. |
+| data | Mac to phone | Encrypted details, pairing commitment and reveal, acknowledgements and companion control responses. The phone client polls this topic. |
+| reply | phone to Mac | Pairing hello, signed replies and companion controls. The Mac holds a live stream on it. |
 
 Publishing and reading:
 
@@ -49,8 +50,9 @@ Publishing and reading:
   `message` is a string, and skips the rest.
 
 The `message` of a data-topic event is a bare box (one base64url string, see Boxes) or a JSON
-object, which starts with `{`. A request, commitment or reveal is always a bare box; only
-acknowledgements are JSON objects on the data topic, and a request wrapped in JSON is ignored.
+object, which starts with `{`. A request, commitment, reveal or companion control response is a
+bare box. Acknowledgements are JSON objects on the data topic. Clients ignore requests wrapped
+in JSON.
 
 ## Encodings and primitives
 
@@ -177,6 +179,76 @@ is unavailable.
 The Mac keeps one pairing and installs another only after the first is removed. Every pairing uses a
 fresh `S`, so the topics, the keys and the phone's key all change. A page may hold records for
 several Macs, one per `pid`, and can forget each of them.
+
+## iPhone Home Screen companion
+
+The public install QR opens the HTTPS `/bellhop/remote/app/` route and contains no pairing
+information. The short-lived pairing QR targets that same route and carries a private pairing
+fragment. Enter it by scanning or pasting inside the installed Home Screen app. The app uses
+`BarcodeDetector` where the browser supports it. On iPhone, Camera can scan the QR and its link
+can be pasted under **Enter a pairing link** when Camera offers **Copy Link**. The app keeps
+its own pairing record in IndexedDB. Migrating from ntfy or replacing a companion uses a new
+pairing, a new push subscription and fresh practice.
+
+The companion starts with the same commitment, hello and reveal. The Mac waits for its own
+explicit comparison confirmation and a signed phone confirmation before saving the verified
+pairing. The phone confirmation is issued only after the user confirms the six digits on the
+iPhone. The Mac stores the paired public key, relay pairing material, VAPID signing key and
+verified push subscription in its Keychain. Re-pairing rotates the pairing material and keys.
+
+### Companion controls
+
+Companion boxes use kind `companion`. The phone sends version 1 `confirm`, `subscribe` and
+`themeRequest` controls in a signed envelope on the reply topic. The Mac verifies the
+pairing and the signature before opening the box. Its responses are authenticated bare
+boxes on the data topic.
+
+| Control | Mac response |
+|---|---|
+| `confirm` | `paired`, bound to the confirmation nonce, containing a VAPID public key and short-lived subscription challenge |
+| `subscribe` | `subscribed`, bound to the challenge and sent after verified storage of the Apple endpoint and subscription material |
+| `themeRequest` | `theme`, bound to the request nonce, containing version 1 palette, finish and light values |
+
+Subscribing is a user gesture in the Home Screen app. The Mac sends practice after first
+enrollment, and the user can retry practice from Phone settings. Practice uses an encrypted
+sample request (`t: "practice"`), with the reply and receipt formats below. A verified signed
+Allow on the sample marks the pairing ready after the practice push is accepted. Practice
+has no live hook waiter and leaves approvals off. Each agent requires its own opt-in on the Mac.
+
+### Push and decisions
+
+`WebPush.swift` sends to the validated Apple subscription endpoint over HTTPS using
+RFC 8291 and RFC 8292. The payload holds a version, a generic category and, for a targeted
+alert, an opaque request ID. Apple receives a push to the subscription and ntfy sees relay
+topics, encrypted boxes, signed reply envelopes and delivery metadata. Request details stay
+inside the authenticated boxes. The service worker displays a generic alert even for malformed
+push data, with no request details or lock-screen actions. The worker caches only the static
+app assets and shared relay module.
+[Apple Web Push documentation](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers)
+
+A notification with a request ID opens that request alone. The Mac publishes encrypted
+details before sending the push. It closes a pending phone request when it receives the first
+valid answer or the request ends locally. A verified Allow can answer the hook after the Mac
+rechecks readiness, eligibility, away state and expiry. A verified Deny closes the companion's
+request and leaves the agent's native prompt open. The phone records a sent marker before
+publishing and checks for the authenticated receipt without resending. A missing receipt
+leaves the outcome unknown.
+
+### Pilot and rollback
+
+Before expanding the pilot, verify HTTPS hosting and the legacy page at their respective
+paths. Use a physical iPhone on Wi-Fi and cellular to check Home Screen installation, Camera
+copy and paste, notification permission recovery, generic lock-screen alerts, signed practice,
+and disconnect and re-pair. Verify eligible Claude Code and Codex prompts separately.
+Exercise Allow, Deny, expiry, an answer at the Mac, sleep, wake, and interrupted delivery.
+Node and fake transport tests do not validate iPhone delivery or actual agent prompt availability.
+
+For the desktop release, verify that the single Homebrew command opens the exact installed copy
+on a clean desktop Mac and test the custom app folder, existing copy, upgrade, reinstall,
+removal and unattended paths. Roll out the desktop first. Pause the companion or disconnect
+it if a stale decision applies or a private detail appears in a notification. The agent's
+prompt and the local opt-in still work. Keep the legacy ntfy page available for released Macs
+and use **Set up ntfy alerts** after disconnecting the companion to return to that flow.
 
 ## Messages from the Mac
 

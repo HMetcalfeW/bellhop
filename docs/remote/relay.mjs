@@ -432,11 +432,11 @@ export function categoryLabel(cat) {
 }
 
 // Strict shape check on a decrypted request. Returns the request or throws.
-export function parseRequest(plaintext) {
+export function parseRequest(plaintext, kind = "req") {
   const r = JSON.parse(plaintext);
   const strings = ["rid", "sid", "agent", "title", "where", "tool", "show", "digest"];
   const ok =
-    r && r.v === 1 && r.t === "req" &&
+    r && r.v === 1 && r.t === kind &&
     strings.every((k) => typeof r[k] === "string") &&
     Object.hasOwn(CATEGORY_LABELS, r.cat) &&
     RID.test(r.rid) &&
@@ -503,7 +503,7 @@ export async function poll(pairing, topic, since = "10m") {
 // exact plaintext, which the reply signature covers. A rid that arrives with two different
 // plaintexts (someone holding the QR re-sealed it) is in `conflicts` and in neither map entry:
 // showing either text could mislead, so neither is shown.
-export async function sortData(pairing, bodies) {
+export async function sortData(pairing, bodies, kinds = ["req"]) {
   const requests = new Map();
   const acks = new Map();
   const conflicts = new Set();
@@ -517,15 +517,19 @@ export async function sortData(pairing, bodies) {
       }
       continue;
     }
-    try {
-      const bytes = await openBoxBytes(pairing.kEnc, pairing.pid, "req", body.trim());
-      const req = parseRequest(dec.decode(bytes));
-      req.ct = await sha256Hex(bytes);
-      const seen = requests.get(req.rid);
-      if (seen && seen.ct !== req.ct) conflicts.add(req.rid);
-      requests.set(req.rid, req);
-    } catch {
-      // Forged, altered or for another pairing: it does not decrypt, so it does not exist.
+    for (const kind of kinds) {
+      try {
+        const bytes = await openBoxBytes(pairing.kEnc, pairing.pid, kind, body.trim());
+        const req = parseRequest(dec.decode(bytes), kind);
+        if (kind === "practice" && req.sid !== "practice") continue;
+        req.ct = await sha256Hex(bytes);
+        const seen = requests.get(req.rid);
+        if (seen && seen.ct !== req.ct) conflicts.add(req.rid);
+        requests.set(req.rid, req);
+        break;
+      } catch {
+        // A box that does not verify for the pairing and kind cannot be shown.
+      }
     }
   }
   for (const rid of conflicts) requests.delete(rid);

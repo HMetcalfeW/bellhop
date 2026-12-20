@@ -26,7 +26,13 @@ check_workflow() {
   release_job="$(awk '/^  release:/ {on=1; next} /^  [a-z_-]+:/ {on=0} on' "$file")"
   grep -Eq '^    environment: release$' <<<"$release_job" || problem "the release job is not in the release environment"
   grep -Eq '^    needs: guard$' <<<"$release_job" || problem "the release job does not need the guard job"
+  ! grep -Eq '^    (if|continue-on-error):' <<<"$release_job" ||
+    problem "the release job overrides the successful guard requirement"
   ! grep -Eq 'environment:|secrets\.' <<<"$guard_job" || problem "the guard job has an environment or a secret"
+  local browser
+  browser="$(awk '/^      - name: Test phone browser$/ {on=1; next} /^      - / {on=0} on' <<<"$guard_job")"
+  [ "$browser" = '        run: node --test docs/remote/' ] && ! grep -Eq '^    continue-on-error:' <<<"$guard_job" ||
+    problem "the guard must run both phone browser suites and block signing on failure"
   grep -Eq '^concurrency:' "$file" || problem "no concurrency group"
   grep -Eq '^    permissions:$' "$file" || problem "job has no permissions block"
   [ "$(grep -c 'contents: write' <<<"$release_job")" = 1 ] && ! grep -q 'contents: write' <<<"$guard_job" ||
@@ -149,5 +155,9 @@ expect_failure guard-environment "s/^  guard:/  guard:\n    environment: release
 expect_failure guard-secret "s/^(          GH_TOKEN: .*)/\1\n          HOMEBREW_TAP_TOKEN: \\\${{ secrets.HOMEBREW_TAP_TOKEN }}/"
 expect_failure runner-context-in-env "s/^      NOTARY_PROFILE: .*/      NOTARY_PROFILE: \\\${{ runner.temp }}/"
 expect_failure release-without-guard "s/^    needs: guard/    needs: []/"
+expect_failure release-on-failing-guard "s/^    needs: guard/    needs: guard\n    if: always()/"
+expect_failure no-browser-tests 's@^        run: node --test docs/remote/$@        run: true@'
+expect_failure legacy-only-browser-tests 's@^        run: node --test docs/remote/$@        run: node --test docs/remote/relay.test.mjs@'
+expect_failure ignored-browser-failure 's@^        run: node --test docs/remote/$@        run: node --test docs/remote/\n        continue-on-error: true@'
 
 echo "PASS: release workflow checks"

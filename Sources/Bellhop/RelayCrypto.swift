@@ -91,7 +91,7 @@ struct RelayKeys {
 /// `base64url(nonce(12) || AES-256-GCM ciphertext || tag(16))`, associated data
 /// `bellhop-v1|<pid>|<kind>`.
 enum RelayBox {
-    enum Kind: String { case req, hello, commit, reveal }
+    enum Kind: String { case req, hello, commit, reveal, companion, practice }
 
     static func aad(pid: String, kind: Kind) -> Data { Data("bellhop-v1|\(pid)|\(kind.rawValue)".utf8) }
 

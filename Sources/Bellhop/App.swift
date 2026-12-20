@@ -252,6 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pullRequests: PullRequestWatcher?
     private var smartText: SmartTextService?
     private var updateTimer: Timer?
+    private var powerObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -310,6 +311,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let island = IslandController(store: store, history: history, externalStore: externalStore,
                                       taskUsage: usage, phoneNotifications: phoneNotifications,
                                       appearance: SettingsServices.appearance())
+        island.wireCompanionPhone()
+        let workspace = NSWorkspace.shared.notificationCenter
+        powerObservers = [(NSWorkspace.willSleepNotification, true), (NSWorkspace.didWakeNotification, false)]
+            .map { name, sleeping in
+                workspace.addObserver(forName: name, object: nil, queue: .main) { [weak island] _ in
+                    MainActor.assumeIsolated { island?.companionSleepChanged(sleeping) }
+                }
+            }
         island.externalPeekViewReady = false
         island.harnessStore = .live()
         approval.attach(to: island)
@@ -414,6 +423,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for observer in powerObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        island?.companionSleepChanged(true)
         server?.stop()
         externalStore.stopHousekeeping()
         externalServer?.stop()

@@ -36,6 +36,118 @@ UNINSTALL_SCRIPT = (
 assert "'" not in UNINSTALL_SCRIPT and "\\" not in UNINSTALL_SCRIPT
 
 
+FIRST_INSTALL = r'''  # An upgrade can run under `brew install`. Staging creates the current
+  # version and its caskfile, but leaves any previous receipt or backup.
+  fresh_install = lambda do |room, staged|
+    metadata = room/".metadata"
+    next false if room.symlink? || staged.symlink? || metadata.symlink?
+    next false unless room.children.map { |entry| entry.basename.to_s }.sort == [".metadata", staged.basename.to_s]
+    next false unless metadata.children == [metadata/staged.basename]
+
+    version_metadata = metadata/staged.basename
+    next false if version_metadata.symlink?
+
+    timestamps = version_metadata.children
+    next false unless timestamps.length == 1 && !timestamps.first.symlink?
+
+    casks = timestamps.first/"Casks"
+    next false unless timestamps.first.children == [casks] && !casks.symlink?
+
+    definitions = casks.children
+    definitions.length == 1 && definitions.first.file? && !definitions.first.symlink? &&
+      %w[bellhop.json bellhop.rb].include?(definitions.first.basename.to_s)
+  end
+
+  attended_install = lambda do
+    next false unless defined?(Homebrew) && Homebrew.respond_to?(:running_command) &&
+                      Homebrew.running_command == "install"
+
+    args = ARGV.reject { |arg| arg.match?(/\A--appdir=.+\z/) }
+    next false unless args.sort == %w[--cask hmetcalfew/bellhop/bellhop]
+    next false if %w[CI HOMEBREW_NONINTERACTIVE SSH_CLIENT SSH_CONNECTION SSH_TTY].any? { |key| ENV.key?(key) }
+    $stdin.tty? && $stdout.tty? && $stderr.tty? &&
+      Process.uid != 0 && Process.uid == Process.euid && File.stat("/dev/console").uid == Process.uid
+  end
+
+  workspace_check = <<~'JXA'
+    ObjC.import("AppKit");
+    function run(args) {
+      const id = "dev.bellhop.app";
+      const workspace = $.NSWorkspace.sharedWorkspace;
+      const installed = workspace.URLsForApplicationsWithBundleIdentifier(id);
+      const running = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id);
+      if (!(Number(workspace.frontmostApplication.processIdentifier) > 0) || Number(running.count) !== 0) {
+        return "skip";
+      }
+      const count = Number(installed.count);
+      if (!Number.isInteger(count) || count < 0) {
+        return "skip";
+      }
+      for (let index = 0; index < count; index++) {
+        const url = installed.objectAtIndex(index);
+        if (ObjC.unwrap(url.URLByResolvingSymlinksInPath.path) !== args[0]) {
+          return "skip";
+        }
+      }
+      return "clear";
+    }
+  JXA
+
+  # Homebrew can raise while registering these stanzas, before either block runs.
+  strict_deprecations = (defined?(Homebrew::EnvConfig) && Homebrew::EnvConfig.developer?) ||
+                        (defined?(Homebrew) && Homebrew.respond_to?(:raise_deprecation_exceptions?) &&
+                         Homebrew.raise_deprecation_exceptions?)
+  launch_candidate = nil
+  preflight do
+    launch_candidate = nil
+    next unless attended_install.call && fresh_install.call(caskroom_path, staged_path)
+
+    foreground = system_command "/bin/ps", args: ["-o", "stat=", "-p", Process.pid],
+                                           timeout: 2, must_succeed: false, print_stderr: false
+    next unless foreground&.success? && foreground.stdout.strip.match?(/\A[A-Z][A-Za-z<>+]*\+\z/)
+
+    target = File.expand_path("Bellhop.app", appdir)
+    home = Dir.home
+    copies = [target, "/Applications/Bellhop.app", File.join(home, "Applications/Bellhop.app"),
+              File.join(home, "Library/Application Support/Bellhop"),
+              File.join(home, "Library/Preferences/dev.bellhop.app.plist")]
+    # lstat distinguishes an absent path from an unreadable one or a broken link.
+    next if copies.uniq.any? do |candidate|
+      File.lstat(candidate)
+    rescue Errno::ENOENT
+      false
+    end
+
+    result = system_command "/usr/bin/osascript", args: ["-l", "JavaScript", "-e", workspace_check],
+                                                 timeout: 5, must_succeed: false, print_stderr: false
+    launch_candidate = target if result&.success? && result.stdout.strip == "clear"
+  rescue StandardError
+    launch_candidate = nil
+  end unless strict_deprecations
+
+  postflight do
+    target = launch_candidate
+    launch_candidate = nil
+    next unless target && attended_install.call && fresh_install.call(caskroom_path, staged_path)
+    next unless target == File.expand_path("Bellhop.app", appdir) && File.directory?(target) && !File.symlink?(target)
+
+    resolved = File.realpath(target)
+    result = system_command "/usr/bin/osascript", args: ["-l", "JavaScript", "-e", workspace_check, resolved],
+                                                 timeout: 5, must_succeed: false, print_stderr: false
+    next unless result&.success? && result.stdout.strip == "clear"
+
+    # Only pass the installed bundle path to LaunchServices. A cleared shell
+    # environment gives Bellhop the same local session as a Finder launch.
+    opened = system_command "/usr/bin/env", args: ["-i", "/usr/bin/open", target],
+                                           timeout: 10, must_succeed: false, print_stderr: false
+    next if opened&.success?
+
+    warn "Bellhop did not open. Open #{target} in Finder to start setup."
+  rescue StandardError
+    warn "Bellhop did not open. Open #{target} in Finder to start setup." if target
+  end unless strict_deprecations
+'''
+
 def generate(archive, tap):
     match = NAME.fullmatch(archive.name)
     if not match:
@@ -77,6 +189,7 @@ def generate(archive, tap):
 
   app "Bellhop.app"
 
+{FIRST_INSTALL}
   uninstall quit:   "dev.bellhop.app",
             script: {{
               executable:   "/bin/sh",
@@ -91,8 +204,9 @@ def generate(archive, tap):
   ]
 
   caveats <<~EOS
-    Open Bellhop (open -a Bellhop), then click Connect in the island at the
-    top of your screen.
+    On a fresh interactive Mac install, Bellhop can open its setup guide. If it
+    stays closed, open Bellhop.app in Finder from #{{appdir}}.
+    Click Connect in the island at the top of your screen.
   EOS
 end
 '''

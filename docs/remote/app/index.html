@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self' blob:; manifest-src 'self'; worker-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
+<title>Bellhop</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.mjs"></script>
+</head>
+<body>
+<main>
+  <header class="top">
+    <img src="icon-192.png" alt="" width="40" height="40">
+    <h1>Bellhop</h1>
+  </header>
+  <section id="install" class="card" hidden>
+    <h2>Add Bellhop to your Home Screen</h2>
+    <ol>
+      <li>Open this page in Safari and tap Share. If needed, look in the page menu.</li>
+      <li>Tap Add to Home Screen. If it is missing, look under View More or Edit Actions.</li>
+      <li>Turn on Open as Web App if shown, then tap Add.</li>
+      <li>Open Bellhop from its Home Screen icon to pair.</li>
+    </ol>
+    <p>Home Screen notifications require iOS 16.4 or later. You can still set up ntfy alerts in Bellhop on your Mac.</p>
+  </section>
+  <section id="unsupported" class="card" hidden>
+    <h2>Bellhop needs secure storage</h2>
+    <p>Open the installed app on a secure connection and make sure website storage is allowed. For alerts only, set up ntfy in Bellhop on your Mac.</p>
+  </section>
+  <section id="unpaired" class="card" hidden>
+    <h2>Pair your Mac</h2>
+    <p>Open Bellhop Settings → Phone on your Mac to show a fresh pairing code.</p>
+    <button id="scan" type="button">Scan pairing code</button>
+    <video id="camera" playsinline muted hidden></video>
+    <button id="stop-camera" type="button" hidden>Stop camera</button>
+    <details>
+      <summary>Enter a pairing link</summary>
+      <label for="pair-link">Link from your Mac</label>
+      <input id="pair-link" type="password" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <button id="pair-link-submit" type="button">Pair using link</button>
+    </details>
+    <p id="scan-status" role="status"></p>
+  </section>
+  <section id="pairing" class="card" hidden>
+    <h2>Compare pairing codes</h2>
+    <p id="pair-code" class="code"></p>
+    <p id="pair-status" role="status"></p>
+    <button id="match" type="button" hidden>They match</button>
+    <button id="cancel-pair" type="button">Cancel</button>
+  </section>
+  <section id="inbox" class="card" hidden>
+    <h2>Waiting for you</h2>
+    <p id="inbox-status" role="status"></p>
+    <ul id="pending" class="requests"></ul>
+    <button id="refresh" type="button">Refresh</button>
+    <details id="alert-setup">
+      <summary>Phone alerts</summary>
+      <p>Bellhop shows only a generic alert on the lock screen. Open it to read the request.</p>
+      <button id="enable-alerts" type="button">Enable alerts</button>
+      <p id="alert-status" role="status"></p>
+    </details>
+    <details>
+      <summary>Paired Mac</summary>
+      <p>Remove this phone in Bellhop Settings → Phone on your Mac to stop delivery.</p>
+      <button id="forget" type="button">Forget this Mac on iPhone</button>
+    </details>
+  </section>
+  <section id="request" class="card" hidden>
+    <button id="request-back" type="button">Back to inbox</button>
+    <p class="request-meta"><span id="agent"></span> <span id="countdown" aria-live="off"></span></p>
+    <h2 id="title"></h2>
+    <p id="where"></p>
+    <p id="tool"></p>
+    <pre id="change" tabindex="0"></pre>
+    <p id="read-hint">Read to the end to enable Allow.</p>
+    <p id="deny-hint"></p>
+    <button id="deny" type="button" disabled>Deny</button>
+    <button id="allow" type="button" disabled>Allow</button>
+    <button id="check-status" type="button" hidden>Check status</button>
+    <p id="decision-status" role="status"></p>
+  </section>
+  <section id="unavailable" class="card" hidden>
+    <h2>Request unavailable</h2>
+    <p id="unavailable-status"></p>
+    <button id="retry-request" type="button">Check again</button>
+    <button id="inbox-back" type="button">Open inbox</button>
+  </section>
+  <section id="appearance" class="card" hidden>
+    <h2>Appearance</h2>
+    <label><input id="follow-mac" type="checkbox"> Match My Mac</label>
+    <label for="palette">Palette</label>
+    <select id="palette">
+      <option value="classic">Classic</option><option value="focus">Focus</option>
+      <option value="glacier">Glacier</option><option value="iris">Iris</option>
+      <option value="ember">Ember</option><option value="jade">Jade</option><option value="pearl">Pearl</option>
+    </select>
+    <label for="finish">Finish</label>
+    <select id="finish"><option value="silk">Silk</option><option value="mist">Mist</option><option value="rim">Rim</option></select>
+    <label for="intensity">Amount of light</label>
+    <input id="intensity" type="range" min="10" max="100" step="5">
+  </section>
+</main>
+</body>
+</html>

@@ -32,22 +32,17 @@ Requires macOS 14 or later.
    and the install command trusts this one. To look first, run
    `brew trust --cask hmetcalfew/bellhop/bellhop` before `brew info --cask hmetcalfew/bellhop/bellhop`.
 
-   Homebrew installs the app and does not start it. The next step is below.
+   On a fresh install from your Mac desktop, Bellhop opens its setup guide. macOS may ask before
+   opening it. If the guide doesn't open, open **Bellhop.app** in Finder from **Applications** or
+   the folder you chose with Homebrew's `--appdir`.
 
-2. Open Bellhop:
+   Bellhop lives in the notch at the top of the screen, or in a small pill on a display without
+   a notch. It lists the agents it found on your Mac.
 
-   ```sh
-   open -a Bellhop
-   ```
+2. Click **Connect** beside each agent you use.
 
-   Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
-   pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself and lists the agents it found on your Mac.
-
-3. Click **Connect** beside each agent you use.
-
-4. Start a new `claude` session in a terminal. It appears in the island. For Codex, restart Codex
-   (reload the VS Code window, or quit and reopen the terminal session).
+3. Start a new `claude` session in a terminal. It appears in the island. For Codex, reload the
+   VS Code window or restart the Codex terminal session when you're ready.
 
 Each connected agent shows **Waiting for the first event…** until Bellhop receives a live event from
 it. **Settings → Hooks** shows the same receipt: **Awaiting first event**, then **Receiving events**.
@@ -64,8 +59,7 @@ Sessions that were already open when you connected do not show until you restart
 and Codex read their hooks when a session starts.
 
 To open the island later, click the notch, hover it, or press Control-Option-B. Opening Bellhop again
-(`open -a Bellhop`, Spotlight or Finder) while it is running opens the island too, so you can always
-tell it is there.
+from Spotlight or Finder also opens the island.
 
 Bellhop works on Macs without a notch: a small pill at the top of the main display takes the notch's place.
 
@@ -98,6 +92,7 @@ thing.
 
 ## Nothing showing?
 
+- **No agents found?** Install Claude Code or Codex, then click **Rescan** in Bellhop's setup guide.
 - **Start a new session.** A `claude` session that was open before you connected stays invisible.
   Quit it and start it again.
 - **Restart Codex.** Reload the VS Code window (*Developer: Reload Window*), or quit and reopen the
@@ -206,7 +201,7 @@ Click the gear in the open header and the island turns into the settings menu: s
 page of its own.
 
 - **Sounds** is the sound grid below.
-- **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
+- **Phone** connects the iPhone companion or sets up ntfy alerts and controls delivery for Claude Code and Codex.
 - **Agents** shows how Claude Code and Codex are set up (see below).
 - **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
@@ -265,8 +260,56 @@ page also says how many open sessions may still use the old one.
 
 ### Phone alerts
 
+#### Bellhop on iPhone
+
+The Home Screen companion is a pilot and requires iOS 16.4 or later. It uses Apple Web Push
+for alerts. You can keep using ntfy on iPhone or Android.
+
+1. On the Mac, open **Settings → Phone → Connect iPhone**. Scan the first QR code with your
+   iPhone Camera. It opens the public installation page in Safari.
+2. In Safari, choose **Share → Add to Home Screen**. Depending on your layout, **Share**
+   may be in the page menu. Look under **Edit Actions** if **Add to Home Screen** is missing.
+   Turn on **Open as Web App** if shown, then tap **Add**. Open Bellhop from its new Home
+   Screen icon. [Apple’s installation guide](https://support.apple.com/guide/iphone/iphea86e5236/ios)
+3. On the Mac, choose **Already installed** for the private pairing QR. In the Home Screen app,
+   choose **Scan pairing code** if in-app scanning is available. Otherwise, point the iPhone
+   Camera at the private QR, use the QR link menu’s **Copy Link** if available, then switch back
+   to Bellhop and paste it under **Enter a pairing link → Pair using link**. Keep this link
+   private and clear it from the clipboard after use. The private code expires after two minutes.
+   If camera access is blocked, check iPhone Settings or use the paste option.
+4. Compare the six digits. When they match, choose **Codes match** on the Mac and **They match**
+   on the iPhone. If they differ or expire, cancel and start with a fresh private QR.
+5. In the iPhone app, open **Phone alerts**, tap **Enable alerts** and grant notification
+   permission. If you previously denied it, allow Bellhop notifications in iPhone Settings and
+   retry. Open the practice alert, read the sample and choose **Allow**. The Mac verifies the
+   signed practice reply before marking the phone ready. Practice runs no tools and changes no
+   approval switches. If it times out, use **Retry practice** on the Mac.
+
+Once ready, **Settings → Phone → Approve from iPhone** lets you independently opt in for
+Claude Code and Codex. Their approval hooks must be connected. Eligible reads and edits can
+reach the phone while the Mac is away. Shell commands and protected, sensitive, unsupported
+or incomplete requests stay on the Mac. Open the notification to see that exact request and
+read its complete contents before choosing **Allow**. **Deny** closes the phone request and
+leaves the agent’s own prompt open. A verified receipt displays **Mac confirmed**. If a receipt
+is missing, use **Check status**. An expired or already answered request cannot be sent again.
+
+The lock screen shows a generic alert with no request details or reply buttons. The Mac sends
+the alert directly to Apple, and ntfy relays the encrypted request details and signed replies.
+The iPhone keeps the pairing key in its Home Screen app storage. **Match My Mac** follows your
+Mac’s palette, finish and light setting. You can also choose an appearance on the phone.
+
+Use **Pause iPhone alerts and approvals** to stop delivery immediately. Pausing turns off
+the phone approval switches, so enable them again explicitly if you want them after resuming.
+If a phone is lost, choose **Disconnect iPhone…** on the Mac. To replace the pairing, choose
+**Pair again…**, use **Forget this Mac on iPhone** if you still have the old app, then pair
+with a new code and repeat practice. To migrate from ntfy, first disconnect that pairing on
+the Mac and unsubscribe from its old topic in ntfy. Pair the Home Screen app from scratch.
+To return to ntfy, disconnect the iPhone companion and use **Set up ntfy alerts**.
+
+#### ntfy alerts
+
 Install ntfy on your iPhone or Android phone and allow notifications for it. On the Mac, open
-**Settings → Phone → Set up phone alerts**. [ntfy setup for iPhone and Android](https://docs.ntfy.sh/subscribe/phone/)
+**Settings → Phone → Set up ntfy alerts**. [ntfy setup for iPhone and Android](https://docs.ntfy.sh/subscribe/phone/)
 
 - **Pair with the browser.** Scan the Mac’s QR code with your phone camera to open Bellhop’s
   pairing page. Check that both devices display the same six digits before confirming on the

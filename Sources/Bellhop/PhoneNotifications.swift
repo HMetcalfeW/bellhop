@@ -1,4 +1,5 @@
 import BellhopSupport
+import CryptoKit
 import Foundation
 import Observation
 
@@ -8,6 +9,7 @@ struct ApprovalLink {
     let config: RelayConfig
     let keys: RelayKeys
     let transport: AlertTransport
+    var generation: UUID? = nil
 }
 
 /// Outbound alerts for the shared phone relay pairing.
@@ -125,6 +127,13 @@ final class PhoneNotifications {
     @ObservationIgnored var externalAlertsEnabled: () -> Bool
     @ObservationIgnored private let audit: (RelayAuditEntry) -> Void
     @ObservationIgnored private let sleep: (TimeInterval) async throws -> Void
+    @ObservationIgnored private let companionSender: CompanionConnection.Sender
+    @ObservationIgnored private let companionRandom: (Int) -> Data
+    @ObservationIgnored private var sleeping = false
+    @ObservationIgnored private var reloadingCompanion = false
+    @ObservationIgnored private var failedCompanionDisarms: Set<String> = []
+    @ObservationIgnored private var expiredCompanionSubscription: WebPushSubscription?
+    @ObservationIgnored private var reportedCompanionOwners: Set<String> = []
     @ObservationIgnored private var pairing: Pairing?
     @ObservationIgnored private var pending: [Scope: Pending] = [:]
     @ObservationIgnored private var lastRateLimitAudit: TimeInterval = -.infinity
@@ -140,6 +149,15 @@ final class PhoneNotifications {
     /// Called on the main actor after anything that can change `approvalLink`. It may be called
     /// when nothing changed; the caller compares.
     @ObservationIgnored var onApprovalLinkChange: (() -> Void)?
+    @ObservationIgnored var onCompanionApprovalOwnersChange: ((Set<String>) -> Void)?
+    @ObservationIgnored var companionAppearance: () -> AppearancePreferences = { .classic }
+    @ObservationIgnored private lazy var companion = CompanionConnection(
+        clock: clock, sleep: sleep, random: companionRandom, sender: companionSender,
+        appearance: { [weak self] in self?.companionAppearance() ?? .classic },
+        enroll: { [weak self] in self?.enrollCompanion($0, $1) ?? false },
+        makeReady: { [weak self] in self?.verifyPractice($0) ?? false },
+        expire: { [weak self] in self?.expireCompanion($0, $1) },
+        onInterruption: { [weak self] in self?.onApprovalLinkChange?() })
 
     private struct Pending {
         let id: UUID
@@ -157,7 +175,11 @@ final class PhoneNotifications {
          makeTransport: @escaping (URL, String?) throws -> AlertTransport,
          externalAlertsEnabled: @escaping () -> Bool = { false },
          audit: @escaping (RelayAuditEntry) -> Void = { _ in },
-         sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
+         sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+         companionRandom: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
+         companionSender: @escaping CompanionConnection.Sender = {
+             await WebPush.send(subscription: $0, privateKey: $1, payload: $2)
+         }) {
         self.secrets = secrets
         self.presence = presence
         self.clock = clock
@@ -166,6 +188,8 @@ final class PhoneNotifications {
         self.externalAlertsEnabled = externalAlertsEnabled
         self.audit = audit
         self.sleep = sleep
+        self.companionRandom = companionRandom
+        self.companionSender = companionSender
         reload()
     }
 
@@ -174,18 +198,155 @@ final class PhoneNotifications {
     var approvalLink: ApprovalLink? {
         guard pendingStop == nil, let pairing, !pairing.config.paused, pairing.config.canApprove,
               let keys = pairing.config.keys else { return nil }
-        return ApprovalLink(config: pairing.config, keys: keys, transport: pairing.transport)
+        var config = pairing.config
+        if let enrollment = config.companion {
+            guard !sleeping, !reloadingCompanion, let subscription = enrollment.subscription,
+                  expiredCompanionSubscription != subscription else { return nil }
+            for bucket in failedCompanionDisarms { config.approval[bucket] = false }
+        }
+        let generation = config.companion == nil ? nil : companion.generation
+        return ApprovalLink(config: config, keys: keys, transport: pairing.transport, generation: generation)
     }
 
     func reload() {
+        if pairing?.config.companion != nil {
+            reloadingCompanion = true
+            cancelPending()
+            onApprovalLinkChange?()
+        }
+        companion.update(nil, restart: true)
+        reloadingCompanion = false
         _ = try? loadPairing()
         if state != .unavailable { pairingNeedsVerification = false }
     }
 
+    var companionStatus: CompanionStatus? {
+        // Reading the published state keeps the connected page in step with a verified record change.
+        _ = state
+        guard let enrollment = pairing?.config.companion else { return nil }
+        if enrollment.expired || (enrollment.subscription != nil && enrollment.subscription == expiredCompanionSubscription) {
+            return .subscriptionExpired
+        }
+        guard enrollment.subscription != nil else { return .waitingForSubscription }
+        if enrollment.ready { return .ready }
+        return companion.progress ?? .needsPractice
+    }
+
+    var companionPairingID: String? {
+        pairing?.config.companion == nil ? nil : pairing?.config.pairingId
+    }
+
+    var companionGeneration: UUID { companion.generation }
+
+    func companionApprovalNeedsSave(bucket: String) -> Bool {
+        _ = state
+        return pairing?.config.companion != nil && failedCompanionDisarms.contains(bucket)
+    }
+
+    private var companionApprovalOwners: Set<String> {
+        guard let config = pairing?.config, let enrollment = config.companion, enrollment.ready,
+              enrollment.subscription != expiredCompanionSubscription else { return [] }
+        return Set(config.approval.keys.filter { config.approvalEnabled(bucket: $0) }).subtracting(failedCompanionDisarms)
+    }
+
+    private func notifyCompanionApprovalOwners() {
+        let next = companionApprovalOwners
+        let changed = reportedCompanionOwners.symmetricDifference(next)
+        reportedCompanionOwners = next
+        if !changed.isEmpty { onCompanionApprovalOwnersChange?(changed) }
+    }
+
+    private func refreshCompanion(restart: Bool = false) {
+        guard let pairing, pairing.config.companion != nil, let keys = pairing.config.keys,
+              !sleeping, pendingStop == nil, !pairing.config.paused else {
+            return companion.update(nil)
+        }
+        var config = pairing.config
+        if let expiredCompanionSubscription, config.companion?.subscription == expiredCompanionSubscription {
+            config.companion?.subscription = nil
+            config.companion?.practiced = false
+            config.approval.removeAll()
+        }
+        companion.update(ApprovalLink(config: config, keys: keys, transport: pairing.transport), restart: restart)
+    }
+
+    func companionPaired(nonce: String, pid: String) {
+        companion.paired(nonce: nonce, pid: pid)
+    }
+
+    func acknowledgeCompanion(_ rid: String, _ result: Ack.Outcome, pid: String) {
+        companion.acknowledge(rid, result, pid: pid)
+    }
+
+    func startCompanionPractice() {
+        guard companionStatus == .needsPractice || companionStatus == .practiceFailed else { return }
+        companion.startPractice()
+    }
+
+    func companionSleepChanged(_ sleeping: Bool) {
+        guard self.sleeping != sleeping else { return }
+        self.sleeping = sleeping
+        guard pairing?.config.companion != nil else { return }
+        cancelPending()
+        refreshCompanion(restart: true)
+        onApprovalLinkChange?()
+    }
+
+    private func enrollCompanion(_ pid: String, _ subscription: WebPushSubscription) -> Bool {
+        guard companionPairingID == pid, let enrollment = pairing?.config.companion,
+              subscription != expiredCompanionSubscription, WebPush.valid(subscription) else { return false }
+        if let current = enrollment.subscription, current != expiredCompanionSubscription { return current == subscription }
+        do {
+            try update {
+                $0.companion?.subscription = subscription
+                $0.companion?.practiced = false
+                $0.companion?.expired = false
+                $0.approval.removeAll()
+            }
+            return true
+        } catch { return false }
+    }
+
+    private func verifyPractice(_ pid: String) -> Bool {
+        guard companionPairingID == pid, let enrollment = pairing?.config.companion,
+              enrollment.subscription != nil, !enrollment.expired, !sleeping, pendingStop == nil,
+              pairing?.config.paused == false else { return false }
+        do {
+            try update { $0.companion?.practiced = true }
+            return true
+        } catch { return false }
+    }
+
+    private func expireCompanion(_ pid: String, _ subscription: WebPushSubscription) {
+        guard companionPairingID == pid, pairing?.config.companion?.subscription == subscription else { return }
+        expiredCompanionSubscription = subscription
+        do {
+            try update {
+                $0.companion?.subscription = nil
+                $0.companion?.practiced = false
+                $0.companion?.expired = true
+                $0.approval.removeAll()
+            }
+        } catch {
+            if state != .unavailable {
+                // The expired endpoint cannot be used even if Keychain is temporarily unwritable.
+                cancelPending()
+                refreshState()
+                refreshCompanion()
+                onApprovalLinkChange?()
+                notifyCompanionApprovalOwners()
+            }
+        }
+    }
+
     @discardableResult
     func installPairing(_ config: RelayConfig) throws -> Installation {
-        if state == .unavailable { _ = try loadPairing() }
+        if state == .unavailable || config.companion != nil { _ = try loadPairing() }
         guard pairing == nil else { throw Failure.alreadyPaired }
+        if let enrollment = config.companion {
+            guard enrollment.subscription == nil, !enrollment.practiced, !enrollment.expired,
+                  !config.approval.values.contains(true) else { throw Failure.invalidPairing }
+        }
         let next = try makePairing(config)
         try save(config)
         do { try verifyStoredConfig(config) } catch {
@@ -193,6 +354,7 @@ final class PhoneNotifications {
             return .savedNeedsVerification
         }
         pairingNeedsVerification = false
+        if config.companion != nil { failedCompanionDisarms.removeAll() }
         apply(next)
         audit(.init(.paired))
         return .verified
@@ -201,12 +363,17 @@ final class PhoneNotifications {
     func setPaused(_ paused: Bool) throws {
         if paused { stopPublishing(for: .pause) }
         do {
-            try update { $0.paused = paused }
+            try update {
+                $0.paused = paused
+                if paused, $0.companion != nil { $0.approval.removeAll() }
+            }
         } catch where paused && pendingStop == .pause {
             throw Failure.pauseFailed
         }
         pendingStop = nil
+        if paused, pairing?.config.companion != nil { failedCompanionDisarms.removeAll() }
         refreshState()
+        refreshCompanion()
         onApprovalLinkChange?()
         audit(.init(paused ? .paused : .resumed))
     }
@@ -244,9 +411,33 @@ final class PhoneNotifications {
     /// a manual pairing throws `approvalUnavailable` and nothing is written.
     func setApprovalEnabled(_ enabled: Bool, bucket: String) throws {
         guard AgentID(rawValue: bucket).support(.phoneApprovals).isAvailable else { throw Failure.approvalUnavailable }
-        if enabled, let config = pairing?.config, !config.canApprove { throw Failure.approvalUnavailable }
+        let wasCompanion = pairing?.config.companion != nil
+        if enabled, let config = pairing?.config {
+            guard config.canApprove else { throw Failure.approvalUnavailable }
+            if wasCompanion {
+                guard approvalLink != nil, !companionApprovalNeedsSave(bucket: bucket) else {
+                    throw Failure.approvalUnavailable
+                }
+            }
+        }
         let before = pairing?.config.approvalEnabled(bucket: bucket) ?? false
-        try update { $0.approval[bucket] = enabled }
+        do {
+            try update { $0.approval[bucket] = enabled }
+            if !enabled, wasCompanion { failedCompanionDisarms.remove(bucket) }
+        } catch {
+            if wasCompanion {
+                failedCompanionDisarms.insert(bucket)
+                if state != .unavailable {
+                    refreshState()
+                    notifyCompanionApprovalOwners()
+                }
+            }
+            onApprovalLinkChange?()
+            throw error
+        }
+        refreshState()
+        onApprovalLinkChange?()
+        notifyCompanionApprovalOwners()
         if enabled != before { audit(.init(enabled ? .approvalOn : .approvalOff, agent: bucket)) }
     }
 
@@ -257,6 +448,7 @@ final class PhoneNotifications {
             try verifyStoredConfig(nil)
         } catch { throw Failure.unpairFailed }
         pairingNeedsVerification = false
+        failedCompanionDisarms.removeAll()
         apply(nil)
         audit(.init(.unpaired))
     }
@@ -300,6 +492,12 @@ final class PhoneNotifications {
     }
 
     private func makePairing(_ config: RelayConfig) throws -> Pairing {
+        if let enrollment = config.companion {
+            guard config.pageURL == PhonePairing.companionURL.absoluteString, enrollment.valid,
+                  let phoneKey = config.phoneKey, phoneKey.count == 65,
+                  (try? P256.Signing.PublicKey(x963Representation: phoneKey)) != nil,
+                  enrollment.ready || !config.approval.values.contains(true) else { throw Failure.invalidPairing }
+        }
         if var pairing, config.secret == pairing.config.secret, config.server == pairing.config.server,
            config.token == pairing.config.token {
             pairing.config = config
@@ -321,12 +519,14 @@ final class PhoneNotifications {
             deliveryFailed = false
         }
         pairing = next
-        subscription = next?.subscription
+        subscription = next?.config.companion == nil ? next?.subscription : nil
         if !unavailable, next == nil || (pendingStop == .pause && next?.config.paused == true) {
             pendingStop = nil
         }
         refreshState(unavailable: unavailable)
+        refreshCompanion()
         onApprovalLinkChange?()
+        if !unavailable { notifyCompanionApprovalOwners() }
     }
 
     private func refreshState(unavailable: Bool = false) {
@@ -334,16 +534,19 @@ final class PhoneNotifications {
             state = unavailable ? .unavailable : .unpaired
             return
         }
+        let canApprove = config.companion == nil ? config.canApprove : companionStatus == .ready
+        let approval = config.approval.filter { !failedCompanionDisarms.contains($0.key) || config.companion == nil }
         state = .paired(.init(paused: config.paused || pendingStop != nil, onlyWhenAway: config.onlyWhenAway,
                               awayMinutes: max(1, config.awayMinutes),
                               sessionNameOnLockScreen: config.sessionNameOnLockScreen, alerts: config.alerts,
-                              canApprove: config.canApprove, approval: config.approval))
+                              canApprove: canApprove, approval: approval))
     }
 
     private func stopPublishing(for intent: PendingStop) {
         pendingStop = intent
         cancelPending()
         if pairing != nil { refreshState() }
+        refreshCompanion()
         onApprovalLinkChange?()
     }
 
@@ -408,11 +611,18 @@ final class PhoneNotifications {
             audit(.init(.alertDropped, agent: bucket, sid: sessionID, reason: "rate_limit"))
             return false
         }
-        let topic = link.keys.alertTopic
-        let body = AlertMessage(kind: .needsYou, agentLabel: SoundAgent.label(bucket), requestId: requestID)
-            .json(topic: topic, pageURL: link.config.pageURL)
-        let transport = link.transport
-        let send = Task<Bool, Never> { (try? await transport.publish(topic: topic, json: body)) != nil }
+        let send = Task<Bool, Never> { [weak self] in
+            guard !Task.isCancelled else { return false }
+            if link.config.companion != nil {
+                guard let self, self.approvalLink?.config == link.config,
+                      let kind = CompanionPush.Kind(rawValue: bucket) else { return false }
+                return await self.companion.send(.init(kind: kind, rid: requestID))
+            }
+            let topic = link.keys.alertTopic
+            let body = AlertMessage(kind: .needsYou, agentLabel: SoundAgent.label(bucket), requestId: requestID)
+                .json(topic: topic, pageURL: link.config.pageURL)
+            return (try? await link.transport.publish(topic: topic, json: body)) != nil
+        }
         let id = UUID()
         approvalSends[id] = send
         let sent = await withTaskCancellationHandler(operation: { await send.value }, onCancel: { send.cancel() })
@@ -543,7 +753,18 @@ final class PhoneNotifications {
 
     private func publish(_ body: [String: Any], to pairing: Pairing, delivery: Delivery,
                          id: UUID) async -> Result<Void, Failure> {
-        let sent = (try? await pairing.transport.publish(topic: pairing.subscription.topic, json: body)) != nil
+        let sent: Bool
+        if pairing.config.companion != nil {
+            let kind: CompanionPush.Kind
+            if case .event(let event) = delivery {
+                kind = CompanionPush.Kind(rawValue: event.bucket) ?? .bellhop
+            } else {
+                kind = .bellhop
+            }
+            sent = await companion.send(.init(kind: kind, rid: nil))
+        } else {
+            sent = (try? await pairing.transport.publish(topic: pairing.subscription.topic, json: body)) != nil
+        }
         guard !Task.isCancelled, pending[delivery.scope]?.id == id else { return .failure(.cancelled) }
         deliveryFailed = !sent
         if case .event(let event) = delivery {

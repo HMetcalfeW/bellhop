@@ -103,9 +103,10 @@ struct ApprovalHooks: ApprovalHooking {
 
     /// Whether the entry should be there, or nil when that depends on a phone setting that cannot be read.
     func wantsEntry(for agent: HookAgent) -> Bool? {
-        guard hooksOn(agent) else { return false }
-        if localOn(agent) { return true }
-        return phoneOn(agent)
+        let hooked = hooksOn(agent)
+        if hooked, localOn(agent) { return true }
+        guard let phone = phoneOn(agent) else { return nil }
+        return hooked && phone
     }
 
     func sync(_ agent: HookAgent, completion: @escaping (ApprovalSyncResult) -> Void) {

@@ -9,21 +9,94 @@ struct PhoneSettingsPage: View {
         MenuPage {
             switch model.phone.state {
             case .unpaired:
-                command("Set up phone alerts", action: .setup, chevron: true)
-                SettingsGroupFooter(text: "Get a notification when Claude or Codex needs you, finishes, or hits an error.")
+                command("Connect iPhone", action: .connectCompanion, place: .first, chevron: true)
+                command("Set up ntfy alerts", action: .setup, place: .last, chevron: true)
             case .unavailable:
                 unavailable
             case .paired(let preferences):
-                delivery(preferences)
-                moments(preferences)
-                externalSignals
-                device(preferences)
+                if let status = model.phone.companionStatus {
+                    companion(preferences, status: status)
+                } else {
+                    delivery(preferences)
+                    moments(preferences)
+                    externalSignals
+                    device(preferences)
+                }
                 if let status = model.phone.deliveryStatus { PhoneStatusLine(status: status) }
             }
         }
     }
 
     private var browsing: Bool { !model.phone.confirmingDisconnect }
+
+    private func companion(_ preferences: PhoneNotifications.Preferences, status: CompanionStatus) -> some View {
+        VStack(spacing: 0) {
+            PhoneSwitchRow(title: "Pause iPhone alerts and approvals", on: preferences.paused, action: .togglePaused, ui: ui,
+                           place: .only, enabled: browsing && model.phone.pendingStop == nil)
+            SettingsGroupFooter(text: preferences.paused
+                                ? "Resume on this Mac to receive private alerts on your iPhone."
+                                : "Lock-screen alerts contain no project names, prompts, or reply buttons.")
+            companionProgress(status)
+            if status == .ready { companionApprovals(preferences) }
+            companionDevice
+        }
+    }
+
+    private func companionProgress(_ status: CompanionStatus) -> some View {
+        VStack(spacing: 0) {
+            SettingsGroupHeader(title: "Private alerts").accessibilityAddTraits(.isHeader)
+            SettingsRow(place: .only) {
+                if status == .practicing {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                }
+                Text(status.title).font(.system(size: 13)).foregroundStyle(Theme.text1)
+                Spacer(minLength: 8)
+                if status == .needsPractice || status == .practiceFailed {
+                    PhoneButton(status == .practiceFailed ? "Retry practice" : "Send practice alert",
+                                action: .practiceCompanion, ui: ui,
+                                enabled: browsing && model.phone.canPracticeCompanion)
+                }
+            }
+            SettingsGroupFooter(text: status.detail)
+        }
+    }
+
+    private func companionApprovals(_ preferences: PhoneNotifications.Preferences) -> some View {
+        VStack(spacing: 0) {
+            SettingsGroupHeader(title: "Approve from iPhone").accessibilityAddTraits(.isHeader)
+            ForEach(Array(PhoneAlertAgent.allCases.enumerated()), id: \.element) { index, agent in
+                let place = RowPlace(index, of: PhoneAlertAgent.allCases.count)
+                let action = model.phone.companionApprovalAction(for: agent)
+                if action == .retryCompanionApprovalOff(agent) {
+                    command("Retry turning off \(agent.label) approval", action: .retryCompanionApprovalOff(agent),
+                            place: place, value: "Off for now", enabled: browsing)
+                } else {
+                    PhoneSwitchRow(title: agent.label, accessibilityTitle: "Approve \(agent.label) requests from iPhone",
+                                   on: preferences.approvalEnabled(bucket: agent.rawValue),
+                                   action: .toggleCompanionApproval(agent), ui: ui,
+                                   place: place, enabled: browsing && action != nil)
+                }
+            }
+            SettingsGroupFooter(text: "Eligible reads and edits can reach your iPhone while you’re away. Shell commands stay on this Mac.")
+        }
+    }
+
+    private var companionDevice: some View {
+        VStack(spacing: 0) {
+            if model.phone.confirmingDisconnect {
+                disconnectQuestion(place: .only)
+            } else if model.phone.pendingStop == .pause {
+                command("Retry saving pause", action: .retryPause, place: .first)
+                command("Disconnect iPhone…", action: .askDisconnect, place: .last)
+            } else if model.phone.pendingStop == .disconnect {
+                command("Retry disconnect…", action: .askDisconnect)
+            } else {
+                command("Pair again…", action: .askRepairCompanion, place: .first)
+                command("Disconnect iPhone…", action: .askDisconnect, place: .last)
+            }
+        }
+        .padding(.top, 16)
+    }
 
     private var unavailable: some View {
         VStack(spacing: 0) {
@@ -127,12 +200,12 @@ struct PhoneSettingsPage: View {
 
     private func disconnectQuestion(place: RowPlace) -> some View {
         SettingsRow(height: 48, place: place) {
-            Text("Stop sending alerts to this phone?")
+            Text(model.phone.confirmingRepair ? "Replace this iPhone pairing?" : "Stop sending alerts to this phone?")
                 .font(.system(size: 13)).foregroundStyle(Theme.text1)
                 .modifier(MovesVoiceOverHere())
             Spacer(minLength: 8)
             PhoneButton("Cancel", action: .cancelDisconnect, ui: ui)
-            PhoneButton("Disconnect", action: .confirmDisconnect, ui: ui)
+            PhoneButton(model.phone.confirmingRepair ? "Pair again" : "Disconnect", action: .confirmDisconnect, ui: ui)
                 .padding(.leading, 8)
         }
     }
@@ -161,6 +234,34 @@ struct PhoneSettingsPage: View {
         .phoneTarget(target, enabled: enabled)
         .accessibilityLabel(title)
         .accessibilityValue(value ?? "")
+    }
+}
+
+private extension CompanionStatus {
+    var title: String {
+        switch self {
+        case .waitingForSubscription: "Waiting for iPhone"
+        case .needsPractice: "Practice available"
+        case .practicing: "Waiting for practice reply"
+        case .practiceFailed: "Practice failed"
+        case .ready: "iPhone ready"
+        case .subscriptionExpired: "Alert access expired"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .waitingForSubscription:
+            "Open Bellhop from your iPhone Home Screen and enable alerts. If permission is blocked, follow the in-app instructions."
+        case .needsPractice, .practicing:
+            "Open the practice alert on iPhone, review the harmless example and tap Allow."
+        case .practiceFailed:
+            "Check that iPhone alerts are enabled and both devices are online, then retry."
+        case .ready:
+            "This Mac verified the practice reply."
+        case .subscriptionExpired:
+            "Open Bellhop on your iPhone to enable alerts again. If it can’t reconnect, pair again."
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 import Testing
 @testable import Bellhop
@@ -69,6 +70,7 @@ import Testing
         let model: SettingsModel
         var effects: [SettingsEffect] { effectLog.values }
         var copied: [String] { copies.values }
+        var pairingStarts: Int { pairingTransportCalls.values.count }
         var copySucceeds: Bool {
             get { copies.succeeds }
             set { copies.succeeds = newValue }
@@ -80,16 +82,28 @@ import Testing
         }
         private let effectLog = Log<SettingsEffect>()
         private let copies = Log<String>()
+        private let pairingTransportCalls = Log<Int>()
 
         init(paired: Bool = false, sends: Bool = true, failLoad: Bool = false, away: Bool = false,
+             storedConfig: RelayConfig? = nil,
+             previewCompanionStatus: CompanionStatus? = nil,
+             previewSetup: PhonePairing.State? = nil, previewAwaitingPhone: Bool = false,
              secret: Secret = Secret()) throws {
             self.secret = secret
-            let config = RelayConfig(secret: Data(repeating: 5, count: 32))
-            if paired { secret.data = try StrictJSON.encode(config) }
+            if let storedConfig {
+                secret.data = try StrictJSON.encode(storedConfig)
+            } else if paired {
+                secret.data = try StrictJSON.encode(RelayConfig(secret: Data(repeating: 5, count: 32)))
+            }
             secret.failLoad = failLoad
             let pairing = PhonePairing(clock: Clock(), randomBytes: { Data(repeating: 6, count: 32) },
-                                       makeTransport: { _, _ in throw TestFailure.unavailable })
-            phone = PhoneSettingsModel(pairing: pairing, copy: { [copies] topic in
+                                       makeTransport: { [pairingTransportCalls] _, _ in
+                pairingTransportCalls.values.append(1)
+                throw TestFailure.unavailable
+            })
+            phone = PhoneSettingsModel(pairing: pairing, previewSetup: previewSetup,
+                                       previewCompanionStatus: previewCompanionStatus,
+                                       previewAwaitingPhone: previewAwaitingPhone, copy: { [copies] topic in
                 copies.values.append(topic)
                 return copies.succeeds
             })
@@ -135,7 +149,7 @@ import Testing
     @Test func setupRequiresExplicitEnableAndTearsDownOnBackAndClose() throws {
         let rig = try Rig()
         #expect(rig.phone.rootValue == "Set up")
-        #expect(rig.model.keyRows == [.phone(.setup)])
+        #expect(rig.model.keyRows == [.phone(.connectCompanion), .phone(.setup)])
         rig.act(.confirmPairing)
         #expect(rig.secret.data == nil)
         rig.act(.setup)
@@ -315,10 +329,145 @@ import Testing
         #expect(rig.phone.summary(for: .claude, preferences: off) == "All alerts")
     }
 
-    @Test func withoutPairingThePageOnlyOffersSetup() throws {
+    @Test func withoutPairingThePageOffersBothSetupPaths() throws {
         let rig = try Rig()
         #expect(rig.phone.preferences == nil)
-        #expect(rig.model.keyRows == [.phone(.setup)])
+        #expect(rig.model.keyRows == [.phone(.connectCompanion), .phone(.setup)])
+    }
+
+    @Test func companionInstallDoesNotStartPairingUntilTheUserContinues() throws {
+        let rig = try Rig()
+        rig.model.islandClosed()
+        rig.act(.connectCompanion)
+        #expect(rig.model.isShown && rig.model.route == .phoneInstall)
+        #expect(PhonePairing.companionURL.absoluteString == "https://hmetcalfew.github.io/bellhop/remote/app/")
+        #expect(rig.pairingStarts == 0 && rig.phone.setupState == .idle)
+        #expect(!rig.effects.contains(.protectPhonePairing(true)))
+        rig.act(.confirmPairing)
+        #expect(rig.secret.data == nil && rig.pairingStarts == 0)
+        rig.act(.startCompanionPairing)
+        #expect(rig.model.route == .phonePairing && rig.phone.pairingCompanion)
+        #expect(rig.pairingStarts == 1 && rig.effects.contains(.protectPhonePairing(true)))
+        #expect(rig.model.keyRows == [.phone(.restart), .phone(.cancelPairing)])
+        rig.act(.manual)
+        #expect(rig.phone.setupState == .failed(.unavailable))
+        rig.act(.restart)
+        #expect(rig.pairingStarts == 2 && rig.phone.pairingCompanion)
+        rig.model.perform(.back)
+        #expect(rig.model.route == .phoneInstall && rig.phone.setupState == .idle)
+        #expect(rig.effects.last == .protectPhonePairing(false))
+        rig.act(.setup)
+        #expect(rig.model.route == .phonePairing && !rig.phone.pairingCompanion)
+    }
+
+    @Test(arguments: [false, true])
+    func companionComparisonStopsOfferingMacConfirmationOncePressed(awaitingPhone: Bool) throws {
+        let rig = try Rig(previewSetup: .compare(code: "241803"), previewAwaitingPhone: awaitingPhone)
+        rig.act(.connectCompanion)
+        rig.act(.startCompanionPairing)
+        #expect(rig.model.keyRows == (awaitingPhone
+                                      ? [.phone(.cancelPairing)]
+                                      : [.phone(.confirmPairing), .phone(.cancelPairing)]))
+        rig.act(.cancelPairing)
+        #expect(rig.model.route == .phone && rig.secret.data == nil)
+    }
+
+    @Test func verifiedCompanionPairingExposesContinueWithoutSendingAnNtfyTest() async throws {
+        let rig = try Rig(paired: true, previewCompanionStatus: .waitingForSubscription)
+        let phone = PhoneSettingsModel(previewSetup: .idle, previewCompanionStatus: .waitingForSubscription,
+                                       previewCompanionPairing: true)
+        phone.notifications = rig.notifications
+        let model = SettingsModel.demo(route: .phonePairing, phone: phone)
+        #expect(model.keyRows == [.phone(.continueCompanion)])
+        model.perform(.phone(.confirmPairing))
+        #expect(model.route == .phonePairing && rig.secret.saveCount == 0)
+        model.perform(.phone(.continueCompanion))
+        #expect(model.route == .phone && !phone.pairingCompanion)
+        #expect(!model.keyRows.contains(.phone(.sendTest)))
+        await model.settled()
+        #expect(rig.transport.messages.isEmpty)
+    }
+
+    @Test(arguments: [CompanionStatus.waitingForSubscription, .needsPractice, .practicing, .practiceFailed,
+                      .ready, .subscriptionExpired])
+    func onlyReadyUnpausedCompanionsOfferApprovalOptIns(status: CompanionStatus) throws {
+        let rig = try Rig(paired: true, previewCompanionStatus: status)
+        var updates: [PhoneAlertAgent: Bool] = [:]
+        rig.phone.setCompanionApproval = { updates[$0] = $1 }
+        #expect(rig.model.keyRows.contains(.phone(.practiceCompanion)) == (status == .needsPractice || status == .practiceFailed))
+        #expect(!rig.model.keyRows.contains(.phone(.subscription)))
+        #expect(!rig.model.keyRows.contains(.phone(.sendTest)))
+        #expect(!rig.model.keyRows.contains(.phone(.toggleExternalAlerts)))
+        #expect(updates.isEmpty)
+        rig.act(.toggleCompanionApproval(.claude))
+        #expect(updates == (status == .ready ? [.claude: true] : [:]))
+        rig.act(.toggleCompanionApproval(.codex))
+        #expect(updates == (status == .ready ? [.claude: true, .codex: true] : [:]))
+        updates.removeAll()
+        rig.act(.togglePaused)
+        rig.act(.toggleCompanionApproval(.claude))
+        #expect(updates.isEmpty && !rig.model.keyRows.contains(.phone(.practiceCompanion)))
+    }
+
+    @Test func anExistingPhoneShowsStatusAndPairAgainRequiresVerifiedDisconnect() throws {
+        let rig = try Rig(paired: true, previewCompanionStatus: .subscriptionExpired)
+        rig.model.islandClosed()
+        rig.act(.connectCompanion)
+        #expect(rig.model.route == .phone && rig.phone.rootValue == "Reconnect")
+        rig.act(.startCompanionPairing)
+        #expect(rig.pairingStarts == 0)
+        rig.act(.askRepairCompanion)
+        #expect(rig.model.keyRows == [.phone(.cancelDisconnect), .phone(.confirmDisconnect)])
+        rig.act(.cancelDisconnect)
+        #expect(rig.secret.data != nil && rig.pairingStarts == 0)
+        rig.act(.askRepairCompanion)
+        rig.secret.failDelete = true
+        rig.act(.confirmDisconnect)
+        #expect(rig.phone.confirmingRepair && rig.secret.data != nil && rig.pairingStarts == 0)
+        rig.secret.failDelete = false
+        rig.act(.confirmDisconnect)
+        #expect(rig.model.route == .phonePairing && rig.phone.pairingCompanion)
+        #expect(rig.secret.data == nil && rig.pairingStarts == 1)
+    }
+
+    @Test func legacyPairingCannotUseCompanionApprovalControls() throws {
+        let rig = try Rig(paired: true)
+        rig.phone.setCompanionApproval = { _, _ in Issue.record("Legacy pairing reached companion approval") }
+        rig.act(.toggleCompanionApproval(.claude))
+        #expect(!rig.model.keyRows.contains(.phone(.toggleCompanionApproval(.claude))))
+    }
+
+    @Test func aFailedDisarmOffersOnlyRetryOffForThatAgent() throws {
+        let receiver = P256.KeyAgreement.PrivateKey()
+        let subscription = WebPushSubscription(endpoint: "https://fixture.push.apple.com/fixture",
+                                               p256dh: Base64URL.encode(receiver.publicKey.x963Representation),
+                                               auth: Base64URL.encode(Data(repeating: 0, count: 16)))
+        var config = RelayConfig(secret: Data(repeating: 5, count: 32),
+                                 phoneKey: P256.Signing.PrivateKey().publicKey.x963Representation)
+        config.pageURL = PhonePairing.companionURL.absoluteString
+        config.companion = CompanionEnrollment(vapidKey: P256.Signing.PrivateKey().rawRepresentation,
+                                               subscription: subscription, practiced: true)
+        config.approval = ["claude": true]
+        let rig = try Rig(storedConfig: config)
+        var writes: [Bool] = []
+        rig.phone.setCompanionApproval = { [notifications = rig.notifications] agent, enabled in
+            writes.append(enabled)
+            try? notifications.setApprovalEnabled(enabled, bucket: agent.rawValue)
+        }
+        try #require(rig.phone.companionStatus == .ready)
+        rig.secret.failSave = true
+        rig.act(.toggleCompanionApproval(.claude))
+        #expect(rig.model.keyRows.contains(.phone(.retryCompanionApprovalOff(.claude))))
+        #expect(rig.model.keyRows.contains(.phone(.toggleCompanionApproval(.codex))))
+        #expect(!rig.model.keyRows.contains(.phone(.toggleCompanionApproval(.claude))))
+        rig.act(.toggleCompanionApproval(.claude))
+        #expect(writes == [false])
+        rig.secret.failSave = false
+        rig.act(.retryCompanionApprovalOff(.claude))
+        let saved = try JSONDecoder().decode(RelayConfig.self, from: #require(rig.secret.data))
+        #expect(!saved.approvalEnabled(bucket: "claude"))
+        #expect(writes == [false, false])
+        #expect(rig.model.keyRows.contains(.phone(.toggleCompanionApproval(.claude))))
     }
 
     @Test(arguments: [true, false])
@@ -354,7 +503,7 @@ import Testing
         rig.act(.askDisconnect)
         rig.secret.failDelete = false
         rig.act(.confirmDisconnect)
-        #expect(rig.secret.data == nil && rig.model.keyRows == [.phone(.setup)])
+        #expect(rig.secret.data == nil && rig.model.keyRows == [.phone(.connectCompanion), .phone(.setup)])
         #expect(rig.model.shrinking && rig.model.route == .phone)
     }
 
@@ -528,11 +677,12 @@ import Testing
             return host.fittingSize.height
         }
 
-        for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .equalCounts, .disconnect, .testError] {
+        for demo in [PhoneSettingsDemoState.configured, .externalOn, .paused, .equalCounts, .disconnect, .testError,
+                     .companionSubscribe, .companionPractice, .companionReady, .companionExpired] {
             let model = demo.makeModel()
             let height = fittingHeight(model)
-            #expect(height + SettingsMetrics.pageFoot <= SettingsLayout.phoneConfigured,
-                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(SettingsLayout.phoneConfigured)")
+            #expect(height + SettingsMetrics.pageFoot <= model.pageHeight,
+                    "\(demo): \(height) + \(SettingsMetrics.pageFoot) > \(model.pageHeight)")
         }
 
         let rig = try Rig(paired: true)
@@ -556,7 +706,7 @@ import Testing
         #expect(fittingHeight(rig.model) + SettingsMetrics.pageInset <= SettingsLayout.phoneConfigured)
 
         // Verify zero colour decoration on the configured, externalOn, and equalCounts Phone Settings pages.
-        for demo in [PhoneSettingsDemoState.configured, .externalOn, .equalCounts] {
+        for demo in [PhoneSettingsDemoState.configured, .externalOn, .equalCounts, .companionReady] {
             let model = demo.makeModel()
             ui.hovered = demo.hover.map { .settings($0) }
             let renderer = ImageRenderer(

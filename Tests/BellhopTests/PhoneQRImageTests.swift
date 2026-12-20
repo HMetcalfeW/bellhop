@@ -29,6 +29,20 @@ import Vision
         #expect(PhoneQRImage.snapshot(for: url, maxModules: 136) == nil)
     }
 
+    @MainActor
+    @Test func installCodeUsesOnlyThePublicCompanionAddress() throws {
+        let url = PhonePairing.companionURL
+        let image = try #require(PhoneQRImage.companionInstall(for: url, maxModules: 136))
+        #expect(image.width == 35 && image.height == 35)
+        #expect(PhoneQRImage.companionInstall(for: url, maxModules: 34) == nil)
+        let pairing = try #require(URL(string: url.absoluteString + "#example-pairing"))
+        #expect(PhoneQRImage.companionInstall(for: pairing, maxModules: 136) == nil)
+        #expect(PhoneQRImage.snapshot(for: pairing, maxModules: 136) == nil)
+        if MTLCreateSystemDefaultDevice() != nil {
+            #expect(try payloads(in: image).contains(url.absoluteString))
+        }
+    }
+
     @Test func nativeImageDecodesTheSuppliedURLWhenTheRendererIsAvailable() throws {
         let address = "https://live-qr-test.example/remote/#sample-native-qr"
         let url = try #require(URL(string: address))

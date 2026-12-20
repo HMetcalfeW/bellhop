@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
+# Run the whole suite: Swift Testing, hook end-to-end, phone browser, release packaging and cask generation.
 #   scripts/test.sh                       everything
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
@@ -311,6 +311,7 @@ if [ "$what" != unit ]; then
 fi
 
 if [ "$what" = all ]; then
+  stage "phone browser" guarded_stage node --test docs/remote/
   stage "release" guarded_stage bash "$stages/test-release.sh"
   stage "release-workflow" guarded_stage bash "$stages/test-release-workflow.sh"
   stage "cask" guarded_stage bash "$stages/test-homebrew-cask.sh"

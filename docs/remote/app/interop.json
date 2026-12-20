@@ -1,0 +1,25 @@
+{
+  "deriveInput": "397d3Nva2djX1tXU09LR0M_OzczLysnIx8bFxMPCwcA",
+  "pid": "00807f617ad62a08",
+  "publicKey": "BC2-kjYsz2zJyIMOxo1mZcvurmr-LOmSirzS5ThyyTI5xBDxw11Nr3r7TAcGeRSsW8tguxCLVZaraLB7_Lm7MPQ",
+  "confirm": {
+    "v": 1,
+    "t": "confirm",
+    "nonce": "EREREREREREREREREREREQ"
+  },
+  "envelope": {
+    "v": 1,
+    "t": "companion",
+    "p": "00807f617ad62a08",
+    "box": "CgoKCgoKCgoKCgoKgp1BACAYPAAIw5zcS26F7KkeglaP1dkQHZG1Uk_9gapirjgMOfc6as61qkDn5A3AlgIYtz1D7fxQ8rBoPghZSpW-tHh0eQ",
+    "sig": "a7eIUpE6hexPslZXZUZcBhGSGv78PcOImB6_N3Tl7MglaaEbfkSIwzBzYVLttMr4X08q6GT62XzefshLDbavow"
+  },
+  "paired": {
+    "v": 1,
+    "t": "paired",
+    "nonce": "EREREREREREREREREREREQ",
+    "key": "BC2-kjYsz2zJyIMOxo1mZcvurmr-LOmSirzS5ThyyTI5xBDxw11Nr3r7TAcGeRSsW8tguxCLVZaraLB7_Lm7MPQ",
+    "challenge": "JSUlJSUlJSUlJSUlJSUlJQ"
+  },
+  "pairedBox": "CwsLCwsLCwsLCwsLoulTFpoUiMxv5yKDir7xf54o4zwi7rxELFbOtLpUuY1gM2e-2NuBW_nfQOd2HXgscRELJFWkoC1MB1wM931Gu7O566aWZ0WINed5k4vEPiMHcDOyil688hJiwltRI7K6oX4zRPzGVBR1NgpHNlEgIETxST-KtSqrh-ZVQWNrSmQbe3tBnEZEtreiksrkY0cU75N5sQ6IwVxKFs7AaKoRdVDRL2I13fbLApLCvctRi7BCMCLM6nndUgbJWvs9gEcrhGKtQv1WiwmVxQ"
+}

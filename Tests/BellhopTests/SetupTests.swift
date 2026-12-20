@@ -289,7 +289,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
     @Test func onAndOffSayWhatHappensAfterARestart() {
         #expect(login(SetupLogin(on: true)) == SetupLoginRow(on: true, status: "Bellhop opens when you log in", dot: nil))
-        #expect(login(SetupLogin(on: false)) == SetupLoginRow(on: false, status: "Bellhop won’t open after a restart", dot: nil))
+        #expect(login(SetupLogin(on: false)) == SetupLoginRow(on: false, status: "Bellhop stays closed when you log in", dot: nil))
     }
 
     @Test func aFailureShowsInTheRowWithARedDot() {
@@ -310,18 +310,25 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
     @Test func theBackupLineIsTheDefault() {
         let g = guide(inputs())
-        #expect(g.footer == "Bellhop saves a backup first and changes nothing else.")
+        #expect(g.footer == "Connect backs up existing configuration before installing hooks.")
         #expect(g.link == SetupLink(label: "Details", action: .openDetails))
         #expect(!g.footerIsProblem)
     }
 
     @Test func aConnectedAgentChangesTheFooterToTheRestartNote() {
-        for i in [inputs(claude: full), inputs(codex: .active), inputs(codex: .needsReload)] {
+        for i in [inputs(claude: full), inputs(codex: .active)] {
             let g = guide(i)
             #expect(g.footer == "Sessions that were already open won’t show until you restart them.")
             #expect(g.link.action == .openDetails)
             #expect(!g.footerIsProblem)
         }
+    }
+
+    @Test func codexReloadInstructionsCoverEditorSessions() {
+        let g = guide(inputs(codex: .needsReload))
+        #expect(g.footer == "Restart Codex or use Developer: Reload Window in the editor.")
+        #expect(g.link.action == .openDetails)
+        #expect(!g.footerIsProblem)
     }
 
     @Test(arguments: [
@@ -369,7 +376,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     @Test func aRetryInFlightDoesNotShowTheOldFailure() {
         let g = guide(inputs(claude: failed, running: [.claude: .installing], failure: .invalidFile))
         #expect(!g.footerIsProblem)
-        #expect(g.footer == "Bellhop saves a backup first and changes nothing else.")
+        #expect(g.footer == "Connect backs up existing configuration before installing hooks.")
         let codex = guide(inputs(codex: .untrusted, running: [.codex: .installing]))
         #expect(!codex.footerIsProblem)
     }
@@ -426,7 +433,8 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
             #expect(!g.leadText.lowercased().contains("hook"), "lead: \(g.leadText)")
             let footer = g.footer.lowercased()
             if footer.contains("hook") {
-                #expect(footer == "check that ~/.codex/hooks.json is valid json and writable, then try again.", "footer: \(g.footer)")
+                #expect(footer == "check that ~/.codex/hooks.json is valid json and writable, then try again."
+                        || footer == "connect backs up existing configuration before installing hooks.", "footer: \(g.footer)")
             }
         }
     }

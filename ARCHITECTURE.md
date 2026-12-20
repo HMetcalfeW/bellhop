@@ -31,7 +31,9 @@ jumps to the session's terminal.
         |
         +-- decide.sock <-- `bellhop-hook await` / `codex-await` (Allow and Deny in the island,
         |       |           and phone approval; each opt-in, nothing listens while both are off)
-        |       +--> ntfy server (HTTPS) <--> phone page (docs/remote), end-to-end encrypted
+        |       +--> ntfy (HTTPS) <--> legacy phone page and iPhone Home Screen app
+        |       |    (encrypted request details, signed replies)
+        |       +--> Apple Web Push --> iPhone Home Screen app (generic alerts)
         |
         +-- external.sock <-- local external signals (opt-in, off by default)
         |       ExternalEventServer -> ExternalNoticeStore
@@ -73,14 +75,14 @@ is open.
 | App type | Agent app (`LSUIElement`): no Dock icon, no window | `Resources/Info.plist` |
 | Concurrency | Grand Central Dispatch (`DispatchQueue`, `DispatchSource` for sockets and timers), `@MainActor` for UI state, `async`/`await` for networking and the relay, the `@Observable` macro (Observation) for models. No Combine | `Sources/Bellhop` |
 | Persistence | `UserDefaults`, JSON files in `~/Library/Application Support/Bellhop`, two Keychain items of its own (the phone pairing and, if the user pastes one, the Smart Titles API key) | see section 3 |
-| Testing | Swift Testing (`import Testing`, `@Test`, `@Suite`) in `Tests/BellhopTests`; bash and python3 end-to-end scripts (`scripts/test-*.sh`, `scripts/test-task-hook.py`) | `Tests/`, `scripts/test.sh` |
+| Testing | Swift Testing (`import Testing`, `@Test`, `@Suite`) in `Tests/BellhopTests`; bash and python3 end-to-end scripts (`scripts/test-*.sh`, `scripts/test-task-hook.py`); Node.js 22 or later with the built-in test runner and Web Crypto for both phone browser suites | `Tests/`, `scripts/test.sh`, `docs/remote/` |
 | Build | SwiftPM only. Command Line Tools are enough; there is no Xcode project. `scripts/build.sh` builds a release and assembles the `.app` | `Package.swift`, `scripts/build.sh`, `scripts/assemble-app.sh` |
 | Packaging | `scripts/assemble-app.sh` copies the `Bellhop` and `bellhop-hook` executables, `Resources/Info.plist` and `Resources/AppIcon.icns` into `Bellhop.app`. A release is a universal binary (`arm64` and `x86_64`, `lipo`) in a zip named `Bellhop-<version>-<build>.zip` | `scripts/assemble-app.sh`, `scripts/release.sh` |
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
-| CI | GitHub Actions runs "Swift and hook tests" and "Static checks" on every PR to `main`. The `macos-26` job runs `scripts/test.sh` and a zero-warning release build, and restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. Both jobs become required at the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover). A `Which checks apply` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips `Swift and hook tests` for a docs-only PR by design; every push to `main` and the nightly run always run it. The macOS job also runs nightly on `main`; that scheduled run has a Linux report job that opens, updates and closes one GitHub issue for the ongoing failure. The release workflow checks the tag on `ubuntu-latest` and signs, notarizes and publishes on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/lint.yml`, `.github/workflows/release.yml`, `scripts/ci-changes.sh` |
+| CI | GitHub Actions runs "Swift and hook tests" and "Static checks" on every PR to `main`. The `macos-26` job runs `scripts/test.sh` and a zero-warning release build, and restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. Both jobs become required at the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover). A `Which checks apply` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips `Swift and hook tests` for a docs-only PR by design. Every push to `main` and the nightly run always run it. The nightly Linux report job opens, updates and closes one GitHub issue for the ongoing failure. The release workflow checks the tag and runs the phone browser tests on `ubuntu-latest` before signing, notarizing and publishing on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/lint.yml`, `.github/workflows/release.yml`, `scripts/ci-changes.sh` |
 | Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
-| Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
+| Phone clients | The legacy ntfy page and an installable iPhone Home Screen app use plain HTML, CSS, ES modules, Web Crypto and IndexedDB. The Home Screen app also uses a web app manifest, scoped Service Worker, Cache Storage, Push and Notifications APIs. In-app QR scanning uses `getUserMedia` and the browser's `BarcodeDetector` where available. iPhone Camera and manual link paste provide a fallback. No bundled or network-loaded third-party code | `docs/remote/`, `docs/remote/app/` |
 
 ## 3. Dependencies
 
@@ -111,14 +113,14 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | QuartzCore | Motion and animation |
 | AVFoundation | `AVAudioPlayer` for alert sounds, waveform and clip rendering |
 | iTunesLibrary | `ITLibrary`, to list the user's songs as alert-sound choices (needs `NSAppleMusicUsageDescription`) |
-| CryptoKit | AES-GCM, HKDF, HMAC and P-256 for the phone relay; a SHA-256 cache key in `SmartText.swift` |
+| CryptoKit | AES-GCM, HKDF, HMAC and P-256 for the phone relay, P-256 ECDH and ES256 for direct Web Push, and a SHA-256 cache key in `SmartText.swift` |
 | Security | The login Keychain items Bellhop created: the phone pairing and the Smart Titles API key (`KeychainSecretStore.swift`) |
 | ServiceManagement | `SMAppService.mainApp`, for Open at Login |
 | Carbon.HIToolbox | `RegisterEventHotKey`, the global Control-Option-B shortcut |
 | SQLite3 | Read-only access to Codex's `state_5.sqlite` (also linked through `linkedLibrary("sqlite3")`) |
 | UniformTypeIdentifiers | File types for the sound and command choosers |
 | os | `Logger` (the jump and motion logs) |
-| CoreFoundation | Low-level helpers in `StatusLineTap.swift` and `ClaudeStatusLine.swift` |
+| CoreFoundation | Low-level helpers in `StatusLineTap.swift` and `ClaudeStatusLine.swift`, and JSON number type checks in `CompanionProtocol.swift` |
 | FoundationModels | Apple's on-device language model, for the Smart Titles On-Device source: `SystemLanguageModel` for its status and `LanguageModelSession` for one title request, behind the `OnDeviceModel` seam in `SmartOnDevice.swift`. The import and every use sit under `#if canImport(FoundationModels)` and `#available(macOS 26, *)` (checked once, in `OnDeviceModels.live()`), and the framework is weak-linked (`LC_LOAD_WEAK_DYLIB`), so `Package.swift` is unchanged and older macOS versions launch. It sends nothing: the model runs on this Mac with no key and no network, and it writes titles only |
 
 ### 3.3 Programs invoked at runtime
@@ -144,21 +146,33 @@ kitty, Ghostty, Warp, and the editors VS Code, VS Code Insiders, VSCodium, Curso
 Terminal and iTerm2 are focused by tab through AppleScript; WezTerm and kitty by pane through their
 CLIs; the rest come forward as an app.
 
+The generated Homebrew cask runs `/bin/ps` to check for a foreground terminal and
+`/usr/bin/osascript -l JavaScript` (JavaScript for Automation with AppKit's `NSWorkspace`)
+to check for an active desktop and existing Bellhop copies. If its preflight and postflight
+establish a fresh interactive desktop install, it calls `/usr/bin/env -i /usr/bin/open`
+with the exact installed bundle path. macOS still handles the launch and its security prompts.
+See `scripts/update-homebrew-cask.py`.
+
 ### 3.4 External services
 
-The app talks to the network in four places. ntfy, the iTunes Search API and the Anthropic API are
-opt-in or user-triggered. The `gh` lookup is on by default when `gh` is installed, and **Settings → Show pull
-requests (uses GitHub CLI)** turns it off.
+The relay, Apple Web Push, the iTunes Search API and the Anthropic API are opt-in or
+user-triggered. The `gh` lookup is on by default when `gh` is installed, and **Settings → Show
+pull requests (uses GitHub CLI)** turns it off.
 
 | Service | What is sent | When |
 |---|---|---|
-| ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
+| ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted pairing messages, request details, companion controls and receipts, and signed replies. Legacy ntfy alerts are clear-text event categories | During setup and while a phone is paired. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift`, `CompanionConnection.swift` |
+| Apple Web Push (HTTPS endpoints under `.push.apple.com`) | An encrypted generic event category and, for a specific request, an opaque request ID. The Mac sends directly to the installed web app's subscription with RFC 8291 encryption and RFC 8292 VAPID | After the user enables alerts in the Home Screen app and the signed enrollment is verified. `WebPush.swift`, `CompanionConnection.swift`, `docs/remote/app/worker.mjs` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
 
-The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
-`RelayConfig.defaultPageURL`; its source is `docs/remote/`).
+GitHub Pages serves the phone clients over HTTPS at
+`https://hmetcalfew.github.io/bellhop/remote/` (the default `RelayConfig.defaultPageURL`) and
+its `app/` subdirectory. The Home Screen app's service worker caches an explicit list of
+static assets, including the shared relay module. The pairing link carries its secret in the
+fragment, and relay traffic and request bodies stay out of the service worker cache. See the
+[remote protocol](docs/remote/PROTOCOL.md).
 
 The app never calls usage or OAuth endpoints and never reads `~/.codex/auth.json` or other
 credentials. Usage readings come only from files the agents write locally.
@@ -183,7 +197,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `~/.codex/sessions/` | Read only | Codex rollout files, for titles and usage |
 | `~/Library/Application Support/Bellhop/` | Read and write | `bellhop.sock`, `decide.sock`, `external.sock` (opt-in, off by default), `sessions/` (the spool), `usage/`, `launch/`, `sound-settings.json`, `Sounds/`, `relay-audit.jsonl` |
 | App preferences (`UserDefaults`) | Read and write | Settings such as hover-open and the setup flag |
-| Login Keychain, service `dev.bellhop.app.relay` | Read and write | The phone pairing record |
+| Login Keychain, service `dev.bellhop.app.relay` | Read and write | The phone pairing record, including the companion's VAPID private key and verified push subscription when enrolled |
 | Login Keychain, service `dev.bellhop.app.smart`, account `anthropic-api-key` | Read and write | The Anthropic API key the user pasted from the clipboard. Not synchronised, `AfterFirstUnlockThisDeviceOnly`. Written by Paste Key and deleted by Remove; choosing Off leaves it. Only its last four characters are kept in `UserDefaults` (`smart.keyHint`), beside `smart.provider`, `smart.model`, `smart.commandPath` and `smart.commandModel` |
 | `~/Library/Application Support/Bellhop/smart-titles.json` | Read and write | Smart Titles cache: titles by session id, and the day's request count. Mode 0600, written through a temporary file and `rename`. Never prompts or keys. Entries older than 14 days are dropped on load. Choosing Off clears every smart title and deletes the file |
 
@@ -197,7 +211,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
 | `Resources/` | `Info.plist`, `AppIcon.icns`, `Release.entitlements`; `ThirdPartyLicenses/` arrives with the first third-party package |
-| `docs/` | `screens/` (committed renders), `remote/` (the phone page and `PROTOCOL.md`, its wire protocol), `releasing.md`, `TODO.md` |
+| `docs/` | `screens/` (committed renders), `remote/` (legacy phone page, Home Screen app and wire protocol), `releasing.md`, `TODO.md` |
 | `.github/workflows/` | `macos-tests.yml`, `lint.yml` and `release.yml` |
 | `.agents/skills/` | Repo skills for coding agents; `.claude/skills/` links to them |
 
