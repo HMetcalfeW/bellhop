@@ -241,10 +241,10 @@ guarded() {
 # a signal and by the guard.
 guarded_stage() { guarded /dev/null -- "$@" || return 1; return "$guard_code"; }
 
-# Read source fields from Swift Testing's events so console output, test arguments and issue
-# messages never become annotation text. Keep room for the stage summary and later CI steps.
+# Prefer Swift Testing's source fields. Older or incomplete event streams can fall back to
+# verified console locations or suite declarations. The annotation messages are fixed.
 annotate_swift_failures() {
-  python3 -I - "$events_file" 2>/dev/null <<'PY'
+  python3 -I - "$events_file" "$swift_log" "$swift_watchdog" 2>/dev/null <<'PY'
 import json
 from pathlib import Path
 import re
@@ -256,8 +256,19 @@ def field(value, key):
 def coordinate(value):
     return type(value) is int and 1 <= value <= 999999
 
-seen = set()
-with open(sys.argv[1], "rb") as events:
+root = Path("Tests/BellhopTests")
+filename = r"[A-Za-z0-9_]+\.swift"
+identifier = r"[A-Za-z_][A-Za-z0-9_]*"
+watchdog = sys.argv[3] == "1"
+
+def test_file(name):
+    if re.fullmatch(filename, name):
+        file = root / name
+        if not file.is_symlink() and file.is_file():
+            return file
+    return None
+
+def issue_locations(events):
     for raw in events:
         try:
             record = json.loads(raw)
@@ -271,22 +282,87 @@ with open(sys.argv[1], "rb") as events:
             continue
         source = field(issue, "sourceLocation")
         file_id = field(source, "fileID")
-        if not isinstance(file_id, str) or not re.fullmatch(r"BellhopTests/[A-Za-z0-9_]+\.swift", file_id):
+        if not isinstance(file_id, str) or not file_id.startswith("BellhopTests/"):
             continue
-        file = Path("Tests") / file_id
+        file = test_file(file_id[len("BellhopTests/"):])
         source_path = field(source, "_filePath")
-        if source_path not in (None, str(file), str(file.absolute())) or file.is_symlink() or not file.is_file():
+        if file is None or source_path not in (None, str(file), str(file.absolute())):
             continue
         line, column = field(source, "line"), field(source, "column")
         if not coordinate(line) or (column is not None and not coordinate(column)):
             continue
+        yield file, line, column
+
+def console_locations(log):
+    issue = re.compile(r'^✘ Test (?:[\w]+\([\w:]*\)|"[^"\r\n]+") recorded an issue (.*)$')
+    position = re.compile(rf"(?:^|(?<= ))at (\S+\.swift):([1-9][0-9]{{0,5}})(?::([1-9][0-9]{{0,5}}))?(?=:(?: |$)|$)")
+    for text in log:
+        match = issue.match(text)
+        if not match:
+            continue
+        detail = match[1]
+        location = position.match(detail)
+        if location is None and re.match(r"with [1-9][0-9]* arguments? ", detail):
+            matches = list(position.finditer(detail))
+            if len(matches) == 1:
+                location = matches[0]
+        if location and (file := test_file(location[1])):
+            yield file, int(location[2]), int(location[3]) if location[3] else None
+
+def suite_locations(log):
+    failed_suite = re.compile(rf"✘ Suite ({identifier}) failed after [0-9]+(?:\.[0-9]+)? seconds?\b.*")
+    unfinished_suite = re.compile(rf"  Suite ({identifier})")
+    requests = {}
+    unfinished = False
+    for text in log:
+        text = text.rstrip("\n")
+        if watchdog and text == "Started and not finished:":
+            unfinished = True
+            continue
+        if unfinished and not text.startswith("  "):
+            unfinished = False
+        if unfinished and (match := unfinished_suite.fullmatch(text)):
+            requests[match[1]] = "Swift test watchdog reported an unfinished suite."
+        if (match := failed_suite.fullmatch(text)):
+            requests.setdefault(match[1], "Swift Testing reported a failed suite.")
+    if not requests:
+        return
+    attribute = rf"@{identifier}(?:\([^\n)]*\))?\s+"
+    declaration = re.compile(
+        rf"(?m)^[ \t]*(?:{attribute})*@Suite(?:\([^\n)]*\))?\s+(?:{attribute})*"
+        rf"(?:(?:final|private|fileprivate|internal|public)\s+)*(?:struct|class|enum) ({identifier})\b"
+    )
+    for path in sorted(root.glob("*.swift")):
+        if not (file := test_file(path.name)):
+            continue
+        source = file.read_text(encoding="utf-8", errors="replace")
+        for suite in declaration.finditer(source):
+            if suite[1] in requests:
+                yield file, source.count("\n", 0, suite.start(1)) + 1, requests[suite[1]]
+
+def emit(locations):
+    seen = set()
+    for file, line, column, message in locations:
         location = f"file={file},line={line}" + (f",col={column}" if column is not None else "")
         if location in seen:
             continue
         seen.add(location)
-        print(f"::error {location}::Swift Testing recorded a failure.")
+        print(f"::error {location}::{message}")
         if len(seen) == 5:
             break
+    return bool(seen)
+
+def emit_issues(locations):
+    return emit((*location, "Swift Testing recorded a failure.") for location in locations)
+
+if sys.argv[1]:
+    with open(sys.argv[1], "rb") as events:
+        if emit_issues(issue_locations(events)):
+            sys.exit(0)
+with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
+    if not emit_issues(console_locations(log)):
+        log.seek(0)
+        emit((file, line, None, message) for file, line, message in suite_locations(log))
 PY
 }
 
@@ -295,6 +371,7 @@ unit_stage() {
   local code count last
   local flags=()
   local CLT=/Library/Developer/CommandLineTools/Library/Developer
+  swift_failure="swift test could not start."
   if [ -d "$CLT/Frameworks/Testing.framework" ]; then
     flags=(-Xswiftc -F"$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
@@ -311,24 +388,32 @@ unit_stage() {
   # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
   # it carries no colour codes) and drop thousands separators.
   last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
-  rm -f "$swift_log"; swift_log=""
   count="$(grep -Eo 'with [0-9,]+' <<<"$last" | tr -dc '0-9' || true)"
   if [ "$code" -ne 0 ]; then
+    swift_failure="swift test exited $code."
+    if [ "$code" -eq 124 ] && grep -Eq '^FAIL: no output for [0-9]+ s$' "$swift_log"; then
+      swift_failure="swift test exited 124 after the test watchdog timed out."
+      swift_watchdog=1
+    fi
     note "swift test exited $code"
     return 1
   fi
   if [ -z "$count" ]; then
+    swift_failure="swift test exited 0 without reporting a test count."
     note "FAIL: swift test printed no \"Test run with N tests\" line, so it may have run nothing (see the Command Line Tools note in AGENTS.md)"
     return 1
   fi
   case "$last" in *" passed"*) ;; *)
+    swift_failure="swift test exited 0 but reported a failed test run."
     note "FAIL: swift test exited 0 but its last count line does not say passed: $last"
     return 1 ;;
   esac
   if [ "$count" -lt "$min_tests" ]; then
+    swift_failure="swift test exited 0 but ran fewer tests than the configured minimum."
     note "FAIL: swift test ran $count tests, below the floor of $min_tests (BELLHOP_TEST_MIN_TESTS)"
     return 1
   fi
+  swift_failure=""
   note "swift test ran $count tests (floor $min_tests)"
 }
 
@@ -340,11 +425,16 @@ hook_build_stage() {
   return "$guard_code"
 }
 
+swift_failure=""
+swift_watchdog=0
 if [ "$what" != hook ]; then
   stage "swift tests" unit_stage
-  if [ "${GITHUB_ACTIONS:-}" = true ] && [ ${#failed[@]} -gt 0 ] && [ -s "$events_file" ]; then
+  if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$swift_failure" ] &&
+    { [ -s "$events_file" ] || [ -s "$swift_log" ]; }; then
     annotate_swift_failures || true
   fi
+  [ -z "$swift_log" ] || rm -f "$swift_log" || true
+  swift_log=""
   [ -z "$events_file" ] || rm -f "$events_file" || true
   events_file=""
 fi
@@ -387,7 +477,7 @@ if [ ${#failed[@]} -gt 0 ]; then
   for n in "${failed[@]}"; do names="${names:+$names, }$n"; done
   echo "FAILED: $names"
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
-    printf '::error::Failed test stages: %s\n' "$names"
+    printf '::error::Failed test stages: %s%s\n' "$names" "${swift_failure:+. $swift_failure}"
   fi
   exit 1
 fi
