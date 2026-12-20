@@ -135,8 +135,9 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 |---|---|---|
 | `/usr/bin/osascript` | Focus the right Terminal or iTerm2 tab, open a new task, resume a session | `Jumper.swift`, `TaskLauncher.swift` |
 | `/usr/bin/open` | Relaunch the app after an update or restart | `StatusNotices.swift` |
-| `codex` | `codex app-server` (hook trust and status) from `bellhop-hook`; New Task starts it. Found in `/opt/homebrew/bin`, `/usr/local/bin`, `PATH`, and the copies bundled inside the VS Code and Cursor `openai.chatgpt-*` extensions | `CodexRPC.swift`, `TaskCommand.swift`, `CodexLocator.swift` |
-| `claude` | Detected on `PATH` to know Claude Code is installed; New Task starts it | `Setup.swift`, `TaskCommand.swift` |
+| `codex` | `codex app-server` (hook trust and status and opt-in `account/rateLimits/read`) from `bellhop-hook`; New Task starts it. Found in `/opt/homebrew/bin`, `/usr/local/bin`, `PATH`, and the copies bundled inside the VS Code and Cursor `openai.chatgpt-*` extensions | `CodexRPC.swift`, `TaskCommand.swift`, `CodexLocator.swift` |
+| `claude` | Detected on `PATH` to know Claude Code is installed. New Task starts it. Idle quota refresh uses the fixed `/usage` command in JSON print mode with tools and session persistence disabled, on version 2.1.353 or later | `Setup.swift`, `TaskCommand.swift`, `IdleUsageReader.swift` |
+| `agy` | Version 1.5.22 and later support `agy usage --json` for idle quota refresh. Bellhop keeps the Gemini five-hour and weekly windows | `IdleUsageReader.swift`, `AgyUsage.swift` |
 | `gh` (GitHub CLI) | `gh pr list` in a session's folder to label rows with pull requests; skipped when `gh` is not installed, and the setting is on by default. Apart from the app, `scripts/gate.sh` runs `gh repo view` and `gh api` only with `--post-status`, to read the repository name and post one commit status for the commit it gated | `PullRequests.swift`, `scripts/gate.sh` |
 | `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the Claude Code and Antigravity CLI usage status lines | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
 | `wezterm`, `kitty`, `tmux` | Focus a pane or window (`wezterm cli activate-pane`, `kitty @ focus-window`, `tmux select-pane` and friends) | `Jumper.swift` |
@@ -164,12 +165,14 @@ requests (uses GitHub CLI)** turns it off.
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
+| Claude, Codex and Antigravity providers through their installed CLIs | Read-only quota checks. The CLIs handle authentication and any provider requests. Bellhop retains only quota windows and observation times in memory | Off by default. Requires **Settings → General → Refresh usage while idle** and each provider’s usage setting. Claude and Antigravity also require Bellhop’s status line. `IdleUsageReader.swift`, `TaskUsage.swift` |
 
 The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
 `RelayConfig.defaultPageURL`; its source is `docs/remote/`).
 
-The app never calls usage or OAuth endpoints and never reads `~/.codex/auth.json` or other
-credentials. Usage readings come only from files the agents write locally.
+The app never calls usage or OAuth endpoints directly and never reads `~/.codex/auth.json` or other
+credentials. Idle refresh prefers local usage files and considers the CLI when a window has reset or
+local data is missing or at least 11 minutes old. Failed checks preserve the previous observation time.
 
 ### 3.5 Files Bellhop reads and writes
 

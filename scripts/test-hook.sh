@@ -797,7 +797,7 @@ rm -rf "$T/.cursor" "$T/override" "$T/plain" "${LK:?}"
 echo "== ownership rule: lookalikes are neither trusted nor stripped"
 # A stand-in app-server: hooks/list reads hooks.json, config/batchWrite records what was trusted.
 cat > "$T/fake-codex.py" <<'PY'
-import json, os, sys, time
+import json, os, signal, sys, time
 home, log = os.environ["CODEX_HOME"], os.environ["FAKE_LOG"]
 open(os.environ["FAKE_ENV"], "w").write("\n".join(sorted(os.environ)) + "\n")
 open(os.environ["FAKE_CALLS"], "a").write(" ".join(sys.argv[1:]) + "\n")
@@ -870,7 +870,7 @@ KNOWN = {"initialize": {"clientInfo", "capabilities"}, "hooks/list": {"cwds"},
          "config/batchWrite": {"edits", "reloadUserConfig", "expectedVersion", "filePath"},
          "model/list": {"limit", "includeHidden", "cursor"},
          "config/read": {"includeLayers", "cwd"}, "permissionProfile/list": {"cwd", "cursor", "limit"},
-         "configRequirements/read": None}
+         "configRequirements/read": None, "account/rateLimits/read": None}
 
 def bad(why):
     open(BAD, "a").write(why + "\n")
@@ -988,6 +988,25 @@ for line in sys.stdin:
     if KNOWN[method] is not None and not set(params or {}) <= KNOWN[method]:
         bad("%s: unknown parameter(s) %s" % (method, sorted(set(params) - KNOWN[method])))
         reply_error(msg["id"], "SECRET-FAKE-ERROR parameters")
+        continue
+    if method == "account/rateLimits/read":
+        assert msg["params"] is None
+        print("SECRET-FAKE-USAGE-DIAGNOSTIC", file=sys.stderr, flush=True)
+        m = hs_mode("usage")
+        if m == "error":
+            reply_error(msg["id"], "SECRET-FAKE-USAGE-ERROR")
+        elif m == "hang":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            open(os.environ["FAKE_APPPID"], "w").write(str(os.getpid()))
+            signal.pause()
+        elif m == "exit":
+            sys.exit(0)
+        else:
+            # Exercise notifications and the reply arriving together in the read buffer.
+            notice = '{"method":"account/rateLimits/updated","params":{}}\n'
+            reply = '{"id": %d, "result": %s}\n' % (msg["id"], hs_text("usage.json"))
+            payload = (notice + notice + reply).encode()
+            assert os.write(sys.stdout.fileno(), payload) == len(payload)
         continue
     if method == "config/batchWrite" and any(not str(e.get("keyPath", "")).startswith("hooks.state")
                                              for e in (params or {}).get("edits") or []):
@@ -1304,6 +1323,133 @@ check "models/missing: nothing on stdout" test ! -s "$T/m.out"
 check "models/missing: says codex was not found" grep -q 'codex not found' "$T/m.err"
 check "models/rules: no file under Sources names auth.json" bash -c "! grep -rq 'auth\\.json' Sources"
 rm -f "$T/app-mode" "$T/models-mode"
+
+echo "== codex-usage: the generic quota, the RPC allowlist and silent failure"
+if python3 -I - "$HOOK" "$FC" "$T" <<'PY'
+import json, os, select, signal, subprocess, sys, time
+from pathlib import Path
+
+hook, codex, directory = sys.argv[1:]
+tmp = Path(directory)
+home, fixtures = tmp / "usage-home", tmp / "hs"
+home.mkdir()
+fixtures.mkdir(exist_ok=True)
+env = dict(os.environ, CODEX_HOME=str(home), BELLHOP_CODEX=codex)
+calls, methods, bad, pid = (tmp / name for name in ("fake-calls.log", "fake-methods.log", "fake-bad.log", "fake-app-pid"))
+mode_file = fixtures / "usage.mode"
+reply_file = fixtures / "usage.json"
+epoch_delta = 978307200  # Swift's default Date JSON encoding uses the 2001 reference date.
+short = {"usedPercent": 21, "windowDurationMins": 300, "resetsAt": 1800000000}
+long = {"usedPercent": 59, "windowDurationMins": 10080, "resetsAt": 1800300000}
+model = {"limitId": "codex-model", "primary": {"usedPercent": 99}}
+legacy = {"primary": short, "secondary": long}
+
+def run(name, result, expected=None, *, mode="ok", argv=(), executable=codex):
+    for log in (calls, methods, bad, pid):
+        log.unlink(missing_ok=True)
+    mode_file.write_text(mode)
+    reply_file.write_text(result if isinstance(result, str) else json.dumps(result))
+    start = time.time()
+    completed = subprocess.run([hook, "codex-usage", *argv], env=dict(env, BELLHOP_CODEX=executable),
+                               capture_output=True, timeout=45)
+    assert completed.stderr == b"", name
+    if expected is None:
+        assert completed.returncode == 4 and completed.stdout == b"", name
+    else:
+        assert completed.returncode == 0 and len(completed.stdout) <= 4096, name
+        reading = json.loads(completed.stdout)
+        assert set(reading) == {"windows", "seenAt"}, name
+        assert reading["windows"] == expected, name
+        assert start <= reading["seenAt"] + epoch_delta <= time.time(), name
+    if argv or not executable:
+        assert not calls.exists() and not methods.exists(), name
+    else:
+        assert calls.read_text().splitlines() == ["app-server"], name
+        sent = [line.split("\t", 1) for line in methods.read_text().splitlines()]
+        assert [method for method, _ in sent] == ["initialize", "initialized", "account/rateLimits/read"], name
+        assert sent[-1][1] == "null" and not bad.exists(), name
+    assert not any(home.iterdir()), name
+
+def assert_reaped(child):
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError("silent app-server remained running after the hook exited")
+
+def cancel():
+    mode_file.write_text("hang")
+    pid.unlink(missing_ok=True)
+    os.mkfifo(pid)
+    # Keep the FIFO open from the test so select waits for the fake to report readiness.
+    ready = os.open(pid, os.O_RDWR | os.O_NONBLOCK)
+    child = None
+    helper = subprocess.Popen([hook, "codex-usage"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([ready], [], [], 15)[0], "fake app-server never reached the quota request"
+        child = int(os.read(ready, 32))
+        helper.terminate()
+        stdout, stderr = helper.communicate(timeout=8)
+        assert_reaped(child)
+        child = None
+        assert helper.returncode == 4 and stdout == stderr == b"", "cancelled hook did not fail silently"
+    finally:
+        os.close(ready)
+        if helper.poll() is None:
+            helper.kill()
+            helper.communicate()
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+expected = [{"minutes": 300, "used": 21, "resetsAt": 1800000000 - epoch_delta},
+            {"minutes": 10080, "used": 59, "resetsAt": 1800300000 - epoch_delta}]
+run("canonical codex wins over other buckets and legacy; metadata is dropped",
+    {"accountId": "SECRET-FAKE-ACCOUNT", "rateLimitResetCredits": {"availableCount": 5},
+     "rateLimits": model,
+     "rateLimitsByLimitId": {"codex-model": model, "codex": {
+        "limitId": "codex", "primary": long, "secondary": short,
+        "credits": {"balance": "SECRET-FAKE-CREDITS"}, "planType": "pro"}}}, expected)
+run("buffered reply after notifications with a legacy bucket", {"rateLimitsByLimitId": None, "rateLimits": legacy}, expected)
+run("single window with nullable fields", {"rateLimits": {"limitId": "codex", "primary": None,
+    "secondary": {"usedPercent": 0, "windowDurationMins": None, "resetsAt": None}}}, [{"used": 0}])
+
+for name, result in {
+    "empty result": {},
+    "empty windows": {"rateLimits": {"primary": None}},
+    "explicit model bucket": {"rateLimits": model},
+    "model alias without a bucket ID": {"rateLimits": dict(legacy, normalModelSlug="model")},
+    "unknown legacy name": {"rateLimits": dict(legacy, limitName="Other")},
+    "model-only map over ambiguous legacy": {"rateLimits": legacy, "rateLimitsByLimitId": {"codex-model": model}},
+    "foreign ID under codex": {"rateLimits": legacy, "rateLimitsByLimitId": {"codex": model}},
+    "bad map shape": {"rateLimits": legacy, "rateLimitsByLimitId": []},
+    "bad preferred bucket cannot fall back": {"rateLimits": legacy, "rateLimitsByLimitId": {"codex": None}},
+    "bad JSON": '{"rateLimits": ',
+}.items():
+    run(name, result)
+for field, invalid in {
+    "usedPercent": (True, "22", 0.25, -1, None),
+    "windowDurationMins": (False, "300", 0, -21, 1.5),
+    "resetsAt": (True, "1800000000", 0, -1, 1800000000.5, 1800000000000),
+}.items():
+    for value in invalid:
+        run(f"bad {field} {value!r} rejects the snapshot", {"rateLimits": {
+            "primary": dict(short, **{field: value}), "secondary": long}})
+run("RPC error", {}, mode="error")
+run("app-server exits without an answer", {}, mode="exit")
+run("silent app-server ignores termination", {}, mode="hang")
+assert_reaped(int(pid.read_text()))
+cancel()
+run("clean retry after cancellation", {"rateLimits": legacy}, expected)
+run("extra arguments do not launch Codex", {}, argv=("--other",))
+run("missing Codex does not fall back to the machine's install", {}, executable="")
+mode_file.unlink()
+reply_file.unlink()
+PY
+then ok "codex-usage: checked both response forms, rejected malformed usage, stayed silent on failure";
+else bad "codex-usage"; fi
 
 echo "== harness-config read: Claude's settings files, Codex's app-server, and every way they fail"
 # Both harnesses run under their own temp homes ($HCH is BELLHOP_HOME, $HCX is CODEX_HOME). The fake codex

@@ -126,7 +126,7 @@ enum SettingsAction: Hashable {
     case toggleHook(AgentID), confirmHookOff(AgentID), cancelHookOff, repairHook(AgentID)
     case toggleApproval(AgentID), confirmApprovalOn(AgentID), cancelApprovalOn, repairApproval(AgentID)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
-    case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage
+    case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage, toggleRefreshUsageWhileIdle
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
     // About's Updates group.
@@ -149,7 +149,8 @@ enum SettingsAction: Hashable {
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .editSlot, .playSlot,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut:
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
+             .toggleRefreshUsageWhileIdle, .openWaitingShortcut:
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
@@ -181,7 +182,7 @@ enum SettingsAction: Hashable {
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
@@ -252,7 +253,7 @@ enum SettingsLayout {
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
-    static let general: CGFloat = 320 + 3 * SettingsMetrics.rowHeight
+    static let general: CGFloat = 320 + 4 * SettingsMetrics.rowHeight + footerGap + footerLineHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.

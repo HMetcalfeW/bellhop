@@ -13,11 +13,39 @@ public enum AgyUsage {
         let windows = buckets.compactMap { key, minutes -> LimitWindow? in
             guard let bucket = quota[key] as? [String: Any], let left = number(bucket["remaining_fraction"]),
                   left.isFinite else { return nil }
-            // Four decimals: float error in (1 - left) * 100 can push 45% left to 44.999...%, which the label floors to 44.
-            let used = (min(max((1 - left) * 100, 0), 100) * 10_000).rounded() / 10_000
-            return LimitWindow(minutes: minutes, used: used, reset: resetEpoch(bucket, now: now))
+            return LimitWindow(minutes: minutes, used: percentageUsed(left), reset: resetEpoch(bucket, now: now))
         }
         return windows.isEmpty ? nil : UsageReading(windows: windows, seenAt: now)
+    }
+
+    /// The standalone quota command nests buckets under `command.data.groups`. Only a current
+    /// window or an explicitly unused window can become a fresh reading.
+    public static func standaloneReading(from data: Data, now: Date) -> UsageReading? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              json["status"] as? String == "SUCCESS",
+              let command = json["command"] as? [String: Any], command["name"] as? String == "usage",
+              let result = command["data"] as? [String: Any],
+              let groups = result["groups"] as? [[String: Any]] else { return nil }
+        let reported = groups.flatMap { $0["buckets"] as? [[String: Any]] ?? [] }
+        let windows = buckets.compactMap { key, minutes -> LimitWindow? in
+            let matching = reported.filter { $0["id"] as? String == key }
+            guard matching.count == 1, let bucket = matching.first,
+                  let left = number(bucket["remaining_fraction"]), (0...1).contains(left),
+                  let reset = standaloneReset(bucket["reset_time"]),
+                  reset > now.timeIntervalSince1970 || (reset == 0 && left == 1) else { return nil }
+            return LimitWindow(minutes: minutes, used: percentageUsed(left), reset: reset)
+        }
+        return windows.isEmpty ? nil : UsageReading(windows: windows, seenAt: now)
+    }
+
+    private static func standaloneReset(_ value: Any?) -> Double? {
+        if let text = value as? String { return date(from: text)?.timeIntervalSince1970 }
+        return number(value) == 0 ? 0 : nil
+    }
+
+    private static func percentageUsed(_ remaining: Double) -> Double {
+        // Avoid rounding an exact whole percentage down when the display floors it.
+        (min(max((1 - remaining) * 100, 0), 100) * 10_000).rounded() / 10_000
     }
 
     /// `reset_time` when it parses, else `now + reset_in_seconds`; nil when neither is usable.

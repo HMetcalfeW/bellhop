@@ -35,6 +35,7 @@ if args.count > 1 {
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
     case "codex-models": exit(CodexModels.run())
+    case "codex-usage": exit(CodexUsageCommand.run(args.dropFirst(2)))
     case "agy-install": exit(AgyInstaller.install())
     case "agy-uninstall": exit(AgyInstaller.uninstall())
     case "agy-status": exit(AgyInstaller.status())

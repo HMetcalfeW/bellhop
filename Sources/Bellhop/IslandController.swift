@@ -2411,6 +2411,9 @@ final class IslandController: NSObject {
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
             taskUsage.showCodex = on
+        case .setRefreshUsageWhileIdle(let on):
+            general.setRefreshUsageWhileIdle(on)
+            taskUsage.refreshUsageWhileIdle = on
         case .setWaitingShortcut(let shortcut):
             let shortcuts = general.setWaitingShortcut(shortcut)
             settingsModel?.updateSystem { $0.shortcuts = shortcuts }
@@ -2451,16 +2454,19 @@ final class IslandController: NSObject {
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
         let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
+        let refreshUsageWhileIdle = general.refreshUsageWhileIdle()
         let externalPhoneAlerts = general.externalPhoneAlerts()
         let externalSignals = general.showExternalSignals()
         let approvalOn = Set(LocalApprovalSetting.agents.filter(localApproval.isOn))
         taskUsage.showCodex = codexUsage
+        taskUsage.refreshUsageWhileIdle = refreshUsageWhileIdle
         settingsModel?.phone.externalAlertsEnabled = externalPhoneAlerts
         readClaudeUsage()
         readAgyUsage()
         settingsModel?.updateSystem {
             $0.localApproval.on = approvalOn
             $0.showCodexUsage = codexUsage
+            $0.refreshUsageWhileIdle = refreshUsageWhileIdle
             $0.showClaudeCost = taskUsage.showClaudeCost
             $0.openAtLogin = login
             $0.loginError = self.login.error
@@ -4134,6 +4140,17 @@ enum Prefs {
         defaults.object(forKey: "showCodexUsage") as? Bool ?? true
     }
 
+    static let refreshUsageWhileIdleKey = "refreshUsageWhileIdle"
+
+    static var refreshUsageWhileIdle: Bool {
+        get { refreshUsageWhileIdle(in: .standard) }
+        set { UserDefaults.standard.set(newValue, forKey: refreshUsageWhileIdleKey) }
+    }
+
+    static func refreshUsageWhileIdle(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: refreshUsageWhileIdleKey) as? Bool ?? false
+    }
+
     static let showExternalSignalsKey = "showExternalSignals"
 
     /// Whether Bellhop listens on `external.sock` for local external signals. Off unless switched on.
@@ -4184,6 +4201,8 @@ struct GeneralControls {
     var setShowExternalSignals: (Bool) -> Void = { _ in }
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
+    var refreshUsageWhileIdle: () -> Bool = { false }
+    var setRefreshUsageWhileIdle: (Bool) -> Void = { _ in }
     var externalPhoneAlerts: () -> Bool = { false }
     var setExternalPhoneAlerts: (Bool) -> Void = { _ in }
     var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
@@ -4208,6 +4227,8 @@ struct GeneralControls {
         setShowExternalSignals: { Prefs.showExternalSignals = $0 },
         showCodexUsage: { Prefs.showCodexUsage },
         setShowCodexUsage: { Prefs.showCodexUsage = $0 },
+        refreshUsageWhileIdle: { Prefs.refreshUsageWhileIdle },
+        setRefreshUsageWhileIdle: { Prefs.refreshUsageWhileIdle = $0 },
         externalPhoneAlerts: { Prefs.externalPhoneAlerts },
         setExternalPhoneAlerts: { Prefs.externalPhoneAlerts = $0 })
 }

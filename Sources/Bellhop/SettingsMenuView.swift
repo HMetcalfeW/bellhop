@@ -454,8 +454,12 @@ struct SettingsGeneralPage: View {
         let rows = SystemRows.usageControls(state)
         return VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                usageRow(row, place: RowPlace(index, of: rows.count))
+                usageRow(row, place: RowPlace(index, of: rows.count + 1))
             }
+            switchRow("Refresh usage while idle", on: state.refreshUsageWhileIdle, action: .toggleRefreshUsageWhileIdle,
+                      place: RowPlace(rows.count, of: rows.count + 1))
+                .accessibilityHint(SystemRows.idleUsageFootnote)
+            SettingsGroupFooter(text: SystemRows.idleUsageFootnote)
             if state.claudeUsageError != nil || state.shownAgyUsageError != nil {
                 if let error = state.claudeUsageError { errorLine(error) }
                 if let error = state.shownAgyUsageError { errorLine(error) }
