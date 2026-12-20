@@ -755,7 +755,7 @@ private struct SlotRowView: View {
         // A silent slot has nothing to play: it keeps its dot and its mark column is part of the row.
         let silent = model.settings.choice(bucket: row.slot.bucket, moment: row.slot.moment) == .none
         SettingsRow(place: place, hot: hot, ruleFrom: SettingsGrid.markEdge) {
-            mark(showsPlay: hot && !silent, playHot: playHot)
+            mark(showsPlay: (hot || model.keyFocus == .editSlot(row.slot)) && !silent, playHot: playHot)
             Text(row.moment)
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.text2)
@@ -773,12 +773,13 @@ private struct SlotRowView: View {
         .settingsTarget(.editSlot(row.slot))
         .overlay(alignment: .leading) {
             if !silent {
+                let agent = SoundAgent.label(row.slot.bucket, in: model.system.roster)
                 // The mark column, x 10 to 44, is the play target; it is registered after the row so
                 // it is the smaller frame under the pointer.
                 Color.clear
                     .frame(width: SettingsGrid.markEdge - SettingsGrid.inset, height: SettingsMetrics.rowHeight)
                     .contentShape(Rectangle())
-                    .accessibilityLabel("Play \(row.moment) sound")
+                    .accessibilityLabel("Check \(agent) \(row.moment) sound")
                     .settingsTarget(.playSlot(row.slot))
             }
         }

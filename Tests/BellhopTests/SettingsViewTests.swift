@@ -154,6 +154,52 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(CGFloat(px.height) == pxNotch.height + height, "\(state) height")
     }
 
+    @Test func checkingFromTheSoundRowShowsItsLevelWithoutHidingTheNotificationReason() async throws {
+        let model = SettingsModel.demo(route: .main, lastSilentSound: SilentSound(moment: .finished, reason: .disabled),
+                                       soundCheckResult: SoundCheckResult(volume: 0.21, outcome: .submitted(usingFallback: false)))
+        let lastAlert = "Last silent alert · Finished · Play sounds is off"
+        #expect(model.status.text == lastAlert)
+        let check = model.spaceAction(of: .editSlot(slot))
+        #expect(check == .playSlot(slot))
+        model.perform(check)
+        #expect(model.status.text == "\(lastAlert)\nFinished check · 21% · Sent to audio output")
+        model.islandClosed()
+        #expect(model.status.text == lastAlert)
+
+        let px = try shot(.mainSoundCheck, scale: 2)
+        let bounds = SettingsView.bodySize(notch: pxNotch)
+        let lineHeight = SettingsMetrics.statusHeight / 2
+        let x = Metrics.ear(.expanded) + 18
+        let y = bounds.height - SettingsMetrics.pageFoot - SettingsMetrics.statusHeight
+        let first = CGRect(x: x, y: y, width: 320, height: lineHeight)
+        let second = first.offsetBy(dx: 0, dy: lineHeight)
+        let (firstInk, secondInk) = await px.scan { ($0.brightest(in: first), $0.brightest(in: second)) }
+        #expect(firstInk > 80 && secondInk > 80)
+    }
+
+    @Test(arguments: [true, false])
+    func keyboardFocusShowsThePlayGlyphOnlyForAnAssignedSound(assigned: Bool) async throws {
+        let model = SettingsModel.demo(route: .main)
+        if !assigned {
+            model.store.update { $0.set(SoundChoice.none, bucket: slot.bucket, moment: slot.moment) }
+        }
+        model.highlight(.editSlot(slot))
+        let ui = notchUI()
+        let renderer = ImageRenderer(content: frame(model, ui).environment(\.colorScheme, .dark))
+        renderer.scale = 1
+        let px = Shot(try #require(renderer.cgImage))
+        // Codex Finished is the second section's second row.
+        let column = CGRect(x: Metrics.ear(.expanded) + 10, y: ui.notch.height + 120 + 128 + 32,
+                            width: 34, height: 32)
+        if assigned {
+            let (hue, glyph) = await px.scan { ($0.chroma(in: column, over: 24), $0.brightest(in: column)) }
+            #expect(hue.isEmpty)
+            #expect(glyph > 200)
+        } else {
+            #expect(px.isColour(column.minX + 18, column.midY, Phase.yourTurn.tintHex))
+        }
+    }
+
     @Test func theSettingsBodyIsTheExpandedWidthByTheSettingsHeight() {
         let size = SettingsView.bodySize(notch: CGSize(width: 200, height: 37))
         #expect(size == CGSize(width: Metrics.expandedWidth, height: 37 + SettingsLayout.full))
