@@ -70,8 +70,10 @@ enum SettingsEffect: Equatable {
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case setRefreshUsageWhileIdle(Bool)
+    case openFeedback
+    case restore(RestoreTarget)
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
-    case updatePrimary       // About's first Updates row: check, update or restart, whichever the phase offers
+    case update(UpdateIntent)
     case setUpdateChecks(Bool)   // About's Check Automatically switch
     case openReleases        // About's Release Notes row: opens `AboutInfo.releasesURL`, never data
     case protectPhonePairing(Bool)
@@ -227,6 +229,7 @@ final class SettingsModel {
 
     // The menu
     private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
+    private(set) var confirmingRestore: RestoreConfirmation?
     private(set) var confirmingHookOff: AgentID?   // the Hooks page's open "Turn off ...?" line
     private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
@@ -347,9 +350,19 @@ final class SettingsModel {
             let login = system.loginError == nil ? 0 : SettingsLayout.loginError
             return min(SettingsLayout.general + login + usageGroupExtraHeight, SettingsLayout.full)
         }
+        if route == .about {
+            let updates = system.update == nil ? 0 : SettingsLayout.aboutUpdates
+            let restore: CGFloat = if let confirmingRestore {
+                SettingsLayout.restoreQuestion(includesBuild: confirmingRestore.target.version == system.version)
+            } else if system.restoreTarget != nil {
+                SettingsMetrics.rowHeight
+            } else {
+                0
+            }
+            return min(SettingsLayout.aboutLinks + updates + restore, SettingsLayout.full)
+        }
         return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil,
                               phoneAgentRows: phone.alertRows.count)
-            + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .appearance && customGradientDraft != nil ? SettingsLayout.customGradientEditor : 0)
     }
 
@@ -492,12 +505,11 @@ final class SettingsModel {
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
              .openWaitingShortcut, .setWaitingShortcut,
-             .openRepository, .quit,
-             .updatePrimary, .toggleUpdateChecks, .openReleases:
-            // The Hooks page changes height as its questions and footers come and go.
+             .openRepository, .openFeedback, .quit,
+             .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
             let before = pageHeight
             menu(a)
-            if route == .hooks, pageHeight != before { shrinking = pageHeight < before }
+            if route == .hooks || route == .about, pageHeight != before { shrinking = pageHeight < before }
         }
     }
 
@@ -763,6 +775,7 @@ final class SettingsModel {
         lightDraft = nil
         customGradientDraft = nil
         customFieldFocus = nil
+        dismissRestoreConfirmation()
         confirmingHookOff = nil
         confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
@@ -913,6 +926,7 @@ final class SettingsModel {
         if wasPrivate && !isPrivate { effect(.protectPhonePairing(false)) }
         opToken &+= 1
         notice = nil
+        confirmingRestore = nil
         confirmingHookOff = nil
         confirmingApprovalOn = nil
         reveal = nil
@@ -1012,9 +1026,20 @@ extension SettingsModel {
 
     /// The controller reports what it read: hook statuses, the login item, the preferences, the
     /// bundle's version.
-    func updateSystem(_ change: (inout SystemSettingsState) -> Void) { change(&system) }
+    func updateSystem(_ change: (inout SystemSettingsState) -> Void) {
+        let before = route == .about ? pageHeight : 0
+        let update = system.update
+        let recovery = system.recovery
+        change(&system)
+        if update != system.update || recovery != system.recovery { dismissRestoreConfirmation() }
+        if route == .about {
+            clearStaleAboutFocus()
+            if pageHeight != before { shrinking = pageHeight < before }
+        }
+    }
 
     private func menu(_ a: SettingsAction) {
+        if a.requiresOpenAbout, !isShown || route != .about { return }
         switch a {
         case .openPage(let kind):
             guard route == .root else { return }
@@ -1102,19 +1127,32 @@ extension SettingsModel {
         case .openRepository:
             guard route == .about else { return }
             effect(.openRepository)
+        case .openFeedback:
+            effect(.openFeedback)
+        case .requestRestore(let target):
+            guard system.restoreTarget == target, confirmingRestore == nil else { return }
+            confirmingRestore = RestoreConfirmation(target: target)
+            clearStaleAboutFocus()
+        case .cancelRestore(let question):
+            guard confirmingRestore == question else { return }
+            dismissRestoreConfirmation()
+        case .confirmRestore(let question):
+            guard confirmingRestore == question, system.restoreTarget == question.target else { return }
+            dismissRestoreConfirmation()
+            effect(.restore(question.target))
         case .quit:
-            guard route == .about else { return }
+            guard system.canQuit else { return }
             effect(.quit)
-        case .updatePrimary:
-            // A row that is dimmed while a step runs is not a target, and neither is its key.
-            guard route == .about, updatePrimaryIsTarget else { return }
-            effect(.updatePrimary)
+        case .update(let intent):
+            guard system.updateIntent == intent else { return }
+            dismissRestoreConfirmation()
+            effect(.update(intent))
         case .toggleUpdateChecks:
             guard route == .about, system.update != nil else { return }
             system.updateChecksAutomatically.toggle()
             effect(.setUpdateChecks(system.updateChecksAutomatically))
         case .openReleases:
-            guard route == .about else { return }
+            guard route == .about, system.update != nil else { return }
             effect(.openReleases)
         default: break
         }
@@ -1377,7 +1415,7 @@ extension SettingsModel {
                 + [.toggleRefreshUsageWhileIdle, .openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
-            updateKeyRows + [.openRepository, .quit]
+            updateKeyRows + [.openRepository, .openFeedback] + (system.canQuit ? [.quit] : [])
         case .smart: smartKeyRows
         case .smartModel: smart.modelKeyRows
         case .smartSent: []
@@ -1401,17 +1439,16 @@ extension SettingsModel {
         return [.back] + link + ClipAdjustment.allCases.map(SettingsAction.clipControl) + [.playDraft, .saveDraft]
     }
 
-    /// Whether About's first Updates row offers an action in this phase; false with no updater.
-    private var updatePrimaryIsTarget: Bool {
-        guard let phase = system.update else { return false }
-        return SystemRows.updateRow(phase, automaticChecks: system.updateChecksAutomatically).isTarget
-    }
-
-    /// About's Updates rows, none without an updater. The first is a stop only where it is a target:
-    /// a dimmed row shows nothing and does nothing, so the arrow keys pass it.
     private var updateKeyRows: [SettingsAction] {
         guard system.update != nil else { return [] }
-        return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
+        let update: [SettingsAction] = system.updateIntent.map { [.update($0)] } ?? []
+        let restore: [SettingsAction]
+        if let question = confirmingRestore {
+            restore = [.cancelRestore(question), .confirmRestore(question)]
+        } else {
+            restore = system.restoreTarget.map { [.requestRestore($0)] } ?? []
+        }
+        return update + [.toggleUpdateChecks, .openReleases] + restore
     }
 
     private var smartKeyRows: [SettingsAction] {
@@ -1532,6 +1569,17 @@ extension SettingsModel {
         if scrollsToResult { onPhoneListMoved() }
     }
 
+    func dismissRestoreConfirmation() {
+        guard confirmingRestore != nil else { return }
+        confirmingRestore = nil
+        clearStaleAboutFocus()
+    }
+
+    private func clearStaleAboutFocus() {
+        if let keyFocus, !keyRows.contains(keyFocus) { clearKeyFocus() }
+        if let reveal, !keyRows.contains(reveal) { self.reveal = nil }
+    }
+
     /// The pointer moved: the keyboard highlight is gone.
     func clearKeyFocus() { keyFocus = nil }
 
@@ -1564,6 +1612,7 @@ extension SettingsModel {
     func keyBack() -> SettingsAction? {
         if clipDeletion != nil { return .cancelClipDeletion }
         if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }
+        if let confirmingRestore { return .cancelRestore(confirmingRestore) }
         if confirmingHookOff != nil {
             confirmingHookOff = nil
             return nil
@@ -2328,6 +2377,9 @@ extension SettingsModel {
         model.system = state.system
         model.confirmingHookOff = state.confirming
         model.confirmingApprovalOn = state.confirmingApproval
+        if state.confirmsRestore, let target = model.system.restoreTarget {
+            model.confirmingRestore = RestoreConfirmation(target: target)
+        }
         return model
     }
 
@@ -2519,6 +2571,10 @@ enum SettingsDemoState: String, CaseIterable {
 
 /// The menu's snapshots, one per state. The raw value is the file name after `settings-`.
 enum SettingsMenuDemoState: String, CaseIterable {
+    private static let demoPrevious = RestoreTarget(version: "0.3.0", build: "3", id: UUID())
+    // The restore verifier accepts up to 32 build digits.
+    private static let demoLongPrevious = RestoreTarget(version: Snapshot.longUpdateOffer.version, build: String(repeating: "8", count: 32), id: UUID())
+
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
@@ -2533,12 +2589,16 @@ enum SettingsMenuDemoState: String, CaseIterable {
          generalAgyUsageError = "general-usage-agy-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
     case aboutSource = "about-source", aboutUpdateAvailable = "about-update-available",
-         aboutUpdateDownloading = "about-update-downloading", aboutUpdateReady = "about-update-ready",
+         aboutUpdateDownloading = "about-update-downloading", aboutUpdateInstalling = "about-update-installing",
          aboutUpdateFailed = "about-update-failed", aboutUpdateHover = "about-update-hover",
          aboutUpdateLong = "about-update-long"
+    case aboutRestore = "about-restore", aboutRestoreConfirm = "about-restore-confirm",
+         aboutRestoreConfirmLong = "about-restore-confirm-long", aboutRestoring = "about-restoring",
+         aboutRestoreFailed = "about-restore-failed"
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
     var fileName: String { "settings-\(rawValue)" }
+    var confirmsRestore: Bool { self == .aboutRestoreConfirm || self == .aboutRestoreConfirmLong }
 
     var route: SettingsRoute {
         switch self {
@@ -2550,8 +2610,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
-        case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateReady,
-             .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong: .about
+        case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateInstalling,
+             .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong, .aboutRestore, .aboutRestoreConfirm,
+             .aboutRestoreConfirmLong, .aboutRestoring, .aboutRestoreFailed: .about
         }
     }
 
@@ -2601,12 +2662,18 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
         case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .aboutSource: .healthy
         case .about: .release(.idle)
-        case .aboutUpdateAvailable, .aboutUpdateHover: .release(.available("0.3.1"))
+        case .aboutUpdateAvailable, .aboutUpdateHover: .release(.available(Snapshot.updateOffer))
         case .aboutUpdateDownloading: .release(.downloading("0.3.1", fraction: 0.42))
-        case .aboutUpdateReady: .release(.ready("0.3.1"))
+        case .aboutUpdateInstalling: .release(.installing("0.3.1"))
         case .aboutUpdateFailed: .release(.failed(.unreachable))
-        // The longest version string the row and the notice have to hold.
-        case .aboutUpdateLong: .release(.available("10.10.10"), version: "10.10.9", build: "1009")
+        case .aboutUpdateLong: .release(.available(Snapshot.longUpdateOffer), version: "10.10.9", build: "1009")
+        case .aboutRestore: .release(.available(UpdateOffer(version: "0.3.4")), version: "0.3.3", build: "6",
+                                   recovery: .available(Self.demoPrevious))
+        case .aboutRestoreConfirm: .release(.idle, version: "0.3.3", build: "6", recovery: .available(Self.demoPrevious))
+        case .aboutRestoreConfirmLong: .release(.idle, version: Self.demoLongPrevious.version, build: String(repeating: "9", count: 32),
+                                                recovery: .available(Self.demoLongPrevious))
+        case .aboutRestoring: .release(.idle, version: "0.3.3", build: "6", recovery: .restoring(Self.demoPrevious))
+        case .aboutRestoreFailed: .release(.idle, version: "0.3.3", build: "6", recovery: .failed)
         }
     }
 
@@ -2623,7 +2690,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .toggleHoverOpen
         case .about: .openRepository
-        case .aboutUpdateHover: .updatePrimary
+        case .aboutUpdateHover: .update(.install(Snapshot.updateOffer))
         default: nil
         }
     }

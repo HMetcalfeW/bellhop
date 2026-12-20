@@ -85,9 +85,10 @@ in-memory receipts to include newly arrived notices that are still active.
 | Build | SwiftPM only. Command Line Tools are enough; there is no Xcode project. `scripts/build.sh` builds a release and assembles the `.app` | `Package.swift`, `scripts/build.sh`, `scripts/assemble-app.sh` |
 | Packaging | `scripts/assemble-app.sh` copies the `Bellhop` and `bellhop-hook` executables, `Resources/Info.plist` and `Resources/AppIcon.icns` into `Bellhop.app`. A release is a universal binary (`arm64` and `x86_64`, `lipo`) in a zip named `Bellhop-<version>-<build>.zip` | `scripts/assemble-app.sh`, `scripts/release.sh` |
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
-| Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
+| Distribution | GitHub Releases serves the notarized ZIP, checksum and signed Sparkle appcast from the latest stable release. The Homebrew cask in `HMetcalfeW/homebrew-bellhop` is regenerated from the same ZIP | `.github/workflows/release.yml`, [Releasing (maintainers)](CONTRIBUTING.md#releasing-maintainers), `scripts/update-homebrew-cask.py` |
+| Update signing | The pinned Sparkle `sign_update` signs the ZIP and appcast with a private key supplied on stdin. CryptoKit checks the ZIP signature against the app's embedded public key before the appcast is published | `scripts/sign-update.sh`, `scripts/verify-update-signature.swift` |
 | CI | GitHub Actions runs "Swift and hook tests" and "Static checks" on every PR to `main`. The `macos-26` job runs `scripts/test.sh mac` (every stage except check-banned, ci-workflows and ci-changes) and a zero-warning release build, and restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. Both jobs become required at the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover). The `ubuntu-latest` "Static checks" job runs shellcheck, actionlint, `scripts/check-banned.sh` and `scripts/test.sh portable`, which is exactly those three stages and runs no Swift; `scripts/test.sh` with no argument runs both groups. A `Which checks apply` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips `Swift and hook tests` for a docs-only PR by design; every push to `main` and the nightly run always run it. The macOS job also runs nightly on `main`; that scheduled run has a Linux report job that opens, updates and closes one GitHub issue for the ongoing failure. The release workflow checks the tag on `ubuntu-latest` and signs, notarizes and publishes on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/lint.yml`, `.github/workflows/release.yml`, `scripts/ci-changes.sh` |
-| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
+| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for release metadata, the cask generator and test helpers; Swift scripts render the icon and verify the update signature | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
 ## 3. Dependencies
@@ -120,7 +121,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | AVFoundation | `AVAudioPlayer` for alert sounds, waveform and clip rendering |
 | iTunesLibrary | `ITLibrary`, to list the user's songs as alert-sound choices (needs `NSAppleMusicUsageDescription`) |
 | CryptoKit | AES-GCM, HKDF, HMAC and P-256 for the phone relay; a SHA-256 cache key in `SmartText.swift` |
-| Security | The login Keychain items Bellhop created: the phone pairing and the Smart Titles API key (`KeychainSecretStore.swift`) |
+| Security | The login Keychain items Bellhop created for phone pairing and Smart Titles (`KeychainSecretStore.swift`), and code signature validation for the running and saved apps (`UpdateRecovery.swift`) |
 | ServiceManagement | `SMAppService.mainApp`, for Open at Login |
 | Carbon.HIToolbox | `RegisterEventHotKey`, the global Control-Option-B shortcut |
 | SQLite3 | Read-only access to Codex's `state_5.sqlite` (also linked through `linkedLibrary("sqlite3")`) |
@@ -155,7 +156,7 @@ CLIs; the rest come forward as an app.
 
 ### 3.4 External services
 
-The app talks to the network in four places. ntfy, the iTunes Search API and the Anthropic API are
+ntfy, the iTunes Search API and the Anthropic API are
 opt-in or user-triggered. The `gh` lookup is on by default when `gh` is installed, and **Settings → Show pull
 requests (uses GitHub CLI)** turns it off.
 
@@ -166,6 +167,11 @@ requests (uses GitHub CLI)** turns it off.
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
 | Claude, Codex and Antigravity providers through their installed CLIs | Read-only quota checks. The CLIs handle authentication and any provider requests. Bellhop retains only quota windows and observation times in memory | Off by default. Requires **Settings → General → Refresh usage while idle** and each provider’s usage setting. Claude and Antigravity also require Bellhop’s status line. `IdleUsageReader.swift`, `TaskUsage.swift` |
+| GitHub Releases, through Sparkle | The signed appcast request and, after acceptance, the release archive request | Release builds check daily by default and on demand when no offer is pending. A pending offer holds the Sparkle session until accepted or the app quits. Users can disable scheduled checks in About. Restore uses a local copy. |
+
+**Feedback or Report an Issue** in About opens the repository's fixed GitHub issue chooser
+in the browser. Bellhop adds no query parameters and submits nothing. GitHub hosts the bug
+and feature forms and links to a private security reporting form.
 
 The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
 `RelayConfig.defaultPageURL`; its source is `docs/remote/`).
@@ -193,6 +199,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `~/.codex/state_5.sqlite` | Read only | Codex thread history (opened `SQLITE_OPEN_READONLY`) |
 | `~/.codex/sessions/` | Read only | Codex rollout files, for titles and usage |
 | `~/Library/Application Support/Bellhop/` | Read and write | `bellhop.sock`, `decide.sock`, `external.sock` (opt-in, off by default), `sessions/` (the spool), `usage/`, `launch/`, `sound-settings.json`, `Sounds/`, `relay-audit.jsonl` |
+| `~/Library/Application Support/Bellhop/UpdateRecovery/` | Read and write | One previous signed app and a pending copy during an in-app update. The record binds a copy to its original location and destination build. No preferences, sessions or credentials are backed up. |
 | App preferences (`UserDefaults`) | Read and write | Settings such as hover-open and the setup flag |
 | Login Keychain, service `dev.bellhop.app.relay` | Read and write | The phone pairing record |
 | Login Keychain, service `dev.bellhop.app.smart`, account `anthropic-api-key` | Read and write | The Anthropic API key the user pasted from the clipboard. Not synchronised, `AfterFirstUnlockThisDeviceOnly`. Written by Paste Key and deleted by Remove; choosing Off leaves it. Only its last four characters are kept in `UserDefaults` (`smart.keyHint`), beside `smart.provider`, `smart.model`, `smart.commandPath` and `smart.commandModel` |
@@ -237,8 +244,10 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
   branch protection requires that status.
 - `scripts/build.sh`: builds `Bellhop.app` and, with `install`, installs it to `~/Applications`.
 - `scripts/release.sh`: builds the universal app, signs, notarizes, staples and zips it. Owner only.
-- `.github/workflows/release.yml`: on a `vX.Y.Z` tag, checks the tag, then runs `scripts/release.sh`,
-  publishes the GitHub release and updates the Homebrew tap. See [docs/releasing.md](docs/releasing.md).
+- `.github/workflows/release.yml`: on a `vX.Y.Z` tag, checks that the tag is on `main` and the
+  version and build exceed the latest release, then waits for protected environment approval.
+  It runs `scripts/release.sh`, signs and publishes the update assets together, and checks the
+  stable appcast URL before updating the Homebrew tap. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
 - `scripts/worktree.sh`: creates, lists and cleans one git worktree per work item.
 
 ## 6. Dependency policy

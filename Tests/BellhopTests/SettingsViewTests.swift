@@ -100,7 +100,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .editSlot, .playSlot,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
          .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-         .openWaitingShortcut:
+         .openWaitingShortcut,
+         .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
+         .requestRestore, .cancelRestore, .confirmRestore:
         true
     case .agents(let action):
         // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
@@ -109,8 +111,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     case .open, .back, .toggleEnabled, .resetSlot, .tab, .librarySongs, .clipControl,
          .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
          .smart,
-         .setWaitingShortcut, .openRepository, .quit,
-         .updatePrimary, .toggleUpdateChecks, .openReleases:
+         .setWaitingShortcut:
         false
     }
 }

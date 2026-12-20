@@ -1,5 +1,6 @@
 import BellhopSupport
 import CoreGraphics
+import Foundation
 
 /// One cell of the agent-by-moment grid.
 struct SoundSlot: Hashable {
@@ -107,6 +108,12 @@ enum AppearanceScrollAnchor: Hashable {
     case customActions
 }
 
+/// Each opening has its own identity so a stale button cannot confirm a newly opened question.
+struct RestoreConfirmation: Hashable {
+    let target: RestoreTarget
+    let id = UUID()
+}
+
 enum SettingsAction: Hashable {
     case open, openHooks, back, toggleEnabled
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
@@ -128,9 +135,26 @@ enum SettingsAction: Hashable {
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
     case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage, toggleRefreshUsageWhileIdle
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
-    case openRepository, quit
+    case openRepository, openFeedback, quit
     // About's Updates group.
-    case updatePrimary, toggleUpdateChecks, openReleases
+    case update(UpdateIntent)
+    case toggleUpdateChecks, openReleases
+    case requestRestore(RestoreTarget)
+    case cancelRestore(RestoreConfirmation), confirmRestore(RestoreConfirmation)
+
+    var isRestoreAction: Bool {
+        switch self {
+        case .requestRestore, .cancelRestore, .confirmRestore: true
+        default: false
+        }
+    }
+
+    var requiresOpenAbout: Bool {
+        switch self {
+        case .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases: true
+        default: isRestoreAction
+        }
+    }
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
@@ -138,7 +162,7 @@ enum SettingsAction: Hashable {
     /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
     /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
     /// configured Phone page, whose controls `PhoneSettingsAction.inList` names. The Sounds sections
-    /// scroll under the two master rows, and General scrolls as a whole.
+    /// scroll under the two master rows. General and About scroll as a whole.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
@@ -150,7 +174,9 @@ enum SettingsAction: Hashable {
              .editSlot, .playSlot,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
-             .toggleRefreshUsageWhileIdle, .openWaitingShortcut:
+             .toggleRefreshUsageWhileIdle, .openWaitingShortcut,
+             .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
+             .requestRestore, .cancelRestore, .confirmRestore:
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
@@ -158,8 +184,7 @@ enum SettingsAction: Hashable {
         case .open, .back, .toggleEnabled, .resetSlot, .tab,
              .librarySongs, .clipControl,
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-             .smart, .setWaitingShortcut, .openRepository, .quit,
-             .updatePrimary, .toggleUpdateChecks, .openReleases:
+             .smart, .setWaitingShortcut:
             false
         }
     }
@@ -183,8 +208,8 @@ enum SettingsAction: Hashable {
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
-             .updatePrimary, .toggleUpdateChecks, .openReleases:
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .openFeedback, .quit,
+             .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
             true
         case .agents(let action): action.isRow
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
@@ -223,7 +248,7 @@ enum SettingsLayout {
 
     static func visibleHeight(for route: SettingsRoute?, preferred: CGFloat, available: CGFloat) -> CGFloat {
         switch route {
-        case .root, .appearance, .general, nil: min(preferred, available)
+        case .root, .appearance, .general, .about, nil: min(preferred, available)
         default: preferred
         }
     }
@@ -258,6 +283,10 @@ enum SettingsLayout {
     static let loginError: CGFloat = 22
     /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.
     static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
+    static let aboutLinks: CGFloat = compact + SettingsMetrics.rowHeight
+    static func restoreQuestion(includesBuild: Bool) -> CGFloat {
+        includesBuild ? 74 : 58
+    }
     /// The Antigravity row of the Usage group, when it shows.
     static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
     /// A dimmed Usage row, and the one-line note under the group that says why.
@@ -285,7 +314,8 @@ enum SettingsLayout {
         case .root, nil: root
         case .hooks:
             min(hooks(question: 0, footerLines: [approvalFooterLines], hookRows: roster.count, approvalRows: roster.count), full)
-        case .waitingShortcut, .about, .phoneAlerts: compact
+        case .waitingShortcut, .phoneAlerts: compact
+        case .about: aboutLinks
         case .general: general
         case .appearance: appearance
         case .smart, .smartModel, .smartSent: smart

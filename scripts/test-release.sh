@@ -12,10 +12,22 @@ cp Resources/Info.plist Resources/AppIcon.icns Resources/Release.entitlements "$
 mkdir "$template/Resources/ThirdPartyLicenses"
 cp Resources/ThirdPartyLicenses/Sparkle.txt "$template/Resources/ThirdPartyLicenses/"
 cp .gitignore "$template/"
-# The committed plist has no SUPublicEDKey until the owner hands it over; the fixture gets 32 zero bytes.
+# The fixture uses 32 zero bytes regardless of the source plist's update key.
 fixture_update_key="$(head -c 32 /dev/zero | base64)"
 [ "${#fixture_update_key}" -eq 44 ]
-plutil -insert SUPublicEDKey -string "$fixture_update_key" "$template/Resources/Info.plist"
+set_fixture_update_key() {
+  plutil -replace SUPublicEDKey -string "$fixture_update_key" "$1"
+}
+set_fixture_update_key "$template/Resources/Info.plist"
+
+existing_key_plist="$test_dir/existing-key.plist"
+plutil -create xml1 "$existing_key_plist"
+plutil -insert SUPublicEDKey -string existing-fixture-value "$existing_key_plist"
+set_fixture_update_key "$existing_key_plist"
+[ "$(plutil -extract SUPublicEDKey raw -expect string "$existing_key_plist")" = "$fixture_update_key" ] || {
+  echo 'The fixture did not replace an existing update key.' >&2
+  exit 1
+}
 
 # Release builds only from a committed tree, so the template is a throwaway git repository.
 # Ignore the user's and the system's git config so signing or hooks never apply.
@@ -463,7 +475,10 @@ brew install --cask hmetcalfew/bellhop/bellhop
 
 Open Bellhop, then click Connect in the island at the top of your screen.
 
-Bellhop 0.3.0 and later update themselves (Settings, About). From an earlier version: `brew upgrade --cask hmetcalfew/bellhop/bellhop`, or download the ZIP below and replace the app. A plain `brew upgrade` skips apps that update themselves.
+When Bellhop 0.3.0 or later offers an update, choose **Update & Restart** in the island or in Settings → About.
+
+From an earlier version, upgrade once with `brew upgrade --cask hmetcalfew/bellhop/bellhop` or download the ZIP below and replace the app.
+Plain `brew upgrade` skips this cask because Bellhop provides its own updates.
 NOTES
 grep -Fq "Release notes: build/releases/Bellhop-1.2.3-45-notes.md" "$case_dir/output.log" || fail 'release did not say where the notes are'
 ditto -x -k "$archive" "$fixture/unpacked"
@@ -773,6 +788,12 @@ grep -Fxq "Releasing 1.2.3 (45) from HEAD $head_sha, tagged v1.2.3." "$case_dir/
   fail 'release did not report the matching tag'
 assert_release_entries 3
 
+new_case maximum-build
+run_release 1.2.3 9223372036854775807 || fail 'release with the maximum build failed'
+[ -f "$fixture/build/releases/Bellhop-1.2.3-9223372036854775807.zip" ] ||
+  fail 'the maximum build was not used in the archive name'
+assert_release_entries 3
+
 new_case invalid-inputs
 expect_failure 'Usage:'
 expect_failure 'Usage:' 1.2.3
@@ -782,6 +803,9 @@ for version in 1.2 1.2.3.4 1.2.3-rc.1 1.2.3+local 01.2.3 1.02.3 1.2.03 1.2/3; do
 done
 for build in '' 0 045 -1 +45 45a 4/5; do
   expect_failure 'Usage:' 1.2.3 "$build"
+done
+for build in 9223372036854775808 10000000000000000000; do
+  expect_failure 'The release build must be at most 9223372036854775807.' 1.2.3 "$build"
 done
 for identity in '' '-' 'Bellhop Local Signing' 'Developer ID Application:' \
   'Developer ID Application: Bellhop Fixture'; do
@@ -806,11 +830,34 @@ expect_failure 'SUPublicEDKey' 1.2.3 45
 assert_release_entries 0
 
 new_case malformed-update-key
-for bad_key in not-a-key "$(printf 'A%.0s' {1..44})" "$(printf 'A%.0s' {1..42})!=" "${fixture_update_key}A"; do
+for bad_key in not-a-key "$(printf 'A%.0s' {1..44})" "$(printf 'A%.0s' {1..42})!=" "${fixture_update_key}A" "$fixture_update_key"$'\n'; do
   plutil -replace SUPublicEDKey -string "$bad_key" "$fixture/Resources/Info.plist"
   git_in "$fixture" commit -q -am "Malformed update key $bad_key"
   expect_failure 'SUPublicEDKey' 1.2.3 45
   [ ! -s "$case_dir/trace" ] || fail 'a malformed update key reached build or signing tools'
+  assert_release_entries 0
+done
+
+new_case noncanonical-update-key
+plutil -replace SUPublicEDKey -string "${fixture_update_key%??}B=" "$fixture/Resources/Info.plist"
+git_in "$fixture" commit -q -am 'Set a noncanonical update key'
+expect_failure 'SUPublicEDKey' 1.2.3 45
+[ ! -s "$case_dir/trace" ] || fail 'a noncanonical update key reached build or signing tools'
+assert_release_entries 0
+
+for invalid_minimum in trailing-newline trailing-markup integer; do
+  new_case "invalid-minimum-$invalid_minimum"
+  case "$invalid_minimum" in
+    trailing-newline) type=-string value=$'14.0\n' ;;
+    trailing-markup) type=-string value='14.0<' ;;
+    integer) type=-integer value=14 ;;
+  esac
+  plutil -replace LSMinimumSystemVersion "$type" "$value" "$fixture/Resources/Info.plist"
+  git_in "$fixture" commit -q -am 'Set an invalid minimum macOS version'
+  expect_failure 'LSMinimumSystemVersion' 1.2.3 45
+  if grep -Eq '<(codesign|notarytool)>' "$case_dir/trace"; then
+    fail 'invalid minimum macOS version reached signing or notarization'
+  fi
   assert_release_entries 0
 done
 
