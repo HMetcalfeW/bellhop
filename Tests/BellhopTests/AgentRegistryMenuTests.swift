@@ -488,10 +488,10 @@ private func gateAllows(_ agent: String) -> Bool {
     }
 }
 
-// MARK: - General usage and Sounds
+// MARK: - Usage & Costs and Sounds
 
 @MainActor @Suite struct AgentRegistryMenuUsageAndSoundsTests {
-    @Test func generalListsTheNewAgentsUsageDimmedWithTheRightReasonAndNoAction() throws {
+    @Test func usageListsTheNewAgentDimmedWithTheRightReasonAndNoAction() throws {
         for variant in Variant.allCases {
             let rig = try MenuRig(variant)
             var state = SystemSettingsState.allInstalled
@@ -499,16 +499,17 @@ private func gateAllows(_ agent: String) -> Bool {
             state.agyUsage = .installed
             rig.apply(state)
             rig.visit(.general)
+            rig.model.perform(.openUsageAndCosts)
             let row = try #require(rig.usageRow)
             let expected = try #require(variant.unavailable(.usage))
             #expect(row == UsageRow(agent: future, title: "Show Future usage", on: false, enabled: false, action: nil,
                                     unavailable: expected), "\(variant)")
-            #expect(SystemRows.usageNotes(rig.systemState).contains("Future Agent: \(expected)"))
+            #expect(SystemRows.usageRows(rig.systemState).first { $0.agent == future }?.detail == expected)
             #expect(rig.model.pageHeight <= SettingsLayout.full)
         }
     }
 
-    @Test func generalGivesTheNewAgentsReasonAndNotAnotherFeaturesReason() throws {
+    @Test func usageGivesTheNewAgentsReasonAndNotAnotherFeaturesReason() throws {
         let rig = try MenuRig(.none)
         let row = try #require(rig.usageRow)
         #expect(row.unavailable == "No usage")

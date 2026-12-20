@@ -2,7 +2,7 @@ import AppKit
 import BellhopSupport
 import SwiftUI
 
-// The settings menu's pages: the root, Hooks, General and About, built from the kit
+// The settings menu's pages: the root, Hooks, General, Usage & Costs and About, built from the kit
 // (SettingsKit.swift). What each row says comes from `SystemRows`; what a tap does is a
 // `SettingsAction` the model answers. This file holds layout and drawing only.
 //
@@ -253,11 +253,12 @@ private struct HookRowView: View {
 /// When the question opens, VoiceOver moves to its text. Live only: ImageRenderer drops a view that
 /// asks for accessibility focus.
 struct MovesVoiceOverHere: ViewModifier {
+    var enabled = true
     @Environment(\.bellhopSnapshot) private var snapshot
     @AccessibilityFocusState private var focused: Bool
 
     func body(content: Content) -> some View {
-        if snapshot {
+        if snapshot || !enabled {
             content
         } else {
             content.accessibilityFocused($focused).onAppear { focused = true }
@@ -416,101 +417,69 @@ struct SettingsGeneralPage: View {
     let ui: IslandUI
 
     var body: some View {
-        SettingsScrollList(keyRows: { model.keyRows }, reveal: model.reveal) {
-            content
+        SettingsList(tracksRegion: true) {
+            let state = model.systemState
+            MenuPage {
+                VStack(spacing: 0) {
+                    switchRow("Open at Login", on: state.openAtLogin, action: .toggleLogin, place: .first)
+                    switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
+                    switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .last)
+                    if let error = state.loginError { SettingsErrorLine(text: error) }
+                }
+                signalsGroup(state).padding(.top, SettingsLayout.generalGroupGap)
+                VStack(spacing: 0) {
+                    openIslandRow
+                    waitingShortcutRow(state.shortcuts.waiting)
+                    if !state.shortcuts.openIslandAvailable {
+                        SettingsGroupFooter(text: SystemRows.openIslandUnavailableLine())
+                    }
+                }
+                .padding(.top, SettingsLayout.generalGroupGap)
+            }
         }
+        .environment(\.bellhopScrollRegion, .subMode)
     }
 
-    private var content: some View {
-        let state = model.systemState
-        return MenuPage {
-            VStack(spacing: 0) {
-                switchRow("Open at Login", on: state.openAtLogin, action: .toggleLogin, place: .first)
-                switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
-                switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .middle)
+    private func signalsGroup(_ state: SystemSettingsState) -> some View {
+        VStack(spacing: 0) {
+            if state.githubCLIFound {
                 switchRow("Show pull requests (uses GitHub CLI)", on: state.pullRequestsOn,
-                          action: .togglePullRequests, place: .middle, enabled: state.githubCLIFound)
-                switchRow("Show external signals", on: state.showExternalSignals,
-                          action: .toggleExternalSignals, place: .last)
-                if let error = state.loginError { errorLine(error) }
+                          action: .togglePullRequests, place: .first)
+            } else {
+                SettingsSwitchRow(title: "Show pull requests (requires GitHub CLI)", on: false, place: .first,
+                                  unavailable: SystemRows.missingGitHubCLI)
+                    .accessibilityLabel("Show pull requests")
             }
-            usageGroup(state).padding(.top, groupGap)
-            VStack(spacing: 0) {
-                openIslandRow
-                waitingShortcutRow(state.shortcuts.waiting)
-                SettingsGroupFooter(text: state.shortcuts.openIslandAvailable
-                                    ? "Keyboard shortcuts work from any app."
-                                    : SystemRows.openIslandUnavailableLine())
-            }
-            .padding(.top, groupGap)
+            switchRow("Show external signals", on: state.showExternalSignals,
+                      action: .toggleExternalSignals, place: .middle)
+            usageDisclosure(state)
         }
     }
 
-    /// Which agents' limits the island shows, in the strip's order. Claude's and Antigravity's switches are
-    /// their installed status lines, so each waits while its file is being read or written. A refusal
-    /// replaces the footnote, in the same line. An agent without usage is a dimmed row, and a line under
-    /// the group says why.
-    private func usageGroup(_ state: SystemSettingsState) -> some View {
-        let rows = SystemRows.usageControls(state)
-        return VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                usageRow(row, place: RowPlace(index, of: rows.count + 1))
+    private func usageDisclosure(_ state: SystemSettingsState) -> some View {
+        let action = SettingsAction.openUsageAndCosts
+        let summary = SystemRows.usageSummary(state)
+        let hot = ui.isHot(action) || model.keyFocus == action
+        return SettingsRow(place: .last, hot: hot) {
+            Text(SystemRows.usageTitle).font(.system(size: 13)).foregroundStyle(Theme.text1)
+            Spacer(minLength: 12)
+            if summary.needsAttention {
+                SettingsDot(color: SettingsTint.dot(.red)).padding(.trailing, 6).accessibilityHidden(true)
             }
-            switchRow("Refresh usage while idle", on: state.refreshUsageWhileIdle, action: .toggleRefreshUsageWhileIdle,
-                      place: RowPlace(rows.count, of: rows.count + 1))
-                .accessibilityHint(SystemRows.idleUsageFootnote)
-            SettingsGroupFooter(text: SystemRows.idleUsageFootnote)
-            if state.claudeUsageError != nil || state.shownAgyUsageError != nil {
-                if let error = state.claudeUsageError { errorLine(error) }
-                if let error = state.shownAgyUsageError { errorLine(error) }
-            } else if let note = SystemRows.usageFootnote(for: state) {
-                SettingsGroupFooter(text: note)
-            }
-            ForEach(SystemRows.usageNotes(state), id: \.self) { note in
-                Text(note)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.text3)
-                    .lineLimit(1)
-                    .padding(.horizontal, SettingsGrid.pad)
-                    .padding(.top, SettingsLayout.footerGap)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text(summary.text).font(.system(size: 13)).foregroundStyle(Theme.text2)
+            SettingsChevron().padding(.leading, 8).accessibilityHidden(true)
         }
+        .contentShape(Rectangle())
+        .accessibilityLabel(SystemRows.usageTitle)
+        .accessibilityValue(summary.text)
+        .settingsTarget(action)
+        .modifier(MovesVoiceOverHere(enabled: model.restoresUsageDisclosure))
     }
 
-    @ViewBuilder
-    private func usageRow(_ row: UsageRow, place: RowPlace) -> some View {
-        if let reason = row.unavailable {
-            SettingsSwitchRow(title: row.title, on: false, place: place, unavailable: reason)
-        } else if let action = row.action {
-            switchRow(row.title, on: row.on, action: action, place: place, enabled: row.enabled)
-        }
-    }
-
-    /// A refusal under a group: a red dot and the reason, in the footnote's place.
-    private func errorLine(_ error: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            SettingsDot(color: SettingsTint.dot(.red))
-            Text(error)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.text2)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, SettingsGrid.pad)
-        .padding(.top, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.updatesFrequently)
-    }
-
-    /// A row that is not `enabled` is dimmed and is not a target.
-    @ViewBuilder
-    private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace,
-                           enabled: Bool = true) -> some View {
-        let row = SettingsSwitchRow(title: title, on: on, dim: !enabled, hot: enabled && ui.isHot(action), place: place)
+    private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace) -> some View {
+        SettingsSwitchRow(title: title, on: on, hot: ui.isHot(action) || model.keyFocus == action, place: place)
             .contentShape(Rectangle())
-        if enabled { row.settingsTarget(action) } else { row }
+            .settingsTarget(action, isToggle: true)
     }
 
     private var openIslandRow: some View {
@@ -526,7 +495,7 @@ struct SettingsGeneralPage: View {
 
     private func waitingShortcutRow(_ shortcut: WaitingShortcut) -> some View {
         let action = SettingsAction.openWaitingShortcut
-        return SettingsRow(place: .last, hot: ui.isHot(action)) {
+        return SettingsRow(place: .last, hot: ui.isHot(action) || model.keyFocus == action) {
             Text("Jump to next waiting session").font(.system(size: 13)).foregroundStyle(Theme.text1)
             Spacer(minLength: 12)
             ShortcutCaps(combination: shortcut.combination)
@@ -541,6 +510,110 @@ struct SettingsGeneralPage: View {
         .accessibilityValue(SystemRows.shortcutAccessibilityLabel(shortcut))
         .settingsTarget(action)
     }
+}
+
+private struct SettingsErrorLine: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            SettingsDot(color: SettingsTint.dot(.red)).accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.text2)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, SettingsGrid.pad)
+        .padding(.top, SettingsLayout.footerGap)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+}
+
+struct SettingsUsagePage: View {
+    let model: SettingsModel
+    let ui: IslandUI
+
+    var body: some View {
+        SettingsScrollList(keyRows: { model.keyRows }, reveal: model.reveal) {
+            let state = model.systemState
+            let providers = SystemRows.usageRows(state)
+            MenuPage {
+                ForEach(Array(providers.enumerated()), id: \.element.id) { index, provider in
+                    providerRow(provider, place: RowPlace(index, of: providers.count))
+                }
+                idleRefresh(state).padding(.top, SettingsLayout.generalGroupGap)
+                if SystemRows.claudeCostAvailable(state) {
+                    estimate(state).padding(.top, SettingsLayout.generalGroupGap)
+                }
+            }
+        }
+    }
+
+    private func idleRefresh(_ state: SystemSettingsState) -> some View {
+        VStack(spacing: 0) {
+            let action = SettingsAction.toggleRefreshUsageWhileIdle
+            SettingsSwitchRow(title: "Refresh usage while idle", on: state.refreshUsageWhileIdle, hot: hot(action))
+                .contentShape(Rectangle())
+                .accessibilityHint(SystemRows.idleUsageFootnote)
+                .settingsTarget(action, isToggle: true)
+            SettingsGroupFooter(text: SystemRows.idleUsageFootnote)
+        }
+    }
+
+    private func estimate(_ state: SystemSettingsState) -> some View {
+        let detail = SystemRows.claudeCostDetail(state)
+        return VStack(spacing: 0) {
+            if SystemRows.canSwitchClaudeCost(state) {
+                let action = SettingsAction.toggleClaudeCost
+                SettingsSwitchRow(title: SystemRows.claudeCostTitle, on: state.showClaudeCost, hot: hot(action))
+                    .contentShape(Rectangle())
+                    .accessibilityHint(detail)
+                    .settingsTarget(action, isToggle: true)
+            } else {
+                SettingsSwitchRow(title: SystemRows.claudeCostTitle, on: false, unavailable: "Requires Show Claude usage.")
+            }
+            SettingsGroupFooter(text: detail)
+            if let error = state.claudeCostError { SettingsErrorLine(text: error) }
+        }
+    }
+
+    @ViewBuilder
+    private func providerRow(_ row: UsageRow, place: RowPlace) -> some View {
+        let on = row.on ? "On" : "Off"
+        let value = row.enabled ? on : "Unavailable. " + on
+        let view = SettingsRow(height: row.hasDetail ? SettingsLayout.usageDetailRow : SettingsMetrics.rowHeight,
+                               place: place, hot: row.enabled && row.action.map(hot) == true) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title).font(.system(size: 13)).foregroundStyle(row.enabled ? Theme.text1 : Theme.text3)
+                if let detail = row.detail {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if row.error != nil {
+                            SettingsDot(color: SettingsTint.dot(.red)).accessibilityHidden(true)
+                        }
+                        Text(detail).font(.system(size: 11)).foregroundStyle(Theme.text2)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            Spacer(minLength: 12)
+            SettingsSwitch(on: row.on, dim: !row.enabled)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.title)
+        .accessibilityValue([value, row.detail].compactMap { $0 }.joined(separator: ". "))
+
+        if row.enabled, let action = row.action {
+            view.settingsTarget(action, isToggle: true)
+        } else {
+            view
+        }
+    }
+
+    private func hot(_ action: SettingsAction) -> Bool { ui.isHot(action) || model.keyFocus == action }
 }
 
 struct SettingsWaitingShortcutPage: View {

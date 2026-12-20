@@ -1329,6 +1329,10 @@ extension Snapshot {
         }
         for shot in SettingsMenuDemoState.allCases {
             writeSettingsShot(SettingsModel.demo(shot), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
+            if shot == .usageThreeProviders {
+                writeSettingsShot(SettingsModel.demo(shot), hover: nil, contrast: true,
+                                  to: out.appendingPathComponent("\(shot.fileName)-contrast.png"))
+            }
         }
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))

@@ -44,7 +44,12 @@ struct SystemSettingsState: Equatable {
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
-    var showClaudeCost = false
+    var showClaudeCost = false {
+        didSet {
+            if oldValue && !showClaudeCost { claudeCostError = nil }
+        }
+    }
+    var claudeCostError: String?
     /// An install or a removal is running; the switch waits for it.
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
@@ -170,20 +175,20 @@ struct HookRowModel: Equatable {
     var unavailable = false
 }
 
-/// A switch in General's Usage group. `unavailable` is the reason the agent cannot be switched,
-/// and then the row is dimmed and carries no action.
+/// A usage provider in registry order. Setup and status are shown in its own row.
 struct UsageRow: Equatable, Identifiable {
-    enum ID: Hashable {
-        case usage(AgentID), claudeCost
-    }
-
-    var id: ID { action == .toggleClaudeCost ? .claudeCost : .usage(agent) }
+    var id: AgentID { agent }
     var agent: AgentID
     var title: String
     var on: Bool
     var enabled: Bool
     var action: SettingsAction?
     var unavailable: String?
+    var status: String? = nil
+    var error: String? = nil
+
+    var detail: String? { unavailable ?? error ?? status }
+    var hasDetail: Bool { agent == .claude || agent == .agy || detail != nil }
 }
 
 /// A paragraph under the Allow and Deny group, and how many lines it takes at the page's width,
@@ -230,25 +235,14 @@ struct UpdateRow: Equatable {
 // MARK: - Rows and copy
 
 enum SystemRows {
-    static let usageFootnote = "Estimated session cost requires Show Claude usage, which installs Bellhop’s status line."
+    static let usageTitle = "Usage & Costs"
+    static let claudeCostTitle = "Show estimated Claude session cost"
     static let claudeCostFootnote = "Claude’s session estimate can differ from your bill."
-    /// Antigravity's status line is known to run in a session that starts after the switch; whether a running
-    /// session picks it up is untested, and a payload without quota never produces a reading. So the line says when
-    /// usage is read, never that numbers will appear.
-    private static let agyUsageTiming = "Antigravity usage is read when a new session starts."
-    private static let agyUsageSetup = "Bellhop adds Antigravity CLI’s status line when switched on. " + agyUsageTiming
-    static let usageFootnoteWithAgy = "Estimated session cost requires Show Claude usage. " + agyUsageSetup
+    static let missingGitHubCLI = "GitHub CLI required"
 
-    static func usageFootnote(for state: SystemSettingsState) -> String? {
-        let rows = usageRows(state)
-        let agy = rows.contains { $0.action == .toggleAgyUsage }
-        guard rows.contains(where: { $0.action == .toggleClaudeUsage }) else {
-            return agy ? agyUsageSetup : nil
-        }
-        if state.claudeUsageOn {
-            return claudeCostFootnote + (agy ? " " + agyUsageTiming : "")
-        }
-        return agy ? usageFootnoteWithAgy : usageFootnote
+    static func claudeCostDetail(_ state: SystemSettingsState) -> String {
+        if canSwitchClaudeCost(state) { return claudeCostFootnote }
+        return "Requires Show Claude usage. " + claudeCostFootnote
     }
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
@@ -548,11 +542,11 @@ enum SystemRows {
                              confirm: "Turn On")
     }
 
-    // MARK: General's Usage group
+    // MARK: Usage & Costs
 
     static let idleUsageFootnote = "Enabled Claude, Codex and Antigravity CLIs may contact their providers to check limits."
 
-    /// The Usage group's rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
+    /// The provider rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
     /// carry their own switch (Antigravity's only once there is something to switch); an agent without
     /// usage, or one this build cannot read, is a dimmed row with its reason.
     static func usageRows(_ state: SystemSettingsState) -> [UsageRow] {
@@ -567,14 +561,19 @@ enum SystemRows {
             case .claude:
                 return UsageRow(agent: agent, title: title, on: state.claudeUsageOn,
                                 enabled: state.claudeUsage != nil && !state.claudeUsageBusy,
-                                action: .toggleClaudeUsage, unavailable: nil)
+                                action: .toggleClaudeUsage, unavailable: nil,
+                                status: usageStatus(state.claudeUsage, busy: state.claudeUsageBusy, provider: "Claude Code"),
+                                error: state.claudeUsageError)
             case .codex:
                 return UsageRow(agent: agent, title: title, on: state.showCodexUsage, enabled: true,
                                 action: .toggleCodexUsage, unavailable: nil)
             case .agy:
                 guard state.showsAgyUsage else { return nil }
                 return UsageRow(agent: agent, title: title, on: state.agyUsageOn, enabled: !state.agyUsageBusy,
-                                action: .toggleAgyUsage, unavailable: nil)
+                                action: .toggleAgyUsage, unavailable: nil,
+                                status: usageStatus(state.agyUsage, busy: state.agyUsageBusy, provider: "Antigravity CLI",
+                                                    timing: " Readings start with a new session."),
+                                error: state.shownAgyUsageError)
             case nil:
                 return UsageRow(agent: agent, title: title, on: false, enabled: false, action: nil,
                                 unavailable: AgentMenu.notBuilt)
@@ -582,21 +581,33 @@ enum SystemRows {
         }
     }
 
-    static func usageControls(_ state: SystemSettingsState) -> [UsageRow] {
-        var rows = usageRows(state)
-        if let claude = rows.firstIndex(where: { $0.action == .toggleClaudeUsage }) {
-            let cost = UsageRow(agent: .claude, title: "Show estimated session cost",
-                                on: state.showClaudeCost, enabled: state.canToggleClaudeCost,
-                                action: .toggleClaudeCost, unavailable: nil)
-            rows.insert(cost, at: claude + 1)
-        }
-        return rows
+    static func usageSummary(_ state: SystemSettingsState) -> (text: String, needsAttention: Bool) {
+        let rows = usageRows(state)
+        let count = rows.count(where: \.on)
+        let usage = count == 0 ? "Off" : count == 1 ? "1 agent" : "\(count) agents"
+        let needsAttention = rows.contains { $0.error != nil }
+            || (claudeCostAvailable(state) && state.claudeCostError != nil)
+        return (needsAttention ? usage + " · Needs attention" : usage, needsAttention)
     }
 
-    /// The line under the Usage group for each dimmed row: the agent's name and why.
-    static func usageNotes(_ state: SystemSettingsState) -> [String] {
-        usageRows(state).compactMap { row in
-            row.unavailable.map { "\(name(row.agent, in: state.roster)): \($0)" }
+    /// An existing opt-in remains revocable even if the registry no longer offers Claude usage.
+    static func claudeCostAvailable(_ state: SystemSettingsState) -> Bool {
+        state.showClaudeCost || usageRows(state).contains { $0.action == .toggleClaudeUsage }
+    }
+
+    static func canSwitchClaudeCost(_ state: SystemSettingsState) -> Bool {
+        state.canToggleClaudeCost && claudeCostAvailable(state)
+    }
+
+    private static func usageStatus(_ status: TaskUsage.ClaudeStatus?, busy: Bool,
+                                    provider: String, timing: String = "") -> String {
+        if busy { return status == .installed ? "Removing status line…" : "Adding status line…" }
+        switch status {
+        case nil: return "Checking status line…"
+        case .installed: return "Bellhop’s status line is installed." + timing
+        case .absent: return "Adds Bellhop’s status line to \(provider)." + timing
+        case .custom: return "\(provider) already has a status line of its own."
+        case .unavailable: return "Couldn’t read \(provider)’s status line."
         }
     }
 

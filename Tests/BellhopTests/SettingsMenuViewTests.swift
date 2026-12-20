@@ -173,7 +173,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 3, approvalRows: 3),
                 "Hooks holds the Allow and Deny group under its rows")
         #expect(SettingsLayout.height(for: .hooks) == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
-        #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General holds the Usage group too")
+        #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General uses its compact height")
     }
 
     @Test func soundsNavigationReportsHeightChangesAndPageDirection() {
@@ -782,7 +782,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list == before, "no effect is asked for")
         #expect(model.systemState.showPullRequests, "the stored preference is left alone")
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleExternalSignals,
-                                  .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut])
+                                  .openUsageAndCosts, .openWaitingShortcut])
     }
 
     @Test func theSwitchDoesNothingOffTheGeneralPage() {
@@ -821,8 +821,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func theGeneralPageFitsItsGroups() {
         #expect(SettingsLayout.general < SettingsLayout.full)
-        #expect(SettingsLayout.general == 320 + 4 * SettingsMetrics.rowHeight + SettingsLayout.footerGap + SettingsLayout.footerLineHeight,
-                "the General switches, Usage group and waiting-shortcut row fit")
+        #expect(SettingsLayout.general == SettingsMetrics.pageInset + 8 * SettingsMetrics.rowHeight
+                + 2 * SettingsLayout.generalGroupGap + SettingsMetrics.pageFoot)
     }
 
     @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
@@ -969,11 +969,12 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-                                  .toggleExternalSignals, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut],
-                "Claude's usage switch joins once its status has been read")
+                                  .toggleExternalSignals, .openUsageAndCosts, .openWaitingShortcut])
+        model.perform(.openUsageAndCosts)
+        #expect(model.keyRows == [.toggleCodexUsage, .toggleRefreshUsageWhileIdle])
         model.updateSystem { $0.claudeUsage = .absent }
-        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle,
-                                           .openWaitingShortcut])
+        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle])
+        model.perform(.back)
         model.perform(.back)
         model.perform(.openPage(.about))
         #expect(model.keyRows == [.openRepository, .openFeedback, .quit])
@@ -1765,6 +1766,31 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.ui.appearance.preferences == .classic)
     }
 
+    @Test func usageAndCostsFollowsTabOrderAndBackReturnsToTheDisclosure() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.general)
+        rig.model.updateSystem { $0.githubCLIFound = false; $0.claudeUsage = nil }
+        for action in [SettingsAction.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleExternalSignals,
+                       .openUsageAndCosts] {
+            rig.press(.tab(1))
+            #expect(rig.model.keyFocus == action)
+        }
+        rig.press(.right)
+        #expect(rig.model.route == .usageAndCosts)
+        #expect(rig.model.pageTitle == "Usage & Costs")
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus == .toggleCodexUsage, "Tab skips the checking provider")
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus == .toggleRefreshUsageWhileIdle)
+        rig.press(.left)
+        #expect(rig.model.route == .general)
+        #expect(rig.model.keyFocus == .openUsageAndCosts)
+        #expect(rig.model.reveal == .openUsageAndCosts)
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus == .openWaitingShortcut)
+    }
+
     @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
         let rig = Rig()
         rig.gear()
@@ -2197,7 +2223,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 
-    @Test(arguments: [SettingsMenuDemoState.general, .generalUsageOff, .generalHotKeyInUse, .about])
+    @Test(arguments: [SettingsMenuDemoState.general, .usageOff, .generalHotKeyInUse, .about])
     func generalAndAboutHaveNoHueAtAll(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let found = await px.scan { shot in
@@ -2242,7 +2268,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 "Antigravity's rows are listed whether or not it is installed: installing it adds no height")
     }
 
-    @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
+    @Test func theHotKeyRefusalAppearsUnderTheShortcutsAndHasNoHue() async throws {
         let with = try shot(.generalHotKeyInUse), without = try shot(.general)
         // Find the end of the last filled row in the gap between the shortcut label and key caps.
         let rowX = ear + 0.75 * Metrics.expandedWidth
@@ -2252,14 +2278,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let line = CGRect(x: ear + SettingsGrid.marginEdge, y: CGFloat(rowEnd + 1) + SettingsLayout.footerGap,
                           width: 300, height: SettingsLayout.footerLineHeight)
         let (a, b) = (with.brightness(in: line), without.brightness(in: line))
-        #expect(a.contains { $0 > 60 } && b.contains { $0 > 60 }, "both footer lines are drawn there")
-        #expect(a != b, "a different line from the usual footnote")
+        #expect(a.contains { $0 > 60 }, "the unavailable explanation is drawn there")
+        #expect(!b.contains { $0 > 60 }, "the healthy page needs no footnote")
         let hue = await with.scan { $0.chroma(in: line, over: 24) }
         #expect(hue.isEmpty, "no dot and no hue: \(hue.prefix(3))")
     }
 
     @Test func aUsageErrorHasOnlyItsDotAsHue() async throws {
-        let px = try shot(.generalUsageError)
+        let px = try shot(.usageClaudeError)
         let found = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
         }
