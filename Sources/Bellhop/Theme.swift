@@ -28,9 +28,10 @@ extension Color {
     }
 }
 
-/// White at one of the four text levels. Increase Contrast lifts each level one step. Views use it
-/// as a `ShapeStyle`; a Canvas or a Core Animation layer picks `color(increased:)` or
-/// `hexOnBlack(increased:)` itself.
+/// White at one of the four text levels. Views use the increased opacity when Increase Contrast
+/// is on. Otherwise, an active gradient uses the gradient opacity when set, with `nil` falling
+/// back to normal. A Canvas or Core Animation layer uses `color(increased:)` or
+/// `hexOnBlack(increased:)` directly.
 struct TextLevel: ShapeStyle {
     let normal: Double
     let increased: Double
