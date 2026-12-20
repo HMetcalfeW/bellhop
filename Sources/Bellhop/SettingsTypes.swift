@@ -116,9 +116,10 @@ enum SettingsAction: Hashable {
     case appearance(AppearanceAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
-    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
-    case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage
+    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
+    case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
+    case toggleExternalSignals, toggleClaudeCost
     case openRepository, quit
     // About's Updates group.
     case updatePrimary, toggleUpdateChecks, openReleases
@@ -141,9 +142,9 @@ enum SettingsAction: Hashable {
              .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
              .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .toggleExternalSignals, .toggleClaudeCost,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
         }

@@ -54,9 +54,9 @@ enum SettingsEffect: Equatable {
     case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLocalApproval(HookAgent, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
-    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)
-    case setShowExternalSignals(Bool)
+    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
+    case setShowExternalSignals(Bool)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
     case setShowClaudeCost(Bool)
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
@@ -458,8 +458,9 @@ final class SettingsModel {
         case .appearance(let action): performAppearance(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
+             .toggleExternalSignals, .toggleClaudeCost,
              .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
             // The Hooks page changes height as its questions and footers come and go.

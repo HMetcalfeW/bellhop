@@ -2535,7 +2535,6 @@ final class IslandController: NSObject {
                 $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
-            self.settingsModel?.updateSystem { $0.showClaudeCost = self.taskUsage.showClaudeCost }
         }
     }
 

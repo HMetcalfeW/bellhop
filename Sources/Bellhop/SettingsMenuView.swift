@@ -421,8 +421,6 @@ struct SettingsGeneralPage: View {
         return VStack(spacing: 0) {
             switchRow("Show Claude usage", on: state.claudeUsageOn, action: .toggleClaudeUsage, place: .first,
                       enabled: state.claudeUsage != nil && !state.claudeUsageBusy)
-            switchRow("Show estimated session cost", on: state.claudeUsageOn && state.showClaudeCost,
-                      action: .toggleClaudeCost, place: .middle, enabled: state.canToggleClaudeCost)
             switchRow("Show Codex usage", on: state.showCodexUsage, action: .toggleCodexUsage,
                       place: agyRow ? .middle : .last)
             if agyRow {
@@ -433,17 +431,17 @@ struct SettingsGeneralPage: View {
                 if let error = state.claudeUsageError { errorLine(error) }
                 if let error = state.shownAgyUsageError { errorLine(error) }
             } else {
-                SettingsGroupFooter(text: usageFootnote(state))
+                SettingsGroupFooter(text: usageFootnote(state, agyRow: agyRow))
             }
         }
     }
 
-    private func usageFootnote(_ state: SystemSettingsState) -> String {
+    private func usageFootnote(_ state: SystemSettingsState, agyRow: Bool) -> String {
         if state.claudeUsageOn {
-            return SystemRows.claudeCostFootnote + (state.showsAgyUsage
+            return SystemRows.claudeCostFootnote + (agyRow
                 ? " Antigravity usage is read when a new session starts." : "")
         }
-        return state.showsAgyUsage ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote
+        return agyRow ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote
     }
 
     /// A refusal under a group: a red dot and the reason, in the footnote's place.
@@ -467,6 +465,17 @@ struct SettingsGeneralPage: View {
     @ViewBuilder
     private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace,
                            enabled: Bool = true) -> some View {
+        switchControl(title, on: on, action: action, place: place, enabled: enabled)
+        if action == .toggleClaudeUsage {
+            let state = model.systemState
+            switchControl("Show estimated session cost", on: state.claudeUsageOn && state.showClaudeCost,
+                          action: .toggleClaudeCost, place: .middle, enabled: state.canToggleClaudeCost)
+        }
+    }
+
+    @ViewBuilder
+    private func switchControl(_ title: String, on: Bool, action: SettingsAction, place: RowPlace,
+                               enabled: Bool) -> some View {
         let row = SettingsSwitchRow(title: title, on: on, dim: !enabled, hot: enabled && ui.isHot(action), place: place)
             .contentShape(Rectangle())
         if enabled { row.settingsTarget(action) } else { row }

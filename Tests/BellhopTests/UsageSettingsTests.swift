@@ -731,7 +731,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(model.pageHeight == SettingsLayout.general)
     }
 
-    @Test func theUsageFootnotesExplainWhatEnablesClaudeEstimatesAndAntigravityUsage() {
+    @Test func theFootnoteKeepsItsWordsWhileTheRowIsHiddenAndNamesAntigravityWhenItShows() {
         #expect(SystemRows.usageFootnote.contains("Estimated session cost requires Show Claude usage"))
         #expect(SystemRows.usageFootnoteWithAgy.contains("Estimated session cost requires Show Claude usage"))
         #expect(SystemRows.usageFootnoteWithAgy.contains("Antigravity usage is read when a new session starts."))
