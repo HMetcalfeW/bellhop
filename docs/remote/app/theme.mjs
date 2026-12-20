@@ -4,6 +4,7 @@ const palettes = {
   ember: ["#e23468", "#ffb455", "#8b3fff"],
   jade: ["#10977a", "#b9fc75", "#1381e3"],
   pearl: ["#8595bc", "#ffe6cf", "#c79ab9"],
+  dune: ["#d0a878", "#ffe3bc", "#725a50"],
 };
 const finishes = ["silk", "mist", "rim"];
 
