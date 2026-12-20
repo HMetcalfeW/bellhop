@@ -495,12 +495,12 @@ final class IslandController: NSObject {
     var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var now: TimeInterval { uptime() }
 
-    func show() {
+    func show(ordersFront: Bool = true) {
         refreshHooks(force: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
-        buildWindow()
+        buildWindow(ordersFront: ordersFront)
         showsStatusItem = true
         layout()
         if presentation == .notch { panel.orderFrontRegardless() }
@@ -515,9 +515,8 @@ final class IslandController: NSObject {
         startSetup()
     }
 
-    /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
-    /// tests call this alone to get a real panel.
-    func buildWindow() {
+    /// The initial layout can order an already expanded status-item panel.
+    func buildWindow(ordersFront: Bool = false) {
         // Before the host exists, so the first report cannot be lost.
         ui.onFrame = { [weak self] size, mode in
             // Not inside the SwiftUI update that produced it.
@@ -535,6 +534,7 @@ final class IslandController: NSObject {
             DispatchQueue.main.async { self?.voiceOverMoved(onCard: onCard, byUser: byUser) }
         }
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
+        panel.ordersFront = ordersFront
         panel.controller = self
         panel.ignoresMouseEvents = true
         // The settings model is built on the first gear press, not at launch.

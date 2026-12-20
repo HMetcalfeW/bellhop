@@ -73,8 +73,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.agy == .unknown)
     }
 
-    /// The real `show()` on a display without a notch, so the panel is never ordered on screen
-    /// and the menu bar item is a fake. Setup reads its stores through fakes, never the real homes.
+    /// Exercise the menu bar presentation with a fake status item and keep the panel offscreen.
     private func launchedRig() -> Rig {
         let rig = Rig()
         let c = rig.c
@@ -85,7 +84,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         c.setupStore = SetupStore(load: { true }, save: { _ in })
         c.codexHooksPath = { SetupInputs.defaultCodexPath }
         rig.runs.value = []
-        c.show()
+        c.show(ordersFront: false)
         return rig
     }
 
@@ -102,6 +101,9 @@ private final class LaunchStatusItem: StatusItemPresenting {
     /// Antigravity state it holds after each answer to `agy-status`.
     @Test func installedAntigravityDoesNotConnectTheGuide() throws {
         let rig = launchedRig()
+        let panel = try #require(rig.c.islandPanel)
+        #expect(panel.lastOrdering == .front)
+        #expect(!panel.isVisible)
         rig.answer("agy-status", code: 1)
         #expect(rig.agy == .notInstalled)
         let baseline = try #require(rig.c.ui.setup, "no Claude or Codex hook, so the guide is up")
