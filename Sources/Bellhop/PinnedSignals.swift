@@ -27,10 +27,7 @@ struct PinnedSignals {
 
     var count: Int { brief.count + pinned.count }
     var indicatorCount: Int {
-        (brief + pinned).filter { row in
-            guard let notice = row.notice else { return true }
-            return notice.behavior?.showsNoticeMark == true
-        }.count
+        (brief + pinned).count { $0.notice?.behavior?.showsNoticeMark == true }
     }
     var shownPinned: ArraySlice<Row> { pinned.prefix(expanded ? pinned.count : Self.pinnedLimit) }
     var hasDisclosure: Bool { pinned.count > Self.pinnedLimit }
