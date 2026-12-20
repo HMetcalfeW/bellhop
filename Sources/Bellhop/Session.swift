@@ -33,6 +33,7 @@ struct Attention: ToolAttentionContent {
     /// characters, and how many questions there were. In memory only; never shown or sent as it is.
     var fullText: String?
     var questionCount = 1
+    var questionWording: [QuestionIndex.Wording]?
     var detailsUnavailableAfterRestart = false
     var isPermission: Bool { kind == .permission }
     var hasDetail: Bool { detail?.isEmpty == false || !options.isEmpty }
@@ -44,8 +45,8 @@ struct OpenQuestions: Equatable {
     fileprivate let firstDetail: String?
 
     var preview: String {
-        guard let text = SmartText.sanitize(firstDetail, limit: 160), !text.isEmpty else { return "Question for you" }
-        return text
+        guard let firstDetail else { return "Question for you" }
+        return String(firstDetail.prefix(160)).trimmingCharacters(in: .whitespaces)
     }
 }
 
@@ -250,6 +251,8 @@ struct AgentSession: Identifiable, Equatable {
     private var codexSubagentRequest: CodexSubagents.Request?
     /// Every open worker request, not only the newest one, so a question under a newer approval still counts.
     private var codexSubagentRequests: [CodexSubagents.Request] = []
+    private var codexWorkerQuestions: [QuestionIndex.Request] = []
+    var questionReceiptOrders: [UUID: UInt64] = [:]
     struct BriefRequest: Equatable {
         let id: UUID
         let at: Date
@@ -259,6 +262,14 @@ struct AgentSession: Identifiable, Equatable {
         let local = possiblyStaleDetachedApproval ? [] : pendingAttention
         return local.map { BriefRequest(id: $0.briefIdentity, at: $0.at) } +
             codexSubagentRequests.filter { !$0.possiblyStale }.map { BriefRequest(id: $0.briefIdentity, at: $0.time) }
+    }
+
+    var trackedBriefRequests: [BriefRequest] {
+        let requests = briefRequests
+        let recordedIDs = Set(requests.map(\.id))
+        return requests + questionRequests.filter { !recordedIDs.contains($0.id) }.map {
+            BriefRequest(id: $0.id, at: $0.at)
+        }
     }
     private var codexWaitingSubagentIDs: Set<String> = []
     private(set) var possiblyStaleWorkerIDs: Set<String> = []
@@ -309,20 +320,25 @@ struct AgentSession: Identifiable, Equatable {
             && codexSubagentRequests.isEmpty
     }
 
-    /// A newer permission may be on top of a question that still needs an answer. Codex workers' questions
-    /// count too; a worker request already held as a pending one is counted once.
     var openQuestions: OpenQuestions? {
-        var questions = pendingAttention.filter { $0.attention.kind == .question && $0.at != .distantPast }
-            .map { (at: $0.at, attention: $0.attention) }
-        let pendingWorkers = Set(pendingAttention.compactMap(\.agentID))
-        let workers = codexSubagentRequests
-            .filter { $0.attention.kind == .question && !pendingWorkers.contains($0.id) }
-            .sorted { ($0.time, $0.id) < ($1.time, $1.id) }
-        questions += workers.map { (at: $0.time, attention: $0.attention) }
-        questions.sort { $0.at < $1.at }
-        guard let first = questions.first else { return nil }
-        let count = questions.reduce(0) { $0 + $1.attention.questionCount }
-        return OpenQuestions(count: count, since: first.at, firstDetail: first.attention.detail)
+        let index = QuestionIndex(sessions: [self])
+        guard let first = index.entries.first else { return nil }
+        return OpenQuestions(count: index.count, since: first.at, firstDetail: first.text)
+    }
+
+    var questionRequests: [QuestionIndex.Request] {
+        let workerRequests = Set(codexWorkerQuestions.map(\.id))
+        return localQuestionRequests().filter { !workerRequests.contains($0.id) } + codexWorkerQuestions
+    }
+
+    func localQuestionRequests(workerID: String? = nil) -> [QuestionIndex.Request] {
+        pendingAttention.compactMap { request in
+            guard request.attention.kind == .question, request.at != .distantPast,
+                  request.at.timeIntervalSince1970.isFinite else { return nil }
+            return QuestionIndex.Request(id: request.briefIdentity, workerID: workerID ?? request.agentID,
+                                         at: request.at, wording: request.attention.questionWording,
+                                         count: request.attention.questionCount)
+        }
     }
 
     var tool: ToolActivity?
@@ -693,7 +709,8 @@ extension AgentSession {
         } ?? []
     }
 
-    mutating func replaceCodexSubagents(_ children: [Subagent], requests: [CodexSubagents.Request], at ts: Date) {
+    mutating func replaceCodexSubagents(_ children: [Subagent], requests: [CodexSubagents.Request],
+                                       questions: [QuestionIndex.Request], at ts: Date) {
         let verifiedIDs = Set(children.map { $0.id.lowercased() })
         let fallback = subagents.filter { child in
             guard child.isCodexThread else { return false }
@@ -703,6 +720,7 @@ extension AgentSession {
         let request = requests.max { ($0.time, $0.id) < ($1.time, $1.id) }
         codexSubagentRequest = request
         codexSubagentRequests = requests
+        codexWorkerQuestions = questions
         codexWaitingSubagentIDs = Set(requests.map(\.id))
         possiblyStaleWorkerIDs = Set(requests.lazy.filter(\.possiblyStale).map(\.id))
         settle(at: max(phaseSince, ts, request?.time ?? ts))
@@ -1011,7 +1029,8 @@ extension AgentSession {
                 ? AttentionTool(event, isRequest: name == "PermissionRequest") : nil
             saved.restore(into: &toolRequests, after: cutoff, latestTool: latestTool) { tool, hasInput in
                 let input = hasInput ? event["tool_input"] as? [String: Any] : nil
-                var attention = Self.blockingAttention(tool.name, input ?? [:]) ?? Self.permissionAttention(tool.name, input)
+                var attention = Self.blockingAttention(tool.name, input ?? [:], event: event)
+                    ?? Self.permissionAttention(tool.name, input)
                 if !attention.hasDetail {
                     attention.detailsUnavailableAfterRestart = true
                     attention.detail = nil
@@ -1063,7 +1082,7 @@ extension AgentSession {
                                              from agentID: String?, at ts: Date, isWorkerState: Bool = false) -> Bool {
         let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
         let input = event["tool_input"] as? [String: Any] ?? [:]
-        let blocking = Self.blockingAttention(tool.name, input)
+        let blocking = Self.blockingAttention(tool.name, input, event: event)
         if name == "PermissionRequest", blocking == nil, !isCodexSession, !isWorkerState,
            Self.unattendedModes.contains(event["permission_mode"] as? String ?? "") {
             return false
@@ -1390,9 +1409,10 @@ extension AgentSession {
     }
 
     /// Tools that stop and wait for the human.
-    static func blockingAttention(_ tool: String, _ input: [String: Any]) -> Attention? {
+    static func blockingAttention(_ tool: String, _ input: [String: Any], event: [String: Any] = [:]) -> Attention? {
         switch tool {
         case "AskUserQuestion":
+            let items = input["questions"] as? [Any] ?? []
             let qs = input["questions"] as? [[String: Any]] ?? []
             let first = qs.first
             let q = clean(first?["question"] as? String ?? "")
@@ -1404,11 +1424,13 @@ extension AgentSession {
                 .joined(separator: "\n")
             return Attention(
                 kind: .question,
-                title: qs.count > 1 ? "\(qs.count) questions for you" : "Question for you",
+                title: items.count > 1 ? "\(items.count) questions for you" : "Question for you",
                 detail: q.isEmpty ? nil : q,
                 options: Array(opts.prefix(4)),
                 fullText: boundedFullText(all),
-                questionCount: max(1, qs.count)
+                questionCount: max(1, items.count),
+                questionWording: QuestionIndex.Wording.capture(
+                    items, wholeEllipses: event[HookDialect.wholeQuestionEllipsesKey] as? UInt32 ?? 0)
             )
         case "ExitPlanMode":
             let plan = (input["plan"] as? String ?? "")

@@ -140,10 +140,14 @@ enum SmartText {
     /// Stored prompts and messages are cut with a trailing `truncationMark`, and a token cut in two
     /// can be too short for the Redactor to see. So text that ends with the mark loses its last,
     /// partial word before the secret check, and `startsMidText` drops the first word the same way.
-    static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false) -> String? {
+    /// Callers that can identify a cut on the original string pass `trailingMarkIsCut` explicitly.
+    static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false,
+                         trailingMarkIsCut: Bool? = nil) -> String? {
         guard let raw else { return "" }
         var clean = Redactor.prepared(raw)
-        if clean.hasSuffix(truncationMark) { clean = dropLastWord(of: String(clean.dropLast(truncationMark.count))) }
+        if trailingMarkIsCut ?? clean.hasSuffix(truncationMark) {
+            clean = dropLastWord(of: String(clean.unicodeScalars.dropLast()))
+        }
         if startsMidText { clean = dropFirstWord(of: clean) }
         // Control characters go before the secret check, so one hidden inside a token cannot hide it.
         guard Redactor.scrub(clean).hits == 0 else { return nil }
@@ -167,7 +171,7 @@ enum SmartText {
     }
 
     private static let leadingMarks: Set<Character> = ["\"", "'", "`", "(", "[", "{", "<"]
-    private static let trailingMarks: Set<Character> = ["\"", "'", "`", ")", "]", "}", ">", ",", ".", ";", ":", "!", "?"]
+    private static let trailingMarks: Set<Character> = ["\"", "'", "`", ")", "]", "}", ">", ",", ".", ";", ":", "!", "?", "…"]
 
     /// Each word that looks like a path (it holds `/`, or starts with `~` or `.`) and names a
     /// protected location becomes `[path]`; the punctuation around it stays.

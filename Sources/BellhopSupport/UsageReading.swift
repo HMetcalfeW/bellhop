@@ -1,6 +1,12 @@
 import Darwin
 import Foundation
 
+public enum IdleUsageTiming {
+    public static let readerSeconds: TimeInterval = 15
+    public static let codexSeconds: TimeInterval = 12
+    public static let shutdownGrace = Duration.milliseconds(250)
+}
+
 public struct LimitWindow: Codable, Equatable {
     public let minutes: Int?
     public let used: Double

@@ -144,7 +144,8 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
 - **Phone approval is opt-in and never auto-allows.** Anything other than a verified, signed
   `allow` produces no decision, and shell commands are never approvable remotely.
 - **Credentials are never read.** No `~/.codex/auth.json`, Keychain items or OAuth tokens, and no
-  calls to usage or OAuth endpoints.
+  direct calls to usage or OAuth endpoints. The default-off idle refresh setting permits only the
+  documented read-only CLI quota checks. Test these with fakes and temporary homes.
 - **No secrets and no third-party logos** in the repository, its logs or pull request text.
 - Do not edit the owner's agent config (`~/.claude/settings.json`, `~/.codex/config.toml`,
   `~/.codex/hooks.json`) from tests or scripts, and do not install certificates in the System keychain.

@@ -51,14 +51,31 @@ enum TaskLauncher {
     }
 
     static func start(_ spec: TaskLaunch, completion: @escaping (String?) -> Void) {
-        start(spec, hook: Paths.hookBinary, directory: directory, timeout: openTerminalTimeout, settle: settle,
-              deliver: { openTerminal($0, completion: $1) }, completion: completion)
+        start(spec, destination: .default, completion: completion)
+    }
+
+    static func start(_ spec: TaskLaunch, destination: TerminalDestination, driver: TerminalDriver = .live(),
+                      hook: URL = Paths.hookBinary, directory: URL = TaskLauncher.directory,
+                      timeout: TimeInterval = openTerminalTimeout, settle: TimeInterval = TaskLauncher.settle,
+                      now: @escaping () -> Date = Date.init, completion: @escaping (String?) -> Void) {
+        start(spec, hook: hook, directory: directory, timeout: timeout, settle: settle, now: now,
+              delivery: { driver.deliver($0, to: destination, completion: $1) }, completion: completion)
     }
 
     /// `now` is the clock the timeout and the settle window run on, so a test moves it by hand instead of waiting.
     static func start(_ spec: TaskLaunch, hook: URL, directory: URL, timeout: TimeInterval,
                       settle: TimeInterval = TaskLauncher.settle, now: @escaping () -> Date = Date.init,
                       deliver: Deliver, completion: @escaping (String?) -> Void) {
+        start(spec, hook: hook, directory: directory, timeout: timeout, settle: settle, now: now,
+              delivery: { command, reply in
+                  deliver(command) { reply(TerminalDriver.processError(status: $0, output: $1)) }
+              }, completion: completion)
+    }
+
+    private static func start(_ spec: TaskLaunch, hook: URL, directory: URL, timeout: TimeInterval,
+                              settle: TimeInterval, now: @escaping () -> Date,
+                              delivery: (String, @escaping (TerminalDestinationError?) -> Void) -> Void,
+                              completion: @escaping (String?) -> Void) {
         guard FileManager.default.isExecutableFile(atPath: hook.path) else {
             completion("The Bellhop launcher is missing. Reinstall Bellhop and try again.")
             return
@@ -73,8 +90,8 @@ enum TaskLauncher {
         let launch = PendingLaunch(id: id, directory: directory, harness: spec.harness,
                                    deadline: now().addingTimeInterval(timeout), settle: settle, now: now,
                                    completion: completion)
-        deliver(command(hook: hook, id: id)) { [weak launch] status, output in
-            launch?.terminalFinished(status, output)
+        delivery(command(hook: hook, id: id)) { [weak launch] error in
+            launch?.terminalFinished(error)
         }
         launch.poll()
     }
@@ -118,12 +135,11 @@ enum TaskLauncher {
             self.completion = completion
         }
 
-        func terminalFinished(_ status: Int32, _ output: String) {
+        func terminalFinished(_ error: TerminalDestinationError?) {
             // Terminal can fail while activating a window after handing off the command.
             // If the helper already claimed it, only its acknowledgement can settle the launch.
-            guard completion != nil, status != 0, TaskLaunch.revoke(id, in: directory) else { return }
-            finish(output.contains("-1743") ? "Allow Bellhop to control Terminal in Automation settings."
-                   : "Could not open Terminal. Check that Terminal is available and try again.")
+            guard completion != nil, let error, TaskLaunch.revoke(id, in: directory) else { return }
+            finish(error.message)
         }
 
         func poll() {

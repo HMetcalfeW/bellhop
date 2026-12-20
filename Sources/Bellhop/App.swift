@@ -244,7 +244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
     private let externalStore = ExternalNoticeStore()
-    private let usage = TaskUsage(showCodex: Prefs.showCodexUsage)
+    private let usage = TaskUsage(showCodex: Prefs.showCodexUsage, refreshUsageWhileIdle: Prefs.refreshUsageWhileIdle,
+                                  idleIO: IdleUsageIO(query: IdleUsageReader.read))
     private var server: EventServer?
     private var externalServer: ExternalEventServer?
     private var approval: ApprovalWiring?
@@ -332,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.newTaskModel.use(.live())
         island.show()
         self.island = island
+        startIdleUsageMonitoring()
 
         // The island exists now, so a failure here can be said in it.
         island.retryEventSocket = { [weak self] in self?.retryEventServer() }
@@ -349,6 +351,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         store.startHousekeeping()
     }
+
+    private func startIdleUsageMonitoring() {
+        let notifications = NSWorkspace.shared.notificationCenter
+        notifications.addObserver(self, selector: #selector(usageWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(usageDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        usage.startIdleUsageMonitoring()
+    }
+
+    @objc private func usageWillSleep() { usage.setIdleUsageSleeping(true) }
+
+    @objc private func usageDidWake() { usage.setIdleUsageSleeping(false) }
 
     /// Smart titles and summaries: Off until the user picks a provider in Settings. Its key is Bellhop's own
     /// Keychain item, pasted by the user; the only calls are `POST /v1/messages` and `GET /v1/models`, and
@@ -413,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        usage.stopIdleUsageMonitoring()
         server?.stop()
         externalStore.stopHousekeeping()
         externalServer?.stop()

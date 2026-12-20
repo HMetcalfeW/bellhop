@@ -28,6 +28,8 @@ enum JumpLog {
         case .historyToggle?: "historyToggle"
         case .find?: "find"
         case .findQuestions?: "findQuestions"
+        case .openUsage?: "openUsage"
+        case .navigationBack?: "navigationBack"
         case .dismiss(let id)?: "dismiss(\(id))"
         case .settings?: "settings"
         case .newTask?: "newTask"

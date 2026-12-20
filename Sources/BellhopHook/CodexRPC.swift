@@ -77,15 +77,17 @@ final class CodexRPC {
     private var buffer = Data()
     private var receivedThisCall = 0
     private var nextID = 0
-    private let hardDeadline: Date
+    private let hardDeadline: ContinuousClock.Instant
+    private let isCancelled: (() -> Bool)?
     /// A reply line that is not a JSON object fails the call at once instead of being skipped. Skipping
     /// suits notifications, but a reply Foundation cannot parse (a number such as `1e400`) would
     /// otherwise leave the caller waiting out the deadline for it.
     var rejectsUnparseableLines = false
 
-    init(codex: URL, home: URL, overall: TimeInterval = CodexRPC.overall) throws {
+    init(codex: URL, home: URL, overall: TimeInterval = CodexRPC.overall, isCancelled: (() -> Bool)? = nil) throws {
         signal(SIGPIPE, SIG_IGN)
-        hardDeadline = Date().addingTimeInterval(overall)
+        hardDeadline = .now + .seconds(overall)
+        self.isCancelled = isCancelled
         process.executableURL = codex
         process.arguments = ["app-server"]
         process.environment = ChildEnvironment.codexAppServer(
@@ -98,17 +100,18 @@ final class CodexRPC {
     }
 
     /// Stops the child, with a forced stop if it ignores SIGTERM.
-    func close() {
+    func close(grace: Duration = .seconds(2)) {
         try? toChild.fileHandleForWriting.close()
         guard process.isRunning else { return }
         process.terminate()
-        let limit = Date().addingTimeInterval(2)
-        while process.isRunning && Date() < limit { usleep(20_000) }
+        let limit = ContinuousClock.now + grace
+        while process.isRunning && .now < limit { usleep(20_000) }
         if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         process.waitUntilExit()
     }
 
     private func send(_ object: [String: Any]) throws {
+        guard isCancelled?() != true else { throw CodexRPCError.closed }
         guard var data = try? JSONSerialization.data(withJSONObject: object) else {
             throw CodexRPCError.malformed("could not encode request")
         }
@@ -125,18 +128,23 @@ final class CodexRPC {
         }
     }
 
-    private func readLine(until deadline: Date, waitingFor what: String) throws -> Data {
+    private func readLine(until deadline: ContinuousClock.Instant, waitingFor what: String) throws -> Data {
         let fd = fromChild.fileHandleForReading.fileDescriptor
+        let pollLimit: Duration = isCancelled == nil ? .seconds(60) : .milliseconds(100)
         while true {
+            guard isCancelled?() != true else { throw CodexRPCError.closed }
             if let nl = buffer.firstIndex(of: 0x0A) {
                 let line = buffer[buffer.startIndex..<nl]
                 buffer.removeSubrange(buffer.startIndex...nl)
                 return Data(line)
             }
-            let ms = Int32(max(0, min(deadline.timeIntervalSinceNow, 60) * 1000))
+            let remaining = deadline - .now
+            guard remaining > .zero else { throw CodexRPCError.timeout(what) }
+            let ms = Int32(min(remaining, pollLimit) / .milliseconds(1))
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let ready = poll(&pfd, 1, ms)
             if ready < 0 && errno == EINTR { continue }
+            if ready == 0 && isCancelled != nil { continue }
             if ready == 0 || ready < 0 { throw CodexRPCError.timeout(what) }
             var chunk = [UInt8](repeating: 0, count: 65536)
             let n = read(fd, &chunk, chunk.count)
@@ -159,7 +167,7 @@ final class CodexRPC {
         nextID += 1
         receivedThisCall = 0
         try send(["id": id, "method": method, "params": params])
-        let deadline = min(Date().addingTimeInterval(Self.perCall), hardDeadline)
+        let deadline = min(.now + .seconds(Self.perCall), hardDeadline)
         while true {
             let line = try readLine(until: deadline, waitingFor: method)
             guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {

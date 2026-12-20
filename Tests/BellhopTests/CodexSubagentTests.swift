@@ -656,6 +656,45 @@ import Testing
         #expect(SessionMatch.find("is:question ", live: [row], history: []).map(\.target) == [.jump(id)])
     }
 
+    @Test func aDetachedWorkerKeepsTheQuestionReceiptThroughPermissionChurnAndPromotion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = detachedWorker
+        try h.rollout(id, parent: "root")
+        let start = at(h.time)
+        h.store.clock = { start }
+        let external = ExternalNoticeStore(now: { 100 }, scheduleFlush: { _, _ in {} }, deliverMain: { _ in })
+        let brief = ReturnBrief()
+        brief.sample(isAway: true, store: h.store, external: external)
+
+        let question = detachedAsk("Which fixture?")
+        h.event("PermissionRequest", id, 1, child: id, turn: "worker-turn", extra: question)
+        let detached = try #require(h.store.questionIndex.entries.first)
+        let receipt = try #require(detached.receiptOrder)
+        #expect(detached.sessionID == id)
+
+        for index in 0..<64 {
+            let permission = ["tool_name": "Read", "tool_use_id": "read-\(index)"]
+            let time = Double(2 + index * 2)
+            h.event("PermissionRequest", id, time, child: id, turn: "worker-turn", extra: permission)
+            h.event("PostToolUse", id, time + 1, child: id, turn: "worker-turn", extra: permission)
+        }
+        h.event("SessionStart", "root", 0)
+        brief.sample(isAway: false, store: h.store, external: external)
+
+        let promoted = try #require(h.store.questionIndex.entries.first)
+        #expect(h.store.sessions[id] == nil)
+        #expect(promoted.sessionID == "root")
+        #expect(promoted.workerID == id)
+        #expect(promoted.id.requestID == detached.id.requestID)
+        #expect(promoted.receiptOrder == receipt)
+        #expect(brief.rows(store: h.store, external: external) == [.ask("root")])
+
+        h.event("PostToolUse", id, 130, child: id, turn: "worker-turn", extra: question)
+        #expect(h.store.questionIndex.entries.isEmpty)
+        #expect(brief.rows(store: h.store, external: external).isEmpty)
+    }
+
     @Test func aDetachedWorkersPermissionIsNotAnOpenQuestion() throws {
         let h = try Harness()
         defer { h.clean() }
