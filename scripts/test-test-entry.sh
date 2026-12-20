@@ -369,6 +369,27 @@ run hook
 check "hook runs the two hook stages only" test "$(stage_count)" -eq 2
 check "hook does not run swift test" test "$(grep -c '^test|' "$dir/swift.log" || true)" -eq 0
 
+# Hosted Swift scheduling applies only to unfiltered Swift test invocations.
+RUN_ENV=(GITHUB_ACTIONS=true)
+run
+check "CI passes --no-parallel exactly once to the default Swift suite" \
+  test "$(grep -cFx -- --no-parallel "$dir/test.args")" -eq 1
+check "CI full suite leaves the hook build arguments unchanged" \
+  grep -qF 'build|build --product bellhop-hook|' "$dir/swift.log"
+run unit
+check "CI passes --no-parallel to the unfiltered unit suite" grep -qxF -- --no-parallel "$dir/test.args"
+FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
+check "CI preserves the focused Swift filter" grep -q '^test|test --filter Foo' "$dir/swift.log"
+check "CI omits --no-parallel for a focused Swift run" \
+  test "$(grep -cFx -- --no-parallel "$dir/test.args" || true)" -eq 0
+run hook
+check "CI hook dispatch only calls the unchanged Swift build" \
+  test "$(cut -d'|' -f1,2 "$dir/swift.log")" = 'build|build --product bellhop-hook'
+RUN_ENV=()
+run unit
+check "a local unfiltered Swift run keeps its default scheduling" \
+  test "$(grep -cFx -- --no-parallel "$dir/test.args" || true)" -eq 0
+
 # (e) A failing stage no longer hides the later ones.
 FAKE_FAIL_STAGE=test-hook.sh run
 check "a failing stage exits non-zero" test "$code" -ne 0

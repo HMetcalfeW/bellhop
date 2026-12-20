@@ -377,6 +377,10 @@ unit_stage() {
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
+  # Keep the full hosted suite from starting thousands of tests before any finish.
+  if [ "${GITHUB_ACTIONS:-}" = true ] && [ ${#filter[@]} -eq 0 ]; then
+    flags+=(--no-parallel)
+  fi
   swift_log="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || return 1
   # swift test prints in large blocks when stdout is a pipe, so the guard watches Swift Testing's
   # event file, which is written as the events happen. A hang exits 124 and names the tests.
