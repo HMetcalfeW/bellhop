@@ -28,6 +28,16 @@ struct CodexSubagents {
 
     func knows(_ id: String) -> Bool { entries[id] != nil }
     func needsMetadata(_ id: String) -> Bool { entries[id]?.child.parentID == nil }
+    func needsModel(_ id: String) -> Bool { entries[id].map { $0.child.model == nil } ?? false }
+
+    /// The worker's model from its thread record. Returns whether the child changed.
+    mutating func setModel(_ id: String, _ model: String?) -> Bool {
+        guard let model = model.flatMap(ClaudeSubagentMeta.cleanModel), var entry = entries[id],
+              entry.child.model != model else { return false }
+        entry.child.model = model
+        entries[id] = entry
+        return true
+    }
 
     mutating func remember(_ meta: CodexRollout.SubagentMeta, at time: Date) {
         guard entries[meta.id] == nil else { return }
