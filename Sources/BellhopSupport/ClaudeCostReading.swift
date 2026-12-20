@@ -43,7 +43,7 @@ package struct ClaudeCostReading {
 }
 
 package enum ClaudeCostConsent {
-    private static func marker(in directory: URL) -> URL {
+    package static func marker(in directory: URL) -> URL {
         directory.appendingPathComponent("claude-cost-enabled")
     }
 

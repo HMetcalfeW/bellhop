@@ -451,6 +451,11 @@ final class IslandController: NSObject {
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
         super.init()
+        ui.usagePage = { [weak ui] usage, now in
+            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
+                               costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
+                               costDetailsHighlighted: ui?.hovered == .usageCostDetails))
+        }
         ui.resolveFinderSelection = { [weak self] query in
             let liveFilter = SessionMatch.liveFilterActive(query)
             self?.restoredKeyboardSelection = nil
@@ -1101,6 +1106,8 @@ final class IslandController: NSObject {
             setFinderOpen(true, query: "is:question ", opener: .findQuestions)
         case .openUsage:
             openUsage()
+        case .usageCostDetails:
+            if usageCostDetailsAvailable { ui.usageCostDetailsExpanded.toggle() }
         case .navigationBack(let destination):
             navigateBack(from: destination)
         case .dismiss(let id):
@@ -2494,6 +2501,9 @@ final class IslandController: NSObject {
 
     /// Every read of a status line, from the island's own refreshes too, keeps the Usage switches in step.
     private func followClaudeStatus() {
+        taskUsage.onClaudeCostConsent = { [weak self] on in
+            self?.settingsModel?.updateSystem { $0.showClaudeCost = on }
+        }
         taskUsage.onClaudeStatus = { [weak self] status in
             guard let self else { return }
             self.settingsModel?.updateSystem {
@@ -3196,9 +3206,6 @@ final class IslandController: NSObject {
         guard listViewShowing || ui.finderOpen else { return [] }
         var targets: [IslandTarget] = [.find, .settings(.open)]
         if ui.newTaskModel != nil { targets.append(.newTask(.open)) }
-        if usageDestinationAvailable {
-            targets.append(.openUsage)
-        }
         return targets
     }
 
@@ -3207,11 +3214,19 @@ final class IslandController: NSObject {
             && Metrics.glanceLayout(ui, now: wallClock(), signals: pinnedSignals).usageHeight > 0
     }
 
+    private var usageCostDetailsAvailable: Bool {
+        ui.mode == .expanded && ui.destination == .usage
+            && ui.targets.contains(where: { $0.target == .usageCostDetails })
+            && taskUsage.sessionCostSummary(for: store.ordered)?.contributions.isEmpty == false
+    }
+
     private func openUsage() {
         guard usageDestinationAvailable, ui.targets.contains(where: { $0.target == .openUsage }) else { return }
         let height = frameSize.height
         promoteToClickOpened()
         withAnimation(Motion.open) {
+            ui.usageCostDetailsExpanded = false
+            ui.usagePageScroll = nil
             beginDestination(.usage, opener: .openUsage)
             syncJumpHints()
         }
@@ -3244,7 +3259,9 @@ final class IslandController: NSObject {
         if ui.finderOpen {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
-        if ui.destination == .usage { return [.navigationBack(.usage)] + recoveryKeys }
+        if ui.destination == .usage {
+            return [.navigationBack(.usage)] + (usageCostDetailsAvailable ? [.usageCostDetails] : []) + recoveryKeys
+        }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.notices.targets  // above the list, so first
         let approval = ApprovalListPresentation(ui, sessions: sessions)
@@ -3276,6 +3293,7 @@ final class IslandController: NSObject {
             rows += recent.rows.map { .resume($0.id) }
             if recent.more { rows.append(.showMore) }
         }
+        if usageDestinationAvailable { return rows + recoveryKeys + [.openUsage] }
         return rows + recoveryKeys
     }
 
@@ -3289,6 +3307,13 @@ final class IslandController: NSObject {
     func key(keyCode: Int, characters: String?, modifiers: NSEvent.ModifierFlags = [], isRepeat: Bool = false) {
         // An island that never took key (a hover open) takes no keys, in settings or out of them.
         if let panel, !panel.keyAllowed { return }
+        if ui.mode == .expanded, ui.destination == .usage,
+           modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
+           let direction = KeyPolicy.pageDirection(keyCode: keyCode) {
+            ui.navigationFocus?.cancel()
+            ui.usagePageScroll = UsagePageScroll(direction: direction)
+            return
+        }
         let clip = ui.mode == .expanded && ui.settingsOpen && settingsModel?.isEditingClip == true
         if clip, let model = settingsModel, !model.textFocused,
            let direction = ClipAdjustmentDirection.largeStep(keyCode: keyCode, modifiers: modifiers) {

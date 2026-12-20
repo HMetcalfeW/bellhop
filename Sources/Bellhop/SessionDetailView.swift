@@ -151,7 +151,7 @@ struct SessionListRow: View {
     @ViewBuilder
     private var activityLine: some View {
         let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail)
-        let estimate = previewPreferences == nil ? ui.taskUsage?.estimatedCostLabel(for: session) : nil
+        let estimate = previewPreferences == nil ? ui.taskUsage?.estimatedCost(for: session) : nil
         if activity != nil || estimate != nil {
             HStack(spacing: 8) {
                 if let activity {
@@ -160,12 +160,12 @@ struct SessionListRow: View {
                     Spacer(minLength: 0)
                 }
                 if let estimate {
-                    Text(estimate)
+                    Text(estimate.amount.rowLabel)
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(Theme.text2)
                         .fixedSize()
-                        .accessibilityLabel("Estimated Claude session cost \(estimate.dropFirst(5)) in USD")
-                        .help("Estimated Claude session cost in USD. Your bill may differ.")
+                        .accessibilityLabel("Estimated Claude session cost. \(estimate.amount.spoken).")
+                        .help("Claude Code status line. Estimated API cost in USD. Your bill may differ.")
                 }
             }
             .frame(height: layout.lineHeight)

@@ -36,6 +36,14 @@ enum KeyPolicy {
     static let forwardDelete = 117
     static let tab = 48
 
+    static func pageDirection(keyCode: Int) -> Int? {
+        switch keyCode {
+        case Int(kVK_PageUp): -1
+        case Int(kVK_PageDown): 1
+        default: nil
+        }
+    }
+
     static func action(keyCode: Int, characters: String?, modifiers: NSEvent.ModifierFlags = []) -> KeyAction {
         let held = modifiers.intersection([.command, .shift, .option, .control])
         if held == .command, characters?.lowercased() == "f" { return .find }

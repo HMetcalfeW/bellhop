@@ -40,10 +40,11 @@ struct UsageStrip: View {
     static let horizontalInset: CGFloat = 14
     let usage: TaskUsage
     let now: Date
+    var opensUsage = false
+    var highlighted = false
     @Environment(\.islandGradientActive) private var gradientActive
 
-    /// The strip and its panel reservation both disappear when no provider has a line.
-    static func height(lines: Int) -> CGFloat { lines == 0 ? 0 : height }
+    static func height(lines: Int, hasCostEntry: Bool = false) -> CGFloat { lines == 0 && !hasCostEntry ? 0 : height }
 
     static func windows(_ summary: UsageSummary, now: Date) -> [UsageLabel.Window] {
         summary.windows.prefix(2).map { UsageLabel.window($0, now: now) }
@@ -51,24 +52,40 @@ struct UsageStrip: View {
 
     var body: some View {
         let sources = usage.stripLines(now: now)
-        if !sources.isEmpty {
-            strip(sources)
-                .padding(.horizontal, Self.horizontalInset)
-                .frame(height: Self.height(lines: sources.count))
+        let height = Self.height(lines: sources.count, hasCostEntry: opensUsage && usage.showClaudeCost)
+        if height > 0 {
+            Group {
+                if opensUsage {
+                    strip(sources)
+                        .islandTarget(.openUsage)
+                        .accessibilityHint("Opens Usage")
+                } else {
+                    strip(sources)
+                }
+            }
+            .padding(.horizontal, Self.horizontalInset)
+            .frame(height: height)
         }
     }
 
     private func strip(_ sources: [UsageSource]) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return HStack(spacing: 12) {
-            Text("Remaining")
+            Text(sources.isEmpty ? "Usage" : "Remaining")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.text2)
                 .fixedSize()
-            providers(sources)
+            if sources.isEmpty { Spacer(minLength: 0) } else { providers(sources) }
+            if opensUsage {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.text2)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, 12)
         .frame(height: 38)
+        .background(HoverFill(hot: highlighted && opensUsage, radius: 10))
         .background { shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised) }
         .overlay { shape.strokeBorder(Theme.hairline) }
     }
@@ -176,6 +193,9 @@ struct UsageRing: View {
 struct UsagePanel: View {
     let usage: TaskUsage
     let now: Date
+    var sessions: [AgentSession] = []
+    var costDetailsExpanded = false
+    var costDetailsHighlighted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -183,13 +203,115 @@ struct UsagePanel: View {
                 UsageProviderRow(detail: usage.providerDetail(for: source, now: now), now: now)
                 Hairline(leading: 0, trailing: 0)
             }
-            Text("Manage in Settings → General → Usage")
+            if let costs = usage.sessionCostSummary(for: sessions) {
+                SessionCostsSection(costs: costs, now: now, expanded: costDetailsExpanded, highlighted: costDetailsHighlighted)
+                Hairline(leading: 0, trailing: 0)
+            }
+            Text("Manage usage in Settings → General")
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
                 .padding(.vertical, 10)
         }
         .padding(.horizontal, UsageStrip.horizontalInset + 4)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SessionCostsSection: View {
+    let costs: SessionCostSummary
+    let now: Date
+    let expanded: Bool
+    let highlighted: Bool
+    @Environment(\.islandGradientActive) private var gradientActive
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if costs.contributions.isEmpty {
+                card
+                    .accessibilityElement(children: .combine)
+            } else {
+                card
+                    .islandTarget(.usageCostDetails)
+                    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    .accessibilityHint(expanded ? "Hides contributing sessions" : "Shows contributing sessions")
+                    .id(IslandTarget.usageCostDetails)
+                if expanded {
+                    ForEach(costs.contributions) { contribution in
+                        contributionRow(contribution)
+                    }
+                }
+            }
+            Text("Claude Code uses API rates for this estimate. Your bill depends on your billing plan.")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.text2)
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var card: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Estimated API cost")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+                Text(coverageLabel)
+                Text("Claude Code status line · USD")
+                if let oldest = costs.oldestReading {
+                    Text("Oldest estimate · \(UsageLabel.readAge(oldest, now: now))")
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.text2)
+            Spacer(minLength: 0)
+            if let subtotal = costs.subtotal {
+                let label = subtotal.isSubCent ? subtotal.display : "≈\(subtotal.display)"
+                Text(label)
+                    .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Theme.text1)
+                    .accessibilityLabel(subtotal.spoken)
+            } else if !costs.contributions.isEmpty {
+                Text("Subtotal unavailable")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+            }
+            if !costs.contributions.isEmpty {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.text2)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(10)
+        .background(HoverFill(hot: highlighted, radius: 10))
+        .background { shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised) }
+        .overlay { shape.strokeBorder(Theme.hairline) }
+    }
+
+    private var coverageLabel: String {
+        if costs.liveCount == 0 { return "No open sessions" }
+        if costs.contributions.isEmpty { return "\(costs.coverage) · waiting for readings" }
+        return costs.subtotal == nil ? costs.coverage : "\(costs.coverage) · estimated subtotal"
+    }
+
+    private func contributionRow(_ contribution: SessionCostSummary.Contribution) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(contribution.title)
+                    .lineLimit(2)
+                    .foregroundStyle(Theme.text1)
+                Text(UsageLabel.readAge(contribution.estimate.seenAt, now: now))
+                    .foregroundStyle(Theme.text2)
+            }
+            Spacer(minLength: 0)
+            Text(contribution.estimate.amount.display)
+                .monospacedDigit()
+                .foregroundStyle(Theme.text1)
+                .accessibilityLabel(contribution.estimate.amount.spoken)
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 10)
+        .accessibilityElement(children: .combine)
     }
 }
 

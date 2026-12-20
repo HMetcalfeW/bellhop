@@ -1,5 +1,6 @@
 import BellhopSupport
 import CoreFoundation
+import Darwin
 import Foundation
 import Observation
 
@@ -85,6 +86,50 @@ final class StatusLineControl {
     }
 }
 
+private final class ClaudeCostConsentMonitor {
+    private let directory: URL
+    private let marker: URL
+    private let markerFD: Int32
+    private let sources: [DispatchSourceFileSystemObject]
+
+    init?(directory: URL, openWatch: (URL) -> Int32, changed: @escaping () -> Void) {
+        let marker = ClaudeCostConsent.marker(in: directory)
+        let markerFD = openWatch(marker)
+        guard markerFD >= 0 else { return nil }
+        let directoryFD = openWatch(directory)
+        guard directoryFD >= 0 else {
+            close(markerFD)
+            return nil
+        }
+        self.directory = directory
+        self.marker = marker
+        self.markerFD = markerFD
+        let invalidation: DispatchSource.FileSystemEvent = [.delete, .rename, .revoke, .attrib]
+        sources = [DispatchSource.makeFileSystemObjectSource(fileDescriptor: markerFD,
+                                                           eventMask: invalidation.union(.write), queue: .main),
+                   DispatchSource.makeFileSystemObjectSource(fileDescriptor: directoryFD,
+                                                           eventMask: invalidation, queue: .main)]
+        for (source, fd) in zip(sources, [markerFD, directoryFD]) {
+            source.setCancelHandler { close(fd) }
+            source.setEventHandler(handler: changed)
+            source.setRegistrationHandler(handler: changed)
+            source.activate()
+        }
+        guard isCurrent else { return nil }
+    }
+
+    deinit { sources.forEach { $0.cancel() } }
+
+    var isCurrent: Bool {
+        var watched = stat()
+        var current = stat()
+        // An unlinked marker must revoke this cache even if a new marker is already at the same path.
+        return fstat(markerFD, &watched) == 0 && watched.st_nlink > 0 && lstat(marker.path, &current) == 0
+            && watched.st_ino == current.st_ino && watched.st_dev == current.st_dev
+            && ClaudeCostConsent.isEnabled(in: directory)
+    }
+}
+
 @Observable
 final class TaskUsage {
     enum ClaudeStatus: Int32 { case installed, absent, custom, unavailable }
@@ -105,9 +150,15 @@ final class TaskUsage {
             updateIdleUsageMonitoring()
         }
     }
-    private(set) var showClaudeCost: Bool
+    private(set) var showClaudeCost: Bool {
+        didSet {
+            if oldValue != showClaudeCost { onClaudeCostConsent?(showClaudeCost) }
+        }
+    }
     private var claudeCosts: [String: ClaudeCostReading] = [:]
     @ObservationIgnored private var claudeCostEnabledAt: Date
+    private var claudeCostConsentMonitor: ClaudeCostConsentMonitor?
+    @ObservationIgnored private let openConsentWatch: (URL) -> Int32
     private static let claudeCostCapacity = 128
     private var claudeFailure: Date?
     @ObservationIgnored private var lastClaudeStop: Date?
@@ -115,6 +166,7 @@ final class TaskUsage {
     /// answer their own caller), so Settings stays in step with what the island sees.
     @ObservationIgnored var onClaudeStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored var onAgyStatus: ((ClaudeStatus) -> Void)?
+    @ObservationIgnored var onClaudeCostConsent: ((Bool) -> Void)?
     @ObservationIgnored private var refreshingCodex = false
     @ObservationIgnored private var lastCodexScanAt: Date?
     @ObservationIgnored private let codexRoot: URL
@@ -139,11 +191,13 @@ final class TaskUsage {
 
     init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary,
          claudeStatus: ClaudeStatus? = nil, agyStatus: ClaudeStatus? = nil, showCodex: Bool = true,
-         clock: @escaping () -> Date = Date.init, refreshUsageWhileIdle: Bool = false, idleIO: IdleUsageIO? = nil) {
+         clock: @escaping () -> Date = Date.init, refreshUsageWhileIdle: Bool = false, idleIO: IdleUsageIO? = nil,
+         openConsentWatch: @escaping (URL) -> Int32 = { open($0.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW) }) {
         self.showCodex = showCodex
         self.refreshUsageWhileIdle = refreshUsageWhileIdle
         self.idleIO = idleIO
         self.clock = clock
+        self.openConsentWatch = openConsentWatch
         self.codexRoot = codexRoot
         let directory = support.appendingPathComponent("usage", isDirectory: true)
         usageDirectory = directory
@@ -152,34 +206,37 @@ final class TaskUsage {
         self.hook = hook
         self.claudeStatus = claudeStatus
         self.agyStatus = agyStatus
+        if showClaudeCost { updateClaudeCostConsent() }
     }
 
     var changingClaude: Bool { statusLines[.claude]?.changing ?? false }
 
     @discardableResult
     func setShowClaudeCost(_ on: Bool) -> Bool {
-        if on, showClaudeCost, ClaudeCostConsent.isEnabled(in: usageDirectory) { return true }
+        if on, showClaudeCost, claudeCostConsentMonitor?.isCurrent == true { return true }
         guard ClaudeCostConsent.setEnabled(on, in: usageDirectory) else {
             recheckClaudeCostConsent()
             return false
         }
-        claudeCosts.removeAll()
-        claudeCostEnabledAt = clock()
-        showClaudeCost = on && ClaudeCostConsent.isEnabled(in: usageDirectory)
+        updateClaudeCostConsent()
         return showClaudeCost == on
     }
 
-    func estimatedCostLabel(for session: AgentSession) -> String? {
-        guard session.agent == "claude", showClaudeCost,
-              let reading = claudeCosts[session.id],
-              reading.seenAt >= max(session.startedAt, session.lastSessionStartAt) else { return nil }
-        if reading.usd > 0 && reading.usd < 0.01 { return "Est. <$0.01" }
-        let format = reading.usd >= 1_000_000 ? "Est. $%.2E" : "Est. $%.2f"
-        return String(format: format, locale: Locale(identifier: "en_US_POSIX"), reading.usd)
+    func estimatedCost(for session: AgentSession) -> SessionCostEstimate? {
+        guard session.agent == UsageSource.claude.rawValue, canShowClaudeCost else { return nil }
+        return SessionCostEstimate(session: session, reading: claudeCosts[session.id])
     }
 
+    func estimatedCostLabel(for session: AgentSession) -> String? { estimatedCost(for: session)?.amount.rowLabel }
+
+    func sessionCostSummary(for liveSessions: [AgentSession]) -> SessionCostSummary? {
+        guard canShowClaudeCost else { return nil }
+        return SessionCostSummary(sessions: liveSessions, claudeReadings: claudeCosts)
+    }
+
+    private var canShowClaudeCost: Bool { showClaudeCost && claudeCostConsentMonitor != nil }
+
     func refresh() {
-        recheckClaudeCostConsent()
         refreshClaudeStatus()
         refreshAgyStatus()
         checkIdleUsage()
@@ -206,6 +263,7 @@ final class TaskUsage {
     }
 
     func refreshClaudeStatus(force: Bool = false, completion: ((ClaudeStatus) -> Void)? = nil) {
+        recheckClaudeCostConsent()
         refreshStatus(of: .claude, force: force, completion: completion)
     }
 
@@ -314,9 +372,10 @@ final class TaskUsage {
 
     private func receiveClaudeCost(_ envelope: [String: Any]) {
         recheckClaudeCostConsent()
-        guard showClaudeCost, let reading = ClaudeCostReading(usage: envelope),
+        guard canShowClaudeCost, let reading = ClaudeCostReading(usage: envelope),
               reading.seenAt >= claudeCostEnabledAt, reading.seenAt <= clock(),
               reading.seenAt >= (claudeCosts[reading.sessionID]?.seenAt ?? .distantPast) else { return }
+        if let previous = claudeCosts[reading.sessionID], previous.seenAt == reading.seenAt, previous.usd == reading.usd { return }
         claudeCosts[reading.sessionID] = reading
         if claudeCosts.count > Self.claudeCostCapacity,
            let oldest = claudeCosts.min(by: { ($0.value.seenAt, $0.key) < ($1.value.seenAt, $1.key) })?.key {
@@ -325,9 +384,23 @@ final class TaskUsage {
     }
 
     private func recheckClaudeCostConsent() {
-        guard showClaudeCost, !ClaudeCostConsent.isEnabled(in: usageDirectory) else { return }
-        showClaudeCost = false
+        guard showClaudeCost, claudeCostConsentMonitor?.isCurrent != true else { return }
+        updateClaudeCostConsent()
+    }
+
+    private func updateClaudeCostConsent() {
         claudeCosts.removeAll()
+        claudeCostEnabledAt = clock()
+        guard ClaudeCostConsent.isEnabled(in: usageDirectory) else {
+            claudeCostConsentMonitor = nil
+            showClaudeCost = false
+            return
+        }
+        claudeCostConsentMonitor = ClaudeCostConsentMonitor(directory: usageDirectory, openWatch: openConsentWatch) { [weak self] in
+            self?.recheckClaudeCostConsent()
+        }
+        // The switch reports what was saved even if the watch failed. Cost data needs both.
+        showClaudeCost = claudeCostConsentMonitor != nil || ClaudeCostConsent.isEnabled(in: usageDirectory)
     }
 
     func receiveClaude(name: String, error: String?, at date: Date) {

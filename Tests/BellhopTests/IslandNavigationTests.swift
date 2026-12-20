@@ -267,10 +267,12 @@ import Testing
 
     @Test func usageRequiresAWorkingDetailPageAndAnOpenerThatFits() throws {
         let controller = makeController()
+        let usagePage = try #require(controller.ui.usagePage)
+        controller.ui.usagePage = nil
         controller.perform(.openUsage)
         #expect(controller.ui.destination == .glance)
 
-        controller.ui.usagePage = { _, _ in AnyView(Text("Provider quota")) }
+        controller.ui.usagePage = usagePage
         controller.perform(.openUsage)
         #expect(controller.ui.destination == .glance)
 
@@ -305,6 +307,134 @@ import Testing
         #expect(controller.ui.mode == .expanded)
     }
 
+    @Test func liveUsageFooterRoutesClicksAndKeysAndHidesDetailsAfterRevocation() async throws {
+        var now = at(60)
+        var uptime = 10.0
+        let support = soundTempDir("navigation-costs")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let controller = makeController(support: support, usageClock: { now }, uptime: { uptime })
+        let ui = controller.ui
+        let usage = controller.taskUsage
+        controller.wallClock = { now }
+        controller.pointerLocation = { CGPoint(x: -5000, y: -5000) }
+        usage.showCodex = false
+        try #require(usage.setShowClaudeCost(true))
+        now = at(61)
+        for index in 1...24 {
+            let id = String(format: "00000000-0000-0000-0000-%012d", index)
+            controller.store.ingest(agentEnvelope("SessionStart", session: id, ts: 1), replay: true)
+            usage.receive(["kind": "usage", "agent": "claude", "session_id": id,
+                           "total_cost_usd": 0.0, "ts": now.timeIntervalSince1970])
+        }
+        try #require(usage.sessionCostSummary(for: controller.store.ordered)?.subtotal?.usd == 0)
+        #expect(usage.stripLines(now: now).isEmpty)
+        controller.buildWindow()
+        let panel = try #require(controller.islandPanel)
+        panel.ordersFront = false
+        panel.keyAllowed = true
+        let host = try #require(panel.contentView)
+
+        func waitFor(_ target: IslandTarget) async throws {
+            try await mainActorWait {
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+                return ui.targets.contains { $0.target == target && !$0.rect.isEmpty }
+            }
+        }
+
+        try await waitFor(.openUsage)
+        let footer = try #require(ui.targets.first { $0.target == .openUsage })
+        let centre = CGPoint(x: footer.rect.midX, y: footer.rect.midY)
+        #expect(controller.hit(centre) == .openUsage)
+        let location = host.convert(CGPoint(x: centre.x, y: host.isFlipped ? centre.y : host.bounds.height - centre.y), to: nil)
+        uptime += Motion.rowClickGuard + 1
+        controller.click(inWindow: location, timestamp: uptime, clickCount: 1)
+        try #require(ui.destination == .usage)
+
+        try await waitFor(.usageCostDetails)
+        controller.key(keyCode: 48, characters: "\t")
+        #expect(ui.hovered == .navigationBack(.usage))
+        controller.key(keyCode: 48, characters: "\t")
+        #expect(ui.hovered == .usageCostDetails)
+        controller.key(keyCode: 36, characters: "\r")
+        #expect(ui.usageCostDetailsExpanded)
+        try await verifyUsagePageScrolling(controller, host: host)
+        controller.key(keyCode: 53, characters: "\u{1b}")
+        try #require(ui.destination == .glance)
+        #expect(ui.hovered == .openUsage && ui.keyHighlighted)
+
+        try await waitFor(.openUsage)
+        controller.key(keyCode: 36, characters: "\r")
+        try #require(ui.destination == .usage)
+        try await waitFor(.usageCostDetails)
+        controller.perform(.usageCostDetails)
+        try #require(ui.usageCostDetailsExpanded)
+        let directory = support.appendingPathComponent("usage", isDirectory: true)
+        try #require(ClaudeCostConsent.setEnabled(false, in: directory))
+        // The old vnode has to invalidate the mounted view even if another marker appears first.
+        try #require(ClaudeCostConsent.setEnabled(true, in: directory))
+        try await mainActorWait {
+            host.needsLayout = true
+            host.layoutSubtreeIfNeeded()
+            return !ui.targets.contains { $0.target == .usageCostDetails }
+        }
+        #expect(usage.showClaudeCost)
+        #expect(usage.sessionCostSummary(for: controller.store.ordered)?.contributions.isEmpty == true)
+        #expect(!controller.keyRows().contains(.usageCostDetails))
+        controller.perform(.usageCostDetails)
+        #expect(ui.usageCostDetailsExpanded)
+        try #require(ClaudeCostConsent.setEnabled(false, in: directory))
+        try await mainActorWait { !usage.showClaudeCost }
+        #expect(usage.sessionCostSummary(for: controller.store.ordered) == nil)
+        controller.handle(.close)
+        #expect(ui.destination == .glance)
+        #expect(ui.navigationFocus?.focus == .heading)
+    }
+
+    @Test func externalConsentRevocationUpdatesAnOpenSettingsPage() async throws {
+        let support = soundTempDir("settings-cost-revocation")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let controller = makeController(support: support)
+        try #require(controller.taskUsage.setShowClaudeCost(true))
+        controller.perform(.settings(.open))
+        try #require(controller.ui.settingsOpen)
+        let model = try #require(controller.settingsModel)
+        try #require(model.systemState.showClaudeCost)
+        try #require(ClaudeCostConsent.setEnabled(false, in: support.appendingPathComponent("usage", isDirectory: true)))
+        try await mainActorWait { !model.systemState.showClaudeCost }
+        #expect(controller.ui.settingsOpen)
+    }
+
+    private func verifyUsagePageScrolling(_ controller: IslandController, host: NSView) async throws {
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, let document = scroll.documentView,
+               document.bounds.height > scroll.documentVisibleRect.height * 2 { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        try await mainActorWait {
+            host.needsLayout = true
+            host.layoutSubtreeIfNeeded()
+            return scrollView(in: host) != nil
+        }
+        let scroll = try #require(scrollView(in: host))
+        let document = try #require(scroll.documentView)
+        func atBottom() -> Bool {
+            let visible = scroll.documentVisibleRect
+            return document.isFlipped ? visible.maxY >= document.bounds.maxY - 1 : visible.minY <= document.bounds.minY + 1
+        }
+        let pages = Int(ceil(document.bounds.height / max(1, scroll.documentVisibleRect.height - 24))) + 1
+        for _ in 0..<pages where !atBottom() {
+            let before = scroll.documentVisibleRect
+            controller.key(keyCode: 121, characters: nil) // Page Down
+            try await mainActorWait { scroll.documentVisibleRect != before }
+        }
+        #expect(atBottom())
+        let bottom = scroll.documentVisibleRect
+        controller.key(keyCode: 116, characters: nil) // Page Up
+        try await mainActorWait { scroll.documentVisibleRect != bottom }
+        #expect(!atBottom())
+    }
+
     @Test func realNotchHeightReservesTheFooterAndLeavesTheExpandedTreeScrollable() throws {
         let store = Snapshot.demoStore()
         let ui = IslandUI()
@@ -323,12 +453,15 @@ import Testing
         #expect(Metrics.bodySize(.expanded, ui, store.ordered, []).height == ui.notch.height + ui.availableSettingsHeight)
     }
 
-    private func makeController() -> IslandController {
+    private func makeController(support: URL? = nil, usageClock: @escaping () -> Date = Date.init,
+                                uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> IslandController {
         _ = TestEnv.support
-        let directory = soundTempDir("island-navigation")
-        let usage = TaskUsage(codexRoot: directory, support: directory, hook: directory.appendingPathComponent("unused"))
+        let directory = support ?? soundTempDir("island-navigation")
+        let usage = TaskUsage(codexRoot: directory, support: directory, hook: directory.appendingPathComponent("unused"),
+                              clock: usageClock)
         let controller = IslandController(store: Snapshot.demoStore(), history: HistoryStore(preview: []),
                                           codexHooks: fakeCodexHooks(), taskUsage: usage)
+        controller.uptime = uptime
         controller.scheduleClose = { _, _ in }
         controller.runHooks = { _, _ in }
         controller.approvalHooks = fakeApprovalHooks()
