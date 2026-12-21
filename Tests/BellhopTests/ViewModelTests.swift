@@ -592,9 +592,10 @@ import Testing
         let list = [question(), withChildren(working(tool: "Edit", id: "working"), agents: [("Explore", "x", 1)]), yourTurn("Done.", id: "done")]
         let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
         func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
+            let leadingID = Metrics.leadingQuestion(list, frozen: frozen)?.sessionID
             let blocks = groups.map { group in
                 Metrics.sectionHeader + group.sessions.map {
-                    SessionRowLayout($0, detail: .standard, frozen: frozen).height
+                    SessionRowLayout($0, detail: .standard, frozen: frozen, promotesQuestion: $0.id == leadingID).height
                         + AgentTreeLayout(session: $0, disclosure: .init()).height
                 }.reduce(0, +)
             }
@@ -603,12 +604,13 @@ import Testing
         }
         let live = Metrics.contentHeight(list, hist, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
-        let literal: CGFloat = 4 + 98 + 110 + 82 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
+        let literal: CGFloat = 4 + 90 + 102 + 74 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
 
         // Frozen with the sections the rows had before their phases changed.
         var frozenSource = list
         frozenSource[0].phase = .working
+        frozenSource[0].attention = nil
         frozenSource[2].phase = .working
         let frozen = FrozenOrder(Metrics.groups(frozenSource))
         let held = Metrics.groups(list, frozen: frozen)

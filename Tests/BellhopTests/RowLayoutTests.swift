@@ -262,7 +262,8 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
             let base = Metrics.contentHeight([shortTitle], [], detail: density)
             #expect(Metrics.contentHeight([longTitle], [], detail: density) == base)
             let withChildHeight = Metrics.contentHeight([withChild], [], detail: density)
-            #expect(withChildHeight - base == (density == .brief ? 0 : SessionRowLayout.line))
+            #expect(withChildHeight == base)
+            #expect(SessionReadout.detailLines(for: withChild).map(\.text) == ["swift build"])
         }
     }
 

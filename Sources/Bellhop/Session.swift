@@ -53,6 +53,7 @@ struct OpenQuestions: Equatable {
 struct ToolActivity: Equatable {
     var name: String
     var summary: String
+    var backgroundShellID: String?
 }
 
 /// A subagent the session is running, from `SubagentStart` or a `Stop` task snapshot.
@@ -817,14 +818,16 @@ extension AgentSession {
                 notePendingSubagent(input)
                 noteAgentCall(ev, input)
             }
-            if toolName == "Bash", input["run_in_background"] as? Bool == true {
+            let startsBackgroundShell = toolName == "Bash" && input["run_in_background"] as? Bool == true
+            if startsBackgroundShell {
                 noteShell(ev, input, from: agentID, at: ts)
             }
             if let agentID {
                 subagentTool(agentID, ev, toolName, input, at: ts)
             } else {
                 if blocking == nil {
-                    tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input))
+                    let shellID = startsBackgroundShell ? (ev["tool_use_id"] as? String) : nil
+                    tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input), backgroundShellID: shellID)
                 }
                 basePhase = .working
             }

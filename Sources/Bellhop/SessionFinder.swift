@@ -1,6 +1,29 @@
 import Foundation
 
 struct SessionMatch: Identifiable {
+    struct Excerpt: Equatable {
+        let prefix: String
+        let match: String
+        let suffix: String
+
+        var text: String { prefix + match + suffix }
+
+        init(_ source: String, range: Range<String.Index>, context: String? = nil) {
+            let before = source[..<range.lowerBound]
+            let after = source[range.upperBound...]
+            guard let context else {
+                prefix = String(before)
+                match = String(source[range])
+                suffix = String(after)
+                return
+            }
+            prefix = (before.count > 9 ? "…" : "") + String(before.suffix(9))
+            match = String(source[range].prefix(40))
+            let tail = match.count < source[range].count ? "…" : String(after.prefix(18)) + (after.count > 18 ? "…" : "")
+            suffix = tail + " · " + context
+        }
+    }
+
     let target: IslandTarget
     let title: String
     let harness: String
@@ -13,9 +36,11 @@ struct SessionMatch: Identifiable {
     let markedForFollowUp: Bool
     private let sessionID: String
     private let searchable: [String]
+    private let fullTitle: String?
 
     var id: IslandTarget { target }
     private(set) var location: String?
+    private(set) var matchedContext: Excerpt?
     private var sessionHint: String?
 
     private init(target: IslandTarget, sessionID: String, title: String, fullTitle: String?, harness: String, cwd: String,
@@ -24,6 +49,7 @@ struct SessionMatch: Identifiable {
         self.target = target
         self.sessionID = sessionID
         self.title = title
+        self.fullTitle = fullTitle
         self.harness = harness
         self.cwd = cwd.isEmpty ? "" : (cwd as NSString).standardizingPath
         self.checkout = checkout
@@ -72,8 +98,10 @@ struct SessionMatch: Identifiable {
             guard !followUpsOnly || session.markedForFollowUp else { return nil }
             let questions = questionsOnly ? session.openQuestions : nil
             guard !questionsOnly || questions != nil else { return nil }
+            let title = [session.title, session.foundTitle, session.smartTitle, session.generatedTitle]
+                .compactMap { $0.map(AgentSession.clean) }.first { !$0.isEmpty }
             return SessionMatch(target: .jump(session.id), sessionID: session.id, title: session.displayTitle ?? "New session",
-                                fullTitle: session.title ?? session.foundTitle, harness: session.harnessLabel, cwd: session.cwd,
+                                fullTitle: title, harness: session.harnessLabel, cwd: session.cwd,
                                 checkout: session.checkout, branch: session.branch, pullRequest: session.pullRequest,
                                 openQuestions: questions, markedForFollowUp: session.markedForFollowUp)
         }
@@ -98,8 +126,33 @@ struct SessionMatch: Identifiable {
             var match = match
             let others = duplicates[match.appearance, default: []].filter { $0.target != match.target }.map(\.sessionID)
             if !others.isEmpty { match.sessionHint = Self.uniqueSuffix(match.sessionID, against: others) }
+            match.matchedContext = match.contextExcerpt(words)
             return match
         }
+    }
+
+    private func contextExcerpt(_ words: [Substring]) -> Excerpt? {
+        func range(in text: String, matching word: Substring) -> Range<String.Index>? {
+            text.range(of: String(word), options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        }
+        for word in words where !Self.fold(title).contains(word) && !Self.fold(context).contains(word) {
+            for source in [cwd, checkout?.path, checkout?.repository, fullTitle].compactMap({ $0 }) {
+                if let found = range(in: source, matching: word) {
+                    return Excerpt(source, range: found, context: context)
+                }
+            }
+        }
+        // A long distinguishing directory can still hide a match under middle truncation.
+        for word in words where !Self.fold(title).contains(word) {
+            if let location, let pathRange = range(in: location, matching: word) {
+                let before = location.distance(from: location.startIndex, to: pathRange.lowerBound)
+                if before > 24 { return Excerpt(location, range: pathRange, context: context) }
+            }
+            if let found = range(in: context, matching: word) {
+                return Excerpt(context, range: found)
+            }
+        }
+        return nil
     }
 
     private struct Appearance: Hashable {

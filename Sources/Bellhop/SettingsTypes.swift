@@ -67,6 +67,7 @@ extension RootRowKind {
         case .hooks: .hooks
         case .smart: .smart
         case .general: .general
+        case .usageAndCosts: .usageAndCosts
         case .appearance: .appearance
         case .about: .about
         }
@@ -82,7 +83,13 @@ enum SmartAction: Hashable {
     case chooseModel(String)
 }
 
+enum AppearancePreviewMode: String, CaseIterable {
+    case expanded = "Expanded"
+    case peek = "Peek"
+}
+
 enum AppearanceAction: Hashable {
+    case preview(AppearancePreviewMode)
     case palette(AppearancePreferences.Palette)
     case finish(AppearancePreferences.Finish)
     case customColor(CustomGradientStop)
@@ -92,6 +99,7 @@ enum AppearanceAction: Hashable {
 
     var scrollAnchor: AppearanceScrollAnchor {
         switch self {
+        case .preview: .preview
         case .palette: .palette
         case .customColor(let stop): .customColor(stop)
         case .resetCustomColors, .applyCustom, .cancelCustom: .customActions
@@ -104,7 +112,7 @@ enum AppearanceAction: Hashable {
 }
 
 enum AppearanceScrollAnchor: Hashable {
-    case palette, finish, light, detail, reset
+    case preview, palette, finish, light, detail, reset
     case customColor(CustomGradientStop)
     case customActions
 }
@@ -239,11 +247,12 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    /// Eight rows in three groups, including the gaps before the two trailing groups.
+    /// Include the gaps between groups.
     static let root = SettingsMetrics.pageInset + CGFloat(RootRowKind.allCases.count) * SettingsMetrics.playRowHeight
-        + 2 * rootGroupGap + SettingsMetrics.pageFoot
+        + CGFloat(RootRowKind.groups.count - 1) * rootGroupGap + SettingsMetrics.pageFoot
     static let rootGroupGap: CGFloat = 16
-    static let appearance: CGFloat = full
+    /// Reserve room for the Detailed preview, contrast note and Reset above the bottom inset.
+    static let appearance: CGFloat = 568
     static let customGradientFields: CGFloat = 58
     static let customGradientActions: CGFloat = 40
     static let customGradientEditor = customGradientFields + customGradientActions + SettingsMetrics.sectionHeaderHeight + 8
@@ -313,8 +322,8 @@ enum SettingsLayout {
     }
     /// The settings body under the notch for Sounds, the picker and Agents.
     static let full: CGFloat = 488
-    /// The tallest page: the panel is made this tall.
-    static var height: CGFloat { full }
+    /// The tallest settings page, including the custom editor when open.
+    static var height: CGFloat { appearance + customGradientEditor }
 
     /// The body's height under the notch, before the panel shadow.
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false,

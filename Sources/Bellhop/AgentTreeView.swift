@@ -247,7 +247,7 @@ struct AgentTreeView: View {
         return HStack(spacing: 7) {
             disclosure(tree.isOpen)
             Image(systemName: "arrow.triangle.branch").font(.system(size: 10))
-            Text(count).font(.system(size: 11, weight: .semibold)).fixedSize()
+            Text(count).font(.system(size: 11, weight: .medium)).fixedSize()
             if !tree.isOpen {
                 Text("·").accessibilityHidden(true)
                 Text(names).lineLimit(1)
@@ -257,7 +257,7 @@ struct AgentTreeView: View {
             }
             Spacer(minLength: 0)
         }
-        .foregroundStyle(Theme.text2)
+        .foregroundStyle(Theme.text3)
         .font(.system(size: 11))
         .frame(height: AgentTreeLayout.summaryHeight)
         .padding(.leading, Metrics.textInset)

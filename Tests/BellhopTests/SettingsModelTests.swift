@@ -2037,7 +2037,7 @@ private final class Rig {
 
         model.perform(.back)
         let summary = SystemRows.rootRows(model.systemState).first { $0.kind == .sounds }
-        #expect(summary?.value == (volume == 0 ? "Muted" : "On"))
+        #expect(summary?.value == (volume == 0 ? "Muted" : "67%"))
         model.perform(.openPage(.sounds))
         #expect(model.displayVolumePercent == (volume == 0 ? 0 : 67))
         output.events.removeAll()
@@ -2159,10 +2159,10 @@ private final class Rig {
         #expect(SettingsMetrics.clipHeight(showsOverview: true) + SettingsMetrics.statusHeight <= SettingsLayout.full)
     }
 
-    @Test func theTwoPageHeightsAre216And488() {
+    @Test func theCommonPageHeightsAre216And488AndTheAppearanceEditorFitsThePanel() {
         #expect(SettingsLayout.compact == 216)
         #expect(SettingsLayout.full == 488)
-        #expect(SettingsLayout.height == SettingsLayout.full)
+        #expect(SettingsLayout.height == SettingsLayout.appearance + SettingsLayout.customGradientEditor)
         #expect(SettingsLayout.compact < SettingsLayout.full)
     }
 }

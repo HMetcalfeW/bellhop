@@ -78,6 +78,44 @@ struct SessionReadout: Identifiable, Equatable {
     let freshness: Freshness
     let recentEvents: [Event]
 
+    struct DetailLine: Equatable {
+        let label: String
+        let text: String
+        var isCommand = false
+    }
+
+    static func detailLines(for session: AgentSession) -> [DetailLine] {
+        var lines: [DetailLine] = []
+        if session.phase == .attention, session.attention?.kind == .question,
+           let options = safeLine(session.attention.map { RowText.optionHintsText($0.options) }, limit: 512) {
+            lines.append(DetailLine(label: "Choices", text: options))
+        }
+        if session.phase == .yourTurn || session.phase == .error,
+           let result = safeLine(session.lastMessage, limit: 512) {
+            lines.append(DetailLine(label: "Result", text: plainActivity(result)))
+        }
+        let runningShells = session.shells.filter { $0.endedAt == nil }.suffix(3)
+        if session.phase == .working, let tool = session.tool, tool.name == "Bash",
+           !runningShells.contains(where: { $0.id == tool.backgroundShellID }),
+           let command = safeLine(tool.summary, limit: 512) {
+            lines.append(DetailLine(label: "Shell", text: command, isCommand: true))
+        }
+        lines += runningShells.compactMap { shell in
+            let raw = shell.script.isEmpty ? shell.command : shell.script
+            guard let command = safeLine(raw, limit: 512) else { return nil }
+            return DetailLine(label: "Background shell", text: command, isCommand: true)
+        }
+        return lines
+    }
+
+    static func plainActivity(_ text: String) -> String {
+        // Keep only rendered characters. Links in agent text never become controls in the island.
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        guard let inline = try? AttributedString(markdown: text, options: options) else { return text }
+        let plain = String(inline.characters).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return plain.isEmpty ? text : plain
+    }
+
     static let staleAfter: TimeInterval = 5 * 60
     private static let lineLimit = 120
 
@@ -208,8 +246,8 @@ struct SessionReadout: Identifiable, Equatable {
         }
     }
 
-    private static func safeLine(_ raw: String?) -> String? {
-        guard let text = SmartText.sanitize(raw, limit: lineLimit), !text.isEmpty else { return nil }
+    private static func safeLine(_ raw: String?, limit: Int = lineLimit) -> String? {
+        guard let text = SmartText.sanitize(raw, limit: limit), !text.isEmpty else { return nil }
         return text
     }
 }
