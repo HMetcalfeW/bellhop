@@ -224,12 +224,34 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(st.sessions["a"]?.foundTitle == "Found")
     }
 
-    @Test(arguments: [true, false])
-    func aCodexThreadReturningOnAToolCallLooksUpItsTitleBeforeStop(named: Bool) throws {
+    @Test func aDismissedClaudeSessionReturningOnAToolCallDoesNotLookUpItsTitle() {
+        let (st, calls) = store()
+        let id = "claude-tool-revival"
+        st.ingest(agentEnvelope("SessionStart", session: id, ts: 1))
+        st.dismiss(id)
+        st.ingest(agentEnvelope("PreToolUse", session: id, ts: 2))
+        #expect(st.sessions[id]?.agent == "claude")
+        #expect(calls().count == 1)
+    }
+
+    @Test func aNewCodexThreadOnAToolCallDoesNotLookUpItsTitle() {
+        let (st, calls) = store()
+        st.ingest(agentEnvelope("PreToolUse", session: "a", agent: "codex"))
+        #expect(st.sessions["a"]?.agent == "codex")
+        #expect(calls().isEmpty)
+    }
+
+    enum CodexTitle: CaseIterable {
+        case named, generated, unnamed
+    }
+
+    @Test(arguments: CodexTitle.allCases)
+    func aCodexThreadReturningOnAToolCallLooksUpItsTitleBeforeStop(source: CodexTitle) throws {
         let id = UUID().uuidString.lowercased()
-        let title = named ? "Repair file indexing" : nil
+        let title = source == .unnamed ? nil : "Repair file indexing"
         let fixture = CodexFixture()
-        fixture.thread(id, name: title, cwd: "", ms: 1_000_001_000)
+        fixture.thread(id, name: source == .named ? title : nil, title: source == .generated ? title : nil,
+                       cwd: "", ms: 1_000_001_000)
         fixture.close()
         let db = fixture.db
         let home = fixture.dir
@@ -248,6 +270,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         st.codexHome = home
         st.codexSpoolDirectory = spool
         var titleReads = 0
+        var generatedReads = 0
         var detailsReads = 0
         st.titleLookup = { agent, thread, path in
             #expect(agent == "codex")
@@ -255,6 +278,10 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
             #expect(path == rollout.path)
             titleReads += 1
             return TitleLookup.resolve(agent: agent, id: thread, transcriptPath: path, db: db)
+        }
+        st.generatedTitleLookup = { agent, thread, path in
+            generatedReads += 1
+            return TitleLookup.generated(agent: agent, id: thread, transcriptPath: path, db: db)
         }
         st.detailsLookup = { _, _, _ in
             detailsReads += 1
@@ -270,6 +297,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         while !jobs.isEmpty { jobs.removeFirst()() }
         #expect(st.sessions[id]?.displayTitle == title)
         #expect(titleReads == 1)
+        #expect(generatedReads == 1)
         #expect(detailsReads == 1)
         st.dismiss(id)
         #expect(st.sessions[id] == nil)
@@ -282,6 +310,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         jobs.removeFirst()()  // Classify the rollout while holding any metadata work it schedules.
         #expect(st.sessions[id]?.displayTitle == nil)
         #expect(titleReads == 1)
+        #expect(generatedReads == 1)
         #expect(jobs.count == 1)
         ingest("PostToolUse", at: 4)
         ingest("PreToolUse", at: 5)
@@ -289,7 +318,10 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         while !jobs.isEmpty { jobs.removeFirst()() }
 
         #expect(titleReads == 2)
+        #expect(generatedReads == 2)
         #expect(detailsReads == 1)
+        #expect(st.sessions[id]?.foundTitle == (source == .named ? title : nil))
+        #expect(st.sessions[id]?.generatedTitle == (source == .generated ? title : nil))
         #expect(st.sessions[id]?.displayTitle == title)
         let matches = SessionMatch.find(title ?? "", live: st.ordered, history: history)
         #expect(matches.map(\.target) == [.jump(id)])
