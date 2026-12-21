@@ -1488,7 +1488,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         let appearance = IslandTarget.settings(.openPage(.appearance))
         let back = IslandTarget.settings(.back)
-        func settle(_ step: String, sourceLocation: SourceLocation = #_sourceLocation,
+        func settle(_ step: String, destinationChange: Bool = false, sourceLocation: SourceLocation = #_sourceLocation,
                     until ready: () -> Bool) async throws {
             for _ in 0..<60 {
                 try Task.checkCancellation()
@@ -1498,6 +1498,10 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
                 _ = host.fittingSize
                 if ready() { return }
                 await rig.turn()
+                if destinationChange {
+                    // A destination transition needs time to advance between offscreen layout passes.
+                    try await Task.sleep(for: .milliseconds(5))
+                }
             }
             try #require(ready(), """
                          Waiting for \(step)
@@ -1543,7 +1547,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         withTransaction(immediate) { controller.perform(.settings(.open)) }
         try #require(ui.destination == .settings)
-        try await settle("Settings to replace Finder and lay out Appearance and Back") {
+        try await settle("Settings to replace Finder and lay out Appearance and Back", destinationChange: true) {
             guard let viewport = ui.scrollRegions[.subMode], let row = frame(of: appearance),
                   !row.isEmpty else { return false }
             return frame(of: deepResult) == nil && viewport.contains(row) && frame(of: back)?.isEmpty == false
@@ -1563,7 +1567,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         try #require(host.window === window)
         #expect((host === originalHost) == reuseHost)
 
-        try await settle("the returned Finder to scroll the selected result fully into view") {
+        try await settle("the returned Finder to scroll the selected result fully into view", destinationChange: true) {
             frame(of: appearance) == nil && frame(of: back) == nil && selectionIsVisible()
         }
         let visibleFrame = try #require(frame(of: deepResult))
