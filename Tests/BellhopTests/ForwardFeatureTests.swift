@@ -71,7 +71,7 @@ import Testing
     }
 
     @Test(arguments: 1...9)
-    func digitsStayInactiveInEditorsAndFinderThenJumpInGlanceOrder(_ digit: Int) async {
+    func digitsStayInactiveInEditorsAndFinderThenJumpInGlanceOrder(_ digit: Int) async throws {
         let rig = ForwardRig()
         let c = rig.controller
         func pressDigit() async {
@@ -89,6 +89,12 @@ import Testing
         let initialRows = c.keyRows()
         #expect(Array(initialRows.prefix(10)) == ids.map(IslandTarget.jump))
         c.perform(.find)
+        c.ui.finderQuery = "Task \(digit)"
+        try #require(c.keyRows().contains(.jump(ids[digit - 1])))
+        await pressDigit()
+        #expect(rig.jumps.isEmpty)
+        #expect(c.ui.destination == .finder)
+
         c.ui.finderQuery = "Task 10"
         let filteredRows: [IslandTarget] = [.jump(ids[9])]
         #expect(c.keyRows() == filteredRows)

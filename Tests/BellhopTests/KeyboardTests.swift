@@ -1552,7 +1552,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         // In the fresh case, Back issues its request before the Finder's new scroll view exists.
         if !reuseHost { window.contentView = nil }
-        withTransaction(immediate) { controller.perform(.navigationBack(.settings)) }
+        withTransaction(immediate) { controller.perform(back) }
         try #require(ui.destination == .finder)
         try #require(ui.finderQuery == query)
         #expect(ui.navigationFocus?.focus == .target(.settings(.open)))
