@@ -652,14 +652,17 @@ private let updateFailed = HookState.updateFailed
 @Suite struct RootRowTests {
     @Test func theRowsPutConnectionsBeforeDefaultsInLayoutOrder() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults", "Smart Titles", "General", "Appearance", "About"])
+        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent defaults",
+                                      "Smart Titles", "General", "Usage & Costs", "About"])
         #expect(rows.map(\.kind) == RootRowKind.allCases)
-        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "slider.horizontal.3", "textformat",
-                                       "gearshape.fill", "circle.lefthalf.filled", "info"])
+        #expect(rows.map(\.kind) == RootRowKind.groups.flatMap { $0 })
+        #expect(rows.map(\.symbol) == ["circle.lefthalf.filled", "speaker.wave.2.fill", "iphone", "link",
+                                       "slider.horizontal.3", "textformat", "gearshape.fill", "chart.bar.xaxis", "info"])
     }
 
     @Test func theTilesKeepTheirCategoryColors() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .agents, .smart, .neutral, .neutral, .neutral])
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.neutral, .sounds, .phone, .hooks, .agents, .smart,
+                                                           .neutral, .neutral, .neutral])
     }
 
     @Test func theAgentsTileEqualsNoStateColourAndNoOtherTile() {
@@ -686,16 +689,35 @@ private let updateFailed = HookState.updateFailed
         #expect(warned.value == "Prompts off in Codex" && warned.dot == .amber)
     }
 
-    @Test func soundsShowsOnMutedOrOff() {
+    @Test func soundsShowsTheSavedLevelMutedOrOff() {
         var s = SystemSettingsState.healthy
         s.soundsOn = true
-        #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "On")
+        s.soundVolumePercent = 47
+        #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "47%")
         s.soundsOn = false
         #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Off")
-        s.soundsAtZero = true
+        s.soundVolumePercent = 0
         #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Off")
         s.soundsOn = true
         #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Muted")
+    }
+
+    @Test func usageShowsItsEnabledProvidersAndCostOptIn() throws {
+        var s = SystemSettingsState.healthy
+        s.showCodexUsage = false
+        let disabled = try #require(SystemRows.rootRows(s).first { $0.kind == .usageAndCosts })
+        #expect(disabled.value == "Off · Estimates off" && disabled.dot == nil)
+        s.showCodexUsage = true
+        s.claudeUsage = .installed
+        s.showClaudeCost = true
+        let enabled = try #require(SystemRows.rootRows(s).first { $0.kind == .usageAndCosts })
+        #expect(enabled.value == "2 agents · Estimates on" && enabled.dot == nil)
+        #expect(enabled.accessibilityValue == enabled.value)
+        s.claudeCostError = "Couldn’t save the setting."
+        let warning = try #require(SystemRows.rootRows(s).first { $0.kind == .usageAndCosts })
+        #expect(warning.value == enabled.value && warning.dot == .red)
+        #expect(warning.accessibilityValue == "2 agents · Estimates on · Needs attention")
+        #expect(SystemRows.usageSummary(s).text == "2 agents · Needs attention")
     }
 
     @Test func hooksCarriesTheSummaryAndItsDot() throws {
@@ -713,6 +735,8 @@ private let updateFailed = HookState.updateFailed
         let general = try #require(rows.first { $0.kind == .general })
         #expect(general.value == nil)
         #expect(rows.first { $0.kind == .about }?.value == "1.2.3")
+        s.update = .available(UpdateOffer(version: "1.2.4"))
+        #expect(SystemRows.rootRows(s).first { $0.kind == .about }?.value == "Update available")
     }
 
     @Test func appearanceShowsTheSavedPalette() {

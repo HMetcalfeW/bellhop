@@ -193,19 +193,22 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(model(state(), route: .smartSent).keyRows.isEmpty)
     }
 
-    @Test func theSmartPagesShareOneHeightAndTheRootHoldsSevenRows() {
+    @Test func theSmartPagesShareOneHeightAndTheRootHoldsNineRows() {
         for route in [SettingsRoute.smart, .smartModel, .smartSent] {
             #expect(SettingsLayout.height(for: route) == 432, "\(route)")
         }
-        #expect(SettingsLayout.height(for: .root) == 376)
+        #expect(SettingsLayout.height(for: .root) == 416)
     }
 
-    @Test func theRootRowCarriesTheServicesLineAndItsDot() {
-        func row(_ line: SmartLine) -> RootRow { SystemRows.rootRows(.healthy, smart: line)[4] }
-        #expect(row(SmartLine("Off")).value == "Off" && row(SmartLine("Off")).dot == nil)
-        #expect(row(SmartLine("Needs an API key", .warning)).dot == .amber)
-        #expect(row(SmartLine("Key rejected", .error)).dot == .red)
-        #expect(row(SmartLine("Haiku 5.5")).dot == nil)
+    @Test func theRootRowCarriesTheServicesLineAndItsDot() throws {
+        func row(_ line: SmartLine) throws -> RootRow {
+            try #require(SystemRows.rootRows(.healthy, smart: line).first { $0.kind == .smart })
+        }
+        let off = try row(SmartLine("Off"))
+        #expect(off.value == "Off" && off.dot == nil)
+        #expect(try row(SmartLine("Needs an API key", .warning)).dot == .amber)
+        #expect(try row(SmartLine("Key rejected", .error)).dot == .red)
+        #expect(try row(SmartLine("Haiku 5.5")).dot == nil)
     }
 }
 

@@ -168,7 +168,8 @@ Press **Control-Option-B** to open the island.
 
 ### Appearance
 
-Open **Settings → Appearance** to preview palettes on sample sessions.
+Open **Settings → Appearance** and choose **Expanded** or **Peek** to preview the island on sample
+sessions. Both previews update as you change the palette, finish or light.
 [Classic](docs/screens/18-appearance-classic.png), the default, uses a black background and the
 full set of [status colours](#sessions-and-states). [Focus](docs/screens/18-appearance-focus.png)
 keeps the black background and turns routine status dots grey.
@@ -180,7 +181,7 @@ keeps the black background and turns routine status dots grey.
 </p>
 
 For a gradient, choose **Glacier**, **Iris**, **Ember**, **Jade**, **Pearl** or **Dune**.
-**Custom** appears only if you have a saved custom palette. Pick a **Silk**,
+Choose **Custom** to edit and save your own gradient. Pick a **Silk**,
 [Mist](docs/screens/18-appearance-mist-peek.png) or [Rim](docs/screens/18-appearance-rim-no-notch.png)
 finish and adjust **Light** from 10% to 100% in steps of 5%. **Reset** returns to Classic.
 
@@ -212,20 +213,19 @@ Each session has a status dot. The count beside the notch uses the same colours.
   is waiting. The session indicators hide when every session is ready or finished more than
   15 minutes ago. A separate [grey ring](docs/screens/16-collapsed-notice-sessions.png) marks a notice.
 - **Peek.** The island drops down for six seconds when a session needs you or hits an error,
-  and for three seconds when it finishes. A thin line counts down the time left. Hover to keep
-  it open. Choose an alert for each event in [Sounds](#sounds).
+  and for three seconds when it finishes. It shows the session that triggered the peek.
+  A thin line counts down the time left. Hover to keep it open. Choose an alert for each event
+  in [Sounds](#sounds).
 - **Expanded.** Click the notch, hover over it, or press the hot key. The header counts sessions
-  and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title, then the
-  worktree, the branch (or the commit, when detached) and the open pull request
-  (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
-  (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
-  a permission prompt the exact command. Click the agent count below a session to see every
-  running subagent, with children indented under their running parent. Select an agent to see its activity. Codex labels
-  use task names, nicknames, or roles when available. Click the session title to jump to its
-  terminal. **Recent** lists past sessions, newest first; resuming one opens
-  Terminal, never the IDE, even for a thread that began in VS Code (a thread the IDE still has open
-  gets a second client). A thread a terminal already holds is focused instead, and with no `codex`
-  binary Bellhop says so. **Show more** reveals the rest of the cached history.
+  and running subagents ("5 sessions · 3 agents"). An unanswered question can lead the
+  **Needs you** section. Other session rows show a title, project or agent, short activity or
+  result, state and update age. Use the disclosure beside a row for context such as the branch
+  and [pull request](#pull-requests), question choices, shell activity or a live Claude estimate
+  when enabled. Click the agent count below a session to see its subagents, or click the session
+  title to jump to its terminal. **Recent** lists past sessions, newest first. Bellhop resumes
+  sessions in Terminal, including threads that started in VS Code. If the IDE still has a thread
+  open, Terminal starts a second client. Bellhop focuses threads Terminal already holds and reports
+  when the `codex` binary is missing. **Show more** reveals the rest of the cached history.
 
 ![peek](docs/screens/2-peek-question.png)
 
@@ -238,10 +238,11 @@ island. With *Reduce Motion* on, the collapsed dot holds still and the peek coun
 
 Click the gear in the open island to see the [settings menu](docs/screens/18-appearance-settings.png).
 
-- **Sounds** is the sound grid below.
+- [**Appearance**](#appearance) shows your current palette and opens the preview and controls.
+- **Sounds** shows the current volume or mute state and opens the sound grid below.
 - **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
-- **Agents** shows how Claude Code and Codex are set up (see below).
-- **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
+- **Agent defaults** opens the [Agents page](#agent-settings) for Claude Code and Codex.
+- **Agent connections** shows the hook switches. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
   whether the hooks are whole, need repair or failed, with a Repair button when they do. A
   connected agent shows **Awaiting first event** until Bellhop gets a live event from it, then
@@ -255,10 +256,12 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
   each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
   installed and stops every `gh` call when you turn it off. [Show external signals](#doorman-signals)
   is off by default.
-- [**Appearance**](#appearance) changes the island’s palette, finish and light.
+- **Usage & Costs** shows how many agents have usage enabled and whether estimates are on.
+  Open it to manage provider usage and estimates.
 - **About** shows the version, GitHub link, license and Quit Bellhop. Choose
   [**Feedback or Report an Issue**](#feedback-and-issues) to suggest a change or report a bug.
-  Release builds also show [update and restore controls](#updating).
+  Release builds also show [update and restore controls](#updating). The menu shows when an
+  update is available.
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
 
@@ -267,8 +270,9 @@ hover, Open at Login, Quit. The gear in the open header opens the settings menu 
 
 ### Agent settings
 
-Settings → Agents shows how Claude Code and Codex are set up: the default model and effort, when
-the context is compacted, subagent defaults, permissions, plugins and more. Each value says where
+Open **Settings → Agent defaults** to see how Claude Code and Codex are set up. The page shows
+their default model and effort, when the context is compacted, subagent defaults, permissions,
+plugins and more. Each value says where
 it comes from: your own file, a project or managed settings. Pick a folder to see what its
 project settings change.
 
@@ -412,7 +416,7 @@ returns the same way.
 
 ### Sounds
 
-Sounds is the first row of the menu. A grid sets the
+Open **Settings → Sounds**. A grid sets the
 sound for every agent (Claude Code, Codex, other) and moment, with a Play button on each row, a
 Play Sounds switch, and one volume strip:
 
@@ -484,7 +488,7 @@ does, except that on a sound slot it plays the sound. Digits and Delete do nothi
 
 ### Pull requests
 
-A live row shows the open pull request for the branch it is on, such as `#27` or `#27 draft`.
+Open a live session’s details to see the open pull request for its branch, such as `#27` or `#27 draft`.
 Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
 appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
 including when the session is running in a subfolder of a linked worktree.
@@ -539,6 +543,7 @@ Open the island with **Control-Option-B** and press **Command-F**, or use the ma
 in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`), or
 harness. For example, type
 `relay codex` to narrow the list to Codex sessions whose title or checkout matches “relay”.
+If a match is in a shortened path, the result highlights the matching text.
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
 one. **Esc** returns to the session list.
 
@@ -583,7 +588,8 @@ reported reset times, and the age of the reading. A stale or missing reading lea
 harness available to launch.
 
 The island's **Remaining** footer shows the percentage left and the window length for the
-tightest current allowance reported by each enabled provider. Hover over a provider's reading
+tightest current allowance reported by each enabled provider. Select the footer to open Usage
+and see the reported windows for each provider. Hover over a provider's reading
 to see reset times for its reported windows. Stale readings display their age. When Antigravity
 usage is enabled and has no reading, its line shows **Waiting for usage**.
 

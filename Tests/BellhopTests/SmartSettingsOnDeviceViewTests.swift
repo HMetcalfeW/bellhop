@@ -86,15 +86,17 @@ private let setup: [SettingsAction] = [.smart(.pasteKey), .smart(.chooseCommand)
         #expect(calls.list == ["sendTest"], "no test while the model cannot answer")
     }
 
-    @Test func theRootRowCarriesTheStatusAndItsDot() {
-        func row(_ line: SmartLine) -> RootRow { SystemRows.rootRows(.healthy, smart: line)[4] }
-        let notReady = row(SmartCopy.rootValue(state(.onDevice, .notReady)))
+    @Test func theRootRowCarriesTheStatusAndItsDot() throws {
+        func row(_ line: SmartLine) throws -> RootRow {
+            try #require(SystemRows.rootRows(.healthy, smart: line).first { $0.kind == .smart })
+        }
+        let notReady = try row(SmartCopy.rootValue(state(.onDevice, .notReady)))
         #expect(notReady.value == "Model not ready" && notReady.dot == .amber)
         var paused = state(.onDevice)
         paused.problem = .notResponding
-        let stopped = row(SmartCopy.rootValue(paused))
+        let stopped = try row(SmartCopy.rootValue(paused))
         #expect(stopped.value == "Not responding" && stopped.dot == .red)
-        let fine = row(SmartCopy.rootValue(state(.onDevice)))
+        let fine = try row(SmartCopy.rootValue(state(.onDevice)))
         #expect(fine.value == "On-Device" && fine.dot == nil)
     }
 }

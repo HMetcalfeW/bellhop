@@ -20,8 +20,9 @@ import Testing
         return s
     }
 
-    private func question(options: [String] = ["Global", "This project", "Ask each time"]) -> AgentSession {
-        var s = session()
+    private func question(options: [String] = ["Global", "This project", "Ask each time"],
+                          id: String = "s1") -> AgentSession {
+        var s = session(id)
         let opts = options.map { ["label": $0] }
         run(&s, [("PreToolUse", ["tool_name": "AskUserQuestion", "tool_input": [
             "questions": [["question": "Install the hooks?", "options": opts]],
@@ -282,11 +283,12 @@ import Testing
     }
 
     @Test func headerRightForNeedsYouWorkingAndNeither() {
-        #expect(RowText.headerRight([question(), question()]) == RowText.HeaderCount(text: "2 need you", phase: .attention))
+        let waiting = [question(id: "first"), question(id: "second")]
+        #expect(RowText.headerRight(waiting) == RowText.HeaderCount(text: "2 need you", phase: .attention))
         #expect(RowText.headerRight([question()]) == RowText.HeaderCount(text: "1 needs you", phase: .attention))
-        #expect(RowText.headerRight([question(), working(tool: "Edit")])?.text == "1 needs you")  // needs-you outranks working
+        #expect(RowText.headerRight([question(), working(tool: "Edit", id: "editing")])?.text == "1 needs you")
         #expect(RowText.headerRight([working(tool: "Edit")]) == RowText.HeaderCount(text: "1 working", phase: .working))
-        #expect(RowText.headerRight([yourTurn("Done."), session()]) == nil)
+        #expect(RowText.headerRight([yourTurn("Done.", id: "done"), session("ready")]) == nil)
         #expect(RowText.headerRight([]) == nil)
         var failed = session()
         run(&failed, [("StopFailure", ["error": "x"])])
@@ -313,11 +315,12 @@ import Testing
     }
 
     @Test func sectionNamesAndCountsDistinguishReadyAndFinishedRows() {
-        let sessions = [question(), yourTurn("Done.", id: "done"), yourTurn("Fixed.", id: "fixed"),
-                        working(tool: "Edit"), session("ready")]
+        let sessions = [question(id: "question"), yourTurn("Done.", id: "done"), yourTurn("Fixed.", id: "fixed"),
+                        working(tool: "Edit", id: "editing"), session("ready")]
         let groups = Metrics.groups(sessions)
         #expect(groups.map(\.title) == ["Needs you", "Your turn", "Working"])
         #expect(groups.map(\.sessions.count) == [1, 3, 1])
+        #expect(groups.map { $0.sessions.map(\.id) } == [["question"], ["done", "fixed", "ready"], ["editing"]])
         #expect(RowText.sectionTitle(.error) == "Needs you")
         #expect(RowText.sectionTitle(.idle) == "Your turn")
         #expect(groups.map { RowText.sectionCounts($0) } == [
@@ -592,9 +595,10 @@ import Testing
         let list = [question(), withChildren(working(tool: "Edit", id: "working"), agents: [("Explore", "x", 1)]), yourTurn("Done.", id: "done")]
         let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
         func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
+            let leadingID = Metrics.leadingQuestion(list, frozen: frozen)?.sessionID
             let blocks = groups.map { group in
                 Metrics.sectionHeader + group.sessions.map {
-                    SessionRowLayout($0, detail: .standard, frozen: frozen).height
+                    SessionRowLayout($0, detail: .standard, frozen: frozen, promotesQuestion: $0.id == leadingID).height
                         + AgentTreeLayout(session: $0, disclosure: .init()).height
                 }.reduce(0, +)
             }
@@ -603,12 +607,13 @@ import Testing
         }
         let live = Metrics.contentHeight(list, hist, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
-        let literal: CGFloat = 4 + 98 + 110 + 82 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
+        let literal: CGFloat = 4 + 90 + 102 + 74 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
 
         // Frozen with the sections the rows had before their phases changed.
         var frozenSource = list
         frozenSource[0].phase = .working
+        frozenSource[0].attention = nil
         frozenSource[2].phase = .working
         let frozen = FrozenOrder(Metrics.groups(frozenSource))
         let held = Metrics.groups(list, frozen: frozen)

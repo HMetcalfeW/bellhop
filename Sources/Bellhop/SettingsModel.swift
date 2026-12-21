@@ -245,10 +245,13 @@ final class SettingsModel {
     private(set) var listAtEnd = false
     let smart: SmartSettingsModel
     let appearance: IslandAppearance
+    private(set) var appearancePreviewMode: AppearancePreviewMode = .expanded
     private var lightDraft: AppearancePreferences.Light?
     private var appearanceReturnFocus = false
     private var usageReturnFocus = false
+    private var usageOpenedFromRoot = false
     private(set) var restoresUsageDisclosure = false
+    private(set) var returnedRootRow: RootRowKind?
     private(set) var customGradientDraft: CustomGradientDraft?
     private(set) var customFieldFocus: CustomGradientStop?
 
@@ -541,15 +544,17 @@ final class SettingsModel {
             case .waitingShortcut: go(.general)
             case .usageAndCosts:
                 let restoreKeyboardFocus = usageReturnFocus || keyFocus != nil
-                go(.general)
-                reveal = .openUsageAndCosts
-                if restoreKeyboardFocus { keyFocus = .openUsageAndCosts }
+                if usageOpenedFromRoot {
+                    backToRoot(from: .usageAndCosts, restoringKeyFocus: restoreKeyboardFocus)
+                } else {
+                    go(.general)
+                    reveal = .openUsageAndCosts
+                    if restoreKeyboardFocus { keyFocus = .openUsageAndCosts }
+                }
                 usageReturnFocus = false
+                usageOpenedFromRoot = false
             case .appearance:
-                go(.root)
-                let row = SettingsAction.openPage(.appearance)
-                reveal = row
-                if appearanceReturnFocus { keyFocus = row }
+                backToRoot(from: .appearance, restoringKeyFocus: appearanceReturnFocus)
                 appearanceReturnFocus = false
             case .main, .hooks, .smart, .general, .about: go(.root)
             case .agents(let page): go(agents.back(from: page).map(SettingsRoute.agents) ?? .root)
@@ -785,6 +790,7 @@ final class SettingsModel {
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
         restoresUsageDisclosure = false
+        returnedRootRow = nil
         isShown = false
     }
 
@@ -897,6 +903,14 @@ final class SettingsModel {
 
     // MARK: Navigation
 
+    private func backToRoot(from kind: RootRowKind, restoringKeyFocus: Bool) {
+        go(.root)
+        returnedRootRow = kind
+        let row = SettingsAction.openPage(kind)
+        reveal = row
+        if restoringKeyFocus { keyFocus = row }
+    }
+
     /// Every route change goes through here: it drops what belonged to the old page.
     private func go(_ r: SettingsRoute?) {
         let before = pageHeight
@@ -922,6 +936,7 @@ final class SettingsModel {
         if r == .root || r == nil { phone.clearPageFeedback() }
         direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
         restoresUsageDisclosure = route == .usageAndCosts && r == .general
+        returnedRootRow = nil
         route = r
         if r == .smart { smart.pageOpened() }
         if r == .smartModel { smart.controls.loadModels() }
@@ -1023,7 +1038,7 @@ extension SettingsModel {
     var systemState: SystemSettingsState {
         var state = system
         state.soundsOn = store.settings.enabled
-        state.soundsAtZero = store.settings.volume == 0
+        state.soundVolumePercent = SoundSettings.percent(store.settings.volume)
         return state
     }
 
@@ -1047,6 +1062,10 @@ extension SettingsModel {
         case .openPage(let kind):
             guard route == .root else { return }
             appearanceReturnFocus = kind == .appearance && keyFocus == a
+            if kind == .usageAndCosts {
+                usageOpenedFromRoot = true
+                usageReturnFocus = keyFocus == a
+            }
             go(kind.route)
             if kind == .agents { agents.pageDidOpen() }
         case .toggleHook(let agent): toggleHook(agent)
@@ -1098,6 +1117,7 @@ extension SettingsModel {
             effect(.setShowExternalSignals(system.showExternalSignals))
         case .openUsageAndCosts:
             guard route == .general else { return }
+            usageOpenedFromRoot = false
             usageReturnFocus = keyFocus == a
             go(.usageAndCosts)
         case .toggleClaudeUsage:
@@ -1282,6 +1302,7 @@ extension SettingsModel {
     }
 
     private var appearanceKeyRows: [AppearanceAction] {
+        let previews = AppearancePreviewMode.allCases.map(AppearanceAction.preview)
         let palettes = AppearancePreferences.Palette.allCases.map(AppearanceAction.palette)
         let editor: [AppearanceAction]
         if let draft = customGradientDraft {
@@ -1293,13 +1314,16 @@ extension SettingsModel {
         let gradientControls: [AppearanceAction] = appearancePreview.gradientStops == nil
             ? [] : AppearancePreferences.Finish.allCases.map(AppearanceAction.finish) + [.dim, .brighten]
         let details = AppearancePreferences.Detail.allCases.map(AppearanceAction.detail)
-        return palettes + editor + gradientControls + details + [.reset]
+        return previews + palettes + editor + gradientControls + details + [.reset]
     }
 
     private func performAppearance(_ action: AppearanceAction) {
         guard isShown, route == .appearance, !dragging, appearanceKeyRows.contains(action) else { return }
         var updated = appearance.preferences
         switch action {
+        case .preview(let mode):
+            appearancePreviewMode = mode
+            return
         case .palette(.custom):
             if customGradientDraft == nil {
                 customGradientDraft = CustomGradientDraft(updated)
@@ -1408,7 +1432,7 @@ extension SettingsModel {
         switch route {
         case nil: []
         case .clip: clipKeyRows
-        case .root: RootRowKind.allCases.map { .openPage($0) }
+        case .root: RootRowKind.groups.flatMap { $0 }.map { .openPage($0) }
         case .appearance: appearanceKeyRows.map(SettingsAction.appearance)
         case .main:
             [.toggleEnabled] + slotKeyRows

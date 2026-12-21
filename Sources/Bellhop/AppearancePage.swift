@@ -13,9 +13,19 @@ struct AppearancePage: View {
     var body: some View {
         SettingsList(tracksRegion: true) {
             VStack(spacing: 0) {
-                section("Preview", value: contrastFallback ? "Increase Contrast keeps the island black" : "Sample sessions")
-                AppearancePreview(preferences: preview, contrastFallback: contrastFallback)
-                section("Palette", value: saved.palette.title).padding(.top, 8)
+                previewPicker
+                AppearancePreview(mode: model.appearancePreviewMode, preferences: preview, notch: ui.notch,
+                                  housing: ui.cameraHousing, contrastFallback: contrastFallback)
+                if contrastFallback {
+                    Text("Increase Contrast keeps the island black")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, SettingsGrid.pad)
+                        .padding(.top, 4)
+                        .accessibilityHidden(true)
+                }
+                section("Palette").padding(.top, 8)
                 SettingsRow(height: 62) {
                     ForEach(AppearancePreferences.Palette.allCases, id: \.self) { palette in
                         swatch(palette)
@@ -41,6 +51,37 @@ struct AppearancePage: View {
             .padding(.top, SettingsMetrics.pageInset)
             .padding(.horizontal, SettingsGrid.inset)
         }
+    }
+
+    private var previewPicker: some View {
+        HStack {
+            Text("Preview")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.text2)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            HStack(spacing: 2) {
+                ForEach(AppearancePreviewMode.allCases, id: \.self) { mode in
+                    let action = SettingsAction.appearance(.preview(mode))
+                    let selected = model.appearancePreviewMode == mode
+                    Text(mode.rawValue)
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Theme.text1 : Theme.text2)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(HoverFill(hot: selected || ui.isHot(action)))
+                        .overlay { focusRing(action) }
+                        .contentShape(Rectangle())
+                        .settingsTarget(action)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(2)
+            .background(Theme.fillWindow, in: RoundedRectangle(cornerRadius: 9))
+        }
+        .padding(.horizontal, SettingsGrid.pad)
+        .padding(.bottom, 6)
+        .id(AppearanceScrollAnchor.preview)
     }
 
     private func section(_ title: String, value: String? = nil) -> some View {
@@ -215,8 +256,11 @@ struct AppearancePage: View {
     }
 }
 
-private struct AppearancePreview: View {
+struct AppearancePreview: View {
+    let mode: AppearancePreviewMode
     let preferences: AppearancePreferences
+    let notch: CGSize
+    let housing: CGSize
     let contrastFallback: Bool
     @State private var ui = IslandUI()
     private static let sampleDate = Date(timeIntervalSince1970: 1_800_000_000)
@@ -226,30 +270,75 @@ private struct AppearancePreview: View {
         sample("codex", title: "Review the settings layout", folder: "design", phase: .yourTurn),
     ]
 
+    private static let question: AgentSession = {
+        var session = sample("claude", title: "Refine the navigation", folder: "studio", phase: .attention)
+        session.attention = Attention(kind: .question, title: "Navigation", detail: "Which tab should open first?")
+        session.tty = "/dev/ttys001"
+        return session
+    }()
+
     var body: some View {
-        let labels = RowLabels(Self.samples)
-        let sampleLayouts = Self.samples.map { SessionRowLayout($0, detail: preferences.detail) }
-        let readouts = SessionReadout.make(Self.samples, now: Self.sampleDate.addingTimeInterval(12), home: "/")
-        let height = sampleLayouts.reduce(CGFloat(26)) { $0 + $1.height }
-        let size = CGSize(width: 384, height: height)
         let appearance = contrastFallback ? "Black with Increase Contrast" : preferences.palette.title
-        VStack(spacing: 0) {
-            Color.clear.frame(height: 18)
-            ForEach(Array(Self.samples.enumerated()), id: \.element.id) { index, session in
-                SessionListRow(session: session, readout: readouts[index], labels: labels, ui: ui,
-                               layout: sampleLayouts[index], previewPreferences: preferences)
+        let layouts = Self.samples.map { SessionRowLayout($0, detail: preferences.detail) }
+        let expandedSize = CGSize(width: 424, height: notch.height + 8 + layouts.reduce(0) { $0 + $1.height })
+        let peekUI = makePeekUI()
+        let peekSize = Metrics.bodySize(.peek, peekUI, [Self.question], [])
+        Group {
+            switch mode {
+            case .expanded:
+                expandedSample(layouts: layouts)
+                    .modifier(IslandSurface(size: expandedSize, mode: .expanded, housing: housing,
+                                            preferences: preferences))
+            case .peek:
+                PeekView(session: Self.question, sessions: [Self.question], ui: peekUI,
+                         referenceDate: Self.sampleDate.addingTimeInterval(12))
+                    // Use the static fuse so the sample holds still while the user edits.
+                    .environment(\.bellhopSnapshot, true)
+                    .modifier(IslandSurface(size: peekSize, mode: .peek, housing: housing, preferences: preferences))
             }
         }
-        .padding(.horizontal, 12)
-        .modifier(IslandSurface(size: size, mode: .expanded, housing: CGSize(width: 110, height: 18),
-                                preferences: preferences))
+        .environment(\.islandPerform, nil)
+        .environment(\.bellhopAnimate, false)
         .transformPreference(TargetFramesKey.self) { $0 = [] }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Sample island")
-        .accessibilityValue("\(appearance), \(preferences.detail.rawValue.capitalized) detail, Claude Code working, Codex finished")
+        .accessibilityLabel("\(mode.rawValue) sample")
+        .accessibilityValue("\(appearance), \(sampleDescription)")
         .frame(maxWidth: .infinity)
-        .background(Theme.fillWindow, in: RoundedRectangle(cornerRadius: SettingsGrid.radius))
+        .frame(height: max(expandedSize.height, peekSize.height), alignment: .top)
+        .background(Theme.fillWindow.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: SettingsGrid.radius))
+    }
+
+    private var sampleDescription: String {
+        switch mode {
+        case .expanded: "\(preferences.detail.rawValue.capitalized) detail, Claude Code working, Codex finished"
+        case .peek: "Claude Code asking which tab should open first"
+        }
+    }
+
+    private func expandedSample(layouts: [SessionRowLayout]) -> some View {
+        let readouts = SessionReadout.make(Self.samples, now: Self.sampleDate.addingTimeInterval(12), home: "/")
+        return VStack(spacing: 0) {
+            Color.clear.frame(height: notch.height)
+            VStack(spacing: 0) {
+                ForEach(Array(Self.samples.enumerated()), id: \.element.id) { index, session in
+                    SessionListRow(session: session, readout: readouts[index], ui: ui,
+                                   layout: layouts[index], showsDivider: index > 0, previewPreferences: preferences)
+                }
+            }
+            .modifier(GlanceSectionBacking())
+        }
+        .padding(.horizontal, 12)
+    }
+
+    private func makePeekUI() -> IslandUI {
+        let sample = IslandUI()
+        sample.mode = .peek
+        sample.notch = notch
+        sample.hasNotch = housing != .zero
+        sample.peekID = Self.question.id
+        return sample
     }
 
     private static func sample(_ agent: String, title: String, folder: String, phase: Phase) -> AgentSession {

@@ -32,7 +32,7 @@ import Testing
     }
 
     @MainActor @Test(arguments: AppearancePreferences.Detail.allCases)
-    func optedInClaudeCostRendersInTheLiveRowAndDisappearsOnRevocation(detail: AppearancePreferences.Detail) throws {
+    func optedInClaudeCostRendersOnlyInDetailsAndDisappearsOnRevocation(detail: AppearancePreferences.Detail) throws {
         _ = TestEnv.support
         let support = soundTempDir("live-row-cost")
         defer { try? FileManager.default.removeItem(at: support) }
@@ -49,10 +49,18 @@ import Testing
         let ui = IslandUI()
         ui.mode = .expanded
         ui.taskUsage = usage
-        func render() throws -> Shot {
-            let row = SessionListRow(session: session, readout: readout, labels: RowLabels([session]),
+        func renderRow() throws -> Shot {
+            let row = SessionListRow(session: session, readout: readout,
                                      ui: ui, layout: layout)
             let renderer = ImageRenderer(content: row.frame(width: Metrics.expandedWidth)
+                .background(Color.black).environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark))
+            renderer.scale = 1
+            return Shot(try #require(renderer.cgImage))
+        }
+        func renderDetails() throws -> Shot {
+            let details = SessionDetailsView(readout: readout, layout: SessionDetailLayout(readout, session: session),
+                                             now: now, session: session, usage: usage)
+            let renderer = ImageRenderer(content: details.frame(width: Metrics.expandedWidth)
                 .background(Color.black).environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark))
             renderer.scale = 1
             return Shot(try #require(renderer.cgImage))
@@ -60,25 +68,23 @@ import Testing
         let reading: [String: Any] = ["kind": "usage", "agent": "claude", "session_id": session.id,
                                       "total_cost_usd": 0.84, "ts": now.timeIntervalSince1970]
         usage.receive(reading)
-        // The row's fallback glyph is drawn slightly differently (edge pixels off by one level) once
-        // the process has drawn it a few times, so the first renders would not match the later ones.
-        // Draw it past that point, and check it has settled, before taking the baseline.
-        for _ in 0..<8 { _ = try render() }
-        let disabled = try render()
-        try #require(disabled.isEqual(to: try render()), "the row's pixels have not settled")
+        let disabled = try renderRow()
+        let disabledDetails = try renderDetails()
         try #require(usage.setShowClaudeCost(true))
         usage.receive(reading)
-        let enabled = try render()
+        let enabled = try renderRow()
+        let enabledDetails = try renderDetails()
 
         #expect(CGFloat(disabled.height) == layout.height && enabled.height == disabled.height)
-        let activityEnd = CGRect(x: 300, y: 0, width: 125, height: layout.height)
-        let status = CGRect(x: 430, y: 0, width: Metrics.expandedWidth - 430, height: layout.height)
-        #expect(!enabled.matches(activityEnd, disabled, activityEnd))
-        #expect(enabled.matches(status, disabled, status))
+        // Exclude the provider glyph, whose antialiasing varies between AppKit draws.
+        let text = CGRect(x: Metrics.textInset, y: 0, width: Metrics.expandedWidth - Metrics.textInset, height: layout.height)
+        #expect(enabled.matches(text, disabled, text))
+        let amount = CGRect(x: 400, y: 0, width: 150, height: 24)
+        #expect(!enabledDetails.matches(amount, disabledDetails, amount))
 
         try #require(usage.setShowClaudeCost(false))
-        let revoked = try render()
-        #expect(revoked.isEqual(to: disabled))
+        let revoked = try renderDetails()
+        #expect(revoked.matches(amount, disabledDetails, amount))
     }
 
     @MainActor @Test(arguments: [
@@ -86,7 +92,7 @@ import Testing
         (1.0, "Estimated Claude session cost. $1.00 in USD."),
     ])
     func costAccessibilityLabelUsesTheTypedEstimate(usd: Double, expected: String) {
-        #expect(SessionListRow.costAccessibilityLabel(SessionCostAmount(usd: usd)) == expected)
+        #expect(SessionDetailsView.costAccessibilityLabel(SessionCostAmount(usd: usd)) == expected)
     }
 
     @Test func aDisambiguatedTitleReplacesItsSeparateFolderTag() throws {
@@ -141,7 +147,6 @@ import Testing
             let frozen = FrozenOrder(before, detail: density)
             let visible = SessionRowLayout(session, detail: density, frozen: frozen)
             #expect(visible.height == frozen.sessionHeights[session.id])
-            #expect(visible.hasRoomForSupplement)
             let activity = try #require(RowText.sessionActivity(session, readout: row, detail: density))
             #expect(activity.text == "Explore asks: Choose a fixture")
             #expect(activity.original == "Explore asks: Which fixture should I use?")
@@ -151,8 +156,10 @@ import Testing
             #expect(RowText.sectionCounts(group, readouts: [row.id: row]) == [.init(title: "Needs you", count: 1)])
             #expect(Metrics.questionControl(in: groups, live: [session])?.count == 1)
         }
-        let layout = SessionDetailLayout(row)
+        let layout = SessionDetailLayout(row, session: session)
         #expect(layout.eventCapacity == 2)
+        #expect(layout.detailCapacity == 1)
+        #expect(SessionReadout.detailLines(for: session) == [.init(label: "Choices", text: "Legacy · Current")])
         #expect(row.recentEvents.map(RowText.sessionEvent) == ["Subagent observed · Explore", "Prompt submitted"])
     }
 

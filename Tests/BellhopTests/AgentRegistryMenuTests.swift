@@ -662,6 +662,18 @@ extension AgentRegistryMenuUsageAndSoundsTests {
             let rig = try MenuRig(variant)
             for kind in RootRowKind.allCases {
                 rig.visit(kind)
+                if kind == .appearance {
+                    let ui = IslandUI()
+                    ui.settingsOpen = true
+                    ui.settingsModel = rig.model
+                    #expect(rig.model.route == .appearance && rig.model.pageHeight == SettingsLayout.appearance)
+                    let preferred = Metrics.bodySize(.expanded, ui, [], [])
+                    #expect(preferred.height + Metrics.shadowBelow <= Metrics.panelSize(notch: ui.notch).height)
+                    ui.availableSettingsHeight = SettingsLayout.compact
+                    let short = Metrics.bodySize(.expanded, ui, [], [])
+                    #expect(short.height == ui.notch.height + SettingsLayout.compact)
+                    continue
+                }
                 #expect(rig.model.pageHeight <= SettingsLayout.full, "\(variant) \(kind): \(rig.model.pageHeight)")
             }
             if variant == .all {

@@ -137,6 +137,26 @@ final class IslandUI {
     }
     var scrollRequest: IslandScrollRequest?
     var sessionDetails: [String: SessionDetailLayout] = [:]
+
+    func measuredSessionDetails(in sessions: [AgentSession], now: Date) -> [String: SessionDetailLayout] {
+        // The current disclosure heights are part of the row geometry held under the pointer.
+        guard frozen == nil, !sessionDetails.isEmpty else { return sessionDetails }
+        let leadingQuestion = Metrics.leadingQuestion(sessions)
+        var measured = sessionDetails
+        for session in sessions where measured[session.id] != nil {
+            measured[session.id] = SessionDetailLayout(session: session, now: now, leadingQuestion: leadingQuestion)
+        }
+        return measured
+    }
+
+    func applySessionDetails(_ measured: [String: SessionDetailLayout]) {
+        guard frozen == nil, sessionDetails.keys == measured.keys, sessionDetails != measured else { return }
+        sessionDetails = measured
+        if case .sessionDetails(let id) = scrollRequest?.target, let layout = measured[id] {
+            scrollRequest?.detailsHeight = layout.height
+        }
+    }
+
     var agentTree = AgentTreeDisclosure()
     @ObservationIgnored var agentTreeParents: [String: [String: String]] = [:]
     /// The settings view replaces the session list. The mode stays `.expanded`.
@@ -284,6 +304,8 @@ struct FrozenOrder: Equatable {
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
     var sessionHeights: [String: CGFloat] = [:]
+    let leadingQuestionID: QuestionIndex.Entry.ID?
+    var leadingQuestionSessionID: String? { leadingQuestionID?.sessionID }
     let detail: AppearancePreferences.Detail
     var treeHeights: [String: CGFloat] = [:]
     /// The agent rows each tree drew, so an agent started under the freeze takes no row's slot.
@@ -292,13 +314,16 @@ struct FrozenOrder: Equatable {
     init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init(),
          detail: AppearancePreferences.Detail = .standard) {
         self.detail = detail
-        let labels = RowLabels(groups.flatMap(\.sessions))
+        let sessions = groups.flatMap(\.sessions)
+        leadingQuestionID = Metrics.leadingQuestion(sessions)?.id
+        let labels = RowLabels(sessions)
         var slot = 0
         for g in groups {
             for s in g.sessions {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
-                sessionHeights[s.id] = SessionRowLayout(s, detail: detail).height
+                sessionHeights[s.id] = SessionRowLayout(s, detail: detail,
+                    promotesQuestion: s.id == leadingQuestionSessionID).height
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 let tree = AgentTreeLayout(session: s, disclosure: agentTree)
                 treeHeights[s.id] = tree.height
@@ -440,14 +465,27 @@ enum Metrics {
 
     static let sectionOrder = ["Needs you", "Your turn", "Working"]
 
+    static func leadingQuestion(_ sessions: [AgentSession], frozen: FrozenOrder? = nil) -> QuestionIndex.Entry? {
+        let owners = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return QuestionIndex(sessions: sessions).entries.first { question in
+            if let frozen, question.id != frozen.leadingQuestionID { return false }
+            guard let session = owners[question.sessionID], !session.possiblyStaleDetachedApproval else { return false }
+            return question.workerID.map { !session.possiblyStaleWorkerIDs.contains($0) } ?? true
+        }
+    }
+
     /// Sessions in sections. With `frozen`, every frozen row keeps its section and its place in the
     /// order, and a session the freeze never saw goes after all of them, in the last section: a
     /// newcomer must never push a row the pointer is on down, or a click lands on the wrong row.
     /// Rows that left simply leave.
     static func groups(_ ss: [AgentSession], frozen: FrozenOrder? = nil) -> [SessionGroup] {
         func live() -> [SessionGroup] {
-            sectionOrder.compactMap { title in
-                let members = ss.filter { RowText.sectionTitle($0.phase) == title }
+            let question = leadingQuestion(ss)?.sessionID
+            return sectionOrder.compactMap { title in
+                var members = ss.filter { $0.id != question && RowText.sectionTitle($0.phase) == title }
+                if title == sectionOrder.first, let leading = ss.first(where: { $0.id == question }) {
+                    members.insert(leading, at: 0)
+                }
                 return members.isEmpty ? nil : SessionGroup(title: title, sessions: members)
             }
         }
@@ -521,13 +559,14 @@ enum Metrics {
         let groups = listGroups(Self.groups(ss, frozen: frozen), represented: represented, frozen: frozen,
                                 agentTree: agentTree, sessionDetails: sessionDetails)
         let questionSection = questionControl(in: groups, live: ss)?.sectionID
+        let leadingID = leadingQuestion(ss, frozen: frozen)?.sessionID
         var blocks: [CGFloat] = groups.map { g in
             let heading = showsListHeading(g, represented: represented, questionSection: questionSection) ? sectionHeader : 0
             return heading + g.sessions.map {
                 let extra = AgentTreeLayout(session: $0, disclosure: agentTree, frozen: frozen).height
                     + (sessionDetails[$0.id]?.height ?? 0)
                 guard !represented.contains($0.id) else { return extra }
-                return SessionRowLayout($0, detail: detail, frozen: frozen).height + extra
+                return SessionRowLayout($0, detail: detail, frozen: frozen, promotesQuestion: $0.id == leadingID).height + extra
             }.reduce(0, +)
         }
         if ss.isEmpty {
@@ -719,6 +758,7 @@ struct IslandView: View {
 
     private func island(now: Date) -> some View {
         let sessions = store.ordered
+        let measuredDetails = ui.measuredSessionDetails(in: sessions, now: now)
         let invalidBriefInspection = ui.returnBrief.inspection.map { store.sessionContext(for: $0.id) != $0.context } ?? false
         MainActor.assumeIsolated { _ = externalStore?.notices }
         let signalSnapshot = externalStore?.activeSnapshot()
@@ -756,6 +796,9 @@ struct IslandView: View {
             }
             .onChange(of: sessions) { _, next in
                 if presentationIsCurrent() { ui.reconcileAgentTree(in: next) }
+            }
+            .onChange(of: measuredDetails, initial: true) { _, measured in
+                ui.applySessionDetails(measured)
             }
             .onChange(of: invalidBriefInspection) { _, invalid in
                 if invalid, presentationIsCurrent() { ui.onInvalidBriefInspection?() }
@@ -1172,7 +1215,8 @@ struct PeekView: View {
                                 hot: ui.hovered == decision.target)
                     .padding(.horizontal, 10)
             } else {
-                SessionRow(session: s, ui: ui, labels: RowLabels(sessions), animateIn: false, inPeek: true)
+                SessionRow(session: s, ui: ui, labels: RowLabels(sessions), animateIn: false, inPeek: true,
+                           referenceDate: referenceDate)
                     .padding(.horizontal, 10)
             }
         }
@@ -1313,6 +1357,24 @@ enum RowMeasure {
     static func meta(_ text: String) -> CGFloat { width(text, metaFont) }
     static func historyTitle(_ text: String) -> CGFloat { width(text, historyTitleFont) }
 
+    static func glanceTags(_ sessions: [AgentSession], readouts: [SessionReadout], labels: RowLabels,
+                           detail: AppearancePreferences.Detail) -> [String: String] {
+        let sameProject = Dictionary(grouping: readouts.filter { !$0.taskIsDisambiguated }, by: { $0.project ?? $0.agent })
+        return sameProject.reduce(into: [:]) { tags, projectGroup in
+            let (project, rows) = projectGroup
+            guard rows.count > 1 else { return }
+            let limit = SessionRowLayout.maximumTitleWidth(for: detail, project: project)
+            for row in rows {
+                guard let task = row.task, title(task) > limit,
+                      rows.contains(where: { other in
+                          guard other.id != row.id, let otherTask = other.task, title(otherTask) > limit else { return false }
+                          return title(task.commonPrefix(with: otherTask) + "…") >= limit
+                      }), let session = sessions.first(where: { $0.id == row.id }) else { continue }
+                tags[row.id] = labels.tags[row.id] ?? "id \(RowLabels.idSuffix(session, in: sessions))"
+            }
+        }
+    }
+
     /// The meta plan; its placement is the frozen one while the row's height is frozen.
     static func plan(_ s: AgentSession, labels: RowLabels, peek: Bool, frozen: FrozenOrder?) -> RowText.MetaPlan {
         var plan = plan(s, labels: labels, peek: peek)
@@ -1416,10 +1478,12 @@ struct ExpandedView: View {
                                         sessionDetails: ui.sessionDetails)
         let labels = RowLabels(sessions)
         let detail = ui.appearance.preferences.detail
-        let readouts = Dictionary(uniqueKeysWithValues: SessionReadout.make(sessions, now: date, home: NSHomeDirectory())
-            .map { ($0.id, $0) })
+        let measured = SessionReadout.make(sessions, now: date, home: NSHomeDirectory())
+        let readouts = Dictionary(uniqueKeysWithValues: measured.map { ($0.id, $0) })
+        let projectTags = RowMeasure.glanceTags(sessions, readouts: measured, labels: labels, detail: detail)
         let recent = Metrics.historyRows(history, expanded: ui.historyExpanded)
         let questionControl = Metrics.questionControl(in: groups, live: sessions)
+        let leadingQuestion = Metrics.leadingQuestion(sessions, frozen: ui.frozen)
         let ranks = Dictionary(uniqueKeysWithValues: jumpOrder.enumerated().map { ($0.element, $0.offset) })
         let next = jumpOrder.count
         return VStack(spacing: Metrics.sectionGap) {
@@ -1431,19 +1495,27 @@ struct ExpandedView: View {
                                         ? questionControl?.count ?? 0 : 0,
                                       questionsHot: ui.hovered == .findQuestions)
                     }
-                    ForEach(g.sessions) { s in
-                        if let readout = readouts[s.id] {
-                            if !represented.contains(s.id) {
-                                SessionListRow(session: s, readout: readout, labels: labels, ui: ui,
-                                               layout: SessionRowLayout(s, detail: detail, frozen: ui.frozen),
-                                               order: ranks[s.id] ?? 0, visibleApproval: ui.approval)
+                    let firstRow = g.sessions.first { !represented.contains($0.id) }?.id
+                    VStack(spacing: 0) {
+                        ForEach(g.sessions) { s in
+                            if let readout = readouts[s.id] {
+                                if !represented.contains(s.id) {
+                                    let question = leadingQuestion?.sessionID == s.id ? leadingQuestion : nil
+                                    SessionListRow(session: s, readout: readout, ui: ui,
+                                                   layout: SessionRowLayout(s, detail: detail, frozen: ui.frozen,
+                                                                            promotesQuestion: question != nil),
+                                                   order: ranks[s.id] ?? 0, leadingQuestion: question,
+                                                   showsDivider: s.id != firstRow, projectTag: projectTags[s.id])
+                                }
+                                if let layout = ui.sessionDetails[s.id] {
+                                    SessionDetailsView(readout: readout, layout: layout, now: date,
+                                                       session: s, usage: ui.taskUsage, leadingQuestion: leadingQuestion)
+                                }
                             }
-                            if let layout = ui.sessionDetails[s.id] {
-                                SessionDetailsView(readout: readout, layout: layout, now: date)
-                            }
+                            AgentTreeView(session: s, ui: ui, referenceDate: referenceDate)
                         }
-                        AgentTreeView(session: s, ui: ui, referenceDate: referenceDate)
                     }
+                    .modifier(GlanceSectionBacking())
                 }
             }
             if sessions.isEmpty {
@@ -1472,7 +1544,7 @@ struct ExpandedView: View {
             }
         }
         .animation(Motion.reorder, value: groups.flatMap { $0.sessions.map(\.id) })
-        .padding(.horizontal, 10)
+        .padding(.horizontal, SessionRowLayout.listInset)
         .padding(.top, Metrics.listPadTop)
         .padding(.bottom, Metrics.listPadBottom)
         .frame(maxWidth: .infinity, alignment: .top)
@@ -1710,7 +1782,7 @@ struct SectionHeader: View {
                     Text("·").font(.system(size: 11)).accessibilityHidden(true)
                 }
                 Text(section.title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11))
                 if let count = section.count {
                     Text("\(count)")
                         .font(.system(size: 11).monospacedDigit())
@@ -1726,7 +1798,8 @@ struct SectionHeader: View {
     }
 
     private var questionsButton: some View {
-        Text("Questions \(questionCount)")
+        Label("Questions \(questionCount)", systemImage: "chevron.right")
+            .labelStyle(.titleAndIcon)
             .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundStyle(questionsHot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 7)
@@ -1860,7 +1933,7 @@ struct SessionRow: View {
         let shortcut = jumpHint
         let onDismiss = ui.hovered == .dismiss(s.id)
         let hot = DismissButton.isArmed(hovered: ui.hovered, id: s.id)
-        let a = s.phase == .attention ? s.attention : nil
+        let a = !inPeek && s.phase == .attention ? s.attention : nil
         let approvalReference = RowText.approvalReference(s, visibleApproval: visibleApproval)
         let rowHeight = Metrics.rowHeight(s, peek: inPeek, labels: labels, frozen: ui.frozen)
         let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
@@ -1871,6 +1944,8 @@ struct SessionRow: View {
         let keepsEnd = meta?.branch != nil || labels.trailing(s.id) != nil
         let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
                                 spokenText: plan.spokenText, keepsEnd: keepsEnd)
+        let readout = inPeek ? SessionReadout.make([s], now: referenceDate ?? Date(), home: NSHomeDirectory()).first : nil
+        let activity = readout.flatMap { RowText.sessionActivity(s, readout: $0, detail: .standard) } ?? RowText.activity(s)
         HStack(alignment: .top, spacing: 12) {
             HarnessMark(phase: s.phase, agent: s.agent)
                 .padding(.top, 2)
@@ -1898,7 +1973,7 @@ struct SessionRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
-                ActivityLine(activity: RowText.activity(s),
+                ActivityLine(activity: activity,
                              accessibilityStatus: inPeek ? PeekPolicy.spokenStatus(
                                 for: s, waiting: ui.approval.waiting.contains(s.id)) : nil)
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
@@ -2020,6 +2095,7 @@ struct MetaText: View {
     var spokenText: String? = nil
     /// The row has a branch or pull request, which sit last: truncate in the middle so they survive.
     var keepsEnd = false
+    var tone = Theme.text3
 
     @ViewBuilder
     var body: some View {
@@ -2037,7 +2113,7 @@ struct MetaText: View {
     private var label: some View {
         Text(text)
             .font(.system(size: 11))
-            .foregroundStyle(Theme.text3)
+            .foregroundStyle(tone)
             .lineLimit(1)
             .layoutPriority(1)
     }
@@ -2047,6 +2123,8 @@ struct MetaText: View {
 struct ActivityLine: View {
     let activity: RowText.Activity
     var accessibilityStatus: String? = nil
+    var tone = Theme.text2
+    var mutedTone = Theme.text3
 
     @ViewBuilder
     var body: some View {
@@ -2065,13 +2143,13 @@ struct ActivityLine: View {
     private var line: some View {
         HStack(spacing: 6) {
             if let verb = activity.verb {
-                Text(verb).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize()
+                Text(verb).font(.system(size: 12)).foregroundStyle(tone).lineLimit(1).fixedSize()
             }
             if activity.summarized {
                 // A paraphrase is tellable from the agent's words: a small grey mark, no colour.
                 Image(systemName: "text.alignleft")
                     .font(.system(size: 9))
-                    .foregroundStyle(Theme.text3)
+                    .foregroundStyle(mutedTone)
                     .accessibilityLabel("Summary")
             }
             if !activity.text.isEmpty {
@@ -2087,9 +2165,9 @@ struct ActivityLine: View {
 
     private var color: TextLevel {
         switch activity.style {
-        case .normal: Theme.text2
+        case .normal: tone
         case .strong, .error: Theme.text1
-        case .dim: Theme.text3
+        case .dim: mutedTone
         }
     }
 }

@@ -113,6 +113,26 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
+    @Test func openingUsageFromTheRootReturnsToTheSameDisclosure() {
+        let log = EffectLog()
+        let model = opened(log)
+        let row = SettingsAction.openPage(.usageAndCosts)
+        let opening = log.list
+        model.highlight(row)
+        model.perform(model.activation(of: row))
+        #expect(model.route == .usageAndCosts)
+        model.perform(.back)
+        #expect(model.route == .root && model.keyFocus == row && model.reveal == row)
+        #expect(model.returnedRootRow == .usageAndCosts && !model.restoresUsageDisclosure)
+        #expect(log.list == opening)
+
+        model.perform(.openPage(.general))
+        #expect(model.returnedRootRow == nil)
+        model.perform(.openUsageAndCosts)
+        model.perform(.back)
+        #expect(model.route == .general && model.restoresUsageDisclosure)
+    }
+
     @Test func backFromTheRootClosesSettings() {
         let log = EffectLog()
         let model = opened(log)
@@ -160,8 +180,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func theRootFitsEightRowsAndShortMenuPagesStayCompact() {
-        #expect(SettingsLayout.height(for: .root) == 376, "8 + 80 + 16 + 120 + 16 + 120 + 16")
+    @Test func theRootFitsNineRowsAndShortMenuPagesStayCompact() {
+        #expect(RootRowKind.groups.map(\.count) == [3, 3, 3])
+        #expect(SettingsLayout.height(for: .root) == 416, "8 + 120 + 16 + 120 + 16 + 120 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             let height = route == .clip(slot) ? SettingsMetrics.clipHeight(showsOverview: true) : 488
             #expect(SettingsLayout.height(for: route) == height)
@@ -944,15 +965,15 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!opened)
     }
 
-    @Test func theRootListsPhoneUnderSoundsAndShowsTheConnectionStatus() {
+    @Test func theRootGroupsAppearanceAndAlertsAndShowsTheConnectionStatus() {
         let state = SystemSettingsState(hooks: [.claude: .counted(9, of: 13), .codex: .installed, .agy: .notInstalled])
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agent connections", "Agent defaults",
-                                    "Smart Titles", "General", "Appearance", "About"])
-        #expect(rows[1].value == "Set up")
-        #expect(rows[2].value == "Claude Code needs repair" && rows[2].dot == .amber, "before opening Connections")
-        #expect(model.keyRows.count == 8)
+        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent defaults",
+                                    "Smart Titles", "General", "Usage & Costs", "About"])
+        #expect(rows[2].value == "Set up")
+        #expect(rows[3].value == "Claude Code needs repair" && rows[3].dot == .amber, "before opening Connections")
+        #expect(model.keyRows.count == 9)
     }
 }
 
@@ -961,8 +982,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @Suite struct SettingsKeyRowsTests {
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
-        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.agents),
-                                  .openPage(.smart), .openPage(.general), .openPage(.appearance), .openPage(.about)])
+        #expect(model.keyRows == [.openPage(.appearance), .openPage(.sounds), .openPage(.phone), .openPage(.hooks),
+                                  .openPage(.agents), .openPage(.smart), .openPage(.general),
+                                  .openPage(.usageAndCosts), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
                                   .toggleApproval(.claude), .toggleApproval(.codex)], "no Repair, no Back")
@@ -1690,7 +1712,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let rig = Rig()
         rig.gear()
         rig.press(.move(1))
-        #expect(rig.ui.hovered == .settings(.openPage(.sounds)), "with no highlight Down takes the first row")
+        #expect(rig.ui.hovered == .settings(.openPage(.appearance)), "with no highlight Down takes the first row")
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.sounds)))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.phone)))
         rig.press(.move(1))
@@ -1724,10 +1748,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func appearanceKeysSelectAndEscapeReturnsToTheEntry() {
         let rig = Rig()
         rig.gear()
-        rig.press(.move(1), times: 7)
+        rig.press(.move(1))
         #expect(rig.model.keyFocus == .openPage(.appearance))
         rig.press(.right)
         #expect(rig.model.route == .appearance)
+        rig.press(.tab(1), times: 2)
+        #expect(rig.model.keyFocus == .appearance(.preview(.peek)))
+        rig.press(.activate)
+        #expect(rig.model.appearancePreviewMode == .peek)
         rig.press(.move(1), times: 2)
         #expect(rig.model.keyFocus == .appearance(.palette(.focus)))
         #expect(rig.ui.appearance.preferences.palette == .classic)
@@ -1736,7 +1764,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.press(.close)
         #expect(rig.model.route == .root && rig.model.keyFocus == .openPage(.appearance))
         rig.press(.move(1))
-        #expect(rig.model.keyFocus == .openPage(.about))
+        #expect(rig.model.keyFocus == .openPage(.sounds))
     }
 
     @Test func appearanceTabEntersAndLeavesCustomColorFieldsWithoutSaving() {
@@ -1766,6 +1794,27 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.ui.appearance.preferences == .classic)
     }
 
+    @Test func leavingTheAppearancePreviewKeepsTheTaskDraft() {
+        let rig = Rig()
+        rig.ui.taskUsage = tempTaskUsage()
+        rig.ui.newTaskModel = rig.controller.newTaskModel
+        rig.controller.perform(.newTask(.open))
+        #expect(rig.ui.newTaskOpen)
+        rig.controller.newTaskModel.prompt = "Keep this draft"
+        rig.controller.perform(.newTask(.back))
+        rig.gear()
+        rig.go(.appearance)
+        rig.press(.tab(1), times: 2)
+        rig.press(.activate)
+        #expect(rig.model.appearancePreviewMode == .peek)
+        rig.press(.left)
+        #expect(rig.model.route == .root)
+        rig.press(.left)
+        #expect(!rig.ui.settingsOpen)
+        rig.controller.perform(.newTask(.open))
+        #expect(rig.ui.newTaskOpen && rig.controller.newTaskModel.prompt == "Keep this draft")
+    }
+
     @Test func usageAndCostsFollowsTabOrderAndBackReturnsToTheDisclosure() {
         let rig = Rig()
         rig.gear()
@@ -1793,13 +1842,31 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.keyFocus == .openWaitingShortcut)
     }
 
+    @Test func usageAndCostsOpensFromTheRootAndLeftReturnsToItsRow() {
+        let rig = Rig()
+        rig.gear()
+        let usage = SettingsAction.openPage(.usageAndCosts)
+        rig.press(.move(1), times: 8)
+        #expect(rig.model.keyFocus == usage)
+        rig.press(.right)
+        #expect(rig.model.route == .usageAndCosts && rig.model.direction.forward)
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus != nil, "the page takes keyboard focus before Back")
+        rig.press(.left)
+        #expect(rig.model.route == .root && !rig.model.direction.forward)
+        #expect(rig.model.keyFocus == usage && rig.model.reveal == usage)
+        #expect(rig.model.returnedRootRow == .usageAndCosts)
+        rig.press(.move(1))
+        #expect(rig.model.keyFocus == .openPage(.about))
+    }
+
     @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
         let rig = Rig()
         rig.gear()
         rig.press(.move(1))
         rig.press(.move(-1))
-        #expect(rig.ui.hovered == .settings(.openPage(.sounds)))
-        rig.press(.move(1), times: 8)
+        #expect(rig.ui.hovered == .settings(.openPage(.appearance)))
+        rig.press(.move(1), times: 9)
         #expect(rig.ui.hovered == .settings(.openPage(.about)))
     }
 
@@ -2082,7 +2149,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.open))
         #expect(rig.panel.keyAllowed)
         rig.controller.key(keyCode: KeyPolicy.down, characters: nil)
-        #expect(rig.ui.hovered == .settings(.openPage(.sounds)))
+        #expect(rig.ui.hovered == .settings(.openPage(.appearance)))
     }
 }
 
@@ -2119,8 +2186,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     init() { _ = TestEnv.support }
     private let ear = Metrics.ear(.expanded)
     private var body: CGRect { CGRect(x: ear + 10, y: notch.height, width: 540, height: 216) }
-    private var connectionsCenterY: CGFloat { notch.height + 124 }
-    private var defaultsCenterY: CGFloat { notch.height + 164 }
+    private var connectionsCenterY: CGFloat { notch.height + 164 }
+    private var defaultsCenterY: CGFloat { notch.height + 204 }
 
     @Test(arguments: SettingsMenuDemoState.allCases)
     func everyMenuStateRendersAtItsPagesHeight(state: SettingsMenuDemoState) throws {
@@ -2178,11 +2245,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theHealthyRootHasExactlyFiveColouredTilesInOrder() async throws {
         let px = try shot(.root)
         let ear = ear
-        #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
-        #expect(px.isColour(ear + 22, notch.height + 68, "40C8E0", tolerance: 3), "Phone is teal")
+        #expect(px.isColour(ear + 22, notch.height + 68, "FF2D55", tolerance: 3), "Sounds is pink")
+        #expect(px.isColour(ear + 22, notch.height + 108, "40C8E0", tolerance: 3), "Phone is teal")
         #expect(px.isColour(ear + 22, connectionsCenterY, "5E5CE6", tolerance: 3), "Agent connections is indigo")
         #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent defaults is brown")
-        #expect(px.isColour(ear + 22, notch.height + 204, "BF5AF2", tolerance: 3), "Smart Titles is purple")
+        #expect(px.isColour(ear + 22, notch.height + 244, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
@@ -2192,7 +2259,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     private var rootTiles: [CGRect] {
-        [16, 56, 112, 152, 192].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
+        [56, 96, 152, 192, 232].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
     }
 
     @Test func aCodexProblemAddsOneDotSizedRegionBesideTheConnectionsValue() async throws {

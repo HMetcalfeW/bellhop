@@ -97,11 +97,11 @@ enum Theme {
             label = stateTint(stops.base, neutral: "FFFFFF", amount: 0.78)
             dot = label
         case .working:
-            label = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.60)
-            dot = label
+            dot = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.60)
+            label = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.82)
         case .idle:
-            label = stateTint(stops.base, neutral: "C1C1CA", amount: 0.88)
-            dot = label
+            dot = stateTint(stops.base, neutral: "C1C1CA", amount: 0.88)
+            label = stateTint(stops.base, neutral: "E9E9F1", amount: 0.88)
         }
         return SessionStateTint(dot: dot, label: label)
     }
@@ -137,6 +137,10 @@ enum Theme {
     static let text2 = TextLevel(normal: 0.60, increased: 0.75, gradient: 0.79)
     /// Meta, times, section headers, glyphs at rest.
     static let text3 = TextLevel(normal: 0.46, increased: 0.60, gradient: 0.72)
+    static let glanceSectionBacking = surface.opacity(0.24)
+    static let glanceTitle = TextLevel(normal: text1.normal, increased: text1.increased, gradient: 0.90)
+    static let glanceActivity = TextLevel(normal: text2.normal, increased: text2.increased, gradient: 0.75)
+    static let glanceMetadata = TextLevel(normal: text3.normal, increased: text3.increased, gradient: 0.70)
     /// Never text: the peek fuse, waveform bars outside the clip window.
     static let text4 = TextLevel(normal: 0.28, increased: 0.46, gradient: nil)
     static let islandDestinationTitle = Font.system(size: 12, weight: .semibold)

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SessionFinderView: View {
+    @Environment(\.contrastIncreased) private var increasedContrast
     let ui: IslandUI
     let results: [SessionMatch]
     let now: Date
@@ -42,7 +43,7 @@ struct SessionFinderView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Theme.fillRaised))
                 .nativeRegion(.text)
                 .accessibilityLabel("Find sessions")
-                .accessibilityHint("Use is:question to find sessions with open questions")
+                .accessibilityHint("Use is:question for open questions and is:follow-up for marked sessions")
                 .padding(.horizontal, 20)
             if results.contains(where: { $0.openQuestions != nil }) {
                 Text("\(results.count) \(results.count == 1 ? "session" : "sessions")")
@@ -86,7 +87,7 @@ struct SessionFinderView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Theme.text1)
                     .lineLimit(1)
-                Text(result.context)
+                context(result)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text2)
                     .lineLimit(1)
@@ -109,6 +110,12 @@ struct SessionFinderView: View {
         .background(HoverFill(hot: hot))
         .help(result.cwd)
         .islandTarget(result.target)
+    }
+
+    private func context(_ result: SessionMatch) -> Text {
+        guard let excerpt = result.matchedContext else { return Text(result.context) }
+        let match = Text(excerpt.match).fontWeight(.semibold).foregroundColor(Theme.text1.color(increased: increasedContrast))
+        return Text("\(excerpt.prefix)\(match)\(excerpt.suffix)")
     }
 
     private func questionLine(_ questions: OpenQuestions) -> some View {

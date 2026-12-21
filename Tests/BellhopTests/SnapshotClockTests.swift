@@ -91,7 +91,12 @@ import Testing
             case .returnSessionDetails:
                 #expect(brief.isEmpty && ui.briefInspectionShowing)
                 #expect(store.sessions["running"]?.phase == .working)
-                #expect(ui.returnBrief.inspection?.id == "failed" && ui.sessionDetails["failed"] != nil)
+                #expect(ui.returnBrief.inspection?.id == "failed")
+                let session = try #require(store.sessions["failed"])
+                let details = try #require(ui.sessionDetails[session.id])
+                #expect(SessionReadout.detailLines(for: session).first?.text.hasSuffix("The test suite never started.") == true)
+                #expect(details.detailCapacity == 1)
+                #expect(details == SessionDetailLayout(session: session, now: clock))
             }
         }
     }

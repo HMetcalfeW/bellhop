@@ -39,13 +39,20 @@ enum RowText {
     ) -> Activity? {
         switch readout.state {
         case .request, .needsYou, .failed:
-            return activity(session)
+            return glanceActivity(activity(session))
         default: break
         }
         guard detail != .brief else { return nil }
         switch readout.state {
         case .working:
-            guard let action = readout.lastAction else { return Activity(text: "No tool activity reported", style: .dim) }
+            guard let action = readout.lastAction else {
+                let runningShells = session.shells.filter { $0.endedAt == nil }.count
+                if runningShells == 1 { return Activity(text: "Running a background command") }
+                if runningShells > 1 { return Activity(text: "Running \(runningShells) background commands") }
+                let workers = session.runningSubagentCount
+                if workers > 0 { return Activity(text: workers == 1 ? "1 agent working" : "\(workers) agents working") }
+                return Activity(text: "No tool activity reported", style: .dim)
+            }
             let actor: String? = switch action.source {
             case .subagent(let name): name ?? "Subagent"
             case .main, .session: nil
@@ -55,8 +62,15 @@ enum RowText {
         case .unknown:
             return Activity(text: readout.freshness.isStale ? "No recent activity" : "No activity reported", style: .dim)
         default:
-            return activity(session)
+            return glanceActivity(activity(session))
         }
+    }
+
+    private static func glanceActivity(_ source: Activity) -> Activity {
+        var activity = source
+        activity.style = source.style == .dim ? .dim : .normal
+        activity.text = SessionReadout.plainActivity(source.text)
+        return activity
     }
 
     static func sessionAge(_ freshness: SessionReadout.Freshness) -> String? {
@@ -71,7 +85,7 @@ enum RowText {
               !tag.hasPrefix("id ") || SmartText.sanitize(readout.id, limit: readout.id.count) == readout.id,
               let safeTag = SmartText.sanitize(tag, limit: 24), !safeTag.isEmpty
         else { return readout.project }
-        return [readout.project, safeTag].compactMap { $0 }.joined(separator: metaSeparator)
+        return [readout.project ?? readout.agent, safeTag].compactMap { $0 }.joined(separator: metaSeparator)
     }
 
     static func sessionContext(_ readout: SessionReadout, includesPullRequest: Bool = true) -> String? {

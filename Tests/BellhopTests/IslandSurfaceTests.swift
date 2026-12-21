@@ -308,10 +308,11 @@ import Testing
         let vertical = 38 * 2..<(Int(bounds.height) - 10) * 2
         var environment = EnvironmentValues()
         environment.islandGradientActive = true
-        func minimumContrast(_ level: TextLevel, over fill: Color) -> Double {
+        func minimumContrast(_ level: TextLevel, over fill: Color, dimming: Color = .clear) -> Double {
             let alpha = Double(level.resolve(in: environment).resolve(in: environment).opacity)
             let fillAlpha = Double(fill.resolve(in: environment).opacity)
-            let backed = (0...255).map { Double($0) / 255 * (1 - fillAlpha) + fillAlpha }
+            let dimAlpha = Double(dimming.resolve(in: environment).opacity)
+            let backed = (0...255).map { Double($0) / 255 * (1 - dimAlpha) * (1 - fillAlpha) + fillAlpha }
             let background = backed.map(ColorMath.linear)
             let foreground = backed.map { ColorMath.linear(alpha + (1 - alpha) * $0) }
             var minimum = Double.infinity
@@ -332,6 +333,9 @@ import Testing
         #expect(metadata >= 4.5, "Minimum metadata contrast over hover on \(variant) was \(metadata)")
         let secondary = minimumContrast(Theme.text2, over: Theme.fillWindow)
         #expect(secondary >= 4.5, "Minimum secondary text contrast over the window fill on \(variant) was \(secondary)")
+        // The lightest row backdrop is the hover fill over its standard gradient backing.
+        let glanceMetadata = minimumContrast(Theme.glanceMetadata, over: Theme.fillHover, dimming: Theme.glanceSectionBacking)
+        #expect(glanceMetadata >= 4.5, "Minimum Glance text contrast on \(variant) was \(glanceMetadata)")
     }
 
     @Test(arguments: [0, 1, 2, 3])
@@ -400,6 +404,33 @@ import Testing
         let middle = bottom - Int(UsageStrip.height / 2)
         let interior = ear + 500
         #expect(withUsage.rgb(interior, middle).max()! < plain.rgb(interior, middle).max()!)
+    }
+
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                   "The system contrast setting disables gradient backings"))
+    func glanceSectionBackingContinuesAtTheRowBoundary() throws {
+        let now = at(10)
+        let ui = IslandUI()
+        ui.mode = .expanded
+        let sessions = ["first", "second"].map { id in
+            var session = AgentSession(id: id, at: now)
+            session.apply("UserPromptSubmit", ["prompt": id], at: now)
+            return session
+        }
+        let view = ExpandedView(sessions: sessions, history: [], ui: ui, now: now, referenceDate: now)
+            .frame(width: Metrics.expandedWidth)
+            .background(Color(white: 0.45))
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.islandGradientActive, true)
+        let raster = Pixels(try #require(Snapshot.render(view, scale: 1)))
+        let firstRow = try #require(sessions.first)
+        let boundary = Int(ui.notch.height + Metrics.listPadTop + Metrics.sectionHeader
+                           + SessionRowLayout(firstRow, detail: .standard).height)
+
+        // The outer edge is darkened across both rows. The inset divider starts to its right.
+        let edge = raster.rgb(12, boundary - 12)
+        #expect(edge != raster.rgb(4, boundary - 12))
+        #expect(raster.rgb(12, boundary - 1) == edge && raster.rgb(12, boundary + 1) == edge)
     }
 
     private func surface(_ appearance: AppearancePreferences, camera: CGSize,

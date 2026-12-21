@@ -39,23 +39,30 @@ import Testing
         func capture() throws -> Raster { try Raster(#require(Snapshot.render(view))) }
         let side = CGPoint(x: 115, y: 25)
         let dotColumns = 40..<75
-        let labelColumns = (Int(frame.width) - 138)..<(Int(frame.width) - 40)
+        let statusEnd = frame.width - Metrics.ear(.expanded) - SessionRowLayout.listInset
+            - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap
+        let statusStart = statusEnd - SessionRowLayout.statusWidth(for: .standard)
+        let labelEnd = statusEnd - SessionRowLayout.ageWidth - SessionRowLayout.statusGap
+        let labelColumns = Int(statusStart)..<Int(labelEnd)
         let glacier = try capture()
         model.perform(.appearance(.palette(.ember)))
         let ember = try capture()
         #expect(ember.color(at: side, scale: 2) != glacier.color(at: side, scale: 2))
-        #expect(ember.includes(emberTint.dot, inColumns: dotColumns, scale: 2))
-        #expect(ember.includes(emberTint.label, inColumns: labelColumns, scale: 2))
-        #expect(!ember.includes(glacierTint.dot, inColumns: dotColumns, scale: 2))
-        #expect(!ember.includes(glacierTint.label, inColumns: labelColumns, scale: 2))
+        let emberDot = ember.includes(emberTint.dot, inColumns: dotColumns, scale: 2)
+        let emberLabel = ember.includes(emberTint.label, inColumns: labelColumns, scale: 2)
+        let oldDot = ember.includes(glacierTint.dot, inColumns: dotColumns, scale: 2)
+        let oldLabel = ember.includes(glacierTint.label, inColumns: labelColumns, scale: 2)
+        #expect(emberDot && !oldDot, "The dot adopts the Ember tint")
+        #expect(emberLabel && !oldLabel, "The state label adopts the Ember tint")
         #expect(ui.approval == originalApproval && ui.approval.open?.id == request.id)
         #expect(ui.hovered == row && ui.keyHighlighted && model.keyFocus == control)
 
         model.perform(.appearance(.palette(.glacier)))
         let restored = try capture()
         #expect(restored.color(at: side, scale: 2) == glacier.color(at: side, scale: 2))
-        #expect(restored.includes(glacierTint.dot, inColumns: dotColumns, scale: 2))
-        #expect(restored.includes(glacierTint.label, inColumns: labelColumns, scale: 2))
+        let restoredDot = restored.includes(glacierTint.dot, inColumns: dotColumns, scale: 2)
+        let restoredLabel = restored.includes(glacierTint.label, inColumns: labelColumns, scale: 2)
+        #expect(restoredDot && restoredLabel, "The dot and state label return to the Glacier tint")
         #expect(store.ordered == sessions && ui.approval == originalApproval)
         #expect(ui.hovered == row && ui.keyHighlighted && model.keyFocus == control)
     }
@@ -92,6 +99,85 @@ import Testing
         #expect(ui.surfaceAppearance == expectedSaved && writes == [expectedSaved])
         model.perform(.appearance(.reset))
         #expect(ui.surfaceAppearance == .classic && writes == [expectedSaved, .classic])
+    }
+
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                   "The system contrast setting disables gradient colors"),
+          arguments: AppearancePreviewMode.allCases)
+    func bothPreviewsRenderCurrentDraftAndFallback(mode: AppearancePreviewMode) throws {
+        let notch = try #require(ApprovalDemo.realNotch.notch)
+        let saved = AppearancePreferences(palette: .dune)
+        var writes: [AppearancePreferences] = []
+        let appearance = IslandAppearance(saved) { writes.append($0) }
+        let model = SettingsModel.demo(route: .appearance, appearance: appearance)
+        model.perform(.appearance(.preview(mode)))
+
+        func capture(contrast: Bool = false) throws -> Raster {
+            let view = AppearancePreview(mode: model.appearancePreviewMode, preferences: model.appearancePreview,
+                                         notch: notch, housing: notch, contrastFallback: contrast)
+                .frame(width: 540)
+                .environment(\.colorScheme, .dark)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.bellhopSnapshotContrast, contrast)
+            return try Raster(#require(Snapshot.render(view, scale: 1)))
+        }
+
+        let dune = try capture()
+        let camera = CGPoint(x: dune.width / 2, y: 12)
+        #expect(dune.color(at: camera, scale: 1) == [0, 0, 0, 255])
+        model.perform(.appearance(.palette(.custom)))
+        model.editCustomGradientColor(.base, "#124ABC")
+        for finish in AppearancePreferences.Finish.allCases {
+            model.perform(.appearance(.finish(finish)))
+            model.dragAppearanceLight(.began, 0.5)
+            let custom = try capture()
+            let fallback = try capture(contrast: true)
+            #expect(custom.bytes != dune.bytes && custom.bytes != fallback.bytes)
+            #expect(custom.color(at: camera, scale: 1) == [0, 0, 0, 255])
+            #expect(fallback.color(at: camera, scale: 1) == [0, 0, 0, 255])
+            model.dragAppearanceLight(.ended, 0.5)
+        }
+        #expect(writes.isEmpty && model.appearance.preferences == saved)
+        model.perform(.appearance(.palette(.dune)))
+        #expect(try capture().bytes == dune.bytes)
+        model.perform(.appearance(.reset))
+        model.perform(.back)
+        model.perform(.openPage(.appearance))
+        #expect(model.appearance.preferences == .classic && model.appearancePreviewMode == mode)
+        #expect(try capture().bytes != dune.bytes)
+    }
+
+    @Test(arguments: AppearancePreviewMode.allCases)
+    func focusedResetFitsBelowTheDetailedPreview(mode: AppearancePreviewMode) async throws {
+        let appearance = IslandAppearance(AppearancePreferences(palette: .dune, finish: .mist, detail: .detailed))
+        let model = SettingsModel.demo(route: .appearance, appearance: appearance)
+        let ui = IslandUI(appearance: appearance)
+        ui.notch = try #require(ApprovalDemo.realNotch.notch)
+        model.perform(.appearance(.preview(mode)))
+        let reset = SettingsAction.appearance(.reset)
+        model.highlight(reset)
+
+        let size = SettingsView.bodySize(notch: ui.notch, pageHeight: model.pageHeight)
+        var resetFrame: CGRect?
+        let view = SettingsIslandFrame(model: model, ui: ui)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.bellhopSnapshotContrast, true)
+            .onPreferenceChange(TargetFramesKey.self) { frames in
+                resetFrame = frames.first { $0.target == .settings(reset) }?.rect
+            }
+        let host = NSHostingView(rootView: view)
+        let frame = CGRect(origin: .zero, size: CGSize(width: size.width + 2 * Metrics.ear(.expanded), height: size.height))
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        host.frame = frame
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await mainActorWait { resetFrame != nil }
+        let target = try #require(resetFrame)
+        #expect(model.keyFocus == reset && target.height == 34)
+        #expect(target.maxY + SettingsMetrics.pageFoot <= size.height)
+        ui.availableSettingsHeight = 320
+        #expect(ui.settingsPageHeight(model) == 320)
+        withExtendedLifetime(window) {}
     }
 
     @Test(arguments: ["000000", "FFFFFF", "FF00FF"])

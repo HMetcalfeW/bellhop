@@ -27,7 +27,7 @@ struct SystemSettingsState: Equatable {
     /// The agents with a command running, and which. Normally at most one.
     var running: [AgentID: HookCommand] = [:]
     var soundsOn = true
-    var soundsAtZero = false
+    var soundVolumePercent = SoundSettings.percent(SoundSettings().volume)
     var openAtLogin = false
     /// Why the last Open at Login change did not take, shown under the first group on General.
     var loginError: String?
@@ -74,6 +74,8 @@ struct SystemSettingsState: Equatable {
         if case .restoring = recovery { return false }
         return true
     }
+
+    var soundsAtZero: Bool { soundVolumePercent == 0 }
 
     var updateIntent: UpdateIntent? {
         switch recovery {
@@ -142,7 +144,13 @@ enum SettingsTileKind: Equatable {
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, hooks, agents, smart, general, appearance, about
+    case appearance, sounds, phone, hooks, agents, smart, general, usageAndCosts, about
+
+    static let groups: [[Self]] = [
+        [.appearance, .sounds, .phone],
+        [.hooks, .agents, .smart],
+        [.general, .usageAndCosts, .about],
+    ]
 }
 
 struct RootRow: Equatable {
@@ -152,6 +160,12 @@ struct RootRow: Equatable {
     var tile: SettingsTileKind
     var value: String?
     var dot: StatusDot?
+
+    var accessibilityValue: String {
+        guard let value else { return "" }
+        if kind == .usageAndCosts, dot == .red { return value + " · Needs attention" }
+        return value
+    }
 }
 
 /// The value at the right of the root's Hooks row.
@@ -268,8 +282,12 @@ enum SystemRows {
                          smart: SmartLine = SmartLine("Off"),
                          palette: AppearancePreferences.Palette = .classic) -> [RootRow] {
         let hooks = hooksSummary(state)
-        let sounds = state.soundsOn ? (state.soundsAtZero ? "Muted" : "On") : "Off"
+        let sounds = state.soundsOn ? (state.soundsAtZero ? "Muted" : "\(state.soundVolumePercent)%") : "Off"
+        let usage = usageSummary(state, showCostStatus: true)
+        let about = if case .install = state.updateIntent { "Update available" } else { state.version }
         return [
+            RootRow(kind: .appearance, title: "Appearance", symbol: "circle.lefthalf.filled", tile: .neutral,
+                    value: palette.title, dot: nil),
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
                     value: sounds, dot: nil),
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
@@ -281,10 +299,10 @@ enum SystemRows {
                     value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
                     value: nil, dot: nil),
-            RootRow(kind: .appearance, title: "Appearance", symbol: "circle.lefthalf.filled", tile: .neutral,
-                    value: palette.title, dot: nil),
+            RootRow(kind: .usageAndCosts, title: usageTitle, symbol: "chart.bar.xaxis", tile: .neutral,
+                    value: usage.text, dot: usage.needsAttention ? .red : nil),
             RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
-                    value: state.version, dot: nil),
+                    value: about, dot: nil),
         ]
     }
 
@@ -588,12 +606,15 @@ enum SystemRows {
         }
     }
 
-    static func usageSummary(_ state: SystemSettingsState) -> (text: String, needsAttention: Bool) {
+    static func usageSummary(_ state: SystemSettingsState, showCostStatus: Bool = false) -> (text: String, needsAttention: Bool) {
         let rows = usageRows(state)
         let count = rows.count(where: \.on)
         let usage = count == 0 ? "Off" : count == 1 ? "1 agent" : "\(count) agents"
         let needsAttention = state.providerDetailsError != nil || rows.contains { $0.error != nil }
             || (claudeCostAvailable(state) && state.claudeCostError != nil)
+        if showCostStatus {
+            return (usage + (state.showClaudeCost ? " · Estimates on" : " · Estimates off"), needsAttention)
+        }
         return (needsAttention ? usage + " · Needs attention" : usage, needsAttention)
     }
 

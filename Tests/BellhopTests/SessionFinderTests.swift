@@ -44,6 +44,32 @@ import Testing
                 == ["a/shared/site", "b/shared/site", "build/site", "style"])
     }
 
+    @Test func revealsAHiddenPathMatchWithoutLosingTheFolderContext() throws {
+        let entry = HistoryEntry(id: "one", cwd: "/work/Café-lab/archive/releases/Bellhop",
+                                 title: "Check the install", lastActive: t0)
+        let result = try #require(SessionMatch.find("CAFE-LAB", live: [], history: [entry]).first)
+        #expect(result.location == "Bellhop")
+        #expect(result.matchedContext?.match == "Café-lab")
+        #expect(result.matchedContext?.text.hasSuffix(" · \(result.context)") == true)
+
+        let titleMatch = try #require(SessionMatch.find("install", live: [], history: [entry]).first)
+        #expect(titleMatch.matchedContext == nil)
+        #expect(SessionMatch.find("other-lab", live: [], history: [entry]).isEmpty)
+    }
+
+    @Test func generatedTitleSuffixFindsTheLiveSessionWithoutAlsoShowingHistory() throws {
+        var live = session("one")
+        live.agent = "codex"
+        live.generatedTitle = String(repeating: "Check the native screenshots. ", count: 4) + "notch geometry"
+        let history = HistoryEntry(id: live.id, agent: "codex", cwd: "/work/Bellhop",
+                                   title: "Earlier notch geometry", lastActive: t0)
+        let matches = SessionMatch.find("geometry", live: [live], history: [history])
+        #expect(matches.map(\.target) == [.jump(live.id)])
+        let result = try #require(matches.first)
+        #expect(!result.title.contains("geometry"))
+        #expect(result.matchedContext?.match == "geometry")
+    }
+
     @Test(arguments: ["", "/work/same-folder"])
     func disambiguatesSameFolderOrUnknownCwdSessionsWithAnIDHint(cwd: String) {
         let entries = ["abc-123456", "def-123456"].map {

@@ -78,6 +78,68 @@ struct SessionReadout: Identifiable, Equatable {
     let freshness: Freshness
     let recentEvents: [Event]
 
+    struct DetailLine: Equatable {
+        let label: String
+        let text: String
+        var isCommand = false
+    }
+
+    static func detailLines(for session: AgentSession, leadingQuestion: QuestionIndex.Entry? = nil) -> [DetailLine] {
+        var lines: [DetailLine] = []
+        if let question = leadingQuestion, question.sessionID == session.id {
+            // Attention.options describes only the first question in its own request.
+            if question.id.position == 0, let attention = session.questionAttention(for: question.id.requestID),
+               let line = requestLine(attention, label: "Question") {
+                lines.append(line)
+            }
+            if let attention = session.attention, attention.kind != .question {
+                let label = attention.isPermission ? "Separate permission" : "Separate request"
+                lines.append(requestLine(attention, label: label) ?? DetailLine(label: label, text: "Review in session"))
+            }
+        } else if session.phase == .attention, let attention = session.attention, let line = requestLine(attention) {
+            lines.append(line)
+        }
+        if session.phase == .yourTurn || session.phase == .error,
+           let result = safeLine(session.lastMessage, limit: 512) {
+            lines.append(DetailLine(label: "Result", text: plainActivity(result)))
+        }
+        let runningShells = session.shells.filter { $0.endedAt == nil }.suffix(3)
+        if session.phase == .working, let tool = session.tool, tool.name == "Bash",
+           !runningShells.contains(where: { $0.id == tool.backgroundShellID }),
+           let command = safeLine(tool.summary, limit: 512) {
+            lines.append(DetailLine(label: "Shell", text: command, isCommand: true))
+        }
+        lines += runningShells.compactMap { shell in
+            let raw = shell.script.isEmpty ? shell.command : shell.script
+            guard let command = safeLine(raw, limit: 512) else { return nil }
+            return DetailLine(label: "Background shell", text: command, isCommand: true)
+        }
+        return lines
+    }
+
+    private static func requestLine(_ attention: Attention, label: String = "Request") -> DetailLine? {
+        if let notice = attention.restartDetailsNotice { return DetailLine(label: label, text: notice) }
+        if attention.kind == .question {
+            return safeLine(RowText.optionHintsText(attention.options), limit: 512).map { DetailLine(label: "Choices", text: $0) }
+        }
+        return safeLine(attention.detail, limit: 512).map { DetailLine(label: label, text: $0, isCommand: attention.isPermission) }
+    }
+
+    static func staleRequestAccessibilityDetails(for session: AgentSession) -> String? {
+        guard session.possiblyStaleApproval, let attention = session.attention else { return nil }
+        if let notice = attention.restartDetailsNotice { return notice }
+        guard attention.kind == .question else { return nil }
+        return requestLine(attention)?.text
+    }
+
+    static func plainActivity(_ text: String) -> String {
+        // Keep only rendered characters. Links in agent text never become controls in the island.
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        guard let inline = try? AttributedString(markdown: text, options: options) else { return text }
+        let plain = String(inline.characters).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return plain.isEmpty ? text : plain
+    }
+
     static let staleAfter: TimeInterval = 5 * 60
     private static let lineLimit = 120
 
@@ -160,7 +222,7 @@ struct SessionReadout: Identifiable, Equatable {
         }
     }
 
-    private static func recentEvents(for session: AgentSession, now: Date) -> [Event] {
+    static func recentEvents(for session: AgentSession, now: Date) -> [Event] {
         let since = max(session.lastSessionStartAt, session.lastPromptAt ?? session.startedAt)
         func includes(_ date: Date) -> Bool {
             date >= since && date <= session.updatedAt && freshness(at: date, now: now).isFresh
@@ -208,8 +270,8 @@ struct SessionReadout: Identifiable, Equatable {
         }
     }
 
-    private static func safeLine(_ raw: String?) -> String? {
-        guard let text = SmartText.sanitize(raw, limit: lineLimit), !text.isEmpty else { return nil }
+    private static func safeLine(_ raw: String?, limit: Int = lineLimit) -> String? {
+        guard let text = SmartText.sanitize(raw, limit: limit), !text.isEmpty else { return nil }
         return text
     }
 }

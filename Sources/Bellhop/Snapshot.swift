@@ -285,6 +285,7 @@ enum Snapshot {
             writeApprovalStatusItemShot(out)
             writeApprovalStatusItemShot(out, privacy: .countsOnly)
             writeSessionDetailShots(out, now: referenceDate)
+            writeGlanceShots(out, now: referenceDate, support: signalSupport.appendingPathComponent("glance"))
             writeUsagePanelShots(out, now: referenceDate)
             writeAppearanceShots(out)
             print("Wrote snapshots to \(out.path)")
@@ -633,6 +634,11 @@ enum Snapshot {
         appearance.appearance.preferences = AppearancePreferences(palette: .dune,
             customStops: .init(base: "001122", light: "CCDDEE", shadow: "554433")!)
         writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-dune.png"))
+        appearance.perform(.appearance(.preview(.peek)))
+        appearance.perform(.appearance(.finish(.mist)))
+        writeSettingsShot(appearance, hover: nil, to: out.appendingPathComponent("18-appearance-page-dune-peek.png"))
+        writeSettingsShot(appearance, hover: nil, contrast: true,
+                          to: out.appendingPathComponent("18-appearance-page-peek-contrast.png"))
     }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
@@ -706,10 +712,9 @@ enum Snapshot {
                 ui.returnBrief.presentOnOpen()
                 if self == .returnFocus { ui.availableSettingsHeight = 315 }
                 if self == .returnSessionDetails, let session = sessions.sessions["failed"],
-                   let context = sessions.sessionContext(for: session.id),
-                   let readout = SessionReadout.make([session], now: now, home: support.path).first {
+                   let context = sessions.sessionContext(for: session.id) {
                     ui.returnBrief.inspection = ReturnBrief.Inspection(id: session.id, context: context, openedDetails: true)
-                    ui.sessionDetails[session.id] = SessionDetailLayout(readout)
+                    ui.sessionDetails[session.id] = SessionDetailLayout(session: session, now: now)
                 }
             } else {
                 switch self {
@@ -782,7 +787,10 @@ enum Snapshot {
                 ]]
             ])
             send("finished", "Stop", ago: 19 * 60, fields: ["last_assistant_message": "Added reset times for all three agents."])
-            send("failed", "StopFailure", ago: 27 * 60, fields: ["error": "The build timed out while compiling the CLI."])
+            let failure = "The build timed out while compiling the CLI."
+            send("failed", "StopFailure", ago: 27 * 60, fields: [
+                "error": self == .returnSessionDetails ? failure + " The test suite never started." : failure,
+            ])
             send("running", "UserPromptSubmit", ago: 2 * 60, fields: ["prompt": "Read the integration tests"])
         }
 
@@ -913,8 +921,9 @@ enum Snapshot {
                 }
                 ui.frozen = FrozenOrder(Metrics.groups(before), detail: .brief)
             }
-            if detail == .detailed, let child = readouts.first(where: { $0.id == "child" }) {
-                ui.sessionDetails[child.id] = SessionDetailLayout(child)
+            if detail == .detailed, let child = readouts.first(where: { $0.id == "child" }),
+               let session = sessions.first(where: { $0.id == child.id }) {
+                ui.sessionDetails[child.id] = SessionDetailLayout(child, session: session)
                 ui.hovered = .sessionDetails(child.id)
             }
             let frame = Metrics.frameSize(.expanded, ui, sessions, [], now: now)
@@ -933,6 +942,109 @@ enum Snapshot {
             capture(detail)
         }
         capture(.brief, finish: .mist, suffix: "-mist")
+    }
+
+    @MainActor
+    private static func writeGlanceShots(_ out: URL, now: Date, support: URL) {
+        let fixture = glanceStore(now: now)
+        let sessions = fixture.ordered
+        let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
+                              claudeStatus: .installed, agyStatus: .installed, clock: { now })
+        for (source, reading) in demoUsage(.threeLines, now: now).readings { usage.record(reading, for: source) }
+        usage.setShowClaudeCost(true)
+        for (index, session) in sessions.filter({ $0.agent == "claude" }).enumerated() {
+            usage.receive(["kind": "usage", "agent": "claude", "session_id": session.id,
+                           "total_cost_usd": Double(index + 1) * 0.43, "ts": now.timeIntervalSince1970])
+        }
+        let history = HistoryStore(preview: [])
+        func capture(_ name: String, finish: AppearancePreferences.Finish, details: Bool = false,
+                     finder: Bool = false, contrast: Bool = false) {
+            let preferences = AppearancePreferences(palette: .ember, finish: finish)
+            let ui = IslandUI(appearance: IslandAppearance(preferences))
+            ui.mode = .expanded
+            ui.notch = CGSize(width: 200, height: 37)
+            ui.showsJumpHints = true
+            ui.taskUsage = usage
+            ui.usagePage = { usage, date in AnyView(UsagePanel(usage: usage, now: date, sessions: sessions)) }
+            if finder {
+                ui.finderOpen = true
+                ui.finderQuery = "accessibility-lab"
+            }
+            if details, let session = sessions.first(where: { $0.id.hasSuffix("000002") }),
+               let readout = SessionReadout.make([session], now: now, home: "/").first {
+                ui.sessionDetails[session.id] = SessionDetailLayout(readout, session: session)
+                ui.hovered = .sessionDetails(session.id)
+            }
+            let frame = Metrics.frameSize(.expanded, ui, sessions, [], now: now)
+            let size = CGSize(width: 760, height: frame.height + 44)
+            let view = ZStack(alignment: .top) {
+                Backdrop().frame(width: size.width, height: size.height)
+                IslandView(store: fixture, history: history, ui: ui, referenceDate: now)
+                    .frame(width: size.width, height: size.height, alignment: .top)
+            }
+            .frame(width: size.width, height: size.height)
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.bellhopSnapshotContrast, contrast)
+            write(view, out.appendingPathComponent("21-glance-\(name).png"))
+        }
+        capture("busy-mist", finish: .mist)
+        capture("busy-silk", finish: .silk)
+        capture("busy-contrast", finish: .mist, contrast: true)
+        capture("details-mist", finish: .mist, details: true)
+        capture("path-match", finish: .silk, finder: true)
+    }
+
+    static func glanceStore(now: Date) -> SessionStore {
+        let store = inlineStore()
+        store.detailsLookup = { agent, _, _ in
+            agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil
+        }
+        defer { store.detailsLookup = nil }
+        let fixtures = [
+            ("claude", "Bellhop", "Review the notification sound defaults"),
+            ("claude", "Bellhop CLI", "Run the fresh-install and upgrade checks"),
+            ("codex", "accessibility-lab/Bellhop", "Check keyboard navigation when several sessions ask a question at once"),
+            ("claude", "Bellhop", "Trace the slow snapshot build"),
+            ("agy", "layout-lab/Bellhop", "Compare the Mist and Silk finishes"),
+            ("claude", "Bellhop CLI", "Polish the release notes"),
+            ("codex", "Bellhop", "Check focus after returning from Usage"),
+        ]
+        func send(_ index: Int, _ event: String, ago: TimeInterval, fields: [String: Any]) {
+            let (agent, folder, _) = fixtures[index - 1]
+            var payload = fields
+            payload["cwd"] = demoRoot.appendingPathComponent("Projects/\(folder)").path
+            payload["session_id"] = String(format: "d0010000-0000-4000-8000-%012d", index)
+            payload["hook_event_name"] = event
+            store.ingest(["agent": agent, "event": payload, "ts": now.timeIntervalSince1970 - ago], replay: true)
+        }
+        for (index, (_, _, title)) in fixtures.enumerated() {
+            send(index + 1, "SessionStart", ago: 300 + Double(index) * 61, fields: ["session_title": title])
+            send(index + 1, "UserPromptSubmit", ago: 260, fields: ["prompt": title])
+        }
+        send(1, "PreToolUse", ago: 45, fields: [
+            "tool_name": "AskUserQuestion",
+            "tool_input": ["questions": [["question": "When a task finishes in another app, should Bellhop play a sound or only show an alert?",
+                                           "options": [["label": "Play a sound"], ["label": "Show an alert"]]]]],
+        ])
+        send(2, "PreToolUse", ago: 14, fields: [
+            "tool_name": "Bash", "tool_use_id": "upgrade-check",
+            "tool_input": ["command": "swift test --filter 'InstallAndUpgradeTests|ReceiptValidationTests|PreservedHooksTests' --configuration release",
+                           "run_in_background": true],
+        ])
+        send(3, "PreToolUse", ago: 110, fields: [
+            "tool_name": "Read", "tool_input": ["file_path": "/demo/Bellhop/KeyboardTests.swift"],
+        ])
+        send(4, "StopFailure", ago: 138, fields: ["error": "The fixture build timed out while compiling the CLI."])
+        send(5, "Stop", ago: 95, fields: [
+            "last_assistant_message": "**Finish samples are ready.** Mist keeps the camera housing black.",
+        ])
+        send(6, "Stop", ago: 80, fields: [
+            "last_assistant_message": "**Release notes updated** with guidance on reopening a session.",
+        ])
+        send(7, "SubagentStart", ago: 20, fields: ["agent_id": "review", "agent_type": "reviewer"])
+        send(7, "SubagentStart", ago: 17, fields: ["agent_id": "tests", "agent_type": "tester", "parent_agent_id": "review"])
+        return store
     }
 
     static func demoAgentTreeStore(now: Date = Date(), additionalLevels: Int = 0,

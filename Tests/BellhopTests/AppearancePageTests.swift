@@ -22,6 +22,7 @@ import Testing
         #expect(model.pageTitle == "Appearance")
         model.perform(model.keyBack()!)
         #expect(model.route == .root && model.keyFocus == row && model.reveal == row)
+        #expect(model.returnedRootRow == .appearance)
         model.clearKeyFocus()
         model.perform(row)
         model.perform(.back)
@@ -39,7 +40,7 @@ import Testing
         let model = SettingsModel.demo(route: .appearance, appearance: appearance)
         #expect(appearance.preferences == original)
         let dune = SettingsAction.appearance(.palette(.dune))
-        #expect(Array(model.keyRows.dropFirst(6).prefix(3)) == [
+        #expect(Array(model.keyRows.dropFirst(8).prefix(3)) == [
             .appearance(.palette(.pearl)), dune, .appearance(.palette(.custom)),
         ])
         model.highlight(dune)
@@ -58,6 +59,30 @@ import Testing
         #expect(appearance.preferences.usesFullStateColors)
         #expect(SettingsServices.appearance(defaults: defaults).preferences == .classic)
         #expect(model.keyRows.contains(.appearance(.palette(.custom))))
+    }
+
+    @Test func previewSizeUsesTheKeyboardAndLeavesSavedAppearanceAndSoundAlone() {
+        let defaults = Defaults()
+        let model = SettingsModel.demo(route: .root, appearance: SettingsServices.appearance(defaults: defaults))
+        let peek = SettingsAction.appearance(.preview(.peek))
+        let expanded = SettingsAction.appearance(.preview(.expanded))
+        let sound = model.settings
+        model.perform(peek)
+        #expect(model.appearancePreviewMode == .expanded)
+
+        model.perform(.openPage(.appearance))
+        #expect(Array(model.keyRows.prefix(2)) == [expanded, peek])
+        model.highlight(peek)
+        model.perform(model.activation(of: peek))
+        #expect(model.appearancePreviewMode == .peek)
+        #expect(model.keyFocus == peek && model.reveal == peek)
+        model.perform(.back)
+        model.perform(.openPage(.appearance))
+        #expect(model.appearancePreviewMode == .peek)
+        model.perform(expanded)
+        #expect(model.appearancePreviewMode == .expanded)
+        #expect(model.appearance.preferences == .classic && defaults.writes == 0)
+        #expect(model.settings == sound)
     }
 
     @Test func detailIsAKeyboardChoiceThatReopensWithOtherAppearanceValuesIntact() throws {
@@ -85,7 +110,8 @@ import Testing
         let offered: [AppearancePreferences.Palette] = [.classic, .focus, .glacier, .iris, .ember, .jade, .pearl, .dune]
         let palettes = offered.map { SettingsAction.appearance(.palette($0)) }
         let details = AppearancePreferences.Detail.allCases.map { SettingsAction.appearance(.detail($0)) }
-        let palettesWithCustom = palettes + [.appearance(.palette(.custom))]
+        let sizes = AppearancePreviewMode.allCases.map { SettingsAction.appearance(.preview($0)) }
+        let palettesWithCustom = sizes + palettes + [.appearance(.palette(.custom))]
         #expect(model.keyRows == palettesWithCustom + details + [.appearance(.reset)])
         model.perform(.appearance(.finish(.rim)))
         model.perform(.appearance(.brighten))
