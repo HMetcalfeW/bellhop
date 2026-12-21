@@ -2270,7 +2270,7 @@ private final class Rig {
 
     @Test func everyDemoStateBuildsItsModel() {
         let states = SettingsDemoState.allCases
-        #expect(states.count == 28)
+        #expect(states.count == 29)
         #expect(Set(states.map(\.fileName)).count == states.count)
         for state in states {
             let m = SettingsModel.demo(state)
@@ -2289,6 +2289,19 @@ private final class Rig {
         #expect(SettingsModel.demo(.mainOff).row(for: SoundSlot(bucket: "other", moment: .attention)).missing)
         let zero = SettingsModel.demo(.mainZero)
         #expect(zero.settings.enabled && zero.displayVolumePercent == 0)
+    }
+
+    @Test func soundCheckDemoShowsBothResultsAndHoversThePlayAction() {
+        let state = SettingsDemoState.mainSoundCheck
+        let model = SettingsModel.demo(state)
+        let text = """
+            Last silent alert · Finished · Play sounds is off
+            Finished check · Effective volume 21% · Sent to audio output
+            """
+        #expect(model.route == .main)
+        #expect(!model.settings.enabled)
+        #expect(model.status == SettingsStatus(text: text, isError: false))
+        #expect(state.hover == .playSlot(codexFinished))
     }
 
     @Test(arguments: [SettingsDemoState.filesDeleteConfirm, .filesDeleteFailure])
