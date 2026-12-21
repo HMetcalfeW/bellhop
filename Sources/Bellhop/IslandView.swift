@@ -67,6 +67,11 @@ final class IslandUI {
     var mode: IslandMode = .collapsed
     var navigation = IslandNavigation()
     var destination: IslandDestination { navigation.destination }
+    var visibleNotices: StatusNotices {
+        var visible = notices
+        if destination == .signals { visible.clear(.appUpdate) }
+        return visible
+    }
     var navigationFocus: IslandFocusRequest?
     var usagePage: ((TaskUsage, Date) -> AnyView)?
     var usageCostDetailsExpanded = false
@@ -91,6 +96,10 @@ final class IslandUI {
     var unavailableSignalDestination: IslandTarget?
     var signalsExpanded = false
     let returnBrief = ReturnBrief()
+    var onInvalidBriefInspection: (() -> Void)?
+    var briefInspectionShowing: Bool {
+        destination == .glance && returnBrief.inspection != nil && approval.open == nil && approval.waiting.isEmpty && permissionReview == nil
+    }
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
     /// When the alert that opened the current peek series began; `PeekPolicy` counts alerts from it.
@@ -310,7 +319,7 @@ enum Metrics {
     static let jumpRecoveryHeight: CGFloat = 56
     /// One status notice row: a title, a detail line and its button.
     static let statusNoticeHeight: CGFloat = 48
-    static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.notices.count) * statusNoticeHeight }
+    static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.visibleNotices.count) * statusNoticeHeight }
     static let finderHeight: CGFloat = 366
     static let usagePageHeight: CGFloat = 366
 
@@ -319,11 +328,12 @@ enum Metrics {
         let listLimit: CGFloat
         let usageHeight: CGFloat
         let footerHeight: CGFloat
+        let briefCostHeight: CGFloat
     }
 
-    static func glanceLayout(_ ui: IslandUI, now: Date, signals: PinnedSignals = .empty) -> GlanceLayout {
+    static func glanceLayout(_ ui: IslandUI, now: Date, minimumBriefHeightForCost: CGFloat? = nil) -> GlanceLayout {
         let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
-        let pinned = recovery + noticesHeight(ui) + approvalHeight(ui) + signals.height
+        let pinned = recovery + noticesHeight(ui) + approvalHeight(ui)
         let room = max(0, ui.availableSettingsHeight - pinned)
         let footerHeight = min(footer, room)
         let contentRoom = room - footerHeight
@@ -331,8 +341,14 @@ enum Metrics {
             UsageStrip.height(lines: $0.stripLines(now: now).count, hasCostEntry: ui.usagePage != nil && $0.showClaudeCost)
         } ?? 0
         let usage = measuredUsage <= contentRoom ? measuredUsage : 0
-        return GlanceLayout(pinnedHeight: pinned, listLimit: min(max(0, maxList - pinned), contentRoom - usage),
-                            usageHeight: usage, footerHeight: footerHeight)
+        let listRoom = min(max(0, maxList - pinned), contentRoom - usage)
+        let cost = if let minimumBriefHeightForCost, listRoom >= minimumBriefHeightForCost + ReturnBriefPresentation.costHeight {
+            ReturnBriefPresentation.costHeight
+        } else {
+            CGFloat.zero
+        }
+        return GlanceLayout(pinnedHeight: pinned + cost, listLimit: listRoom - cost,
+                            usageHeight: usage, footerHeight: footerHeight, briefCostHeight: cost)
     }
 
     static func detailHeight(_ preferred: CGFloat, _ ui: IslandUI) -> CGFloat {
@@ -538,7 +554,7 @@ enum Metrics {
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
-                         now: Date = Date(), signals: PinnedSignals = .empty) -> CGSize {
+                         now: Date = Date(), signals: PinnedSignals = .empty, brief: ReturnBriefPresentation = .empty) -> CGSize {
         let n = ui.notch
         switch m {
         case .collapsed:
@@ -573,23 +589,32 @@ enum Metrics {
                               height: n.height + QuestionFocusLayout.height(ui, hasQuestions: hasQuestions) + footer)
             case .usage:
                 return CGSize(width: expandedWidth, height: n.height + detailHeight(usagePageHeight, ui) + recovery + footer)
-            case .glance:
+            case .glance, .signals:
                 let approval = ApprovalListPresentation(ui, sessions: ss)
                 let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
                                       historyExpanded: ui.historyExpanded, frozen: ui.frozen,
                                       setup: ui.setup, agentTree: ui.agentTree,
                                       detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
                                       represented: approval.represented)
-                let layout = glanceLayout(ui, now: now, signals: signals)
-                return CGSize(width: expandedWidth, height: n.height + min(list, layout.listLimit)
+                let layout = glanceLayout(ui, now: now,
+                                          minimumBriefHeightForCost: brief.costSummary(ui, sessions: ss).map { _ in brief.minimumHeight })
+                let height = expandedListHeight(ui, limit: layout.listLimit, sessions: list, signals: signals, brief: brief)
+                return CGSize(width: expandedWidth, height: n.height + height
                               + layout.pinnedHeight + layout.usageHeight + layout.footerHeight)
             }
         }
     }
 
+    static func expandedListHeight(_ ui: IslandUI, limit: CGFloat, sessions: CGFloat,
+                                   signals: PinnedSignals, brief: ReturnBriefPresentation) -> CGFloat {
+        if ui.destination == .signals { return min(limit, signals.height) }
+        if !brief.isEmpty { return min(limit, ReturnBriefPresentation.headerHeight + brief.contentHeight) }
+        return min(limit, sessions)
+    }
+
     static func frameSize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
-                          now: Date = Date(), signals: PinnedSignals = .empty) -> CGSize {
-        let b = bodySize(m, ui, ss, hist, now: now, signals: signals)
+                          now: Date = Date(), signals: PinnedSignals = .empty, brief: ReturnBriefPresentation = .empty) -> CGSize {
+        let b = bodySize(m, ui, ss, hist, now: now, signals: signals, brief: brief)
         return CGSize(width: b.width + 2 * ear(m), height: b.height)
     }
 
@@ -665,13 +690,15 @@ struct IslandView: View {
 
     private func island(now: Date) -> some View {
         let sessions = store.ordered
+        let invalidBriefInspection = ui.returnBrief.inspection.map { store.sessionContext(for: $0.id) != $0.context } ?? false
         MainActor.assumeIsolated { _ = externalStore?.notices }
         let signalSnapshot = externalStore?.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         let mode = Metrics.mode(ui, sessions, externalNotices: signalSnapshot?.notices ?? [])
-        let signals = PinnedSignals.make(ui, store: store, snapshot: signalSnapshot)
-        let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals)
-        let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now, signals: signals)
+        let signals = PinnedSignals.make(ui, snapshot: signalSnapshot)
+        let brief = ReturnBriefPresentation.make(ui, store: store, snapshot: signalSnapshot)
+        let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief)
+        let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief)
         // The island closes as it shrinks: Back from a tall settings page.
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
         let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
@@ -680,7 +707,7 @@ struct IslandView: View {
         // shows between it and the notch's edge.
         let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
-        return content(mode, sessions, hist, now: now, signals: signals)
+        return content(mode, sessions, hist, now: now, signals: signals, brief: brief)
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
                                     preferences: ui.surfaceAppearance, bleed: grow))
             .animation(spring, value: mode)
@@ -700,10 +727,14 @@ struct IslandView: View {
             .onChange(of: sessions) { _, next in
                 ui.reconcileAgentTree(in: next)
             }
+            .onChange(of: invalidBriefInspection) { _, invalid in
+                if invalid { ui.onInvalidBriefInspection?() }
+            }
     }
 
     @ViewBuilder
-    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date, signals: PinnedSignals) -> some View {
+    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date,
+                         signals: PinnedSignals, brief: ReturnBriefPresentation) -> some View {
         switch mode {
         case .collapsed:
             CollapsedView(sessions: sessions, ui: ui, now: now, signalCount: signals.indicatorCount)
@@ -765,11 +796,11 @@ struct IslandView: View {
                     Color.clear.frame(height: Metrics.footer)
                 }
                 .transition(.reveal)
-            case .glance, .finder:
+            case .glance, .finder, .signals:
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
-                             signals: signals)
+                             signals: signals, brief: brief)
                     .transition(ui.returningFromPermissionReview ? .identity : .reveal)
             }
         }
@@ -904,11 +935,18 @@ struct UpdateMark: View {
 // MARK: - Header and peek
 
 struct HeaderBar: View {
+    @Environment(\.islandFullStateColors) private var fullStateColors
     let ui: IslandUI
     let sessions: [AgentSession]
     /// Running subagents across all sessions.
     var agents = 0
     var now: Date? = nil
+    var signalCount = 0
+    var markedSignals = 0
+    var briefShowing = false
+
+    private var wingWidth: CGFloat { (Metrics.expandedWidth - ui.notch.width) / 2 - 8 }
+    var pinnedSignalsAccessibilityLabel: String { "Pinned Signals, \(signalCount) active, \(markedSignals) marked" }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -920,17 +958,26 @@ struct HeaderBar: View {
                     .foregroundStyle(Theme.text1)
                     .lineLimit(1)
                     .accessibilityAddTraits(.isHeader)
-                    .modifier(IslandAccessibilityFocus(destination: .heading))
+                    .modifier(IslandAccessibilityFocus(destination: .heading, enabled: !briefShowing))
+                    .frame(maxWidth: signalCount > 0 ? max(0, wingWidth - 20) : nil, alignment: .leading)
             }
             Spacer(minLength: ui.notch.width + 16)
             // The words end 8 pt before the gear's disc, which sits 2 pt inside its 28 pt target.
             HStack(spacing: 6) {
                 if let right = RowText.headerRight(sessions, localWaiting: ui.approval.waiting, now: now) {
-                    StateWord(text: right.text, phase: right.phase)
-                        .fixedSize(horizontal: true, vertical: false)
+                    headerStatus(right)
                 }
                 // Adjacent 28 pt targets: their 24 pt discs sit 4 pt apart and the hit areas never overlap.
                 HStack(spacing: 0) {
+                    if signalCount > 0 {
+                        HeaderDisc(symbol: "pin", hot: ui.hovered == .openSignals, target: .openSignals,
+                                   label: pinnedSignalsAccessibilityLabel)
+                            .overlay(alignment: .topTrailing) {
+                                if markedSignals > 0 {
+                                    NoticeMark().padding(4).allowsHitTesting(false).accessibilityHidden(true)
+                                }
+                            }
+                    }
                     HeaderDisc(symbol: "magnifyingglass", hot: ui.hovered == .find || ui.finderOpen, target: .find,
                                label: "Find sessions", help: "Find sessions (⌘F)", hint: "Command F")
                     if ui.newTaskModel != nil {
@@ -945,15 +992,46 @@ struct HeaderBar: View {
         .frame(height: ui.notch.height)
         .contentShape(Rectangle())
     }
+
+    @ViewBuilder private func headerStatus(_ status: RowText.HeaderCount) -> some View {
+        if signalCount > 0 {
+            let buttons: CGFloat = ui.newTaskModel == nil ? 3 : 4
+            let room = max(0, wingWidth - 18 - 6 - buttons * 28)
+            ViewThatFits(in: .horizontal) {
+                StateWord(text: status.text, phase: status.phase).fixedSize()
+                if let short = RowText.headerRight(sessions, localWaiting: ui.approval.waiting, now: now, compact: true),
+                   let symbol = short.symbol {
+                    HStack(spacing: 3) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(hex: short.phase.islandTintHex(fullStateColors: fullStateColors)))
+                            .fixedSize()
+                        Text(short.text)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.text1)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                    }
+                }
+            }
+            .frame(maxWidth: room, alignment: .trailing)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(status.text)
+        } else {
+            StateWord(text: status.text, phase: status.phase).fixedSize(horizontal: true, vertical: false)
+        }
+    }
 }
 
 struct IslandDestinationHeader: View {
     let title: String
     let destination: IslandDestination
     let ui: IslandUI
+    var backTarget: IslandTarget? = nil
+    var backLabel = "Back"
 
     var body: some View {
-        IslandDestinationTitle(title: title, destination: destination, ui: ui)
+        IslandDestinationTitle(title: title, destination: destination, ui: ui, backTarget: backTarget, backLabel: backLabel)
             .frame(maxWidth: max(0, (Metrics.expandedWidth - ui.notch.width) / 2 - 28), alignment: .leading)
             .padding(.leading, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -965,11 +1043,14 @@ private struct IslandDestinationTitle: View {
     let title: String
     let destination: IslandDestination
     let ui: IslandUI
+    var backTarget: IslandTarget? = nil
+    var backLabel = "Back"
 
     var body: some View {
+        let back = backTarget ?? .navigationBack(destination)
         HStack(spacing: 6) {
-            HeaderDisc(symbol: "chevron.left", hot: ui.hovered == .navigationBack(destination),
-                       target: .navigationBack(destination), label: "Back", weight: .semibold)
+            HeaderDisc(symbol: "chevron.left", hot: ui.hovered == back,
+                       target: back, label: backLabel, weight: .semibold)
                 .fixedSize()
             Text(title)
                 .font(Theme.islandDestinationTitle)
@@ -1232,6 +1313,7 @@ struct ExpandedView: View {
     var referenceDate: Date?
     var matches: [SessionMatch] = []
     var signals = PinnedSignals.empty
+    var brief = ReturnBriefPresentation.empty
 
     var body: some View {
         let approvalDisplay = ui.approval
@@ -1243,28 +1325,39 @@ struct ExpandedView: View {
                                             setup: ui.setup, agentTree: ui.agentTree,
                                             detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
                                             represented: approval.represented)
-        let layout = Metrics.glanceLayout(ui, now: now, signals: signals)
-        let height = min(content, layout.listLimit)
+        let costs = brief.costSummary(ui, sessions: sessions)
+        let layout = Metrics.glanceLayout(ui, now: now, minimumBriefHeightForCost: costs.map { _ in brief.minimumHeight })
+        let height = Metrics.expandedListHeight(ui, limit: layout.listLimit, sessions: content, signals: signals, brief: brief)
         VStack(spacing: 0) {
-            if let referenceDate {
-                HeaderBar(ui: ui, sessions: sessions, agents: agents, now: referenceDate)
+            if ui.destination == .signals {
+                IslandDestinationHeader(title: "Pinned Signals", destination: .signals, ui: ui)
+            } else if ui.briefInspectionShowing {
+                IslandDestinationHeader(title: "Session Details", destination: .glance, ui: ui,
+                                        backTarget: .backToReturnBrief, backLabel: "Back to briefing")
+            } else if let referenceDate {
+                header(at: referenceDate)
             } else {
                 TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    HeaderBar(ui: ui, sessions: sessions, agents: agents, now: timeline.date)
+                    header(at: timeline.date)
                 }
             }
             if ui.finderOpen {
                 SessionFinderView(ui: ui, results: matches, now: now)
             } else {
-                ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
+                ForEach(ui.visibleNotices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 ApprovalBlock(ui: ui, sessions: sessions, display: approvalDisplay, presentation: approval, jumpOrder: jumpOrder)
-                PinnedSignalsView(signals: signals, ui: ui, now: now)
-                IslandList(ui: ui, height: height) {
-                    if let referenceDate {
-                        list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: referenceDate)
-                    } else {
-                        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                            list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: timeline.date)
+                if ui.destination == .signals {
+                    PinnedSignalsView(signals: signals, ui: ui, now: now, height: height)
+                } else if !brief.isEmpty {
+                    ReturnBriefView(brief: brief, ui: ui, now: now, height: height)
+                } else {
+                    IslandList(ui: ui, height: height) {
+                        if let referenceDate {
+                            list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: referenceDate)
+                        } else {
+                            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                                list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: timeline.date)
+                            }
                         }
                     }
                 }
@@ -1272,11 +1365,20 @@ struct ExpandedView: View {
             if let recovery = ui.jumpRecovery {
                 JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
             }
+            if layout.briefCostHeight > 0, let costs, let subtotal = costs.subtotal {
+                ReturnBriefCostRow(costs: costs, subtotal: subtotal, hot: ui.hovered == .returnBriefCost)
+            }
             if !ui.finderOpen, layout.usageHeight > 0, let usage = ui.taskUsage {
                 UsageStrip(usage: usage, now: now, opensUsage: ui.usagePage != nil, highlighted: ui.hovered == .openUsage)
             }
             Color.clear.frame(height: ui.finderOpen ? Metrics.footer : layout.footerHeight)
         }
+    }
+
+    private func header(at date: Date) -> some View {
+        HeaderBar(ui: ui, sessions: sessions, agents: agents, now: date,
+                  signalCount: ui.finderOpen ? 0 : signals.count, markedSignals: signals.indicatorCount,
+                  briefShowing: !ui.finderOpen && !brief.isEmpty)
     }
 
     private func list(_ allGroups: [SessionGroup], represented: Set<String>, jumpOrder: [String], at date: Date) -> some View {

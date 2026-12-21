@@ -664,7 +664,8 @@ import Testing
         let start = at(h.time)
         h.store.clock = { start }
         let external = ExternalNoticeStore(now: { 100 }, scheduleFlush: { _, _ in {} }, deliverMain: { _ in })
-        let brief = ReturnBrief()
+        let ui = IslandUI()
+        let brief = ui.returnBrief
         brief.sample(isAway: true, store: h.store, external: external)
 
         let question = detachedAsk("Which fixture?")
@@ -688,11 +689,13 @@ import Testing
         #expect(promoted.workerID == id)
         #expect(promoted.id.requestID == detached.id.requestID)
         #expect(promoted.receiptOrder == receipt)
-        #expect(brief.rows(store: h.store, external: external) == [.ask("root")])
+        brief.presentOnOpen()
+        let presentation = ReturnBriefPresentation.make(ui, store: h.store, snapshot: nil)
+        #expect(presentation.question?.entry.id == promoted.id)
 
         h.event("PostToolUse", id, 130, child: id, turn: "worker-turn", extra: question)
         #expect(h.store.questionIndex.entries.isEmpty)
-        #expect(brief.rows(store: h.store, external: external).isEmpty)
+        #expect(ReturnBriefPresentation.make(ui, store: h.store, snapshot: nil).isEmpty)
     }
 
     @Test func aDetachedWorkersPermissionIsNotAnOpenQuestion() throws {

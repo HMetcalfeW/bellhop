@@ -293,6 +293,19 @@ import Testing
         #expect(RowText.headerRight([failed]) == RowText.HeaderCount(text: "1 needs you", phase: .error))
     }
 
+    @Test func compactHeaderLabelsTheCountWithADistinctSymbolForEachPhase() {
+        var failed = session("failed")
+        run(&failed, [("StopFailure", ["error": "Timed out"])])
+        let mixed = RowText.headerRight([question(), failed], localWaiting: [], compact: true)
+        #expect(mixed == RowText.HeaderCount(text: "2", phase: .attention, symbol: "bell"))
+        #expect(RowText.headerRight([failed], compact: true) ==
+                RowText.HeaderCount(text: "1", phase: .error, symbol: "exclamationmark.circle"))
+        let running = (1...12).map { working(tool: "Edit", id: "working-\($0)") }
+        #expect(RowText.headerRight(running, compact: true) ==
+                RowText.HeaderCount(text: "12", phase: .working, symbol: "hourglass"))
+        #expect(RowText.headerRight([], compact: true) == nil)
+    }
+
     @Test func peekBandShowsTheStateWordOrTheCount() {
         #expect(RowText.peekBand(question(), count: 1) == RowText.HeaderCount(text: "Question", phase: .attention))
         #expect(RowText.peekBand(question(), count: 2) == RowText.HeaderCount(text: "2 need you", phase: .attention))

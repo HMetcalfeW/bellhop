@@ -255,10 +255,11 @@ enum Snapshot {
                 let hist = Metrics.historyShown(shot.history, sessions)
                 let island = shot.island(ui: ui, external: external)
                 let externalSnapshot = external?.activeSnapshot()
-                let signals = PinnedSignals.make(ui, store: shot.store, snapshot: externalSnapshot)
+                let signals = PinnedSignals.make(ui, snapshot: externalSnapshot)
+                let brief = ReturnBriefPresentation.make(ui, store: shot.store, snapshot: externalSnapshot)
                 let mode = Metrics.mode(ui, sessions, externalNotices: externalSnapshot?.notices ?? [])
                 let frame = Metrics.frameSize(mode, ui, sessions, hist,
-                                              now: island.referenceDate ?? Date(), signals: signals)
+                                              now: island.referenceDate ?? Date(), signals: signals, brief: brief)
                 let w: CGFloat = 760
                 let h = max(90, frame.height + 60)
                 let view = ZStack(alignment: .top) {
@@ -615,9 +616,19 @@ enum Snapshot {
     enum SignalDemo: String, CaseIterable {
         case collapsed = "collapsed-real-notch", crowded = "crowded-real-notch"
         case pinned, disclosed, detailed = "detail-iris", returnBrief = "return-brief-dune"
+        case returnClassic = "return-brief-classic", returnFocus = "return-brief-focus"
+        case returnSessionDetails = "return-session-details-dune"
 
         var fileName: String { "19-signals-\(rawValue)" }
         var mode: IslandMode { self == .collapsed || self == .crowded ? .collapsed : .expanded }
+        private var returnPalette: AppearancePreferences.Palette? {
+            switch self {
+            case .returnBrief, .returnSessionDetails: .dune
+            case .returnClassic: .classic
+            case .returnFocus: .focus
+            default: nil
+            }
+        }
 
         private static let askingID = "AEA8E630-AB25-4557-B6B8-E7BF00D20420"
 
@@ -653,13 +664,24 @@ enum Snapshot {
                 clock.withLock { $0 = unix - minutesAgo * 60 }
                 _ = external.applySnapshot(source: source, notices: notices, generation: generation)
             }
-            if self == .returnBrief {
-                ui.appearance.preferences = AppearancePreferences(palette: .dune)
+            if let returnPalette {
+                ui.appearance.preferences = AppearancePreferences(palette: returnPalette)
+                ui.newTaskModel = NewTaskModel()
                 ui.taskUsage = Self.demoCost(now: now, support: support)
+                ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered)) }
+                if let notch = ApprovalDemo.realNotch.notch { ui.notch = notch }
                 receive(Array(notices.dropFirst()), minutesAgo: 53)
                 populateBrief(ui, sessions: sessions, external: external, now: now)
                 receive(notices, minutesAgo: 12)
                 ui.returnBrief.sample(isAway: false, store: sessions, external: external)
+                ui.returnBrief.presentOnOpen()
+                if self == .returnFocus { ui.availableSettingsHeight = 315 }
+                if self == .returnSessionDetails, let session = sessions.sessions["failed"],
+                   let context = sessions.sessionContext(for: session.id),
+                   let readout = SessionReadout.make([session], now: now, home: support.path).first {
+                    ui.returnBrief.inspection = ReturnBrief.Inspection(id: session.id, context: context, openedDetails: true)
+                    ui.sessionDetails[session.id] = SessionDetailLayout(readout)
+                }
             } else {
                 switch self {
                 case .collapsed:
@@ -673,6 +695,7 @@ enum Snapshot {
                     receive(Array(notices.prefix(1)), minutesAgo: 60)
                     receive(Array(notices.prefix(2)), minutesAgo: 53)
                     receive(notices, minutesAgo: 12)
+                    if ui.approval.open == nil { ui.navigation = IslandNavigation(destination: .signals) }
                     ui.signalsExpanded = self == .disclosed
                     if self == .detailed, let first = external.activeNoticesSnapshot().first {
                         ui.appearance.preferences = AppearancePreferences(palette: .iris)
@@ -710,26 +733,34 @@ enum Snapshot {
             }
             sessions.clock = { now.addingTimeInterval(-47 * 60) }
             for (id, title) in [(Self.askingID, Snapshot.longTitle),
-                                ("finished", "Refresh the onboarding copy"),
-                                ("failed", "Validate the fixture bundle")] {
+                                ("waiting", "Review new settings"),
+                                ("running", "Read the integration tests"),
+                                ("finished", "Refine the usage card"),
+                                ("failed", "Trace a slow build")] {
                 send(id, "SessionStart", ago: 52 * 60, fields: ["source": "startup", "session_title": title])
             }
+            send("waiting", "PreToolUse", ago: 50 * 60, fields: [
+                "tool_name": "AskUserQuestion", "tool_use_id": "old-question",
+                "tool_input": ["questions": [["question": "Should the menu keep its current shortcut?"]]]
+            ])
             ui.returnBrief.sample(isAway: true, store: sessions, external: external)
             sessions.clock = { now }
 
-            send(Self.askingID, "PreToolUse", ago: 110, fields: [
-                "tool_name": "AskUserQuestion", "tool_input": ["questions": [
-                    ["question": "Install the hooks globally or only for this project?",
-                     "options": [["label": "Global"], ["label": "This project"]]]
+            send(Self.askingID, "PreToolUse", ago: 8 * 60, fields: [
+                "tool_name": "AskUserQuestion", "tool_use_id": "new-questions", "tool_input": ["questions": [
+                    ["question": "When a task finishes while you’re working in another app, should Bellhop play a sound or only show the alert?"],
+                    ["question": "Which agents should use that setting?"]
                 ]]
             ])
-            send("finished", "Stop", ago: 90, fields: ["last_assistant_message": "The copy is ready to review."])
-            send("failed", "StopFailure", ago: 60, fields: ["error": "The fixture bundle could not be loaded."])
+            send("finished", "Stop", ago: 19 * 60, fields: ["last_assistant_message": "Added reset times for all three agents."])
+            send("failed", "StopFailure", ago: 27 * 60, fields: ["error": "The build timed out while compiling the CLI."])
+            send("running", "UserPromptSubmit", ago: 2 * 60, fields: ["prompt": "Read the integration tests"])
         }
 
         private static func demoCost(now: Date, support: URL) -> TaskUsage {
             let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
-                                  claudeStatus: .installed, showCodex: false, clock: { now })
+                                  claudeStatus: .installed, agyStatus: .installed, clock: { now })
+            for (source, reading) in Snapshot.demoUsage(.threeLines, now: now).readings { usage.record(reading, for: source) }
             usage.setShowClaudeCost(true)
             usage.receive(["kind": "usage", "agent": "claude", "session_id": askingID,
                            "total_cost_usd": 0.84, "ts": now.timeIntervalSince1970])

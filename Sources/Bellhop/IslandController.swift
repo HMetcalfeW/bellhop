@@ -588,8 +588,12 @@ final class IslandController: NSObject {
         ui.onTargetsChanged = { [weak self] in
             DispatchQueue.main.async {
                 self?.refreshPointer()
+                self?.syncJumpHints()
                 self?.syncArming()
             }
+        }
+        ui.onInvalidBriefInspection = { [weak self] in
+            DispatchQueue.main.async { self?.reconcileBriefInspection() }
         }
         ui.onOcclusionChanged = { [weak self] in
             guard let self, self.protectedApproval != nil else { return }
@@ -801,7 +805,11 @@ final class IslandController: NSObject {
         }) {
             ui.unavailableSignalDestination = nil
         }
-        if let hovered = ui.hovered, hovered.isSignalTarget, !isVisibleSignalTarget(hovered) {
+        if let hovered = ui.hovered, (hovered.isSignalTarget || hovered.isReturnBriefTarget),
+           !isVisibleSignalTarget(hovered), !isVisibleBriefTarget(hovered) {
+            if ui.navigationFocus?.focus == .target(hovered) {
+                ui.navigationFocus = IslandFocusRequest(focus: .heading)
+            }
             ui.keyHighlighted = false
             ui.hovered = nil
             ui.scrollRequest = nil
@@ -967,7 +975,8 @@ final class IslandController: NSObject {
         let signalSnapshot = externalStore.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         let effective = Metrics.effectiveMode(mode, peekSubject: ui.peekSubject, sessions, externalNotices: signalSnapshot.notices)
-        frameSize = Metrics.frameSize(effective, ui, sessions, hist, now: wallClock(), signals: pinnedSignals(from: signalSnapshot))
+        frameSize = Metrics.frameSize(effective, ui, sessions, hist, now: wallClock(),
+                                      signals: pinnedSignals(from: signalSnapshot), brief: returnBrief(from: signalSnapshot))
         shown = effective
     }
 
@@ -1013,6 +1022,7 @@ final class IslandController: NSObject {
         for t in ui.targets where t.rect.contains(p) {
             if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t.target, request: review) { continue }
             if t.target.isSignalTarget, externalActionsBlocked() { continue }
+            if t.target.isReturnBriefTarget, !isVisibleBriefTarget(t.target) { continue }
             if t.target.isQuestionReaderTarget, ui.destination != .questions || externalActionsBlocked() { continue }
             if shown == .expanded,
                let sr = t.scrollRegion,
@@ -1111,6 +1121,8 @@ final class IslandController: NSObject {
     func perform(_ t: IslandTarget) {
         if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t, request: review) { return }
         if t.isSignalTarget, externalActionsBlocked() { return }
+        if t.isReturnBriefTarget, !isVisibleBriefTarget(t) { return }
+        if t.inList, ui.destination == .signals || listViewShowing && !returnBriefPresentation.isEmpty { return }
         if ui.destination == .questions, !t.isQuestionReaderTarget, t != .navigationBack(.questions) { return }
         if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
         if t.isJumpRecoveryAction, ui.mode != .expanded || !recoveryKeys.contains(t) { return }
@@ -1217,10 +1229,23 @@ final class IslandController: NSObject {
             performNotice(action)
         case .externalNotice(let action, let receivedOrder):
             performExternalNotice(action, receivedOrder: receivedOrder)
+        case .openSignals:
+            guard isVisibleSignalTarget(t) else { return }
+            openPinnedSignals(from: t)
         case .signalsDisclosure:
             toggleSignalsDisclosure()
-        case .returnBriefSession(let id, _):
-            startBriefSessionJump(id, target: t)
+        case .returnBriefSession(let id, let context):
+            showBriefSessionDetails(id, context: context)
+        case .returnBriefSignal(let receipt):
+            openPinnedSignals(from: t, details: receipt)
+        case .returnBriefQuestion(let id):
+            openQuestions(from: t, selecting: id)
+        case .returnBriefAllQuestions:
+            openQuestions(from: t, selecting: questionQueue.ids.first)
+        case .returnBriefCost:
+            openUsage(from: t)
+        case .backToReturnBrief:
+            returnToBriefing()
         case .dismissReturnBrief:
             dismissReturnBrief()
         case .approval(let action):
@@ -1440,6 +1465,14 @@ final class IslandController: NSObject {
         }
         if mode == .expanded && previous != .expanded {
             if presenceTimer != nil { sampleReturnPresence() }
+            if (opener == .click || opener == .hotKey), !openingReview, !externalActionsBlocked() {
+                ui.returnBrief.presentOnOpen()
+                if returnBriefPresentation.isEmpty {
+                    ui.returnBrief.endPresentation()
+                } else {
+                    ui.navigationFocus = IslandFocusRequest(focus: .heading)
+                }
+            }
             history.refresh()
             checkForUpdate(announce: false)  // before the frame is measured: a notice adds a row
             // The launch open follows `show()`'s own status reads; any other open asks again.
@@ -1490,7 +1523,9 @@ final class IslandController: NSObject {
         if mode == .expanded, previous != .expanded, opener == .click || opener == .hotKey,
            let generation = questionReturnGeneration {
             questionReturnGeneration = nil
-            if generation == ui.returnBrief.absenceGeneration { openQuestions(restoring: true) }
+            if generation == ui.returnBrief.absenceGeneration, returnBriefPresentation.isEmpty {
+                openQuestions(restoring: true)
+            }
         }
         if mode != .collapsed, mode != previous || opener == .peek { logOpen(opener) }
     }
@@ -1523,6 +1558,7 @@ final class IslandController: NSObject {
     }
 
     private func clearInteractionState() {
+        ui.returnBrief.endPresentation()
         cancelQuestionJump()
         ui.questionRecovery = nil
         ui.questionPageScroll = nil
@@ -1847,6 +1883,7 @@ final class IslandController: NSObject {
         if ui.permissionReview?.sessionID == id { set(.collapsed) }
         holdFilteredSelection(of: id)
         ui.sessionDetails.removeValue(forKey: id)
+        if ui.returnBrief.inspection?.id == id { returnToBriefing() }
         if ui.hovered?.sessionDetailsID == id {
             ui.hovered = nil
             ui.keyHighlighted = false
@@ -2126,16 +2163,60 @@ final class IslandController: NSObject {
 
     private func pinnedSignals(from snapshot: ExternalNoticeStore.ActiveSnapshot) -> PinnedSignals {
         guard !externalActionsBlocked() else { return .empty }
-        return PinnedSignals.make(ui, store: store, snapshot: snapshot)
+        return PinnedSignals.make(ui, snapshot: snapshot)
+    }
+
+    private var returnBriefPresentation: ReturnBriefPresentation {
+        returnBrief(from: externalStore.activeSnapshot())
+    }
+
+    private func returnBrief(from snapshot: ExternalNoticeStore.ActiveSnapshot) -> ReturnBriefPresentation {
+        guard !externalActionsBlocked() else { return .empty }
+        return ReturnBriefPresentation.make(ui, store: store, snapshot: snapshot)
+    }
+
+    private func isVisibleBriefTarget(_ target: IslandTarget) -> Bool {
+        guard listViewShowing, target.isReturnBriefTarget else { return false }
+        if target == .backToReturnBrief { return ui.briefInspectionShowing && !externalActionsBlocked() }
+        let brief = returnBriefPresentation
+        if target == .returnBriefCost { return briefCostAvailable(brief) }
+        return brief.targets.contains(target)
+    }
+
+    private func briefCostAvailable(_ brief: ReturnBriefPresentation) -> Bool {
+        guard brief.costSummary(ui, sessions: store.ordered) != nil else { return false }
+        return Metrics.glanceLayout(ui, now: wallClock(), minimumBriefHeightForCost: brief.minimumHeight).briefCostHeight > 0
     }
 
     private func isVisibleSignalTarget(_ target: IslandTarget) -> Bool {
-        guard listViewShowing else { return false }
+        if target == .openSignals { return listViewShowing && !ui.briefInspectionShowing && pinnedSignals.count > 0 }
+        guard ui.mode == .expanded, ui.destination == .signals, ui.permissionReview == nil else { return false }
         return pinnedSignals.targets.contains(target)
     }
 
+    private func openPinnedSignals(from opener: IslandTarget, details receipt: SignalReceipt? = nil) {
+        guard listViewShowing, !externalActionsBlocked() else { return }
+        let pins = pinnedSignals
+        guard pins.count > 0, receipt.map({ receipt in pins.pinned.contains { $0.signal.receipt == receipt } }) ?? true else { return }
+        let height = frameSize.height
+        ensureKeyForTyping()
+        cancelCollapse()
+        guard beginDestination(.signals, opener: opener) else { return }
+        if let receipt {
+            if !pins.shownPinned.contains(where: { $0.signal.receipt == receipt }) { ui.signalsExpanded = true }
+            ui.expandedExternalDetails.insert(receipt)
+            selectWithKeyboard(receipt.toggle)
+            ui.navigationFocus = IslandFocusRequest(focus: .target(receipt.toggle))
+        } else {
+            ui.navigationFocus = IslandFocusRequest(focus: .heading)
+        }
+        syncJumpHints()
+        syncArming()
+        frameChanged(from: height)
+    }
+
     private func toggleSignalsDisclosure() {
-        guard listViewShowing, pinnedSignals.hasDisclosure else { return }
+        guard ui.mode == .expanded, ui.destination == .signals, pinnedSignals.hasDisclosure else { return }
         let height = frameSize.height
         ui.signalsExpanded.toggle()
         if let hovered = ui.hovered, hovered.isSignalTarget, !pinnedSignals.targets.contains(hovered) {
@@ -2145,23 +2226,61 @@ final class IslandController: NSObject {
     }
 
     private func dismissReturnBrief() {
-        guard listViewShowing, !pinnedSignals.brief.isEmpty else { return }
+        guard listViewShowing, !returnBriefPresentation.isEmpty else { return }
         let height = frameSize.height
-        ui.returnBrief.dismiss()
-        if ui.hovered?.isSignalTarget == true {
-            ui.hovered = nil
-            ui.keyHighlighted = false
-            ui.scrollRequest = nil
-        }
+        ui.returnBrief.endPresentation()
+        clearDestinationFocus()
+        ui.navigationFocus = IslandFocusRequest(focus: .heading)
+        syncJumpHints()
         frameChanged(from: height)
-        refreshStatusItem()
     }
 
-    private func startBriefSessionJump(_ id: String, target: IslandTarget) {
-        guard isVisibleSignalTarget(target) else { return }
-        startStrictSignalJump(id, isCurrent: { $0.pinnedSignals.targets.contains(target) }) { controller, issue in
-            controller.presentJumpIssue(issue, sessionID: id, isRecent: false)
+    private func showBriefSessionDetails(_ id: String, context: UUID) {
+        guard !externalActionsBlocked(), store.sessionContext(for: id) == context else { return }
+        let height = frameSize.height
+        let opensDetails = ui.sessionDetails[id] == nil
+        if opensDetails { toggleSessionDetails(id) }
+        guard let details = ui.sessionDetails[id] else { return }
+        ui.returnBrief.inspection = ReturnBrief.Inspection(id: id, context: context, openedDetails: opensDetails)
+        clearDestinationFocus()
+        let target = IslandTarget.sessionDetails(id)
+        selectWithKeyboard(target)
+        ui.scrollRequest = IslandScrollRequest(target: target, detailsHeight: details.height)
+        ui.navigationFocus = IslandFocusRequest(focus: .target(.jump(id)), sessionContext: context) { [weak store] in
+            store?.sessionContext(for: $0)
         }
+        syncJumpHints()
+        frameChanged(from: height)
+    }
+
+    @discardableResult
+    private func endBriefInspection() -> ReturnBrief.Inspection? {
+        guard let inspection = ui.returnBrief.inspection else { return nil }
+        ui.returnBrief.inspection = nil
+        if inspection.openedDetails || store.sessionContext(for: inspection.id) != inspection.context {
+            ui.sessionDetails.removeValue(forKey: inspection.id)
+        }
+        return inspection
+    }
+
+    func reconcileBriefInspection() {
+        guard let inspection = ui.returnBrief.inspection, store.sessionContext(for: inspection.id) != inspection.context else { return }
+        returnToBriefing()
+    }
+
+    private func returnToBriefing() {
+        guard let inspection = endBriefInspection(), listViewShowing else { return }
+        let height = frameSize.height
+        clearDestinationFocus()
+        let opener = inspection.opener
+        if isVisibleBriefTarget(opener) {
+            selectWithKeyboard(opener)
+            ui.navigationFocus = IslandFocusRequest(focus: .target(opener))
+        } else if !externalActionsBlocked() {
+            ui.navigationFocus = IslandFocusRequest(focus: .heading)
+        }
+        syncJumpHints()
+        frameChanged(from: height)
     }
 
     private func performExternalNotice(_ action: ExternalNoticeAction, receivedOrder: UInt64?) {
@@ -2351,6 +2470,8 @@ final class IslandController: NSObject {
             if ui.mode == .peek {
                 set(.expanded, opener: .click)
             }
+            if ui.destination == .signals { navigateBack(from: .signals) }
+            dismissReturnBrief()
             selectWithKeyboard(.jump(first.id))
             return
         }
@@ -3273,16 +3394,18 @@ final class IslandController: NSObject {
         return QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
     }
 
-    private func openQuestions(restoring: Bool = false) {
+    private func openQuestions(restoring: Bool = false, from opener: IslandTarget = .findQuestions,
+                               selecting selection: QuestionIndex.Entry.ID? = nil) {
         guard listViewShowing, !externalActionsBlocked() else { return }
         let queue = questionQueue
         guard restoring || queue.count > 0 else { return }
         let height = frameSize.height
         ensureKeyForTyping()
         cancelCollapse()
-        guard beginDestination(.questions, opener: .findQuestions) else { return }
+        guard beginDestination(.questions, opener: opener) else { return }
         questionReturnGeneration = nil
         ui.questionSelection.reconcile(queue.ids)
+        if let selection { ui.questionSelection.select(selection, in: queue.ids) }
         ui.navigationFocus = IslandFocusRequest(focus: .heading)
         if let selected = ui.questionSelection.selected {
             ui.scrollRequest = IslandScrollRequest(target: .question(.select(selected)))
@@ -3531,9 +3654,12 @@ final class IslandController: NSObject {
 
     func endDestination(_ destination: IslandDestination, restoreFocus: Bool = true) {
         guard ui.mode == .expanded, let back = ui.navigation.back(from: destination) else { return }
+        let skippedSignals = ui.destination == .signals && externalActionsBlocked()
+        if skippedSignals { ui.navigation.back(from: .signals) }
         clearDestinationFocus()
         guard restoreFocus else { return }
-        let focus = back.focus(available: keyRows() + navigationHeaderTargets, currentSessionContext: store.sessionContext(for:))
+        let focus: IslandFocus = skippedSignals ? .heading :
+            back.focus(available: keyRows() + navigationHeaderTargets, currentSessionContext: store.sessionContext(for:))
         if ui.finderOpen {
             restoreFinderSelection(opener: focus, back: back)
         } else if case .target(let target) = focus {
@@ -3593,15 +3719,16 @@ final class IslandController: NSObject {
     }
 
     private var navigationHeaderTargets: [IslandTarget] {
-        guard listViewShowing || ui.finderOpen else { return [] }
+        guard !ui.briefInspectionShowing, listViewShowing || ui.finderOpen else { return [] }
         var targets: [IslandTarget] = [.find, .settings(.open)]
         if ui.newTaskModel != nil { targets.append(.newTask(.open)) }
+        if listViewShowing, pinnedSignals.count > 0 { targets.insert(.openSignals, at: 0) }
         return targets
     }
 
     private var usageDestinationAvailable: Bool {
-        listViewShowing && ui.usagePage != nil
-            && Metrics.glanceLayout(ui, now: wallClock(), signals: pinnedSignals).usageHeight > 0
+        (listViewShowing || ui.destination == .signals) && ui.usagePage != nil
+            && Metrics.glanceLayout(ui, now: wallClock()).usageHeight > 0
     }
 
     private var usageCostDetailsAvailable: Bool {
@@ -3610,14 +3737,14 @@ final class IslandController: NSObject {
             && taskUsage.sessionCostSummary(for: store.ordered)?.contributions.isEmpty == false
     }
 
-    private func openUsage() {
-        guard usageDestinationAvailable, ui.targets.contains(where: { $0.target == .openUsage }) else { return }
+    private func openUsage(from target: IslandTarget = .openUsage) {
+        guard usageDestinationAvailable, ui.targets.contains(where: { $0.target == target }) else { return }
         let height = frameSize.height
         promoteToClickOpened()
         withAnimation(Motion.open) {
             ui.usageCostDetailsExpanded = false
             ui.usagePageScroll = nil
-            beginDestination(.usage, opener: .openUsage)
+            beginDestination(.usage, opener: target)
             syncJumpHints()
         }
         syncArming()
@@ -3634,6 +3761,12 @@ final class IslandController: NSObject {
             cancelQuestionJump()
             ui.questionRecovery = nil
             endDestination(.questions)
+            syncJumpHints()
+            syncArming()
+            frameChanged(from: height)
+        case .signals:
+            let height = frameSize.height
+            endDestination(.signals)
             syncJumpHints()
             syncArming()
             frameChanged(from: height)
@@ -3663,14 +3796,24 @@ final class IslandController: NSObject {
             return [.navigationBack(.usage)] + (usageCostDetailsAvailable ? [.usageCostDetails] : []) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        var rows = ui.notices.targets  // above the list, so first
+        var rows = ui.visibleNotices.targets  // above the list, so first
         let approval = ApprovalListPresentation(ui, sessions: sessions)
         // Return can navigate between requests or jump to a session. Allow and Deny are
         // deliberately absent from this order.
         if cardShowsButtons, let open = ui.approval.open {
             rows += approval.keyRows(open: open, includeSessionDetails: includeSessionDetails)
         }
-        rows += pinnedSignals.targets
+        let pins = pinnedSignals
+        if ui.destination == .signals {
+            return [.navigationBack(.signals)] + rows + pins.targets + recoveryKeys + (usageDestinationAvailable ? [.openUsage] : [])
+        }
+        if listViewShowing, !ui.briefInspectionShowing, pins.count > 0 { rows.insert(.openSignals, at: 0) }
+        if isVisibleBriefTarget(.backToReturnBrief) { rows.insert(.backToReturnBrief, at: 0) }
+        let brief = returnBriefPresentation
+        if listViewShowing, !brief.isEmpty {
+            return rows + brief.targets + recoveryKeys + (briefCostAvailable(brief) ? [.returnBriefCost] : [])
+                + (usageDestinationAvailable ? [.openUsage] : [])
+        }
         let groups = Metrics.listGroups(Metrics.groups(sessions, frozen: ui.frozen), represented: approval.represented,
                                         frozen: ui.frozen, agentTree: ui.agentTree, sessionDetails: ui.sessionDetails)
         let questionControl = Metrics.questionControl(in: groups, live: sessions)
@@ -3762,7 +3905,8 @@ final class IslandController: NSObject {
             break
         case .left, .right, .space:
             if !ui.finderOpen {
-                if action == .space, let current, current.isSignalTarget {
+                if action == .space, let current,
+                   current.isSignalTarget || current.isReturnBriefTarget && ui.keyHighlighted {
                     perform(current)
                 } else if let id = current?.sessionDetailsID {
                     handleSessionDetailsKey(action, id: id)
@@ -3773,12 +3917,18 @@ final class IslandController: NSObject {
         case .close:
             if ui.finderOpen {
                 navigateBack(from: .finder)
+            } else if isVisibleBriefTarget(.backToReturnBrief) {
+                returnToBriefing()
             } else if let id = current?.sessionDetailsID, ui.sessionDetails[id] != nil {
                 toggleSessionDetails(id)
             } else if let id = current?.agentTreeSessionID, ui.agentTree.openSessions[id] != nil {
                 handleAgentTreeKey(.left, current: current)
-            } else if ui.signalsExpanded, pinnedSignals.hasDisclosure {
+            } else if ui.destination == .signals, ui.signalsExpanded, pinnedSignals.hasDisclosure {
                 toggleSignalsDisclosure()
+            } else if ui.destination == .signals {
+                navigateBack(from: .signals)
+            } else if !returnBriefPresentation.isEmpty {
+                dismissReturnBrief()
             } else {
                 set(.collapsed)
             }
@@ -3804,9 +3954,11 @@ final class IslandController: NSObject {
         case .deny:
             if !ui.finderOpen { decideOpenCard(.deny) }
         case .activate:
-            if let current, !current.isUpdateNoticeInstall || ui.keyHighlighted { perform(current) }
+            if let current, !(current.isUpdateNoticeInstall || current.isReturnBriefTarget) || ui.keyHighlighted {
+                perform(current)
+            }
         case .jumpIndex(let i):
-            if listViewShowing {
+            if listViewShowing, returnBriefPresentation.isEmpty {
                 let sessions = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
                 if sessions.indices.contains(i) { perform(.jump(sessions[i].id)) }
             }
@@ -3834,6 +3986,10 @@ final class IslandController: NSObject {
 
     private func toggleSessionDetails(_ id: String) {
         guard let session = displayedAgentSession(id) else { return }
+        if ui.returnBrief.inspection?.id == id {
+            returnToBriefing()
+            return
+        }
         if ui.sessionDetails.removeValue(forKey: id) != nil {
             if ui.scrollRequest?.target == .sessionDetails(id) { ui.scrollRequest = nil }
             if ui.keyHighlighted, ui.hovered == .sessionDetails(id) { selectWithKeyboard(.jump(id)) }
@@ -4177,7 +4333,7 @@ final class IslandController: NSObject {
     }
 
     private func syncJumpHints() {
-        let show = panelHasKey && (userOpened || panel?.keyAllowed == true) && listViewShowing
+        let show = panelHasKey && (userOpened || panel?.keyAllowed == true) && listViewShowing && returnBriefPresentation.isEmpty
         if ui.showsJumpHints != show { ui.showsJumpHints = show }
     }
 
@@ -4247,12 +4403,18 @@ final class IslandController: NSObject {
         ui.approval = display
         if display.open != nil {
             interruptQuestionsForApproval()
+            if ui.destination == .signals { endDestination(.signals) }
+            if endBriefInspection() != nil { clearDestinationFocus() }
             if signalJumpAttempt != nil, signalJumpAttempt == jumpAttempt { cancelInFlightJump() }
             ui.signalsExpanded = false
-            if ui.hovered?.isSignalTarget == true {
+            if ui.hovered?.isSignalTarget == true || ui.hovered?.isReturnBriefTarget == true {
                 ui.hovered = nil
                 ui.keyHighlighted = false
                 ui.scrollRequest = nil
+            }
+            if case .target(let target) = ui.navigationFocus?.focus, target.isReturnBriefTarget {
+                ui.navigationFocus?.cancel()
+                ui.navigationFocus = nil
             }
         }
         refreshStatusItem()
@@ -4262,6 +4424,7 @@ final class IslandController: NSObject {
             if ui.mode == .expanded { frameChanged(from: height) }
         }
         syncArming()
+        syncJumpHints()
         if review == nil { reconcileApprovalPeekSuppression() }
     }
 

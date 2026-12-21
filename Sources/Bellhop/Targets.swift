@@ -32,8 +32,14 @@ enum IslandTarget: Hashable {
     case dismissJumpRecovery
     case notice(NoticeAction)  // the button on a status notice
     case externalNotice(ExternalNoticeAction, receivedOrder: UInt64? = nil)
+    case openSignals
     case signalsDisclosure
     case returnBriefSession(id: String, context: UUID)
+    case returnBriefSignal(SignalReceipt)
+    case returnBriefQuestion(QuestionIndex.Entry.ID)
+    case returnBriefAllQuestions
+    case returnBriefCost
+    case backToReturnBrief
     case dismissReturnBrief
     case approval(ApprovalAction)  // a control of the approval card or of a stub under it
     case approvalSessionDetails(String)
@@ -88,7 +94,15 @@ enum IslandTarget: Hashable {
 
     var isSignalTarget: Bool {
         switch self {
-        case .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief: true
+        case .externalNotice, .openSignals, .signalsDisclosure: true
+        default: false
+        }
+    }
+
+    var isReturnBriefTarget: Bool {
+        switch self {
+        case .returnBriefSession, .returnBriefSignal, .returnBriefQuestion, .returnBriefAllQuestions,
+             .returnBriefCost, .backToReturnBrief, .dismissReturnBrief: true
         default: false
         }
     }
@@ -123,7 +137,7 @@ enum IslandTarget: Hashable {
 
     /// A click aimed at the previous row must never act on one that shifted under the pointer.
     var requiresRowAim: Bool {
-        namesSession || isSignalTarget || isUpdateNoticeInstall || isQuestionReaderTarget
+        namesSession || isSignalTarget || isReturnBriefTarget || isUpdateNoticeInstall || isQuestionReaderTarget
     }
 
     var isQuestionReaderTarget: Bool {
@@ -156,7 +170,8 @@ enum IslandTarget: Hashable {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode,
              .usageCostDetails: true
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
-             .externalNotice, .signalsDisclosure, .returnBriefSession, .dismissReturnBrief,
+             .externalNotice, .openSignals, .signalsDisclosure, .returnBriefSession, .returnBriefSignal,
+             .returnBriefQuestion, .returnBriefAllQuestions, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
         case .question: true
         case .settings(let action): action.inList
@@ -170,14 +185,15 @@ enum IslandTarget: Hashable {
             .sessions
         case .question:
             .questions
-        case .externalNotice, .returnBriefSession, .dismissReturnBrief:
+        case .externalNotice, .returnBriefSession, .returnBriefSignal, .returnBriefQuestion, .returnBriefAllQuestions:
             .externalSignals
         case .usageCostDetails:
             .subMode
         case .settings(let action):
             action.inList ? .subMode : nil
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
-             .newTask, .notice, .signalsDisclosure, .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
+             .newTask, .notice, .openSignals, .signalsDisclosure, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
+             .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil
         }
     }

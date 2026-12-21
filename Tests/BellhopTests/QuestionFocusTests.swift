@@ -28,7 +28,6 @@ import Testing
         #expect(newIDs == Set(queue.ids.prefix(2)))
         #expect(SessionMatch.find("is:question", live: store.ordered, history: []).count == 2)
 
-        controller.ui.returnBrief.dismiss()
         controller.perform(.findQuestions)
         #expect(controller.ui.questionSelection.selected == queue.ids.first)
         controller.handle(.right)
@@ -68,7 +67,10 @@ import Testing
         let queue = QuestionFocusQueue(index: index, newIDs: brief.newQuestionIDs(in: index))
         #expect(queue.entries.map(\.text) == ["While away?", "After return?", "Before sleep?", "Delayed delivery?"])
         #expect(queue.ids.map { queue.label(for: $0) } == ["New", "New", "Waiting", "Waiting"])
-        #expect(brief.rows(store: store, external: external) == [.ask("away")])
+        brief.presentOnOpen()
+        let projection = ReturnBriefPresentation.make(controller.ui, store: store, snapshot: nil)
+        #expect(projection.question?.entry.sessionID == "away")
+        #expect(projection.question?.newCount == 1)
     }
 
     @Test func exactJumpByKeyboardRetainsSelectionOnTheNextIntentionalOpen() throws {
@@ -137,7 +139,8 @@ import Testing
 
         controller.set(.expanded, opener: .click)
         #expect(controller.ui.destination == .glance)
-        #expect(brief.rows(store: store, external: external) == (withActivity ? [.completed("finished"), .failed("failed")] : []))
+        let projection = ReturnBriefPresentation.make(controller.ui, store: store, snapshot: nil)
+        #expect(projection.rows.map(\.kind) == (withActivity ? [.failed, .completed] : []))
         controller.set(.collapsed)
         controller.set(.expanded, opener: .hotKey)
         #expect(controller.ui.destination == .glance)

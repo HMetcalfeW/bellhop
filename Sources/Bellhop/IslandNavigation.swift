@@ -4,6 +4,7 @@ enum IslandDestination: Hashable {
     case glance
     case finder
     case questions
+    case signals
     case settings
     case newTask
     case usage
@@ -99,13 +100,14 @@ extension EnvironmentValues {
 
 struct IslandAccessibilityFocus: ViewModifier {
     let destination: IslandFocus
+    var enabled = true
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.islandFocusRequest) private var request
     @AccessibilityFocusState(for: .voiceOver) private var focused: Bool
 
     func body(content: Content) -> some View {
         // ImageRenderer omits a view with an accessibility focus binding.
-        if !snapshot, let request, request.focus == destination {
+        if enabled, !snapshot, let request, request.focus == destination {
             content
                 .accessibilityFocused($focused)
                 .onChange(of: request.id, initial: true) { _, _ in
