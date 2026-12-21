@@ -20,8 +20,9 @@ import Testing
         return s
     }
 
-    private func question(options: [String] = ["Global", "This project", "Ask each time"]) -> AgentSession {
-        var s = session()
+    private func question(options: [String] = ["Global", "This project", "Ask each time"],
+                          id: String = "s1") -> AgentSession {
+        var s = session(id)
         let opts = options.map { ["label": $0] }
         run(&s, [("PreToolUse", ["tool_name": "AskUserQuestion", "tool_input": [
             "questions": [["question": "Install the hooks?", "options": opts]],
@@ -282,11 +283,12 @@ import Testing
     }
 
     @Test func headerRightForNeedsYouWorkingAndNeither() {
-        #expect(RowText.headerRight([question(), question()]) == RowText.HeaderCount(text: "2 need you", phase: .attention))
+        let waiting = [question(id: "first"), question(id: "second")]
+        #expect(RowText.headerRight(waiting) == RowText.HeaderCount(text: "2 need you", phase: .attention))
         #expect(RowText.headerRight([question()]) == RowText.HeaderCount(text: "1 needs you", phase: .attention))
-        #expect(RowText.headerRight([question(), working(tool: "Edit")])?.text == "1 needs you")  // needs-you outranks working
+        #expect(RowText.headerRight([question(), working(tool: "Edit", id: "editing")])?.text == "1 needs you")
         #expect(RowText.headerRight([working(tool: "Edit")]) == RowText.HeaderCount(text: "1 working", phase: .working))
-        #expect(RowText.headerRight([yourTurn("Done."), session()]) == nil)
+        #expect(RowText.headerRight([yourTurn("Done.", id: "done"), session("ready")]) == nil)
         #expect(RowText.headerRight([]) == nil)
         var failed = session()
         run(&failed, [("StopFailure", ["error": "x"])])
@@ -313,11 +315,12 @@ import Testing
     }
 
     @Test func sectionNamesAndCountsDistinguishReadyAndFinishedRows() {
-        let sessions = [question(), yourTurn("Done.", id: "done"), yourTurn("Fixed.", id: "fixed"),
-                        working(tool: "Edit"), session("ready")]
+        let sessions = [question(id: "question"), yourTurn("Done.", id: "done"), yourTurn("Fixed.", id: "fixed"),
+                        working(tool: "Edit", id: "editing"), session("ready")]
         let groups = Metrics.groups(sessions)
         #expect(groups.map(\.title) == ["Needs you", "Your turn", "Working"])
         #expect(groups.map(\.sessions.count) == [1, 3, 1])
+        #expect(groups.map { $0.sessions.map(\.id) } == [["question"], ["done", "fixed", "ready"], ["editing"]])
         #expect(RowText.sectionTitle(.error) == "Needs you")
         #expect(RowText.sectionTitle(.idle) == "Your turn")
         #expect(groups.map { RowText.sectionCounts($0) } == [

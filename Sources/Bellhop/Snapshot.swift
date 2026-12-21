@@ -683,10 +683,9 @@ enum Snapshot {
                 ui.returnBrief.presentOnOpen()
                 if self == .returnFocus { ui.availableSettingsHeight = 315 }
                 if self == .returnSessionDetails, let session = sessions.sessions["failed"],
-                   let context = sessions.sessionContext(for: session.id),
-                   let readout = SessionReadout.make([session], now: now, home: support.path).first {
+                   let context = sessions.sessionContext(for: session.id) {
                     ui.returnBrief.inspection = ReturnBrief.Inspection(id: session.id, context: context, openedDetails: true)
-                    ui.sessionDetails[session.id] = SessionDetailLayout(readout)
+                    ui.sessionDetails[session.id] = SessionDetailLayout(session: session, now: now)
                 }
             } else {
                 switch self {
@@ -759,7 +758,10 @@ enum Snapshot {
                 ]]
             ])
             send("finished", "Stop", ago: 19 * 60, fields: ["last_assistant_message": "Added reset times for all three agents."])
-            send("failed", "StopFailure", ago: 27 * 60, fields: ["error": "The build timed out while compiling the CLI."])
+            let failure = "The build timed out while compiling the CLI."
+            send("failed", "StopFailure", ago: 27 * 60, fields: [
+                "error": self == .returnSessionDetails ? failure + " The test suite never started." : failure,
+            ])
             send("running", "UserPromptSubmit", ago: 2 * 60, fields: ["prompt": "Read the integration tests"])
         }
 

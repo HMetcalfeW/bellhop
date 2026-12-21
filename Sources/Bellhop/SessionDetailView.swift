@@ -36,18 +36,22 @@ struct SessionRowLayout {
     }
 }
 
-struct SessionDetailLayout {
+struct SessionDetailLayout: Equatable {
     static let rowHeight: CGFloat = 17
     static let padding: CGFloat = 12
 
-    let height: CGFloat
     let detailCapacity: Int
     let eventCapacity: Int
+    var height: CGFloat { Self.padding + Self.rowHeight * CGFloat(1 + eventCapacity + detailCapacity) }
 
     init(_ readout: SessionReadout, session: AgentSession? = nil) {
         detailCapacity = session.map { SessionReadout.detailLines(for: $0).count } ?? 0
         eventCapacity = readout.recentEvents.count
-        height = Self.padding + Self.rowHeight * CGFloat(1 + eventCapacity + detailCapacity)
+    }
+
+    init(session: AgentSession, now: Date) {
+        detailCapacity = SessionReadout.detailLines(for: session).count
+        eventCapacity = SessionReadout.recentEvents(for: session, now: now).count
     }
 }
 

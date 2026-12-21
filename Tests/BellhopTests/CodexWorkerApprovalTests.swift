@@ -235,6 +235,8 @@ import Testing
         #expect(attention.detail == nil)
         #expect(attention.options.isEmpty)
         #expect(attention.restartDetailsNotice == "Details unavailable after restart. Jump to Codex.")
+        #expect(SessionReadout.detailLines(for: session).contains(
+            .init(label: "Request", text: "Details unavailable after restart. Jump to Codex.")))
         #expect(attention.hasAction)
         #expect(Metrics.rowHeight(session) == Metrics.rowAttention)
         #expect(Metrics.rowHeight(session, peek: true) == Metrics.rowAttention)

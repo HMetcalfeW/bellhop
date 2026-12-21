@@ -135,6 +135,25 @@ final class IslandUI {
     }
     var scrollRequest: IslandScrollRequest?
     var sessionDetails: [String: SessionDetailLayout] = [:]
+
+    func measuredSessionDetails(in sessions: [AgentSession], now: Date) -> [String: SessionDetailLayout] {
+        // The current disclosure heights are part of the row geometry held under the pointer.
+        guard frozen == nil, !sessionDetails.isEmpty else { return sessionDetails }
+        var measured = sessionDetails
+        for session in sessions where measured[session.id] != nil {
+            measured[session.id] = SessionDetailLayout(session: session, now: now)
+        }
+        return measured
+    }
+
+    func applySessionDetails(_ measured: [String: SessionDetailLayout]) {
+        guard frozen == nil, sessionDetails.keys == measured.keys, sessionDetails != measured else { return }
+        sessionDetails = measured
+        if case .sessionDetails(let id) = scrollRequest?.target, let layout = measured[id] {
+            scrollRequest?.detailsHeight = layout.height
+        }
+    }
+
     var agentTree = AgentTreeDisclosure()
     @ObservationIgnored var agentTreeParents: [String: [String: String]] = [:]
     /// The settings view replaces the session list. The mode stays `.expanded`.
@@ -442,7 +461,7 @@ enum Metrics {
     static let sectionOrder = ["Needs you", "Your turn", "Working"]
 
     static func leadingQuestion(_ sessions: [AgentSession], frozen: FrozenOrder? = nil) -> QuestionIndex.Entry? {
-        let questions = QuestionIndex(sessions: sessions).entries
+        let questions = QuestionIndex(sessions: sessions.filter { !$0.possiblyStaleApproval }).entries
         guard let frozen else { return questions.first }
         return questions.first { $0.sessionID == frozen.leadingQuestionSessionID }
     }
@@ -705,6 +724,7 @@ struct IslandView: View {
 
     private func island(now: Date) -> some View {
         let sessions = store.ordered
+        let measuredDetails = ui.measuredSessionDetails(in: sessions, now: now)
         let invalidBriefInspection = ui.returnBrief.inspection.map { store.sessionContext(for: $0.id) != $0.context } ?? false
         MainActor.assumeIsolated { _ = externalStore?.notices }
         let signalSnapshot = externalStore?.activeSnapshot()
@@ -741,6 +761,9 @@ struct IslandView: View {
             }
             .onChange(of: sessions) { _, next in
                 ui.reconcileAgentTree(in: next)
+            }
+            .onChange(of: measuredDetails, initial: true) { _, measured in
+                ui.applySessionDetails(measured)
             }
             .onChange(of: invalidBriefInspection) { _, invalid in
                 if invalid { ui.onInvalidBriefInspection?() }

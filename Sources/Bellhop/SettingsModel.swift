@@ -901,7 +901,6 @@ final class SettingsModel {
 
     // MARK: Navigation
 
-    /// Every route change goes through here: it drops what belonged to the old page.
     private func backToRoot(from kind: RootRowKind, restoringKeyFocus: Bool) {
         go(.root)
         returnedRootRow = kind
@@ -910,6 +909,7 @@ final class SettingsModel {
         if restoringKeyFocus { keyFocus = row }
     }
 
+    /// Every route change goes through here: it drops what belonged to the old page.
     private func go(_ r: SettingsRoute?) {
         let before = pageHeight
         let oldSlot = currentSlot

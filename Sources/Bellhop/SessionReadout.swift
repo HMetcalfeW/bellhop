@@ -86,9 +86,16 @@ struct SessionReadout: Identifiable, Equatable {
 
     static func detailLines(for session: AgentSession) -> [DetailLine] {
         var lines: [DetailLine] = []
-        if session.phase == .attention, session.attention?.kind == .question,
-           let options = safeLine(session.attention.map { RowText.optionHintsText($0.options) }, limit: 512) {
-            lines.append(DetailLine(label: "Choices", text: options))
+        if session.phase == .attention, let attention = session.attention {
+            if let notice = attention.restartDetailsNotice {
+                lines.append(DetailLine(label: "Request", text: notice))
+            } else if attention.kind == .question {
+                if let options = safeLine(RowText.optionHintsText(attention.options), limit: 512) {
+                    lines.append(DetailLine(label: "Choices", text: options))
+                }
+            } else if let detail = safeLine(attention.detail, limit: 512) {
+                lines.append(DetailLine(label: "Request", text: detail, isCommand: attention.kind == .permission))
+            }
         }
         if session.phase == .yourTurn || session.phase == .error,
            let result = safeLine(session.lastMessage, limit: 512) {
@@ -198,7 +205,7 @@ struct SessionReadout: Identifiable, Equatable {
         }
     }
 
-    private static func recentEvents(for session: AgentSession, now: Date) -> [Event] {
+    static func recentEvents(for session: AgentSession, now: Date) -> [Event] {
         let since = max(session.lastSessionStartAt, session.lastPromptAt ?? session.startedAt)
         func includes(_ date: Date) -> Bool {
             date >= since && date <= session.updatedAt && freshness(at: date, now: now).isFresh
