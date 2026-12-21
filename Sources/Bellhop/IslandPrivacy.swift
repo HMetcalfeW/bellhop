@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private struct IslandPresentationCurrentKey: EnvironmentKey {
@@ -17,11 +18,33 @@ enum IslandPrivacy: Equatable {
     static let preferenceKey = "shareCountsOnly"
     static let menuEnable = "Share Counts Only"
     static let restore = "Restore Details"
+    static let shareKey = "p"
+    static let shareModifiers: NSEvent.ModifierFlags = [.command, .shift]
 
     var masksDetails: Bool { self != .details }
 
     init(defaults: UserDefaults?) {
         self = defaults?.bool(forKey: Self.preferenceKey) == true ? .countsOnly : .details
+    }
+
+    static func isShareShortcut(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection([.command, .shift, .option, .control]) == shareModifiers
+            && event.charactersIgnoringModifiers?.lowercased() == shareKey
+    }
+}
+
+struct IslandShareAccessibility: ViewModifier {
+    let available: Bool
+    @Environment(\.islandPerform) private var perform
+
+    func body(content: Content) -> some View {
+        if available {
+            content.accessibilityElement(children: .contain)
+                .accessibilityLabel("Bellhop")
+                .accessibilityAction(named: Text(IslandPrivacy.menuEnable)) { perform?(.shareIslandCounts) }
+        } else {
+            content
+        }
     }
 }
 

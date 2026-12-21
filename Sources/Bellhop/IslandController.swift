@@ -104,6 +104,7 @@ final class IslandPanel: NSPanel {
                 controller?.click(inWindow: event.locationInWindow, timestamp: event.timestamp, clickCount: event.clickCount)
             }
         case .keyDown:
+            if controller?.handleShareCountsShortcut(event) == true { return }
             let code = Int(event.keyCode)
             let action = KeyPolicy.action(keyCode: code, characters: event.charactersIgnoringModifiers,
                                           modifiers: event.modifierFlags)
@@ -1174,6 +1175,10 @@ final class IslandController: NSObject {
     }
 
     func perform(_ t: IslandTarget) {
+        if t == .shareIslandCounts {
+            if ui.mode == .expanded, ui.privacy == .details { setCountsOnly(true) }
+            return
+        }
         if ui.privacy.masksDetails {
             switch t {
             case .open where ui.mode == .collapsed: set(.expanded, opener: .click)
@@ -1192,7 +1197,7 @@ final class IslandController: NSObject {
         ui.navigationFocus?.cancel()
         rememberFinderResult(t)
         switch t {
-        case .restoreIslandDetails:
+        case .shareIslandCounts, .restoreIslandDetails:
             break
         case .open:
             guard !permissionNotificationShowing else { return }
@@ -1521,6 +1526,7 @@ final class IslandController: NSObject {
         openWork = nil
         clearInteractionState()
         applyMaskedMode(.collapsed, opener: .click, byLeave: false)
+        if showSummary { applyMaskedMode(.expanded, opener: .click, byLeave: false) }
         installHost()
         // File choices made by Bellhop can expose names even after the island editor is gone.
         for case let chooser as NSOpenPanel in NSApp?.windows ?? [] where chooser.isVisible {
@@ -1529,7 +1535,6 @@ final class IslandController: NSObject {
         }
         privacyDefaults?.set(enabled, forKey: IslandPrivacy.preferenceKey)
         approvalsChanged()
-        if showSummary { applyMaskedMode(.expanded, opener: .click, byLeave: false) }
     }
 
     private func applyMaskedMode(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
@@ -1562,6 +1567,7 @@ final class IslandController: NSObject {
     }
 
     private func apply(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
+        var openingAfterRestore = false
         if ui.privacy.masksDetails {
             let explicitOpen = mode == .expanded && (opener == .click || opener == .hotKey)
             if ui.privacy == .awaitingOpen, explicitOpen {
@@ -1569,7 +1575,7 @@ final class IslandController: NSObject {
                 privacyGeneration &+= 1
                 dismissPresentedMenu()
                 ui.targets = []
-                installHost()
+                openingAfterRestore = true
                 refreshStatusItem()
             } else {
                 if mode == .collapsed || explicitOpen { applyMaskedMode(mode, opener: opener, byLeave: byLeave) }
@@ -1657,6 +1663,7 @@ final class IslandController: NSObject {
             if !openingReview { approvalsChanged() }
         }
         if openingReview, ui.mode != .expanded { return }
+        if openingAfterRestore { installHost() }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
@@ -3516,6 +3523,15 @@ final class IslandController: NSObject {
 
     // MARK: Keyboard and hot key
 
+    /// An island key equivalent, intercepted before a native editor consumes it.
+    func handleShareCountsShortcut(_ event: NSEvent) -> Bool {
+        guard panel?.keyAllowed == true, ui.mode == .expanded, IslandPrivacy.isShareShortcut(event) else { return false }
+        if !event.isARepeat, privacyChangedAt.map({ event.timestamp > $0 }) ?? true {
+            perform(.shareIslandCounts)
+        }
+        return true
+    }
+
     /// Promote passive recovery to keyboard interaction before normal hot-key toggling.
     /// Bellhop was opened while it was running: a healthy idle Bellhop draws nothing, so the open says it is there.
     func reopened() {
@@ -4828,7 +4844,9 @@ final class IslandController: NSObject {
         defer { for item in menu.items { item.tag = privacyGeneration } }
 
         func item(_ title: String, _ action: Selector?, on: Bool? = nil, enabled: Bool = true) {
-            let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            let showsShareShortcut = ui.mode == .expanded && ui.privacy == .details && action == #selector(menuShareCounts(_:))
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: showsShareShortcut ? IslandPrivacy.shareKey : "")
+            if showsShareShortcut { i.keyEquivalentModifierMask = IslandPrivacy.shareModifiers }
             i.target = action == nil ? nil : self
             i.isEnabled = enabled
             if let on { i.state = on ? .on : .off }

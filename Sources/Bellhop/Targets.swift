@@ -7,6 +7,7 @@ import SwiftUI
 /// mouse" click, which SwiftUI gestures don't reliably receive.
 enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
+    case shareIslandCounts
     case restoreIslandDetails
     case jump(String)      // live session id
     case reviewPeek(String, requestID: String? = nil)
@@ -55,7 +56,7 @@ enum IslandTarget: Hashable {
 
     var isSafeNavigationOpener: Bool {
         switch self {
-        case .open, .restoreIslandDetails, .reviewPeek, .navigationBack, .approval, .approvalCard,
+        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .navigationBack, .approval, .approvalCard,
              .approvalSessionDetails, .approvalSessionDismiss, .question:
             false
         default:
@@ -170,7 +171,7 @@ enum IslandTarget: Hashable {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode,
              .usageCostDetails: true
-        case .open, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
+        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .openSignals, .signalsDisclosure, .returnBriefSession, .returnBriefSignal,
              .returnBriefQuestion, .returnBriefAllQuestions, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
@@ -192,7 +193,7 @@ enum IslandTarget: Hashable {
             .subMode
         case .settings(let action):
             action.inList ? .subMode : nil
-        case .open, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
+        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
              .newTask, .notice, .openSignals, .signalsDisclosure, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil

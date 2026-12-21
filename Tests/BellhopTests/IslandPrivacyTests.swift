@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -23,6 +24,7 @@ struct IslandPrivacyTests {
         var displays = [DisplayGeometryTests.plainLaptop]
         var jumps: [String] = []
         var copied: [String] = []
+        private weak var preparedHost: IslandHostingView?
 
         var store: SessionStore { controller.store }
         var ui: IslandUI { controller.ui }
@@ -66,14 +68,24 @@ struct IslandPrivacyTests {
             menu.performActionForItem(at: index)
         }
 
-        func layoutUntil(_ ready: () -> Bool) async throws {
-            for _ in 0..<150 {
+        func layoutUntil(_ description: String, sourceLocation: SourceLocation = #_sourceLocation,
+                         _ ready: () -> Bool) async throws {
+            for _ in 0..<240 {
                 if ready() { return }
-                panel.contentView?.needsLayout = true
-                panel.contentView?.layoutSubtreeIfNeeded()
+                if let host = panel.contentView as? IslandHostingView {
+                    if host !== preparedHost {
+                        preparedHost = host
+                        host.rootView = AnyView(host.rootView
+                            .transformEnvironment(\.accessibilityEnabled) { $0 = true }
+                            .transaction { $0.disablesAnimations = true })
+                    }
+                    host.needsLayout = true
+                    host.layoutSubtreeIfNeeded()
+                }
                 try await Task.sleep(for: .milliseconds(5))
             }
-            try #require(ready())
+            try #require(ready(), "Waiting for \(description) in \(ui.mode), targets \(ui.targets.map(\.target))",
+                         sourceLocation: sourceLocation)
         }
     }
 
@@ -97,7 +109,7 @@ struct IslandPrivacyTests {
     @Test func statusAndContextMenuOnlyContainTheGenericLiveCount() async throws {
         let rig = Rig()
         rig.ask(session: "a", at: 1)
-        try await rig.layoutUntil { rig.status.content?.count?.count == 1 }
+        try await rig.layoutUntil("the status item count") { rig.status.content?.count?.count == 1 }
         let stale = rig.controller.makeMenu(removing: "a")
         #expect(stale.item(withTitle: "Remove session") != nil)
         try rig.activate("Share Counts Only", in: stale)
@@ -113,7 +125,7 @@ struct IslandPrivacyTests {
         #expect(rig.store.sessions["a"] != nil)
 
         rig.ask(session: "b", at: 3)
-        try await rig.layoutUntil { rig.status.content?.privatePendingCount == 2 }
+        try await rig.layoutUntil("the private status item count") { rig.status.content?.privatePendingCount == 2 }
         #expect(rig.ui.mode == .collapsed && !rig.controller.peekFuseArmed)
         try rig.activate("Restore Details")
         rig.controller.statusItemClicked(secondary: false)
@@ -142,13 +154,13 @@ struct IslandPrivacyTests {
         rig.controller.perform(.open)
         rig.controller.perform(.newTask(.open))
         rig.controller.newTaskModel.prompt = "fixture-private-draft"
-        try await rig.layoutUntil { !rig.ui.nativeRegions.isEmpty }
+        try await rig.layoutUntil("the native draft editor") { !rig.ui.nativeRegions.isEmpty }
         let editorHost = try #require(rig.panel.contentView)
         try rig.activate("Share Counts Only")
         #expect(editorHost.isHidden && rig.panel.contentView !== editorHost)
         #expect(!rig.ui.newTaskOpen && rig.ui.nativeRegions.isEmpty)
         #expect(rig.controller.newTaskModel.prompt == "fixture-private-draft")
-        try await rig.layoutUntil { rig.ui.targets.contains { $0.target == .restoreIslandDetails } }
+        try await rig.layoutUntil("the restore action frame") { rig.ui.targets.contains { $0.target == .restoreIslandDetails } }
         #expect(Set(rig.ui.targets.map(\.target)) == [.restoreIslandDetails])
         rig.controller.perform(.newTask(.launch))
         rig.controller.perform(.jump("a"))
@@ -189,9 +201,9 @@ struct IslandPrivacyTests {
         let rig = Rig()
         rig.ask(session: "a", at: 1)
         rig.controller.set(.expanded, opener: .click)
-        try await rig.layoutUntil { rig.ui.targets.contains { $0.target == .jump("a") } }
+        try await rig.layoutUntil("the detailed session row") { rig.ui.targets.contains { $0.target == .jump("a") } }
         try rig.activate("Share Counts Only")
-        try await rig.layoutUntil {
+        try await rig.layoutUntil("the accessible Restore Details action") {
             rig.panel.contentView.map { accessibilityText(in: $0).contains("Restore Details") } ?? false
         }
         let labels = accessibilityText(in: try #require(rig.panel.contentView))
@@ -201,20 +213,83 @@ struct IslandPrivacyTests {
         #expect(!labels.contains("Allow") && !labels.contains("Settings"))
     }
 
+    @Test func voiceOverCanShareFromAnOpenBriefingAndTheOldRootStaysInactiveAfterRestore() async throws {
+        let rig = Rig()
+        rig.displays = [DisplayGeometryTests.notchLaptop]
+        rig.controller.screensChanged()
+        rig.store.clock = { at(1) }
+        rig.ui.returnBrief.willSleep(store: rig.store, external: rig.controller.externalStore)
+        rig.store.clock = { at(60) }
+        rig.store.ingest(envelope("PreToolUse", session: "briefing", ts: 60, cwd: Self.project, extra: [
+            "tool_name": "AskUserQuestion", "tool_use_id": "fixture-briefing-request",
+            "tool_input": ["questions": [["question": "Which fixture-private-briefing command should run?"]]],
+        ]))
+        rig.store.clock = { at(601) }
+        rig.ui.returnBrief.sample(isAway: false, store: rig.store, external: rig.controller.externalStore)
+        rig.controller.hotKeyPressed()
+        try #require(ReturnBriefPresentation.make(rig.ui, store: rig.store, snapshot: nil).question != nil)
+        let oldAction = rig.controller.actionForCurrentPresentation()
+        let oldHost = try #require(rig.panel.contentView)
+        try await rig.layoutUntil("VoiceOver's Share Counts Only action") { shareAccessibilityAction(in: oldHost) != nil }
+        let share = try #require(shareAccessibilityAction(in: oldHost))
+        try #require(perform(share))
+        #expect(rig.ui.privacy == .countsOnly)
+        #expect(oldHost.isHidden && rig.panel.contentView !== oldHost)
+        #expect(rig.ui.returnBrief.presentedDuration == nil)
+        let maskedHost = try #require(rig.panel.contentView)
+        try await rig.layoutUntil("the counts-only VoiceOver tree") { accessibilityText(in: maskedHost).contains("Restore Details") }
+        #expect(rig.ui.targets.allSatisfy { !$0.target.isReturnBriefTarget })
+        #expect(shareAccessibilityAction(in: maskedHost) == nil)
+        #expect(!accessibilityText(in: maskedHost).joined(separator: " ").contains("fixture-private-briefing"))
+        #expect(rig.controller.keyRows() == [.restoreIslandDetails])
+
+        rig.controller.actionForCurrentPresentation()(.restoreIslandDetails)
+        rig.controller.hotKeyPressed()
+        #expect(rig.ui.privacy == .details && rig.ui.mode == .expanded)
+        #expect(ReturnBriefPresentation.make(rig.ui, store: rig.store, snapshot: nil).isEmpty)
+        oldAction(.shareIslandCounts)
+        oldAction(.find)
+        #expect(rig.ui.privacy == .details && !rig.ui.finderOpen)
+        rig.controller.actionForCurrentPresentation()(.find)
+        #expect(rig.ui.finderOpen)
+    }
+
+    private func shareAccessibilityAction(in view: NSView) -> NSAccessibilityCustomAction? {
+        accessibilityNodes(in: view).lazy.compactMap {
+            accessibilityValue("accessibilityCustomActions", of: $0) as? [NSAccessibilityCustomAction]
+        }.joined().first { $0.name == "Share Counts Only" }
+    }
+
+    private func perform(_ action: NSAccessibilityCustomAction) -> Bool {
+        if let handler = action.handler { return handler() }
+        guard let target = action.target as? NSObject, let selector = action.selector,
+              target.responds(to: selector), let implementation = target.method(for: selector) else { return false }
+        typealias Perform = @convention(c) (NSObject, Selector, NSAccessibilityCustomAction) -> ObjCBool
+        return unsafeBitCast(implementation, to: Perform.self)(target, selector, action).boolValue
+    }
+
     private func accessibilityText(in view: NSView) -> Set<String> {
+        Set(accessibilityNodes(in: view).flatMap { node in
+            ["accessibilityLabel", "accessibilityTitle", "accessibilityValue", "accessibilityHelp"].compactMap {
+                accessibilityValue($0, of: node) as? String
+            }.filter { !$0.isEmpty }
+        })
+    }
+
+    private func accessibilityValue(_ name: String, of node: NSObject) -> Any? {
+        let selector = NSSelectorFromString(name)
+        return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+    }
+
+    private func accessibilityNodes(in view: NSView) -> [NSObject] {
         var visited: Set<ObjectIdentifier> = []
         var nodes = NSAccessibility.unignoredChildrenForOnlyChild(from: view).compactMap { $0 as? NSObject }
-        var result: Set<String> = []
+        var result: [NSObject] = []
         while let node = nodes.popLast() {
             guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
-            for name in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue", "accessibilityHelp", "accessibilityChildren"] {
-                let selector = NSSelectorFromString(name)
-                guard node.responds(to: selector) else { continue }
-                let value = node.perform(selector)?.takeUnretainedValue()
-                if let text = value as? String, !text.isEmpty { result.insert(text) }
-                if name == "accessibilityChildren", let children = value as? [Any] {
-                    nodes.append(contentsOf: NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject })
-                }
+            result.append(node)
+            if let children = accessibilityValue("accessibilityChildren", of: node) as? [Any] {
+                nodes.append(contentsOf: NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject })
             }
         }
         return result

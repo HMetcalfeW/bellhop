@@ -17,6 +17,7 @@ enum JumpLog {
         switch target {
         case nil: "none"
         case .open?: "open"
+        case .shareIslandCounts?: "shareIslandCounts"
         case .restoreIslandDetails?: "restoreIslandDetails"
         case .jump(let id)?: "jump(\(id))"
         case .reviewPeek(let id, _)?: "reviewPeek(\(id))"

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreText
 import Foundation
 import SwiftUI
@@ -1696,13 +1697,28 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         #expect(rig.ui.permissionReview?.id == "r1")
     }
 
-    @Test func shareFromAnArmedReviewRequiresFreshOpenLayoutAndDwellAfterRestore() async throws {
+    @Test(arguments: [false, true])
+    func shareFromAnArmedReviewRequiresFreshOpenLayoutAndDwellAfterRestore(useKeyboard: Bool) async throws {
         let rig = try await peek(one())
         rig.controller.perform(.reviewPeek("a", requestID: "r1"))
         try await rig.armTheCard()
         let oldHost = rig.panel.contentView
-        rig.controller.presentSettingsMenu = { menu in menu.performActionForItem(at: 0) }
-        rig.controller.statusItemClicked(secondary: true)
+        if useKeyboard {
+            func press(_ modifiers: NSEvent.ModifierFlags, repeatKey: Bool = false) throws {
+                let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                                        timestamp: rig.clock.value, windowNumber: rig.panel.windowNumber,
+                                                        context: nil, characters: "p", charactersIgnoringModifiers: "p",
+                                                        isARepeat: repeatKey, keyCode: UInt16(kVK_ANSI_P)))
+                rig.panel.sendEvent(event)
+            }
+            try press(.command)
+            try press([.command, .shift], repeatKey: true)
+            #expect(rig.ui.privacy == .details && rig.ui.approval.armed)
+            try press([.command, .shift])
+        } else {
+            rig.controller.presentSettingsMenu = { menu in menu.performActionForItem(at: 0) }
+            rig.controller.statusItemClicked(secondary: true)
+        }
         #expect(rig.ui.privacy == .countsOnly)
         #expect(rig.panel.contentView !== oldHost)
         #expect(rig.ui.permissionReview == nil)

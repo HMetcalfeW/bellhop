@@ -739,6 +739,7 @@ struct IslandView: View {
         return content(mode, sessions, hist, now: now, signals: signals, brief: brief)
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
                                     preferences: ui.surfaceAppearance, bleed: grow))
+            .modifier(IslandShareAccessibility(available: mode == .expanded && !snapshot))
             .animation(spring, value: mode)
             .animation(spring, value: size)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
