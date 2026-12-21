@@ -65,6 +65,8 @@ final class IslandUI {
     }
 
     var mode: IslandMode = .collapsed
+    var privacy: IslandPrivacy = .details
+    var countsOnlyWaiting: Set<String> = []
     var navigation = IslandNavigation()
     var destination: IslandDestination { navigation.destination }
     var visibleNotices: StatusNotices {
@@ -381,7 +383,8 @@ enum Metrics {
 
     static func mode(_ ui: IslandUI, _ sessions: [AgentSession],
                      externalNotices: [StoredExternalNotice] = []) -> IslandMode {
-        effectiveMode(ui.mode, peekSubject: ui.peekSubject, sessions, externalNotices: externalNotices)
+        if ui.privacy.masksDetails { return ui.mode == .expanded ? .expanded : .collapsed }
+        return effectiveMode(ui.mode, peekSubject: ui.peekSubject, sessions, externalNotices: externalNotices)
     }
 
     /// The mode that will actually be on screen if `mode` is set: a peek whose session is gone is collapsed.
@@ -556,6 +559,10 @@ enum Metrics {
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
                          now: Date = Date(), signals: PinnedSignals = .empty, brief: ReturnBriefPresentation = .empty) -> CGSize {
         let n = ui.notch
+        if ui.privacy.masksDetails {
+            let summary = IslandPrivacySummary(ss, localWaiting: ui.countsOnlyWaiting)
+            return summary.bodySize(m == .expanded ? .expanded : .collapsed, notch: n)
+        }
         switch m {
         case .collapsed:
             let bell = IslandBellSummary(ss, localWaiting: ui.approval.waiting, now: now)
@@ -676,16 +683,38 @@ struct IslandView: View {
     var referenceDate: Date?
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.islandPresentationIsCurrent) private var presentationIsCurrent
 
     var body: some View {
         // The clock only matters to the quiet rule; a slow tick re-reads it.
-        if let referenceDate {
+        if !presentationIsCurrent() {
+            EmptyView()
+        } else if ui.privacy.masksDetails {
+            privateIsland
+        } else if let referenceDate {
             island(now: referenceDate)
         } else {
             TimelineView(.periodic(from: .now, by: Motion.quietCheck)) { tl in
                 island(now: tl.date)
             }
         }
+    }
+
+    private var privateIsland: some View {
+        let mode: IslandMode = ui.mode == .expanded ? .expanded : .collapsed
+        let summary = IslandPrivacySummary(Array(store.sessions.values), localWaiting: ui.countsOnlyWaiting)
+        let size = summary.bodySize(mode, notch: ui.notch)
+        let frame = CGSize(width: size.width + 2 * Metrics.ear(mode), height: size.height)
+        return IslandPrivacyView(mode: mode, summary: summary, camera: ui.cameraHousing, notchHeight: ui.notch.height,
+                                 privacy: ui.privacy, restoreHighlighted: ui.hovered == .restoreIslandDetails)
+            .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing, preferences: ui.appearance.preferences))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .ignoresSafeArea()
+            .coordinateSpace(name: IslandSpace.name)
+            .onPreferenceChange(TargetFramesKey.self) { if presentationIsCurrent() { ui.targets = $0 } }
+            .onChange(of: IslandReport(size: frame, mode: mode), initial: true) {
+                if presentationIsCurrent() { ui.onFrame?(frame, mode) }
+            }
     }
 
     private func island(now: Date) -> some View {
@@ -718,17 +747,17 @@ struct IslandView: View {
             .environment(\.bellhopAnimate, animate)
             .environment(\.islandFocusRequest, ui.navigationFocus)
             .background { if !snapshot { OcclusionReader(ui: ui) } }
-            .onPreferenceChange(TargetFramesKey.self) { ui.targets = $0 }
-            .onPreferenceChange(ScrollRegionsKey.self) { ui.scrollRegions = $0 }
-            .onPreferenceChange(NativeRegionsKey.self) { ui.nativeRegions = $0 }
+            .onPreferenceChange(TargetFramesKey.self) { if presentationIsCurrent() { ui.targets = $0 } }
+            .onPreferenceChange(ScrollRegionsKey.self) { if presentationIsCurrent() { ui.scrollRegions = $0 } }
+            .onPreferenceChange(NativeRegionsKey.self) { if presentationIsCurrent() { ui.nativeRegions = $0 } }
             .onChange(of: IslandReport(size: frame, mode: mode), initial: true) {
-                ui.onFrame?(frame, mode)
+                if presentationIsCurrent() { ui.onFrame?(frame, mode) }
             }
             .onChange(of: sessions) { _, next in
-                ui.reconcileAgentTree(in: next)
+                if presentationIsCurrent() { ui.reconcileAgentTree(in: next) }
             }
             .onChange(of: invalidBriefInspection) { _, invalid in
-                if invalid { ui.onInvalidBriefInspection?() }
+                if invalid, presentationIsCurrent() { ui.onInvalidBriefInspection?() }
             }
     }
 

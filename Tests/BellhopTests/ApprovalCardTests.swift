@@ -1682,18 +1682,56 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         #expect(rig.events.value == ["decide r1 allow"])
     }
 
-    @Test func secondaryStatusClickAndStaleConnectionsActionKeepReviewVisible() async throws {
+    @Test func secondaryStatusClickOffersCountsOnlyAndStaleConnectionsKeepsReviewVisible() async throws {
         let rig = try await peek(one())
         let menu = rig.controller.makeMenu()
         let index = try #require(menu.items.firstIndex { $0.title == "\(SystemRows.agentConnectionsTitle)…" })
         rig.controller.perform(.reviewPeek("a", requestID: "r1"))
-        var menuShown = false
-        rig.controller.presentSettingsMenu = { _ in menuShown = true }
+        var menuTitles: [String] = []
+        rig.controller.presentSettingsMenu = { menuTitles = $0.items.map(\.title) }
         rig.controller.statusItemClicked(secondary: true)
         menu.performActionForItem(at: index)
-        #expect(!menuShown)
+        #expect(menuTitles == ["Share Counts Only"])
         #expect(!rig.ui.settingsOpen)
         #expect(rig.ui.permissionReview?.id == "r1")
+    }
+
+    @Test func shareFromAnArmedReviewRequiresFreshOpenLayoutAndDwellAfterRestore() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let oldHost = rig.panel.contentView
+        rig.controller.presentSettingsMenu = { menu in menu.performActionForItem(at: 0) }
+        rig.controller.statusItemClicked(secondary: true)
+        #expect(rig.ui.privacy == .countsOnly)
+        #expect(rig.panel.contentView !== oldHost)
+        #expect(rig.ui.permissionReview == nil)
+        #expect(rig.ui.approval.open == nil && !rig.ui.approval.armed)
+        #expect(rig.ui.countsOnlyWaiting == ["a"])
+        rig.chord()
+        rig.controller.performApproval(.terminal("a"), input: .accessibilityPress)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        rig.controller.performApproval(.deny("r1"), input: .buttonClick)
+        #expect(rig.events.value.isEmpty)
+
+        try await rig.settle { rig.frame(.restoreIslandDetails) != nil }
+        rig.controller.perform(.restoreIslandDetails)
+        #expect(rig.ui.privacy == .awaitingOpen && rig.ui.mode == .collapsed)
+        rig.controller.set(.expanded, opener: .hover)
+        rig.controller.reopened()
+        #expect(rig.ui.mode == .collapsed)
+        rig.controller.hotKeyPressed()
+        #expect(rig.ui.privacy == .details && rig.controller.userOpened)
+        rig.advance(10)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.events.value.isEmpty, "A clock jump without a rendered card cannot carry over arming")
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        #expect(!rig.ui.approval.armed)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "Elapsed time alone cannot restore the previous card's focus")
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.events.value == ["decide r1 allow"])
     }
 
     @Test(arguments: [false, true])

@@ -951,6 +951,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.mode == mode)
         #expect(rig.titles(menu) == [
             "Bellhop",
+            "Share Counts Only",
             "Agent connections…",
             "Play Sounds",
             "Open on Hover",
@@ -1218,7 +1219,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
     @Test func theRowMenuOffersFollowUpAndRemoveBeforeAgentConnections() throws {
         let rig = rig(["a"])
         let menu = rig.controller.makeMenu(removing: "a")
-        #expect(rig.titles(menu) == ["Mark for Follow-up", "Remove session", "Agent connections…"])
+        #expect(rig.titles(menu) == ["Mark for Follow-up", "Remove session", "Agent connections…", "Share Counts Only"])
         #expect(menu.items[2].isSeparatorItem)
         let item = try #require(menu.item(withTitle: "Remove session"))
         _ = (item.target as AnyObject).perform(item.action!, with: item)

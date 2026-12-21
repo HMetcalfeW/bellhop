@@ -807,11 +807,13 @@ private struct CardVoiceOver: ViewModifier {
     @Binding var asked: CardElement?
     let ui: IslandUI
     let live: Bool
+    @Environment(\.islandPresentationIsCurrent) private var presentationIsCurrent
 
     func body(content: Content) -> some View {
         if live {
             content
                 .onAppear {
+                    guard presentationIsCurrent() else { return }
                     asked = .text
                     focus.wrappedValue = .text
                     AccessibilityNotification.Announcement(summary).post()
@@ -823,6 +825,7 @@ private struct CardVoiceOver: ViewModifier {
     }
 
     private func report(_ element: CardElement?) {
+        guard presentationIsCurrent() else { return }
         guard element != nil else {
             ui.onApprovalVoiceOver?(false, false)
             return
