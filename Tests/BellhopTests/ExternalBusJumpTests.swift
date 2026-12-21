@@ -1246,6 +1246,33 @@ private final class ExternalControllerRig {
 
 @MainActor
 @Suite struct PinnedSignalsTests {
+    @Test func theRootAccessibilityActionRequiresAVisibleSignal() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        let action = controller.actionForCurrentPresentation()
+        let disclosure = rig.renderedTarget(.toggleDetail(source: "doorman", id: notice.id))
+        let dismiss = rig.renderedTarget(.dismiss(source: "doorman", id: notice.id))
+        let open = rig.renderedTarget(.open(source: "doorman", id: notice.id))
+
+        action(.openSignals)
+        action(disclosure)
+        #expect(controller.keyRows().contains(dismiss))
+        action(.navigationBack(.signals))
+        #expect(controller.ui.destination == .glance)
+        action(open)
+        action(dismiss)
+        #expect(rig.openedPRs.isEmpty)
+        #expect(rig.externalStore.activeNoticesSnapshot().map(\.id) == [notice.id])
+
+        action(.openSignals)
+        if !controller.keyRows().contains(dismiss) { action(disclosure) }
+        #expect(controller.keyRows().contains(dismiss))
+        action(dismiss)
+        #expect(rig.externalStore.activeNoticesSnapshot().isEmpty)
+    }
+
     @Test func backRestoresFocusToTheHeaderPinButton() {
         let rig = ExternalControllerRig()
         let controller = rig.controller

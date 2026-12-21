@@ -97,7 +97,7 @@ struct IslandPrivacyTests {
     @Test func statusAndContextMenuOnlyContainTheGenericLiveCount() async throws {
         let rig = Rig()
         rig.ask(session: "a", at: 1)
-        try rig.layoutUntil { rig.status.content?.count?.count == 1 }
+        try await rig.layoutUntil { rig.status.content?.count?.count == 1 }
         let stale = rig.controller.makeMenu(removing: "a")
         #expect(stale.item(withTitle: "Remove session") != nil)
         try rig.activate("Share Counts Only", in: stale)

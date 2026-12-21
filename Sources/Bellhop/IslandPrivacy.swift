@@ -25,8 +25,8 @@ enum IslandPrivacy: Equatable {
     }
 }
 
-/// The only live data passed to the private surface. A session missing from the live list can
-/// still have a pending hook request. Count each session once across the two sources.
+/// The only live data passed to the private surface. Count each session once across the live
+/// list and the coordinator's waiters.
 struct IslandPrivacySummary: Equatable {
     let pendingCount: Int
 

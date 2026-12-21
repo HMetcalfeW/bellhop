@@ -647,15 +647,20 @@ final class IslandController: NSObject {
     private func rootView() -> AnyView {
         let generation = privacyGeneration
         let isCurrent = { [weak self] in self?.privacyGeneration == generation }
-        let perform: (IslandTarget) -> Void = { [weak self] target in
-            guard let self, isCurrent() else { return }
-            self.perform(target)
-        }
         return AnyView(
             IslandView(store: store, history: history, externalStore: externalStore, ui: ui)
-                .environment(\.islandPerform, perform)
+                .environment(\.islandPerform, actionForCurrentPresentation())
                 .environment(\.islandPresentationIsCurrent, isCurrent)
         )
+    }
+
+    func actionForCurrentPresentation() -> (IslandTarget) -> Void {
+        let generation = privacyGeneration
+        return { [weak self] target in
+            guard let self, self.privacyGeneration == generation,
+                  !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
+            self.perform(target)
+        }
     }
 
     /// Creates the settings model and routes every `.settings` target to it. The first gear press
@@ -4485,6 +4490,8 @@ final class IslandController: NSObject {
     }
 
     private var protectedApproval: LocalRequest? {
+        // Once counts-only mode replaces the host, only full, session-bound approval reviews
+        // can arm. A request stays bound to the session context it had when it was first offered.
         if privacyGeneration > 0 { return ui.permissionReview ?? ui.approval.open }
         return ui.permissionReview ?? ui.approval.open.flatMap { reviewedPermissions[$0.id] }
     }

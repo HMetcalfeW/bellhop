@@ -1734,6 +1734,32 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         #expect(rig.events.value == ["decide r1 allow"])
     }
 
+    @Test func restoredApprovalNeverBindsAnUnknownWaiterToALaterSession() async throws {
+        let rig = try await CardRig.make([], sessions: [], opener: nil, display: notificationDisplay())
+        let share = rig.controller.makeMenu()
+        share.performActionForItem(at: try #require(share.items.firstIndex { $0.title == "Share Counts Only" }))
+        let restore = rig.controller.makeMenu()
+        restore.performActionForItem(at: try #require(restore.items.firstIndex { $0.title == "Restore Details" }))
+
+        // The live coordinator refuses unknown sessions. Even a waiter injected without a
+        // context must not become approvable when another process reports the same session id.
+        rig.requests.value = one()
+        rig.controller.approvalsChanged()
+        rig.controller.store.ingest(envelope("SessionStart", session: "a", ts: 1, cwd: "\(home)/Projects/site"))
+        rig.controller.hotKeyPressed()
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.armTheCard(requireArmed: false)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.events.value.isEmpty)
+
+        rig.requests.value = [request("r2", session: "a")]
+        rig.controller.approvalsChanged()
+        try await rig.armTheCard()
+        rig.controller.performApproval(.allow("r2"), input: .accessibilityPress)
+        #expect(rig.events.value == ["decide r2 allow"])
+    }
+
     @Test(arguments: [false, true])
     func aReplacementProcessCannotInheritTheOldWaitersReview(openFirst: Bool) async throws {
         let rig = try await peek(one(), pid: 31_001)
