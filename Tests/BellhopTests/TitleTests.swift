@@ -224,6 +224,78 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(st.sessions["a"]?.foundTitle == "Found")
     }
 
+    @Test(arguments: [true, false])
+    func aCodexThreadReturningOnAToolCallLooksUpItsTitleBeforeStop(named: Bool) throws {
+        let id = UUID().uuidString.lowercased()
+        let title = named ? "Repair file indexing" : nil
+        let fixture = CodexFixture()
+        fixture.thread(id, name: title, cwd: "", ms: 1_000_001_000)
+        fixture.close()
+        let db = fixture.db
+        let home = fixture.dir
+        let rollout = home.appendingPathComponent("sessions/rollout-\(id).jsonl")
+        let spool = home.appendingPathComponent("spool")
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.createDirectory(at: rollout.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+        let header = #"{"type":"session_meta","payload":{"id":"\#(id)","source":"cli"}}"#
+        try Data((header + "\n").utf8).write(to: rollout)
+
+        var jobs: [() -> Void] = []
+        let st = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() },
+                              scheduleRolloutFallback: { _ in })
+        st.clock = { at(2) }
+        st.codexHome = home
+        st.codexSpoolDirectory = spool
+        var titleReads = 0
+        var detailsReads = 0
+        st.titleLookup = { agent, thread, path in
+            #expect(agent == "codex")
+            #expect(thread == id)
+            #expect(path == rollout.path)
+            titleReads += 1
+            return TitleLookup.resolve(agent: agent, id: thread, transcriptPath: path, db: db)
+        }
+        st.detailsLookup = { _, _, _ in
+            detailsReads += 1
+            return nil
+        }
+        let history = CodexHistory.load(db: db)
+
+        func ingest(_ event: String, at time: Double) {
+            st.ingest(agentEnvelope(event, session: id, agent: "codex", ts: time,
+                                    extra: ["transcript_path": rollout.path, "tool_name": "Read"]))
+        }
+        ingest("SessionStart", at: 1)
+        while !jobs.isEmpty { jobs.removeFirst()() }
+        #expect(st.sessions[id]?.displayTitle == title)
+        #expect(titleReads == 1)
+        #expect(detailsReads == 1)
+        st.dismiss(id)
+        #expect(st.sessions[id] == nil)
+        if let title {
+            #expect(SessionMatch.find(title, live: st.ordered, history: history).map(\.target) == [.resume(id)])
+        }
+
+        ingest("PreToolUse", at: 3)
+        try #require(jobs.count == 1)
+        jobs.removeFirst()()  // Classify the rollout while holding any metadata work it schedules.
+        #expect(st.sessions[id]?.displayTitle == nil)
+        #expect(titleReads == 1)
+        #expect(jobs.count == 1)
+        ingest("PostToolUse", at: 4)
+        ingest("PreToolUse", at: 5)
+        #expect(jobs.count == 1)
+        while !jobs.isEmpty { jobs.removeFirst()() }
+
+        #expect(titleReads == 2)
+        #expect(detailsReads == 1)
+        #expect(st.sessions[id]?.displayTitle == title)
+        let matches = SessionMatch.find(title ?? "", live: st.ordered, history: history)
+        #expect(matches.map(\.target) == [.jump(id)])
+        #expect(matches.map(\.title) == [title ?? "New session"])
+    }
+
     @Test func nilResultKeepsThePreviousTitle() {
         let (st, calls) = store(["First", nil, ""])
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1))

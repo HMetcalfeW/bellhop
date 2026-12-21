@@ -881,7 +881,8 @@ final class SessionStore {
             if !replay { recordHookReceipt(envelope, fromWorker: provisionalRoot) }
             return
         }
-        if dismissed.contains(id) {
+        let wasDismissed = dismissed.contains(id)
+        if wasDismissed {
             guard !replay else { return }
             guard Self.reviving.contains(name) else {
                 // The hook spools every event; keep a restart from bringing the session back.
@@ -957,7 +958,8 @@ final class SessionStore {
             s.pullRequest = nil
         }
         let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
-        let refreshTitle = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
+        let refreshTitleAndDetails = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
+        let refreshRevivedTitle = wasDismissed && isNew && provider == CodexHistory.agent && name == "PreToolUse"
         let processReplaced = (name == "SessionStart" || name == "UserPromptSubmit") && AgentSession.agentID(ev) == nil &&
             replacesClaudeProcess(previous, with: s, event: name, previousStart: oldProcessStart)
         if previous?.agent != s.agent || sessionContexts[id] == nil || processReplaced {
@@ -1012,8 +1014,8 @@ final class SessionStore {
             restored.remove(id)
             recordHookReceipt(envelope, fromWorker: provisionalRoot)
         }
-        refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
-                        transcriptPath: ev["transcript_path"] as? String)
+        refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitleAndDetails || refreshRevivedTitle,
+                        includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
         if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
         // Process the phase change before onboarding presents its first-session peek.
@@ -1541,13 +1543,14 @@ final class SessionStore {
         codexRoots.union(codexWorkerCutoffs.keys.filter { codexProvisionalWorkers[$0]?.detached != true })
     }
 
-    private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
+    private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, includeDetails: Bool,
+                                 transcriptPath: String?) {
         let id = session.id, cwd = session.cwd, agent = session.agent
         let branchToken = branch ? branchRequests[id] : nil
         let titleContext = sessionContexts[id]
         let lookup = title ? titleLookup : nil
         let generatedLookup = title ? generatedTitleLookup : nil
-        let details = title ? detailsLookup : nil
+        let details = includeDetails ? detailsLookup : nil
         guard branch || lookup != nil || generatedLookup != nil || details != nil else { return }
         let branchLookup = self.branchLookup
         let deliver = metadataDelivery
@@ -1655,7 +1658,8 @@ final class SessionStore {
         guard session.agent == CodexHistory.agent, session.originator == nil, !session.hasTerminal,
               detailsLookup != nil, pendingDetails[session.id] == nil else { return }
         metadataRevision += 1
-        refreshMetadata(session, revision: metadataRevision, branch: false, title: true, transcriptPath: nil)
+        refreshMetadata(session, revision: metadataRevision, branch: false, title: true, includeDetails: true,
+                        transcriptPath: nil)
     }
 
     /// Routing metadata can settle while a prepared jump waits for an earlier focus action.
@@ -2020,7 +2024,8 @@ final class SessionStore {
             discovered.insert(proc.identity)
             sessionContexts[id] = UUID()
             branchRequests[id] = UUID()
-            refreshMetadata(s, revision: metadataRevision, branch: true, title: true, transcriptPath: nil)
+            refreshMetadata(s, revision: metadataRevision, branch: true, title: true, includeDetails: true,
+                            transcriptPath: nil)
         }
         if addedRoot { syncCodexSubagents(at: now) }
     }
