@@ -186,6 +186,10 @@ import Testing
     final class Box<T> { var value: T; init(_ v: T) { value = v } }
 
     @MainActor struct Rig {
+        struct LayoutWaitExpired: Error, CustomStringConvertible {
+            let description: String
+        }
+
         let controller: IslandController
         let pointer = Box(NSPoint(x: -5000, y: -5000))
         let clock = Box<TimeInterval>(100)
@@ -230,7 +234,9 @@ import Testing
             }
             if expanded {
                 c.set(.expanded, opener: .click)
-                try await mainActorWait { sessions.allSatisfy { id in c.ui.targets.contains { $0.target == .jump(id) } } }
+                try await settleHops("expanded rows \(sessions) to appear") {
+                    sessions.allSatisfy { id in c.ui.targets.contains { $0.target == .jump(id) } }
+                }
             }
         }
 
@@ -251,26 +257,49 @@ import Testing
             TargetFrame(target: .jump(id), rect: CGRect(x: centre - 250, y: y, width: 500, height: 56))
         }
 
-        /// Lets the view lay out and the controller's queued re-reads of the pointer run, until `until`
-        /// holds. Ends on the state; a cancelled task throws, so it never reads as the state having come.
-        func settleHops(_ until: () -> Bool) async throws {
-            while !until() { try await pause() }
-        }
-
-        /// Until the frames stop changing: the rows have finished moving.
-        func settleStable() async throws {
-            var last = ui.targets, same = 0
-            while same < 5 {
+        /// Lets the view lay out and the controller's queued re-reads of the pointer run.
+        func settleHops(_ condition: String, sourceLocation: SourceLocation = #_sourceLocation,
+                        _ until: () -> Bool) async throws {
+            try Task.checkCancellation()
+            if until() { return }
+            try await waitForLayout(condition, sourceLocation: sourceLocation) {
                 try await pause()
-                same = ui.targets == last ? same + 1 : 0
-                last = ui.targets
+                return until()
             }
         }
 
-        /// Sleeping hands the main thread back to its run loop, so the view lays out; the turn then
-        /// runs behind whatever the controller queued meanwhile, such as its re-read of the pointer.
+        /// Until the frames stop changing: the rows have finished moving.
+        func settleStable(sourceLocation: SourceLocation = #_sourceLocation) async throws {
+            var last = ui.targets, same = 0
+            try await waitForLayout("five matching target frame comparisons", sourceLocation: sourceLocation) {
+                try await pause()
+                same = ui.targets == last ? same + 1 : 0
+                last = ui.targets
+                return same == 5
+            }
+        }
+
+        /// A pass budget lets a missing frame fail the test without putting a deadline on the main actor.
+        func waitForLayout(_ condition: String, passes: Int = 240, sourceLocation: SourceLocation = #_sourceLocation,
+                           _ pass: () async throws -> Bool) async throws {
+            for _ in 0..<passes {
+                try Task.checkCancellation()
+                let done = try await pass()
+                try Task.checkCancellation()
+                if done { return }
+            }
+            let frames = ui.targets.map { "\($0.target) at \($0.rect)" }
+            throw LayoutWaitExpired(description: "\(sourceLocation): Waited \(passes) layout passes for \(condition). "
+                + "mode=\(ui.mode), hovered=\(ui.hovered as Any), panel=\(panel.frame), targets=\(frames)")
+        }
+
+        /// Leave room for SwiftUI transitions, lay out the offscreen host and drain queued frame reports.
         private func pause() async throws {
             try await Task.sleep(nanoseconds: 5_000_000)
+            if let host = panel.contentView {
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+            }
             await turn()
         }
 
@@ -289,6 +318,31 @@ import Testing
         }
     }
 
+    @Test func theLayoutWaitCanSucceedOnItsLastPass() async throws {
+        let rig = try await Rig(sessions: [], expanded: false)
+        var passes = 0
+        try await rig.waitForLayout("a frame on the second pass", passes: 2) {
+            passes += 1
+            return passes == 2
+        }
+        #expect(passes == 2)
+    }
+
+    @Test func theLayoutWaitFailsBeforeALateFrame() async throws {
+        let rig = try await Rig(sessions: [], expanded: false)
+        var passes = 0
+        do {
+            try await rig.waitForLayout("a frame on the third pass", passes: 2) {
+                passes += 1
+                return passes == 3
+            }
+            Issue.record("The layout wait accepted a frame beyond its pass limit")
+        } catch let failure as Rig.LayoutWaitExpired {
+            #expect(failure.description.contains("Waited 2 layout passes for a frame on the third pass"))
+        }
+        #expect(passes == 2)
+    }
+
     // MARK: The highlight and the click follow the rows
 
     /// Where the view put a row, and a point inside it.
@@ -304,7 +358,7 @@ import Testing
         #expect(rig.ui.hovered == .jump("a"))
         // The session under the pointer ends and the rows below it move up; the pointer has not moved.
         rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))
-        try await rig.settleHops { rig.ui.hovered == .jump("b") }
+        try await rig.settleHops("row b to be highlighted") { rig.ui.hovered == .jump("b") }
         #expect(rig.ui.hovered == .jump("b"), "the highlight is on the row under the pointer now")
     }
 
@@ -314,17 +368,20 @@ import Testing
         let a = rig.ui.targets.first { $0.target == .jump("a") }!.rect
         rig.point(a.midX, a.midY)
         #expect(rig.ui.hovered == .jump("a"))
-        try await rig.settleHops { rig.ui.targets.contains { $0.target == .dismiss("a") } }  // the hovered row has drawn its ×
+        try await rig.settleHops("row a's dismiss button to appear") {
+            rig.ui.targets.contains { $0.target == .dismiss("a") }
+        }
         // The same height, so no frame report: only the targets say a row moved.
         let moved = [TargetFrame(target: .jump("n"), rect: a), TargetFrame(target: .jump("a"), rect: a.offsetBy(dx: 0, dy: a.height))]
         // The live view keeps reporting its own rows while its animations run out, and a report that lands
         // between the swap and the reading puts the real rows back, so that reading says nothing. A reading
         // that still has the swapped rows is the one the controller's re-read must have answered.
         var hovered: IslandTarget?
-        while hovered == nil, !Task.isCancelled {
+        try await rig.waitForLayout("a highlight reading with the swapped rows") {
             rig.ui.targets = moved
             let reading = await rig.readBehindQueuedWork()
             if reading.targets == moved { hovered = reading.hovered }
+            return hovered != nil
         }
         #expect(hovered == .jump("n"))
     }
@@ -335,7 +392,7 @@ import Testing
         rig.point(a.x, a.y)
         rig.clock.value = 101
         rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))
-        try await rig.settleHops { rig.ui.hovered == .jump("b") }
+        try await rig.settleHops("row b to be highlighted") { rig.ui.hovered == .jump("b") }
         rig.clock.value = 101.1
         rig.click(a.x, a.y, at: 101.1)
         await rig.turn()
@@ -381,7 +438,7 @@ import Testing
         #expect(rig.ui.frozen != nil)
         // A started-but-idle session would sort above the working ones, and push every row down.
         rig.store.ingest(envelope("SessionStart", session: "new", ts: 40))
-        try await rig.settleHops { rig.ui.targets.contains { $0.target == .jump("new") } }
+        try await rig.settleHops("the new row to appear") { rig.ui.targets.contains { $0.target == .jump("new") } }
         try await rig.settleStable()
         #expect(rig.ui.hovered == .jump("b"))
         #expect(rig.controller.hit(CGPoint(x: b.x, y: b.y)) == .jump("b"))
@@ -399,7 +456,7 @@ import Testing
         #expect(rig.ui.frozen != nil)
         rig.store.ingest(envelope("SubagentStart", session: "a", ts: 40, extra: ["agent_id": "w1", "agent_type": "Explore"]))
         #expect(rig.store.sessions["a"]?.runningSubagentCount == 1)
-        try await rig.settleHops { rig.ui.targets.contains { $0.target == .jump("b") } }
+        try await rig.settleHops("row b to appear under the freeze") { rig.ui.targets.contains { $0.target == .jump("b") } }
         try await rig.settleStable()
         #expect(rig.ui.hovered == .jump("b"))
         #expect(rig.controller.hit(CGPoint(x: b.x, y: b.y)) == .jump("b"))
@@ -413,7 +470,7 @@ import Testing
         let laidOut = { [ui = rig.ui] in
             ui.targets.contains { $0.target == .agentTree("a") } && ui.targets.contains { $0.target == .jump("b") }
         }
-        try await rig.settleHops(laidOut)
+        try await rig.settleHops("row a's tree and row b to appear after reopening", laidOut)
         try await rig.settleStable()
         try #require(laidOut())
         #expect(abs(Self.middle(rig, "b").y - (b.y + AgentTreeLayout.summaryHeight)) < 2)
@@ -423,7 +480,7 @@ import Testing
         let rig = try await Rig()
         for id in ["a", "b", "n"] { rig.store.ingest(envelope("UserPromptSubmit", session: id, ts: 5, extra: ["prompt": "go"])) }
         rig.store.ingest(envelope("SubagentStart", session: "a", ts: 40, extra: ["agent_id": "w1", "agent_type": "Explore"]))
-        try await rig.settleHops { rig.ui.targets.contains { $0.target == .agentTree("a") } }
+        try await rig.settleHops("row a's tree to appear") { rig.ui.targets.contains { $0.target == .agentTree("a") } }
         try await rig.settleStable()
         let summary = try #require(rig.ui.targets.first { $0.target == .agentTree("a") }).rect
         let b = Self.middle(rig, "b")
@@ -436,7 +493,7 @@ import Testing
         let opened = { [ui = rig.ui] in
             ui.targets.contains { $0.target == .agentNode(session: "a", agent: "w1") } && ui.targets.contains { $0.target == .jump("b") }
         }
-        try await rig.settleHops(opened)
+        try await rig.settleHops("row a's opened tree and row b to appear", opened)
         try await rig.settleStable()
         try #require(opened())
         // The owner asked for the rows, so the freeze takes the open height and b moves down by one line.
@@ -465,7 +522,7 @@ import Testing
         rig.clock.value = 300
         rig.controller.noteScroll()
         rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))  // stands in for the list moving
-        try await rig.settleHops { rig.ui.hovered == .jump("b") }
+        try await rig.settleHops("row b to be highlighted") { rig.ui.hovered == .jump("b") }
         rig.clock.value = 300.05
         rig.click(a.x, a.y, at: 300.05)
         await rig.turn()
@@ -478,7 +535,7 @@ import Testing
         rig.point(a.x, a.y)
         rig.clock.value = 400
         rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))
-        try await rig.settleHops { rig.ui.hovered == .jump("b") }
+        try await rig.settleHops("row b to be highlighted") { rig.ui.hovered == .jump("b") }
         rig.clock.value = 400.05
         rig.point(a.x + 6, a.y)  // the owner re-aims, still on the row that is now there
         rig.clock.value = 400.1
@@ -525,7 +582,7 @@ import Testing
         rig.point(a.x, a.y)
         rig.clock.value = 500
         rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))
-        try await rig.settleHops { rig.ui.hovered == .jump("b") }
+        try await rig.settleHops("row b to be highlighted") { rig.ui.hovered == .jump("b") }
         rig.point(a.x + 1, a.y)
         rig.clock.value = 500.1
         rig.click(a.x + 1, a.y, at: 500.1)
@@ -554,7 +611,7 @@ import Testing
         rig.controller.set(.collapsed)
         rig.store.ingest(agentEnvelope("StopFailure", session: "a", ts: 10, extra: ["error": "rate limited"]))
         #expect(rig.ui.mode == .peek && rig.ui.peekID == "a")
-        try await mainActorWait { rig.ui.targets.contains { $0.target == .jump("a") } }
+        try await rig.settleHops("the peek row for a to appear") { rig.ui.targets.contains { $0.target == .jump("a") } }
         // From here on nothing runs the loop, so the view cannot replace these frames: the same
         // row sits under the pointer before and after the swap, and only the swap itself is timed.
         rig.ui.targets = [rig.row("b", y: 40)]
