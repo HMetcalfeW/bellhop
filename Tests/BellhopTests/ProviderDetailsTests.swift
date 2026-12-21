@@ -84,7 +84,15 @@ import Testing
         let disabled = UsageReading.agyDisabled(in: directory)
         try Data().write(to: disabled)
         #expect(usage.accountDetails(for: .agy, now: clock) == nil)
+        let late = agyPlan("Google AI Pro", at: clock)
         try FileManager.default.removeItem(at: disabled)
+        #expect(usage.accountDetails(for: .agy, now: clock) == nil, "the old plan does not return after reinstall")
+        usage.receive(late)
+        #expect(usage.accountDetails(for: .agy, now: clock) == nil, "a ping from before reinstall cannot restore the plan")
+        clock += 1
+        usage.receive(agyPlan("Google AI Ultra", at: clock))
+        #expect(usage.accountDetails(for: .agy, now: clock)?.plan == "Google AI Ultra", "old conflict history was cleared")
+
         try #require(UsageConsent.providerDetails.setEnabled(false, in: directory))
         #expect(usage.accountDetails(for: .agy, now: clock) == nil, "works before the file watch delivers its event")
         usage.receive(agyPlan("Google AI Pro", at: clock))

@@ -1204,6 +1204,8 @@ extension UsageHookProcessTests {
         rig.controller.perform(.settings(.toggleProviderDetails))
         #expect(rig.model.systemState.showProviderDetails)
         #expect(rig.model.systemState.providerDetailsError == SystemRows.providerDetailsRevokeError)
+        let failureSummary = SystemRows.usageSummary(rig.model.systemState)
+        #expect(failureSummary.needsAttention && failureSummary.text.contains("Needs attention"))
         #expect(UsageConsent.providerDetails.isEnabled(in: directory))
         #expect(TaskUsage(codexRoot: support, support: support).showProviderDetails == rig.usage.showProviderDetails)
         #expect(rig.usage.accountDetails(for: .agy, now: rig.clock.now()) == nil)
@@ -1215,6 +1217,8 @@ extension UsageHookProcessTests {
         rig.controller.perform(.settings(.toggleProviderDetails))
         #expect(!rig.model.systemState.showProviderDetails)
         #expect(rig.model.systemState.providerDetailsError == nil)
+        let retriedSummary = SystemRows.usageSummary(rig.model.systemState)
+        #expect(!retriedSummary.needsAttention && !retriedSummary.text.contains("Needs attention"))
         #expect(!TaskUsage(codexRoot: support, support: support).showProviderDetails)
     }
 

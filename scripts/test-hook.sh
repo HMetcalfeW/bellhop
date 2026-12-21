@@ -4361,8 +4361,9 @@ print(json.dumps({"cwd": "/work/example", "session_id": "s-fake-1", "conversatio
     "3p-weekly": {"remaining_fraction": 0.02, "reset_time": "2026-12-24T04:33:57Z", "reset_in_seconds": 530997},
     "gemini-5h": {"remaining_fraction": five, "reset_time": "2026-12-18T05:33:57Z", "reset_in_seconds": 16197},
     "gemini-weekly": {"remaining_fraction": week, "reset_time": "2026-12-24T04:33:57Z", "reset_in_seconds": 530997}},
-  "agent_state": "idle", "plan_tier": "example-plan-tier", "email": "someone@example.test", "terminal_width": 140}))
-' "$1" "$2"
+  "product": "antigravity", "agent_state": "idle", "plan_tier": sys.argv[3], "email": "someone@example.test",
+  "terminal_width": 140}))
+' "$1" "$2" "${3:-example-plan-tier}"
 }
 AGYFILE="$AGYUSAGE/agy.json"
 
@@ -4455,6 +4456,24 @@ assert len(rows) == 6 and [row['plan'] for row in plans] == ['Google AI Pro', No
 assert all(set(row)=={'kind','agent','plan','ts','refresh_quota'} and row['agent']=='agy'
            and row['refresh_quota'] is False for row in plans)"
 check "agy opted-in plan adds no file data" test "$(sum "$AGYFILE")" = "$before"
+
+(umask 077; : > "$AGYDETAILS")
+out="$(agyh agy-statusline <<<"$(agy_payload 0.65 0.8 Pro)" 2>&1)"; rc=$?
+check "agy opted-in changed quota and plan print nothing" test "$rc" -eq 0 -a -z "$out"
+agyh <<<'{"session_id":"agy-plan-quota-sentinel","hook_event_name":"Stop"}' >/dev/null 2>&1
+wait_lines 8 || bad "agy combined plan and quota sentinel received"
+check "agy sends a single plan ping with quota refresh and caches only the new windows" python3 -I -c "
+import json
+rows=[json.loads(line) for line in open('$OUT')]
+plan=rows[-2]
+assert len(rows) == 8
+assert set(plan)=={'kind','agent','plan','ts','refresh_quota'}
+assert (plan['kind'],plan['agent'],plan['plan']) == ('agy-plan','agy','Google AI Pro')
+assert plan['refresh_quota'] is True
+d=json.load(open('$AGYFILE'))
+assert set(d)=={'windows','seenAt'}
+assert [(w['minutes'],round(w['used'], 6)) for w in d['windows']]==[(300,35.0),(10080,20.0)]"
+rm -f "$AGYDETAILS"
 check "agy leaves no plan file" test "$(ls -A "$AGYUSAGE")" = agy.json
 stop_listener
 SOCK="$SUPPORT/bellhop.sock"

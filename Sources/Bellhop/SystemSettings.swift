@@ -592,7 +592,7 @@ enum SystemRows {
         let rows = usageRows(state)
         let count = rows.count(where: \.on)
         let usage = count == 0 ? "Off" : count == 1 ? "1 agent" : "\(count) agents"
-        let needsAttention = rows.contains { $0.error != nil }
+        let needsAttention = state.providerDetailsError != nil || rows.contains { $0.error != nil }
             || (claudeCostAvailable(state) && state.claudeCostError != nil)
         return (needsAttention ? usage + " · Needs attention" : usage, needsAttention)
     }

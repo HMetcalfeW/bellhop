@@ -557,6 +557,33 @@ import Testing
         #expect(usage.stripLines(now: Date()) == [.agy])
     }
 
+    @MainActor @Test func anAntigravityPlanPingAlsoRefreshesChangedQuotaWithoutStoringDetails() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let oldWindow = try #require(LimitWindow(minutes: 300, used: 30, reset: nil))
+        let newWindow = try #require(LimitWindow(minutes: 300, used: 45, reset: nil))
+        let newer = UsageReading(windows: [newWindow], seenAt: now)
+        let support = try supportWithAgyReading(newer)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let directory = support.appendingPathComponent("usage")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let usage = TaskUsage(codexRoot: support, support: support, agyStatus: .installed, clock: { now })
+        try #require(usage.setShowProviderDetails(true))
+        usage.record(UsageReading(windows: [oldWindow], seenAt: now.addingTimeInterval(-10)), for: UsageSource.agy)
+        let payload = Data(#"{"product":"antigravity","plan_tier":"Pro","email":"fixture@example.test"}"#.utf8)
+        let plan = try #require(AgyPlanReading(statusLine: payload, seenAt: now))
+        let data = try #require(plan.envelope(refreshQuota: true))
+        let envelope = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(envelope["refresh_quota"] as? Bool == true)
+        usage.receive(envelope)
+
+        #expect(await eventually { usage.readings[.agy] == newer })
+        #expect(usage.accountDetails(for: .agy, now: now)?.plan == "Google AI Pro")
+        let cached = try Data(contentsOf: directory.appendingPathComponent("agy.json"))
+        let json = try #require(JSONSerialization.jsonObject(with: cached) as? [String: Any])
+        #expect(Set(json.keys) == ["windows", "seenAt"])
+        #expect(try JSONDecoder().decode(UsageReading.self, from: cached) == newer)
+    }
+
     @MainActor @Test func theDisabledMarkerDropsAntigravitysReadingOnTheNextPing() async throws {
         let window = try #require(LimitWindow(minutes: 300, used: 30, reset: nil))
         let support = try supportWithAgyReading(UsageReading(windows: [window], seenAt: Date()))

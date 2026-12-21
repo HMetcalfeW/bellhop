@@ -175,6 +175,7 @@ final class TaskUsage {
     private var providerDetailsPaused = false
     @ObservationIgnored private var providerDetailsEnabledAt = Date.distantFuture
     @ObservationIgnored private var agyDetailsStartedAt = Date.distantPast
+    @ObservationIgnored private var agyDisabledObservedAt = Date.distantPast
     private var codexAccount: (details: CodexAccountDetails, seenAt: Date)?
     private var agyPlan: AgyPlanReading?
     private var recentAgyPlans: [String: Date] = [:]
@@ -285,9 +286,16 @@ final class TaskUsage {
     }
 
     private func clearAgyDetails() {
-        agyPlan = nil
-        recentAgyPlans.removeAll()
+        if agyPlan != nil { agyPlan = nil }
+        if !recentAgyPlans.isEmpty { recentAgyPlans.removeAll() }
         agyDetailsStartedAt = clock()
+    }
+
+    private func observedUsageDisabled(_ source: UsageSource) {
+        guard source == .agy else { return }
+        // The marker may already be gone by the next read. Drop the snapshot and reject older pings.
+        agyDisabledObservedAt = max(agyDisabledObservedAt, clock())
+        clearAgyDetails()
     }
 
     func estimatedCost(for session: AgentSession) -> SessionCostEstimate? {
@@ -377,8 +385,12 @@ final class TaskUsage {
             let disabled = FileManager.default.fileExists(atPath: control.disabledMarker(directory).path)
             DispatchQueue.main.async { [weak self] in
                 guard let self, control.revision == revision else { return }
-                if disabled { self.readings[source] = nil }
-                else { self.record(reading, for: source) }
+                if disabled {
+                    self.observedUsageDisabled(source)
+                    self.readings[source] = nil
+                } else {
+                    self.record(reading, for: source)
+                }
             }
         }
     }
@@ -458,6 +470,7 @@ final class TaskUsage {
         guard activeProviderDetailsConsent != nil, idleSourceEnabled(.agy),
               let reading = AgyPlanReading(usage: envelope),
               reading.seenAt >= max(providerDetailsEnabledAt, agyDetailsStartedAt),
+              reading.seenAt > agyDisabledObservedAt,
               (0...Self.accountDetailLifetime).contains(now.timeIntervalSince(reading.seenAt)) else { return }
         if reading.seenAt >= (agyPlan?.seenAt ?? .distantPast) { agyPlan = reading }
         // Concurrent status lines may disagree. Do not select an account by arrival order.
@@ -679,7 +692,12 @@ extension TaskUsage {
     private func idleSourceEnabled(_ source: UsageSource) -> Bool {
         guard shows(source) else { return false }
         guard let control = statusLines[source] else { return true }
-        return !control.changing && !FileManager.default.fileExists(atPath: control.disabledMarker(usageDirectory).path)
+        guard !control.changing else { return false }
+        guard !FileManager.default.fileExists(atPath: control.disabledMarker(usageDirectory).path) else {
+            observedUsageDisabled(source)
+            return false
+        }
+        return true
     }
 
     private func idleAttemptReadsLocal(for source: UsageSource) -> Bool {
