@@ -120,20 +120,27 @@ struct SessionFinderView: View {
 
     private func questionLine(_ questions: OpenQuestions) -> some View {
         let remaining = questions.count - 1
+        let stale = questions.otherPossiblyStaleCount
+        let age = Elapsed.format(now.timeIntervalSince(questions.since))
         return HStack(spacing: 6) {
             Text(questions.preview)
                 .lineLimit(1)
             if remaining > 0 {
-                Text("+\(remaining)")
+                Text(stale == 0 ? "+\(remaining)" : "+\(remaining) (\(stale) possibly stale)")
                     .monospacedDigit()
                     .fixedSize()
-                    .accessibilityLabel("\(remaining) more \(remaining == 1 ? "question" : "questions")")
+                    .accessibilityLabel(moreQuestionsLabel(remaining, possiblyStale: stale))
             }
-            Text("Waiting \(Elapsed.format(now.timeIntervalSince(questions.since)))")
+            Text(questions.previewPossiblyStale ? "\(RowText.possiblyStale) · \(age)" : "Waiting \(age)")
                 .monospacedDigit()
                 .fixedSize()
         }
         .font(.system(size: 11))
         .foregroundStyle(Theme.text2)
+    }
+
+    private func moreQuestionsLabel(_ count: Int, possiblyStale: Int) -> String {
+        let label = "\(count) more \(count == 1 ? "question" : "questions")"
+        return possiblyStale == 0 ? label : "\(label), \(possiblyStale) possibly stale"
     }
 }

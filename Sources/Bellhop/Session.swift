@@ -42,7 +42,11 @@ struct Attention: ToolAttentionContent {
 struct OpenQuestions: Equatable {
     let count: Int
     let since: Date
+    let previewPossiblyStale: Bool
+    let possiblyStaleCount: Int
     fileprivate let firstDetail: String?
+
+    var otherPossiblyStaleCount: Int { possiblyStaleCount - (previewPossiblyStale ? 1 : 0) }
 
     var preview: String {
         guard let firstDetail else { return "Question for you" }
@@ -250,7 +254,7 @@ struct AgentSession: Identifiable, Equatable {
     }
     /// The Codex worker model owns this request; root hook events only change their own requests.
     private var codexSubagentRequest: CodexSubagents.Request?
-    /// Every open worker request, not only the newest one, so a question under a newer approval still counts.
+    /// The latest attention request from each worker. The question index tracks every open ask separately.
     private var codexSubagentRequests: [CodexSubagents.Request] = []
     private var codexWorkerQuestions: [QuestionIndex.Request] = []
     var questionReceiptOrders: [UUID: UInt64] = [:]
@@ -324,7 +328,9 @@ struct AgentSession: Identifiable, Equatable {
     var openQuestions: OpenQuestions? {
         let index = QuestionIndex(sessions: [self])
         guard let first = index.entries.first else { return nil }
-        return OpenQuestions(count: index.count, since: first.at, firstDetail: first.text)
+        let possiblyStaleCount = index.entries.lazy.filter(\.possiblyStale).reduce(0) { $0 + $1.count }
+        return OpenQuestions(count: index.count, since: first.at, previewPossiblyStale: first.possiblyStale,
+                             possiblyStaleCount: possiblyStaleCount, firstDetail: first.text)
     }
 
     var questionRequests: [QuestionIndex.Request] {

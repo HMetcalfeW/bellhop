@@ -31,6 +31,8 @@ import Testing
         #expect(questions.count == 3)
         #expect(questions.preview == "Select the cache?")
         #expect(questions.since == at(1))
+        #expect(!questions.previewPossiblyStale)
+        #expect(questions.otherPossiblyStaleCount == 0)
 
         s.apply("PostToolUse", first, at: at(5))
         #expect(s.openQuestions?.count == 1)
@@ -39,6 +41,17 @@ import Testing
         s.apply("SubagentStop", ["agent_id": "builder"], at: at(6))
         #expect(s.openQuestions == nil)
         #expect(s.attention?.kind == .permission)
+    }
+
+    @Test func aDetachedGroupCountsEveryPossiblyStaleQuestionWithMissingWording() throws {
+        var s = session("detached")
+        s.apply("PreToolUse", ask("oversize", Array(repeating: "Use this fixture?", count: 9)), at: at(1))
+        s.possiblyStaleDetachedApproval = true
+        let questions = try #require(s.openQuestions)
+        #expect(questions.preview == "Question for you")
+        #expect(questions.previewPossiblyStale)
+        #expect(questions.count == 9)
+        #expect(questions.otherPossiblyStaleCount == 8)
     }
 
     @Test func finderKeepsQuestionResultsLiveAndPreservesTheRemainingSearchTerms() {
