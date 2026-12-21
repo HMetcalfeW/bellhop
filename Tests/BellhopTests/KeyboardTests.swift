@@ -1652,7 +1652,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         }
         if useMenu {
             let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (2)"))
-            _ = (show.target as AnyObject).perform(show.action!)
+            _ = (show.target as AnyObject).perform(show.action!, with: show)
         } else {
             controller.perform(.find)
             controller.ui.finderQuery = "is:follow-up"
@@ -1669,7 +1669,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         if useMenu {
             let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-            _ = (show.target as AnyObject).perform(show.action!)
+            _ = (show.target as AnyObject).perform(show.action!, with: show)
         } else {
             controller.ui.finderQuery += " claude"
         }
@@ -1714,7 +1714,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         if useMenu {
             let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-            _ = (show.target as AnyObject).perform(show.action!)
+            _ = (show.target as AnyObject).perform(show.action!, with: show)
         } else {
             controller.ui.finderQuery = "is:follow-up replacement"
         }

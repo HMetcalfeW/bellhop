@@ -339,18 +339,18 @@ import Testing
         let controller = rig.controller
         #expect(controller.ui.mode == .collapsed)
         let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-        _ = (show.target as AnyObject).perform(show.action!)
+        _ = (show.target as AnyObject).perform(show.action!, with: show)
         #expect(controller.ui.mode == .expanded && controller.ui.finderOpen)
         #expect(!controller.userOpened)
         #expect(controller.ui.finderQuery == "is:follow-up ")
         #expect(controller.keyRows() == [.jump("a")])
 
         controller.ui.finderQuery = "other"
-        _ = (show.target as AnyObject).perform(show.action!)
+        _ = (show.target as AnyObject).perform(show.action!, with: show)
         #expect(controller.ui.finderQuery == "is:follow-up ")
         try rig.choose("Clear Follow-up", removing: "a")
         controller.perform(.find)
-        _ = (show.target as AnyObject).perform(show.action!)
+        _ = (show.target as AnyObject).perform(show.action!, with: show)
         #expect(!controller.ui.finderOpen)
     }
 

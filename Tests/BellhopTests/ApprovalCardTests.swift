@@ -1347,7 +1347,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
                 let mark = try #require(controller.makeMenu(removing: "a").item(withTitle: "Mark for Follow-up"))
                 _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
                 let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-                _ = (show.target as AnyObject).perform(show.action!)
+                _ = (show.target as AnyObject).perform(show.action!, with: show)
             }
         }
 
