@@ -293,6 +293,16 @@ import Testing
         #expect(RowText.headerRight([failed]) == RowText.HeaderCount(text: "1 needs you", phase: .error))
     }
 
+    @Test func compactHeaderKeepsTheCountAndPhaseWhenControlsNeedTheSpace() {
+        var failed = session("failed")
+        run(&failed, [("StopFailure", ["error": "Timed out"])])
+        let mixed = RowText.headerRight([question(), failed], localWaiting: [], compact: true)
+        #expect(mixed == RowText.HeaderCount(text: "2", phase: .attention))
+        #expect(RowText.headerRight([failed], compact: true) == RowText.HeaderCount(text: "1", phase: .error))
+        #expect(RowText.headerRight([working(tool: "Edit")], compact: true) == RowText.HeaderCount(text: "1", phase: .working))
+        #expect(RowText.headerRight([], compact: true) == nil)
+    }
+
     @Test func peekBandShowsTheStateWordOrTheCount() {
         #expect(RowText.peekBand(question(), count: 1) == RowText.HeaderCount(text: "Question", phase: .attention))
         #expect(RowText.peekBand(question(), count: 2) == RowText.HeaderCount(text: "2 need you", phase: .attention))

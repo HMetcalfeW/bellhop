@@ -270,7 +270,8 @@ enum RowText {
     }
 
     /// "2 need you" in the needs-you palette, else "1 working", else nothing.
-    static func headerRight(_ sessions: [AgentSession], localWaiting: Set<String>? = nil, now: Date? = nil) -> HeaderCount? {
+    static func headerRight(_ sessions: [AgentSession], localWaiting: Set<String>? = nil, now: Date? = nil,
+                            compact: Bool = false) -> HeaderCount? {
         let attention: Int
         let need: Int
         if let localWaiting {
@@ -282,7 +283,8 @@ enum RowText {
             need = attention + sessions.filter { $0.phase == .error }.count
         }
         if need > 0 {
-            return HeaderCount(text: "\(need) need\(need == 1 ? "s" : "") you", phase: attention > 0 ? .attention : .error)
+            let text = compact ? String(need) : "\(need) need\(need == 1 ? "s" : "") you"
+            return HeaderCount(text: text, phase: attention > 0 ? .attention : .error)
         }
         let working = sessions.filter { session in
             guard session.phase == .working else { return false }
@@ -290,7 +292,7 @@ enum RowText {
             let age = now.timeIntervalSince(session.updatedAt)
             return session.updatedAt > .distantPast && age >= 0 && age < SessionReadout.staleAfter
         }.count
-        return working > 0 ? HeaderCount(text: "\(working) working", phase: .working) : nil
+        return working > 0 ? HeaderCount(text: compact ? String(working) : "\(working) working", phase: .working) : nil
     }
 
     /// The peek's band beside the camera: "Question", or "2 need you" when several folded in.

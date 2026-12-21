@@ -53,7 +53,9 @@ import Testing
             let ui = IslandUI()
             ui.mode = demo.mode
             let external = demo.prepare(ui, sessions: store, now: clock, support: support)
-            let signals = PinnedSignals.make(ui, store: store, snapshot: external.activeSnapshot())
+            let snapshot = external.activeSnapshot()
+            let signals = PinnedSignals.make(ui, snapshot: snapshot)
+            let brief = ReturnBriefPresentation.make(ui, store: store, snapshot: snapshot)
 
             switch demo {
             case .collapsed:
@@ -65,22 +67,27 @@ import Testing
                 #expect(RowText.wingCount(store.ordered) == .init(count: 12, phase: .working, pulses: false))
                 #expect(!ui.notices.isEmpty && signals.count == 12)
             case .pinned, .disclosed, .detailed:
-                #expect(signals.brief.isEmpty && signals.pinned.count == 4 && signals.hasDisclosure)
+                #expect(brief.isEmpty && signals.pinned.count == 4 && signals.hasDisclosure)
+                #expect(ui.destination == .signals)
                 #expect(signals.indicatorCount == 2)
                 #expect(signals.shownPinned.count == (demo == .disclosed ? 4 : 3))
                 #expect(signals.pinned.compactMap(\.date) == [
                     clock.addingTimeInterval(-60 * 60), clock.addingTimeInterval(-53 * 60),
                     clock.addingTimeInterval(-12 * 60), clock.addingTimeInterval(-12 * 60),
                 ])
-                #expect(signals.pinned.count { $0.signal?.detailOpen == true } == (demo == .detailed ? 1 : 0))
+                #expect(signals.pinned.count { $0.signal.detailOpen } == (demo == .detailed ? 1 : 0))
                 if demo == .detailed { #expect(ui.appearance.preferences.palette == .iris) }
-            case .returnBrief:
+            case .returnBrief, .returnClassic, .returnFocus:
                 #expect(ui.returnBrief.rows(store: store, external: external).count == 4)
-                #expect(signals.brief.compactMap { $0.signal?.receipt.key.id } == ["pr:42"])
-                #expect(signals.pinned.compactMap { $0.signal?.receipt.key.id } == ["pr:43", "pr:44", "pr:45"])
+                #expect(brief.duration == 47 * 60)
+                #expect(brief.rows.map(\.kind) == [.failed, .completed, .signal])
+                #expect(brief.question?.newCount == 2 && brief.question?.openCount == 3)
+                #expect(signals.pinned.map { $0.signal.receipt.key.id } == ["pr:43", "pr:44", "pr:45", "pr:42"])
                 #expect(signals.indicatorCount == 2)
-                let asking = try #require(store.ordered.first { $0.phase == .attention })
+                let askingID = try #require(brief.question?.entry.sessionID)
+                let asking = try #require(store.sessions[askingID])
                 #expect(ui.taskUsage?.estimatedCostLabel(for: asking) != nil)
+                #expect(brief.costSummary(ui, sessions: store.ordered)?.coverage == "1 of 5 sessions")
             }
         }
     }
