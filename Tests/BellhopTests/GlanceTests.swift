@@ -84,6 +84,27 @@ import Testing
         #expect(Metrics.leadingQuestion([session])?.text == "Which report?")
     }
 
+    @Test(arguments: [nil, "password=example-only-value"] as [String?])
+    func aSeparatePermissionWithoutSafeDetailStillHasAReadOnlyNotice(command: String?) throws {
+        var session = pending("overlap", since: at(2))
+        var permission: [String: Any] = ["tool_name": "Bash", "tool_use_id": "permission"]
+        permission["tool_input"] = command.map { ["command": $0] }
+        session.apply("PermissionRequest", permission, at: at(3))
+        #expect(session.attention?.kind == .permission)
+        #expect(session.attention?.detail == (command ?? ""))
+
+        let question = try #require(Metrics.leadingQuestion([session]))
+        let notice = SessionReadout.DetailLine(label: "Separate permission", text: "Review in session")
+        #expect(SessionReadout.detailLines(for: session, leadingQuestion: question) == [notice])
+        #expect(SessionDetailLayout(session: session, now: at(4), leadingQuestion: question).detailCapacity == 1)
+
+        session.apply("PreToolUse", ["tool_name": "ExitPlanMode", "tool_use_id": "plan"], at: at(4))
+        #expect(session.attention?.kind == .plan)
+        #expect(SessionReadout.detailLines(for: session, leadingQuestion: question) == [
+            .init(label: "Separate request", text: "Review in session"),
+        ])
+    }
+
     @Test func aFreshParentRequestDoesNotMakeATransferredWorkerQuestionCurrent() throws {
         var session = AgentSession(id: "root", at: at(1))
         session.agent = "codex"

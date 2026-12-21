@@ -92,9 +92,9 @@ struct SessionReadout: Identifiable, Equatable {
                let line = requestLine(attention, label: "Question") {
                 lines.append(line)
             }
-            if let attention = session.attention, attention.kind != .question,
-               let line = requestLine(attention, label: attention.kind == .permission ? "Separate permission" : "Separate request") {
-                lines.append(line)
+            if let attention = session.attention, attention.kind != .question {
+                let label = attention.isPermission ? "Separate permission" : "Separate request"
+                lines.append(requestLine(attention, label: label) ?? DetailLine(label: label, text: "Review in session"))
             }
         } else if session.phase == .attention, let attention = session.attention, let line = requestLine(attention) {
             lines.append(line)
