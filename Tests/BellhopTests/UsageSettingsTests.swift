@@ -187,11 +187,11 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let fake = FakeStatusLineHook.using(state: "installed")
         let usage = usage(fake, status: .installed)
         usage.record(reading(), for: .claude)
-        #expect(usage.stripLines(now: Date()) == [.claude])
+        #expect(usage.stripLines(now: Date()) == [.claude, .codex])
         let result = await change(usage, install: false)
         #expect(result.status == .absent && result.succeeded)
         #expect(fake.state == "absent")
-        #expect(!usage.shows(.claude) && usage.stripLines(now: Date()).isEmpty, "the cached reading is gone from the strip")
+        #expect(!usage.shows(.claude) && usage.stripLines(now: Date()) == [.codex], "the cached reading is gone from the strip")
     }
 
     @Test func aStatusLineOfTheUsersOwnIsNeverReplacedAndTheSwitchStaysOff() async {
@@ -220,7 +220,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         usage.record(reading(), for: .claude)
         let result = await change(usage, install: false)
         #expect(result.status == .installed && !result.succeeded)
-        #expect(usage.shows(.claude) && usage.stripLines(now: Date()) == [.claude], "still installed, still shown")
+        #expect(usage.shows(.claude) && usage.stripLines(now: Date()) == [.claude, .codex], "still installed, still shown")
     }
 
     @Test func aSecondChangeWhileOneRunsIsIgnored() async {
@@ -327,10 +327,13 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(UsageStrip.height(lines: none.stripLines(now: Date()).count) == 0)
     }
 
-    @Test func anAgentThatIsOnButHasNoReadingDrawsNoLine() {
-        #expect(usage(readings: [.codex]).stripLines(now: Date()) == [.codex])
-        #expect(usage(readings: [.claude]).stripLines(now: Date()) == [.claude])
-        #expect(usage(readings: []).stripLines(now: Date()).isEmpty)
+    @Test func enabledAgentsDrawLinesBeforeTheirFirstReading() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(usage(readings: [.codex]).stripLines(now: now) == [.claude, .codex])
+        #expect(usage(readings: [.claude]).stripLines(now: now) == [.claude, .codex])
+        #expect(usage(readings: []).stripLines(now: now) == [.claude, .codex])
+        #expect(usage(codex: false, readings: []).stripLines(now: now) == [.claude])
+        #expect(usage(claude: .absent, readings: []).stripLines(now: now) == [.codex])
     }
 
     @Test func claudeIsHiddenUntilTheStatusLineHasBeenReadAsInstalled() {
@@ -341,7 +344,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     }
 
     @Test func aReportedRateLimitCountsAsSomethingToShow() {
-        let usage = usage(readings: [])
+        let usage = usage(codex: false, readings: [])
         usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: Date())
         #expect(usage.stripLines(now: Date()) == [.claude])
     }

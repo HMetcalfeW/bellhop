@@ -276,13 +276,12 @@ import Testing
         controller.perform(.openUsage)
         #expect(controller.ui.destination == .glance)
 
-        let now = Date()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
         controller.wallClock = { now }
-        let sample = try #require(LimitWindow(minutes: 300, used: 16, reset: now.timeIntervalSince1970 + 3600))
         controller.taskUsage.showCodex = true
-        controller.taskUsage.record(UsageReading(windows: [sample], seenAt: now), for: UsageSource.codex)
         controller.ui.targets = [TargetFrame(target: .openUsage, rect: CGRect(x: 10, y: 300, width: 500, height: 32))]
         let ui = controller.ui
+        #expect(!controller.taskUsage.showClaudeCost && controller.taskUsage.readings.isEmpty)
         ui.approval = ApprovalDemo.realNotch.display(sessions: controller.store.ordered, at: now)
         ui.jumpRecovery = JumpRecovery(sessionID: "d1", issue: .automationDenied)
         let normal = Metrics.glanceLayout(ui, now: now)

@@ -34,7 +34,7 @@ import Testing
         #expect(usage.stripLines(now: now) == [.claude, .codex, .agy])
         #expect(usage.summary(for: .claude, now: now).tightestWindow?.resetsAt == claude.resetsAt)
         #expect(usage.summary(for: .codex, now: now).tightestWindow?.resetsAt == codex.resetsAt)
-        #expect(UsageStripReading(usage.summary(for: .agy, now: now), now: now).accessibilityValue == "74% remaining. Weekly.")
+        #expect(UsageStripReading(usage.summary(for: .agy, now: now), source: .agy, now: now).accessibilityValue == "74% remaining. Weekly.")
     }
 
     @Test func footerResetHelpShowsOnlyTheProvidersOwnReportedWindows() throws {
@@ -112,7 +112,7 @@ import Testing
         let long = try window(minutes, used: 45)
         let stale = UsageSummary(reading: UsageReading(windows: [long], seenAt: seenAt), failure: nil, now: now)
         #expect(UsageLabel.detail(stale, now: now) == "Stale · 36499d 23h ago")
-        #expect(UsageStripReading(stale, now: now) == .stale("Stale · 36499d 23h ago"))
+        #expect(UsageStripReading(stale, source: .claude, now: now) == .stale("Stale · 36499d 23h ago"))
         #expect(UsageStripReading.quota(long).status == "36499d 23h")
         #expect(UsageLabel.window(long, now: now).reset == "reset unknown")
     }
@@ -125,11 +125,11 @@ import Testing
         usage.record(UsageReading(windows: [active], seenAt: now.addingTimeInterval(-3600)), for: .codex)
         usage.record(UsageReading(windows: [], seenAt: now), for: .agy)
 
-        #expect(UsageStripReading(usage.summary(for: .claude, now: now), now: now) == .reset)
+        #expect(UsageStripReading(usage.summary(for: .claude, now: now), source: .claude, now: now) == .reset)
         let reset = usage.providerDetail(for: .claude, now: now)
         #expect(reset.reading?.windows == [expired])
         #expect(reset.state(of: expired, now: now) == .reset)
-        let staleReading = UsageStripReading(usage.summary(for: .codex, now: now), now: now)
+        let staleReading = UsageStripReading(usage.summary(for: .codex, now: now), source: .codex, now: now)
         #expect(staleReading == .stale("Stale · 1h ago"))
         #expect(staleReading.status == "Stale · 1h ago")
         let stale = usage.providerDetail(for: .codex, now: now)
@@ -138,20 +138,77 @@ import Testing
         let agy = usage.providerDetail(for: .agy, now: now)
         #expect(agy.reading == nil)
         #expect(agy.summary?.status == .missing)
-        let waiting = UsageStripReading(usage.summary(for: .agy, now: now), now: now)
+        let waiting = UsageStripReading(usage.summary(for: .agy, now: now), source: .agy, now: now)
         #expect(waiting.status == "Waiting for usage")
-        #expect(waiting.accessibilityValue == "No reading yet. Antigravity reports usage from its status line or an enabled idle check.")
+        #expect(waiting.accessibilityValue == "No reading yet. From the status line or an enabled idle check.")
+    }
+
+    @Test func waitingLinesStateWhichProviderCanSupplyAReading() throws {
+        let usage = testUsage(agy: .absent)
+        for (source, origin) in [(UsageSource.claude, "the status line"), (.codex, "local sessions")] {
+            let detail = usage.providerDetail(for: source, now: now)
+            let summary = try #require(detail.summary)
+            #expect(detail.reading == nil && summary.headroom == nil)
+            let waiting = UsageStripReading(summary, source: source, now: now)
+            #expect(waiting == .waiting(source))
+            #expect(waiting.status == "Waiting for usage")
+            #expect(waiting.accessibilityValue == "No reading yet. From \(origin) or an enabled idle check.")
+        }
+    }
+
+    @Test func footerButtonSpeaksWaitingProvidersAndRealZeroPercentSeparately() throws {
+        let usage = testUsage(agy: .absent)
+        let spent = try window(300, used: 100, resetsIn: 3600)
+        usage.record(UsageReading(windows: [spent], seenAt: now), for: .codex)
+        let details = usage.stripLines(now: now).map { usage.providerDetail(for: $0, now: now) }
+        let label = UsageStrip.accessibilityLabel(details, now: now)
+        #expect(label == "Usage. Claude. No reading yet. From the status line or an enabled idle check. Codex. 0% remaining. 5h.")
     }
 
     @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
         let usage = testUsage()
         let active = try window(300, used: 70, resetsIn: 1800)
-        usage.record(UsageReading(windows: [active], seenAt: now.addingTimeInterval(-30)), for: .claude)
-        usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: now)
-        #expect(UsageStripReading(usage.summary(for: .claude, now: now), now: now) == .limit)
+        let quotaTime = now.addingTimeInterval(-9 * 60)
+        let reportTime = now.addingTimeInterval(-2 * 60)
+        usage.record(UsageReading(windows: [active], seenAt: quotaTime), for: .claude)
+        usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: reportTime)
+        let summary = usage.summary(for: .claude, now: now)
+        #expect(summary.quotaSeenAt == quotaTime && summary.limitReportedAt == reportTime)
+        let currentReport = UsageStripReading(summary, source: .claude, now: now)
+        #expect(currentReport.accessibilityValue == "Rate limit reported, 2m ago.")
         #expect(usage.providerDetail(for: .claude, now: now).state(of: active, now: now) == .previous)
         let later = now.addingTimeInterval(901)
-        #expect(UsageStripReading(usage.summary(for: .claude, now: later), now: later) == .stale("Stale · 15m ago"))
+        let pastReport = UsageStripReading(usage.summary(for: .claude, now: later), source: .claude, now: later)
+        #expect(pastReport.accessibilityValue == "Past rate limit report, 17m ago.")
+        usage.record(UsageReading(windows: [active], seenAt: now), for: .claude)
+        let replacement = usage.summary(for: .claude, now: now)
+        #expect(replacement.limitReportedAt == nil && replacement.quotaSeenAt == now)
+        #expect(UsageStripReading(replacement, source: .claude, now: now) == .quota(active))
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func thePanelDrawsTheRateLimitReportsOwnAge(hasPreviousAllowance: Bool) throws {
+        let usage = testUsage(codex: false, agy: .absent)
+        if hasPreviousAllowance {
+            let allowance = try window(300, used: 70, resetsIn: 1800)
+            usage.record(UsageReading(windows: [allowance], seenAt: now.addingTimeInterval(-9 * 60)), for: .claude)
+        }
+        func render(reportMinutesAgo: Double) throws -> Shot {
+            let reportTime = now.addingTimeInterval(-reportMinutesAgo * 60)
+            usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: reportTime)
+            let summary = usage.summary(for: .claude, now: now)
+            #expect(summary.limitReportedAt == reportTime)
+            #expect(summary.quotaSeenAt == (hasPreviousAllowance ? now.addingTimeInterval(-9 * 60) : nil))
+            let panel = UsagePanel(usage: usage, now: now)
+                .frame(width: Metrics.expandedWidth)
+                .background(Color.black)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(Snapshot.render(panel, scale: 1)))
+        }
+        let olderReport = try render(reportMinutesAgo: 8)
+        let newerReport = try render(reportMinutesAgo: 2)
+        #expect(!olderReport.isEqual(to: newerReport))
     }
 
     @Test func disabledDetailDropsItsCachedReadingAndLastReadTime() throws {

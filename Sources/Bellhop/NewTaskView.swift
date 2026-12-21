@@ -35,7 +35,7 @@ enum UsageLabel {
     }
 
     static func detail(_ summary: UsageSummary, now: Date, compact: Bool = false) -> String {
-        let age = summary.seenAt.map { duration(now.timeIntervalSince($0)) + " ago" } ?? ""
+        let age = (summary.limitReportedAt ?? summary.quotaSeenAt).map { ageSince($0, now: now) } ?? ""
         switch summary.status {
         case .missing: return "No usage reading"
         case .reset: return compact ? "Reset · \(age)" : "Reset · reading \(age)"
@@ -45,15 +45,23 @@ enum UsageLabel {
     }
 
     static func readAge(_ seenAt: Date, now: Date) -> String {
-        "Read \(duration(now.timeIntervalSince(seenAt))) ago"
+        "Read \(ageSince(seenAt, now: now))"
     }
 
-    struct WaitingLine: Equatable {
-        let text: String
-        let detail: String
+    static func ageSince(_ date: Date, now: Date) -> String {
+        "\(duration(now.timeIntervalSince(date))) ago"
     }
 
-    static let waitingLine = WaitingLine(text: "No reading yet", detail: "Antigravity reports usage from its status line or an enabled idle check")
+    static let waitingTitle = "No reading yet"
+
+    static func waitingDetail(for source: UsageSource) -> String {
+        let origin = source == .codex ? "local sessions" : "the status line"
+        return "From \(origin) or an enabled idle check"
+    }
+
+    static func rateLimitTitle(isStale: Bool) -> String {
+        isStale ? "Past rate limit report" : "Rate limit reported"
+    }
 
     static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }
