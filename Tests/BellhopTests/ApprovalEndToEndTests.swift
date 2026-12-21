@@ -412,6 +412,7 @@ private final class Harness {
         if let tool { extra["tool_name"] = tool }
         if let input { extra["tool_input"] = input }
         if let agentID { extra["agent_id"] = agentID }
+        if let thread = agent.thread(worker: false) { extra["transcript_path"] = thread }
         var line = envelope(name, session: session ?? agent.sessionID, ts: eventTime, extra: extra)
         line["agent"] = agent.bucket
         eventTime += 1

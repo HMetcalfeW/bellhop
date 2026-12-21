@@ -31,6 +31,8 @@ final class ApprovalCoordinator {
         let agent: String
         let sessionID: String
         let agentID: String?
+        /// Codex workers can share a session id and omit `agent_id`.
+        let legacyThread: String?
         let tool: String
         /// SHA-256 of the whole input; nil for an oversize request, which carries none.
         let digest: String?
@@ -253,9 +255,12 @@ final class ApprovalCoordinator {
     private func makeFacts(_ parsed: Parsed) -> Facts {
         let lifetime = parsed.timing.expiry
         let matching = parsed.toolInput.map { $0.filter { $0.key != "description" } }
+        let legacyThread = parsed.agent == AgentID.codex.rawValue && parsed.tool == "Bash" && parsed.agentID == nil
+            ? CodexWorkerAttention.legacyThreadKey(for: parsed.transcriptPath) : nil
         return Facts(
             rid: Base64URL.encode(randomBytes(16)), agent: parsed.agent, sessionID: parsed.sessionID,
-            agentID: parsed.agentID, tool: parsed.tool, digest: parsed.toolInput.flatMap { canonicalDigest($0) },
+            agentID: parsed.agentID, legacyThread: legacyThread, tool: parsed.tool,
+            digest: parsed.toolInput.flatMap { canonicalDigest($0) },
             matchDigest: matching.flatMap { canonicalDigest($0) },
             exp: Int(clock.now.timeIntervalSince1970) + lifetime, deadline: clock.uptime + TimeInterval(lifetime))
     }
@@ -466,19 +471,33 @@ final class ApprovalCoordinator {
 
     // MARK: - End conditions
 
-    /// A session event the fast path forwarded. It ends the waiting requests the event shows were
-    /// answered or abandoned, for both channels. A wrong match is safe either way: ending a
-    /// request that is still open only removes its card, and the terminal prompt is still there.
+    /// A session event the fast path forwarded. It ends waiting requests the event shows were
+    /// answered or abandoned, for both channels.
     func sessionMoved(agent: String, sessionID: String, agentID: String?, event: String, tool: String?,
-                      input: [String: Any]?) {
+                      input: [String: Any]?, transcriptPath: String? = nil) {
         let session = live.filter { $0.facts.agent == agent && $0.facts.sessionID == sessionID }
         switch event {
         case "PostToolUse", "PostToolUseFailure":
             guard let tool else { return }
             let same = session.filter { $0.facts.agentID == agentID && $0.facts.tool == tool }
             let wanted = input.flatMap { canonicalDigest($0.filter { $0.key != "description" }) }
-            let hit = wanted.flatMap { wanted in same.first { $0.facts.matchDigest == wanted } } ?? same.first
-            if let hit { endUnanswered(hit, "session_moved") }
+            if agent == AgentID.codex.rawValue, tool == "Bash" {
+                // A parallel command can finish while another still needs permission. The event hook
+                // clips long commands, and an oversize waiter may have omitted this very command.
+                guard let command = input?["command"] as? String, !command.isEmpty,
+                      !HookDialect.isClippedToolInputString(command), let wanted else { return }
+                let thread = agentID == nil ? CodexWorkerAttention.legacyThreadKey(for: transcriptPath) : nil
+                let possible = same.filter {
+                    let requestThread = $0.facts.legacyThread
+                    return (requestThread == nil || thread == nil || requestThread == thread)
+                        && ($0.facts.matchDigest == nil || $0.facts.matchDigest == wanted)
+                }
+                guard possible.count == 1, let hit = possible.first,
+                      hit.facts.legacyThread == thread, hit.facts.matchDigest == wanted else { return }
+                endUnanswered(hit, "session_moved")
+            } else if let hit = wanted.flatMap({ wanted in same.first { $0.facts.matchDigest == wanted } }) ?? same.first {
+                endUnanswered(hit, "session_moved")
+            }
         case "Stop", "StopFailure", "Interrupt", "UserPromptSubmit", "SessionEnd":
             for waiter in session { endUnanswered(waiter, "session_moved") }
         case "SubagentStop":

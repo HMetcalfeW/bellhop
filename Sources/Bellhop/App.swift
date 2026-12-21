@@ -211,7 +211,7 @@ extension ApprovalCoordinator {
         else { return }
         sessionMoved(agent: envelope["agent"] as? String ?? AgentID.claude.rawValue, sessionID: sessionID,
                      agentID: AgentSession.agentID(event), event: name, tool: event["tool_name"] as? String,
-                     input: event["tool_input"] as? [String: Any])
+                     input: event["tool_input"] as? [String: Any], transcriptPath: CodexRollout.transcriptPath(in: event))
     }
 }
 

@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -1313,31 +1314,149 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 
     // MARK: end conditions, for a Claude and a Codex request each
 
-    @Test(arguments: ["claude", "codex"])
-    func aToolEventEndsTheRequestWhoseInputMatchesElseTheOldestOfThatTool(agent: String) async throws {
+    @Test(arguments: [("claude", "Bash"), ("codex", "Edit")])
+    func otherToolEventsMatchInputOrEndTheOldestOfThatTool(agent: String, tool: String) async throws {
         let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
-        // Codex adds `description` to the request; its tool event does not carry it.
-        func request(_ command: String) -> WaiterProbe {
-            rig.send(ApprovalLines.waiter(tool: "Bash", input: ["command": command, "description": "run \(command)"],
+        let key = tool == "Bash" ? "command" : "file_path"
+        func request(_ value: String) -> WaiterProbe {
+            rig.send(ApprovalLines.waiter(tool: tool, input: [key: value],
                                           cwd: rig.project, agent: agent))
         }
-        let one = request("echo one"), two = request("echo two"), three = request("echo three")
+        let one = request("one"), two = request("two"), three = request("three")
         let ids = rig.coordinator.localRequests.map(\.id)
 
-        moved(rig, "PostToolUse", agent: agent, tool: "Bash", input: ["command": "echo two"])
+        moved(rig, "PostToolUse", agent: agent, tool: tool, input: [key: "two"])
         #expect(two.unanswered && one.finishes.isEmpty && three.finishes.isEmpty)
         #expect(rig.coordinator.localRequests.map(\.id) == [ids[0], ids[2]])
         #expect(rig.log.events(.localAnswer).first?.rid == ids[1] && rig.log.reasons(.localAnswer) == ["session_moved"])
 
-        // A clipped input matches none: the oldest goes.
-        moved(rig, "PostToolUseFailure", agent: agent, tool: "Bash", input: ["command": "echo th"])
+        moved(rig, "PostToolUseFailure", agent: agent, tool: tool, input: [key: "another"])
         #expect(one.unanswered && three.finishes.isEmpty)
-        moved(rig, "PostToolUse", agent: agent, tool: "Bash")
+        moved(rig, "PostToolUse", agent: agent, tool: tool)
         #expect(three.unanswered)
         #expect(rig.log.reasons(.localAnswer) == ["session_moved", "session_moved", "session_moved"])
-        moved(rig, "PostToolUse", agent: agent, tool: "Bash")
+        moved(rig, "PostToolUse", agent: agent, tool: tool)
         #expect(rig.log.events(.localAnswer).count == 3 && rig.coordinator.localRequests.isEmpty)
         for probe in [one, two, three] { #expect(probe.finishes.count == 1) }
+    }
+
+    @Test(arguments: ["PostToolUse", "PostToolUseFailure"])
+    func anotherCodexBashCommandLeavesThePendingApprovalsUntilTheirOwnCompletions(event: String) throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        func request(_ command: String) -> WaiterProbe {
+            rig.send(ApprovalLines.waiter(tool: "Bash", input: ["command": command, "description": "run \(command)"],
+                                          cwd: rig.project, agent: "codex"))
+        }
+        let one = request("echo one"), two = request("echo two…")
+        let cards = rig.coordinator.localRequests
+        try #require(cards.count == 2)
+
+        moved(rig, event, agent: "codex", tool: "Bash", input: ["command": "echo unrelated"])
+        #expect(one.finishes.isEmpty && two.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == cards)
+        #expect(rig.log.events(.localAnswer).isEmpty)
+
+        moved(rig, event, agent: "codex", tool: "Bash", input: ["command": "echo two…"])
+        #expect(two.unanswered && one.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == [cards[0]])
+        moved(rig, event, agent: "codex", tool: "Bash", input: ["command": "echo one"])
+        #expect(one.unanswered && two.unanswered)
+        #expect(rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.events(.localAnswer).compactMap(\.rid) == [cards[1].id, cards[0].id])
+    }
+
+    @Test func codexWorkersWithIdenticalCommandsKeepSeparateWaiters() throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        let firstPath = "/tmp/rollout-2026-12-20T12-00-00-01000000-0000-0000-0000-000000000001.jsonl"
+        let secondPath = "/tmp/rollout-2026-12-20T12-00-00-01000000-0000-0000-0000-000000000002.jsonl"
+        func envelope(_ event: String, path: String?) -> [String: Any] {
+            let request = event == "PermissionRequest"
+            var input = ["command": "echo worker"]
+            if request { input["description"] = "Check worker output" }
+            var hook: [String: Any] = [
+                "hook_event_name": event, "session_id": "session-1", "cwd": rig.project,
+                "permission_mode": "default", "tool_name": "Bash", "tool_input": input,
+            ]
+            hook["transcript_path"] = path
+            if !request { hook["tool_use_id"] = "worker-call" }
+            return ["v": 1, "agent": "codex", "event": hook]
+        }
+        let first = rig.send(ApprovalLines.waiter(envelope("PermissionRequest", path: firstPath)))
+        let second = rig.send(ApprovalLines.waiter(envelope("PermissionRequest", path: secondPath)))
+        let cards = rig.coordinator.localRequests
+        try #require(cards.count == 2)
+
+        rig.coordinator.sessionMoved(envelope: envelope("PostToolUse", path: secondPath))
+        #expect(second.unanswered && first.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == [cards[0]])
+        rig.coordinator.sessionMoved(envelope: envelope("PostToolUseFailure", path: secondPath))
+        rig.coordinator.sessionMoved(envelope: envelope("PostToolUseFailure", path: nil))
+        #expect(first.finishes.isEmpty && rig.coordinator.localRequests == [cards[0]])
+        rig.coordinator.sessionMoved(envelope: envelope("PostToolUseFailure", path: firstPath))
+        #expect(first.unanswered && second.unanswered)
+        #expect(rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.events(.localAnswer).compactMap(\.rid) == [cards[1].id, cards[0].id])
+    }
+
+    @Test func aCodexBashEventWithoutACommandKeepsAnApprovableWaiterUntilDisconnect() throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        let probe = rig.send(rig.bashLine("echo pending", agent: "codex"))
+        let card = try #require(rig.coordinator.localRequests.first)
+        try #require(card.canAllow)
+
+        moved(rig, "PostToolUse", agent: "codex", tool: "Bash")
+        moved(rig, "PostToolUseFailure", agent: "codex", tool: "Bash", input: ["description": "missing command"])
+        #expect(probe.finishes.isEmpty && rig.coordinator.localRequests == [card])
+        #expect(rig.log.events(.localAnswer).isEmpty)
+
+        probe.gone?()
+        #expect(probe.unanswered && rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.reasons(.localAnswer) == ["waiter_gone"])
+    }
+
+    @Test func aHookClippedCodexBashEventCannotMatchAWholeCommandEndingInAnEllipsis() throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        let command = "echo " + String(repeating: "x", count: 1600)
+        let trimmed = try #require(HookDialect.claudeV1.event(from: ["tool_input": ["command": command]]))
+        let input = try #require(trimmed["tool_input"] as? [String: String])
+        let clipped = try #require(input["command"])
+        try #require(HookDialect.isClippedToolInputString(clipped) && clipped != command)
+        let unrelated = rig.send(rig.bashLine("echo unrelated", agent: "codex"))
+        let samePrefix = rig.send(rig.bashLine(clipped, agent: "codex"))
+        let cards = rig.coordinator.localRequests
+        try #require(cards.count == 2 && cards[0].canAllow)
+
+        moved(rig, "PostToolUseFailure", agent: "codex", tool: "Bash", input: input)
+        #expect(unrelated.finishes.isEmpty && samePrefix.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == cards)
+        #expect(rig.log.events(.localAnswer).isEmpty)
+
+        moved(rig, "Stop", agent: "codex")
+        #expect(unrelated.unanswered && samePrefix.unanswered && rig.coordinator.localRequests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func anAmbiguousCodexBashCompletionLeavesBothWaitersForTheirOwnCleanup(oversize: Bool) throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        let shown = rig.send(rig.bashLine("echo pending", agent: "codex"))
+        let other = rig.send(ApprovalLines.waiter(tool: "Bash", input: oversize ? nil : [
+            "command": "echo pending", "description": "A second call",
+        ], cwd: rig.project, agent: "codex", oversize: oversize))
+        let cards = rig.coordinator.localRequests
+        try #require(cards.count == 2 && cards[0].canAllow)
+        #expect(cards[1].canAllow == !oversize)
+
+        moved(rig, "PostToolUse", agent: "codex", tool: "Bash", input: ["command": "echo pending"])
+        #expect(shown.finishes.isEmpty && other.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == cards)
+        #expect(rig.log.events(.localAnswer).isEmpty)
+
+        other.gone?()
+        #expect(other.unanswered && shown.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == [cards[0]])
+        shown.gone?()
+        #expect(shown.unanswered && rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.reasons(.localAnswer) == ["waiter_gone", "waiter_gone"])
     }
 
     @Test(arguments: ["claude", "codex"])
