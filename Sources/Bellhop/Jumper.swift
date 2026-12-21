@@ -46,6 +46,7 @@ enum JumpLog {
         case .returnBriefQuestion?: "returnBriefQuestion"
         case .returnBriefAllQuestions?: "returnBriefAllQuestions"
         case .returnBriefCost?: "returnBriefCost"
+        case .backToReturnBrief?: "backToReturnBrief"
         case .openSignals?: "openSignals"
         case .dismissReturnBrief?: "dismissReturnBrief"
         case .externalNotice(let action, _)?:

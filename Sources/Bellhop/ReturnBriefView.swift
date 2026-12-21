@@ -53,6 +53,18 @@ struct ReturnBriefPresentation {
     let question: Question?
     let rows: [Row]
 
+    func spokenDuration(locale: Locale = .current) -> String {
+        guard duration >= 60 else { return "Away for less than a minute" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = locale
+        let formatter = DateComponentsFormatter()
+        formatter.calendar = calendar
+        formatter.allowedUnits = [.hour, .minute]
+        formatter.unitsStyle = .full
+        formatter.zeroFormattingBehavior = .dropAll
+        return formatter.string(from: duration).map { "Away for \($0)" } ?? "While you were away"
+    }
+
     var isEmpty: Bool { question == nil && rows.isEmpty }
     private var questionHeight: CGFloat { question.map { $0.height + 8 } ?? 0 }
     var contentHeight: CGFloat {
@@ -72,6 +84,7 @@ struct ReturnBriefPresentation {
 
     static func make(_ ui: IslandUI, store: SessionStore, snapshot: ExternalNoticeStore.ActiveSnapshot?) -> Self {
         guard ui.approval.open == nil, ui.approval.waiting.isEmpty, ui.permissionReview == nil,
+              ui.returnBrief.inspection == nil,
               let duration = ui.returnBrief.presentedDuration else { return .empty }
         let index = store.questionIndex
         let newQuestions = ui.returnBrief.presentedQuestions(in: index)
@@ -83,34 +96,29 @@ struct ReturnBriefPresentation {
                                 openCount: index.count)
             }
         }
-        let changes = ui.returnBrief.presentedRows(store: store, snapshot: snapshot)
+        let outcomes = ui.returnBrief.outcomes(in: store)
         let questionSessions = Set(newQuestions.map(\.sessionID))
-        let titles = changes.isEmpty ? [:] : SessionLabels.titles(store.ordered)
+        let titles = outcomes.isEmpty ? [:] : SessionLabels.titles(store.ordered)
 
-        func outcome(_ id: String, kind: Row.Kind, status: String, item: ReturnBriefRow) -> Row? {
+        let results = outcomes.compactMap { outcome -> Row? in
+            let id = outcome.id
             guard !questionSessions.contains(id), let session = store.sessions[id],
                   let context = store.sessionContext(for: id) else { return nil }
-            let result = kind == .failed ? session.lastMessage : session.turnSummary ?? session.lastMessage.map(RowText.firstSentence)
+            let status = outcome.failed ? "Failed" : "Finished"
+            let result = outcome.failed ? session.lastMessage : session.turnSummary ?? session.lastMessage.map(RowText.firstSentence)
             let detail = result.flatMap { SmartText.sanitize($0, limit: 220) }
-            return Row(target: .returnBriefSession(id: id, context: context), kind: kind,
+            return Row(target: .returnBriefSession(id: id, context: context), kind: outcome.failed ? .failed : .completed,
                        title: titles[id] ?? session.displayTitle ?? SessionLabels.placeholder,
                        detail: [status, detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                       date: ui.returnBrief.eventDate(for: item, store: store))
+                       date: outcome.at)
         }
 
-        let rows = changes.compactMap { item -> Row? in
-            switch item {
-            case .ask: return nil
-            case .failed(let id): return outcome(id, kind: .failed, status: "Failed", item: item)
-            case .completed(let id): return outcome(id, kind: .completed, status: "Finished", item: item)
-            case .signal(let notice):
-                let signal = PinnedSignals.Signal(notice, detailOpen: false)
-                return Row(target: .returnBriefSignal(signal.receipt), kind: .signal, title: notice.notice.title,
-                           detail: "\(signal.reason) · \(signal.source)", date: notice.receivedAt)
-            }
+        let signals = ui.returnBrief.signals(in: snapshot).map { notice in
+            let signal = PinnedSignals.Signal(notice, detailOpen: false)
+            return Row(target: .returnBriefSignal(signal.receipt), kind: .signal, title: notice.notice.title,
+                       detail: "\(signal.reason) · \(signal.source)", date: notice.receivedAt)
         }
-        let failures = rows.filter { $0.kind == .failed }
-        return Self(duration: duration, question: question, rows: failures + rows.filter { $0.kind != .failed })
+        return Self(duration: duration, question: question, rows: results + signals)
     }
 }
 
@@ -166,7 +174,7 @@ struct ReturnBriefView: View {
                 Text(brief.duration < 60 ? "<1 min" : Elapsed.format(brief.duration))
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(Theme.text2)
-                    .accessibilityLabel("Away for \(Elapsed.format(brief.duration))")
+                    .accessibilityLabel(brief.spokenDuration())
                 HeaderDisc(symbol: "xmark", hot: ui.hovered == .dismissReturnBrief,
                            target: .dismissReturnBrief, label: "Dismiss return briefing", weight: .semibold)
             }

@@ -91,6 +91,10 @@ final class IslandUI {
     var unavailableSignalDestination: IslandTarget?
     var signalsExpanded = false
     let returnBrief = ReturnBrief()
+    var onInvalidBriefInspection: (() -> Void)?
+    var briefInspectionShowing: Bool {
+        destination == .glance && returnBrief.inspection != nil && approval.open == nil && approval.waiting.isEmpty && permissionReview == nil
+    }
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
     /// When the alert that opened the current peek series began; `PeekPolicy` counts alerts from it.
@@ -681,6 +685,7 @@ struct IslandView: View {
 
     private func island(now: Date) -> some View {
         let sessions = store.ordered
+        let invalidBriefInspection = ui.returnBrief.inspection.map { store.sessionContext(for: $0.id) != $0.context } ?? false
         MainActor.assumeIsolated { _ = externalStore?.notices }
         let signalSnapshot = externalStore?.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
@@ -716,6 +721,9 @@ struct IslandView: View {
             }
             .onChange(of: sessions) { _, next in
                 ui.reconcileAgentTree(in: next)
+            }
+            .onChange(of: invalidBriefInspection) { _, invalid in
+                if invalid { ui.onInvalidBriefInspection?() }
             }
     }
 
@@ -922,6 +930,7 @@ struct UpdateMark: View {
 // MARK: - Header and peek
 
 struct HeaderBar: View {
+    @Environment(\.islandFullStateColors) private var fullStateColors
     let ui: IslandUI
     let sessions: [AgentSession]
     /// Running subagents across all sessions.
@@ -930,6 +939,8 @@ struct HeaderBar: View {
     var signalCount = 0
     var markedSignals = 0
     var briefShowing = false
+
+    private var wingWidth: CGFloat { (Metrics.expandedWidth - ui.notch.width) / 2 - 8 }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -942,6 +953,7 @@ struct HeaderBar: View {
                     .lineLimit(1)
                     .accessibilityAddTraits(.isHeader)
                     .modifier(IslandAccessibilityFocus(destination: .heading, enabled: !briefShowing))
+                    .frame(maxWidth: signalCount > 0 ? max(0, wingWidth - 20) : nil, alignment: .leading)
             }
             Spacer(minLength: ui.notch.width + 16)
             // The words end 8 pt before the gear's disc, which sits 2 pt inside its 28 pt target.
@@ -979,13 +991,23 @@ struct HeaderBar: View {
     @ViewBuilder private func headerStatus(_ status: RowText.HeaderCount) -> some View {
         if signalCount > 0 {
             let buttons: CGFloat = ui.newTaskModel == nil ? 3 : 4
-            let room = max(0, (Metrics.expandedWidth - ui.notch.width) / 2 - 18 - 6 - buttons * 28 - 8)
+            let room = max(0, wingWidth - 18 - 6 - buttons * 28)
             ViewThatFits(in: .horizontal) {
                 StateWord(text: status.text, phase: status.phase).fixedSize()
-                if let short = RowText.headerRight(sessions, localWaiting: ui.approval.waiting, now: now, compact: true) {
-                    StateWord(text: short.text, phase: short.phase).fixedSize()
+                if let short = RowText.headerRight(sessions, localWaiting: ui.approval.waiting, now: now, compact: true),
+                   let symbol = short.symbol {
+                    HStack(spacing: 3) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(hex: short.phase.islandTintHex(fullStateColors: fullStateColors)))
+                            .fixedSize()
+                        Text(short.text)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.text1)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                    }
                 }
-                Color.clear.frame(width: 0)
             }
             .frame(maxWidth: room, alignment: .trailing)
             .accessibilityElement(children: .ignore)
@@ -1000,9 +1022,11 @@ struct IslandDestinationHeader: View {
     let title: String
     let destination: IslandDestination
     let ui: IslandUI
+    var backTarget: IslandTarget? = nil
+    var backLabel = "Back"
 
     var body: some View {
-        IslandDestinationTitle(title: title, destination: destination, ui: ui)
+        IslandDestinationTitle(title: title, destination: destination, ui: ui, backTarget: backTarget, backLabel: backLabel)
             .frame(maxWidth: max(0, (Metrics.expandedWidth - ui.notch.width) / 2 - 28), alignment: .leading)
             .padding(.leading, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1014,11 +1038,14 @@ private struct IslandDestinationTitle: View {
     let title: String
     let destination: IslandDestination
     let ui: IslandUI
+    var backTarget: IslandTarget? = nil
+    var backLabel = "Back"
 
     var body: some View {
+        let back = backTarget ?? .navigationBack(destination)
         HStack(spacing: 6) {
-            HeaderDisc(symbol: "chevron.left", hot: ui.hovered == .navigationBack(destination),
-                       target: .navigationBack(destination), label: "Back", weight: .semibold)
+            HeaderDisc(symbol: "chevron.left", hot: ui.hovered == back,
+                       target: back, label: backLabel, weight: .semibold)
                 .fixedSize()
             Text(title)
                 .font(Theme.islandDestinationTitle)
@@ -1299,6 +1326,9 @@ struct ExpandedView: View {
         VStack(spacing: 0) {
             if ui.destination == .signals {
                 IslandDestinationHeader(title: "Pinned Signals", destination: .signals, ui: ui)
+            } else if ui.briefInspectionShowing {
+                IslandDestinationHeader(title: "Session Details", destination: .glance, ui: ui,
+                                        backTarget: .backToReturnBrief, backLabel: "Back to briefing")
             } else if let referenceDate {
                 header(at: referenceDate)
             } else {

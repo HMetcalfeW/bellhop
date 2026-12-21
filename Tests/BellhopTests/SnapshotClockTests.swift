@@ -78,7 +78,6 @@ import Testing
                 #expect(signals.pinned.count { $0.signal.detailOpen } == (demo == .detailed ? 1 : 0))
                 if demo == .detailed { #expect(ui.appearance.preferences.palette == .iris) }
             case .returnBrief, .returnClassic, .returnFocus:
-                #expect(ui.returnBrief.rows(store: store, external: external).count == 4)
                 #expect(brief.duration == 47 * 60)
                 #expect(brief.rows.map(\.kind) == [.failed, .completed, .signal])
                 #expect(brief.question?.newCount == 2 && brief.question?.openCount == 3)
@@ -88,6 +87,9 @@ import Testing
                 let asking = try #require(store.sessions[askingID])
                 #expect(ui.taskUsage?.estimatedCostLabel(for: asking) != nil)
                 #expect(brief.costSummary(ui, sessions: store.ordered)?.coverage == "1 of 5 sessions")
+            case .returnSessionDetails:
+                #expect(brief.isEmpty && ui.briefInspectionShowing)
+                #expect(ui.returnBrief.inspection?.id == "failed" && ui.sessionDetails["failed"] != nil)
             }
         }
     }

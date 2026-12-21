@@ -19,11 +19,20 @@ import Testing
         }
 
         var brief: ReturnBrief { ui.returnBrief }
-        var rows: [ReturnBriefRow] { brief.rows(store: store, external: external) }
-
-        var signals: [StoredExternalNotice] {
+        var presentation: ReturnBriefPresentation {
+            ReturnBriefPresentation.make(ui, store: store, snapshot: external.activeSnapshot())
+        }
+        var rows: [ReturnBriefPresentation.Row] { presentation.rows }
+        var question: ReturnBriefPresentation.Question? { presentation.question }
+        var sessionIDs: [String] {
             rows.compactMap {
-                if case .signal(let signal) = $0 { return signal }
+                if case .returnBriefSession(let id, _) = $0.target { return id }
+                return nil
+            }
+        }
+        var signalIDs: [String] {
+            rows.compactMap {
+                if case .returnBriefSignal(let receipt) = $0.target { return receipt.key.id }
                 return nil
             }
         }
@@ -68,13 +77,16 @@ import Testing
         #expect(h.rows.isEmpty)
 
         h.sample(false, 16)
-        #expect(h.rows == [.ask("ask"), .completed("retried"), .failed("failed")])
-        #expect(h.rows.map { h.brief.eventDate(for: $0, store: h.store) } == [at(5), at(11), at(8)])
+        h.brief.presentOnOpen()
+        #expect(h.question?.entry.sessionID == "ask" && h.question?.entry.at == at(5))
+        #expect(h.sessionIDs == ["failed", "retried"])
+        #expect(h.rows.map(\.kind) == [.failed, .completed])
+        #expect(h.rows.map(\.date) == [at(8), at(11)])
         h.send("PostToolUse", "ask", 17, extra: askQuestion)
         h.send("UserPromptSubmit", "failed", 18)
         h.send("Stop", "new", 19)
-        #expect(h.rows == [.completed("retried")])
-        h.brief.dismiss()
+        #expect(h.sessionIDs == ["retried"] && h.question == nil)
+        h.brief.endPresentation()
         h.sample(false, 20)
         #expect(h.rows.isEmpty)
     }
@@ -105,14 +117,15 @@ import Testing
         h.sample(true, 1)
         h.send("PreToolUse", "s", 1, extra: second)
         h.sample(false, 1)
-        #expect(h.rows == [.ask("s")])
-        #expect(h.brief.eventDate(for: .ask("s"), store: h.store) == at(1))
+        h.brief.presentOnOpen()
+        #expect(h.question?.entry.sessionID == "s")
+        #expect(h.question?.entry.at == at(1))
         h.send("PostToolUse", "s", 2, extra: second)
         #expect(h.store.sessions["s"]?.phase == .attention)
-        #expect(h.rows.isEmpty)
+        #expect(h.presentation.isEmpty)
     }
 
-    @Test func askAgeUsesTheNewestQualifyingOpenRequest() {
+    @Test func questionAgeUsesTheQualifyingRequestInsideTheFixedWindow() {
         let h = Fixture()
         let first = askQuestion.merging(["tool_use_id": "first"]) { _, value in value }
         let second = askQuestion.merging(["tool_use_id": "second"]) { _, value in value }
@@ -123,10 +136,11 @@ import Testing
         h.send("PreToolUse", "s", 4, extra: second)
         h.sample(false, 5)
         h.send("PreToolUse", "s", 6, extra: third)
-        #expect(h.rows == [.ask("s")])
-        #expect(h.brief.eventDate(for: .ask("s"), store: h.store) == at(4))
+        h.brief.presentOnOpen()
+        #expect(h.question?.entry.sessionID == "s")
+        #expect(h.question?.entry.at == at(4))
         h.send("PostToolUse", "s", 7, extra: second)
-        #expect(h.brief.eventDate(for: .ask("s"), store: h.store) == nil)
+        #expect(h.presentation.isEmpty)
     }
 
     @Test(arguments: [true, false])
@@ -135,7 +149,9 @@ import Testing
         h.sample(true, 0)
         h.send("Stop", "s", 1)
         h.sample(false, 2)
-        #expect(h.rows == [.completed("s")])
+        h.brief.presentOnOpen()
+        #expect(h.sessionIDs == ["s"])
+        #expect(h.rows.map(\.kind) == [.completed])
 
         let tool: [String: Any] = ["tool_name": "Bash", "tool_use_id": "new", "tool_input": ["command": "pwd"]]
         h.send("PreToolUse", "s", 3, extra: tool)
@@ -164,9 +180,14 @@ import Testing
             "tool_input": ["command": "pwd"],
         ])
         h.sample(false, 9)
-        #expect(h.rows == [.ask("codex"), .ask("claude")])
+        h.brief.presentOnOpen()
+        #expect(h.question?.entry.sessionID == "claude")
+        #expect(h.question?.entry.at == at(4))
+        #expect(h.rows.isEmpty)
+        #expect(h.store.briefActivity["codex"]?.requests.values.map(\.at) == [at(8)])
         h.send("Stop", "codex", 10, agent: "codex", extra: ["agent_id": "child"])
-        #expect(h.rows == [.ask("claude")])
+        #expect(h.store.briefActivity["codex"]?.requests.isEmpty ?? true)
+        #expect(h.question?.entry.sessionID == "claude")
     }
 
     @Test func deferredCodexEventUsesTheOriginalReceiptWindow() {
@@ -182,9 +203,10 @@ import Testing
         h.send("Stop", id, 3, agent: "codex", extra: ["transcript_path": path])
         #expect(store.sessions[id] == nil)
         h.sample(false, 4)
-        #expect(h.rows.isEmpty)
+        h.brief.presentOnOpen()
+        #expect(h.presentation.isEmpty)
         while !jobs.isEmpty { jobs.removeFirst()() }
-        #expect(h.rows == [.completed(id)])
+        #expect(h.sessionIDs == [id] && h.rows.first?.kind == .completed && h.rows.first?.date == at(3))
     }
 
     @Test(arguments: [(false, false), (true, true), (true, false)])
@@ -222,12 +244,23 @@ import Testing
         deadlines.removeFirst()()
         #expect(store.sessions[id] != nil)
         h.sample(false, 4)
-        #expect(h.rows == (worker ? [.ask(id)] : []))
+        h.brief.presentOnOpen()
+        #expect(h.presentation.isEmpty)
+        let provisionalOrders = Set(store.briefActivity[id]?.requests.values.map(\.receiptOrder) ?? [])
+        if worker {
+            #expect(provisionalOrders.count == 1)
+            #expect(store.briefActivity[id]?.requests.values.map(\.at) == [at(3)])
+        }
 
         while !jobs.isEmpty { jobs.removeFirst()() }
-        let expected: ReturnBriefRow = worker ? .ask(hostVisible ? root : id) : .completed(id)
-        #expect(h.rows == [expected])
-        #expect(h.brief.eventDate(for: expected, store: store) == at(3))
+        if worker {
+            let owner = hostVisible ? root : id
+            #expect(Set(store.briefActivity[owner]?.requests.values.map(\.receiptOrder) ?? []) == provisionalOrders)
+            #expect(Set(store.briefActivity[owner]?.requests.values.map(\.at) ?? []) == [at(3)])
+            #expect(h.presentation.isEmpty)
+        } else {
+            #expect(h.sessionIDs == [id] && h.rows.first?.kind == .completed && h.rows.first?.date == at(3))
+        }
     }
 
     @Test func removingASessionClearsItsOutcomeAcrossIDReuse() {
@@ -235,7 +268,8 @@ import Testing
         h.sample(true, 0)
         h.send("Stop", "used-again", 1)
         h.sample(false, 2)
-        #expect(h.rows == [.completed("used-again")])
+        h.brief.presentOnOpen()
+        #expect(h.sessionIDs == ["used-again"] && h.rows.first?.kind == .completed)
         h.send("SessionEnd", "used-again", 3)
         h.send("SessionStart", "used-again", 4)
         #expect(h.store.sessions["used-again"] != nil)
@@ -253,13 +287,14 @@ import Testing
         h.publish([old, new])
         h.publish([notice("other")], source: "other")
         h.sample(false, 2)
-        #expect(h.signals.map(\.id) == ["new"])
-        #expect(h.signals.first?.receivedAt == Date(timeIntervalSince1970: 100))
+        h.brief.presentOnOpen()
+        #expect(h.signalIDs == ["new"])
+        #expect(h.rows.first?.date == Date(timeIntervalSince1970: 100))
 
         h.publish([old, notice("new", title: "Refreshed"), notice("arrived-after-return")])
-        #expect(h.signals.map(\.notice.title) == ["Refreshed"])
+        #expect(h.rows.map(\.title) == ["Refreshed"])
         h.publish([old, notice("new", version: "replacement")])
-        #expect(h.signals.isEmpty)
+        #expect(h.signalIDs.isEmpty)
         #expect(h.external.activeNoticesSnapshot().contains { $0.id == "new" })
     }
 
@@ -281,10 +316,10 @@ import Testing
         h.sample(true, 0)
         h.publish(notices, source: source)
         h.sample(false, 1)
-        #expect(h.signals.map(\.id) == ["gh:repo:100:pr:42"])
-        h.publish(notices, source: source)
-        #expect(h.signals.count == 1)
         h.brief.presentOnOpen()
+        #expect(h.signalIDs == ["gh:repo:100:pr:42"])
+        h.publish(notices, source: source)
+        #expect(h.signalIDs.count == 1)
         let snapshot = h.external.activeSnapshot()
         let recap = ReturnBriefPresentation.make(h.ui, store: h.store, snapshot: snapshot)
         let pins = PinnedSignals.make(h.ui, snapshot: snapshot)
@@ -293,7 +328,7 @@ import Testing
         #expect(pins.indicatorCount == 1)
         #expect(!StatusItemContent.make([], now: h.time, signalCount: pins.indicatorCount).isIdle)
         h.external.dismiss(source: source, id: try #require(notices.first?.id))
-        #expect(h.signals.isEmpty)
+        #expect(h.signalIDs.isEmpty)
     }
 
     @Test func briefDismissalAndListenerRestartDoNotDismissActiveSignals() {
@@ -302,17 +337,19 @@ import Testing
         h.sample(true, 0)
         h.publish([notice("quiet")])
         h.sample(false, 1)
-        #expect(h.signals.map(\.id) == ["quiet"])
-        h.brief.dismiss()
-        #expect(h.signals.isEmpty)
+        h.brief.presentOnOpen()
+        #expect(h.signalIDs == ["quiet"])
+        h.brief.endPresentation()
+        #expect(h.signalIDs.isEmpty)
         #expect(h.external.activeNoticesSnapshot().map(\.id) == ["quiet"])
 
         h.sample(true, 2)
         h.publish([notice("restarted")])
         h.sample(false, 3)
-        #expect(h.signals.map(\.id) == ["restarted"])
+        h.brief.presentOnOpen()
+        #expect(h.signalIDs == ["restarted"])
         h.external.activate()
-        #expect(h.signals.isEmpty)
+        #expect(h.signalIDs.isEmpty)
         #expect(h.external.activeNoticesSnapshot().map(\.id) == ["restarted"])
     }
 
@@ -323,11 +360,12 @@ import Testing
         h.sample(true, 0)
         h.publish([notice("expires"), notice("dismissed")])
         h.sample(false, 1)
-        #expect(h.signals.map(\.id) == ["dismissed", "expires"])
+        h.brief.presentOnOpen()
+        #expect(h.signalIDs == ["dismissed", "expires"])
         h.external.dismiss(source: "doorman", id: "dismissed")
-        #expect(h.signals.map(\.id) == ["expires"])
+        #expect(h.signalIDs == ["expires"])
         clock.withLock { $0 = 200 }
-        #expect(h.signals.isEmpty)
+        #expect(h.signalIDs.isEmpty)
     }
 
     @Test func pendingRequestIdentityDoesNotChangeWorkerSnapshotsOrEquality() throws {

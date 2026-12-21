@@ -617,12 +617,13 @@ enum Snapshot {
         case collapsed = "collapsed-real-notch", crowded = "crowded-real-notch"
         case pinned, disclosed, detailed = "detail-iris", returnBrief = "return-brief-dune"
         case returnClassic = "return-brief-classic", returnFocus = "return-brief-focus"
+        case returnSessionDetails = "return-session-details-dune"
 
         var fileName: String { "19-signals-\(rawValue)" }
         var mode: IslandMode { self == .collapsed || self == .crowded ? .collapsed : .expanded }
         private var returnPalette: AppearancePreferences.Palette? {
             switch self {
-            case .returnBrief: .dune
+            case .returnBrief, .returnSessionDetails: .dune
             case .returnClassic: .classic
             case .returnFocus: .focus
             default: nil
@@ -675,6 +676,12 @@ enum Snapshot {
                 ui.returnBrief.sample(isAway: false, store: sessions, external: external)
                 ui.returnBrief.presentOnOpen()
                 if self == .returnFocus { ui.availableSettingsHeight = 315 }
+                if self == .returnSessionDetails, let session = sessions.sessions["failed"],
+                   let context = sessions.sessionContext(for: session.id),
+                   let readout = SessionReadout.make([session], now: now, home: support.path).first {
+                    ui.returnBrief.inspection = ReturnBrief.Inspection(id: session.id, context: context, openedDetails: true)
+                    ui.sessionDetails[session.id] = SessionDetailLayout(readout)
+                }
             } else {
                 switch self {
                 case .collapsed:

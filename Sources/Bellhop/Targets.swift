@@ -39,6 +39,7 @@ enum IslandTarget: Hashable {
     case returnBriefQuestion(QuestionIndex.Entry.ID)
     case returnBriefAllQuestions
     case returnBriefCost
+    case backToReturnBrief
     case dismissReturnBrief
     case approval(ApprovalAction)  // a control of the approval card or of a stub under it
     case approvalSessionDetails(String)
@@ -101,7 +102,7 @@ enum IslandTarget: Hashable {
     var isReturnBriefTarget: Bool {
         switch self {
         case .returnBriefSession, .returnBriefSignal, .returnBriefQuestion, .returnBriefAllQuestions,
-             .returnBriefCost, .dismissReturnBrief: true
+             .returnBriefCost, .backToReturnBrief, .dismissReturnBrief: true
         default: false
         }
     }
@@ -170,7 +171,7 @@ enum IslandTarget: Hashable {
              .usageCostDetails: true
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .openSignals, .signalsDisclosure, .returnBriefSession, .returnBriefSignal,
-             .returnBriefQuestion, .returnBriefAllQuestions, .returnBriefCost, .dismissReturnBrief,
+             .returnBriefQuestion, .returnBriefAllQuestions, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
         case .question: true
         case .settings(let action): action.inList
@@ -191,7 +192,7 @@ enum IslandTarget: Hashable {
         case .settings(let action):
             action.inList ? .subMode : nil
         case .open, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
-             .newTask, .notice, .openSignals, .signalsDisclosure, .returnBriefCost, .dismissReturnBrief,
+             .newTask, .notice, .openSignals, .signalsDisclosure, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil
         }

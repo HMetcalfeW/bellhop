@@ -1246,6 +1246,45 @@ private final class ExternalControllerRig {
 
 @MainActor
 @Suite struct PinnedSignalsTests {
+    @Test func backRestoresFocusToTheHeaderPinButton() {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        controller.perform(.openSignals)
+        #expect(controller.ui.destination == .signals)
+        controller.perform(.navigationBack(.signals))
+        #expect(controller.ui.destination == .glance)
+        #expect(controller.ui.hovered == .openSignals && controller.ui.keyHighlighted)
+        #expect(controller.ui.navigationFocus?.focus == .target(.openSignals))
+    }
+
+    @Test func inspectingAnOutcomeHidesAndRejectsTheHeaderPinActionUntilBack() throws {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        rig.store.clock = { t0 }
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        controller.ui.returnBrief.willSleep(store: rig.store, external: rig.externalStore)
+        rig.store.ingest(agentEnvelope("Stop", session: "finished", ts: 1))
+        rig.store.clock = { at(601) }
+        controller.ui.returnBrief.sample(isAway: false, store: rig.store, external: rig.externalStore)
+        controller.set(.collapsed)
+        controller.set(.expanded)
+
+        let context = try #require(rig.store.sessionContext(for: "finished"))
+        let outcome = IslandTarget.returnBriefSession(id: "finished", context: context)
+        #expect(controller.keyRows().contains(.openSignals))
+        controller.perform(outcome)
+        try #require(controller.ui.briefInspectionShowing)
+        #expect(!controller.keyRows().contains(.openSignals))
+        controller.perform(.openSignals)
+        #expect(controller.ui.briefInspectionShowing)
+        controller.perform(.backToReturnBrief)
+        #expect(controller.keyRows().contains(.openSignals))
+        #expect(controller.ui.hovered == outcome)
+    }
+
     @Test func threePinnedRowsExpandToTheStoreLimitAndEscapeReturnsToThree() {
         let rig = ExternalControllerRig()
         let controller = rig.controller
@@ -1342,7 +1381,7 @@ private final class ExternalControllerRig {
         notifications.post(name: NSWorkspace.willSleepNotification, object: nil)
         #expect(rig.putSnapshot([beforeSleep, duringSleep]) == .snapshotOK(accepted: 2))
         #expect(presence.thresholds == [300])
-        #expect(controller.ui.returnBrief.rows(store: rig.store, external: rig.externalStore).isEmpty)
+        #expect(controller.keyRows().filter(\.isReturnBriefTarget).isEmpty)
 
         presence.away = false
         notifications.post(name: NSWorkspace.didWakeNotification, object: nil)
@@ -1351,10 +1390,12 @@ private final class ExternalControllerRig {
         let pinned = rig.externalStore.activeNoticesSnapshot()
         let storedBeforeSleep = try #require(pinned.first { $0.id == beforeSleep.id })
         let storedDuringSleep = try #require(pinned.first { $0.id == duringSleep.id })
-        let expected: [ReturnBriefRow] = wasAlreadyAway
-            ? [.signal(storedDuringSleep), .signal(storedBeforeSleep)]
-            : [.signal(storedDuringSleep)]
-        #expect(controller.ui.returnBrief.rows(store: rig.store, external: rig.externalStore) == expected)
+        let expected: [IslandTarget] = wasAlreadyAway
+            ? [.returnBriefSignal(SignalReceipt(storedDuringSleep)), .returnBriefSignal(SignalReceipt(storedBeforeSleep))]
+            : [.returnBriefSignal(SignalReceipt(storedDuringSleep))]
+        controller.set(.collapsed)
+        controller.set(.expanded)
+        #expect(controller.keyRows().filter(\.isReturnBriefTarget) == [.dismissReturnBrief] + expected)
     }
 
     @Test func expandingSamplesReturnPresenceOnlyAfterMonitoringStarts() {
@@ -1374,7 +1415,7 @@ private final class ExternalControllerRig {
         #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
         presence.away = false
         #expect(presence.thresholds == [300])
-        #expect(controller.ui.returnBrief.rows(store: rig.store, external: rig.externalStore).isEmpty)
+        #expect(controller.ui.returnBrief.presentedDuration == nil)
 
         controller.set(.expanded)
         #expect(presence.thresholds == [300, 300])
@@ -2608,12 +2649,17 @@ private final class ExternalControllerRig {
         }
     }
 
-    @Test func numberHotkeysStayScopedToLiveSessionRowsAndDeleteDismissesExternalNotices() {
+    @Test func numberHotkeysStayScopedToLiveSessionRowsAndDeleteDismissesExternalNotices() async throws {
         let rig = ExternalControllerRig()
         var jumpedSessionIDs: [String] = []
         rig.controller.runJump = { session, done in
             jumpedSessionIDs.append(session.id)
             done(nil)
+        }
+        func drainQueuedJumps() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
         }
         rig.addDirectClaudeSession("live-1", pid: 7201, cwd: "/tmp/worktrees/one", ts: 1)
         rig.addDirectClaudeSession("live-2", pid: 7202, cwd: "/tmp/worktrees/two", ts: 2)
@@ -2633,6 +2679,9 @@ private final class ExternalControllerRig {
 
         // Pressing "1" jumps to `live-1`, NEVER firing `ext-1`!
         rig.controller.handle(.jumpIndex(0))
+        await drainQueuedJumps()
+        try #require(jumpedSessionIDs == ["live-1"])
+        #expect(rig.controller.ui.mode == .collapsed)
         #expect(rig.openedPRs.isEmpty, "digit hotkeys must never activate external notices")
         // Re-expand after `startLiveJump` collapsed the island.
         rig.controller.set(.expanded, opener: .click)
@@ -2642,9 +2691,12 @@ private final class ExternalControllerRig {
         #expect(rig.openedPRs.isEmpty)
 
         rig.controller.perform(.openSignals)
+        try #require(rig.controller.ui.destination == .signals)
         rig.controller.handle(.jumpIndex(0))
         rig.controller.perform(.jump("live-2"))
+        await drainQueuedJumps()
         #expect(jumpedSessionIDs == ["live-1"])
+        #expect(rig.controller.ui.mode == .expanded && rig.controller.ui.destination == .signals)
         // Scrolled-out, unmeasured, or non-`.externalSignals` external notice cannot be deleted by key
         // when `.externalSignals` viewport clips it.
         rig.controller.ui.scrollRegions[.externalSignals] = CGRect(x: 0, y: 40, width: 560, height: 80)

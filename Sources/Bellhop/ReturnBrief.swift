@@ -2,17 +2,23 @@ import BellhopSupport
 import Foundation
 import Observation
 
-enum ReturnBriefRow: Equatable {
-    case ask(String)
-    case completed(String)
-    case failed(String)
-    case signal(StoredExternalNotice)
-}
-
 @Observable
 final class ReturnBrief {
     static let idleThreshold: TimeInterval = 5 * 60
-    private typealias SessionChange = (row: ReturnBriefRow, at: Date, id: String, needsReply: Bool)
+
+    struct Outcome {
+        let id: String
+        let failed: Bool
+        let at: Date
+    }
+
+    struct Inspection {
+        let id: String
+        let context: UUID
+        let openedDetails: Bool
+
+        var opener: IslandTarget { .returnBriefSession(id: id, context: context) }
+    }
 
     private struct Boundary {
         let at: Date
@@ -52,6 +58,7 @@ final class ReturnBrief {
     private var pending: Absence?
     private var presented: Absence?
     private var latestAbsenceStart: Boundary?
+    var inspection: Inspection?
 
     func sample(isAway: Bool, store: SessionStore, external: ExternalNoticeStore) {
         if isAway {
@@ -80,11 +87,9 @@ final class ReturnBrief {
         pending = nil
     }
 
-    func endPresentation() { presented = nil }
-
-    func dismiss() {
-        pending = nil
-        endPresentation()
+    func endPresentation() {
+        presented = nil
+        inspection = nil
     }
 
     var presentedDuration: TimeInterval? { presented.map { max(0, $0.end.at.timeIntervalSince($0.start.at)) } }
@@ -94,9 +99,23 @@ final class ReturnBrief {
         return index.entries.filter(presented.includes)
     }
 
-    func presentedRows(store: SessionStore, snapshot: ExternalNoticeStore.ActiveSnapshot?) -> [ReturnBriefRow] {
+    func outcomes(in store: SessionStore) -> [Outcome] {
         guard let presented else { return [] }
-        return rows(store: store, snapshot: snapshot, absence: presented, includeRequests: false)
+        let sessions = store.sessions
+        return store.briefActivity.compactMap { id, activity -> Outcome? in
+            guard let session = sessions[id], let outcome = activity.outcome, !outcome.awaitingClassification,
+                  presented.includes(outcome.event), session.basePhase == (outcome.failed ? .error : .yourTurn) else { return nil }
+            return Outcome(id: id, failed: outcome.failed, at: outcome.event.at)
+        }.sorted { lhs, rhs in
+            if lhs.failed != rhs.failed { return lhs.failed }
+            if lhs.at != rhs.at { return lhs.at > rhs.at }
+            return lhs.id < rhs.id
+        }
+    }
+
+    func signals(in snapshot: ExternalNoticeStore.ActiveSnapshot?) -> [StoredExternalNotice] {
+        guard let presented, let snapshot, snapshot.generation == presented.end.signals.generation else { return [] }
+        return snapshot.notices.reversed().filter(presented.includes)
     }
 
     func newQuestionIDs(in index: QuestionIndex) -> Set<QuestionIndex.Entry.ID> {
@@ -108,53 +127,4 @@ final class ReturnBrief {
         })
     }
 
-    func rows(store: SessionStore, external: ExternalNoticeStore) -> [ReturnBriefRow] {
-        rows(store: store, snapshot: external.activeSnapshot())
-    }
-
-    func rows(store: SessionStore, snapshot: ExternalNoticeStore.ActiveSnapshot?) -> [ReturnBriefRow] {
-        guard let absence = presented ?? pending else { return [] }
-        return rows(store: store, snapshot: snapshot, absence: absence, includeRequests: true)
-    }
-
-    private func rows(store: SessionStore, snapshot: ExternalNoticeStore.ActiveSnapshot?,
-                      absence: Absence, includeRequests: Bool) -> [ReturnBriefRow] {
-        let sessions = store.sessions
-        let changes = store.briefActivity.compactMap { id, activity -> SessionChange? in
-            guard let session = sessions[id] else { return nil }
-            return sessionChange(for: session, activity: activity, absence: absence, includeRequests: includeRequests)
-        }.sorted { lhs, rhs in
-            if lhs.needsReply != rhs.needsReply { return lhs.needsReply }
-            if lhs.at != rhs.at { return lhs.at > rhs.at }
-            return lhs.id < rhs.id
-        }
-        guard let snapshot, snapshot.generation == absence.end.signals.generation else { return changes.map(\.row) }
-        return changes.map(\.row) + snapshot.notices.reversed().filter(absence.includes).map(ReturnBriefRow.signal)
-    }
-
-    func eventDate(for row: ReturnBriefRow, store: SessionStore) -> Date? {
-        switch row {
-        case .ask(let id), .completed(let id), .failed(let id):
-            guard let absence = presented ?? pending, let session = store.sessions[id], let activity = store.briefActivity[id],
-                  let change = sessionChange(for: session, activity: activity, absence: absence,
-                                             includeRequests: presented == nil),
-                  change.row == row else { return nil }
-            return change.at
-        case .signal(let signal):
-            return signal.receivedAt
-        }
-    }
-
-    private func sessionChange(for session: AgentSession, activity: SessionStore.BriefActivity,
-                               absence: Absence, includeRequests: Bool) -> SessionChange? {
-        if includeRequests {
-            let request = session.briefRequests.compactMap { activity.requests[$0.id] }
-                .filter(absence.includes).map(\.at).max()
-            if let request { return (.ask(session.id), request, session.id, true) }
-        }
-        guard let outcome = activity.outcome, !outcome.awaitingClassification, absence.includes(outcome.event),
-              session.basePhase == (outcome.failed ? .error : .yourTurn) else { return nil }
-        let row: ReturnBriefRow = outcome.failed ? .failed(session.id) : .completed(session.id)
-        return (row, outcome.event.at, session.id, false)
-    }
 }

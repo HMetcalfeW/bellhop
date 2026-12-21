@@ -103,6 +103,8 @@ import Testing
         #expect(question.newLabel == "2 new questions" && question.openLabel == "View all 3 questions")
 
         h.ui.hovered = question.leadingTarget
+        h.controller.handle(.space)
+        #expect(h.ui.destination == .glance)
         h.controller.handle(.activate)
         #expect(h.ui.destination == .glance)
         h.ui.keyHighlighted = true
@@ -136,30 +138,105 @@ import Testing
         h.controller.set(.expanded)
         #expect(h.brief.rows.map(\.kind) == [.failed, .completed])
         let first = try #require(h.brief.rows.first)
+        let second = try #require(h.brief.rows.last)
         #expect(first.detail.contains("The fixture timed out."))
         h.controller.runJump = { _, _ in Issue.record("Outcome activated a terminal") }
         h.controller.perform(first.target)
         #expect(h.ui.destination == .glance && h.brief.isEmpty)
         #expect(h.ui.sessionDetails["failed"] != nil)
         #expect(h.ui.scrollRequest?.target == .sessionDetails("failed"))
+        #expect(h.controller.keyRows().contains(.backToReturnBrief))
+        h.controller.handle(.close)
+        #expect(h.ui.sessionDetails["failed"] == nil)
+        #expect(h.brief.rows.map(\.target) == [first.target, second.target])
+        #expect(h.ui.hovered == first.target && h.ui.keyHighlighted)
+        #expect(h.ui.navigationFocus?.focus == .target(first.target))
+
+        h.controller.perform(second.target)
+        #expect(h.ui.sessionDetails["retried"] != nil)
+        h.controller.perform(.backToReturnBrief)
+        #expect(h.ui.hovered == second.target)
+        #expect(h.ui.sessionDetails["retried"] == nil)
     }
 
-    @Test func newerAbsenceIsPendingWhileTheOpenBriefKeepsItsOriginalWindow() {
+    @Test func newerAbsenceIsPendingWhileTheOpenBriefKeepsItsOriginalWindow() throws {
         let h = Fixture()
         h.leave(at: 1)
         h.send("Stop", to: "first", at: 101)
         h.comeBack(at: 601)
         h.controller.set(.expanded)
         let firstTargets = h.brief.targets
+        let opener = try #require(h.brief.rows.first?.target)
+        h.controller.perform(opener)
         h.leave(at: 700)
         h.send("Stop", to: "second", at: 800)
         h.comeBack(at: 1300)
+        h.controller.perform(.backToReturnBrief)
         #expect(h.brief.targets == firstTargets)
         h.controller.perform(.dismissReturnBrief)
         h.controller.set(.collapsed)
         h.controller.set(.expanded)
         #expect(h.brief.rows.map(\.kind) == [.completed])
         #expect(h.brief.targets != firstTargets)
+    }
+
+    @Test func missingOutcomeRestoresTheBriefingHeading() throws {
+        let h = Fixture()
+        h.leave(at: 1)
+        h.send("StopFailure", to: "failed", at: 2)
+        h.send("Stop", to: "finished", at: 3)
+        h.comeBack(at: 601)
+        h.controller.set(.expanded)
+        let opener = try #require(h.brief.rows.first?.target)
+        h.controller.perform(opener)
+        let context = h.store.sessionContext(for: "failed")
+        h.store.ingest(agentEnvelope("SessionStart", session: "failed", agent: "codex", ts: 602))
+        #expect(h.store.sessionContext(for: "failed") != context)
+        h.controller.reconcileBriefInspection()
+        #expect(h.brief.rows.map(\.kind) == [.completed])
+        #expect(h.ui.hovered == nil && h.ui.navigationFocus?.focus == .heading)
+        #expect(h.ui.sessionDetails["failed"] == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func arrivingApprovalTakesPrecedenceAndTheSameBriefReturns(inspecting: Bool) throws {
+        let h = Fixture()
+        h.leave(at: 1)
+        h.send("Stop", to: "finished", at: 2)
+        h.comeBack(at: 601)
+        h.controller.set(.expanded)
+        let targets = h.brief.targets
+        let opener = try #require(h.brief.rows.first?.target)
+        if inspecting { h.controller.perform(opener) }
+        h.ui.hovered = inspecting ? .backToReturnBrief : opener
+        h.ui.keyHighlighted = true
+
+        let request = LocalRequest(
+            id: "incoming", agent: "claude", sessionID: "other", agentID: nil, tool: "Bash", cwd: "/tmp",
+            detail: ApprovalDetail.render(tool: "Bash", input: ["command": "pwd"], cwd: "/tmp", oversize: false, home: "/tmp"),
+            offeredAt: 0
+        )
+        var decisions = 0
+        h.controller.approvals = LocalApprovals(requests: { [request] }, decide: { _, _ in decisions += 1; return true },
+                                                handBack: { _ in decisions += 1 })
+        h.controller.approvalsChanged()
+        #expect(h.ui.approval.open?.id == request.id)
+        #expect(h.ui.hovered == nil && !h.ui.keyHighlighted && !h.ui.approval.armed)
+        #expect(h.controller.keyRows().filter(\.isReturnBriefTarget).isEmpty)
+        h.controller.perform(opener)
+        h.controller.perform(.backToReturnBrief)
+        #expect(h.ui.returnBrief.inspection == nil && decisions == 0)
+
+        h.controller.approvals = LocalApprovals(requests: { [] }, decide: { _, _ in false }, handBack: { _ in })
+        h.controller.approvalsChanged()
+        #expect(h.brief.targets == targets && h.ui.sessionDetails["finished"] == nil)
+    }
+
+    @Test(arguments: [(30.0, "Away for less than a minute"), (47.0 * 60, "Away for 47 minutes"),
+                      (65.0 * 60, "Away for 1 hour, 5 minutes")])
+    func durationUsesFullSpokenUnits(seconds: Double, expected: String) {
+        let brief = ReturnBriefPresentation(duration: seconds, question: nil, rows: [])
+        #expect(brief.spokenDuration(locale: Locale(identifier: "en_US")) == expected)
     }
 
     @Test func waitingApprovalTakesTheOpenAndLeavesThePendingBriefForLater() {

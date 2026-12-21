@@ -267,6 +267,7 @@ enum RowText {
     struct HeaderCount: Equatable {
         var text: String
         var phase: Phase
+        var symbol: String? = nil
     }
 
     /// "2 need you" in the needs-you palette, else "1 working", else nothing.
@@ -284,7 +285,9 @@ enum RowText {
         }
         if need > 0 {
             let text = compact ? String(need) : "\(need) need\(need == 1 ? "s" : "") you"
-            return HeaderCount(text: text, phase: attention > 0 ? .attention : .error)
+            let phase: Phase = attention > 0 ? .attention : .error
+            let symbol = phase == .attention ? "bell" : "exclamationmark.circle"
+            return HeaderCount(text: text, phase: phase, symbol: compact ? symbol : nil)
         }
         let working = sessions.filter { session in
             guard session.phase == .working else { return false }
@@ -292,7 +295,9 @@ enum RowText {
             let age = now.timeIntervalSince(session.updatedAt)
             return session.updatedAt > .distantPast && age >= 0 && age < SessionReadout.staleAfter
         }.count
-        return working > 0 ? HeaderCount(text: compact ? String(working) : "\(working) working", phase: .working) : nil
+        guard working > 0 else { return nil }
+        return HeaderCount(text: compact ? String(working) : "\(working) working",
+                           phase: .working, symbol: compact ? "hourglass" : nil)
     }
 
     /// The peek's band beside the camera: "Question", or "2 need you" when several folded in.
