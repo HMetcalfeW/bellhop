@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 @Suite struct ForwardFeatureTests {
-    @Test func switchingExpandedRoutesClearsThePreviousRouteAndItsFocus() throws {
+    @Test func switchingEditorsClearsTextFocusAndPreservesTheFinderQuery() throws {
         let rig = ForwardRig()
         let c = rig.controller
         c.perform(.find)
@@ -14,13 +14,14 @@ import Testing
         c.perform(.newTask(.open))
         #expect(c.ui.newTaskOpen)
         #expect(!c.ui.finderOpen)
-        #expect(c.ui.finderQuery.isEmpty)
+        #expect(c.ui.finderQuery == "an earlier search")
 
         c.newTaskModel.focus(true)
         c.perform(.settings(.open))
         #expect(c.ui.settingsOpen)
         #expect(!c.ui.newTaskOpen)
         #expect(!c.newTaskModel.textFocused)
+        #expect(c.ui.finderQuery == "an earlier search")
 
         let settings = try #require(c.settingsModel)
         settings.setTextFocused(true)
@@ -29,6 +30,9 @@ import Testing
         #expect(!c.ui.settingsOpen)
         #expect(!settings.textFocused)
         c.perform(.newTask(.back))
+        #expect(c.ui.destination == .finder)
+        #expect(c.ui.finderQuery == "an earlier search")
+        #expect(c.ui.navigationFocus?.focus == .target(.newTask(.open)))
         c.perform(.settings(.open))
         #expect(c.ui.settingsOpen)
     }
@@ -67,9 +71,16 @@ import Testing
     }
 
     @Test(arguments: 1...9)
-    func digitsKeepTheSameLiveOrderAfterVisitingForms(_ digit: Int) async {
+    func digitsStayInactiveInEditorsAndFinderThenJumpInGlanceOrder(_ digit: Int) async throws {
         let rig = ForwardRig()
         let c = rig.controller
+        func pressDigit() async {
+            c.handle(.jumpIndex(digit - 1))
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
         let ids = (1...10).map { "local-\($0)" }
         for (index, id) in ids.enumerated() {
             c.store.ingest(envelope("SessionStart", session: id, ts: Double(index),
@@ -78,21 +89,37 @@ import Testing
         let initialRows = c.keyRows()
         #expect(Array(initialRows.prefix(10)) == ids.map(IslandTarget.jump))
         c.perform(.find)
+        c.ui.finderQuery = "Task \(digit)"
+        try #require(c.keyRows().contains(.jump(ids[digit - 1])))
+        await pressDigit()
+        #expect(rig.jumps.isEmpty)
+        #expect(c.ui.destination == .finder)
+
         c.ui.finderQuery = "Task 10"
-        c.handle(.jumpIndex(digit - 1))
+        let filteredRows: [IslandTarget] = [.jump(ids[9])]
+        #expect(c.keyRows() == filteredRows)
+        await pressDigit()
         c.perform(.newTask(.open))
         c.newTaskModel.focus(true)
-        c.handle(.jumpIndex(digit - 1))
+        await pressDigit()
         c.perform(.settings(.open))
-        c.handle(.jumpIndex(digit - 1))
-        #expect(rig.jumps.isEmpty)
+        await pressDigit()
         c.perform(.settings(.back))
+        #expect(c.ui.destination == .finder)
+        #expect(c.ui.finderQuery == "Task 10")
+        #expect(c.keyRows() == filteredRows)
+        #expect(c.ui.navigationFocus?.focus == .target(.settings(.open)))
+        await pressDigit()
+        #expect(rig.jumps.isEmpty)
+        #expect(c.ui.destination == .finder)
+
+        c.perform(.navigationBack(.finder))
+        #expect(c.ui.destination == .glance)
+        #expect(c.ui.finderQuery.isEmpty)
+        #expect(c.ui.navigationFocus?.focus == .target(.find))
         #expect(c.keyRows() == initialRows)
 
-        c.handle(.jumpIndex(digit - 1))
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        await pressDigit()
         #expect(rig.jumps == [ids[digit - 1]])
     }
 
