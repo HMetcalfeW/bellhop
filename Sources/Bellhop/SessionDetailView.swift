@@ -8,6 +8,8 @@ struct SessionRowLayout {
     static let disclosureWidth: CGFloat = 28
     static let disclosureGap: CGFloat = 4
     static let maxProjectWidth: CGFloat = 132
+    static let ageWidth: CGFloat = 32
+    static let statusGap: CGFloat = 8
 
     let detail: AppearancePreferences.Detail
     let height: CGFloat
@@ -49,8 +51,8 @@ struct SessionDetailLayout: Equatable {
         eventCapacity = readout.recentEvents.count
     }
 
-    init(session: AgentSession, now: Date) {
-        detailCapacity = SessionReadout.detailLines(for: session).count
+    init(session: AgentSession, now: Date, leadingQuestion: QuestionIndex.Entry? = nil) {
+        detailCapacity = SessionReadout.detailLines(for: session, leadingQuestion: leadingQuestion).count
         eventCapacity = SessionReadout.recentEvents(for: session, now: now).count
     }
 }
@@ -78,6 +80,7 @@ struct SessionDetailsView: View {
     let now: Date
     var session: AgentSession? = nil
     var usage: TaskUsage? = nil
+    var leadingQuestion: QuestionIndex.Entry? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -97,7 +100,8 @@ struct SessionDetailsView: View {
             }
             .frame(height: SessionDetailLayout.rowHeight)
             if let session {
-                ForEach(Array(SessionReadout.detailLines(for: session).prefix(layout.detailCapacity).enumerated()),
+                let lines = SessionReadout.detailLines(for: session, leadingQuestion: leadingQuestion)
+                ForEach(Array(lines.prefix(layout.detailCapacity).enumerated()),
                         id: \.offset) { _, line in detailLine(line) }
             }
             ForEach(Array(readout.recentEvents.prefix(layout.eventCapacity).enumerated()), id: \.offset) { _, event in
@@ -219,7 +223,8 @@ struct SessionListRow: View {
                 .frame(height: SessionRowLayout.line * 2, alignment: .topLeading)
                 .help(wording)
         } else if let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
-            ActivityLine(activity: activity, tone: Theme.glanceActivity, mutedTone: Theme.glanceMetadata)
+            ActivityLine(activity: activity, accessibilityStatus: SessionReadout.staleRequestAccessibilityDetails(for: session),
+                         tone: Theme.glanceActivity, mutedTone: Theme.glanceMetadata)
                 .frame(height: SessionRowLayout.line)
         }
     }
@@ -258,9 +263,9 @@ struct SessionListRow: View {
         let caption = leadingQuestion == nil
             ? RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApproval) : "Question"
         let accent = markPhase == .attention || markPhase == .error ? tones : nil
-        let tone = accent.map { AnyShapeStyle(Color(hex: $0.label)) } ?? AnyShapeStyle(Theme.glanceMetadata)
+        let tone = tones.map { AnyShapeStyle(Color(hex: $0.label)) } ?? AnyShapeStyle(Theme.glanceMetadata)
         return VStack(alignment: .trailing, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: SessionRowLayout.statusGap) {
                 Text(caption)
                     .font(.system(size: 11))
                     .foregroundStyle(tone)
@@ -273,7 +278,7 @@ struct SessionListRow: View {
                 if layout.showsAge {
                     let age = RowText.sessionAge(readout.freshness)
                     Text(age ?? "").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.glanceMetadata)
-                        .frame(width: 32, alignment: .trailing)
+                        .frame(width: SessionRowLayout.ageWidth, alignment: .trailing)
                         .accessibilityLabel(age.map { "Updated \($0) ago" } ?? "")
                         .accessibilityHidden(age == nil)
                 }

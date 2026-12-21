@@ -57,6 +57,61 @@ import Testing
         #expect(SessionReadout.detailLines(for: session).isEmpty)
     }
 
+    @Test func thePromotedQuestionGetsOnlyItsOwnChoicesAndLabelsASeparatePermission() throws {
+        var session = AgentSession(id: "overlap", at: at(1))
+        let older: [String: Any] = ["tool_name": "AskUserQuestion", "tool_use_id": "older",
+            "tool_input": ["questions": [["question": "Which fixture?", "options": [["label": "Legacy"]]]]]]
+        let newer: [String: Any] = ["tool_name": "AskUserQuestion", "tool_use_id": "newer",
+            "tool_input": ["questions": [["question": "Which report?", "options": [["label": "Summary"]]]]]]
+        session.apply("PreToolUse", older, at: at(2))
+        session.apply("PreToolUse", newer, at: at(3))
+        let question = try #require(Metrics.leadingQuestion([session]))
+        #expect(question.text == "Which fixture?")
+        #expect(session.attention?.options == ["Summary"])
+        let choices = SessionReadout.DetailLine(label: "Choices", text: "Legacy")
+        #expect(SessionReadout.detailLines(for: session, leadingQuestion: question) == [choices])
+
+        session.apply("PermissionRequest", ["tool_name": "Bash", "tool_use_id": "permission",
+                                             "tool_input": ["command": "printf ready"]], at: at(4))
+        let permission = SessionReadout.DetailLine(label: "Separate permission", text: "printf ready", isCommand: true)
+        #expect(Metrics.leadingQuestion([session])?.id == question.id)
+        #expect(SessionReadout.detailLines(for: session, leadingQuestion: question) == [choices, permission])
+        #expect(SessionDetailLayout(session: session, now: at(5), leadingQuestion: question).detailCapacity == 2)
+
+        let frozen = FrozenOrder(Metrics.groups([session]))
+        session.apply("PostToolUse", older, at: at(5))
+        #expect(Metrics.leadingQuestion([session], frozen: frozen) == nil)
+        #expect(Metrics.leadingQuestion([session])?.text == "Which report?")
+    }
+
+    @Test func aFreshParentRequestDoesNotMakeATransferredWorkerQuestionCurrent() throws {
+        var session = AgentSession(id: "root", at: at(1))
+        session.agent = "codex"
+        let wording = try #require(QuestionIndex.Wording("Which worker fixture?"))
+        let workerID = "worker"
+        let requestID = UUID()
+        let worker = Subagent(id: workerID, type: "tester")
+        let attention = Attention(kind: .question, title: "Question for you", detail: wording.text)
+        let request = QuestionIndex.Request(id: requestID, workerID: workerID, at: at(2), wording: [wording], count: 1)
+        var workerRequest = CodexSubagents.Request(id: workerID, time: at(2), attention: attention, briefIdentity: requestID)
+        session.replaceCodexSubagents([worker], requests: [workerRequest], questions: [request], at: at(2))
+        let frozen = FrozenOrder(Metrics.groups([session]))
+        #expect(frozen.leadingQuestionID?.requestID == requestID)
+
+        workerRequest.possiblyStale = true
+        session.replaceCodexSubagents([worker], requests: [workerRequest], questions: [request], at: at(3))
+        session.apply("PermissionRequest", ["tool_name": "Bash", "tool_use_id": "permission"], at: at(4))
+        #expect(!session.possiblyStaleApproval && session.possiblyStaleWorkerIDs == [workerID])
+        #expect(Metrics.leadingQuestion([session]) == nil && Metrics.leadingQuestion([session], frozen: frozen) == nil)
+        #expect(SessionMatch.find("is:question", live: [session], history: []).map(\.target) == [.jump(session.id)])
+
+        session.apply("PreToolUse", ["tool_name": "AskUserQuestion", "tool_use_id": "root-question",
+                                      "tool_input": ["questions": [["question": "Which parent fixture?"]]]], at: at(5))
+        #expect(Metrics.leadingQuestion([session])?.text == "Which parent fixture?")
+        #expect(Metrics.leadingQuestion([session], frozen: frozen) == nil)
+        #expect(session.openQuestions?.count == 2)
+    }
+
     @MainActor @Test func anOpenDisclosureGrowsOnResultOnceRowGeometryIsReleased() async throws {
         _ = TestEnv.support
         let now = at(5)

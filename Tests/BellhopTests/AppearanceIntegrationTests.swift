@@ -39,23 +39,30 @@ import Testing
         func capture() throws -> Raster { try Raster(#require(Snapshot.render(view))) }
         let side = CGPoint(x: 115, y: 25)
         let dotColumns = 40..<75
-        let labelColumns = (Int(frame.width) - 138)..<(Int(frame.width) - 40)
+        let statusEnd = frame.width - Metrics.ear(.expanded) - SessionRowLayout.listInset
+            - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap
+        let statusStart = statusEnd - SessionRowLayout.statusWidth(for: .standard)
+        let labelEnd = statusEnd - SessionRowLayout.ageWidth - SessionRowLayout.statusGap
+        let labelColumns = Int(statusStart)..<Int(labelEnd)
         let glacier = try capture()
         model.perform(.appearance(.palette(.ember)))
         let ember = try capture()
         #expect(ember.color(at: side, scale: 2) != glacier.color(at: side, scale: 2))
-        #expect(ember.includes(emberTint.dot, inColumns: dotColumns, scale: 2))
-        #expect(ember.includes(emberTint.label, inColumns: labelColumns, scale: 2))
-        #expect(!ember.includes(glacierTint.dot, inColumns: dotColumns, scale: 2))
-        #expect(!ember.includes(glacierTint.label, inColumns: labelColumns, scale: 2))
+        let emberDot = ember.includes(emberTint.dot, inColumns: dotColumns, scale: 2)
+        let emberLabel = ember.includes(emberTint.label, inColumns: labelColumns, scale: 2)
+        let oldDot = ember.includes(glacierTint.dot, inColumns: dotColumns, scale: 2)
+        let oldLabel = ember.includes(glacierTint.label, inColumns: labelColumns, scale: 2)
+        #expect(emberDot && !oldDot, "The dot adopts the Ember tint")
+        #expect(emberLabel && !oldLabel, "The state label adopts the Ember tint")
         #expect(ui.approval == originalApproval && ui.approval.open?.id == request.id)
         #expect(ui.hovered == row && ui.keyHighlighted && model.keyFocus == control)
 
         model.perform(.appearance(.palette(.glacier)))
         let restored = try capture()
         #expect(restored.color(at: side, scale: 2) == glacier.color(at: side, scale: 2))
-        #expect(restored.includes(glacierTint.dot, inColumns: dotColumns, scale: 2))
-        #expect(restored.includes(glacierTint.label, inColumns: labelColumns, scale: 2))
+        let restoredDot = restored.includes(glacierTint.dot, inColumns: dotColumns, scale: 2)
+        let restoredLabel = restored.includes(glacierTint.label, inColumns: labelColumns, scale: 2)
+        #expect(restoredDot && restoredLabel, "The dot and state label return to the Glacier tint")
         #expect(store.ordered == sessions && ui.approval == originalApproval)
         #expect(ui.hovered == row && ui.keyHighlighted && model.keyFocus == control)
     }

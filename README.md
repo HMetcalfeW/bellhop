@@ -416,7 +416,7 @@ returns the same way.
 
 ### Sounds
 
-Sounds is the first row of the menu. A grid sets the
+Open **Settings → Sounds**. A grid sets the
 sound for every agent (Claude Code, Codex, other) and moment, with a Play button on each row, a
 Play Sounds switch, and one volume strip:
 
@@ -488,7 +488,7 @@ does, except that on a sound slot it plays the sound. Digits and Delete do nothi
 
 ### Pull requests
 
-A live row shows the open pull request for the branch it is on, such as `#27` or `#27 draft`.
+Open a live session’s details to see the open pull request for its branch, such as `#27` or `#27 draft`.
 Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
 appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
 including when the session is running in a subfolder of a linked worktree.

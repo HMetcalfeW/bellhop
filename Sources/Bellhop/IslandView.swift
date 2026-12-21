@@ -139,9 +139,10 @@ final class IslandUI {
     func measuredSessionDetails(in sessions: [AgentSession], now: Date) -> [String: SessionDetailLayout] {
         // The current disclosure heights are part of the row geometry held under the pointer.
         guard frozen == nil, !sessionDetails.isEmpty else { return sessionDetails }
+        let leadingQuestion = Metrics.leadingQuestion(sessions)
         var measured = sessionDetails
         for session in sessions where measured[session.id] != nil {
-            measured[session.id] = SessionDetailLayout(session: session, now: now)
+            measured[session.id] = SessionDetailLayout(session: session, now: now, leadingQuestion: leadingQuestion)
         }
         return measured
     }
@@ -301,7 +302,8 @@ struct FrozenOrder: Equatable {
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
     var sessionHeights: [String: CGFloat] = [:]
-    let leadingQuestionSessionID: String?
+    let leadingQuestionID: QuestionIndex.Entry.ID?
+    var leadingQuestionSessionID: String? { leadingQuestionID?.sessionID }
     let detail: AppearancePreferences.Detail
     var treeHeights: [String: CGFloat] = [:]
     /// The agent rows each tree drew, so an agent started under the freeze takes no row's slot.
@@ -311,7 +313,7 @@ struct FrozenOrder: Equatable {
          detail: AppearancePreferences.Detail = .standard) {
         self.detail = detail
         let sessions = groups.flatMap(\.sessions)
-        leadingQuestionSessionID = Metrics.leadingQuestion(sessions)?.sessionID
+        leadingQuestionID = Metrics.leadingQuestion(sessions)?.id
         let labels = RowLabels(sessions)
         var slot = 0
         for g in groups {
@@ -461,9 +463,12 @@ enum Metrics {
     static let sectionOrder = ["Needs you", "Your turn", "Working"]
 
     static func leadingQuestion(_ sessions: [AgentSession], frozen: FrozenOrder? = nil) -> QuestionIndex.Entry? {
-        let questions = QuestionIndex(sessions: sessions.filter { !$0.possiblyStaleApproval }).entries
-        guard let frozen else { return questions.first }
-        return questions.first { $0.sessionID == frozen.leadingQuestionSessionID }
+        let owners = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return QuestionIndex(sessions: sessions).entries.first { question in
+            if let frozen, question.id != frozen.leadingQuestionID { return false }
+            guard let session = owners[question.sessionID], !session.possiblyStaleDetachedApproval else { return false }
+            return question.workerID.map { !session.possiblyStaleWorkerIDs.contains($0) } ?? true
+        }
     }
 
     /// Sessions in sections. With `frozen`, every frozen row keeps its section and its place in the
@@ -1474,7 +1479,7 @@ struct ExpandedView: View {
                                 }
                                 if let layout = ui.sessionDetails[s.id] {
                                     SessionDetailsView(readout: readout, layout: layout, now: date,
-                                                       session: s, usage: ui.taskUsage)
+                                                       session: s, usage: ui.taskUsage, leadingQuestion: leadingQuestion)
                                 }
                             }
                             AgentTreeView(session: s, ui: ui, referenceDate: referenceDate)

@@ -217,12 +217,16 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
         #expect(s.tool == nil)
     }
 
-    @Test func shellWithoutToolUseIdFallsBackToItsCommand() {
+    @Test(arguments: [nil, ""] as [String?])
+    func shellWithoutToolUseIdFallsBackToItsCommand(toolUseID: String?) {
         var s = session()
-        s.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "sleep 99", "run_in_background": true]],
-                at: at(1))
+        var event: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "sleep 99", "run_in_background": true]]
+        event["tool_use_id"] = toolUseID
+        s.apply("PreToolUse", event, at: at(1))
         #expect(s.shells.count == 1)
         #expect(s.shells.first?.command == "sleep 99")
+        #expect(s.tool?.backgroundShellID == s.shells.first?.id)
+        #expect(SessionReadout.detailLines(for: s) == [.init(label: "Background shell", text: "sleep 99", isCommand: true)])
     }
 
     @Test func stopSnapshotReplacesBothLists() {

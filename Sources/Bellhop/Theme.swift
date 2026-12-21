@@ -97,11 +97,11 @@ enum Theme {
             label = stateTint(stops.base, neutral: "FFFFFF", amount: 0.78)
             dot = label
         case .working:
-            label = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.60)
-            dot = label
+            dot = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.60)
+            label = stateTint(stops.shadow, neutral: "EEF0FF", amount: 0.82)
         case .idle:
-            label = stateTint(stops.base, neutral: "C1C1CA", amount: 0.88)
-            dot = label
+            dot = stateTint(stops.base, neutral: "C1C1CA", amount: 0.88)
+            label = stateTint(stops.base, neutral: "E9E9F1", amount: 0.88)
         }
         return SessionStateTint(dot: dot, label: label)
     }

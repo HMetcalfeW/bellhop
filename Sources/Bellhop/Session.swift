@@ -332,6 +332,12 @@ struct AgentSession: Identifiable, Equatable {
         return localQuestionRequests().filter { !workerRequests.contains($0.id) } + codexWorkerQuestions
     }
 
+    func questionAttention(for requestID: UUID) -> Attention? {
+        let attention = pendingAttention.first { $0.briefIdentity == requestID }?.attention
+            ?? codexSubagentRequests.first { $0.briefIdentity == requestID }?.attention
+        return attention?.kind == .question ? attention : nil
+    }
+
     func localQuestionRequests(workerID: String? = nil) -> [QuestionIndex.Request] {
         pendingAttention.compactMap { request in
             guard request.attention.kind == .question, request.at != .distantPast,
@@ -818,15 +824,12 @@ extension AgentSession {
                 notePendingSubagent(input)
                 noteAgentCall(ev, input)
             }
-            let startsBackgroundShell = toolName == "Bash" && input["run_in_background"] as? Bool == true
-            if startsBackgroundShell {
-                noteShell(ev, input, from: agentID, at: ts)
-            }
+            let shellID = toolName == "Bash" && input["run_in_background"] as? Bool == true
+                ? noteShell(ev, input, from: agentID, at: ts) : nil
             if let agentID {
                 subagentTool(agentID, ev, toolName, input, at: ts)
             } else {
                 if blocking == nil {
-                    let shellID = startsBackgroundShell ? (ev["tool_use_id"] as? String) : nil
                     tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input), backgroundShellID: shellID)
                 }
                 basePhase = .working
@@ -960,12 +963,13 @@ extension AgentSession {
         if pendingSubagents.count > Self.pendingCap { pendingSubagents.removeFirst() }
     }
 
-    private mutating func noteShell(_ ev: [String: Any], _ input: [String: Any], from agentID: String?, at ts: Date) {
+    private mutating func noteShell(_ ev: [String: Any], _ input: [String: Any], from agentID: String?, at ts: Date) -> String {
         let command = Self.summarize("Bash", input)
         let id = (ev["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "cmd:\(command)"
-        guard !shells.contains(where: { $0.id == id }) else { return }
+        guard !shells.contains(where: { $0.id == id }) else { return id }
         shells.append(BackgroundShell(id: id, command: command, script: input["command"] as? String ?? "", startedAt: ts,
                                       agentID: agentID, holds: agentID != nil))
+        return id
     }
 
     /// A foreground call blocks the main thread until its agents finish; a background one returns at once.

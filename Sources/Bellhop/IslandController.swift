@@ -3995,8 +3995,8 @@ final class IslandController: NSObject {
             if ui.keyHighlighted, ui.hovered == .sessionDetails(id) { selectWithKeyboard(.jump(id)) }
             return
         }
-        guard let readout = SessionReadout.make([session], now: wallClock(), home: NSHomeDirectory()).first else { return }
-        let layout = SessionDetailLayout(readout, session: session)
+        let question = Metrics.leadingQuestion(store.ordered, frozen: ui.frozen)
+        let layout = SessionDetailLayout(session: session, now: wallClock(), leadingQuestion: question)
         ui.sessionDetails[id] = layout
         ui.scrollRequest = IslandScrollRequest(target: .sessionDetails(id), detailsHeight: layout.height)
     }

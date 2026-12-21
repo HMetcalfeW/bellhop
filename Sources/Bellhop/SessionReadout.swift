@@ -84,18 +84,20 @@ struct SessionReadout: Identifiable, Equatable {
         var isCommand = false
     }
 
-    static func detailLines(for session: AgentSession) -> [DetailLine] {
+    static func detailLines(for session: AgentSession, leadingQuestion: QuestionIndex.Entry? = nil) -> [DetailLine] {
         var lines: [DetailLine] = []
-        if session.phase == .attention, let attention = session.attention {
-            if let notice = attention.restartDetailsNotice {
-                lines.append(DetailLine(label: "Request", text: notice))
-            } else if attention.kind == .question {
-                if let options = safeLine(RowText.optionHintsText(attention.options), limit: 512) {
-                    lines.append(DetailLine(label: "Choices", text: options))
-                }
-            } else if let detail = safeLine(attention.detail, limit: 512) {
-                lines.append(DetailLine(label: "Request", text: detail, isCommand: attention.kind == .permission))
+        if let question = leadingQuestion, question.sessionID == session.id {
+            // Attention.options describes only the first question in its own request.
+            if question.id.position == 0, let attention = session.questionAttention(for: question.id.requestID),
+               let line = requestLine(attention, label: "Question") {
+                lines.append(line)
             }
+            if let attention = session.attention, attention.kind != .question,
+               let line = requestLine(attention, label: attention.kind == .permission ? "Separate permission" : "Separate request") {
+                lines.append(line)
+            }
+        } else if session.phase == .attention, let attention = session.attention, let line = requestLine(attention) {
+            lines.append(line)
         }
         if session.phase == .yourTurn || session.phase == .error,
            let result = safeLine(session.lastMessage, limit: 512) {
@@ -113,6 +115,21 @@ struct SessionReadout: Identifiable, Equatable {
             return DetailLine(label: "Background shell", text: command, isCommand: true)
         }
         return lines
+    }
+
+    private static func requestLine(_ attention: Attention, label: String = "Request") -> DetailLine? {
+        if let notice = attention.restartDetailsNotice { return DetailLine(label: label, text: notice) }
+        if attention.kind == .question {
+            return safeLine(RowText.optionHintsText(attention.options), limit: 512).map { DetailLine(label: "Choices", text: $0) }
+        }
+        return safeLine(attention.detail, limit: 512).map { DetailLine(label: label, text: $0, isCommand: attention.isPermission) }
+    }
+
+    static func staleRequestAccessibilityDetails(for session: AgentSession) -> String? {
+        guard session.possiblyStaleApproval, let attention = session.attention else { return nil }
+        if let notice = attention.restartDetailsNotice { return notice }
+        guard attention.kind == .question else { return nil }
+        return requestLine(attention)?.text
     }
 
     static func plainActivity(_ text: String) -> String {
