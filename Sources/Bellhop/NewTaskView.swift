@@ -53,7 +53,7 @@ enum UsageLabel {
         let detail: String
     }
 
-    static let waitingLine = WaitingLine(text: "No reading yet", detail: "Start a new Antigravity session to read it")
+    static let waitingLine = WaitingLine(text: "No reading yet", detail: "Antigravity reports usage from its status line or an enabled idle check")
 
     static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }

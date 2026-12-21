@@ -585,7 +585,7 @@ harness available to launch.
 The island's **Remaining** footer shows the percentage left and the window length for the
 tightest current allowance reported by each enabled provider. Hover over a provider's reading
 to see reset times for its reported windows. Stale readings display their age. When Antigravity
-usage is enabled and has no reading, its line shows **Start a new session**.
+usage is enabled and has no reading, its line shows **Waiting for usage**.
 
 Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Usage & Costs → Show Claude usage** and start a new interactive Claude session. Bellhop
@@ -600,6 +600,11 @@ window that has reset. Claude and Antigravity still require Bellhop’s status l
 Claude Code needs version 2.1.353 or later and Antigravity CLI needs 1.5.22 or later. The CLIs may
 contact their providers. A failed or unsupported check leaves the age of the previous reading as is.
 Bellhop keeps the background results in memory on the Mac.
+
+**Show plans and credits** in **Usage & Costs** in Settings is off by default. With it on,
+the **Usage** detail view can show Codex's reported plan and balance in credits after an enabled
+idle check. Antigravity can show its reported plan from its enabled status line with or without idle
+refresh. Bellhop shows only current details that the CLIs supply, and keeps them in memory on the Mac.
 
 With **Show Claude usage** on, **Settings → General → Usage & Costs → Show estimated Claude session cost** adds the USD
 estimate that Claude Code reports for the matching live session. It is off by default, stays in

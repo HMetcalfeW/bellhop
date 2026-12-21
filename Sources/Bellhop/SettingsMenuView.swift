@@ -545,6 +545,7 @@ struct SettingsUsagePage: View {
                     providerRow(provider, place: RowPlace(index, of: providers.count))
                 }
                 idleRefresh(state).padding(.top, SettingsLayout.generalGroupGap)
+                providerDetails(state).padding(.top, SettingsLayout.generalGroupGap)
                 if SystemRows.claudeCostAvailable(state) {
                     estimate(state).padding(.top, SettingsLayout.generalGroupGap)
                 }
@@ -560,6 +561,18 @@ struct SettingsUsagePage: View {
                 .accessibilityHint(SystemRows.idleUsageFootnote)
                 .settingsTarget(action, isToggle: true)
             SettingsGroupFooter(text: SystemRows.idleUsageFootnote)
+        }
+    }
+
+    private func providerDetails(_ state: SystemSettingsState) -> some View {
+        VStack(spacing: 0) {
+            let action = SettingsAction.toggleProviderDetails
+            SettingsSwitchRow(title: SystemRows.providerDetailsTitle, on: state.showProviderDetails, hot: hot(action))
+                .contentShape(Rectangle())
+                .accessibilityHint(SystemRows.providerDetailsFootnote)
+                .settingsTarget(action, isToggle: true)
+            SettingsGroupFooter(text: SystemRows.providerDetailsFootnote)
+            if let error = state.providerDetailsError { SettingsErrorLine(text: error) }
         }
     }
 

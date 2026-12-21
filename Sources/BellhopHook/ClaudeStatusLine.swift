@@ -23,13 +23,13 @@ enum ClaudeStatusLine {
     }
 
     static func removeCostConsent() -> Bool {
-        ClaudeCostConsent.setEnabled(false, in: supportDir.appendingPathComponent("usage", isDirectory: true))
+        UsageConsent.claudeCost.setEnabled(false, in: supportDir.appendingPathComponent("usage", isDirectory: true))
     }
 
     private static func costEnvelope(data: Data, now: Date, directory: URL, quotaChanged: Bool) -> Data? {
-        guard ClaudeCostConsent.isEnabled(in: directory),
+        guard UsageConsent.claudeCost.isEnabled(in: directory),
               let reading = ClaudeCostReading(statusLine: data, seenAt: now),
-              ClaudeCostConsent.isEnabled(in: directory),
+              UsageConsent.claudeCost.isEnabled(in: directory),
               !FileManager.default.fileExists(atPath: UsageReading.claudeDisabled(in: directory).path) else { return nil }
         return reading.envelope(refreshQuota: quotaChanged)
     }

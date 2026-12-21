@@ -100,7 +100,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .editSlot, .playSlot,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
          .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-         .openUsageAndCosts, .openWaitingShortcut,
+         .toggleProviderDetails, .openUsageAndCosts, .openWaitingShortcut,
          .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
          .requestRestore, .cancelRestore, .confirmRestore:
         true
@@ -315,7 +315,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test func generalAndUsageControlsUseTheScrollingViewport() {
         let rows: [SettingsAction] = [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
                                      .toggleExternalSignals, .openUsageAndCosts, .toggleClaudeUsage, .toggleClaudeCost,
-                                     .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .openWaitingShortcut]
+                                     .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails,
+                                     .openWaitingShortcut]
         for row in rows {
             #expect(drawnAsListRow(row))
             #expect(IslandTarget.settings(row).fallbackScrollRegion == .subMode)

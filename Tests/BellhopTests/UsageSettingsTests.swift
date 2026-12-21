@@ -493,7 +493,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let log = Log()
         let model = usage(log, claude: .installed)
         #expect(!model.systemState.showClaudeCost)
-        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleClaudeCost])
+        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails, .toggleClaudeCost])
         #expect(SettingsAction.toggleClaudeCost.isRow && SettingsAction.toggleClaudeCost.inList)
 
         model.perform(.toggleClaudeCost)
@@ -609,19 +609,20 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
             }
             #expect(model.route == route)
             for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle,
-                           .toggleAgyUsage, .toggleClaudeCost] {
+                           .toggleAgyUsage, .toggleClaudeCost, .toggleProviderDetails] {
                 model.perform(action)
             }
             #expect(log.list.isEmpty)
             #expect(model.systemState.showCodexUsage && !model.systemState.claudeUsageBusy)
-            #expect(!model.systemState.refreshUsageWhileIdle && !model.systemState.showClaudeCost)
+            #expect(!model.systemState.refreshUsageWhileIdle && !model.systemState.showClaudeCost
+                    && !model.systemState.showProviderDetails)
         }
     }
 
     @Test func usageSwitchesAreRowsTheArrowsReach() {
         let model = usage(Log(), claude: .absent)
-        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle])
-        for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle] {
+        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
+        for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails] {
             #expect(action.isRow && action.inList && !action.hasChevron)
         }
     }
@@ -640,6 +641,20 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         model.perform(.toggleRefreshUsageWhileIdle)
         #expect(!model.systemState.refreshUsageWhileIdle)
         #expect(log.list == [.setRefreshUsageWhileIdle(true), .setRefreshUsageWhileIdle(false)])
+    }
+
+    @Test func providerDetailsSwitchIsOffByDefaultAndDoesNotOptIntoIdleRefresh() {
+        let log = Log()
+        let model = usage(log, claude: .absent, codex: false)
+        #expect(!model.systemState.showProviderDetails)
+        #expect(model.keyRows.contains(.toggleProviderDetails))
+        #expect(SettingsAction.toggleProviderDetails.isRow && SettingsAction.toggleProviderDetails.inList)
+        #expect(SystemRows.providerDetailsFootnote.contains("in memory on this Mac"))
+        model.perform(.toggleProviderDetails)
+        #expect(model.systemState.showProviderDetails && !model.systemState.refreshUsageWhileIdle)
+        model.perform(.toggleProviderDetails)
+        #expect(!model.systemState.showProviderDetails && !model.systemState.refreshUsageWhileIdle)
+        #expect(log.list == [.setShowProviderDetails(true), .setShowProviderDetails(false)])
     }
 
     // MARK: Antigravity
@@ -734,14 +749,24 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func theAgyRowComesAfterCodexAndBeforeIdleRefresh() {
         let model = usage(Log(), claude: .absent, agy: .absent, agyHooks: .installed)
-        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle])
+        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
         #expect(SettingsAction.toggleAgyUsage.isRow && SettingsAction.toggleAgyUsage.inList
                 && !SettingsAction.toggleAgyUsage.hasChevron)
     }
 
+    @Test func theInstalledAgyRowNamesIdleChecksOnlyWhenEnabled() {
+        let model = usage(Log(), agy: .installed)
+        func status() -> String? { SystemRows.usageRows(model.systemState).first { $0.agent == .agy }?.status }
+        #expect(status() == "Bellhop’s status line is installed.")
+        model.perform(.toggleRefreshUsageWhileIdle)
+        #expect(status() == "Bellhop’s status line is installed. Idle checks can also update quota.")
+        model.updateSystem { $0.agyUsage = .absent; $0.hooks[.agy] = .installed }
+        #expect(status() == "Adds Bellhop’s status line to Antigravity CLI.")
+    }
+
     @Test func withoutTheAgyRowClaudeAndCodexAreAsTheyWere() {
         let model = usage(Log(), claude: .absent, agy: .absent, agyHooks: .notInstalled)
-        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle])
+        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
         model.perform(.toggleClaudeUsage)
         model.perform(.toggleCodexUsage)
         #expect(model.systemState.claudeUsageBusy && !model.systemState.showCodexUsage)
@@ -872,7 +897,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let rows = SystemRows.usageRows(model.systemState)
         #expect(rows.map(\.action) == [.toggleCodexUsage, nil, .toggleClaudeUsage])
         #expect(Set(rows.map(\.id)).count == rows.count)
-        #expect(model.keyRows == [.toggleCodexUsage, .toggleClaudeUsage, .toggleRefreshUsageWhileIdle, .toggleClaudeCost])
+        #expect(model.keyRows == [.toggleCodexUsage, .toggleClaudeUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails, .toggleClaudeCost])
         model.perform(.toggleClaudeCost)
         model.updateSystem { $0.roster = [.codex, Self.withoutUsage] }
         #expect(SystemRows.claudeCostAvailable(model.systemState))
@@ -1059,12 +1084,12 @@ extension UsageHookProcessTests {
         #expect(rig.model.system.showClaudeCost && rig.model.system.claudeCostError != nil)
         rig.controller.perform(.settings(.toggleClaudeUsage))
         #expect(rig.model.system.claudeUsageOn && rig.model.system.claudeCostError != nil)
-        #expect(ClaudeCostConsent.isEnabled(in: directory))
+        #expect(UsageConsent.claudeCost.isEnabled(in: directory))
 
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         rig.controller.perform(.settings(.toggleClaudeUsage))
         try #require(await eventually { !rig.model.system.claudeUsageBusy })
-        #expect(!rig.model.system.showClaudeCost && !ClaudeCostConsent.isEnabled(in: directory))
+        #expect(!rig.model.system.showClaudeCost && !UsageConsent.claudeCost.isEnabled(in: directory))
         #expect(rig.model.system.claudeCostError == nil)
         #expect(rig.model.system.claudeUsageOn == (state == "locked-on"))
         #expect(SystemRows.usageSummary(rig.model.systemState).needsAttention == (state == "locked-on"))
@@ -1100,7 +1125,7 @@ extension UsageHookProcessTests {
 
         // The external hook revokes the marker before removing the status line.
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        try #require(ClaudeCostConsent.setEnabled(false, in: directory))
+        try #require(UsageConsent.claudeCost.setEnabled(false, in: directory))
         let exitCode: Int32 = await answer { done in
             Run.detached(rig.fake.hook.path, ["statusline-uninstall"]) { code, _ in done(code) }
         }
@@ -1136,6 +1161,22 @@ extension UsageHookProcessTests {
         #expect(!rig.prefs.refreshUsageWhileIdle && !rig.usage.refreshUsageWhileIdle)
         rig.controller.perform(.settings(.toggleRefreshUsageWhileIdle))
         #expect(rig.prefs.refreshUsageWhileIdle && rig.usage.refreshUsageWhileIdle)
+    }
+
+    @Test func theProviderDetailsSwitchPersistsOnlyItsConsent() throws {
+        let support = soundTempDir("usage-provider-details")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let rig = Rig(state: "absent", support: support)
+        let directory = support.appendingPathComponent("usage")
+        #expect(!rig.model.systemState.showProviderDetails && !rig.usage.showProviderDetails)
+        rig.controller.perform(.settings(.toggleProviderDetails))
+        #expect(rig.model.systemState.showProviderDetails && rig.usage.showProviderDetails)
+        #expect(!rig.usage.refreshUsageWhileIdle)
+        let marker = UsageConsent.providerDetails.marker(in: directory)
+        #expect(try Data(contentsOf: marker).isEmpty)
+        rig.controller.perform(.settings(.toggleProviderDetails))
+        #expect(!rig.model.systemState.showProviderDetails && !rig.usage.showProviderDetails)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
     // MARK: Readings are cached before the first expand

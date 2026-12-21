@@ -68,6 +68,7 @@ enum SettingsEffect: Equatable {
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case setRefreshUsageWhileIdle(Bool)
+    case setShowProviderDetails(Bool)
     case openFeedback
     case restore(RestoreTarget)
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
@@ -341,7 +342,8 @@ final class SettingsModel {
         if route == .usageAndCosts {
             return SettingsLayout.usage(providerRows: SystemRows.usageRows(systemState),
                                         showsClaudeCost: SystemRows.claudeCostAvailable(systemState),
-                                        costError: system.claudeCostError != nil)
+                                        costError: system.claudeCostError != nil,
+                                        providerDetailsError: system.providerDetailsError != nil)
         }
         if route == .about {
             let updates = system.update == nil ? 0 : SettingsLayout.aboutUpdates
@@ -496,7 +498,7 @@ final class SettingsModel {
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
+             .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails,
              .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .openFeedback, .quit,
              .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
@@ -1121,6 +1123,10 @@ extension SettingsModel {
             guard route == .usageAndCosts else { return }
             system.refreshUsageWhileIdle.toggle()
             effect(.setRefreshUsageWhileIdle(system.refreshUsageWhileIdle))
+        case .toggleProviderDetails:
+            guard route == .usageAndCosts else { return }
+            system.showProviderDetails.toggle()
+            effect(.setShowProviderDetails(system.showProviderDetails))
         case .openWaitingShortcut:
             guard route == .general else { return }
             go(.waitingShortcut)
@@ -1417,7 +1423,8 @@ extension SettingsModel {
                 + [.toggleExternalSignals, .openUsageAndCosts, .openWaitingShortcut]
         case .usageAndCosts:
             SystemRows.usageRows(systemState).filter(\.enabled).compactMap(\.action)
-                + [.toggleRefreshUsageWhileIdle] + (SystemRows.canSwitchClaudeCost(systemState) ? [.toggleClaudeCost] : [])
+                + [.toggleRefreshUsageWhileIdle, .toggleProviderDetails]
+                + (SystemRows.canSwitchClaudeCost(systemState) ? [.toggleClaudeCost] : [])
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
             updateKeyRows + [.openRepository, .openFeedback] + (system.canQuit ? [.quit] : [])

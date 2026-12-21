@@ -281,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let server = EventServer(path: Paths.socket) { [weak self] envelope in
             guard EventServer.acceptsHookEnvelope(envelope) else { return }
             self?.usage.receive(envelope)
+            guard envelope["kind"] as? String != AgyPlanReading.kind else { return }
             if let approval = self?.approval { approval.ingest(envelope) } else { self?.store.ingest(envelope) }
         }
         self.server = server

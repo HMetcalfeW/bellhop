@@ -135,6 +135,7 @@ enum SettingsAction: Hashable {
     case toggleApproval(AgentID), confirmApprovalOn(AgentID), cancelApprovalOn, repairApproval(AgentID)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
     case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage, toggleRefreshUsageWhileIdle
+    case toggleProviderDetails
     case openUsageAndCosts
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, openFeedback, quit
@@ -176,7 +177,7 @@ enum SettingsAction: Hashable {
              .editSlot, .playSlot,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
-             .toggleRefreshUsageWhileIdle, .openUsageAndCosts, .openWaitingShortcut,
+             .toggleRefreshUsageWhileIdle, .toggleProviderDetails, .openUsageAndCosts, .openWaitingShortcut,
              .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
              .requestRestore, .cancelRestore, .confirmRestore:
             true
@@ -210,7 +211,7 @@ enum SettingsAction: Hashable {
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-             .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .openFeedback, .quit,
+             .toggleProviderDetails, .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .openFeedback, .quit,
              .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
             true
         case .agents(let action): action.isRow
@@ -287,13 +288,15 @@ enum SettingsLayout {
     private static let usageGroupHeight = generalGroupGap + SettingsMetrics.rowHeight + footerGap + footerLineHeight
 
     static func usage(providerRows: [UsageRow], showsClaudeCost: Bool = true,
-                      costError: Bool = false) -> CGFloat {
+                      costError: Bool = false, providerDetailsError: Bool = false) -> CGFloat {
         let providerHeight = providerRows.reduce(CGFloat(0)) { height, row in
             height + (row.hasDetail ? usageDetailRow : SettingsMetrics.rowHeight)
         }
         let estimate = showsClaudeCost ? usageGroupHeight : 0
         let error = showsClaudeCost && costError ? footerGap + 2 * footerLineHeight : 0
-        let content = SettingsMetrics.pageInset + providerHeight + usageGroupHeight + estimate + error
+        let details = usageGroupHeight + 2 * footerLineHeight
+        let detailsError = providerDetailsError ? footerGap + 2 * footerLineHeight : 0
+        let content = SettingsMetrics.pageInset + providerHeight + usageGroupHeight + details + detailsError + estimate + error
         return min(content + SettingsMetrics.pageFoot, full)
     }
     /// The Open at Login error line under the first group on General.

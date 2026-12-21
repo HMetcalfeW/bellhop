@@ -2688,6 +2688,12 @@ final class IslandController: NSObject {
         case .setRefreshUsageWhileIdle(let on):
             general.setRefreshUsageWhileIdle(on)
             taskUsage.refreshUsageWhileIdle = on
+        case .setShowProviderDetails(let on):
+            let success = taskUsage.setShowProviderDetails(on)
+            settingsModel?.updateSystem {
+                $0.showProviderDetails = taskUsage.showProviderDetails
+                $0.providerDetailsError = success ? nil : "Could not save this setting. Check Bellhop’s usage folder permissions."
+            }
         case .setWaitingShortcut(let shortcut):
             let shortcuts = general.setWaitingShortcut(shortcut)
             settingsModel?.updateSystem { $0.shortcuts = shortcuts }
@@ -2750,6 +2756,7 @@ final class IslandController: NSObject {
             $0.showCodexUsage = codexUsage
             $0.refreshUsageWhileIdle = refreshUsageWhileIdle
             $0.showClaudeCost = taskUsage.showClaudeCost
+            $0.showProviderDetails = taskUsage.showProviderDetails
             $0.openAtLogin = login
             $0.loginError = self.login.error
             $0.openOnHover = hover
@@ -2778,6 +2785,9 @@ final class IslandController: NSObject {
     private func followClaudeStatus() {
         taskUsage.onClaudeCostConsent = { [weak self] on in
             self?.settingsModel?.updateSystem { $0.showClaudeCost = on }
+        }
+        taskUsage.onProviderDetailsConsent = { [weak self] on in
+            self?.settingsModel?.updateSystem { $0.showProviderDetails = on }
         }
         taskUsage.onClaudeStatus = { [weak self] status in
             guard let self else { return }

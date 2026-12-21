@@ -1334,7 +1334,8 @@ tmp = Path(directory)
 home, fixtures = tmp / "usage-home", tmp / "hs"
 home.mkdir()
 fixtures.mkdir(exist_ok=True)
-env = dict(os.environ, CODEX_HOME=str(home), BELLHOP_CODEX=codex)
+app_home = tmp / "usage-bellhop-home"
+env = dict(os.environ, CODEX_HOME=str(home), BELLHOP_CODEX=codex, BELLHOP_HOME=str(app_home))
 calls, methods, bad, pid = (tmp / name for name in ("fake-calls.log", "fake-methods.log", "fake-bad.log", "fake-app-pid"))
 mode_file = fixtures / "usage.mode"
 reply_file = fixtures / "usage.json"
@@ -1344,7 +1345,7 @@ long = {"usedPercent": 59, "windowDurationMins": 10080, "resetsAt": 1800300000}
 model = {"limitId": "codex-model", "primary": {"usedPercent": 99}}
 legacy = {"primary": short, "secondary": long}
 
-def run(name, result, expected=None, *, mode="ok", argv=(), executable=codex):
+def run(name, result, expected=None, *, mode="ok", argv=(), executable=codex, details=None):
     for log in (calls, methods, bad, pid):
         log.unlink(missing_ok=True)
     mode_file.write_text(mode)
@@ -1358,10 +1359,12 @@ def run(name, result, expected=None, *, mode="ok", argv=(), executable=codex):
     else:
         assert completed.returncode == 0 and len(completed.stdout) <= 4096, name
         reading = json.loads(completed.stdout)
-        assert set(reading) == {"windows", "seenAt"}, name
+        keys = {"windows", "seenAt", "codexAccount"} if details is not None else {"windows", "seenAt"}
+        assert set(reading) == keys, name
+        assert reading.get("codexAccount") == details, name
         assert reading["windows"] == expected, name
         assert start <= reading["seenAt"] + epoch_delta <= time.time(), name
-    if argv or not executable:
+    if (argv and argv != ("--provider-details",)) or not executable:
         assert not calls.exists() and not methods.exists(), name
     else:
         assert calls.read_text().splitlines() == ["app-server"], name
@@ -1415,6 +1418,33 @@ run("canonical codex wins over other buckets and legacy; metadata is dropped",
 run("buffered reply after notifications with a legacy bucket", {"rateLimitsByLimitId": None, "rateLimits": legacy}, expected)
 run("single window with nullable fields", {"rateLimits": {"limitId": "codex", "primary": None,
     "secondary": {"usedPercent": 0, "windowDurationMins": None, "resetsAt": None}}}, [{"used": 0}])
+
+opt_in = ("--provider-details",)
+consent_dir = app_home / "Library/Application Support/Bellhop/usage"
+consent_dir.mkdir(mode=0o700, parents=True)
+consent = consent_dir / "provider-details-enabled"
+opted_in_snapshot = {
+    **legacy, "planType": "plus", "credits": {"hasCredits": False, "unlimited": False, "balance": "0.0"},
+    "accountId": "fixture-account", "email": "fixture@example.test",
+}
+result = {"rateLimits": opted_in_snapshot, "rateLimitResetCredits": {"availableCount": 7}}
+run("optional request without a marker stays quota-only", result, expected, argv=opt_in)
+consent.touch(mode=0o600)
+run("the marker alone stays quota-only", result, expected)
+run("opted-in Codex shows the plan and an explicit zero", result, expected, argv=opt_in,
+    details={"plan": "Plus", "creditBalance": "0"})
+run("conflicting plan and credits stay out of the projection", {
+    "rateLimits": opted_in_snapshot,
+    "rateLimitsByLimitId": {"codex": {
+        **legacy, "planType": "business", "credits": {"hasCredits": True, "unlimited": True, "balance": None},
+    }},
+}, expected, argv=opt_in)
+run("unlimited is specific to the credits snapshot", {
+    "rateLimits": {**legacy, "credits": {"hasCredits": True, "unlimited": True, "balance": None}},
+}, expected, argv=opt_in, details={"creditBalance": "Unlimited"})
+assert list(consent_dir.iterdir()) == [consent] and consent.stat().st_size == 0
+consent.unlink()
+run("revoked Codex detail consent leaves quota intact", result, expected, argv=opt_in)
 
 for name, result in {
     "empty result": {},
@@ -4404,6 +4434,28 @@ agyh <<<'{"session_id":"agy-usage-sentinel","hook_event_name":"Stop"}' >/dev/nul
 wait_lines 3 || bad "agy usage sentinel received"
 check "agy usage sent exactly two pings (first capture and the changed windows)" test "$(grep -c '"kind":"usage","agent":"agy"' "$OUT")" -eq 2
 check "agy usage sent nothing else before the sentinel" test "$(line_count "$OUT")" -eq 3
+
+AGYDETAILS="$AGYUSAGE/provider-details-enabled"
+agy_plan='{"product":"antigravity","plan_tier":"Pro","email":"fixture@example.test","conversation_id":"fixture"}'
+before="$(sum "$AGYFILE")"
+agyh agy-statusline <<<"$agy_plan" >/dev/null 2>&1
+(umask 077; : > "$AGYDETAILS")
+out="$(agyh agy-statusline <<<"$agy_plan" 2>&1)"; rc=$?
+check "agy opted-in plan prints nothing" test "$rc" -eq 0 -a -z "$out"
+agyh agy-statusline <<<'{"product":"antigravity"}' >/dev/null 2>&1
+rm -f "$AGYDETAILS"
+agyh agy-statusline <<<"$agy_plan" >/dev/null 2>&1
+agyh <<<'{"session_id":"agy-plan-sentinel","hook_event_name":"Stop"}' >/dev/null 2>&1
+wait_lines 6 || bad "agy plan sentinel received"
+check "agy sends only an opted-in plan and clears it on a missing plan" python3 -I -c "
+import json
+rows=[json.loads(line) for line in open('$OUT')]
+plans=[row for row in rows if row.get('kind') == 'agy-plan']
+assert len(rows) == 6 and [row['plan'] for row in plans] == ['Google AI Pro', None]
+assert all(set(row)=={'kind','agent','plan','ts','refresh_quota'} and row['agent']=='agy'
+           and row['refresh_quota'] is False for row in plans)"
+check "agy opted-in plan adds no file data" test "$(sum "$AGYFILE")" = "$before"
+check "agy leaves no plan file" test "$(ls -A "$AGYUSAGE")" = agy.json
 stop_listener
 SOCK="$SUPPORT/bellhop.sock"
 check "agy capture without Bellhop running still exits 0 and prints nothing" test -z "$(agyh agy-statusline <<<"$(agy_payload 0.1 0.1)" 2>&1)"

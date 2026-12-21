@@ -75,19 +75,26 @@ swift build -c release                # must finish with zero warnings (CI fails
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
   source is on. The On-Device source uses Apple's on-device model through the FoundationModels
   framework: no key, no network, and titles only. Never access Claude Code's login, an `ant` profile
-  or any other credential, and never make direct calls to usage or OAuth endpoints. By default, usage readings come from files the harnesses write locally and from the status-line payloads
+  or any other credential, and never make direct calls to usage or OAuth endpoints. By default, usage
+  readings come from files the harnesses write locally and from the status-line payloads
   Claude Code and Antigravity CLI pipe to Bellhop's own `statusline` and `agy-statusline` commands (the hook
   keeps only the quota windows). The separate, default-off Claude Code estimated-cost switch allows
   the status line to send only its session ID and `cost.total_cost_usd` for the Mac's live row.
   Bellhop keeps those readings in memory only, forwards none to the phone, and persists only the
-  opt-in marker. Status-line readings exclude account, plan, model and path.
+  opt-in marker. Status-line readings exclude account identifiers, model and path.
   The default-off **Refresh usage while idle** switch authorizes only read-only quota checks through
   the installed CLI for each enabled provider. Use `account/rateLimits/read` through
   `bellhop-hook codex-usage`, `agy usage --json` on supported versions, or Claude Code’s fixed
   `/usage` command on supported versions with tools and session persistence disabled. The CLI handles
-  its own sign-in. Keep only quota windows and their observation time in memory on the Mac. Tests
+  its own sign-in. Background quota windows and observation times stay in memory on the Mac. Tests
   use fakes and temporary homes for these commands. Login, OAuth, prompts, interactive sessions,
   and unrelated usage or billing requests are outside this authorization.
+  The separate, default-off **Show plans and credits** switch may keep Codex's reported plan and
+  credit balance from that same idle quota response, and Antigravity's reported plan from its
+  enabled status line. Display those details only in Usage while fresh and unambiguous. This switch
+  authorizes no additional requests, account identifiers, raw payload retention or price estimates.
+  Persist only the opt-in marker. Details stay in memory on the Mac, never enter caches or logs,
+  never go to the phone, and clear when consent or the corresponding provider switch is revoked.
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`.
   Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
   and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook

@@ -139,8 +139,8 @@ import Testing
         #expect(agy.reading == nil)
         #expect(agy.summary?.status == .missing)
         let waiting = UsageStripReading(usage.summary(for: .agy, now: now), now: now)
-        #expect(waiting.status == "Start a new session")
-        #expect(waiting.accessibilityValue == "No reading yet. Start a new Antigravity session to read it.")
+        #expect(waiting.status == "Waiting for usage")
+        #expect(waiting.accessibilityValue == "No reading yet. Antigravity reports usage from its status line or an enabled idle check.")
     }
 
     @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
@@ -168,6 +168,24 @@ import Testing
             #expect(detail.summary == nil)
         }
         #expect(usage.stripLines(now: now).isEmpty)
+    }
+
+    @Test func accountLineCombinesPlanAndCreditsWithoutRepeatingTheQuotaAge() {
+        let details = UsageAccountDetails(plan: "Plus", creditBalance: "42.5", seenAt: now)
+        let label = UsagePanelLabel.account(details, quotaSeenAt: now.addingTimeInterval(-120), now: now)
+        #expect(label.display == "Plus · 42.5 credits")
+        #expect(label.accessibility == "Plan, Plus. Credit balance, 42.5 credits.")
+    }
+
+    @Test func accountLineShowsAgeWhenItDiffersOrThereIsNoQuotaReading() {
+        let agy = UsageAccountDetails(plan: "Google AI Ultra", creditBalance: nil, seenAt: now.addingTimeInterval(-300))
+        let plan = UsagePanelLabel.account(agy, quotaSeenAt: now, now: now)
+        #expect(plan.display == "Google AI Ultra · Read 5m ago")
+        #expect(plan.accessibility == "Plan, Google AI Ultra. Details read 5m ago.")
+        let codex = UsageAccountDetails(plan: nil, creditBalance: "Unlimited", seenAt: now)
+        let balance = UsagePanelLabel.account(codex, quotaSeenAt: nil, now: now)
+        #expect(balance.display == "Unlimited credits · Read <1m ago")
+        #expect(balance.accessibility == "Credit balance, Unlimited credits. Details read <1m ago.")
     }
 
     @MainActor @Test func panelDrawsAllWindowsAndHidesDisabledReadings() throws {
