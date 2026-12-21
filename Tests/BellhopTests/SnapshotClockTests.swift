@@ -79,6 +79,7 @@ import Testing
                 if demo == .detailed { #expect(ui.appearance.preferences.palette == .iris) }
             case .returnBrief, .returnClassic, .returnFocus:
                 #expect(brief.duration == 47 * 60)
+                #expect(store.sessions["running"]?.phase == .working)
                 #expect(brief.rows.map(\.kind) == [.failed, .completed, .signal])
                 #expect(brief.question?.newCount == 2 && brief.question?.openCount == 3)
                 #expect(signals.pinned.map { $0.signal.receipt.key.id } == ["pr:43", "pr:44", "pr:45", "pr:42"])
@@ -89,9 +90,19 @@ import Testing
                 #expect(brief.costSummary(ui, sessions: store.ordered)?.coverage == "1 of 5 sessions")
             case .returnSessionDetails:
                 #expect(brief.isEmpty && ui.briefInspectionShowing)
+                #expect(store.sessions["running"]?.phase == .working)
                 #expect(ui.returnBrief.inspection?.id == "failed" && ui.sessionDetails["failed"] != nil)
             }
         }
+    }
+
+    @Test func headerPinAccessibilityLabelIncludesActiveAndMarkedCountsIndependently() {
+        var header = HeaderBar(ui: IslandUI(), sessions: [], signalCount: 4, markedSignals: 2)
+        #expect(header.pinnedSignalsAccessibilityLabel == "Pinned Signals, 4 active, 2 marked")
+        header.signalCount = 5
+        #expect(header.pinnedSignalsAccessibilityLabel == "Pinned Signals, 5 active, 2 marked")
+        header.markedSignals = 0
+        #expect(header.pinnedSignalsAccessibilityLabel == "Pinned Signals, 5 active, 0 marked")
     }
 
     @Test func everyNewTaskShotUsesTheUsageFixtureClock() {

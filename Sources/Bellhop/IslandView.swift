@@ -67,6 +67,11 @@ final class IslandUI {
     var mode: IslandMode = .collapsed
     var navigation = IslandNavigation()
     var destination: IslandDestination { navigation.destination }
+    var visibleNotices: StatusNotices {
+        var visible = notices
+        if destination == .signals { visible.clear(.appUpdate) }
+        return visible
+    }
     var navigationFocus: IslandFocusRequest?
     var usagePage: ((TaskUsage, Date) -> AnyView)?
     var usageCostDetailsExpanded = false
@@ -314,7 +319,7 @@ enum Metrics {
     static let jumpRecoveryHeight: CGFloat = 56
     /// One status notice row: a title, a detail line and its button.
     static let statusNoticeHeight: CGFloat = 48
-    static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.notices.count) * statusNoticeHeight }
+    static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.visibleNotices.count) * statusNoticeHeight }
     static let finderHeight: CGFloat = 366
     static let usagePageHeight: CGFloat = 366
 
@@ -941,6 +946,7 @@ struct HeaderBar: View {
     var briefShowing = false
 
     private var wingWidth: CGFloat { (Metrics.expandedWidth - ui.notch.width) / 2 - 8 }
+    var pinnedSignalsAccessibilityLabel: String { "Pinned Signals, \(signalCount) active, \(markedSignals) marked" }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -965,8 +971,7 @@ struct HeaderBar: View {
                 HStack(spacing: 0) {
                     if signalCount > 0 {
                         HeaderDisc(symbol: "pin", hot: ui.hovered == .openSignals, target: .openSignals,
-                                   label: "Pinned Signals, \(signalCount) active",
-                                   hint: markedSignals > 0 ? "\(markedSignals) marked" : nil)
+                                   label: pinnedSignalsAccessibilityLabel)
                             .overlay(alignment: .topTrailing) {
                                 if markedSignals > 0 {
                                     NoticeMark().padding(4).allowsHitTesting(false).accessibilityHidden(true)
@@ -1339,7 +1344,7 @@ struct ExpandedView: View {
             if ui.finderOpen {
                 SessionFinderView(ui: ui, results: matches, now: now)
             } else {
-                ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
+                ForEach(ui.visibleNotices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 ApprovalBlock(ui: ui, sessions: sessions, display: approvalDisplay, presentation: approval, jumpOrder: jumpOrder)
                 if ui.destination == .signals {
                     PinnedSignalsView(signals: signals, ui: ui, now: now, height: height)

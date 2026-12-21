@@ -3654,9 +3654,12 @@ final class IslandController: NSObject {
 
     func endDestination(_ destination: IslandDestination, restoreFocus: Bool = true) {
         guard ui.mode == .expanded, let back = ui.navigation.back(from: destination) else { return }
+        let skippedSignals = ui.destination == .signals && externalActionsBlocked()
+        if skippedSignals { ui.navigation.back(from: .signals) }
         clearDestinationFocus()
         guard restoreFocus else { return }
-        let focus = back.focus(available: keyRows() + navigationHeaderTargets, currentSessionContext: store.sessionContext(for:))
+        let focus: IslandFocus = skippedSignals ? .heading :
+            back.focus(available: keyRows() + navigationHeaderTargets, currentSessionContext: store.sessionContext(for:))
         if ui.finderOpen {
             restoreFinderSelection(opener: focus, back: back)
         } else if case .target(let target) = focus {
@@ -3793,7 +3796,7 @@ final class IslandController: NSObject {
             return [.navigationBack(.usage)] + (usageCostDetailsAvailable ? [.usageCostDetails] : []) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        var rows = ui.notices.targets  // above the list, so first
+        var rows = ui.visibleNotices.targets  // above the list, so first
         let approval = ApprovalListPresentation(ui, sessions: sessions)
         // Return can navigate between requests or jump to a session. Allow and Deny are
         // deliberately absent from this order.

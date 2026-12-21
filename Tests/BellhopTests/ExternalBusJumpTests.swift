@@ -1259,6 +1259,80 @@ private final class ExternalControllerRig {
         #expect(controller.ui.navigationFocus?.focus == .target(.openSignals))
     }
 
+    @Test(arguments: [true, false])
+    func backFromSignalsUsageSkipsSignalsWhenApprovalIsWaiting(approvalWaiting: Bool) throws {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        rig.addDirectClaudeSession("waiting")
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        let now = rig.currentDate
+        let sample = try #require(LimitWindow(minutes: 300, used: 16, reset: now.timeIntervalSince1970 + 3600))
+        controller.taskUsage.showCodex = true
+        controller.taskUsage.record(UsageReading(windows: [sample], seenAt: now), for: UsageSource.codex)
+        controller.ui.taskUsage = controller.taskUsage
+
+        controller.perform(.openSignals)
+        try #require(controller.ui.destination == .signals)
+        try #require(controller.keyRows().contains(.openUsage))
+        controller.ui.targets = [TargetFrame(target: .openUsage, rect: CGRect(x: 10, y: 100, width: 500, height: 32))]
+        controller.perform(.openUsage)
+        try #require(controller.ui.destination == .usage)
+
+        let request = LocalRequest(
+            id: "incoming", agent: "claude", sessionID: "waiting", agentID: nil, tool: "Bash", cwd: "/tmp",
+            detail: ApprovalDetail.render(tool: "Bash", input: ["command": "pwd"], cwd: "/tmp", oversize: false, home: "/tmp"),
+            offeredAt: 0
+        )
+        if approvalWaiting {
+            controller.approvals.requests = { [request] }
+            controller.approvalsChanged()
+            #expect(controller.ui.approval.open?.id == request.id)
+            #expect(controller.ui.destination == .usage)
+        }
+
+        controller.handle(.close)
+        if approvalWaiting {
+            #expect(controller.ui.destination == .glance)
+            #expect(controller.ui.approval.open?.id == request.id && !controller.ui.approval.armed)
+            #expect(controller.keyRows().contains(.approvalCard))
+            #expect(controller.ui.hovered == nil && !controller.ui.keyHighlighted)
+            #expect(controller.ui.navigationFocus?.focus == .heading)
+            #expect(rig.handBacks.isEmpty)
+        } else {
+            #expect(controller.ui.destination == .signals)
+            #expect(controller.ui.hovered == .openUsage && controller.ui.keyHighlighted)
+            #expect(controller.ui.navigationFocus?.focus == .target(.openUsage))
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func signalsOmitUpdaterActionsAndTheirRowHeight(offerAvailable: Bool) throws {
+        let rig = ExternalControllerRig()
+        let controller = rig.controller
+        let ui = controller.ui
+        let phase: UpdatePhase = offerAvailable ? .available(UpdateOffer(version: "1.2.3")) : .failed(.unreachable)
+        let notice = makeExternalNotice(worktree: "", reconcile: true)
+        #expect(rig.putSnapshot([notice]) == .snapshotOK(accepted: 1))
+        let update = try #require(StatusNotice.appUpdate(for: phase))
+        let updateTarget = IslandTarget.notice(try #require(update.button?.action))
+        let socket = StatusNotice.externalSocketFailed(reason: "Unable to open the socket.")
+        ui.notices.raise(socket)
+        ui.notices.raise(update)
+
+        #expect(controller.keyRows().contains(updateTarget))
+        #expect(Metrics.noticesHeight(ui) == 2 * Metrics.statusNoticeHeight)
+        controller.perform(.openSignals)
+        try #require(ui.destination == .signals)
+        #expect(ui.visibleNotices.items == [socket])
+        #expect(ui.notices.items == [socket, update])
+        #expect(!controller.keyRows().contains(updateTarget))
+        #expect(controller.keyRows().contains(.notice(.retryExternalSocket)))
+        #expect(Metrics.noticesHeight(ui) == Metrics.statusNoticeHeight)
+        controller.perform(.navigationBack(.signals))
+        #expect(controller.keyRows().contains(updateTarget))
+    }
+
     @Test func inspectingAnOutcomeHidesAndRejectsTheHeaderPinActionUntilBack() throws {
         let rig = ExternalControllerRig()
         let controller = rig.controller

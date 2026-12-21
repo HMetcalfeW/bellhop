@@ -754,6 +754,7 @@ enum Snapshot {
             ])
             send("finished", "Stop", ago: 19 * 60, fields: ["last_assistant_message": "Added reset times for all three agents."])
             send("failed", "StopFailure", ago: 27 * 60, fields: ["error": "The build timed out while compiling the CLI."])
+            send("running", "UserPromptSubmit", ago: 2 * 60, fields: ["prompt": "Read the integration tests"])
         }
 
         private static func demoCost(now: Date, support: URL) -> TaskUsage {
