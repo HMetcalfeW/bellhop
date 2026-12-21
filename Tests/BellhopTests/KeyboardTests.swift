@@ -1436,15 +1436,18 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.jumps.value == ["second"])
     }
 
-    @Test func backFromSettingsScrollsTheRemountedFinderToTheSelectedResult() async throws {
+    @Test(arguments: [true, false])
+    func backFromSettingsScrollsTheRemountedFinderToTheSelectedResult(reuseHost: Bool) async throws {
         let entries = (1...24).map {
             HistoryEntry(id: "h\($0)", cwd: "/old/project\($0)", title: "Deep result", lastActive: t0)
         }
         let rig = Rig(history: entries)
         let controller = rig.controller
+        let ui = controller.ui
         controller.wireSettings()
         controller.perform(.find)
-        controller.ui.finderQuery = "deep result"
+        let query = "deep result"
+        ui.finderQuery = query
         let results = controller.keyRows()
         try #require(results.count == entries.count)
         let deepResult = try #require(results.last)
@@ -1453,39 +1456,119 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
             return
         }
 
-        let size = Metrics.panelSize(notch: controller.ui.notch)
-        let root = IslandView(store: rig.store, history: controller.history, ui: controller.ui, referenceDate: t0)
-            .frame(width: size.width, height: size.height)
-            .transaction { $0.disablesAnimations = true }
+        let size = Metrics.panelSize(notch: ui.notch)
         let bounds = CGRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
-        let host = NSHostingView(rootView: root)
-        window.contentView = host
         defer { window.orderOut(nil) }
-        host.layoutSubtreeIfNeeded()
+
+        func mount() -> NSView {
+            let root = IslandView(store: rig.store, history: controller.history, ui: ui, referenceDate: t0)
+                .frame(width: size.width, height: size.height)
+            let host = NSHostingView(rootView: root)
+            host.sizingOptions = []
+            window.contentView = host
+            host.frame = bounds
+            return host
+        }
+        let originalHost = mount()
+        var host = originalHost
+        var immediate = Transaction(animation: nil)
+        immediate.disablesAnimations = true
 
         func frame(of target: IslandTarget) -> CGRect? {
-            controller.ui.targets.first { $0.target == target }?.rect
+            ui.targets.first { $0.target == target }?.rect
         }
-        try await mainActorWait { frame(of: deepResult) != nil && controller.ui.scrollRegions[.subMode] != nil }
+        func finderScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, let document = scroll.documentView,
+               document.bounds.height > scroll.documentVisibleRect.height * 2 {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { finderScroll(in: $0) }.first
+        }
+
+        let appearance = IslandTarget.settings(.openPage(.appearance))
+        let back = IslandTarget.settings(.back)
+        func settle(_ step: String, sourceLocation: SourceLocation = #_sourceLocation,
+                    until ready: () -> Bool) async throws {
+            for _ in 0..<60 {
+                try Task.checkCancellation()
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+                // Request a SwiftUI layout pass even though AppKit never displays this window.
+                _ = host.fittingSize
+                if ready() { return }
+                await rig.turn()
+            }
+            try #require(ready(), """
+                         Waiting for \(step)
+                         Finder \(String(describing: frame(of: deepResult))), Appearance \(String(describing: frame(of: appearance)))
+                         Back \(String(describing: frame(of: back))), viewport \(String(describing: ui.scrollRegions[.subMode]))
+                         Native Finder viewport \(String(describing: finderScroll(in: host)?.documentVisibleRect))
+                         """, sourceLocation: sourceLocation)
+        }
+
+        try await settle("Finder to lay out the deep result and its viewport") {
+            frame(of: deepResult)?.isEmpty == false && ui.scrollRegions[.subMode]?.isEmpty == false
+                && finderScroll(in: host)?.documentVisibleRect.isEmpty == false
+        }
         let originalFrame = try #require(frame(of: deepResult))
-        let viewport = try #require(controller.ui.scrollRegions[.subMode])
-        try #require(originalFrame.minY >= viewport.maxY)
+        let originalViewport = try #require(ui.scrollRegions[.subMode])
+        let nativeScroll = try #require(finderScroll(in: host))
+        let originalNativeViewport = nativeScroll.documentVisibleRect
+        let originalScrollOrigin = nativeScroll.contentView.bounds.origin
+        try #require(originalFrame.minY >= originalViewport.maxY)
+        #expect(controller.hit(CGPoint(x: originalFrame.midX, y: originalFrame.midY)) != deepResult)
 
-        controller.handle(.move(results.count - 1))
-        try #require(controller.ui.hovered == deepResult)
-        controller.perform(.settings(.open))
-        try #require(controller.ui.destination == .settings)
-        try await mainActorWait { frame(of: deepResult) == nil && frame(of: .settings(.openPage(.appearance))) != nil }
-
-        controller.perform(.navigationBack(.settings))
-        try #require(controller.ui.destination == .finder)
-        try #require(controller.ui.scrollRequest?.target == deepResult)
-        try await mainActorWait {
-            guard let row = frame(of: deepResult), let viewport = controller.ui.scrollRegions[.subMode] else { return false }
-            return viewport.contains(row)
+        func selectionIsVisible() -> Bool {
+            guard let row = frame(of: deepResult), let viewport = ui.scrollRegions[.subMode],
+                  let nativeViewport = finderScroll(in: host)?.documentVisibleRect else { return false }
+            return row.size == originalFrame.size && viewport.size == originalViewport.size && viewport.contains(row)
+                && abs(nativeViewport.minY - originalNativeViewport.minY) > 1
         }
-        #expect(controller.ui.hovered == deepResult)
+
+        withTransaction(immediate) { controller.handle(.move(results.count - 1)) }
+        try #require(ui.hovered == deepResult && ui.keyHighlighted)
+        let selectionRequest = try #require(ui.scrollRequest)
+        try await settle("the keyboard selection to scroll into view", until: selectionIsVisible)
+
+        // Scroll away while keeping the keyboard selection. A remembered scroll position cannot
+        // make the row visible on its own when returning from Settings.
+        nativeScroll.contentView.scroll(to: originalScrollOrigin)
+        nativeScroll.reflectScrolledClipView(nativeScroll.contentView)
+        try await settle("the Finder to scroll away from the selection") {
+            guard let row = frame(of: deepResult), let viewport = ui.scrollRegions[.subMode] else { return false }
+            return row.minY >= viewport.maxY && abs(nativeScroll.documentVisibleRect.minY - originalNativeViewport.minY) < 1
+        }
+        try #require(ui.hovered == deepResult && ui.keyHighlighted)
+
+        withTransaction(immediate) { controller.perform(.settings(.open)) }
+        try #require(ui.destination == .settings)
+        try await settle("Settings to replace Finder and lay out Appearance and Back") {
+            guard let viewport = ui.scrollRegions[.subMode], let row = frame(of: appearance),
+                  !row.isEmpty else { return false }
+            return frame(of: deepResult) == nil && viewport.contains(row) && frame(of: back)?.isEmpty == false
+        }
+        try #require(host.window === window && window.contentView === originalHost)
+
+        // In the fresh case, Back issues its request before the Finder's new scroll view exists.
+        if !reuseHost { window.contentView = nil }
+        withTransaction(immediate) { controller.perform(.navigationBack(.settings)) }
+        try #require(ui.destination == .finder)
+        try #require(ui.finderQuery == query)
+        #expect(ui.navigationFocus?.focus == .target(.settings(.open)))
+        let restoredRequest = try #require(ui.scrollRequest)
+        try #require(restoredRequest.target == deepResult)
+        try #require(restoredRequest.id != selectionRequest.id)
+        if !reuseHost { host = mount() }
+        try #require(host.window === window)
+        #expect((host === originalHost) == reuseHost)
+
+        try await settle("the returned Finder to scroll the selected result fully into view") {
+            frame(of: appearance) == nil && frame(of: back) == nil && selectionIsVisible()
+        }
+        let visibleFrame = try #require(frame(of: deepResult))
+        #expect(controller.hit(CGPoint(x: visibleFrame.midX, y: visibleFrame.midY)) == deepResult)
+        try #require(ui.hovered == deepResult && ui.keyHighlighted)
         controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
         await rig.turn()
         #expect(rig.resumes.value == [id])
