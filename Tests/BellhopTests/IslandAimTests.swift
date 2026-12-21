@@ -465,6 +465,10 @@ import Testing
 
         // Re-opened with the pointer outside, the freeze lets go: the tree is laid out and b sits below it.
         rig.point(nil)
+        // Give the offscreen view a layout turn while the pending close still holds the rows.
+        try await rig.settleStable()
+        #expect(rig.ui.frozen != nil)
+        #expect(!rig.ui.hovering)
         rig.controller.set(.expanded, opener: .click)
         #expect(rig.ui.frozen == nil)
         let laidOut = { [ui = rig.ui] in
