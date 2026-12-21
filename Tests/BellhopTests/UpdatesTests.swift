@@ -132,12 +132,22 @@ final class ReplyLog {
         #expect(UpdateConfig.from(info: info, bundleURL: URL(fileURLWithPath: "/Applications/Bellhop.app")) == nil)
     }
 
-    // Release stamps the feed and the key into this plist; the rest of it must already pass the gate.
-    @Test func theCommittedPlistWithAFeedAndAKeyGivesAConfig() throws {
+    // Release stamps the feed into this plist and uses the committed public key.
+    @Test func theCommittedPlistWithAFeedGivesAConfig() throws {
         var info = try repoInfo()
+        let publicKey = info["SUPublicEDKey"] as? String
+        let decodedKey = publicKey.flatMap { Data(base64Encoded: $0) }
+        let key = try #require(decodedKey, "The committed plist needs a Base64 public update key")
+        let keyLength = key.count
+        let isCanonical = key.base64EncodedString() == publicKey
+        let isNonzero = key.contains { $0 != 0 }
+        #expect(keyLength == 32)
+        #expect(isCanonical)
+        #expect(isNonzero)
+
         info["SUFeedURL"] = "https://example.invalid/appcast.xml"
-        info["SUPublicEDKey"] = "AAAA="
-        #expect(UpdateConfig.from(info: info, bundleURL: URL(fileURLWithPath: "/Applications/Bellhop.app")) != nil)
+        let hasConfig = UpdateConfig.from(info: info, bundleURL: Self.app) != nil
+        #expect(hasConfig)
     }
 
     @Test func theCommittedPlistHasTheFivePolicyKeys() throws {
