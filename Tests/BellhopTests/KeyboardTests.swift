@@ -951,6 +951,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.mode == mode)
         #expect(rig.titles(menu) == [
             "Bellhop",
+            "Share Counts Only",
             "Agent connections…",
             "Play Sounds",
             "Open on Hover",
@@ -1218,7 +1219,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
     @Test func theRowMenuOffersFollowUpAndRemoveBeforeAgentConnections() throws {
         let rig = rig(["a"])
         let menu = rig.controller.makeMenu(removing: "a")
-        #expect(rig.titles(menu) == ["Mark for Follow-up", "Remove session", "Agent connections…"])
+        #expect(rig.titles(menu) == ["Mark for Follow-up", "Remove session", "Agent connections…", "Share Counts Only"])
         #expect(menu.items[2].isSeparatorItem)
         let item = try #require(menu.item(withTitle: "Remove session"))
         _ = (item.target as AnyObject).perform(item.action!, with: item)
@@ -1651,7 +1652,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         }
         if useMenu {
             let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (2)"))
-            _ = (show.target as AnyObject).perform(show.action!)
+            _ = (show.target as AnyObject).perform(show.action!, with: show)
         } else {
             controller.perform(.find)
             controller.ui.finderQuery = "is:follow-up"
@@ -1668,7 +1669,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         if useMenu {
             let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-            _ = (show.target as AnyObject).perform(show.action!)
+            _ = (show.target as AnyObject).perform(show.action!, with: show)
         } else {
             controller.ui.finderQuery += " claude"
         }
@@ -1713,7 +1714,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         if useMenu {
             let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-            _ = (show.target as AnyObject).perform(show.action!)
+            _ = (show.target as AnyObject).perform(show.action!, with: show)
         } else {
             controller.ui.finderQuery = "is:follow-up replacement"
         }

@@ -104,6 +104,7 @@ final class IslandPanel: NSPanel {
                 controller?.click(inWindow: event.locationInWindow, timestamp: event.timestamp, clickCount: event.clickCount)
             }
         case .keyDown:
+            if controller?.handleShareCountsShortcut(event) == true { return }
             let code = Int(event.keyCode)
             let action = KeyPolicy.action(keyCode: code, characters: event.charactersIgnoringModifiers,
                                           modifiers: event.modifierFlags)
@@ -181,6 +182,10 @@ final class IslandController: NSObject {
     let codexHooks: CodexHooks
     let taskUsage: TaskUsage
     let phoneNotifications: PhoneNotifications?
+    private let privacyDefaults: UserDefaults?
+    private var privacyGeneration = 0
+    private var privacyChangedAt: TimeInterval?
+    private weak var presentedMenu: NSMenu?
     let newTaskModel = NewTaskModel()
     var startTask: NewTaskModel.Start?
     private var repeatingPromptKeys: Set<Int> = []
@@ -458,7 +463,7 @@ final class IslandController: NSObject {
     init(store: SessionStore, history: HistoryStore, externalStore: ExternalNoticeStore = ExternalNoticeStore(),
          codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage(),
          phoneNotifications: PhoneNotifications? = nil,
-         appearance: IslandAppearance = IslandAppearance()) {
+         appearance: IslandAppearance = IslandAppearance(), privacyDefaults: UserDefaults? = nil) {
         self.store = store
         self.history = history
         self.externalStore = externalStore
@@ -466,7 +471,9 @@ final class IslandController: NSObject {
         self.codexHooks = codexHooks
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
+        self.privacyDefaults = privacyDefaults
         super.init()
+        ui.privacy = IslandPrivacy(defaults: privacyDefaults)
         ui.usagePage = { [weak ui] usage, now in
             AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
                                costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
@@ -581,7 +588,12 @@ final class IslandController: NSObject {
         // Before the host exists, so the first report cannot be lost.
         ui.onFrame = { [weak self] size, mode in
             // Not inside the SwiftUI update that produced it.
-            DispatchQueue.main.async { self?.frameReported(size, mode) }
+            guard let self else { return }
+            let generation = self.privacyGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.privacyGeneration == generation else { return }
+                self.frameReported(size, mode)
+            }
         }
         // Rows moving under a resting pointer must move the highlight with them. Hopped out of the
         // SwiftUI update that reported the frames, like the frame report above.
@@ -600,7 +612,12 @@ final class IslandController: NSObject {
             self.syncArming()
         }
         ui.onApprovalVoiceOver = { [weak self] onCard, byUser in
-            DispatchQueue.main.async { self?.voiceOverMoved(onCard: onCard, byUser: byUser) }
+            guard let self else { return }
+            let generation = self.privacyGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.privacyGeneration == generation else { return }
+                self.voiceOverMoved(onCard: onCard, byUser: byUser)
+            }
         }
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
@@ -608,23 +625,43 @@ final class IslandController: NSObject {
         // The settings model is built on the first gear press, not at launch.
         settingsAction = { [weak self] action in self?.performSettings(action) }
         DispatchQueue.global(qos: .utility).async { SettingsServices.clearPreviews() }
+        installHost()
+        layout()
+    }
+
+    private func installHost() {
+        guard panel != nil else { return }
+        if let host {
+            // End AppKit tracking, native editors and outgoing SwiftUI transitions at the boundary.
+            host.isHidden = true
+            host.removeAllToolTips()
+            host.controller = nil
+            host.rootView = AnyView(EmptyView())
+        }
         host = IslandHostingView(rootView: rootView())
         host.controller = self
         host.sizingOptions = []
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
-        layout()
     }
 
     private func rootView() -> AnyView {
-        let perform: (IslandTarget) -> Void = { [weak self] target in
-            guard let self, !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
-            self.perform(target)
-        }
+        let generation = privacyGeneration
+        let isCurrent = { [weak self] in self?.privacyGeneration == generation }
         return AnyView(
             IslandView(store: store, history: history, externalStore: externalStore, ui: ui)
-                .environment(\.islandPerform, perform)
+                .environment(\.islandPerform, actionForCurrentPresentation())
+                .environment(\.islandPresentationIsCurrent, isCurrent)
         )
+    }
+
+    func actionForCurrentPresentation() -> (IslandTarget) -> Void {
+        let generation = privacyGeneration
+        return { [weak self] target in
+            guard let self, self.privacyGeneration == generation,
+                  !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
+            self.perform(target)
+        }
     }
 
     /// Creates the settings model and routes every `.settings` target to it. The first gear press
@@ -834,6 +871,7 @@ final class IslandController: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.sounds.warmUp()
+            guard !self.ui.privacy.masksDetails else { return }
             MainActor.assumeIsolated {
                 let warm = IslandUI()
                 warm.notch = self.ui.notch
@@ -933,9 +971,15 @@ final class IslandController: NSObject {
     }
 
     private func refreshStatusItem(_ sessions: [AgentSession]? = nil) {
-        statusItem?.update(StatusItemContent.make(sessions ?? store.ordered, now: wallClock(),
-                                                 signalCount: pinnedSignals.indicatorCount,
-                                                 pendingUpdate: ui.notices.pendingUpdate))
+        guard let statusItem else { return }
+        if ui.privacy.masksDetails {
+            let summary = IslandPrivacySummary(sessions ?? Array(store.sessions.values), localWaiting: ui.countsOnlyWaiting)
+            statusItem.update(.countsOnly(summary))
+        } else {
+            statusItem.update(StatusItemContent.make(sessions ?? store.ordered, now: wallClock(),
+                                                     signalCount: pinnedSignals.indicatorCount,
+                                                     pendingUpdate: ui.notices.pendingUpdate))
+        }
     }
 
     /// With the menu bar item the panel exists on screen only while the island is open or peeking.
@@ -960,7 +1004,6 @@ final class IslandController: NSObject {
     /// A click on the menu bar item opens or closes the island under it; a right click shows the menu.
     func statusItemClicked(secondary: Bool) {
         if secondary {
-            guard ui.permissionReview == nil else { return }
             present(makeMenu(), using: presentSettingsMenu ?? { [weak self] in self?.statusItem?.popUp($0) })
             return
         }
@@ -971,6 +1014,11 @@ final class IslandController: NSObject {
 
     /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
     private func syncFrame(for mode: IslandMode) {
+        if ui.privacy.masksDetails {
+            shown = mode == .expanded ? .expanded : .collapsed
+            frameSize = Metrics.frameSize(shown, ui, Array(store.sessions.values), [])
+            return
+        }
         let sessions = store.ordered
         let signalSnapshot = externalStore.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
@@ -983,8 +1031,11 @@ final class IslandController: NSObject {
     /// The view's report, applied once the SwiftUI update that sent it has finished. A report for
     /// a mode we have already left is stale and is dropped.
     private func frameReported(_ size: CGSize, _ mode: IslandMode) {
-        guard host != nil,
-              mode == Metrics.mode(ui, store.ordered, externalNotices: externalStore.activeNoticesSnapshot()) else { return }
+        guard host != nil else { return }
+        let expected = ui.privacy.masksDetails
+            ? Metrics.mode(ui, [])
+            : Metrics.mode(ui, store.ordered, externalNotices: externalStore.activeNoticesSnapshot())
+        guard mode == expected else { return }
         frameSize = size
         shown = mode
         refreshPointer()
@@ -1018,6 +1069,10 @@ final class IslandController: NSObject {
     /// The smallest target under the point. Targets inside a scrolling region clip to that
     /// region's visible viewport; the header, the gear, tabs and buttons outside scroll regions stay hittable.
     func hit(_ p: CGPoint) -> IslandTarget? {
+        if ui.privacy.masksDetails {
+            let target: IslandTarget = shown == .expanded ? .restoreIslandDetails : .open
+            return ui.targets.contains { $0.target == target && $0.rect.contains(p) } ? target : nil
+        }
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
             if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t.target, request: review) { continue }
@@ -1045,6 +1100,7 @@ final class IslandController: NSObject {
             if outsideClickCloses { set(.collapsed) }  // the hysteresis margin around the body
             return
         }
+        if ui.privacy.masksDetails, clickCount != 1 || (privacyChangedAt.map { timestamp <= $0 } ?? false) { return }
         // Any click that is not on the field or a strip takes typing focus away from the field.
         if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
         // Review takes movement from pointer samples, including when a click arrives without a prior move event.
@@ -1119,6 +1175,18 @@ final class IslandController: NSObject {
     }
 
     func perform(_ t: IslandTarget) {
+        if t == .shareIslandCounts {
+            if ui.mode == .expanded, ui.privacy == .details { setCountsOnly(true) }
+            return
+        }
+        if ui.privacy.masksDetails {
+            switch t {
+            case .open where ui.mode == .collapsed: set(.expanded, opener: .click)
+            case .restoreIslandDetails where ui.mode == .expanded: setCountsOnly(false)
+            default: break
+            }
+            return
+        }
         if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t, request: review) { return }
         if t.isSignalTarget, externalActionsBlocked() { return }
         if t.isReturnBriefTarget, !isVisibleBriefTarget(t) { return }
@@ -1129,6 +1197,8 @@ final class IslandController: NSObject {
         ui.navigationFocus?.cancel()
         rememberFinderResult(t)
         switch t {
+        case .shareIslandCounts, .restoreIslandDetails:
+            break
         case .open:
             guard !permissionNotificationShowing else { return }
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
@@ -1351,7 +1421,7 @@ final class IslandController: NSObject {
     /// left them. It ends when the island collapses (`clearInteractionState`), or at once when a
     /// leave closes nothing.
     private func syncFreeze() {
-        guard ui.mode == .expanded else {
+        guard ui.mode == .expanded, !ui.privacy.masksDetails else {
             if ui.frozen != nil { ui.frozen = nil }
             return
         }
@@ -1398,7 +1468,7 @@ final class IslandController: NSObject {
         let timer = hover.sample(
             at: t, point: point,
             inside: collapsed && ui.hovering && updateHoverAnchor == nil,
-            eligible: collapsed && Prefs.hoverOpen && presentation == .notch,
+            eligible: collapsed && !ui.privacy.masksDetails && Prefs.hoverOpen && presentation == .notch,
             pinnedTop: (point?.y ?? .infinity) <= Motion.topPin
         )
         switch timer {
@@ -1429,11 +1499,89 @@ final class IslandController: NSObject {
 
     // MARK: Mode
 
+    private func setCountsOnly(_ enabled: Bool) {
+        guard enabled != (ui.privacy == .countsOnly) else { return }
+        let showSummary = enabled && ui.mode == .expanded
+        ui.privacy = enabled ? .countsOnly : .awaitingOpen
+        privacyGeneration &+= 1
+        privacyChangedAt = now
+        host?.isHidden = true
+        ui.countsOnlyWaiting = Set(approvals.requests().map(\.sessionID))
+        refreshStatusItem()
+        dismissPresentedMenu()
+        armWork?.cancel()
+        armWork = nil
+        arming = ApprovalArming()
+        userOpened = false
+        ui.approval = ApprovalDisplay()
+        ui.permissionReview = nil
+        ui.returningFromPermissionReview = false
+        ui.permissionNotification = nil
+        ui.peekSubject = nil
+        recoveryPresentation = nil
+        questionReturnGeneration = nil
+        cancelInFlightJump()
+        waitingCycle = WaitingSessionCycle()
+        openWork?.cancel()
+        openWork = nil
+        clearInteractionState()
+        applyMaskedMode(.collapsed, opener: .click, byLeave: false)
+        if showSummary { applyMaskedMode(.expanded, opener: .click, byLeave: false) }
+        installHost()
+        // File choices made by Bellhop can expose names even after the island editor is gone.
+        for case let chooser as NSOpenPanel in NSApp?.windows ?? [] where chooser.isVisible {
+            chooser.orderOut(nil)
+            chooser.cancel(nil)
+        }
+        privacyDefaults?.set(enabled, forKey: IslandPrivacy.preferenceKey)
+        approvalsChanged()
+    }
+
+    private func applyMaskedMode(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
+        let previous = ui.mode
+        collapseWork?.cancel()
+        collapseWork = nil
+        peekWork?.cancel()
+        peekWork = nil
+        peekClock.stop()
+        pullRequests?.expanded = false
+        if mode == .collapsed {
+            openedAt = nil
+            ui.hovered = nil
+            ui.keyHighlighted = false
+            if previous != .collapsed { hover.collapsed(byLeave: byLeave, at: now) }
+        } else if previous != mode {
+            openedAt = now
+        }
+        ui.targets = []
+        ui.mode = mode
+        syncFrame(for: mode)
+        updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: false)
+        updatePanelVisibility(for: mode)
+        statusItem?.setHighlighted(mode != .collapsed)
+        refreshPointer()
+    }
+
     func set(_ mode: IslandMode, opener: Opener = .click) {
         apply(mode, opener: opener, byLeave: false)
     }
 
     private func apply(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
+        var openingAfterRestore = false
+        if ui.privacy.masksDetails {
+            let explicitOpen = mode == .expanded && (opener == .click || opener == .hotKey)
+            if ui.privacy == .awaitingOpen, explicitOpen {
+                ui.privacy = .details
+                privacyGeneration &+= 1
+                dismissPresentedMenu()
+                ui.targets = []
+                openingAfterRestore = true
+                refreshStatusItem()
+            } else {
+                if mode == .collapsed || explicitOpen { applyMaskedMode(mode, opener: opener, byLeave: byLeave) }
+                return
+            }
+        }
         let previous = ui.mode
         let openingReview = mode == .expanded && previous != .expanded && ui.permissionReview != nil
         let wasPassive = recoveryPresentation == .passive
@@ -1515,6 +1663,7 @@ final class IslandController: NSObject {
             if !openingReview { approvalsChanged() }
         }
         if openingReview, ui.mode != .expanded { return }
+        if openingAfterRestore { installHost() }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
@@ -1755,7 +1904,8 @@ final class IslandController: NSObject {
 
     /// Highest-priority peek subject across current sessions and eligible external notices.
     func preferredPeekSubject() -> PeekSubject? {
-        PeekPolicy.selectSubject(
+        guard !ui.privacy.masksDetails else { return nil }
+        return PeekPolicy.selectSubject(
             sessions: store.ordered,
             externalNotices: externalPeekViewReady && !externalActionsBlocked() ? externalStore.activeNoticesSnapshot() : [],
             approvalBlocking: isApprovalBlockingExternalNavigation(nil)
@@ -1792,6 +1942,7 @@ final class IslandController: NSObject {
             return
         }
         if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
+        guard !ui.privacy.masksDetails else { return }
         if isApprovalBlockingExternalNavigation(nil) {
             reconcileApprovalPeekSuppression()
             return
@@ -1857,6 +2008,7 @@ final class IslandController: NSObject {
             }
         }
         sounds.play(agent: event.source, moment: moment)
+        guard !ui.privacy.masksDetails else { return }
 
         if externalActionsBlocked() {
             reconcileApprovalPeekSuppression()
@@ -2007,6 +2159,7 @@ final class IslandController: NSObject {
     }
 
     private func presentPeekSubject(_ subject: PeekSubject, duration: TimeInterval, since: Date, at t: TimeInterval) {
+        guard !ui.privacy.masksDetails else { return }
         // Another row sits under a pointer that may be resting on the peek.
         if ui.mode == .peek, let shownSubject = ui.peekSubject, shownSubject != subject {
             targetChangedAt = t
@@ -2041,6 +2194,7 @@ final class IslandController: NSObject {
 
     private func startLiveJump(_ s: AgentSession, waitingOnly: Bool = false, preserveEditor: Bool = false,
                                action: @escaping (AgentSession, @escaping (JumpIssue?) -> Void) -> Void) {
+        guard !ui.privacy.masksDetails else { return }
         // The terminal is where this session's request goes now, so the agent's own prompt takes it
         // back. Every way into a session's terminal passes here, the waiting hot key included.
         if hasWaitingRequest(s.id) {
@@ -2652,6 +2806,10 @@ final class IslandController: NSObject {
 
     /// What the settings model asks of the window.
     func runSettingsEffect(_ effect: SettingsEffect) {
+        if ui.privacy.masksDetails {
+            if case .protectPhonePairing(false) = effect { panel?.protectPhoneDetails(false) }
+            return
+        }
         switch effect {
         case .setOpen(let on): setSettingsOpen(on)
         case .chooseFile: SettingsServices.chooseFile(above: panel) { [weak self] in self?.settingsModel?.fileChosen($0) }
@@ -3307,7 +3465,7 @@ final class IslandController: NSObject {
     /// Whether a mouse-down goes to the AppKit view under it (the field, a drag strip) instead of
     /// being routed by hand. A strip also takes typing focus away from the field.
     func passesToNativeView(inWindow loc: NSPoint) -> Bool {
-        guard shown == .expanded, let host else { return false }
+        guard !ui.privacy.masksDetails, shown == .expanded, let host else { return false }
         let p = host.islandPoint(fromWindow: loc)
         guard let kind = SettingsServices.passThrough(settingsOpen: ui.settingsOpen || ui.newTaskOpen || ui.finderOpen,
                                                        at: p, regions: ui.nativeRegions,
@@ -3338,6 +3496,7 @@ final class IslandController: NSObject {
 
     /// Whether this key-down belongs to the native text editor.
     func keyGoesToField(keyCode: Int, action: KeyAction? = nil, composing: Bool = false) -> Bool {
+        guard !ui.privacy.masksDetails else { return false }
         if ui.finderOpen {
             switch action ?? KeyPolicy.action(keyCode: keyCode, characters: nil) {
             case .find: return false
@@ -3364,6 +3523,15 @@ final class IslandController: NSObject {
 
     // MARK: Keyboard and hot key
 
+    /// An island key equivalent, intercepted before a native editor consumes it.
+    func handleShareCountsShortcut(_ event: NSEvent) -> Bool {
+        guard panel?.keyAllowed == true, ui.mode == .expanded, IslandPrivacy.isShareShortcut(event) else { return false }
+        if !event.isARepeat, privacyChangedAt.map({ event.timestamp > $0 }) ?? true {
+            perform(.shareIslandCounts)
+        }
+        return true
+    }
+
     /// Promote passive recovery to keyboard interaction before normal hot-key toggling.
     /// Bellhop was opened while it was running: a healthy idle Bellhop draws nothing, so the open says it is there.
     func reopened() {
@@ -3378,6 +3546,7 @@ final class IslandController: NSObject {
     }
 
     func jumpToNextWaitingSession() {
+        guard !ui.privacy.masksDetails else { return }
         guard let target = waitingCycle.next(in: store.ordered) else { return }
         if ui.destination == .questions {
             // An ordinary waiting jump has its own recovery controls in Glance.
@@ -3786,6 +3955,7 @@ final class IslandController: NSObject {
 
     /// The same groups and disclosure as the list, including rows outside its viewport.
     func keyRows(includeSessionDetails: Bool = false) -> [IslandTarget] {
+        if ui.privacy.masksDetails { return ui.mode == .expanded ? [.restoreIslandDetails] : [] }
         if let review = ui.permissionReview { return ApprovalNotificationReview.keyRows(review) }
         let sessions = store.ordered
         if ui.destination == .questions { return questionKeyTargets() }
@@ -3875,6 +4045,16 @@ final class IslandController: NSObject {
 
     func handle(_ action: KeyAction) {
         guard ui.mode == .expanded else { return }
+        if ui.privacy.masksDetails {
+            switch action {
+            case .close: set(.collapsed)
+            case .move, .tab: selectWithKeyboard(.restoreIslandDetails)
+            case .activate, .space:
+                if ui.keyHighlighted, ui.hovered == .restoreIslandDetails { perform(.restoreIslandDetails) }
+            default: break
+            }
+            return
+        }
         if action != .none { ui.navigationFocus?.cancel() }
         if ui.destination == .questions {
             handleQuestionKey(action)
@@ -4321,15 +4501,19 @@ final class IslandController: NSObject {
 
     /// The card shows its buttons only in an explicitly opened island with the request visible.
     private var cardShowsButtons: Bool {
-        ui.mode == .expanded && userOpened && (listViewShowing || ui.permissionReview != nil) && ui.approval.open != nil
+        !ui.privacy.masksDetails && ui.mode == .expanded && userOpened
+            && (listViewShowing || ui.permissionReview != nil) && ui.approval.open != nil
     }
 
     private var protectedApproval: LocalRequest? {
-        ui.permissionReview ?? ui.approval.open.flatMap { reviewedPermissions[$0.id] }
+        // Once counts-only mode replaces the host, only full, session-bound approval reviews
+        // can arm. A request stays bound to the session context it had when it was first offered.
+        if privacyGeneration > 0 { return ui.permissionReview ?? ui.approval.open }
+        return ui.permissionReview ?? ui.approval.open.flatMap { reviewedPermissions[$0.id] }
     }
 
     private var listViewShowing: Bool {
-        ui.mode == .expanded && ui.destination == .glance && ui.permissionReview == nil
+        !ui.privacy.masksDetails && ui.mode == .expanded && ui.destination == .glance && ui.permissionReview == nil
     }
 
     private func syncJumpHints() {
@@ -4365,6 +4549,11 @@ final class IslandController: NSObject {
             if store.sessions[request.sessionID]?.agent == request.agent {
                 approvalSessionContexts[request.id] = store.sessionContext(for: request.sessionID)
             }
+        }
+        if ui.privacy.masksDetails {
+            ui.countsOnlyWaiting = Set(requests.map(\.sessionID))
+            refreshStatusItem()
+            return
         }
         let review = ui.permissionReview
         let queues = ApprovalQueues(requests: requests, chosen: review?.id ?? chosenCard)
@@ -4485,7 +4674,7 @@ final class IslandController: NSObject {
     /// The card view reports where VoiceOver's cursor went. A move Bellhop asked for is not the user
     /// acting; any other arrival on the card is.
     func voiceOverMoved(onCard: Bool, byUser: Bool) {
-        guard voiceOverArmsChord else { return }
+        guard !ui.privacy.masksDetails, voiceOverArmsChord else { return }
         voiceOverOnCard = onCard
         if onCard, byUser { arming.touched(at: now) }
         syncApprovalFocus()
@@ -4499,6 +4688,7 @@ final class IslandController: NSObject {
     /// A control of the card or a stub. Allow and Deny are the only ones that decide, and only
     /// through `decide`.
     func performApproval(_ action: ApprovalAction, input: ApprovalInput) {
+        guard !ui.privacy.masksDetails else { return }
         if let review = ui.permissionReview {
             guard ApprovalNotificationReview.contains(.approval(action), request: review) else { return }
         } else if !listViewShowing { return }
@@ -4611,14 +4801,14 @@ final class IslandController: NSObject {
 
     /// Right-click and ctrl-click show the menu for the session or for Bellhop itself.
     func showMenu(with event: NSEvent, in view: NSView) {
-        guard ui.permissionReview == nil else { return }
-        let id = host.flatMap { shown != .collapsed ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
+        let id = host.flatMap { shown != .collapsed && !ui.privacy.masksDetails
+            ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
         present(makeMenu(removing: id), using: presentSettingsMenu ?? { NSMenu.popUpContextMenu($0, with: event, for: view) })
     }
 
     /// The live session whose row (or ×) is under `p`, in island space.
     func removableSession(at p: CGPoint) -> String? {
-        guard ui.permissionReview == nil, let target = hit(p) else { return nil }
+        guard !ui.privacy.masksDetails, ui.permissionReview == nil, let target = hit(p) else { return nil }
         if let id = target.sessionID ?? target.sessionDetailsID, store.sessions[id] != nil { return id }
         switch target {
         case .approvalCard:
@@ -4631,15 +4821,53 @@ final class IslandController: NSObject {
     }
 
     private func present(_ menu: NSMenu, using show: (NSMenu) -> Void) {
+        let generation = privacyGeneration
+        presentedMenu = menu
         show(menu)
+        guard privacyGeneration == generation else { return }
+        if presentedMenu === menu { presentedMenu = nil }
         // The menu swallowed the mouse events; catch up, and close if the pointer is elsewhere.
         refreshPointer()
         if ui.mode != .collapsed, !ui.hovering { scheduleCollapse(after: Motion.menuExitCollapse, byLeave: true) }
     }
 
+    private func dismissPresentedMenu() {
+        guard let menu = presentedMenu else { return }
+        presentedMenu = nil
+        menu.cancelTrackingWithoutAnimation()
+        menu.removeAllItems()
+    }
+
     func makeMenu(removing sessionID: String? = nil) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        defer { for item in menu.items { item.tag = privacyGeneration } }
+
+        func item(_ title: String, _ action: Selector?, on: Bool? = nil, enabled: Bool = true) {
+            let showsShareShortcut = ui.mode == .expanded && ui.privacy == .details && action == #selector(menuShareCounts(_:))
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: showsShareShortcut ? IslandPrivacy.shareKey : "")
+            if showsShareShortcut { i.keyEquivalentModifierMask = IslandPrivacy.shareModifiers }
+            i.target = action == nil ? nil : self
+            i.isEnabled = enabled
+            if let on { i.state = on ? .on : .off }
+            menu.addItem(i)
+        }
+
+        if ui.privacy.masksDetails {
+            let summary = IslandPrivacySummary(Array(store.sessions.values), localWaiting: ui.countsOnlyWaiting)
+            item(summary.label, nil, enabled: false)
+            menu.addItem(.separator())
+            if ui.privacy == .countsOnly {
+                item(IslandPrivacy.restore, #selector(menuRestoreDetails(_:)))
+            } else {
+                item(IslandPrivacy.menuEnable, #selector(menuShareCounts(_:)))
+            }
+            return menu
+        }
+        if ui.permissionReview != nil {
+            item(IslandPrivacy.menuEnable, #selector(menuShareCounts(_:)))
+            return menu
+        }
 
         let connections = "\(SystemRows.agentConnectionsTitle)…"
         if let sessionID, let session = store.sessions[sessionID], let context = store.sessionContext(for: sessionID) {
@@ -4650,40 +4878,48 @@ final class IslandController: NSObject {
             remove.representedObject = target
             menu.addItem(remove)
             menu.addItem(.separator())
-            let item = NSMenuItem(title: connections, action: #selector(menuOpenConnections(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = target
-            menu.addItem(item)
+            let connectionsItem = NSMenuItem(title: connections, action: #selector(menuOpenConnections(_:)), keyEquivalent: "")
+            connectionsItem.target = self
+            connectionsItem.representedObject = target
+            menu.addItem(connectionsItem)
+            menu.addItem(.separator())
+            item(IslandPrivacy.menuEnable, #selector(menuShareCounts(_:)))
             return menu
         }
 
-        let title = NSMenuItem(title: "Bellhop", action: nil, keyEquivalent: "")
-        title.isEnabled = false
-        menu.addItem(title)
+        item("Bellhop", nil, enabled: false)
         menu.addItem(.separator())
-
-        func item(_ title: String, _ action: Selector, on: Bool? = nil, enabled: Bool = true) {
-            let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            i.target = self
-            i.isEnabled = enabled
-            if let on { i.state = on ? .on : .off }
-            menu.addItem(i)
-        }
+        item(IslandPrivacy.menuEnable, #selector(menuShareCounts(_:)))
+        menu.addItem(.separator())
 
         let followUps = store.followUpCount
         if followUps > 0 {
-            item("Show Follow-ups (\(followUps))", #selector(menuShowFollowUps), enabled: followUpMenuEnabled)
+            item("Show Follow-ups (\(followUps))", #selector(menuShowFollowUps(_:)), enabled: followUpMenuEnabled)
             menu.addItem(.separator())
         }
 
         item(connections, #selector(menuOpenConnections(_:)))
         menu.addItem(.separator())
-        item("Play Sounds", #selector(menuSound), on: soundStore.settings.enabled)
-        item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
-        item("Open at Login", #selector(menuLogin), on: SMAppService.mainApp.status == .enabled)
+        item("Play Sounds", #selector(menuSound(_:)), on: soundStore.settings.enabled)
+        item("Open on Hover", #selector(menuHover(_:)), on: Prefs.hoverOpen)
+        item("Open at Login", #selector(menuLogin(_:)), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
-        item("Quit Bellhop", #selector(menuQuit), enabled: !isRestoringUpdate)
+        item("Quit Bellhop", #selector(menuQuit(_:)), enabled: !isRestoringUpdate)
         return menu
+    }
+
+    @objc private func menuShareCounts(_ item: NSMenuItem) {
+        guard item.tag == privacyGeneration else { return }
+        setCountsOnly(true)
+    }
+
+    @objc private func menuRestoreDetails(_ item: NSMenuItem) {
+        guard item.tag == privacyGeneration else { return }
+        setCountsOnly(false)
+    }
+
+    private func detailedMenuActionIsCurrent(_ item: NSMenuItem) -> Bool {
+        item.tag == privacyGeneration && !ui.privacy.masksDetails && ui.permissionReview == nil
     }
 
     private struct SessionMenuTarget {
@@ -4723,23 +4959,25 @@ final class IslandController: NSObject {
 
     /// Reads the session again: a pull request that went away while the menu was open opens nothing.
     @objc private func menuOpenPullRequest(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String, let pullRequest = store.sessions[id]?.pullRequest else { return }
+        guard detailedMenuActionIsCurrent(item), let id = item.representedObject as? String,
+              let pullRequest = store.sessions[id]?.pullRequest else { return }
         openPullRequest(pullRequest.url)
     }
 
     @objc private func menuCopyBranch(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String,
+        guard detailedMenuActionIsCurrent(item), let id = item.representedObject as? String,
               let branch = store.sessions[id]?.branch, !branch.isEmpty else { return }
         copyText(branch)
     }
 
     @objc private func menuCopyPullRequestLink(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String, let url = store.sessions[id]?.pullRequest?.url else { return }
+        guard detailedMenuActionIsCurrent(item), let id = item.representedObject as? String,
+              let url = store.sessions[id]?.pullRequest?.url else { return }
         copyText(url.absoluteString)
     }
 
     @objc private func menuCopyWorktreePath(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String, let session = store.sessions[id],
+        guard detailedMenuActionIsCurrent(item), let id = item.representedObject as? String, let session = store.sessions[id],
               let path = availableWorktreePath(for: session) else { return }
         copyText(path)
     }
@@ -4757,7 +4995,7 @@ final class IslandController: NSObject {
     }
 
     @objc private func menuNewTaskHere(_ item: NSMenuItem) {
-        guard let target = item.representedObject as? SessionMenuTarget,
+        guard detailedMenuActionIsCurrent(item), let target = item.representedObject as? SessionMenuTarget,
               store.sessionContext(for: target.id) == target.context, let session = store.sessions[target.id],
               let seed = newTaskSeed(for: session) else { return }
         newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
@@ -4769,7 +5007,7 @@ final class IslandController: NSObject {
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {
-        guard let target = item.representedObject as? SessionMenuTarget,
+        guard detailedMenuActionIsCurrent(item), let target = item.representedObject as? SessionMenuTarget,
               store.sessionContext(for: target.id) == target.context else { return }
         dismissSession(target.id)
     }
@@ -4779,7 +5017,7 @@ final class IslandController: NSObject {
     @objc private func menuClearFollowUp(_ item: NSMenuItem) { setFollowUp(false, for: item) }
 
     private func setFollowUp(_ marked: Bool, for item: NSMenuItem) {
-        guard let target = item.representedObject as? SessionMenuTarget else { return }
+        guard detailedMenuActionIsCurrent(item), let target = item.representedObject as? SessionMenuTarget else { return }
         if store.setFollowUp(marked, for: target.id, context: target.context), !marked {
             holdFilteredSelection(of: target.id)
         }
@@ -4789,15 +5027,15 @@ final class IslandController: NSObject {
         !ui.settingsOpen && !ui.newTaskOpen && (ui.destination != .questions || !externalActionsBlocked())
     }
 
-    @objc private func menuShowFollowUps() {
-        guard followUpMenuEnabled, store.followUpCount > 0 else { return }
+    @objc private func menuShowFollowUps(_ item: NSMenuItem) {
+        guard detailedMenuActionIsCurrent(item), followUpMenuEnabled, store.followUpCount > 0 else { return }
         if ui.destination == .questions { navigateBack(from: .questions) }
         if ui.mode != .expanded { set(.expanded, opener: .menu) }
         setFinderOpen(true, query: SessionMatch.followUpFilter + " ", replaceQuery: true)
     }
 
     @objc private func menuOpenConnections(_ item: NSMenuItem) {
-        guard ui.permissionReview == nil else { return }
+        guard detailedMenuActionIsCurrent(item) else { return }
         if let target = item.representedObject as? SessionMenuTarget,
            store.sessionContext(for: target.id) != target.context { return }
         if ui.mode != .expanded { set(.expanded, opener: .click) }
@@ -4805,11 +5043,18 @@ final class IslandController: NSObject {
         performSettings(.openHooks)
     }
 
-    @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
+    @objc private func menuSound(_ item: NSMenuItem) {
+        guard detailedMenuActionIsCurrent(item) else { return }
+        soundStore.update { $0.enabled.toggle() }
+    }
 
-    @objc private func menuHover() { Prefs.hoverOpen.toggle() }
+    @objc private func menuHover(_ item: NSMenuItem) {
+        guard detailedMenuActionIsCurrent(item) else { return }
+        Prefs.hoverOpen.toggle()
+    }
 
-    @objc private func menuLogin() {
+    @objc private func menuLogin(_ item: NSMenuItem) {
+        guard detailedMenuActionIsCurrent(item) else { return }
         do {
             if SMAppService.mainApp.status == .enabled {
                 try SMAppService.mainApp.unregister()
@@ -4821,7 +5066,10 @@ final class IslandController: NSObject {
         }
     }
 
-    @objc private func menuQuit() { requestQuit() }
+    @objc private func menuQuit(_ item: NSMenuItem) {
+        guard detailedMenuActionIsCurrent(item) else { return }
+        requestQuit()
+    }
 }
 
 // MARK: - Small helpers

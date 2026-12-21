@@ -37,6 +37,7 @@ enum Snapshot {
         var placement: IslandPlacement? = nil
         var appearance: AppearancePreferences = .classic
         var signals: SignalDemo? = nil
+        var privacy: IslandPrivacy = .details
 
         @MainActor func island(ui: IslandUI, external: ExternalNoticeStore? = nil) -> IslandView {
             let clock = newTask || usage != nil ? Snapshot.fixtureDate : referenceDate
@@ -178,6 +179,10 @@ enum Snapshot {
                      placement: flat, appearance: AppearancePreferences(palette: .ember, finish: .mist)),
                 Shot(name: "18-failed-collapsed", store: failure, history: noHistory, mode: .collapsed),
                 Shot(name: "18-failed-peek", store: failure, history: noHistory, mode: .peek, peek: "d6"),
+                Shot(name: "counts-only-collapsed", store: full, history: history, mode: .collapsed,
+                     placement: realNotch, privacy: .countsOnly),
+                Shot(name: "counts-only-expanded", store: full, history: history, mode: .expanded,
+                     placement: realNotch, appearance: AppearancePreferences(palette: .dune), privacy: .countsOnly),
             ]
             shots += newTaskShots(store: full, history: history)
             shots += agentTreeShots(store: agentTree, waitingStore: waitingTree,
@@ -206,6 +211,7 @@ enum Snapshot {
                 ui.notch = shot.placement?.notch ?? shot.approval?.notch ?? CGSize(width: 200, height: 37)
                 ui.hasNotch = shot.placement?.hasNotch ?? true
                 ui.mode = shot.mode
+                ui.privacy = shot.privacy
                 ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
                 if let approval = shot.approval {
@@ -277,6 +283,7 @@ enum Snapshot {
             writeSettingsShots(out)
             writeStatusItemShots(out, full: full, recent: recent)
             writeApprovalStatusItemShot(out)
+            writeApprovalStatusItemShot(out, privacy: .countsOnly)
             writeSessionDetailShots(out, now: referenceDate)
             writeUsagePanelShots(out, now: referenceDate)
             writeAppearanceShots(out)
@@ -1947,19 +1954,23 @@ enum ApprovalDemo: String, CaseIterable {
 extension Snapshot {
     /// The card on a display with no camera housing: a plain menu bar with Bellhop's item, and the
     /// panel hung under it.
-    @MainActor static func writeApprovalStatusItemShot(_ out: URL) {
+    @MainActor static func writeApprovalStatusItemShot(_ out: URL, privacy: IslandPrivacy = .details) {
         let demo = ApprovalDemo.armed
         let store = demo.store
         let ui = IslandUI()
         ui.notch = CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight)
         ui.hasNotch = false
         ui.mode = .expanded
-        ui.approval = demo.display(sessions: store.ordered, at: Date())
+        ui.privacy = privacy
+        if !privacy.masksDetails { ui.approval = demo.display(sessions: store.ordered, at: Date()) }
         let sessions = store.ordered
         let body = Metrics.frameSize(.expanded, ui, sessions, [])
         let w: CGFloat = 760, bar = plainMenuBar, extras: CGFloat = 150
         let h = bar + body.height + 60
-        let image = StatusItemImage.make(StatusItemContent.make(sessions, now: Date()))
+        let content: StatusItemContent = privacy.masksDetails
+            ? .countsOnly(IslandPrivacySummary(sessions, localWaiting: []))
+            : .make(sessions, now: Date())
+        let image = StatusItemImage.make(content)
         let itemWidth = max(image.size.width, 18) + 12
         let anchor = CGRect(x: w - extras - itemWidth, y: h - bar, width: itemWidth, height: bar)
         let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: w, height: h),
@@ -1976,6 +1987,7 @@ extension Snapshot {
         .frame(width: w, height: h, alignment: .topLeading)
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
-        write(view, out.appendingPathComponent("17-approval-status-item.png"))
+        let name = privacy.masksDetails ? "counts-only-status-item.png" : "17-approval-status-item.png"
+        write(view, out.appendingPathComponent(name))
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreText
 import Foundation
 import SwiftUI
@@ -1346,7 +1347,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
                 let mark = try #require(controller.makeMenu(removing: "a").item(withTitle: "Mark for Follow-up"))
                 _ = (mark.target as AnyObject).perform(mark.action!, with: mark)
                 let show = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
-                _ = (show.target as AnyObject).perform(show.action!)
+                _ = (show.target as AnyObject).perform(show.action!, with: show)
             }
         }
 
@@ -1682,18 +1683,97 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         #expect(rig.events.value == ["decide r1 allow"])
     }
 
-    @Test func secondaryStatusClickAndStaleConnectionsActionKeepReviewVisible() async throws {
+    @Test func secondaryStatusClickOffersCountsOnlyAndStaleConnectionsKeepsReviewVisible() async throws {
         let rig = try await peek(one())
         let menu = rig.controller.makeMenu()
         let index = try #require(menu.items.firstIndex { $0.title == "\(SystemRows.agentConnectionsTitle)…" })
         rig.controller.perform(.reviewPeek("a", requestID: "r1"))
-        var menuShown = false
-        rig.controller.presentSettingsMenu = { _ in menuShown = true }
+        var menuTitles: [String] = []
+        rig.controller.presentSettingsMenu = { menuTitles = $0.items.map(\.title) }
         rig.controller.statusItemClicked(secondary: true)
         menu.performActionForItem(at: index)
-        #expect(!menuShown)
+        #expect(menuTitles == ["Share Counts Only"])
         #expect(!rig.ui.settingsOpen)
         #expect(rig.ui.permissionReview?.id == "r1")
+    }
+
+    @Test(arguments: [false, true])
+    func shareFromAnArmedReviewRequiresFreshOpenLayoutAndDwellAfterRestore(useKeyboard: Bool) async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let oldHost = rig.panel.contentView
+        if useKeyboard {
+            func press(_ modifiers: NSEvent.ModifierFlags, repeatKey: Bool = false) throws {
+                let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                                        timestamp: rig.clock.value, windowNumber: rig.panel.windowNumber,
+                                                        context: nil, characters: "p", charactersIgnoringModifiers: "p",
+                                                        isARepeat: repeatKey, keyCode: UInt16(kVK_ANSI_P)))
+                rig.panel.sendEvent(event)
+            }
+            try press(.command)
+            try press([.command, .shift], repeatKey: true)
+            #expect(rig.ui.privacy == .details && rig.ui.approval.armed)
+            try press([.command, .shift])
+        } else {
+            rig.controller.presentSettingsMenu = { menu in menu.performActionForItem(at: 0) }
+            rig.controller.statusItemClicked(secondary: true)
+        }
+        #expect(rig.ui.privacy == .countsOnly)
+        #expect(rig.panel.contentView !== oldHost)
+        #expect(rig.ui.permissionReview == nil)
+        #expect(rig.ui.approval.open == nil && !rig.ui.approval.armed)
+        #expect(rig.ui.countsOnlyWaiting == ["a"])
+        rig.chord()
+        rig.controller.performApproval(.terminal("a"), input: .accessibilityPress)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        rig.controller.performApproval(.deny("r1"), input: .buttonClick)
+        #expect(rig.events.value.isEmpty)
+
+        try await rig.settle { rig.frame(.restoreIslandDetails) != nil }
+        rig.controller.perform(.restoreIslandDetails)
+        #expect(rig.ui.privacy == .awaitingOpen && rig.ui.mode == .collapsed)
+        rig.controller.set(.expanded, opener: .hover)
+        rig.controller.reopened()
+        #expect(rig.ui.mode == .collapsed)
+        rig.controller.hotKeyPressed()
+        #expect(rig.ui.privacy == .details && rig.controller.userOpened)
+        rig.advance(10)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.events.value.isEmpty, "A clock jump without a rendered card cannot carry over arming")
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        #expect(!rig.ui.approval.armed)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "Elapsed time alone cannot restore the previous card's focus")
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func restoredApprovalNeverBindsAnUnknownWaiterToALaterSession() async throws {
+        let rig = try await CardRig.make([], sessions: [], opener: nil, display: notificationDisplay())
+        let share = rig.controller.makeMenu()
+        share.performActionForItem(at: try #require(share.items.firstIndex { $0.title == "Share Counts Only" }))
+        let restore = rig.controller.makeMenu()
+        restore.performActionForItem(at: try #require(restore.items.firstIndex { $0.title == "Restore Details" }))
+
+        // The live coordinator refuses unknown sessions. Even a waiter injected without a
+        // context must not become approvable when another process reports the same session id.
+        rig.requests.value = one()
+        rig.controller.approvalsChanged()
+        rig.controller.store.ingest(envelope("SessionStart", session: "a", ts: 1, cwd: "\(home)/Projects/site"))
+        rig.controller.hotKeyPressed()
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.armTheCard(requireArmed: false)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        #expect(rig.events.value.isEmpty)
+
+        rig.requests.value = [request("r2", session: "a")]
+        rig.controller.approvalsChanged()
+        try await rig.armTheCard()
+        rig.controller.performApproval(.allow("r2"), input: .accessibilityPress)
+        #expect(rig.events.value == ["decide r2 allow"])
     }
 
     @Test(arguments: [false, true])

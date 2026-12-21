@@ -388,7 +388,7 @@ import Testing
         let followUps = try #require(controller.makeMenu().item(withTitle: "Show Follow-ups (1)"))
         #expect(followUps.isEnabled)
         let show = try #require(followUps.action)
-        _ = (followUps.target as AnyObject).perform(show)
+        _ = (followUps.target as AnyObject).perform(show, with: followUps)
         #expect(controller.ui.destination == .finder)
         #expect(controller.ui.finderQuery == "is:follow-up ")
         #expect(controller.keyRows() == [.jump("source")])

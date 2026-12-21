@@ -310,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let island = IslandController(store: store, history: history, externalStore: externalStore,
                                       taskUsage: usage, phoneNotifications: phoneNotifications,
-                                      appearance: SettingsServices.appearance())
+                                      appearance: SettingsServices.appearance(), privacyDefaults: .standard)
         island.externalPeekViewReady = false
         island.harnessStore = .live()
         approval.attach(to: island)

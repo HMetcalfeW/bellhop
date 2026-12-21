@@ -9,8 +9,13 @@ struct StatusItemContent: Equatable {
     var tooltip = "Bellhop"
     var signalCount = 0
     var pendingVersion: String?
+    var privatePendingCount: Int?
 
-    var isIdle: Bool { dots.isEmpty && count == nil && signalCount == 0 }
+    var isIdle: Bool { dots.isEmpty && count == nil && signalCount == 0 && privatePendingCount == nil }
+
+    static func countsOnly(_ summary: IslandPrivacySummary) -> StatusItemContent {
+        StatusItemContent(tooltip: "Bellhop, \(summary.label)", privatePendingCount: summary.pendingCount)
+    }
 
     /// Idle with no sessions, or when every session is quiet (the island's own rule); otherwise the
     /// island's wing dots and count.
@@ -43,7 +48,24 @@ enum StatusItemImage {
     private static let countFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
     static func make(_ content: StatusItemContent) -> NSImage {
-        content.isIdle ? idle(hasUpdate: content.pendingVersion != nil) : live(content)
+        if let count = content.privatePendingCount { return countsOnly(count) }
+        return content.isIdle ? idle(hasUpdate: content.pendingVersion != nil) : live(content)
+    }
+
+    private static func countsOnly(_ count: Int) -> NSImage {
+        let eye = symbol("eye.slash")
+        let width = eye?.size.width ?? 0
+        let text = countText(count, color: .black)
+        let size = NSSize(width: width + 4 + ceil(text.size().width), height: height)
+        let image = NSImage(size: size, flipped: false) { _ in
+            if let eye {
+                eye.draw(in: NSRect(x: 0, y: (height - eye.size.height) / 2, width: width, height: eye.size.height))
+            }
+            text.draw(at: NSPoint(x: width + 4, y: (height - text.size().height) / 2))
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     private static func idle(hasUpdate: Bool) -> NSImage {

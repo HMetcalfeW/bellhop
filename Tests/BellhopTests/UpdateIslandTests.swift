@@ -525,7 +525,7 @@ private final class UpdateRig {
         rig.controller.perform(.settings(.confirmRestore(question)))
         #expect(rig.model.recoveryPhase == .restoring(Self.previous))
         rig.controller.perform(.settings(.quit))
-        _ = (quitTarget as AnyObject).perform(quitSelector)
+        _ = (quitTarget as AnyObject).perform(quitSelector, with: staleQuit)
         #expect(quits == 0)
 
         try await mainActorWait { fake.restored == [Self.previous] && rig.settings.system.recovery == .restoring(Self.previous) }
@@ -539,7 +539,7 @@ private final class UpdateRig {
         let enabledQuit = try #require(rig.controller.makeMenu().item(withTitle: "Quit Bellhop"))
         #expect(enabledQuit.isEnabled)
         rig.controller.perform(.settings(.quit))
-        _ = (quitTarget as AnyObject).perform(quitSelector)
+        _ = (quitTarget as AnyObject).perform(quitSelector, with: staleQuit)
         #expect(quits == 2)
     }
 
