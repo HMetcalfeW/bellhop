@@ -2787,7 +2787,12 @@ final class IslandController: NSObject {
             self?.settingsModel?.updateSystem { $0.showClaudeCost = on }
         }
         taskUsage.onProviderDetailsConsent = { [weak self] on in
-            self?.settingsModel?.updateSystem { $0.showProviderDetails = on }
+            self?.settingsModel?.updateSystem {
+                $0.showProviderDetails = on
+                if !on, $0.providerDetailsError == SystemRows.providerDetailsRevokeError {
+                    $0.providerDetailsError = nil
+                }
+            }
         }
         taskUsage.onClaudeStatus = { [weak self] status in
             guard let self else { return }

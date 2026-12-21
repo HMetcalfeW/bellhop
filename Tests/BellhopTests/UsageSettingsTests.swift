@@ -1182,7 +1182,8 @@ extension UsageHookProcessTests {
         #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
-    @Test func aFailedProviderDetailsRevokeShowsTheSavedStateAndPausesIncomingDetails() throws {
+    @Test(arguments: [false, true])
+    func aFailedProviderDetailsRevokeShowsTheSavedStateAndPausesIncomingDetails(externalRemoval: Bool) throws {
         guard geteuid() != 0 else { return }
         let support = soundTempDir("usage-provider-details-locked")
         let directory = support.appendingPathComponent("usage")
@@ -1214,12 +1215,34 @@ extension UsageHookProcessTests {
         #expect(rig.usage.accountDetails(for: .agy, now: rig.clock.now()) == nil)
 
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        rig.controller.perform(.settings(.toggleProviderDetails))
+        if externalRemoval {
+            try #require(UsageConsent.providerDetails.setEnabled(false, in: directory))
+            reportPlan()
+        } else {
+            rig.controller.perform(.settings(.toggleProviderDetails))
+        }
         #expect(!rig.model.systemState.showProviderDetails)
         #expect(rig.model.systemState.providerDetailsError == nil)
         let retriedSummary = SystemRows.usageSummary(rig.model.systemState)
         #expect(!retriedSummary.needsAttention && !retriedSummary.text.contains("Needs attention"))
         #expect(!TaskUsage(codexRoot: support, support: support).showProviderDetails)
+    }
+
+    @Test func observingOffConsentDoesNotClearAFailedActivation() throws {
+        let support = soundTempDir("usage-provider-details-invalid-marker")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let directory = support.appendingPathComponent("usage")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        try Data("invalid marker".utf8).write(to: UsageConsent.providerDetails.marker(in: directory))
+        let rig = Rig(state: "absent", support: support)
+        rig.controller.perform(.settings(.toggleProviderDetails))
+        try #require(rig.model.systemState.providerDetailsError == SystemRows.providerDetailsSaveError)
+
+        rig.usage.onProviderDetailsConsent?(false)
+        #expect(!rig.model.systemState.showProviderDetails)
+        #expect(rig.model.systemState.providerDetailsError == SystemRows.providerDetailsSaveError)
+        #expect(SystemRows.usageSummary(rig.model.systemState).needsAttention)
     }
 
     // MARK: Readings are cached before the first expand
