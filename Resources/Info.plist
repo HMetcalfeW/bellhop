@@ -48,5 +48,7 @@
 	<true/>
 	<key>SUSignedFeedFailureExpirationInterval</key>
 	<integer>0</integer>
+	<key>SUPublicEDKey</key>
+	<string>RV/JWYd+4aOfTu0gir5i21w6BqsGFy2JcEAeZvG+M0o=</string>
 </dict>
 </plist>
