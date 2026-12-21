@@ -25,11 +25,37 @@ import Testing
     private func config(_ home: URL, claudeConfigDir: String? = nil,
                         schedule: Run.Schedule = Run.Schedule { _, _ in }) -> IdleUsageReader.Configuration {
         let date = now
-        var parent = ["PATH": home.path, "CODEX_HOME": home.path,
+        var parent = ["PATH": home.path, "CODEX_HOME": home.path, "BELLHOP_HOME": home.path,
                       "BELLHOP_CODEX": home.appendingPathComponent("codex").path,
                       "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture"]
         parent["CLAUDE_CONFIG_DIR"] = claudeConfigDir
         return .init(home: home, parent: parent, systemBinDirs: [], now: { date }, schedule: schedule)
+    }
+
+    @Test func normalCodexUsageKeepsSystemInstallsDiscoverable() {
+        let login = URL(fileURLWithPath: "/fixture/login-home", isDirectory: true)
+        for parent in [[:], ["BELLHOP_HOME": ""]] {
+            let config = IdleUsageReader.Configuration.live(home: login, parent: parent)
+            let environment = config.environment(for: .codex)
+            #expect(environment["HOME"] == login.path)
+            #expect(environment["BELLHOP_HOME"] == nil)
+            #expect(environment[CodexLocator.overrideVariable] == nil)
+            #expect(CodexLocator.systemBinDirs(forHook: environment) == CodexLocator.systemBinDirs)
+        }
+    }
+
+    @Test func anExplicitRedirectKeepsIdleCLIsInTheChosenHome() {
+        let login = URL(fileURLWithPath: "/fixture/login-home", isDirectory: true)
+        let redirected = URL(fileURLWithPath: "/fixture/redirected-home", isDirectory: true)
+        let config = IdleUsageReader.Configuration.live(home: login, parent: ["BELLHOP_HOME": redirected.path])
+        let codex = config.environment(for: .codex)
+        #expect(codex["HOME"] == redirected.path)
+        #expect(codex["BELLHOP_HOME"] == redirected.path)
+        #expect(codex["CODEX_HOME"] == redirected.appendingPathComponent(".codex").path)
+        #expect(CodexLocator.systemBinDirs(forHook: codex).isEmpty)
+        #expect(config.binDirs == CodexLocator.homeBinDirs.map { redirected.appendingPathComponent($0).path })
+        #expect(config.environment(for: .agy)["HOME"] == redirected.path)
+        #expect(config.environment(for: .claude)["HOME"] == redirected.path)
     }
 
     private func read(_ source: UsageSource, hook: URL, config: IdleUsageReader.Configuration) async -> UsageReading? {

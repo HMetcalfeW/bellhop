@@ -549,6 +549,8 @@ enum SystemRows {
     static let idleUsageFootnote = "Enabled Claude, Codex and Antigravity CLIs may contact their providers to check limits."
     static let providerDetailsTitle = "Show plans and credits"
     static let providerDetailsFootnote = "Codex reports plan and credits during idle checks. Antigravity reports its plan from the status line. Details stay in memory on this Mac."
+    static let providerDetailsSaveError = "Couldn’t turn on plans and credits. Check Bellhop’s usage folder permissions."
+    static let providerDetailsRevokeError = "Details are paused. To turn off plans and credits, check Bellhop’s usage folder permissions and try again."
 
     /// The provider rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
     /// carry their own switch (Antigravity's only once there is something to switch); an agent without

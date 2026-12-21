@@ -294,7 +294,7 @@ enum SettingsLayout {
         }
         let estimate = showsClaudeCost ? usageGroupHeight : 0
         let error = showsClaudeCost && costError ? footerGap + 2 * footerLineHeight : 0
-        let details = usageGroupHeight + 2 * footerLineHeight
+        let details = usageGroupHeight + footerLineHeight
         let detailsError = providerDetailsError ? footerGap + 2 * footerLineHeight : 0
         let content = SettingsMetrics.pageInset + providerHeight + usageGroupHeight + details + detailsError + estimate + error
         return min(content + SettingsMetrics.pageFoot, full)

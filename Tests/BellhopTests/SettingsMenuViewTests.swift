@@ -971,9 +971,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
                                   .toggleExternalSignals, .openUsageAndCosts, .openWaitingShortcut])
         model.perform(.openUsageAndCosts)
-        #expect(model.keyRows == [.toggleCodexUsage, .toggleRefreshUsageWhileIdle])
+        #expect(model.keyRows == [.toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
         model.updateSystem { $0.claudeUsage = .absent }
-        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle])
+        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
         model.perform(.back)
         model.perform(.back)
         model.perform(.openPage(.about))
@@ -1783,6 +1783,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.keyFocus == .toggleCodexUsage, "Tab skips the checking provider")
         rig.press(.tab(1))
         #expect(rig.model.keyFocus == .toggleRefreshUsageWhileIdle)
+        rig.press(.tab(1))
+        #expect(rig.model.keyFocus == .toggleProviderDetails)
         rig.press(.left)
         #expect(rig.model.route == .general)
         #expect(rig.model.keyFocus == .openUsageAndCosts)

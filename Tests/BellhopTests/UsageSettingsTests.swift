@@ -791,7 +791,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     }
 
     @Test(arguments: [TaskUsage.ClaudeStatus.absent, .installed])
-    func usageReservesOneLinePerFootnoteAndRoomForAnError(claude: TaskUsage.ClaudeStatus) {
+    func usageReservesRoomForAllSwitchFootnotesAndErrors(claude: TaskUsage.ClaudeStatus) {
         let model = usage(Log(), claude: claude, agy: .installed, agyHooks: .installed)
         let footnoteWidth = Metrics.expandedWidth - 2 * SettingsGrid.marginEdge
         let attributes = [NSAttributedString.Key.font: NSFont.systemFont(ofSize: 11)]
@@ -799,13 +799,16 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(ceil((costFootnote as NSString).size(withAttributes: attributes).width) <= footnoteWidth)
 
         let providerRows = 2 * SettingsLayout.usageDetailRow + SettingsMetrics.rowHeight
-        let footnotes = 2 * (SettingsLayout.footerGap + SettingsLayout.footerLineHeight)
-        let switches = 2 * (SettingsLayout.generalGroupGap + SettingsMetrics.rowHeight)
+        let footnotes = 3 * SettingsLayout.footerGap + 4 * SettingsLayout.footerLineHeight
+        let switches = 3 * (SettingsLayout.generalGroupGap + SettingsMetrics.rowHeight)
         let height = SettingsMetrics.pageInset + providerRows + footnotes + switches + SettingsMetrics.pageFoot
         #expect(model.pageHeight == height)
 
         model.updateSystem { $0.claudeCostError = "Could not update estimated-cost sharing." }
-        #expect(model.pageHeight == height + SettingsLayout.footerGap + 2 * SettingsLayout.footerLineHeight)
+        let errorHeight = SettingsLayout.footerGap + 2 * SettingsLayout.footerLineHeight
+        #expect(model.pageHeight == height + errorHeight)
+        model.updateSystem { $0.claudeCostError = nil; $0.providerDetailsError = SystemRows.providerDetailsRevokeError }
+        #expect(model.pageHeight == height + errorHeight)
     }
 
     @Test func theAgyRowChangesUsageHeightAndLeavesGeneralCompact() {
@@ -881,7 +884,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(providers.first { $0.agent == .claude }?.detail?.contains("Adds Bellhop’s status line") == true)
         let agy = providers.first { $0.agent == .agy }
         #expect(agy?.detail?.contains("Antigravity CLI") == true)
-        #expect(agy?.detail?.contains("new session") == true)
+        #expect(agy?.detail == "Adds Bellhop’s status line to Antigravity CLI.")
         #expect(SystemRows.claudeCostDetail(model.systemState).contains("Requires Show Claude usage"))
         #expect(SystemRows.claudeCostDetail(model.systemState).contains("can differ from your bill"))
 
@@ -1177,6 +1180,42 @@ extension UsageHookProcessTests {
         rig.controller.perform(.settings(.toggleProviderDetails))
         #expect(!rig.model.systemState.showProviderDetails && !rig.usage.showProviderDetails)
         #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test func aFailedProviderDetailsRevokeShowsTheSavedStateAndPausesIncomingDetails() throws {
+        guard geteuid() != 0 else { return }
+        let support = soundTempDir("usage-provider-details-locked")
+        let directory = support.appendingPathComponent("usage")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: support)
+        }
+        let rig = Rig(state: "absent", agy: "installed", cachedAgy: .installed, support: support)
+        func reportPlan() {
+            rig.usage.receive(["kind": AgyPlanReading.kind, "agent": "agy", "plan": "Google AI Pro",
+                               "ts": rig.clock.now().timeIntervalSince1970])
+        }
+        rig.controller.perform(.settings(.toggleProviderDetails))
+        reportPlan()
+        try #require(rig.usage.accountDetails(for: .agy, now: rig.clock.now()) != nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+
+        rig.clock.advance(1)
+        rig.controller.perform(.settings(.toggleProviderDetails))
+        #expect(rig.model.systemState.showProviderDetails)
+        #expect(rig.model.systemState.providerDetailsError == SystemRows.providerDetailsRevokeError)
+        #expect(UsageConsent.providerDetails.isEnabled(in: directory))
+        #expect(TaskUsage(codexRoot: support, support: support).showProviderDetails == rig.usage.showProviderDetails)
+        #expect(rig.usage.accountDetails(for: .agy, now: rig.clock.now()) == nil)
+        rig.clock.advance(1)
+        reportPlan()
+        #expect(rig.usage.accountDetails(for: .agy, now: rig.clock.now()) == nil)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        rig.controller.perform(.settings(.toggleProviderDetails))
+        #expect(!rig.model.systemState.showProviderDetails)
+        #expect(rig.model.systemState.providerDetailsError == nil)
+        #expect(!TaskUsage(codexRoot: support, support: support).showProviderDetails)
     }
 
     // MARK: Readings are cached before the first expand

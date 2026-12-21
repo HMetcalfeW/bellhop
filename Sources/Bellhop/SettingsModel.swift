@@ -2598,6 +2598,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case usageOff = "usage-and-costs-off", usageClaudeError = "usage-and-costs-claude-error",
          usageChecking = "usage-and-costs-checking", usageThreeProviders = "usage-and-costs-three-providers",
          usageAgyOff = "usage-and-costs-agy-off", usageAgyError = "usage-and-costs-agy-error"
+    case usageProviderDetailsOn = "usage-and-costs-provider-details-on",
+         usageProviderDetailsRevokeFailed = "usage-and-costs-provider-details-revoke-failed"
     case generalLoginError = "general-login-error", generalHotKeyInUse = "general-hotkey-in-use", about
     case aboutSource = "about-source", aboutUpdateAvailable = "about-update-available",
          aboutUpdateDownloading = "about-update-downloading", aboutUpdateInstalling = "about-update-installing",
@@ -2619,7 +2621,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
              .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted, .hooksOverflow,
              .hooksAntigravityApproval: .hooks
         case .general, .generalUsageAttention, .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .general
-        case .usageOff, .usageClaudeError, .usageChecking, .usageThreeProviders, .usageAgyOff, .usageAgyError: .usageAndCosts
+        case .usageOff, .usageClaudeError, .usageChecking, .usageThreeProviders, .usageAgyOff, .usageAgyError,
+             .usageProviderDetailsOn, .usageProviderDetailsRevokeFailed: .usageAndCosts
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
         case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateInstalling,
              .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong, .aboutRestore, .aboutRestoreConfirm,
@@ -2663,6 +2666,11 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .usageThreeProviders:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .installed; s.showClaudeCost = true; s.showExternalSignals = true; return s }()
+        case .usageProviderDetailsOn:
+            { var s = Self.usageThreeProviders.system; s.showProviderDetails = true
+              s.refreshUsageWhileIdle = true; return s }()
+        case .usageProviderDetailsRevokeFailed:
+            { var s = Self.usageProviderDetailsOn.system; s.providerDetailsError = SystemRows.providerDetailsRevokeError; return s }()
         case .usageAgyOff:
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .absent; return s }()

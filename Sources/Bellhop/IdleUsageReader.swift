@@ -15,6 +15,12 @@ enum IdleUsageReader {
 
         var binDirs: [String] { systemBinDirs + CodexLocator.homeBinDirs.map { home.appendingPathComponent($0).path } }
 
+        static func live(home: URL, parent: [String: String]) -> Self {
+            let redirected = parent["BELLHOP_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            return Configuration(home: redirected ?? home, parent: parent,
+                                 systemBinDirs: CodexLocator.systemBinDirs(forHook: parent))
+        }
+
         /// The status-line installer only checks the default Claude profile for consent.
         var usesDefaultClaudeProfile: Bool {
             guard let requested = parent["CLAUDE_CONFIG_DIR"], !requested.isEmpty else { return true }
@@ -38,7 +44,10 @@ enum IdleUsageReader {
                 let codexHome = parent["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
                     ?? home.appendingPathComponent(".codex").path
                 environment = ChildEnvironment.codexAppServer(from: environment, codexHome: codexHome)
-                environment["BELLHOP_HOME"] = home.path
+                // A redirected hook home excludes system Codex installs.
+                if parent["BELLHOP_HOME"]?.isEmpty == false {
+                    environment["BELLHOP_HOME"] = home.path
+                }
                 if let override = parent[CodexLocator.overrideVariable], override.hasPrefix("/") {
                     environment[CodexLocator.overrideVariable] = override
                 }
@@ -68,8 +77,8 @@ enum IdleUsageReader {
     static func read(_ source: UsageSource, hook: URL, includingCodexDetails: Bool,
                      completion: @escaping (IdleUsageReply?) -> Void) -> (() -> Void)? {
         read(source, hook: hook, includingCodexDetails: includingCodexDetails, configuration: {
-            Configuration(home: FileManager.default.homeDirectoryForCurrentUser,
-                          parent: ProcessInfo.processInfo.environment)
+            Configuration.live(home: FileManager.default.homeDirectoryForCurrentUser,
+                               parent: ProcessInfo.processInfo.environment)
         }, completion: completion)
     }
 

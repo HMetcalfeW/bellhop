@@ -172,6 +172,7 @@ final class TaskUsage {
         }
     }
     private var providerDetailsConsentMonitor: UsageConsentMonitor?
+    private var providerDetailsPaused = false
     @ObservationIgnored private var providerDetailsEnabledAt = Date.distantFuture
     @ObservationIgnored private var agyDetailsStartedAt = Date.distantPast
     private var codexAccount: (details: CodexAccountDetails, seenAt: Date)?
@@ -247,28 +248,30 @@ final class TaskUsage {
     @discardableResult
     func setShowProviderDetails(_ on: Bool) -> Bool {
         if on, activeProviderDetailsConsent != nil { return true }
-        if !on {
-            clearProviderDetails()
-            providerDetailsConsentMonitor = nil
-            showProviderDetails = false
-        }
-        guard UsageConsent.providerDetails.setEnabled(on, in: usageDirectory) else { return false }
-        if on { updateProviderDetailsConsent() }
-        return showProviderDetails == on
+        let saved = UsageConsent.providerDetails.setEnabled(on, in: usageDirectory)
+        // A failed revoke keeps the saved switch on so it can be retried, with details paused.
+        if saved || !on { providerDetailsPaused = !saved }
+        updateProviderDetailsConsent()
+        return saved && showProviderDetails == on
     }
 
     private var activeProviderDetailsConsent: UsageConsentMonitor? {
-        guard showProviderDetails, providerDetailsConsentMonitor?.isCurrent == true else { return nil }
+        guard !providerDetailsPaused, showProviderDetails, providerDetailsConsentMonitor?.isCurrent == true else { return nil }
         return providerDetailsConsentMonitor
     }
 
     private func recheckProviderDetailsConsent() {
-        if showProviderDetails, activeProviderDetailsConsent == nil { updateProviderDetailsConsent() }
+        if showProviderDetails, providerDetailsConsentMonitor?.isCurrent != true { updateProviderDetailsConsent() }
     }
 
     private func updateProviderDetailsConsent() {
         clearProviderDetails()
         providerDetailsEnabledAt = clock()
+        guard UsageConsent.providerDetails.isEnabled(in: usageDirectory) else {
+            providerDetailsConsentMonitor = nil
+            showProviderDetails = false
+            return
+        }
         providerDetailsConsentMonitor = UsageConsentMonitor(consent: .providerDetails, directory: usageDirectory,
                                                            openWatch: openConsentWatch) { [weak self] in
             self?.recheckProviderDetailsConsent()

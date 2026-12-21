@@ -603,8 +603,10 @@ Bellhop keeps the background results in memory on the Mac.
 
 **Show plans and credits** in **Usage & Costs** in Settings is off by default. With it on,
 the **Usage** detail view can show Codex's reported plan and balance in credits after an enabled
-idle check. Antigravity can show its reported plan from its enabled status line with or without idle
-refresh. Bellhop shows only current details that the CLIs supply, and keeps them in memory on the Mac.
+idle check. A newer local Codex quota reading clears those details until a later idle check supplies
+them again. Fresh local readings can delay that check while Codex is active. Antigravity can show its
+reported plan from its enabled status line with or without idle refresh. Bellhop shows only current
+details that the CLIs supply and keeps them in memory on the Mac.
 
 With **Show Claude usage** on, **Settings → General → Usage & Costs → Show estimated Claude session cost** adds the USD
 estimate that Claude Code reports for the matching live session. It is off by default, stays in

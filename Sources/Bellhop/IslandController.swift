@@ -2692,7 +2692,7 @@ final class IslandController: NSObject {
             let success = taskUsage.setShowProviderDetails(on)
             settingsModel?.updateSystem {
                 $0.showProviderDetails = taskUsage.showProviderDetails
-                $0.providerDetailsError = success ? nil : "Could not save this setting. Check Bellhop’s usage folder permissions."
+                $0.providerDetailsError = success ? nil : on ? SystemRows.providerDetailsSaveError : SystemRows.providerDetailsRevokeError
             }
         case .setWaitingShortcut(let shortcut):
             let shortcuts = general.setWaitingShortcut(shortcut)
