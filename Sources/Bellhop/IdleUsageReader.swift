@@ -15,6 +15,12 @@ enum IdleUsageReader {
 
         var binDirs: [String] { systemBinDirs + CodexLocator.homeBinDirs.map { home.appendingPathComponent($0).path } }
 
+        static func live(home: URL, parent: [String: String]) -> Self {
+            let redirected = parent["BELLHOP_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            return Configuration(home: redirected ?? home, parent: parent,
+                                 systemBinDirs: CodexLocator.systemBinDirs(forHook: parent))
+        }
+
         /// The status-line installer only checks the default Claude profile for consent.
         var usesDefaultClaudeProfile: Bool {
             guard let requested = parent["CLAUDE_CONFIG_DIR"], !requested.isEmpty else { return true }
@@ -38,6 +44,10 @@ enum IdleUsageReader {
                 let codexHome = parent["CODEX_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
                     ?? home.appendingPathComponent(".codex").path
                 environment = ChildEnvironment.codexAppServer(from: environment, codexHome: codexHome)
+                // A redirected hook home excludes system Codex installs.
+                if parent["BELLHOP_HOME"]?.isEmpty == false {
+                    environment["BELLHOP_HOME"] = home.path
+                }
                 if let override = parent[CodexLocator.overrideVariable], override.hasPrefix("/") {
                     environment[CodexLocator.overrideVariable] = override
                 }
@@ -64,24 +74,26 @@ enum IdleUsageReader {
 
     /// Completes on main, including when the source is unavailable or the request was cancelled.
     @discardableResult
-    static func read(_ source: UsageSource, hook: URL,
-                     completion: @escaping (UsageReading?) -> Void) -> (() -> Void)? {
-        read(source, hook: hook, configuration: {
-            Configuration(home: FileManager.default.homeDirectoryForCurrentUser,
-                          parent: ProcessInfo.processInfo.environment)
+    static func read(_ source: UsageSource, hook: URL, includingCodexDetails: Bool,
+                     completion: @escaping (IdleUsageReply?) -> Void) -> (() -> Void)? {
+        read(source, hook: hook, includingCodexDetails: includingCodexDetails, configuration: {
+            Configuration.live(home: FileManager.default.homeDirectoryForCurrentUser,
+                               parent: ProcessInfo.processInfo.environment)
         }, completion: completion)
     }
 
     @discardableResult
-    static func read(_ source: UsageSource, hook: URL, configuration: @escaping () -> Configuration,
-                     completion: @escaping (UsageReading?) -> Void) -> (() -> Void)? {
+    static func read(_ source: UsageSource, hook: URL, includingCodexDetails: Bool = false,
+                     configuration: @escaping () -> Configuration,
+                     completion: @escaping (IdleUsageReply?) -> Void) -> (() -> Void)? {
         let request = Request(completion)
         worker.async {
             let config = configuration()
             switch source {
             case .codex:
-                run(hook.path, ["codex-usage"], source: source, config: config, request: request) { output in
-                    request.finish(output.flatMap { codexReading($0, now: config.now()) })
+                let arguments = includingCodexDetails ? ["codex-usage", "--provider-details"] : ["codex-usage"]
+                run(hook.path, arguments, source: source, config: config, request: request) { output in
+                    request.finish(output.flatMap { codexReading($0, now: config.now(), includingDetails: includingCodexDetails) })
                 }
             case .agy:
                 readCLI(.agy, source: source, config: config, request: request)
@@ -108,7 +120,8 @@ enum IdleUsageReader {
         run(executable.path, ["--version"], source: source, config: config, request: request, versionCheck: true) { version in
             guard let version, supportsUsage(version, cli: cli) else { request.finish(nil); return }
             run(executable.path, cli.arguments, source: source, config: config, request: request) { output in
-                request.finish(output.flatMap { cli.reading(Data($0.utf8), config.now()) })
+                let reading = output.flatMap { cli.reading(Data($0.utf8), config.now()) }
+                request.finish(reading.map { IdleUsageReply(quota: $0) })
             }
         }
     }
@@ -137,22 +150,25 @@ enum IdleUsageReader {
         return version.count == 3 && !version.lexicographicallyPrecedes(cli.minimum)
     }
 
-    private static func codexReading(_ output: String, now: Date) -> UsageReading? {
-        guard let reading = try? JSONDecoder().decode(UsageReading.self, from: Data(output.utf8)),
-              (-60...15 * 60).contains(now.timeIntervalSince(reading.seenAt)) else { return nil }
+    private static func codexReading(_ output: String, now: Date, includingDetails: Bool) -> IdleUsageReply? {
+        guard let reply = try? JSONDecoder().decode(IdleUsageReply.self, from: Data(output.utf8)) else { return nil }
+        let reading = reply.quota
+        guard (-60...15 * 60).contains(now.timeIntervalSince(reading.seenAt)) else { return nil }
         let windows = reading.windows.filter { window in
             window.used.isFinite && window.used >= 0 && (window.resetsAt.map { $0 > now } ?? true)
         }
-        return windows.isEmpty ? nil : UsageReading(windows: windows, seenAt: reading.seenAt)
+        guard !windows.isEmpty else { return nil }
+        return IdleUsageReply(quota: UsageReading(windows: windows, seenAt: reading.seenAt),
+                              codexDetails: includingDetails ? reply.codexDetails : nil)
     }
 
     private final class Request: @unchecked Sendable {
         private let lock = NSLock()
-        private var completion: ((UsageReading?) -> Void)?
+        private var completion: ((IdleUsageReply?) -> Void)?
         private var handle: Run.Handle?
         private var cancelled = false
 
-        init(_ completion: @escaping (UsageReading?) -> Void) { self.completion = completion }
+        init(_ completion: @escaping (IdleUsageReply?) -> Void) { self.completion = completion }
 
         func prepare(_ handle: Run.Handle) -> Bool {
             lock.withLock {
@@ -172,7 +188,7 @@ enum IdleUsageReader {
             else { finish(nil) }
         }
 
-        func finish(_ reading: UsageReading?) {
+        func finish(_ reading: IdleUsageReply?) {
             DispatchQueue.main.async {
                 let (callback, result) = self.lock.withLock {
                     let callback = self.completion

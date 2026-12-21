@@ -25,16 +25,47 @@ import Testing
     private func config(_ home: URL, claudeConfigDir: String? = nil,
                         schedule: Run.Schedule = Run.Schedule { _, _ in }) -> IdleUsageReader.Configuration {
         let date = now
-        var parent = ["PATH": home.path, "CODEX_HOME": home.path,
+        var parent = ["PATH": home.path, "CODEX_HOME": home.path, "BELLHOP_HOME": home.path,
                       "BELLHOP_CODEX": home.appendingPathComponent("codex").path,
                       "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture"]
         parent["CLAUDE_CONFIG_DIR"] = claudeConfigDir
         return .init(home: home, parent: parent, systemBinDirs: [], now: { date }, schedule: schedule)
     }
 
+    @Test func normalCodexUsageKeepsSystemInstallsDiscoverable() {
+        let login = URL(fileURLWithPath: "/fixture/login-home", isDirectory: true)
+        for parent in [[:], ["BELLHOP_HOME": ""]] {
+            let config = IdleUsageReader.Configuration.live(home: login, parent: parent)
+            let environment = config.environment(for: .codex)
+            #expect(environment["HOME"] == login.path)
+            #expect(environment["BELLHOP_HOME"] == nil)
+            #expect(environment[CodexLocator.overrideVariable] == nil)
+            #expect(CodexLocator.systemBinDirs(forHook: environment) == CodexLocator.systemBinDirs)
+        }
+    }
+
+    @Test func anExplicitRedirectKeepsIdleCLIsInTheChosenHome() {
+        let login = URL(fileURLWithPath: "/fixture/login-home", isDirectory: true)
+        let redirected = URL(fileURLWithPath: "/fixture/redirected-home", isDirectory: true)
+        let config = IdleUsageReader.Configuration.live(home: login, parent: ["BELLHOP_HOME": redirected.path])
+        let codex = config.environment(for: .codex)
+        #expect(codex["HOME"] == redirected.path)
+        #expect(codex["BELLHOP_HOME"] == redirected.path)
+        #expect(codex["CODEX_HOME"] == redirected.appendingPathComponent(".codex").path)
+        #expect(CodexLocator.systemBinDirs(forHook: codex).isEmpty)
+        #expect(config.binDirs == CodexLocator.homeBinDirs.map { redirected.appendingPathComponent($0).path })
+        #expect(config.environment(for: .agy)["HOME"] == redirected.path)
+        #expect(config.environment(for: .claude)["HOME"] == redirected.path)
+    }
+
     private func read(_ source: UsageSource, hook: URL, config: IdleUsageReader.Configuration) async -> UsageReading? {
+        await reply(source, hook: hook, config: config)?.quota
+    }
+
+    private func reply(_ source: UsageSource, hook: URL, config: IdleUsageReader.Configuration,
+                       includeDetails: Bool = false) async -> IdleUsageReply? {
         await withCheckedContinuation { continuation in
-            IdleUsageReader.read(source, hook: hook, configuration: { config }) { reading in
+            IdleUsageReader.read(source, hook: hook, includingCodexDetails: includeDetails, configuration: { config }) { reading in
                 #expect(Thread.isMainThread)
                 continuation.resume(returning: reading)
             }
@@ -206,6 +237,37 @@ import Testing
         #expect(await read(.codex, hook: hook, config: config(home)) == expected)
     }
 
+    @Test func codexHelperReceivesTheSeparateOptInAndTheAppRevalidatesItsReply() async throws {
+        let home = try fixture()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let window = try #require(LimitWindow(minutes: 300, used: 31, reset: nil))
+        let quota = UsageReading(windows: [window], seenAt: now)
+        let detail = try #require(CodexAccountDetails(snapshot: ["planType": "plus",
+            "credits": ["unlimited": false, "hasCredits": false, "balance": "0.00"]]))
+        let json = try String(decoding: JSONEncoder().encode(IdleUsageReply(quota: quota, codexDetails: detail)), as: UTF8.self)
+        let hook = try script("hook", in: home, """
+        [ "$BELLHOP_HOME" = "$HOME" ] && [ "$1" = codex-usage ] || exit 4
+        case "$#" in
+            1) ;;
+            2) [ "$2" = --provider-details ] || exit 5; touch "$HOME/provider-details-requested";;
+            *) exit 6;;
+        esac
+        printf '%s\\n' '\(json)'
+        """)
+        let without = try #require(await reply(.codex, hook: hook, config: config(home)))
+        #expect(without.quota == quota && without.codexDetails == nil)
+        let requested = home.appendingPathComponent("provider-details-requested").path
+        #expect(!FileManager.default.fileExists(atPath: requested))
+        let withDetails = try #require(await reply(.codex, hook: hook, config: config(home), includeDetails: true))
+        #expect(withDetails.quota == quota && withDetails.codexDetails?.creditBalance == "0")
+        #expect(FileManager.default.fileExists(atPath: requested))
+
+        let invalidJSON = json.replacingOccurrences(of: "\"Plus\"", with: "\"fixture@example.test\"")
+        try script("hook", in: home, "printf '%s\\n' '\(invalidJSON)'")
+        let invalid = try #require(await reply(.codex, hook: hook, config: config(home), includeDetails: true))
+        #expect(invalid.codexDetails?.plan == nil && invalid.codexDetails?.creditBalance == "0")
+    }
+
     @Test func refusesAnOversizedReplyAndIgnoresProjectSearchPath() async throws {
         let home = try fixture()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -261,7 +323,7 @@ import Testing
             #expect(FileManager.default.fileExists(atPath: stopped), "the reply releases the source after the child exits")
             completed = true
             changes.continuation.finish()
-            finished.continuation.yield($0)
+            finished.continuation.yield($0?.quota)
             finished.continuation.finish()
         })
         var events = changes.stream.makeAsyncIterator()
@@ -298,7 +360,7 @@ import Testing
         }
         lock.withLock {
             cancelProbe = IdleUsageReader.read(.agy, hook: home, configuration: { config(home, schedule: schedule) }) {
-                finished.continuation.yield($0)
+                finished.continuation.yield($0?.quota)
                 finished.continuation.finish()
             }
         }

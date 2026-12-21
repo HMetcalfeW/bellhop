@@ -6,12 +6,18 @@ import Testing
 @Suite struct IdleUsageScheduleTests {
     private final class Request {
         let source: UsageSource
-        let complete: (UsageReading?) -> Void
+        let includingDetails: Bool
+        let reply: (IdleUsageReply?) -> Void
         var cancelled = false
 
-        init(source: UsageSource, complete: @escaping (UsageReading?) -> Void) {
+        init(source: UsageSource, includingDetails: Bool, reply: @escaping (IdleUsageReply?) -> Void) {
             self.source = source
-            self.complete = complete
+            self.includingDetails = includingDetails
+            self.reply = reply
+        }
+
+        func complete(_ quota: UsageReading?, details: CodexAccountDetails? = nil) {
+            reply(quota.map { IdleUsageReply(quota: $0, codexDetails: details) })
         }
     }
 
@@ -25,8 +31,8 @@ import Testing
 
         func makeUsage(optedIn: Bool = true, codex: Bool = true, claude: TaskUsage.ClaudeStatus? = nil,
                        agy: TaskUsage.ClaudeStatus? = nil) -> TaskUsage {
-            let io = IdleUsageIO(query: { [weak self] source, _, completion in
-                let request = Request(source: source, complete: completion)
+            let io = IdleUsageIO(query: { [weak self] source, _, includingDetails, completion in
+                let request = Request(source: source, includingDetails: includingDetails, reply: completion)
                 self?.requests.append(request)
                 return { request.cancelled = true }
             }, local: { [weak self] source, completion in
@@ -238,5 +244,80 @@ import Testing
         request.complete(try reader.reading())
         #expect(usage.readings[.claude] == nil)
         #expect(usage.summary(for: .claude, now: reader.now).reportedLimit)
+    }
+
+    @Test func enabledAntigravityChecksAgainWhenItsIdleReadingAges() throws {
+        let reader = Reader()
+        let usage = reader.makeUsage(codex: false, agy: .installed)
+        usage.checkIdleUsage()
+        let first = try #require(reader.requests.first)
+        #expect(first.source == .agy && !first.includingDetails)
+        first.complete(try reader.reading())
+        reader.now += 11 * 60 - 1
+        usage.checkIdleUsage()
+        #expect(reader.sources == [.agy])
+        reader.now += 1
+        usage.checkIdleUsage()
+        #expect(reader.sources == [.agy, .agy])
+        let expected = try reader.reading(used: 62)
+        reader.requests.last?.complete(expected)
+        #expect(usage.readings[.agy] == expected)
+        #expect(reader.checkedConsent == [.agy, .agy, .agy, .agy])
+    }
+
+    @Test func codexAccountDetailsRequireSeparateConsentAndDropOnRevokeEvenAfterReenabling() throws {
+        let reader = Reader()
+        defer { try? FileManager.default.removeItem(at: reader.directory) }
+        let usage = reader.makeUsage(optedIn: false)
+        let details = try #require(CodexAccountDetails(snapshot: ["planType": "plus",
+            "credits": ["hasCredits": true, "unlimited": false, "balance": "0"]]))
+        #expect(!usage.showProviderDetails)
+        #expect(usage.setShowProviderDetails(true))
+        #expect(reader.requests.isEmpty, "the detail switch does not enable idle refresh")
+        usage.refreshUsageWhileIdle = true
+        let late = try #require(reader.requests.last)
+        #expect(late.includingDetails)
+        #expect(usage.setShowProviderDetails(false))
+        reader.now += 1
+        #expect(usage.setShowProviderDetails(true))
+        late.complete(try reader.reading(), details: details)
+        #expect(usage.accountDetails(for: .codex, now: reader.now) == nil)
+        #expect(usage.readings[.codex] != nil, "revocation leaves the authorized quota result usable")
+
+        reader.now += 11 * 60
+        usage.checkIdleUsage()
+        let fresh = try #require(reader.requests.last)
+        #expect(fresh !== late && fresh.includingDetails)
+        fresh.complete(try reader.reading(), details: details)
+        #expect(usage.accountDetails(for: .codex, now: reader.now)?.plan == "Plus")
+        #expect(usage.accountDetails(for: .codex, now: reader.now)?.creditBalance == "0")
+        #expect(usage.accountDetails(for: .codex, now: reader.now.addingTimeInterval(901)) == nil)
+        #expect(usage.setShowProviderDetails(false))
+        #expect(usage.accountDetails(for: .codex, now: reader.now) == nil)
+    }
+
+    @Test func aNewCodexReplyReplacesDetailsAndProviderSwitchDropsOutstandingReplies() throws {
+        let reader = Reader()
+        defer { try? FileManager.default.removeItem(at: reader.directory) }
+        let usage = reader.makeUsage()
+        let details = try #require(CodexAccountDetails(snapshot: ["credits": ["hasCredits": true, "unlimited": true]]))
+        #expect(usage.setShowProviderDetails(true))
+        usage.checkIdleUsage()
+        reader.requests.last?.complete(try reader.reading(), details: details)
+        #expect(usage.accountDetails(for: .codex, now: reader.now)?.creditBalance == "Unlimited")
+
+        reader.now += 11 * 60
+        usage.checkIdleUsage()
+        reader.requests.last?.complete(try reader.reading())
+        #expect(usage.accountDetails(for: .codex, now: reader.now) == nil, "a missing balance clears the previous value")
+
+        reader.now += 11 * 60
+        usage.checkIdleUsage()
+        let outstanding = try #require(reader.requests.last)
+        usage.showCodex = false
+        usage.showCodex = true
+        outstanding.complete(try reader.reading(), details: details)
+        #expect(outstanding.cancelled)
+        #expect(usage.accountDetails(for: .codex, now: reader.now) == nil)
     }
 }

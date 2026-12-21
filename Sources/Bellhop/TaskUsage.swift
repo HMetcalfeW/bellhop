@@ -86,14 +86,15 @@ final class StatusLineControl {
     }
 }
 
-private final class ClaudeCostConsentMonitor {
+private final class UsageConsentMonitor {
+    private let consent: UsageConsent
     private let directory: URL
     private let marker: URL
     private let markerFD: Int32
     private let sources: [DispatchSourceFileSystemObject]
 
-    init?(directory: URL, openWatch: (URL) -> Int32, changed: @escaping () -> Void) {
-        let marker = ClaudeCostConsent.marker(in: directory)
+    init?(consent: UsageConsent, directory: URL, openWatch: (URL) -> Int32, changed: @escaping () -> Void) {
+        let marker = consent.marker(in: directory)
         let markerFD = openWatch(marker)
         guard markerFD >= 0 else { return nil }
         let directoryFD = openWatch(directory)
@@ -101,6 +102,7 @@ private final class ClaudeCostConsentMonitor {
             close(markerFD)
             return nil
         }
+        self.consent = consent
         self.directory = directory
         self.marker = marker
         self.markerFD = markerFD
@@ -126,7 +128,7 @@ private final class ClaudeCostConsentMonitor {
         // An unlinked marker must revoke this cache even if a new marker is already at the same path.
         return fstat(markerFD, &watched) == 0 && watched.st_nlink > 0 && lstat(marker.path, &current) == 0
             && watched.st_ino == current.st_ino && watched.st_dev == current.st_dev
-            && ClaudeCostConsent.isEnabled(in: directory)
+            && consent.isEnabled(in: directory)
     }
 }
 
@@ -141,12 +143,18 @@ final class TaskUsage {
     var showCodex: Bool {
         didSet {
             guard showCodex != oldValue else { return }
-            if showCodex { checkIdleUsage() } else { cancelIdleUsage(for: .codex) }
+            if showCodex {
+                checkIdleUsage()
+            } else {
+                codexAccount = nil
+                cancelIdleUsage(for: .codex)
+            }
         }
     }
     var refreshUsageWhileIdle: Bool {
         didSet {
             guard refreshUsageWhileIdle != oldValue else { return }
+            if !refreshUsageWhileIdle { codexAccount = nil }
             updateIdleUsageMonitoring()
         }
     }
@@ -157,7 +165,21 @@ final class TaskUsage {
     }
     private var claudeCosts: [String: ClaudeCostReading] = [:]
     @ObservationIgnored private var claudeCostEnabledAt: Date
-    private var claudeCostConsentMonitor: ClaudeCostConsentMonitor?
+    private var claudeCostConsentMonitor: UsageConsentMonitor?
+    private(set) var showProviderDetails = false {
+        didSet {
+            if oldValue != showProviderDetails { onProviderDetailsConsent?(showProviderDetails) }
+        }
+    }
+    private var providerDetailsConsentMonitor: UsageConsentMonitor?
+    private var providerDetailsPaused = false
+    @ObservationIgnored private var providerDetailsEnabledAt = Date.distantFuture
+    @ObservationIgnored private var agyDetailsStartedAt = Date.distantPast
+    @ObservationIgnored private var agyDisabledObservedAt = Date.distantPast
+    private var codexAccount: (details: CodexAccountDetails, seenAt: Date)?
+    private var agyPlan: AgyPlanReading?
+    private var recentAgyPlans: [String: Date] = [:]
+    private static let accountDetailLifetime: TimeInterval = 15 * 60
     @ObservationIgnored private let openConsentWatch: (URL) -> Int32
     private static let claudeCostCapacity = 128
     private var claudeFailure: Date?
@@ -167,6 +189,7 @@ final class TaskUsage {
     @ObservationIgnored var onClaudeStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored var onAgyStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored var onClaudeCostConsent: ((Bool) -> Void)?
+    @ObservationIgnored var onProviderDetailsConsent: ((Bool) -> Void)?
     @ObservationIgnored private var refreshingCodex = false
     @ObservationIgnored private var lastCodexScanAt: Date?
     @ObservationIgnored private let codexRoot: URL
@@ -201,12 +224,13 @@ final class TaskUsage {
         self.codexRoot = codexRoot
         let directory = support.appendingPathComponent("usage", isDirectory: true)
         usageDirectory = directory
-        showClaudeCost = ClaudeCostConsent.isEnabled(in: directory)
+        showClaudeCost = UsageConsent.claudeCost.isEnabled(in: directory)
         claudeCostEnabledAt = clock()
         self.hook = hook
         self.claudeStatus = claudeStatus
         self.agyStatus = agyStatus
         if showClaudeCost { updateClaudeCostConsent() }
+        if UsageConsent.providerDetails.isEnabled(in: directory) { updateProviderDetailsConsent() }
     }
 
     var changingClaude: Bool { statusLines[.claude]?.changing ?? false }
@@ -214,12 +238,64 @@ final class TaskUsage {
     @discardableResult
     func setShowClaudeCost(_ on: Bool) -> Bool {
         if on, showClaudeCost, claudeCostConsentMonitor?.isCurrent == true { return true }
-        guard ClaudeCostConsent.setEnabled(on, in: usageDirectory) else {
+        guard UsageConsent.claudeCost.setEnabled(on, in: usageDirectory) else {
             recheckClaudeCostConsent()
             return false
         }
         updateClaudeCostConsent()
         return showClaudeCost == on
+    }
+
+    @discardableResult
+    func setShowProviderDetails(_ on: Bool) -> Bool {
+        if on, activeProviderDetailsConsent != nil { return true }
+        let saved = UsageConsent.providerDetails.setEnabled(on, in: usageDirectory)
+        // A failed revoke keeps the saved switch on so it can be retried, with details paused.
+        if saved || !on { providerDetailsPaused = !saved }
+        updateProviderDetailsConsent()
+        return saved && showProviderDetails == on
+    }
+
+    private var activeProviderDetailsConsent: UsageConsentMonitor? {
+        guard !providerDetailsPaused, showProviderDetails, providerDetailsConsentMonitor?.isCurrent == true else { return nil }
+        return providerDetailsConsentMonitor
+    }
+
+    private func recheckProviderDetailsConsent() {
+        if showProviderDetails, providerDetailsConsentMonitor?.isCurrent != true { updateProviderDetailsConsent() }
+    }
+
+    private func updateProviderDetailsConsent() {
+        clearProviderDetails()
+        providerDetailsEnabledAt = clock()
+        guard UsageConsent.providerDetails.isEnabled(in: usageDirectory) else {
+            providerDetailsConsentMonitor = nil
+            showProviderDetails = false
+            return
+        }
+        providerDetailsConsentMonitor = UsageConsentMonitor(consent: .providerDetails, directory: usageDirectory,
+                                                           openWatch: openConsentWatch) { [weak self] in
+            self?.recheckProviderDetailsConsent()
+        }
+        showProviderDetails = UsageConsent.providerDetails.isEnabled(in: usageDirectory)
+    }
+
+    private func clearProviderDetails() {
+        codexAccount = nil
+        clearAgyDetails()
+    }
+
+    private func clearAgyDetails() {
+        if agyPlan != nil { agyPlan = nil }
+        if !recentAgyPlans.isEmpty { recentAgyPlans.removeAll() }
+        agyDetailsStartedAt = clock()
+    }
+
+    private func observedUsageDisabled(_ source: UsageSource) {
+        guard source == .agy else { return }
+        // The marker may already be gone by the next read. Drop the snapshot and reject older pings.
+        agyDisabledObservedAt = max(agyDisabledObservedAt, clock())
+        clearAgyDetails()
     }
 
     func estimatedCost(for session: AgentSession) -> SessionCostEstimate? {
@@ -237,6 +313,7 @@ final class TaskUsage {
     private var canShowClaudeCost: Bool { showClaudeCost && claudeCostConsentMonitor != nil }
 
     func refresh() {
+        recheckProviderDetailsConsent()
         refreshClaudeStatus()
         refreshAgyStatus()
         checkIdleUsage()
@@ -288,6 +365,7 @@ final class TaskUsage {
     private func setStatus(_ status: ClaudeStatus, of source: UsageSource) {
         let wasInstalled = shows(source)
         if source == .claude { claudeStatus = status } else if source == .agy { agyStatus = status }
+        if source == .agy, wasInstalled != shows(source) { clearAgyDetails() }
         if status != .installed { cancelIdleUsage(for: source) }
         else if !wasInstalled { checkIdleUsage() }
     }
@@ -307,8 +385,12 @@ final class TaskUsage {
             let disabled = FileManager.default.fileExists(atPath: control.disabledMarker(directory).path)
             DispatchQueue.main.async { [weak self] in
                 guard let self, control.revision == revision else { return }
-                if disabled { self.readings[source] = nil }
-                else { self.record(reading, for: source) }
+                if disabled {
+                    self.observedUsageDisabled(source)
+                    self.readings[source] = nil
+                } else {
+                    self.record(reading, for: source)
+                }
             }
         }
     }
@@ -336,6 +418,7 @@ final class TaskUsage {
     private func setStatusLine(of source: UsageSource, install: Bool,
                                completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
         guard let control = statusLines[source] else { return }
+        if source == .agy { clearAgyDetails() }
         cancelIdleUsage(for: source)
         control.change(install: install, hook: hook, clock: clock) { [weak self] status, succeeded in
             guard let self else { return }
@@ -347,6 +430,13 @@ final class TaskUsage {
 
     func receive(_ envelope: [String: Any]) {
         let agent = envelope["agent"] as? String
+        if envelope["kind"] as? String == AgyPlanReading.kind {
+            guard agent == "agy" else { return }
+            receiveAgyPlan(envelope)
+            if let update = envelope["refresh_quota"] as? NSNumber,
+               CFGetTypeID(update) == CFBooleanGetTypeID(), update.boolValue { refreshAgyReading() }
+            return
+        }
         if envelope["kind"] as? String == "usage", let source = agent.flatMap(UsageSource.init(rawValue:)),
            statusLines[source] != nil {
             if source == .claude, envelope["total_cost_usd"] != nil || envelope["session_id"] != nil {
@@ -374,6 +464,22 @@ final class TaskUsage {
         }
     }
 
+    private func receiveAgyPlan(_ envelope: [String: Any]) {
+        recheckProviderDetailsConsent()
+        let now = clock()
+        guard activeProviderDetailsConsent != nil, idleSourceEnabled(.agy),
+              let reading = AgyPlanReading(usage: envelope),
+              reading.seenAt >= max(providerDetailsEnabledAt, agyDetailsStartedAt),
+              reading.seenAt > agyDisabledObservedAt,
+              (0...Self.accountDetailLifetime).contains(now.timeIntervalSince(reading.seenAt)) else { return }
+        if reading.seenAt >= (agyPlan?.seenAt ?? .distantPast) { agyPlan = reading }
+        // Concurrent status lines may disagree. Do not select an account by arrival order.
+        recentAgyPlans = recentAgyPlans.filter { now.timeIntervalSince($0.value) <= Self.accountDetailLifetime }
+        if let plan = reading.plan, reading.seenAt > (recentAgyPlans[plan] ?? .distantPast) {
+            recentAgyPlans[plan] = reading.seenAt
+        }
+    }
+
     private func receiveClaudeCost(_ envelope: [String: Any]) {
         recheckClaudeCostConsent()
         guard canShowClaudeCost, let reading = ClaudeCostReading(usage: envelope),
@@ -395,16 +501,17 @@ final class TaskUsage {
     private func updateClaudeCostConsent() {
         claudeCosts.removeAll()
         claudeCostEnabledAt = clock()
-        guard ClaudeCostConsent.isEnabled(in: usageDirectory) else {
+        guard UsageConsent.claudeCost.isEnabled(in: usageDirectory) else {
             claudeCostConsentMonitor = nil
             showClaudeCost = false
             return
         }
-        claudeCostConsentMonitor = ClaudeCostConsentMonitor(directory: usageDirectory, openWatch: openConsentWatch) { [weak self] in
+        claudeCostConsentMonitor = UsageConsentMonitor(consent: .claudeCost, directory: usageDirectory,
+                                                      openWatch: openConsentWatch) { [weak self] in
             self?.recheckClaudeCostConsent()
         }
         // The switch reports what was saved even if the watch failed. Cost data needs both.
-        showClaudeCost = claudeCostConsentMonitor != nil || ClaudeCostConsent.isEnabled(in: usageDirectory)
+        showClaudeCost = claudeCostConsentMonitor != nil || UsageConsent.claudeCost.isEnabled(in: usageDirectory)
     }
 
     func receiveClaude(name: String, error: String?, at date: Date) {
@@ -420,6 +527,8 @@ final class TaskUsage {
 
     func record(_ reading: UsageReading?, for source: UsageSource) {
         guard let reading, !reading.windows.isEmpty, reading.seenAt >= (readings[source]?.seenAt ?? .distantPast) else { return }
+        if source == .codex, let account = codexAccount,
+           reading != readings[source], reading.seenAt >= account.seenAt { codexAccount = nil }
         readings[source] = reading
     }
 
@@ -461,6 +570,27 @@ final class TaskUsage {
                                    summary: enablement == .on ? summary(for: source, now: now) : nil)
     }
 
+    func accountDetails(for source: UsageSource, now: Date) -> UsageAccountDetails? {
+        guard activeProviderDetailsConsent != nil, idleSourceEnabled(source) else { return nil }
+        switch source {
+        case .codex:
+            guard refreshUsageWhileIdle, let account = codexAccount,
+                  accountDetailsAreFresh(account.seenAt, at: now) else { return nil }
+            return UsageAccountDetails(plan: account.details.plan, creditBalance: account.details.creditBalance, seenAt: account.seenAt)
+        case .agy:
+            guard let reading = agyPlan, let plan = reading.plan, accountDetailsAreFresh(reading.seenAt, at: now),
+                  !recentAgyPlans.contains(where: { $0.key != plan && accountDetailsAreFresh($0.value, at: now) })
+            else { return nil }
+            return UsageAccountDetails(plan: plan, creditBalance: nil, seenAt: reading.seenAt)
+        case .claude:
+            return nil
+        }
+    }
+
+    private func accountDetailsAreFresh(_ seenAt: Date, at now: Date) -> Bool {
+        (-60...Self.accountDetailLifetime).contains(now.timeIntervalSince(seenAt))
+    }
+
     // The launcher's tiles ask by harness. Disfavoured so that a bare `.claude` still means a source.
     @_disfavoredOverload func shows(_ harness: TaskHarness) -> Bool { shows(harness.usageSource) }
 
@@ -474,7 +604,7 @@ final class TaskUsage {
 }
 
 struct IdleUsageIO {
-    typealias Query = (UsageSource, URL, @escaping (UsageReading?) -> Void) -> (() -> Void)?
+    typealias Query = (UsageSource, URL, Bool, @escaping (IdleUsageReply?) -> Void) -> (() -> Void)?
 
     let query: Query
     var local: ((UsageSource, @escaping (UsageReading?) -> Void) -> Void)? = nil
@@ -562,7 +692,12 @@ extension TaskUsage {
     private func idleSourceEnabled(_ source: UsageSource) -> Bool {
         guard shows(source) else { return false }
         guard let control = statusLines[source] else { return true }
-        return !control.changing && !FileManager.default.fileExists(atPath: control.disabledMarker(usageDirectory).path)
+        guard !control.changing else { return false }
+        guard !FileManager.default.fileExists(atPath: control.disabledMarker(usageDirectory).path) else {
+            observedUsageDisabled(source)
+            return false
+        }
+        return true
     }
 
     private func idleAttemptReadsLocal(for source: UsageSource) -> Bool {
@@ -633,16 +768,18 @@ extension TaskUsage {
         }
         let original = readings[source]
         let failure = source == .claude ? claudeFailure : nil
-        let cancel = idleIO.query(source, hook) { [weak self] reading in
-            self?.receiveIdleUsage(reading, for: source, id: id, original: original, failure: failure)
+        recheckProviderDetailsConsent()
+        let consent = source == .codex ? activeProviderDetailsConsent : nil
+        let cancel = idleIO.query(source, hook, consent != nil) { [weak self, weak consent] reply in
+            self?.receiveIdleUsage(reply, for: source, id: id, original: original, failure: failure, consent: consent)
         }
         guard idleAttempts[source]?.id == id else { return }
         if let cancel { idleAttempts[source]?.cancel = cancel }
         else { finishIdleAttempt(for: source, succeeded: false) }
     }
 
-    private func receiveIdleUsage(_ reading: UsageReading?, for source: UsageSource, id: UUID,
-                                  original: UsageReading?, failure: Date?) {
+    private func receiveIdleUsage(_ reply: IdleUsageReply?, for source: UsageSource, id: UUID,
+                                  original: UsageReading?, failure: Date?, consent: UsageConsentMonitor?) {
         guard idleAttempts[source]?.id == id else { return }
         if idleAttempts[source]?.cancelled == true {
             idleAttempts[source] = nil
@@ -654,18 +791,32 @@ extension TaskUsage {
             guard let self, self.idleAttemptIsCurrent(id, for: source) else { return }
             self.record(local, for: source)
             let now = self.clock()
-            guard let reading, reading.seenAt >= (original?.seenAt ?? .distantPast),
-                  UsageSummary(reading: reading, failure: nil, now: now).status == .fresh else {
+            guard let reply, self.readingIsFresh(reply.quota, since: original?.seenAt, at: now) else {
                 self.finishIdleAttempt(for: source, succeeded: !self.needsIdleRefresh(source, at: now))
                 return
             }
-            self.verifyIdleConsent(for: source, id: id) {
-                if self.readings[source] == original && (source != .claude || self.claudeFailure == failure) {
-                    self.record(reading, for: source)
-                }
-                self.finishIdleAttempt(for: source, succeeded: true)
+            self.verifyIdleConsent(for: source, id: id) { [weak consent] in
+                self.acceptIdleReply(reply, for: source, original: original, failure: failure, consent: consent)
             }
         }
+    }
+
+    private func readingIsFresh(_ reading: UsageReading, since prior: Date?, at now: Date) -> Bool {
+        reading.seenAt >= (prior ?? .distantPast)
+            && UsageSummary(reading: reading, failure: nil, now: now).status == .fresh
+    }
+
+    private func acceptIdleReply(_ reply: IdleUsageReply, for source: UsageSource, original: UsageReading?,
+                                 failure: Date?, consent: UsageConsentMonitor?) {
+        if readings[source] == original && (source != .claude || claudeFailure == failure) {
+            let reading = reply.quota
+            record(reading, for: source)
+            if source == .codex, let consent, activeProviderDetailsConsent === consent,
+               reading.seenAt >= providerDetailsEnabledAt, reading.seenAt <= clock() {
+                codexAccount = reply.codexDetails.map { (details: $0, seenAt: reading.seenAt) }
+            }
+        }
+        finishIdleAttempt(for: source, succeeded: true)
     }
 
     private func finishIdleAttempt(for source: UsageSource, succeeded: Bool) {
@@ -756,4 +907,10 @@ struct UsageProviderDetail {
         if let reset = window.resetsAt, reset <= now { return .reset }
         return summary?.status == .fresh && summary?.reportedLimit == false ? .current : .previous
     }
+}
+
+struct UsageAccountDetails {
+    let plan: String?
+    let creditBalance: String?
+    let seenAt: Date
 }

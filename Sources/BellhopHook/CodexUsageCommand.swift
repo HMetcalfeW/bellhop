@@ -4,8 +4,8 @@ import Darwin
 import Foundation
 import os
 
-/// The app calls this only when idle usage checks are enabled. The helper returns just the two
-/// generic Codex quota windows and discards every other part of the app-server response.
+/// The app calls this only when idle usage checks are enabled. Account details require a separate
+/// opt-in before and after the same quota request.
 enum CodexUsageCommand {
     private static let failure: Int32 = 4
 
@@ -13,10 +13,13 @@ enum CodexUsageCommand {
         // Leave time for child shutdown and encoding before the app's reader timeout.
         let deadline = ContinuousClock.now + .seconds(IdleUsageTiming.codexSeconds)
         let env = ProcessInfo.processInfo.environment
-        guard arguments.isEmpty,
+        let requestsDetails = arguments.elementsEqual(["--provider-details"])
+        guard arguments.isEmpty || requestsDetails,
               let codex = CodexLocator.resolve(environment: env, home: Installer.home,
                                               systemBinDirs: CodexLocator.systemBinDirs(forHook: env))
         else { return failure }
+        let usageDirectory = supportDir.appendingPathComponent("usage", isDirectory: true)
+        let readsDetails = requestsDetails && UsageConsent.providerDetails.isEnabled(in: usageDirectory)
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         let term = DispatchSource.makeSignalSource(signal: SIGTERM)
         let registered = DispatchSemaphore(value: 0)
@@ -37,31 +40,42 @@ enum CodexUsageCommand {
         rpc.rejectsUnparseableLines = true
         guard (try? rpc.handshake()) != nil,
               let result = try? rpc.call("account/rateLimits/read", anyParams: NSNull()),
-              let windows = quotaWindows(in: result),
-              let data = try? JSONEncoder().encode(UsageReading(windows: windows, seenAt: Date())),
+              let snapshot = genericSnapshot(in: result),
+              let windows = quotaWindows(in: snapshot) else { return failure }
+        let quota = UsageReading(windows: windows, seenAt: Date())
+        let details = readsDetails && UsageConsent.providerDetails.isEnabled(in: usageDirectory)
+            ? CodexAccountDetails(snapshot: snapshot, duplicate: legacySnapshot(in: result)) : nil
+        guard let data = try? JSONEncoder().encode(IdleUsageReply(quota: quota, codexDetails: details)),
               data.count <= 4096, !isCancelled()
         else { return failure }
         do { try FileHandle.standardOutput.write(contentsOf: data) } catch { return failure }
         return 0
     }
 
-    private static func quotaWindows(in result: [String: Any]) -> [LimitWindow]? {
-        let snapshot: [String: Any]
+    private static func genericSnapshot(in result: [String: Any]) -> [String: Any]? {
         if let buckets = result["rateLimitsByLimitId"], !(buckets is NSNull) {
             guard let byID = buckets as? [String: Any], let codex = byID["codex"] as? [String: Any]
             else { return nil }
-            snapshot = codex
-        } else {
-            guard let legacy = result["rateLimits"] as? [String: Any] else { return nil }
-            // Older servers omit the ID. A name for a different bucket makes that form ambiguous.
-            if absent(legacy["limitId"]), !absent(legacy["limitName"]),
-               (legacy["limitName"] as? String)?.lowercased() != "codex" { return nil }
-            snapshot = legacy
+            return isGeneric(codex) ? codex : nil
         }
-        guard absent(snapshot["limitId"]) || snapshot["limitId"] as? String == "codex",
-              absent(snapshot["normalModelSlug"])
-        else { return nil }
+        return legacySnapshot(in: result)
+    }
 
+    private static func legacySnapshot(in result: [String: Any]) -> [String: Any]? {
+        guard let legacy = result["rateLimits"] as? [String: Any], isGeneric(legacy),
+              // Older servers omit the ID. A name for a different bucket makes that form ambiguous.
+              !absent(legacy["limitId"]) || absent(legacy["limitName"])
+                || (legacy["limitName"] as? String)?.lowercased() == "codex"
+        else { return nil }
+        return legacy
+    }
+
+    private static func isGeneric(_ snapshot: [String: Any]) -> Bool {
+        (absent(snapshot["limitId"]) || snapshot["limitId"] as? String == "codex")
+            && absent(snapshot["normalModelSlug"])
+    }
+
+    private static func quotaWindows(in snapshot: [String: Any]) -> [LimitWindow]? {
         var windows: [LimitWindow] = []
         for field in ["primary", "secondary"] {
             guard let raw = snapshot[field], !(raw is NSNull) else { continue }

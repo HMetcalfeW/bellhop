@@ -373,9 +373,9 @@ import Testing
         controller.perform(.usageCostDetails)
         try #require(ui.usageCostDetailsExpanded)
         let directory = support.appendingPathComponent("usage", isDirectory: true)
-        try #require(ClaudeCostConsent.setEnabled(false, in: directory))
+        try #require(UsageConsent.claudeCost.setEnabled(false, in: directory))
         // The old vnode has to invalidate the mounted view even if another marker appears first.
-        try #require(ClaudeCostConsent.setEnabled(true, in: directory))
+        try #require(UsageConsent.claudeCost.setEnabled(true, in: directory))
         try await mainActorWait {
             host.needsLayout = true
             host.layoutSubtreeIfNeeded()
@@ -386,7 +386,7 @@ import Testing
         #expect(!controller.keyRows().contains(.usageCostDetails))
         controller.perform(.usageCostDetails)
         #expect(ui.usageCostDetailsExpanded)
-        try #require(ClaudeCostConsent.setEnabled(false, in: directory))
+        try #require(UsageConsent.claudeCost.setEnabled(false, in: directory))
         try await mainActorWait { !usage.showClaudeCost }
         #expect(usage.sessionCostSummary(for: controller.store.ordered) == nil)
         controller.handle(.close)
@@ -403,7 +403,7 @@ import Testing
         try #require(controller.ui.settingsOpen)
         let model = try #require(controller.settingsModel)
         try #require(model.systemState.showClaudeCost)
-        try #require(ClaudeCostConsent.setEnabled(false, in: support.appendingPathComponent("usage", isDirectory: true)))
+        try #require(UsageConsent.claudeCost.setEnabled(false, in: support.appendingPathComponent("usage", isDirectory: true)))
         try await mainActorWait { !model.systemState.showClaudeCost }
         #expect(controller.ui.settingsOpen)
     }

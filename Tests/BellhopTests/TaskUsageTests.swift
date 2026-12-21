@@ -181,7 +181,7 @@ import Testing
         reopened.apply("SessionStart", [:], at: at(6))
         #expect(usage.estimatedCostLabel(for: reopened) == nil)
 
-        ClaudeCostConsent.setEnabled(false, in: support.appendingPathComponent("usage"))
+        UsageConsent.claudeCost.setEnabled(false, in: support.appendingPathComponent("usage"))
         usage.receive(try costEnvelope(id: id, usd: 0.84, at: now))
         #expect(!usage.showClaudeCost)
         #expect(usage.estimatedCostLabel(for: row) == nil)
@@ -199,13 +199,13 @@ import Testing
         try #require(usage.setShowClaudeCost(true))
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         #expect(!usage.setShowClaudeCost(false))
-        #expect(usage.showClaudeCost && ClaudeCostConsent.isEnabled(in: directory))
+        #expect(usage.showClaudeCost && UsageConsent.claudeCost.isEnabled(in: directory))
         usage.setClaudeStatusLine(install: false) { status, succeeded in
             #expect(status == .installed && !succeeded)
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         #expect(usage.setShowClaudeCost(false))
-        #expect(!usage.showClaudeCost && !ClaudeCostConsent.isEnabled(in: directory))
+        #expect(!usage.showClaudeCost && !UsageConsent.claudeCost.isEnabled(in: directory))
     }
 
     @Test func claudeCostRevocationDistinguishesAbsentAndUntrustedDirectories() throws {
@@ -213,21 +213,21 @@ import Testing
         let directory = support.appendingPathComponent("usage", isDirectory: true)
         let files = FileManager.default
         defer { try? files.removeItem(at: support) }
-        #expect(ClaudeCostConsent.setEnabled(false, in: directory))
+        #expect(UsageConsent.claudeCost.setEnabled(false, in: directory))
         #expect(!files.fileExists(atPath: directory.path))
-        try #require(ClaudeCostConsent.setEnabled(true, in: directory))
+        try #require(UsageConsent.claudeCost.setEnabled(true, in: directory))
 
         try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: directory.path)
-        #expect(!ClaudeCostConsent.setEnabled(false, in: directory))
-        #expect(!ClaudeCostConsent.isEnabled(in: directory))
+        #expect(!UsageConsent.claudeCost.setEnabled(false, in: directory))
+        #expect(!UsageConsent.claudeCost.isEnabled(in: directory))
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        #expect(ClaudeCostConsent.isEnabled(in: directory))
+        #expect(UsageConsent.claudeCost.isEnabled(in: directory))
 
         try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
-        #expect(!ClaudeCostConsent.isEnabled(in: directory))
-        #expect(ClaudeCostConsent.setEnabled(false, in: directory))
+        #expect(!UsageConsent.claudeCost.isEnabled(in: directory))
+        #expect(UsageConsent.claudeCost.setEnabled(false, in: directory))
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        #expect(!ClaudeCostConsent.isEnabled(in: directory))
+        #expect(!UsageConsent.claudeCost.isEnabled(in: directory))
     }
 
     @MainActor @Test func lateCostCannotAppearOnAReplacementRowWithoutASessionStartHook() throws {
@@ -268,7 +268,7 @@ import Testing
         #expect(usage.sessionCostSummary(for: [row, row])?.subtotal?.usd == 0.04)
         #expect(usage.sessionCostSummary(for: [row])?.oldestReading == at(4))
         #expect(usage.sessionCostSummary(for: [])?.subtotal == nil)
-        #expect(ClaudeCostConsent.setEnabled(false, in: support.appendingPathComponent("usage")))
+        #expect(UsageConsent.claudeCost.setEnabled(false, in: support.appendingPathComponent("usage")))
         try await mainActorWait { !usage.showClaudeCost }
         #expect(usage.sessionCostSummary(for: [row]) == nil)
         #expect(usage.estimatedCost(for: row) == nil)
@@ -285,7 +285,7 @@ import Testing
         let usage = TaskUsage(codexRoot: support, support: support, clock: { now }, openConsentWatch: { _ in -1 })
         let row = session("12345678-1234-1234-1234-123456789abc")
         try #require(usage.setShowClaudeCost(true))
-        #expect(usage.showClaudeCost && ClaudeCostConsent.isEnabled(in: directory))
+        #expect(usage.showClaudeCost && UsageConsent.claudeCost.isEnabled(in: directory))
         let restarted = TaskUsage(codexRoot: support, support: support, clock: { now }, openConsentWatch: { _ in -1 })
         #expect(restarted.showClaudeCost)
         now = at(2)
@@ -295,7 +295,7 @@ import Testing
             #expect(instance.sessionCostSummary(for: [row]) == nil)
         }
         #expect(restarted.setShowClaudeCost(false))
-        #expect(!restarted.showClaudeCost && !ClaudeCostConsent.isEnabled(in: directory))
+        #expect(!restarted.showClaudeCost && !UsageConsent.claudeCost.isEnabled(in: directory))
     }
 
     private func costEnvelope(id: String, usd: Double, at time: Date) throws -> [String: Any] {
@@ -555,6 +555,33 @@ import Testing
         #expect(await eventually { usage.readings[.agy] != nil })
         #expect(usage.readings[.agy] == reading && usage.readings[.claude] == nil)
         #expect(usage.stripLines(now: Date()) == [.agy])
+    }
+
+    @MainActor @Test func anAntigravityPlanPingAlsoRefreshesChangedQuotaWithoutStoringDetails() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let oldWindow = try #require(LimitWindow(minutes: 300, used: 30, reset: nil))
+        let newWindow = try #require(LimitWindow(minutes: 300, used: 45, reset: nil))
+        let newer = UsageReading(windows: [newWindow], seenAt: now)
+        let support = try supportWithAgyReading(newer)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let directory = support.appendingPathComponent("usage")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let usage = TaskUsage(codexRoot: support, support: support, agyStatus: .installed, clock: { now })
+        try #require(usage.setShowProviderDetails(true))
+        usage.record(UsageReading(windows: [oldWindow], seenAt: now.addingTimeInterval(-10)), for: UsageSource.agy)
+        let payload = Data(#"{"product":"antigravity","plan_tier":"Pro","email":"fixture@example.test"}"#.utf8)
+        let plan = try #require(AgyPlanReading(statusLine: payload, seenAt: now))
+        let data = try #require(plan.envelope(refreshQuota: true))
+        let envelope = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(envelope["refresh_quota"] as? Bool == true)
+        usage.receive(envelope)
+
+        #expect(await eventually { usage.readings[.agy] == newer })
+        #expect(usage.accountDetails(for: .agy, now: now)?.plan == "Google AI Pro")
+        let cached = try Data(contentsOf: directory.appendingPathComponent("agy.json"))
+        let json = try #require(JSONSerialization.jsonObject(with: cached) as? [String: Any])
+        #expect(Set(json.keys) == ["windows", "seenAt"])
+        #expect(try JSONDecoder().decode(UsageReading.self, from: cached) == newer)
     }
 
     @MainActor @Test func theDisabledMarkerDropsAntigravitysReadingOnTheNextPing() async throws {

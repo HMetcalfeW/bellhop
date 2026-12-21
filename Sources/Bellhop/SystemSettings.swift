@@ -41,6 +41,8 @@ struct SystemSettingsState: Equatable {
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
     var showCodexUsage = true
     var refreshUsageWhileIdle = false
+    var showProviderDetails = false
+    var providerDetailsError: String?
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
@@ -545,6 +547,10 @@ enum SystemRows {
     // MARK: Usage & Costs
 
     static let idleUsageFootnote = "Enabled Claude, Codex and Antigravity CLIs may contact their providers to check limits."
+    static let providerDetailsTitle = "Show plans and credits"
+    static let providerDetailsFootnote = "Codex reports plan and credits during idle checks. Antigravity reports its plan from the status line. Details stay in memory on this Mac."
+    static let providerDetailsSaveError = "Couldn’t turn on plans and credits. Check Bellhop’s usage folder permissions."
+    static let providerDetailsRevokeError = "Details are paused. To turn off plans and credits, check Bellhop’s usage folder permissions and try again."
 
     /// The provider rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
     /// carry their own switch (Antigravity's only once there is something to switch); an agent without
@@ -572,7 +578,8 @@ enum SystemRows {
                 return UsageRow(agent: agent, title: title, on: state.agyUsageOn, enabled: !state.agyUsageBusy,
                                 action: .toggleAgyUsage, unavailable: nil,
                                 status: usageStatus(state.agyUsage, busy: state.agyUsageBusy, provider: "Antigravity CLI",
-                                                    timing: " Readings start with a new session."),
+                                                    timing: state.agyUsageOn && state.refreshUsageWhileIdle
+                                                        ? " Idle checks can also update quota." : ""),
                                 error: state.shownAgyUsageError)
             case nil:
                 return UsageRow(agent: agent, title: title, on: false, enabled: false, action: nil,
@@ -585,7 +592,7 @@ enum SystemRows {
         let rows = usageRows(state)
         let count = rows.count(where: \.on)
         let usage = count == 0 ? "Off" : count == 1 ? "1 agent" : "\(count) agents"
-        let needsAttention = rows.contains { $0.error != nil }
+        let needsAttention = state.providerDetailsError != nil || rows.contains { $0.error != nil }
             || (claudeCostAvailable(state) && state.claudeCostError != nil)
         return (needsAttention ? usage + " · Needs attention" : usage, needsAttention)
     }

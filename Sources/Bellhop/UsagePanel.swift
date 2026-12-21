@@ -15,7 +15,7 @@ enum UsageStripReading: Equatable {
     var status: String {
         switch self {
         case let .quota(window): usageWindowName(window)
-        case .waiting: "Start a new session"
+        case .waiting: "Waiting for usage"
         case .reset: "Window reset"
         case let .stale(status): status
         case .limit: "Rate limit reported"
@@ -200,14 +200,15 @@ struct UsagePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(UsageSource.allCases, id: \.self) { source in
-                UsageProviderRow(detail: usage.providerDetail(for: source, now: now), now: now)
+                UsageProviderRow(detail: usage.providerDetail(for: source, now: now), now: now,
+                                 account: usage.accountDetails(for: source, now: now))
                 Hairline(leading: 0, trailing: 0)
             }
             if let costs = usage.sessionCostSummary(for: sessions) {
                 SessionCostsSection(costs: costs, now: now, expanded: costDetailsExpanded, highlighted: costDetailsHighlighted)
                 Hairline(leading: 0, trailing: 0)
             }
-            Text("Manage usage in Settings → General")
+            Text("Manage under Usage & Costs in Settings")
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
                 .padding(.vertical, 10)
@@ -312,16 +313,31 @@ private struct SessionCostsSection: View {
 private struct UsageProviderRow: View {
     let detail: UsageProviderDetail
     let now: Date
+    let account: UsageAccountDetails?
+    private let iconSize: CGFloat = 26
+    private let iconSpacing: CGFloat = 8
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 16) {
-                provider.frame(width: 148, alignment: .leading)
-                allowances
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 16) {
+                    provider.frame(width: 148, alignment: .leading)
+                    allowances
+                }
+                VStack(alignment: .leading, spacing: 9) {
+                    provider
+                    allowances
+                }
             }
-            VStack(alignment: .leading, spacing: 9) {
-                provider
-                allowances
+            if let account {
+                let label = UsagePanelLabel.account(account, quotaSeenAt: detail.reading?.seenAt, now: now)
+                Text(label.display)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(label.accessibility)
+                    .padding(.leading, iconSize + iconSpacing)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -329,8 +345,8 @@ private struct UsageProviderRow: View {
     }
 
     private var provider: some View {
-        HStack(alignment: .top, spacing: 8) {
-            HarnessIcon(agent: detail.source.rawValue, size: 26)
+        HStack(alignment: .top, spacing: iconSpacing) {
+            HarnessIcon(agent: detail.source.rawValue, size: iconSize)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(detail.source.name)
@@ -454,6 +470,21 @@ private struct UsageWindowCell: View {
 }
 
 enum UsagePanelLabel {
+    struct Account {
+        let display: String
+        let accessibility: String
+    }
+
+    static func account(_ details: UsageAccountDetails, quotaSeenAt: Date?, now: Date) -> Account {
+        let credits = details.creditBalance.map { $0 == "1" ? "1 credit" : "\($0) credits" }
+        let sharesQuotaAge = quotaSeenAt.map { abs(details.seenAt.timeIntervalSince($0)) < 5 * 60 } ?? false
+        let age = sharesQuotaAge ? nil : UsageLabel.readAge(details.seenAt, now: now)
+        let display = [details.plan, credits, age].compactMap { $0 }.joined(separator: " · ")
+        let accessibility = [details.plan.map { "Plan, \($0)." }, credits.map { "Credit balance, \($0)." },
+                             age.map { "Details \($0.lowercased())." }].compactMap { $0 }.joined(separator: " ")
+        return Account(display: display, accessibility: accessibility)
+    }
+
     static func resetHelp(_ detail: UsageProviderDetail, now: Date, locale: Locale, timeZone: TimeZone) -> String? {
         guard let windows = detail.reading?.windows, !windows.isEmpty else { return nil }
         return windows.map { window in

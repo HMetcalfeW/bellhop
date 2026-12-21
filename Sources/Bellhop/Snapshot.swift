@@ -448,6 +448,28 @@ enum Snapshot {
 
         let support = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: support) }
+        let detailSupport = support.appendingPathComponent("provider-details", isDirectory: true)
+        let demoReadings = demoUsage(.threeLines, now: now).readings
+        let detailUsage = TaskUsage(codexRoot: detailSupport, support: detailSupport, claudeStatus: .installed,
+                                    agyStatus: .installed, clock: { now }, idleIO: IdleUsageIO(
+            query: { source, _, includingDetails, completion in
+                guard source == .codex, includingDetails, let demo = demoReadings[source] else { return nil }
+                let quota = UsageReading(windows: demo.windows, seenAt: now)
+                let details = CodexAccountDetails(snapshot: ["planType": "plus", "credits": [
+                    "hasCredits": true, "unlimited": false, "balance": "42.5",
+                ]])
+                completion(IdleUsageReply(quota: quota, codexDetails: details))
+                return nil
+            },
+            local: { _, completion in completion(nil) },
+            status: { _, completion in completion(.installed) }))
+        if detailUsage.setShowProviderDetails(true) {
+            for source in [UsageSource.claude, .agy] { detailUsage.record(demoReadings[source], for: source) }
+            detailUsage.refreshUsageWhileIdle = true
+            detailUsage.receive(["kind": AgyPlanReading.kind, "agent": "agy", "plan": "Google AI Ultra",
+                                 "ts": now.timeIntervalSince1970])
+            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now), palettes: [.classic])
+        }
         var clock = now.addingTimeInterval(-300)
         let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
                               claudeStatus: .installed, agyStatus: .installed, clock: { clock })
