@@ -1503,7 +1503,20 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
                     try await Task.sleep(for: .milliseconds(5))
                 }
             }
-            try #require(ready(), """
+            let settled = ready()
+            if !settled && ui.destination == .settings {
+                // CI identifies failed assertions by source line.
+                let viewport = ui.scrollRegions[.subMode]
+                let row = frame(of: appearance)
+                #expect(frame(of: deepResult) == nil)
+                #expect(viewport != nil)
+                #expect(row?.isEmpty == false)
+                #expect(frame(of: back)?.isEmpty == false)
+                if let viewport, let row, !row.isEmpty {
+                    #expect(viewport.contains(row))
+                }
+            }
+            try #require(settled, """
                          Waiting for \(step)
                          Finder \(String(describing: frame(of: deepResult))), Appearance \(String(describing: frame(of: appearance)))
                          Back \(String(describing: frame(of: back))), viewport \(String(describing: ui.scrollRegions[.subMode]))
