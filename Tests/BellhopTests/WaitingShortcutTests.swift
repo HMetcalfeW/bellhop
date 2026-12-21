@@ -368,7 +368,7 @@ import Testing
         #expect(Metrics.bodySize(.expanded, controller.ui, rig.store.ordered, []) == before)
     }
 
-    @Test func newTaskArrowsReachTheNoticeWithoutChangingThePrompt() async throws {
+    @Test func newTaskTabReachesRetryAndDismissWithoutChangingThePrompt() async throws {
         let rig = Rig()
         rig.holdJump = true
         rig.add("waiting", ts: 1)
@@ -377,21 +377,37 @@ import Testing
         controller.ui.taskUsage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support)
         controller.ui.newTaskModel = controller.newTaskModel
         controller.perform(.newTask(.open))
-        controller.newTaskModel.prompt = "Draft task"
-        controller.newTaskModel.focus(true)
+        let model = controller.newTaskModel
+        let draft = "Draft task\nKeep this line"
+        model.prompt = draft
+        model.focus(true, in: .prompt)
         #expect(controller.keyGoesToField(keyCode: KeyPolicy.down, action: .move(1)))
         rig.press()
         await rig.turn()
         try #require(rig.completions.count == 1)
         rig.completions[0](.tabUnavailable)
-        #expect(controller.keyGoesToField(keyCode: KeyPolicy.down, action: .move(1), composing: true))
-        #expect(!controller.keyGoesToField(keyCode: KeyPolicy.down, action: .move(1)))
-        controller.handle(.move(1))
+
+        for (code, delta) in [(KeyPolicy.up, -1), (KeyPolicy.down, 1)] {
+            #expect(controller.keyGoesToField(keyCode: code, action: .move(delta), composing: true))
+            #expect(controller.keyGoesToField(keyCode: code, action: .move(delta)))
+            controller.key(keyCode: code, characters: nil)
+            #expect(model.focusedField == .prompt && !controller.ui.keyHighlighted)
+        }
+        #expect(controller.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(-1), composing: true))
+        #expect(!controller.keyGoesToField(keyCode: KeyPolicy.tab, action: .tab(-1)))
+
+        func shiftTab() { controller.key(keyCode: KeyPolicy.tab, characters: nil, modifiers: .shift) }
+        shiftTab()
+        #expect(!model.textFocused && controller.ui.hovered == .newTask(.folderList))
+        shiftTab()
+        shiftTab()
         #expect(controller.ui.hovered == .retryJump)
-        controller.handle(.move(1))
-        controller.handle(.activate)
+        controller.key(keyCode: KeyPolicy.tab, characters: nil)
+        #expect(controller.ui.hovered == .dismissJumpRecovery)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: nil)
         #expect(controller.ui.jumpRecovery == nil)
-        #expect(controller.ui.newTaskOpen && controller.newTaskModel.prompt == "Draft task")
+        #expect(controller.ui.newTaskOpen && model.prompt == draft)
+        #expect(rig.requests == ["waiting"])
     }
 
     @Test func settingsKeyboardCanResumeTheClosedSessionAndKeepsThePickerAndFilter() async throws {
