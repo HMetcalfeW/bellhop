@@ -95,7 +95,7 @@ import Testing
         let command = TaskLauncher.command(hook: URL(fileURLWithPath: "/a 'quoted'/hook"), id: UUID())
         var calls = 0
         let driver = TerminalDriver(isInstalled: { $0 == .appleTerminal }, terminalRunning: { running },
-                                    profileWindowsVerified: false) { executable, args, reply in
+                                    profileWindowsVerified: true) { executable, args, reply in
             calls += 1
             #expect(executable == Jumper.osascript)
             #expect(args == ["-e", Jumper.resumeScript(Jumper.resumePlan(terminalRunning: running), command: command)])
