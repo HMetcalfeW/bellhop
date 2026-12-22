@@ -304,6 +304,7 @@ struct FrozenOrder: Equatable {
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
     var sessionHeights: [String: CGFloat] = [:]
+    var sessionProjectFits: [String: SessionRowLayout.ProjectFit] = [:]
     let leadingQuestionID: QuestionIndex.Entry.ID?
     var leadingQuestionSessionID: String? { leadingQuestionID?.sessionID }
     let detail: AppearancePreferences.Detail
@@ -312,11 +313,14 @@ struct FrozenOrder: Equatable {
     var treeRows: [String: Set<String>] = [:]
 
     init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init(),
-         detail: AppearancePreferences.Detail = .standard) {
+         detail: AppearancePreferences.Detail = .standard, now: Date = .now) {
         self.detail = detail
         let sessions = groups.flatMap(\.sessions)
         leadingQuestionID = Metrics.leadingQuestion(sessions)?.id
         let labels = RowLabels(sessions)
+        let readouts = detail == .brief ? [] : SessionReadout.make(sessions, now: now, home: NSHomeDirectory())
+        let readoutsByID = Dictionary(uniqueKeysWithValues: readouts.map { ($0.id, $0) })
+        let projectTags = RowMeasure.glanceTags(sessions, readouts: readouts, labels: labels, detail: detail)
         var slot = 0
         for g in groups {
             for s in g.sessions {
@@ -324,6 +328,13 @@ struct FrozenOrder: Equatable {
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
                 sessionHeights[s.id] = SessionRowLayout(s, detail: detail,
                     promotesQuestion: s.id == leadingQuestionSessionID).height
+                if s.id != leadingQuestionSessionID, !s.possiblyStaleApproval,
+                   let readout = readoutsByID[s.id], readout.state == .working,
+                   let project = RowText.sessionProject(readout, tag: projectTags[s.id]) ?? readout.agent,
+                   let activity = RowText.sessionActivity(s, readout: readout, detail: detail) {
+                    sessionProjectFits[s.id] = .init(phaseSince: s.phaseSince, title: readout.task,
+                                                     project: project, activity: activity)
+                }
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 let tree = AgentTreeLayout(session: s, disclosure: agentTree)
                 treeHeights[s.id] = tree.height
