@@ -587,11 +587,12 @@ The **New Task** tiles for Claude and Codex can show up to two allowance windows
 reported reset times, and the age of the reading. A stale or missing reading leaves either
 harness available to launch.
 
-The island's **Remaining** footer shows the percentage left and the window length for the
+The island's usage footer shows the percentage left and the window length for the
 tightest current allowance reported by each enabled provider. Select the footer to open Usage
 and see the reported windows for each provider. Hover over a provider's reading
-to see reset times for its reported windows. Stale readings display their age. When Antigravity
-usage is enabled and has no reading, its line shows **Waiting for usage**.
+to see reset times for its reported windows. Stale readings display their age. Each enabled
+provider starts at **Waiting for usage**. Turn off its usage switch in **Usage & Costs** to hide
+its line.
 
 Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Usage & Costs → Show Claude usage** and start a new interactive Claude session. Bellhop
