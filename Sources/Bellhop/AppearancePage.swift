@@ -287,18 +287,19 @@ struct AppearancePreview: View {
             switch mode {
             case .expanded:
                 expandedSample(layouts: layouts)
+                    .environment(\.bellhopAnimate, false)
                     .modifier(IslandSurface(size: expandedSize, mode: .expanded, housing: housing,
                                             preferences: preferences))
             case .peek:
                 PeekView(session: Self.question, sessions: [Self.question], ui: peekUI,
                          referenceDate: Self.sampleDate.addingTimeInterval(12))
-                    // Use the static fuse so the sample holds still while the user edits.
+                    // Freeze the sample fuse while the user edits. The surface still inherits motion.
                     .environment(\.bellhopSnapshot, true)
+                    .environment(\.bellhopAnimate, false)
                     .modifier(IslandSurface(size: peekSize, mode: .peek, housing: housing, preferences: preferences))
             }
         }
         .environment(\.islandPerform, nil)
-        .environment(\.bellhopAnimate, false)
         .transformPreference(TargetFramesKey.self) { $0 = [] }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
