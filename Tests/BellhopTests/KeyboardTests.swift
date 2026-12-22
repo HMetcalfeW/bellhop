@@ -1462,7 +1462,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
         defer { window.orderOut(nil) }
 
-        func mount() -> NSView {
+        func mount() -> NSHostingView<some View> {
             let root = IslandView(store: rig.store, history: controller.history, ui: ui, referenceDate: t0)
                 .frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: root)
@@ -1493,16 +1493,16 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
                     until ready: () -> Bool) async throws {
             for _ in 0..<60 {
                 try Task.checkCancellation()
+                if destinationChange {
+                    // The hidden window has no display frames to advance the destination transition.
+                    host._renderForTest(interval: 1.0 / 60.0)
+                }
                 host.needsLayout = true
                 host.layoutSubtreeIfNeeded()
                 // Request a SwiftUI layout pass even though AppKit never displays this window.
                 _ = host.fittingSize
                 if ready() { return }
                 await rig.turn()
-                if destinationChange {
-                    // A destination transition needs time to advance between offscreen layout passes.
-                    try await Task.sleep(for: .milliseconds(5))
-                }
             }
             let settled = ready()
             if !settled && ui.destination == .settings {
