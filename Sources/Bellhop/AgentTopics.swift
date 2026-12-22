@@ -110,7 +110,7 @@ struct AgentDetailPage: Equatable {
     /// Nil where the choice page's footer says it.
     let timing: String?
     let sources: [AgentSource]
-    let projectOverride: AgentChoiceOverride?
+    let overrideNote: String?
     let body: Body
 }
 
@@ -118,6 +118,7 @@ enum AgentTopics {
     static let projectOverrideTag = "Project override"
     static let ownSettingsNote = "Changes go to your own settings."
     static let noEntriesText = "No entries in your own settings. Bellhop can only change existing entries."
+    static let noEntryText = "Your own settings have no entry for this one."
     static let unknownAsk = "Bellhop can’t tell when this agent will ask."
     static let neverWithoutSandbox = "Codex won’t ask for approval. Its commands run without a sandbox."
     static let rulesExplanation = "Open sessions pick up rule changes at once."
@@ -204,7 +205,8 @@ enum AgentTopics {
     private static func permissionsFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
         let id = harness == .claude ? "claude.mode" : "codex.approval"
         let value = effective(id, snapshot)
-        let found = snapshot.readings.filter { $0.instance == nil }.compactMap { AgentRows.warning($0.id, $0.value) }
+        let found = snapshot.readings.filter { $0.instance == nil }
+            .compactMap { AgentRows.warning($0, in: snapshot) }
         let warnings = [AgentWarning.promptsOff, .fullAccess].filter(found.contains)
         var sentence = valueSentence(id, value) ?? unknownAsk
         if warnings.contains(.fullAccess) {
@@ -226,36 +228,58 @@ enum AgentTopics {
         guard let setting = HarnessCatalog.setting("\(harness.rawValue).model"),
               let row = AgentRows.settingRows(setting, in: snapshot).first else { return Fact() }
         let sentence = overriddenDefault(setting, snapshot)
-            ?? (harness == .claude ? perModelEffort(snapshot) : nil)
-            ?? sharedEffort(harness, snapshot)
+            ?? effortSentence(harness, snapshot)
             ?? setting.explanation
         return Fact(value: row.value, fallback: row.valueIsUnset, sentence: sentence)
     }
 
     private static func overriddenDefault(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot) -> String? {
         let reading = AgentRows.lookup(setting.id, in: snapshot)
-        guard let user = userValue(reading),
+        guard let user = AgentRows.userValue(reading),
               let override = AgentRows.projectOverride(setting, reading: reading, user: user, in: snapshot)
         else { return nil }
         let saved = AgentRows.cut(override.savedValue, limit: 40)
         return "Your default is \(saved). Changing it won’t affect this project."
     }
 
-    private static func perModelEffort(_ snapshot: HarnessSnapshot) -> String? {
-        let found = snapshot.readings.filter { $0.id == "claude.effort" }.compactMap { reading -> String? in
-            guard let instance = reading.instance, case .string(let word)? = reading.value else { return nil }
-            let model = AgentRows.clean(instance)
-            return "\(AgentRows.cut(ModelNames.display(model) ?? model)) uses \(effort(word)) effort."
+    /// A sentence about effort and the raw words it names.
+    private typealias EffortClaim = (sentence: String, words: [String])
+
+    private static func effortSentence(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> String? {
+        let perModel = harness == .claude ? perModelEffort(snapshot) : nil
+        guard let claim = perModel ?? sharedEffort(harness, snapshot) else { return nil }
+        if harness == .claude, case .string(let cap)? = effective("claude.effortCap", snapshot),
+           claim.words.contains(where: { exceeds($0, cap) }) {
+            return "An effort cap limits every model to \(effort(cap))."
         }
-        return found.isEmpty ? nil : found.prefix(2).joined(separator: " ")
+        return claim.sentence
     }
 
-    private static func sharedEffort(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> String? {
+    /// An unfamiliar word on either side cannot be ranked, so it counts as above.
+    private static func exceeds(_ word: String, _ cap: String) -> Bool {
+        let order = ["low", "medium", "high", "xhigh", "max"]
+        guard let rank = order.firstIndex(of: word), let limit = order.firstIndex(of: cap) else { return true }
+        return rank > limit
+    }
+
+    private static func perModelEffort(_ snapshot: HarnessSnapshot) -> EffortClaim? {
+        let found = snapshot.readings.filter { $0.id == "claude.effort" }
+            .compactMap { reading -> (sentence: String, word: String)? in
+                guard let instance = reading.instance, case .string(let word)? = reading.value else { return nil }
+                let model = AgentRows.clean(instance)
+                let name = AgentRows.cut(ModelNames.display(model) ?? model)
+                return ("\(name) uses \(effort(word)) effort.", word)
+            }.prefix(2)
+        guard !found.isEmpty else { return nil }
+        return (found.map(\.sentence).joined(separator: " "), found.map(\.word))
+    }
+
+    private static func sharedEffort(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> EffortClaim? {
         let reading = AgentRows.lookup(harness == .claude ? "claude.effortAll" : "codex.effort", in: snapshot)
         // Claude Code ignores this key in the user's own file for current models, and follows a project's.
         if harness == .claude, reading?.origin != .project, reading?.origin != .local { return nil }
         guard case .string(let word)? = reading?.value else { return nil }
-        return "New sessions use \(effort(word)) effort."
+        return ("New sessions use \(effort(word)) effort.", [word])
     }
 
     private static func effort(_ word: String) -> String {
@@ -385,6 +409,9 @@ enum AgentTopics {
     }
 
     private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot) -> AgentTopicRow {
+        var row = row
+        // A switch flips the user's own value, so a topic draws one only while that is also the value in effect.
+        if case .toggle(let on)? = row.control, ownState(row.id, snapshot) != on { row.control = .choice }
         let detail = row.id == rulesRow || row.id == providerRow ? nil : row.id
         var keyAction = detail.map(AgentsAction.open)
         if case .toggle? = row.action { keyAction = row.action }
@@ -427,16 +454,24 @@ enum AgentTopics {
         if case .fixed(let text) = setting.read { fixed = text }
         let header = headerTitle(AgentRows.clean(setting.label))
         let label = AgentRows.rowLabel(setting, id.instance)
-        // A list merges its layers, so no one saved value stands against the one in effect.
-        let projectOverride = setting.kind == .list ? nil : AgentRows.projectOverride(
-            setting, reading: reading, user: userValue(reading), in: snapshot)
         return AgentDetailPage(
             headerTitle: header, heading: label == header ? nil : label,
-            meta: meta(harness, folder), metaNote: note, explanation: setting.explanation,
+            meta: meta(harness, folder), metaNote: note,
+            explanation: setting.id == "codex.profile" && AgentRows.ignoresProfile(snapshot)
+                ? profileIgnored : setting.explanation,
             valueSentence: fixed ?? valueSentence(setting.id, reading?.value),
             timing: timing(setting, body),
             sources: fixed == nil ? AgentRows.sources(setting, reading, in: snapshot) : [],
-            projectOverride: projectOverride, body: body)
+            overrideNote: overrideNote(setting, reading, snapshot), body: body)
+    }
+
+    private static func overrideNote(_ setting: HarnessSetting, _ reading: HarnessReading?,
+                                     _ snapshot: HarnessSnapshot) -> String? {
+        // A list merges its layers, so no one saved value stands against the one in effect.
+        guard setting.kind != .list, let override = AgentRows.projectOverride(
+            setting, reading: reading, user: AgentRows.userValue(reading), in: snapshot) else { return nil }
+        let value = AgentRows.cut(override.effectiveValue, limit: 40)
+        return "This project sets it to \(value). Changing your default won’t change it here."
     }
 
     private static func body(_ setting: HarnessSetting, _ id: HarnessRowID, _ snapshot: HarnessSnapshot,
@@ -450,9 +485,8 @@ enum AgentTopics {
         if let page = AgentRows.choicePage(id, setting.harness, in: snapshot, catalog: catalog) {
             return .choices(page)
         }
-        let row = AgentRows.settingRows(setting, in: snapshot, writable: writable, saving: saving)
-            .first { $0.id == id }
-        if let row, case .toggle? = row.control { return .toggle(row) }
+        let own = AgentRows.ownRow(setting, id, in: snapshot, writable: writable, saving: saving)
+        if case .toggle? = own.control { return .toggle(own) }
         return .none
     }
 
@@ -469,6 +503,10 @@ enum AgentTopics {
         let standIns = [rulesRow.setting: "claude.allow", providerRow.setting: "claude.bedrock"]
         guard let group = HarnessCatalog.setting(standIns[id.setting] ?? id.setting)?.group else { return nil }
         return AgentsTopic.allCases.first { $0.group == group }
+    }
+
+    static func noEntries(for id: HarnessRowID) -> String {
+        id.instance == nil ? noEntriesText : noEntryText
     }
 
     static func headerTitle(_ label: String) -> String {
@@ -504,8 +542,9 @@ enum AgentTopics {
         AgentRows.lookup(id, in: snapshot)?.value
     }
 
-    private static func userValue(_ reading: HarnessReading?) -> HarnessValue? {
-        reading?.layers.first { $0.layer == .user }?.value
+    private static func ownState(_ id: HarnessRowID, _ snapshot: HarnessSnapshot) -> Bool? {
+        let own = AgentRows.userValue(AgentRows.lookup(id.setting, id.instance, in: snapshot))
+        return HarnessCatalog.setting(id.setting).flatMap { AgentRows.switchState($0, own) }
     }
 
     private static func switchState(_ id: String, _ snapshot: HarnessSnapshot) -> Bool? {

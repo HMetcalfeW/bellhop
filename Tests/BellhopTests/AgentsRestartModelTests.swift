@@ -1,5 +1,6 @@
 import BellhopSupport
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -475,6 +476,24 @@ private let everyRestartAction: [AgentsAction] = [
         #expect(page.restartLines.map(\.id).sorted() == ["a", "b"])
         #expect(page.restart.tracker.changes.map(\.label) == ["Model"], "one change per result")
         #expect(page.restartFooter(for: page.restartLines).hasPrefix("These sessions started before Model changed"))
+    }
+
+    @MainActor @Test("the restart notice is drawn under a result on topic and setting pages only")
+    func restartNoticeRoutes() throws {
+        let fakes = twoClaude()
+        let runner = FakeHarnessRunner()
+        let page = livePage(fakes, runner)
+        try write(page, runner, status: "ok")
+        #expect(page.restartNotice != nil)
+        func height(_ route: AgentsRoute) throws -> CGFloat {
+            let view = AgentsWriteResult(model: page, route: route).frame(width: 560)
+                .fixedSize(horizontal: false, vertical: true)
+            return try #require(ImageRenderer(content: view).nsImage).size.height
+        }
+        let (setting, topic) = (try height(.list(HarnessRowID("claude.model"))), try height(.topic(.model)))
+        let (home, folder) = (try height(.home), try height(.folder))
+        #expect(home == folder)
+        #expect(topic >= home + SettingsMetrics.sectionGap && setting >= home + SettingsMetrics.sectionGap)
     }
 
     @Test("a write that fails records nothing: conflict, refused, readonly, invalid", arguments: [

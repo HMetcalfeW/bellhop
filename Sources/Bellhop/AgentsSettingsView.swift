@@ -100,14 +100,27 @@ struct AgentsListFrame<Content: View>: View {
 /// the end for the last.
 struct AgentsList<Content: View>: View {
     let keyRows: () -> [AgentsAction]
-    var reveal: AgentsAction?
-    var scrollsToEnd = false
-    var snapshotOffset: CGFloat = 0
-    @ViewBuilder let content: Content
+    let reveal: AgentsAction?
+    let scrollsToEnd: Bool
+    let snapshotOffset: CGFloat
+    let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Set for a list that appears with a row to show: a scroll cannot reach a row that a lazy stack has
+    /// not built. It is fixed for the list's life, since swapping stacks would lose the scroll position.
+    @State private var buildsEveryRow: Bool
 
     private enum Anchor: Hashable { case top, end }
+
+    init(keyRows: @escaping () -> [AgentsAction], reveal: AgentsAction?, scrollsToEnd: Bool, snapshotOffset: CGFloat,
+         @ViewBuilder content: () -> Content) {
+        self.keyRows = keyRows
+        self.reveal = reveal
+        self.scrollsToEnd = scrollsToEnd
+        self.snapshotOffset = snapshotOffset
+        self.content = content()
+        _buildsEveryRow = State(initialValue: reveal != nil)
+    }
 
     var body: some View {
         if snapshot {
@@ -122,9 +135,10 @@ struct AgentsList<Content: View>: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 0) {
-                        LazyVStack(spacing: 0) {
-                            Color.clear.frame(height: 0).id(Anchor.top)
-                            content
+                        if buildsEveryRow {
+                            VStack(spacing: 0) { stacked }.frame(maxWidth: .infinity)
+                        } else {
+                            LazyVStack(spacing: 0) { stacked }
                         }
                         Color.clear.frame(height: 0).id(Anchor.end)
                     }
@@ -132,13 +146,25 @@ struct AgentsList<Content: View>: View {
                 }
                 .onChange(of: reveal) { _, row in
                     guard let row else { return }
-                    scroll(to: row, with: proxy)
+                    scroll(to: row, with: proxy, animated: !reduceMotion)
+                }
+                // Back builds the list with its row already set, so there is no change to see. The
+                // scroll waits a turn for the mounting list to lay out.
+                .onAppear {
+                    guard let reveal else { return }
+                    DispatchQueue.main.async { scroll(to: reveal, with: proxy, animated: false) }
                 }
             }
         }
     }
 
-    private func scroll(to row: AgentsAction, with proxy: ScrollViewProxy) {
+    @ViewBuilder
+    private var stacked: some View {
+        Color.clear.frame(height: 0).id(Anchor.top)
+        content
+    }
+
+    private func scroll(to row: AgentsAction, with proxy: ScrollViewProxy, animated: Bool) {
         let rows = keyRows()
         let move = {
             if row == rows.first {
@@ -149,7 +175,7 @@ struct AgentsList<Content: View>: View {
                 proxy.scrollTo(row)
             }
         }
-        if reduceMotion { move() } else { withAnimation(Motion.rowHover, move) }
+        if animated { withAnimation(Motion.rowHover, move) } else { move() }
     }
 }
 
@@ -183,6 +209,7 @@ struct AgentsHomePage: View {
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
                        action: .openFolder, symbol: "folder", ui: ui, targets: targets)
         AgentsPageStatus(model: model, ui: ui, targets: targets)
+        AgentsWriteResult(model: model, route: .home)
         if let home = model.home {
             group(home.rows.filter { $0.sentence != nil })
             group(home.rows.filter { $0.sentence == nil })
@@ -645,6 +672,7 @@ struct AgentsFolderPage: View {
 
     var body: some View {
         AgentsListFrame(keyRows: { model.keyRows(for: .folder) }, reveal: reveal) {
+            AgentsWriteResult(model: model, route: .folder)
             let rows = model.folderRows
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 AgentsFolderRowView(row: row, place: RowPlace(index, of: rows.count), ui: ui, targets: targets,

@@ -23,8 +23,9 @@ private func overridden(_ id: String, _ value: String, saved: String,
     ])
 }
 
-private func snap(_ harness: AgentHarness, _ readings: [HarnessReading] = [], blind: [String] = []) -> HarnessSnapshot {
-    HarnessSnapshot(harness: harness, version: "sha256:t", readings: readings, blind: blind)
+private func snap(_ harness: AgentHarness, _ readings: [HarnessReading] = [], blind: [String] = [],
+                  requirements: HarnessRequirements? = nil) -> HarnessSnapshot {
+    HarnessSnapshot(harness: harness, version: "sha256:t", readings: readings, requirements: requirements, blind: blind)
 }
 
 private func explanation(_ id: String) -> String? { HarnessCatalog.setting(id)?.explanation }
@@ -719,19 +720,49 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(built?.sources == [])
     }
 
-    @Test func aProjectValueOverTheUsersIsNoted() {
-        let readings = [reading("claude.fast", .bool(true), origin: .project, layers: [
-            HarnessLayerValue(layer: .project, value: .bool(true)),
-            HarnessLayerValue(layer: .user, value: .bool(false)),
-        ])]
-        #expect(detail("claude.fast", nil, readings)?.projectOverride
-            == AgentChoiceOverride(effectiveValue: "On", savedValue: "Off", savedFile: "settings.json"))
-        #expect(detail("claude.fast", nil, [reading("claude.fast", .bool(true))])?.projectOverride == nil)
+    private func note(_ value: String) -> String {
+        "This project sets it to \(value). Changing your default won’t change it here."
+    }
+
+    @Test(arguments: [HarnessLayer.project, .local])
+    func aChoiceTheProjectSetsIsNotedInOneSentence(layer: HarnessLayer) {
+        let readings = [overridden("claude.model", "sonnet", saved: "opus", by: layer)]
+        #expect(detail("claude.model", nil, readings)?.overrideNote == note("Sonnet"))
+    }
+
+    @Test func aSwitchTheProjectSetsIsNotedAsOnOrOff() {
+        for (effective, word) in [(true, "On"), (false, "Off")] {
+            let readings = [reading("claude.fast", .bool(effective), origin: .project, layers: [
+                HarnessLayerValue(layer: .project, value: .bool(effective)),
+                HarnessLayerValue(layer: .user, value: .bool(!effective)),
+            ])]
+            #expect(detail("claude.fast", nil, readings)?.overrideNote == note(word))
+        }
+    }
+
+    @Test func anUnsetDefaultOfOnesOwnIsStillNoted() {
+        let readings = [reading("claude.model", .string("sonnet"), origin: .project)]
+        #expect(detail("claude.model", nil, readings)?.overrideNote == note("Sonnet"))
+    }
+
+    @Test func aLongValueIsCutInTheNote() {
+        let long = "custom-" + String(repeating: "a", count: 60) + "-tail"
+        let readings = [overridden("claude.model", long, saved: "opus")]
+        #expect(detail("claude.model", nil, readings)?.overrideNote == note(AgentRows.cut(long, limit: 40)))
+        #expect(detail("claude.model", nil, readings)?.overrideNote?.contains(long) == false)
+    }
+
+    @Test func thereIsNoNoteWithoutAProjectOverride() {
+        #expect(detail("claude.model")?.overrideNote == nil)
+        #expect(detail("claude.model", nil, [text("claude.model", "opus")])?.overrideNote == nil)
+        let same = [overridden("claude.model", "opus", saved: "opus")]
+        #expect(detail("claude.model", nil, same)?.overrideNote == nil)
+        #expect(detail("claude.fast", nil, [reading("claude.fast", .bool(true))])?.overrideNote == nil)
     }
 
     @Test func aMergedListHasNoOverrideNote() {
         let readings = [reading("claude.plugins", .list(["on:a", "on:b"]), origin: .project)]
-        #expect(detail("claude.plugins", nil, readings)?.projectOverride == nil)
+        #expect(detail("claude.plugins", nil, readings)?.overrideNote == nil)
     }
 
     @Test func theMetaLineNamesTheAgentAndTheFolder() {
@@ -757,5 +788,183 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     func twoWarningsAndNoneKeepTheLastViewed(last: AgentHarness) {
         #expect(AgentTopics.entryTab(named: nil, claude: .promptsOff, codex: .fullAccess, last: last) == last)
         #expect(AgentTopics.entryTab(named: nil, claude: nil, codex: nil, last: last) == last)
+    }
+}
+
+// MARK: - What is in effect
+
+private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> HarnessReading {
+    reading(id, layers.first?.1, origin: layers.first?.0 ?? .user,
+            layers: layers.map { HarnessLayerValue(layer: $0.0, value: $0.1) })
+}
+
+@Suite struct AgentTopicsSwitchLayerTests {
+    private let fast = HarnessRowID("claude.fast")
+
+    private func topicRow(_ readings: [HarnessReading]) -> AgentTopicRow? {
+        let model = page(.model, .claude, readings)
+        return (model.rows + model.folded).first { $0.row.id == fast }
+    }
+
+    @Test func aStateOnlyAProjectSetsIsAValueWithItsOriginAndNoSwitch() throws {
+        let row = try #require(topicRow([layered("claude.fast", [(.project, .bool(true))])]))
+        #expect(row.row.control == .choice)
+        #expect(row.row.value == "On")
+        #expect(row.row.origin == "Project")
+        #expect(row.row.action == .open(fast))
+        #expect(row.keyAction == .open(fast))
+        #expect(row.detail == fast)
+    }
+
+    @Test func aStateTheUsersFileAgreesWithKeepsItsSwitch() throws {
+        let row = try #require(topicRow([layered("claude.fast", [(.project, .bool(true)), (.user, .bool(true))])]))
+        #expect(row.row.control == .toggle(on: true))
+        #expect(row.keyAction == .toggle(fast))
+    }
+
+    @Test(arguments: [(true, Bool?.none, false, "Off"), (false, true, true, "On")])
+    func theSettingsPageSwitchShowsTheUsersOwnValue(project: Bool, user: Bool?, on: Bool, value: String) throws {
+        let layers: [(HarnessLayer, HarnessValue)] = [(.project, .bool(project))]
+            + (user.map { [(.user, .bool($0))] } ?? [])
+        let shown = try #require(detail("claude.fast", nil, [layered("claude.fast", layers)]))
+        guard case .toggle(let row) = shown.body else { Issue.record("no switch: \(shown.body)"); return }
+        #expect(row.control == .toggle(on: on))
+        #expect(row.value == value)
+        #expect(row.valueIsUnset == (user == nil))
+        #expect(row.action == .toggle(fast))
+    }
+}
+
+@Suite struct AgentTopicsIgnoredProfileTests {
+    private let full = text("codex.profile", ":danger-full-access")
+    private let readOnly = text("codex.sandbox", "read-only")
+
+    private func shows(_ snapshot: HarnessSnapshot) -> (home: [AgentWarning], sentence: String?, row: AgentWarning?,
+                                                        root: AgentWarning?, note: String?, explanation: String?) {
+        let home = AgentTopics.home(.codex, snapshot, folder: nil).rows.first { $0.topic == .permissions }
+        let topic = AgentTopics.page(.permissions, harness: .codex, snapshot: snapshot, folder: nil,
+                                     writable: true, saving: nil)
+        let row = (topic.rows + topic.folded).first { $0.row.id.setting == "codex.profile" }
+        let own = AgentTopics.detail(HarnessRowID("codex.profile"), harness: .codex, snapshot: snapshot,
+                                     folder: nil, writable: true, saving: nil)
+        return (home?.warnings ?? [], home?.sentence, row?.row.warning, AgentRows.rootWarning(snapshot),
+                own?.sources.first?.note, own?.explanation)
+    }
+
+    @Test func aProfileTheSandboxSettingOverridesWarnsNowhereAndSaysWhy() {
+        let ignored = shows(snap(.codex, [text("codex.approval", "on-request"), full, readOnly]))
+        #expect(ignored.home == [])
+        #expect(ignored.sentence == "Codex can request approval when it needs more access.")
+        #expect(ignored.row == nil)
+        #expect(ignored.root == nil)
+        #expect(ignored.note == "Ignored")
+        #expect(ignored.explanation == AgentTopics.profileIgnored)
+    }
+
+    @Test(arguments: [
+        snap(.codex, [text("codex.profile", ":danger-full-access")]),
+        snap(.codex, [text("codex.profile", ":danger-full-access"), text("codex.sandbox", "read-only")],
+             blind: ["managed"]),
+        snap(.codex, [text("codex.profile", ":danger-full-access"), text("codex.sandbox", "read-only")],
+             requirements: HarnessRequirements(allowedPermissionProfiles: [":danger-full-access": true])),
+    ])
+    func aProfileThatMayBeInUseStillWarns(snapshot: HarnessSnapshot) {
+        let used = shows(snapshot)
+        #expect(used.home == [.fullAccess])
+        #expect(used.row == .fullAccess)
+        #expect(used.root == .fullAccess)
+        #expect(used.note == "In effect")
+        #expect(used.explanation == explanation("codex.profile"))
+    }
+
+    @Test func aSandboxWithoutLimitsStillWarnsOverAnIgnoredProfile() {
+        let open = shows(snap(.codex, [full, text("codex.sandbox", "danger-full-access")]))
+        #expect(open.home == [.fullAccess])
+        #expect(open.row == nil)
+        #expect(open.root == .fullAccess)
+    }
+}
+
+@Suite struct AgentTopicsSourceNoteTests {
+    private func notes(_ id: String, _ readings: [HarnessReading]) -> [String?]? {
+        detail(id, nil, readings)?.sources.map(\.note)
+    }
+
+    @Test func aMergedListMarksNoLayerAndOneLayerIsInEffect() {
+        let top = HarnessValue.list(["/Users/you/a"]), lower = HarnessValue.list(["/Users/you/b"])
+        let layers = [HarnessLayerValue(layer: .project, value: top), HarnessLayerValue(layer: .user, value: lower)]
+        let union = reading("claude.extraFolders", .list(["/Users/you/a", "/Users/you/b"]), origin: .project,
+                            layers: layers)
+        #expect(notes("claude.extraFolders", [union]) == [nil, nil])
+        #expect(notes("claude.extraFolders", [layered("claude.extraFolders", [(.user, top)])]) == ["In effect"])
+    }
+
+    @Test func aListTheTopLayerReplacesMarksThatLayer() {
+        let top = HarnessValue.list(["sonnet"]), lower = HarnessValue.list(["haiku"])
+        #expect(notes("claude.fallback", [layered("claude.fallback", [(.project, top), (.user, lower)])])
+                == ["In effect", nil])
+    }
+
+    @Test func theUsersOwnEffortKeyIsNotMarkedAsInEffect() {
+        let high = HarnessValue.string("high"), low = HarnessValue.string("low")
+        #expect(notes("claude.effortAll", [layered("claude.effortAll", [(.user, high)])]) == [nil])
+        for layer in [HarnessLayer.project, .local] {
+            #expect(notes("claude.effortAll", [layered("claude.effortAll", [(layer, low), (.user, high)])])
+                    == ["In effect", nil], "\(layer)")
+        }
+    }
+}
+
+@Suite struct AgentTopicsEffortCapTests {
+    private let limited = "An effort cap limits every model to Low."
+
+    private func sentence(_ readings: [HarnessReading], harness: AgentHarness = .claude) -> String? {
+        homeRow(.model, harness, readings)?.sentence
+    }
+
+    private func perModel(_ word: String, _ model: String = "claude-opus-5-5") -> HarnessReading {
+        reading("claude.effort", .string(word), instance: model)
+    }
+
+    @Test(arguments: ["medium", "xhigh", "max", "turbo"])
+    func aNamedEffortAboveTheCapIsReplacedByTheCap(word: String) {
+        #expect(sentence([perModel(word), text("claude.effortCap", "low")]) == limited)
+    }
+
+    @Test func oneOfTwoNamedEffortsAboveTheCapIsEnough() {
+        let readings = [perModel("low", "claude-fable-5-2"), perModel("high"), text("claude.effortCap", "low")]
+        #expect(sentence(readings) == limited)
+    }
+
+    @Test func theSharedSentenceIsReplacedToo() {
+        let shared = text("claude.effortAll", "high", origin: .project)
+        #expect(sentence([shared, text("claude.effortCap", "low")]) == limited)
+        #expect(sentence([shared]) == "New sessions use High effort.")
+    }
+
+    @Test(arguments: [("low", "low"), ("medium", "high"), ("xhigh", "max")])
+    func anEffortAtOrUnderTheCapIsStillNamed(word: String, cap: String) {
+        let found = sentence([perModel(word), text("claude.effortCap", cap)])
+        #expect(found == "Opus 5.5 uses \(AgentRows.effortName(word)) effort.")
+    }
+
+    @Test func anUnfamiliarCapCountsAsUnderEveryEffort() {
+        #expect(sentence([perModel("low"), text("claude.effortCap", "tiny")])
+                == "An effort cap limits every model to \(AgentRows.effortName("tiny")).")
+    }
+
+    @Test func codexHasNoCapSentence() {
+        let found = sentence([text("codex.model", "gpt"), text("codex.effort", "high"),
+                              text("claude.effortCap", "low")], harness: .codex)
+        #expect(found == "New sessions use High effort.")
+    }
+}
+
+@Suite struct AgentTopicsNoEntryTextTests {
+    @Test func aMemberSaysItHasNoEntryAndAPlainRowKeepsItsText() {
+        #expect(AgentTopics.noEntries(for: HarnessRowID("codex.mcp", "linear"))
+                == "Your own settings have no entry for this one.")
+        #expect(AgentTopics.noEntries(for: HarnessRowID("claude.effort"))
+                == "No entries in your own settings. Bellhop can only change existing entries.")
     }
 }

@@ -176,14 +176,12 @@ struct AgentSource: Equatable {
 struct AgentChoiceOverride: Equatable {
     let effectiveValue: String
     let savedValue: String
-    let savedFile: String
 }
 
 struct AgentChoicePage: Equatable {
     let id: HarnessRowID
     let title: String
     let rows: [AgentChoiceRow]
-    let projectOverride: AgentChoiceOverride?
     let sources: [AgentSource]
     let footer: String
     /// A managed layer pins the row: nothing on the page is a target.
@@ -469,10 +467,23 @@ enum AgentRows {
         }
     }
 
+    /// Codex takes `sandbox_mode` from any loaded config file over the permission profile, unless managed
+    /// settings list the profiles it may use. A read that did not ask for those settings cannot rule that out.
+    static func ignoresProfile(_ snapshot: HarnessSnapshot) -> Bool {
+        lookup("codex.sandbox", in: snapshot)?.value != nil
+            && snapshot.requirements?.allowedPermissionProfiles == nil && !snapshot.blind.contains("managed")
+    }
+
+    /// A reading's own dot: an ignored permission profile grants nothing.
+    static func warning(_ reading: HarnessReading, in snapshot: HarnessSnapshot) -> AgentWarning? {
+        if reading.id == "codex.profile", ignoresProfile(snapshot) { return nil }
+        return warning(reading.id, reading.value)
+    }
+
     /// What a harness's snapshot says about prompts and access: `promptsOff` beats `fullAccess`.
     static func rootWarning(_ snapshot: HarnessSnapshot) -> AgentWarning? {
         let found = snapshot.readings.filter { $0.instance == nil }
-            .compactMap { warning($0.id, $0.value) }.filter { $0 != .caution }
+            .compactMap { warning($0, in: snapshot) }.filter { $0 != .caution }
         return found.contains(.promptsOff) ? .promptsOff : found.first
     }
 
@@ -519,6 +530,22 @@ enum AgentRows {
             }
             return rows.isEmpty ? nil : AgentGroup(group: group, title: groupTitle(group), rows: rows)
         }
+    }
+
+    /// The value in the user's own file, the one a change writes.
+    static func userValue(_ reading: HarnessReading?) -> HarnessValue? {
+        reading?.layers.first { $0.layer == .user }?.value
+    }
+
+    /// A setting's row as the user's own file alone gives it, whatever another layer puts in effect.
+    static func ownRow(_ setting: HarnessSetting, _ id: HarnessRowID, in snapshot: HarnessSnapshot, writable: Bool,
+                       saving: HarnessRowID?) -> AgentRow {
+        var own = lookup(id.setting, id.instance, in: snapshot)
+            ?? HarnessReading(id: id.setting, instance: id.instance)
+        own.value = userValue(own)
+        own.origin = own.value == nil ? nil : .user
+        return row(setting, id: id, label: rowLabel(setting, id.instance), reading: own, in: snapshot,
+                   writable: writable, saving: saving)
     }
 
     static func settingRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot, writable: Bool = true,
@@ -568,7 +595,7 @@ enum AgentRows {
         var built = AgentRow(id: id, label: clean(label),
                              value: described.cuttable ? cut(described.text) : described.text,
                              fullValue: described.text, valueIsUnset: described.unset, origin: origin,
-                             warning: warning(setting.id, reading?.value), locked: locked,
+                             warning: reading.flatMap { warning($0, in: snapshot) }, locked: locked,
                              opens: !locked && opensAPage(setting, reading))
         built.control = control(setting, reading)
         built.enabled = writable
@@ -816,10 +843,9 @@ enum AgentRows {
                                         note: "Set by hand", ticked: true)
             rows.insert(byHand, at: options.first?.value == nil && !options.isEmpty ? 1 : 0)
         }
-        let projectOverride = Self.projectOverride(setting, reading: reading, user: user, in: snapshot)
         var footer = appliesText(setting.applies, harness: setting.harness)
         if followedModel(write) != nil, followed == nil { footer += " " + unlistedModelNote }
-        return AgentChoicePage(id: id, title: rowLabel(setting, id.instance), rows: rows, projectOverride: projectOverride,
+        return AgentChoicePage(id: id, title: rowLabel(setting, id.instance), rows: rows,
                                sources: sources(setting, reading, in: snapshot), footer: footer,
                                locked: reading?.locked ?? false)
     }
@@ -836,12 +862,13 @@ enum AgentRows {
             effectiveValue = clean(effectiveKey)
             savedValue = clean(savedKey)
         }
-        return AgentChoiceOverride(effectiveValue: effectiveValue, savedValue: savedValue,
-                                   savedFile: userFileName(setting.harness))
+        return AgentChoiceOverride(effectiveValue: effectiveValue, savedValue: savedValue)
     }
 
     /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the first one the
-    /// harness does not skip in effect. Nothing set anywhere reads as the row's unset state.
+    /// harness does not skip in effect. Nothing set anywhere reads as the row's unset state. No layer is
+    /// marked on a list whose value in effect several layers make and the top one does not hold alone, or
+    /// on the user's own `effortLevel`, which current models ignore.
     static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
                                 in snapshot: HarnessSnapshot) -> [AgentSource] {
         guard let layers = reading?.layers, !layers.isEmpty else {
@@ -849,10 +876,18 @@ enum AgentRows {
                                 value: unsetDescription(setting).text, note: nil)]
         }
         let winner = layers.firstIndex { !$0.ignored }
+        let skipped = setting.id == "codex.profile" && ignoresProfile(snapshot)
+        let merged = setting.kind == .list && layers.filter { !$0.ignored }.count > 1
+            && winner.map { layers[$0].value } != reading?.value
         return layers.enumerated().map { index, layer in
-            AgentSource(layer: originName(layer.layer, setting.harness),
-                        value: cut(valueText(setting, layer.value, in: snapshot), limit: 40),
-                        note: layer.ignored ? "Ignored" : (index == winner ? "In effect" : nil))
+            var note: String?
+            if layer.ignored || skipped {
+                note = "Ignored"
+            } else if index == winner, !merged, !(setting.id == "claude.effortAll" && layer.layer == .user) {
+                note = "In effect"
+            }
+            return AgentSource(layer: originName(layer.layer, setting.harness),
+                               value: cut(valueText(setting, layer.value, in: snapshot), limit: 40), note: note)
         }
     }
 
@@ -1067,7 +1102,6 @@ enum AgentsRestartText {
 /// list and a reveal that does nothing.
 @Observable
 final class AgentsSettingsModel {
-    static let folderFooter = "Changes are saved to your own settings, whichever folder is shown."
     static let folderPageFooter = "Folders of your open sessions. A folder shows what its project settings change."
     static let claudeFooter = "Managed settings, your shell environment or a --settings flag can override these "
         + "values. Bellhop can’t see them."
@@ -1092,6 +1126,8 @@ final class AgentsSettingsModel {
     private(set) var saving: AgentsSaving?
     /// What the last write said, until the next action or page.
     private(set) var writeStatus: AgentsResultStatus?
+    /// The write `writeStatus` speaks of.
+    private var written: HarnessWriteRequest?
     /// The choice page that is open: the page `AgentsAction.pick` means.
     private(set) var openChoice: HarnessRowID?
     /// The topics whose folded rows are shown.
@@ -1191,10 +1227,6 @@ final class AgentsSettingsModel {
         }
     }
 
-    var groups: [AgentGroup] {
-        snapshot.map { AgentRows.groups(tab, $0, writable: canWrite, saving: saving?.row) } ?? []
-    }
-
     /// One tab per agent of the roster. An agent with no harness to read is listed, dimmed, with its reason.
     var tabs: [AgentsTab] {
         AgentMenu.listings(.harnessSettings, in: roster, built: { AgentHarness(rawValue: $0.rawValue) != nil })
@@ -1207,11 +1239,6 @@ final class AgentsSettingsModel {
     }
 
     var readingText: String { "Reading \(tab == .claude ? "Claude Code's" : "Codex's") settings…" }
-
-    var footer: String {
-        if tab == .claude { return Self.claudeFooter }
-        return snapshot?.blind.contains("managed") == true ? Self.codexUnaskedFooter : Self.codexFooter
-    }
 
     /// The Folder row's value.
     var folderValue: String {
@@ -1243,10 +1270,6 @@ final class AgentsSettingsModel {
             }
     }
 
-    func listPage(_ id: HarnessRowID) -> AgentListPage? {
-        snapshot.flatMap { AgentRows.listPage(id, tab, in: $0) }
-    }
-
     func choicePage(_ id: HarnessRowID) -> AgentChoicePage? {
         snapshot.flatMap { AgentRows.choicePage(id, tab, in: $0, catalog: catalog) }
     }
@@ -1259,6 +1282,16 @@ final class AgentsSettingsModel {
         case .topic(let topic): topic.title
         case .list(let id): detail(id)?.headerTitle ?? page
         }
+    }
+
+    /// The last write's result as `route` draws it. Any page but the written setting's own names the setting,
+    /// and the agent too when the shown tab is the other one's.
+    func writeResult(on route: AgentsRoute) -> AgentsResultStatus? {
+        guard let status = writeStatus, let written else { return writeStatus }
+        if written.harness == tab, route == .list(HarnessRowID(written.id, written.instance)) { return status }
+        var name = AgentRows.cut(catalog(written.id).map { AgentRows.rowLabel($0, written.instance) } ?? written.id)
+        if written.harness != tab { name = "\(AgentRows.agentName(written.harness)) · \(name)" }
+        return AgentsResultStatus(text: "\(name): \(status.text)", dot: status.dot)
     }
 
     // MARK: Home, topics and details
@@ -1666,7 +1699,8 @@ final class AgentsSettingsModel {
         // A member row is for a member the user's own file holds: the write never creates one, and a
         // member that only a project file has would be refused.
         if id.instance != nil, reading?.inUserFile != true { return }
-        guard reading?.locked != true, let isOn = AgentRows.switchState(setting, reading?.value) else { return }
+        let current = AgentRows.userValue(reading)
+        guard reading?.locked != true, let isOn = AgentRows.switchState(setting, current) else { return }
         let turnOn = !isOn
         let operation: (op: String, value: HarnessValue?)
         switch turnOn ? onSide : offSide {
@@ -1674,7 +1708,6 @@ final class AgentsSettingsModel {
         case .remove: operation = ("unset", nil)
         case .notOffered: return
         }
-        let current = reading?.layers.first { $0.layer == .user }?.value
         let agent = AgentRows.agentName(tab)
         let label = AgentRows.rowLabel(setting, id.instance)
         let note = AgentRows.consequence(setting, to: operation.value, switchOn: turnOn, current: current)
@@ -1701,6 +1734,7 @@ final class AgentsSettingsModel {
     private func finish(_ request: HarnessWriteRequest, _ result: HarnessWriteResult) {
         saving = nil
         restart.didWrite(request, result)
+        written = request
         writeStatus = AgentRows.resultStatus(
             result, request: request, snapshot: store.snapshot(request.harness, cwd: request.cwd),
             folder: request.cwd.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
@@ -1936,6 +1970,7 @@ extension AgentsSettingsModel {
         func result(_ result: HarnessWriteResult, _ id: String, value: HarnessValue?) -> AgentsResultStatus {
             let request = HarnessWriteRequest(harness: tab, id: id, op: "set", value: value, version: "sha256:demo",
                                               cwd: folder)
+            written = request
             return AgentRows.resultStatus(result, request: request, snapshot: snapshot,
                                           folder: folder.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
         }

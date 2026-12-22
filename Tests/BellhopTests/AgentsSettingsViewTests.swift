@@ -146,6 +146,12 @@ private func groupRuns(_ px: Shot) -> [ClosedRange<CGFloat>] {
     return runs
 }
 
+/// The list a setting's own page draws.
+@MainActor private func listBody(_ model: AgentsSettingsModel, _ id: String) -> AgentListPage? {
+    guard case .list(let list)? = model.detail(HarnessRowID(id))?.body else { return nil }
+    return list
+}
+
 private func model(claude readings: [HarnessReading], files: [HarnessFile] = []) -> AgentsSettingsModel {
     let snapshot = HarnessSnapshot(harness: .claude, version: "sha256:test", files: files, readings: readings)
     return AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(snapshot)]), home: "/Users/you")
@@ -274,7 +280,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     }
 
     @Test func aLockedRowShowsItsLockInGreyAndItsOriginWithoutHue() throws {
-        let row = try #require(AgentsSettingsModel.demo(.managed).groups.flatMap(\.rows).first { $0.locked })
+        let row = try #require(AgentsSettingsModel.demo(.managed).topicRows.first { $0.locked })
         #expect(row.origin == "Managed" && row.action == nil)
         let px = try rowShot(AgentsTopicRowView(item: AgentTopicRow(row: row, explanation: nil, detail: nil, keyAction: nil),
                                                    harness: .claude, place: .only, ui: notchUI(), targets: stubTargets))
@@ -372,8 +378,8 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     @Test func aFailureOverACachedReadKeepsTheGroupsUnderTheStatusLine() throws {
         let px = try shot(.failedStale)
-        let groups = AgentsSettingsModel.demo(.failedStale).groups
-        #expect(!groups.isEmpty && AgentsSettingsModel.demo(.failedStale).pageState != .loaded)
+        let stale = AgentsSettingsModel.demo(.failedStale)
+        #expect(stale.home != nil && stale.pageState != .loaded)
         // Below the button the first headed group still draws its rows on fillRaised.
         let rows = px.brightness(in: CGRect(x: ear + 12, y: listTop + 120, width: 6, height: 300))
         #expect(rows.filter { $0 > 20 && $0 < 40 }.count > 600, "groups are drawn under the status")
@@ -444,7 +450,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     @Test func theListPageDrawsItsItemsInOneGroupAndNoSegmentedControl() throws {
         let px = try shot(.list)
         let agents = AgentsSettingsModel.demo(.list)
-        let page = try #require(agents.listPage(HarnessRowID("claude.plugins")))
+        let page = try #require(listBody(agents, "claude.plugins"))
         #expect(page.items.count == 11)
         #expect(!px.isColour(ear + 30, pageTop + 14, Theme.fillControlHex), "there is no tab row")
         let items = try #require(groupRuns(px).last)
@@ -463,9 +469,10 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let folders = model(claude: [user("claude.extraFolders", .list(["/Users/you/notes"]))])
         let withFooter = try render(effort, route: .list(HarnessRowID("claude.effortAll")))
         let without = try render(folders, route: .list(HarnessRowID("claude.extraFolders")))
-        #expect(effort.listPage(HarnessRowID("claude.effortAll"))?.footer
+        #expect(listBody(effort, "claude.effortAll")?.footer
                 == "Current models ignore this in your own settings, but follow it in a project’s.")
-        #expect(folders.listPage(HarnessRowID("claude.extraFolders"))?.footer == nil)
+        let extra = try #require(listBody(folders, "claude.extraFolders"))
+        #expect(extra.footer == nil)
         func under(_ px: Shot) throws -> Int {
             let group = try #require(groupRuns(px).last)
             return px.brightest(in: CGRect(x: ear + 20, y: group.upperBound + 6, width: 520, height: 40))
@@ -477,7 +484,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     @Test func aListThatIsGoneShowsNoneOnBlackAndNoGroup() throws {
         // The Codex tab has no Claude Plugins list: the page the route names does not exist.
         let agents = AgentsSettingsModel.demo(.codex)
-        #expect(agents.listPage(HarnessRowID("claude.plugins")) == nil)
+        #expect(agents.detail(HarnessRowID("claude.plugins")) == nil)
         let px = try render(agents, route: .list(HarnessRowID("claude.plugins")))
         #expect(px.isColour(ear + 500, rowY(0), "000000"), "no group")
         #expect(px.brightest(in: CGRect(x: ear + 20, y: rowY(0) - 8, width: 60, height: 16)) > 60, "None")
@@ -665,7 +672,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(probe.frame(.confirm) == nil && probe.frame(.cancel) == nil, "no question is open")
     }
 
-    @Test func theProjectSummaryIsDrawnOnceAboveTheSavedChoicesAndAddsNoTargets() async throws {
+    @Test func theProjectNoteSitsAboveTheSavedChoicesAndAddsNoTargets() async throws {
         let route = AgentsRoute.list(HarnessRowID("claude.model"))
         let defaults = AgentsSettingsModel.demo(.choiceSaved)
         let project = AgentsSettingsModel.demo(.choiceOverridden)
@@ -675,13 +682,14 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let projectProbe = try await live(project, route: route, height: Self.tall)
         let firstDefault = try #require(defaultsProbe.frame(first))
         let firstAfterSummary = try #require(projectProbe.frame(first))
-        #expect(firstAfterSummary.minY >= firstDefault.minY + 2 * SettingsMetrics.rowHeight + SettingsMetrics.sectionGap)
+        #expect(firstAfterSummary.minY > firstDefault.minY)
         #expect(project.keyRows(for: route) == keys)
         #expect(projectProbe.actions(among: keys) == keys)
         #expect(projectProbe.targets.count == defaultsProbe.targets.count)
-        // Where it comes from, the project summary, your default: a second copy would be a fourth group.
-        #expect(groupRuns(try shot(.choiceOverridden)).count == 3)
-        #expect(groupRuns(try shot(.choiceSaved)).count == 2)
+        // Where it comes from and your default: the note is text between them, not a group.
+        let noted = groupRuns(try shot(.choiceOverridden)), plain = groupRuns(try shot(.choiceSaved))
+        try #require(noted.count == 2 && plain.count == 2)
+        #expect(noted[1].lowerBound - noted[0].upperBound > plain[1].lowerBound - plain[0].upperBound)
     }
 
     @Test func theQuestionRegistersItsTwoButtonsAndTheChoicesStayTargets() async throws {
@@ -733,20 +741,28 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let lockedProbe = try await live(locked, route: .topic(.model), height: Self.tall,
                                          until: { $0.frame(.open(fast)) != nil })
         #expect(lockedProbe.frame(.toggle(fast)) == nil, "locked by managed settings")
+        let projected = model(claude: [HarnessReading(id: "claude.fast", value: .bool(true), origin: .project,
+                                                      layers: [HarnessLayerValue(layer: .project, value: .bool(true))])])
+        projected.perform(.fold(.model))
+        let projectedProbe = try await live(projected, route: .topic(.model), height: Self.tall,
+                                            until: { $0.frame(.open(fast)) != nil })
+        #expect(projectedProbe.frame(.toggle(fast)) == nil, "a project turns it on and the user has not")
     }
 
-    @Test func aResultIsDrawnOnTheDetailPageAndNotOnTheHome() throws {
+    @Test func aResultIsDrawnOnTheHomeTheFolderPageATopicAndTheDetailPage() throws {
         let agents = AgentsSettingsModel.demo(.choiceSaved)
         let status = try #require(agents.writeStatus)
         #expect(status.dot == nil)
         let route = AgentsRoute.list(HarnessRowID("claude.model"))
-        let (home, detail) = (try render(agents), try render(agents, route: route))
+        let routes: [AgentsRoute] = [.home, .folder, .topic(.model), route]
+        let drawn = try routes.map { try render(agents, route: $0) }
         agents.settingsDidOpen()
         #expect(agents.writeStatus == nil, "opening Settings again drops the last write")
         let area = CGRect(x: 0, y: pageTop, width: bodyWidth, height: pageHeight - 16)
-        #expect(try render(agents).brightness(in: area) == home.brightness(in: area))
-        #expect(try render(agents, route: route).brightness(in: area) != detail.brightness(in: area))
-        #expect(dots(in: detail).isEmpty, "a quiet result has no dot")
+        for (page, before) in zip(routes, drawn) {
+            #expect(try render(agents, route: page).brightness(in: area) != before.brightness(in: area), "\(page)")
+        }
+        #expect(dots(in: try #require(drawn.last)).isEmpty, "a quiet result has no dot")
     }
 
     @Test(arguments: [AgentsDemoState.choiceOverridden, .choiceConflict, .choiceRefused, .choiceReadonly])

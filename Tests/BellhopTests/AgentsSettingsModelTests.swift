@@ -45,7 +45,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         model.perform(.retry)
         #expect(model.store.loads.isEmpty)
         #expect(model.pageState == .loading)
-        #expect(model.groups.isEmpty)
+        #expect(model.home == nil)
         #expect(model.rootValue == "")
         #expect(model.rootWarns == false)
         #expect(model.folderChoices.isEmpty)
@@ -130,7 +130,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         model.settingsDidOpen()
         #expect(model.folder == nil)
         #expect(model.snapshot == nil, "the folder's snapshot is not Your defaults")
-        #expect(model.groups.isEmpty)
+        #expect(model.home == nil)
         #expect(model.pageState == .loading)
         let defaults = snap(.claude, [reading("claude.model", .string("fable"))])
         fake.answer(1, 0, harnessJSON(defaults))
@@ -233,11 +233,12 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     }
 
     @Test func theFooterSaysWhatEachReadCanSee() {
-        let model = AgentsSettingsModel()
-        #expect(model.footer == "Managed settings, your shell environment or a --settings flag can override these "
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [
+            .codex: .loaded(snap(.codex)), .claude: .loaded(snap(.claude))]))
+        #expect(model.home?.note == "Managed settings, your shell environment or a --settings flag can override these "
                 + "values. Bellhop can’t see them.")
         model.perform(.tab(.codex))
-        #expect(model.footer == "Codex reports these settings, including project and managed settings.")
+        #expect(model.home?.note == "Codex reports these settings, including project and managed settings.")
         #expect(AgentsSettingsModel.codexUnaskedFooter == "Bellhop can’t see project or managed settings yet.")
     }
 }
@@ -279,7 +280,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let good = snap(.codex, [reading("codex.model", .string("gpt-6.2-sol"))])
         let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.codex: .failed(.noAnswer)], kept: [.codex: good]))
         model.perform(.tab(.codex))
-        #expect(!model.groups.isEmpty)
+        #expect(model.home != nil)
         guard case .failedStale = model.pageState else { Issue.record("not stale"); return }
     }
 }
@@ -395,21 +396,21 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.codex: .loaded(snapshot)]))
         subject.perform(.tab(.codex))
         #expect(subject.pageState == .loaded)
-        #expect(!subject.groups.isEmpty)
-        #expect(subject.groups.flatMap(\.rows).allSatisfy { $0.origin == nil && !$0.locked && $0.warning == nil })
+        #expect(!subject.topicRows.isEmpty)
+        #expect(subject.topicRows.allSatisfy { $0.origin == nil && !$0.locked && $0.warning == nil })
         #expect(subject.revealTitle == nil)
         #expect(subject.rootValue == "")
-        #expect(subject.footer == AgentsSettingsModel.codexUnaskedFooter, "says what it could not see")
-        #expect(subject.footer.contains("managed"))
+        #expect(subject.home?.note == AgentsSettingsModel.codexUnaskedFooter, "says what it could not see")
+        #expect(subject.home?.note.contains("managed") == true)
     }
 
     @Test func aCodexThatWasReadKeepsItsFooterAndClaudeKeepsItsOwn() {
         let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [
             .codex: .loaded(snap(.codex)), .claude: .loaded(snap(.claude))]))
         subject.perform(.tab(.codex))
-        #expect(subject.footer == AgentsSettingsModel.codexFooter)
+        #expect(subject.home?.note == AgentsSettingsModel.codexFooter)
         subject.perform(.tab(.claude))
-        #expect(subject.footer == AgentsSettingsModel.claudeFooter)
+        #expect(subject.home?.note == AgentsSettingsModel.claudeFooter)
     }
 
     @Test(arguments: [
@@ -1233,14 +1234,14 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
             let model = AgentsSettingsModel.demo(state)
             #expect(model.tab == tab, "\(state)")
             #expect(model.pageState == .loaded, "\(state)")
-            #expect(!model.groups.isEmpty, "\(state)")
-            #expect(model.groups.flatMap(\.rows).allSatisfy { !$0.value.isEmpty && !$0.label.isEmpty }, "\(state)")
+            #expect(model.home != nil && !model.topicRows.isEmpty, "\(state)")
+            #expect(model.topicRows.allSatisfy { !$0.value.isEmpty && !$0.label.isEmpty }, "\(state)")
         }
     }
 
     @Test func theFailureStatesShowTheirStatus() {
         #expect(AgentsSettingsModel.demo(.loading).pageState == .loading)
-        #expect(AgentsSettingsModel.demo(.loading).groups.isEmpty)
+        #expect(AgentsSettingsModel.demo(.loading).home == nil)
         #expect(AgentsSettingsModel.demo(.failed).pageState
                 == .failed(AgentsReadStatus(text: "Codex didn't answer.", dot: .red)))
         #expect(AgentsSettingsModel.demo(.invalid).pageState
@@ -1250,7 +1251,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                 == .failed(AgentsReadStatus(text: "Codex isn't installed, or Bellhop can't find it.", dot: .amber)))
         let stale = AgentsSettingsModel.demo(.failedStale)
         #expect(stale.pageState == .failedStale(AgentsReadStatus(text: "Codex didn't answer.", dot: .red)))
-        #expect(!stale.groups.isEmpty, "the last groups stay under the status line")
+        #expect(stale.home != nil, "the last page stays under the status line")
     }
 
     @Test func theRootShotWarnsAboutCodex() {
@@ -1263,7 +1264,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func theNoPromptShotLightsBothRows() {
         let model = AgentsSettingsModel.demo(.noPrompt)
-        let rows = model.groups.flatMap(\.rows)
+        let rows = model.topicRows
         #expect(rows.first { $0.id.setting == "codex.approval" }?.warning == .promptsOff)
         #expect(rows.first { $0.id.setting == "codex.approval" }?.value == "Never ask")
         #expect(rows.first { $0.id.setting == "codex.sandbox" }?.warning == .fullAccess)
@@ -1271,7 +1272,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     }
 
     @Test func theManagedShotHasALockedRow() {
-        let rows = AgentsSettingsModel.demo(.managed).groups.flatMap(\.rows)
+        let rows = AgentsSettingsModel.demo(.managed).topicRows
         let web = rows.first { $0.id.setting == "codex.web" }
         #expect(web?.locked == true)
         #expect(web?.origin == "Managed")
@@ -1282,7 +1283,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let model = AgentsSettingsModel.demo(.project)
         #expect(model.folder == "/Users/you/work/site")
         #expect(model.folderValue == "~/work/site")
-        let modelRow = model.groups.flatMap(\.rows).first { $0.id.setting == "codex.model" }
+        let modelRow = model.topicRows.first { $0.id.setting == "codex.model" }
         #expect(modelRow?.origin == "Project")
         #expect(modelRow?.value == "GPT-6.2-Sol")
     }
@@ -1290,7 +1291,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     @Test(arguments: [AgentsDemoState.long, .longProfile])
     func theLongShotsCutAModelAFolderAndKeepTheProfileWhole(state: AgentsDemoState) {
         let model = AgentsSettingsModel.demo(state)
-        let rows = model.groups.flatMap(\.rows)
+        let rows = model.topicRows
         let modelRow = rows.first { $0.id.setting == "codex.model" }
         #expect(modelRow?.fullValue.count == 60)
         #expect(modelRow?.value.count == AgentRows.rowLimit)
@@ -1303,7 +1304,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func theClaudeShotShowsTheExpectedRows() {
         let model = AgentsSettingsModel.demo(.claude)
-        let rows = model.groups.flatMap(\.rows)
+        let rows = model.topicRows
         func text(_ id: String, _ instance: String? = nil) -> String? {
             rows.first { $0.id == HarnessRowID(id, instance) }.map { "\($0.label)|\($0.value)|\($0.origin ?? "")" }
         }
@@ -1311,17 +1312,17 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(text("claude.effort", "claude-fable-5-2") == "Effort · Fable 5.2|High|settings.json")
         #expect(text("claude.effort", "claude-opus-5-5") == "Effort · Opus 5.5|Extra high|settings.json")
         #expect(text("claude.rules") == "Rules|45 allow · 17 ask · 108 deny|")
-        #expect(model.groups.map(\.title).first == "MODEL")
+        #expect(model.snapshot.map { AgentRows.groups(.claude, $0).map(\.title).first } == "MODEL")
         #expect(model.revealTitle == "Show settings.json in Finder")
     }
 
     @Test func theListShotHasElevenPluginsOnAndOff() {
         let model = AgentsSettingsModel.demo(.list)
         guard case .list(let id)? = AgentsDemoState.list.route else { Issue.record("no list route"); return }
-        let page = model.listPage(id)
-        #expect(page?.items.count == 11)
-        #expect(page?.items.contains { $0.trailing == "On" } == true)
-        #expect(page?.items.contains { $0.trailing == "Off" } == true)
+        guard case .list(let page)? = model.detail(id)?.body else { Issue.record("no list body"); return }
+        #expect(page.items.count == 11)
+        #expect(page.items.contains { $0.trailing == "On" })
+        #expect(page.items.contains { $0.trailing == "Off" })
         #expect(model.title(for: .list(id)) == "Plugins")
     }
 
@@ -1411,8 +1412,22 @@ private func answerLastWrite(_ fake: FakeHarnessRunner, _ result: HarnessWriteRe
     fake.answer(index, code, String(decoding: (try? JSONEncoder().encode(result)) ?? Data(), as: UTF8.self))
 }
 
+extension AgentsSettingsModel {
+    /// Every row the topic pages hold, folded ones included.
+    var topicRows: [AgentRow] {
+        AgentsTopic.allCases.flatMap { topicPage($0).map { $0.rows + $0.folded } ?? [] }.map(\.row)
+    }
+}
+
 private let claudeHome = snap(.claude, [reading("claude.model", .string("fable"))])
 private let openModel = HarnessRowID("claude.model")
+
+private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> AgentChoiceOverride? {
+    let reading = AgentRows.lookup(id, in: snapshot)
+    return HarnessCatalog.setting(id).flatMap {
+        AgentRows.projectOverride($0, reading: reading, user: AgentRows.userValue(reading), in: snapshot)
+    }
+}
 
 @Suite struct AgentsSettingsModelChoiceTests {
     @Test func aChoiceRowOpensItsPageAndTheTickFollowsTheUserFile() throws {
@@ -1421,7 +1436,7 @@ private let openModel = HarnessRowID("claude.model")
         let page = try #require(model.choicePage(openModel))
         #expect(page.title == "Model")
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Fable"])
-        #expect(page.projectOverride == nil)
+        #expect(projectOverride("claude.model", in: claudeHome) == nil)
         #expect(page.rows.first?.name == "Default", "the entry that removes the key comes first")
         #expect(page.footer.contains("new sessions"))
     }
@@ -1435,8 +1450,8 @@ private let openModel = HarnessRowID("claude.model")
         model.perform(.open(openModel))
         let page = try #require(model.choicePage(openModel))
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"], "the tick is what the user's file holds")
-        #expect(page.projectOverride == AgentChoiceOverride(effectiveValue: "Sonnet", savedValue: "Opus",
-                                                           savedFile: "settings.json"))
+        #expect(projectOverride("claude.model", in: snap(.claude, [layered]))
+                == AgentChoiceOverride(effectiveValue: "Sonnet", savedValue: "Opus"))
         #expect(page.sources.map(\.layer).count == 2)
         #expect(page.sources.first?.note == "In effect")
         #expect(page.sources.last?.note == nil)
@@ -1451,9 +1466,8 @@ private let openModel = HarnessRowID("claude.model")
             HarnessLayerValue(layer: .user, value: .string(savedID)),
         ])
         let snapshot = snap(.claude, [layered])
-        let page = try #require(AgentRows.choicePage(openModel, .claude, in: snapshot))
-        #expect(page.projectOverride == AgentChoiceOverride(effectiveValue: effectiveID, savedValue: savedID,
-                                                           savedFile: "settings.json"))
+        #expect(projectOverride("claude.model", in: snapshot)
+                == AgentChoiceOverride(effectiveValue: effectiveID, savedValue: savedID))
     }
 
     @Test(arguments: [true, false])
@@ -1465,7 +1479,7 @@ private let openModel = HarnessRowID("claude.model")
         ])
         let snapshot = snap(.claude, [layered])
         let page = try #require(AgentRows.choicePage(openModel, .claude, in: snapshot))
-        #expect(page.projectOverride == nil)
+        #expect(projectOverride("claude.model", in: snapshot) == nil)
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"])
     }
 
@@ -1474,8 +1488,8 @@ private let openModel = HarnessRowID("claude.model")
         let layered = reading("claude.model", .string(longModel), origin: .local)
         let snapshot = snap(.claude, [layered])
         let page = try #require(AgentRows.choicePage(openModel, .claude, in: snapshot))
-        #expect(page.projectOverride == AgentChoiceOverride(effectiveValue: longModel, savedValue: "Not set",
-                                                           savedFile: "settings.json"))
+        #expect(projectOverride("claude.model", in: snapshot)
+                == AgentChoiceOverride(effectiveValue: longModel, savedValue: "Not set"))
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Default"])
     }
 
@@ -1487,7 +1501,7 @@ private let openModel = HarnessRowID("claude.model")
         ])
         let snapshot = snap(.codex, [layered])
         let page = try #require(AgentRows.choicePage(id, .codex, in: snapshot))
-        #expect(page.projectOverride == nil)
+        #expect(projectOverride(id.setting, in: snapshot) == nil)
         #expect(page.rows.filter(\.ticked).count == 1)
     }
 
@@ -1609,7 +1623,7 @@ private let openModel = HarnessRowID("claude.model")
         model.perform(.tab(.claude))
         fake.answer(2, 6)
         guard case .failedStale = model.pageState else { Issue.record("not stale: \(model.pageState)"); return }
-        #expect(model.groups.flatMap(\.rows).allSatisfy { $0.action == nil || $0.opens })
+        #expect(model.topicRows.allSatisfy { $0.action == nil || $0.opens })
         model.perform(.open(openModel))
         model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
         #expect(model.question == nil)
@@ -1766,7 +1780,7 @@ private let openModel = HarnessRowID("claude.model")
 
     @Test func aSwitchRowIsATargetOnItsTopicAndAsksWithoutLeaving() throws {
         let (model, _) = loaded(withFast(false))
-        let row = try #require(model.groups.flatMap(\.rows).first { $0.id == fast })
+        let row = try #require(model.topicRows.first { $0.id == fast })
         #expect(row.control == .toggle(on: false))
         #expect(row.action == .toggle(fast))
         #expect(!row.opens)
@@ -1786,8 +1800,36 @@ private let openModel = HarnessRowID("claude.model")
         #expect(question.text == "Turn on Fast mode for Claude Code?")
         #expect(question.confirm == "Turn On")
         #expect(question.detail.contains("Uses your limits faster."))
-        #expect(model.groups.flatMap(\.rows).first { $0.id == fast }?.control == .toggle(on: false))
+        #expect(model.topicRows.first { $0.id == fast }?.control == .toggle(on: false))
         #expect(writes(fake).isEmpty)
+    }
+
+    private func layeredFast(project: Bool, user: Bool?) -> HarnessSnapshot {
+        let layers = [HarnessLayerValue(layer: .project, value: .bool(project))]
+            + (user.map { [HarnessLayerValue(layer: .user, value: .bool($0))] } ?? [])
+        return snap(.claude, [reading("claude.fast", .bool(project), origin: .project, layers: layers)])
+    }
+
+    @Test(arguments: [(true, Bool?.none, "on"), (true, false, "on"), (false, true, "off")])
+    func theSwitchFlipsTheUsersOwnValueWhateverAProjectSets(project: Bool, user: Bool?, turns: String) throws {
+        let (model, fake) = loaded(layeredFast(project: project, user: user))
+        model.perform(.toggle(fast))
+        let question = try #require(model.question)
+        #expect(question.text == "Turn \(turns) Fast mode for Claude Code?")
+        #expect(question.confirm == (turns == "on" ? "Turn On" : "Turn Off"))
+        model.perform(.confirm)
+        let request = try #require(sentRequest(fake))
+        #expect(request.op == (turns == "on" ? "set" : "unset"))
+        #expect(request.value == (turns == "on" ? .bool(true) : nil))
+    }
+
+    @Test func aTopicRowWhoseStateAProjectChangedHasNoSwitchTarget() {
+        let (differing, _) = loaded(layeredFast(project: true, user: nil))
+        #expect(!differing.keyRows(for: .topic(.model)).contains(.toggle(fast)))
+        #expect(differing.keyRows(for: .topic(.model)).contains(.open(fast)))
+        #expect(differing.keyRows(for: .list(fast)) == [.toggle(fast)], "the setting's page holds the switch")
+        let (same, _) = loaded(layeredFast(project: true, user: true))
+        #expect(same.keyRows(for: .topic(.model)).contains(.toggle(fast)))
     }
 
     @Test func aSecondClickOnTheSwitchClosesTheQuestion() {
@@ -1882,7 +1924,7 @@ private let openModel = HarnessRowID("claude.model")
         model.perform(.confirm)
         #expect(fake.calls.count == before, "no second write and no read")
         #expect(model.question == nil)
-        let row = model.groups.flatMap(\.rows).first { $0.id == openModel }
+        let row = model.topicRows.first { $0.id == openModel }
         #expect(row?.saving == true)
         #expect(row?.action == .open(openModel) || row?.action == nil)
     }
@@ -1900,6 +1942,44 @@ private let openModel = HarnessRowID("claude.model")
         fake.answer(readIndex, 0, harnessJSON(fresh))
         let page = try #require(model.choicePage(openModel))
         #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"], "the tick comes from the new read, not from the click")
+    }
+
+    @Test func theSettingsOwnPageReadsTheResultAsItIsAndEveryOtherPageNamesTheSetting() throws {
+        let (model, fake) = try writing()
+        #expect(model.writeResult(on: .home) == nil, "no result while the write runs")
+        answerLastWrite(fake, HarnessWriteResult(status: "conflict"))
+        let status = try #require(model.writeStatus)
+        #expect(model.writeResult(on: .list(openModel)) == status)
+        let elsewhere: [AgentsRoute] = [.home, .folder, .topic(.model), .list(HarnessRowID("claude.fast")),
+                                        .list(HarnessRowID("claude.model", "other"))]
+        for route in elsewhere {
+            #expect(model.writeResult(on: route)
+                    == AgentsResultStatus(text: "Model: \(status.text)", dot: status.dot), "\(route)")
+        }
+    }
+
+    @Test func aWriteThatEndsUnderTheOtherTabNamesItsAgentToo() throws {
+        let (model, fake) = try writing()
+        model.perform(.tab(.codex))
+        answerLastWrite(fake, HarnessWriteResult(status: "ok", file: "settings.json", version: "sha256:two"))
+        let status = try #require(model.writeStatus)
+        for route in [AgentsRoute.home, .list(openModel)] {
+            #expect(model.writeResult(on: route)?.text == "Claude Code · Model: \(status.text)", "\(route)")
+        }
+    }
+
+    @Test func aLongSettingNameIsCutInTheResult() throws {
+        let name = "a-server-with-a-very-long-name-indeed"
+        let id = HarnessRowID("codex.mcp", name)
+        var server = reading("codex.mcp", .bool(true), instance: name)
+        server.inUserFile = true
+        let (model, fake) = loaded(snap(.codex, [server]))
+        model.perform(.toggle(id))
+        model.perform(.confirm)
+        answerLastWrite(fake, HarnessWriteResult(status: "conflict"))
+        let label = AgentRows.cut("MCP server · \(name)")
+        #expect(label.count == AgentRows.rowLimit)
+        #expect(model.writeResult(on: .home)?.text.hasPrefix("\(label): ") == true)
     }
 
     @Test func theLastResultIsClearedByTheNextStep() throws {

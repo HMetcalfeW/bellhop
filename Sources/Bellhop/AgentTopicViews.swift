@@ -408,7 +408,7 @@ struct AgentsTopicPageView: View {
         AgentsPageText(text: page.meta, top: 0)
         if let note = page.metaNote { AgentsPageText(text: note, top: 2) }
         AgentsPageStatus(model: model, ui: ui, targets: targets)
-        AgentsWriteResult(model: model)
+        AgentsWriteResult(model: model, route: .topic(topic))
         if !page.rows.isEmpty {
             group(page.rows.map { .setting($0) })
         }
@@ -466,15 +466,23 @@ struct AgentsTopicPageView: View {
     }
 }
 
-/// What the last write on this page said, and whether open sessions may still use the old value.
+/// What the last write said, and on a topic or a setting's page whether open sessions may still use the old value.
 struct AgentsWriteResult: View {
     let model: AgentsSettingsModel
+    let route: AgentsRoute
+
+    /// The home page lists those sessions; these pages only say they are there.
+    private var saysRestart: Bool {
+        switch route {
+        case .topic, .list: true
+        case .home, .folder: false
+        }
+    }
 
     var body: some View {
-        if let result = model.writeStatus {
+        if let result = model.writeResult(on: route) {
             AgentsResultLine(status: result)
-            // The home page lists them; this page only says they are there.
-            if let notice = model.restartNotice {
+            if saysRestart, let notice = model.restartNotice {
                 AgentsResultLine(status: AgentsResultStatus(text: notice, dot: nil))
             }
         }
@@ -531,21 +539,13 @@ struct AgentsDetailPageView: View {
         if let sentence = page.valueSentence { AgentsPageText(text: sentence, size: 13, color: Theme.text1) }
         if let timing = page.timing { AgentsPageText(text: timing, color: Theme.text2, top: 6) }
         AgentsPageStatus(model: model, ui: ui, targets: targets)
-        AgentsWriteResult(model: model)
+        AgentsWriteResult(model: model, route: .list(id))
         if !page.sources.isEmpty {
             SettingsGroupHeader(title: "WHERE IT COMES FROM").accessibilityAddTraits(.isHeader)
             ForEach(Array(page.sources.enumerated()), id: \.offset) { index, source in
                 AgentsSourceRowView(source: source, place: RowPlace(index, of: page.sources.count))
             }
-        }
-        if let projectOverride = page.projectOverride {
-            VStack(spacing: 0) {
-                AgentsValueRow(label: "In effect for this folder", value: projectOverride.effectiveValue,
-                               place: .first, ui: ui, targets: targets)
-                AgentsValueRow(label: "Saved in \(projectOverride.savedFile)", value: projectOverride.savedValue,
-                               place: .last, ui: ui, targets: targets)
-            }
-            .padding(.top, SettingsMetrics.sectionGap)
+            if let note = page.overrideNote { SettingsGroupFooter(text: note) }
         }
         bodyRows(page.body)
     }
@@ -559,7 +559,7 @@ struct AgentsDetailPageView: View {
             toggleRow(row)
         case .noEntries:
             defaultHeader
-            SettingsGroupFooter(text: AgentTopics.noEntriesText)
+            SettingsGroupFooter(text: AgentTopics.noEntries(for: id))
         case .list(let list): items(list)
         case .none: EmptyView()
         }

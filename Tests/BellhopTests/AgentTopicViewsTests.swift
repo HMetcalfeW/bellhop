@@ -347,6 +347,17 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
                 == "Cached, from Managed, Locked by managed settings., Lets Codex search.")
     }
 
+    @Test func aProjectOverrideIsOneNoteUnderTheSourcesAndNoRepeatedRows() async throws {
+        let route = AgentsRoute.list(HarnessRowID("claude.model"))
+        let note = "This project sets it to Sonnet. Changing your default won’t change it here."
+        let spoken = try await live(.demo(.choiceOverridden), route: route, read: true).spoken()
+        #expect(spoken.filter { $0 == note }.count == 1, "\(spoken)")
+        #expect(!spoken.contains("In effect for this folder") && !spoken.contains("Saved in settings.json"),
+                "\(spoken)")
+        let plain = try await live(.demo(.choice), route: route, read: true).spoken()
+        #expect(!plain.contains { $0.hasPrefix("This project sets it to") }, "\(plain)")
+    }
+
     @Test func aSwitchRowLeavesItsStateToTheSwitch() async throws {
         #expect(AgentsTopicRowView.spoken(topicRow(value: "Off", control: .toggle(on: false))) == "Lets Codex search.")
         let spoken = try await live(.demo(.topicOpen), route: .topic(.model), read: true).spoken()

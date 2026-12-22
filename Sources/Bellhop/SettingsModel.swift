@@ -232,7 +232,11 @@ final class SettingsModel {
     private(set) var confirmingHookOff: AgentID?   // the Hooks page's open "Turn off ...?" line
     private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
-    private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
+    private(set) var keyFocus: SettingsAction? {    // the keyboard highlight, for rows the pointer cannot light
+        get { onItsRow(focusedAction) }
+        set { focusedAction = newValue }
+    }
+    private var focusedAction: SettingsAction?
     private var finishedAtKeyMove: UUID?             // the Phone test that had last come back at the last key move
     private var sendingAtKeyMove: UUID?              // the Phone test that was still sending at the last key move
     private(set) var shrinking = false               // the last page change made the island shorter
@@ -1578,6 +1582,20 @@ extension SettingsModel {
         case .search:
             return search.phase == .done ? search.results.map { .searchResult($0.id) } : []
         }
+    }
+
+    /// A switch cannot be used while its page reads, so its row's key action is `.open` until the read
+    /// ends and `.toggle` after. The highlight stays with the row, and only between those two actions.
+    private func onItsRow(_ focus: SettingsAction?) -> SettingsAction? {
+        guard case .agents(let action)? = focus else { return focus }
+        let other: AgentsAction
+        switch action {
+        case .open(let id): other = .toggle(id)
+        case .toggle(let id): other = .open(id)
+        default: return focus
+        }
+        let rows = keyRows
+        return !rows.contains(.agents(action)) && rows.contains(.agents(other)) ? .agents(other) : focus
     }
 
     /// A key moved the highlight to `row`: the list scrolls to show it, and a Hooks question that
