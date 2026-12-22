@@ -181,14 +181,27 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(model.perform(.open(HarnessRowID("claude.plugins"))) == .list(HarnessRowID("claude.plugins")))
         #expect(model.perform(.open(HarnessRowID("claude.model"))) == .list(HarnessRowID("claude.model")),
                 "a choice opens its own page")
-        #expect(model.perform(.open(HarnessRowID("claude.fast"))) == nil, "a switch opens nothing")
+        #expect(model.perform(.open(HarnessRowID("claude.fast"))) == .list(HarnessRowID("claude.fast")),
+                "a switch has a page of its own too")
+        #expect(model.perform(.open(HarnessRowID("claude.allow"))) == nil, "a rule list has none")
+        #expect(model.perform(.openTopic(.tools)) == .topic(.tools))
+        #expect(model.perform(.fold(.tools)) == nil, "the disclosure goes nowhere")
         #expect(model.perform(.open(HarnessRowID("nope"))) == nil)
     }
 
     @Test(arguments: [
         (AgentsRoute.home, AgentsRoute?.none),
         (.folder, .home),
-        (.list(HarnessRowID("claude.plugins")), .home),
+        (.list(HarnessRowID("claude.plugins")), .topic(.tools)),
+        (.list(HarnessRowID("claude.effort", "claude-opus-5-5")), .topic(.model)),
+        (.list(HarnessRowID("codex.notifications")), .topic(.notifications)),
+        (.list(HarnessRowID("claude.nope")), .home),
+        (.topic(.permissions), .home),
+        (.topic(.more), .home),
+        (.topic(.git), .topic(.more)),
+        (.topic(.notifications), .topic(.more)),
+        (.topic(.privacy), .topic(.more)),
+        (.topic(.provider), .topic(.more)),
     ])
     func backGoesToThePageThatOpenedThisOne(_ route: AgentsRoute, _ expected: AgentsRoute?) {
         #expect(AgentsSettingsModel().back(from: route) == expected)
@@ -197,10 +210,11 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     @Test func titlesAreThePagesNames() {
         let good = snap(.claude, [reading("claude.plugins", .list(["a"]))])
         let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(good)]))
-        #expect(model.title(for: .home) == "Agents")
+        #expect(model.title(for: .home) == "Agent settings")
+        #expect(model.title(for: .topic(.context)) == "Context & memory")
         #expect(model.title(for: .folder) == "Folder")
         #expect(model.title(for: .list(HarnessRowID("claude.plugins"))) == "Plugins")
-        #expect(model.title(for: .list(HarnessRowID("claude.nope"))) == "Agents")
+        #expect(model.title(for: .list(HarnessRowID("claude.nope"))) == "Agent settings")
     }
 
     @Test func theSegmentsAndTheReadingLineNameTheAgents() {
@@ -279,49 +293,53 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                             home: "/Users/you", fileExists: exists, reveal: reveal)
     }
 
-    @Test func homeKeyRowsAreFolderThenTargetsThenReveal() {
-        let members = reading("claude.plugins", .list(["on:a", "off:b"]))
-        let subject = model(snap(.claude, [
-            reading("claude.model", .string("fable")), members,
-            reading("claude.extraFolders", .list(["/Users/you/notes"])),
-            reading("claude.hooks", .count(2)),
-            reading("claude.mode", .string("plan"), locked: true),
-        ]))
-        let rows = subject.keyRows(for: .home)
-        #expect(rows.first == .openFolder)
-        #expect(rows.last == .reveal(.claude))
-        #expect(rows.contains(.open(HarnessRowID("claude.extraFolders"))))
-        #expect(rows.contains(.open(HarnessRowID("claude.plugins"))))
-        #expect(rows.contains(.open(HarnessRowID("claude.model"))), "a choice is a row to move to")
-        #expect(rows.contains(.toggle(HarnessRowID("claude.fast"))), "so is a switch")
-        #expect(!rows.contains(.open(HarnessRowID("claude.mode"))), "a locked row")
-        #expect(!rows.contains(.open(HarnessRowID("claude.hooks"))), "information")
+    private let homeRows: [AgentsAction] = [.openFolder] + AgentsTopic.homeList.map { .openTopic($0) }
+
+    @Test func homeKeyRowsAreTheFolderThenTheSixTopics() {
+        let subject = model(snap(.claude, [reading("claude.model", .string("fable"))]))
+        #expect(subject.keyRows(for: .home) == homeRows)
     }
 
-    @Test func informationLockedAndEmptyRowsAreSkipped() {
+    @Test func topicKeyRowsAreTargetsInDisplayOrderThenTheDisclosure() throws {
         let subject = model(snap(.claude, [
-            reading("claude.plugins", .list(["a"]), locked: true),
-            reading("claude.extraFolders", .list([])),
+            reading("claude.model", .string("fable")), reading("claude.plugins", .list(["on:a", "off:b"])),
+            reading("claude.extraFolders", .list(["/Users/you/notes"])), reading("claude.hooks", .count(2)),
+            reading("claude.mode", .string("plan"), locked: true),
         ]))
-        let rows = subject.keyRows(for: .home)
-        #expect(!rows.contains(.open(HarnessRowID("claude.plugins"))), "locked")
-        #expect(!rows.contains(.open(HarnessRowID("claude.extraFolders"))), "empty")
-        #expect(rows.first == .openFolder && rows.last == .reveal(.claude))
+        let tools = subject.keyRows(for: .topic(.tools))
+        #expect(tools.contains(.open(HarnessRowID("claude.plugins"))))
+        #expect(tools.contains(.open(HarnessRowID("claude.hooks"))), "information has a page of its own")
+        let choices = subject.keyRows(for: .topic(.model))
+        #expect(choices.contains(.open(HarnessRowID("claude.model"))), "a choice is a row to move to")
+        #expect(choices.contains(.toggle(HarnessRowID("claude.fast"))), "so is a switch")
+        #expect(!choices.contains(.open(HarnessRowID("claude.fast"))), "a switch row is the switch")
+        let page = try #require(subject.topicPage(.model))
+        #expect(choices == page.rows.compactMap(\.keyAction) + [.fold(.model)])
+        let permissions = subject.keyRows(for: .topic(.permissions))
+        #expect(permissions.contains(.open(HarnessRowID("claude.mode"))), "a locked row opens its page")
+        #expect(!permissions.contains(.open(HarnessRowID("claude.rules"))), "the Rules row opens nothing")
+    }
+
+    @Test func theRevealRowClosesMoreSettingsAfterItsFourLinks() {
+        let subject = model(snap(.claude))
+        #expect(subject.keyRows(for: .topic(.more))
+                == AgentsTopic.moreList.map { .openTopic($0) } + [.reveal(.claude)])
     }
 
     @Test func offScreenRowsAreIncluded() {
         let many = (0..<30).map { "on:plugin\($0)" }
         let subject = model(snap(.claude, [reading("claude.plugins", .list(many))]))
-        #expect(subject.keyRows(for: .home).contains(.open(HarnessRowID("claude.plugins"))))
+        #expect(subject.keyRows(for: .topic(.tools)).contains(.open(HarnessRowID("claude.plugins"))))
     }
 
     @Test func withNothingCachedOnlyTheFolderRowIsReachable() {
         let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .failed(.unparsable)]))
         #expect(subject.keyRows(for: .home) == [.openFolder])
+        #expect(subject.keyRows(for: .topic(.more)).isEmpty && subject.keyRows(for: .topic(.model)).isEmpty)
         #expect(subject.revealTitle == nil)
     }
 
-    @Test func theFolderPageKeysAreItsRowsAndAListPageHasNone() {
+    @Test func theFolderPageKeysAreItsRowsAndAnUnreadListPageHasNone() {
         let subject = AgentsSettingsModel(folders: { ["/a", "/b"] })
         #expect(subject.keyRows(for: .folder) == [.pickFolder(nil), .pickFolder("/a"), .pickFolder("/b")])
         #expect(subject.keyRows(for: .list(HarnessRowID("claude.plugins"))).isEmpty)
@@ -331,6 +349,8 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         (AgentsAction.openFolder, true, true, true),
         (.pickFolder("/a"), true, true, false),
         (.open(HarnessRowID("x")), true, true, true),
+        (.openTopic(.git), true, true, true),
+        (.fold(.model), true, true, false),
         (.reveal(.claude), true, true, false),
         (.tab(.codex), false, false, false),
         (.retry, false, false, false),
@@ -364,7 +384,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [harness: .loaded(snap(harness, files: [missing]))]))
         subject.perform(.tab(harness))
         #expect(subject.revealTitle == nil)
-        #expect(subject.keyRows(for: .home) == [.openFolder] + subject.groups.flatMap(\.rows).compactMap(\.action))
+        #expect(subject.keyRows(for: .topic(.more)) == AgentsTopic.moreList.map { .openTopic($0) })
         #expect(subject.revealTarget(harness) == nil)
     }
 
@@ -1587,7 +1607,7 @@ private let openModel = HarnessRowID("claude.model")
         b.perform(.pickFolder("/Users/you/work/site"))
         #expect(b.question == nil)
         let (c, fakeC) = try asked()
-        #expect(c.back(from: .list(openModel)) == .home)
+        #expect(c.back(from: .list(openModel)) == .topic(.model))
         #expect(c.question == nil)
         let (d, fakeD) = try asked()
         d.perform(.retry)
@@ -1692,13 +1712,13 @@ private let openModel = HarnessRowID("claude.model")
         snap(.claude, on.map { [reading("claude.fast", .bool($0))] } ?? [])
     }
 
-    @Test func aSwitchRowIsATargetOnHomeAndOpensNoPage() throws {
+    @Test func aSwitchRowIsATargetOnItsTopicAndAsksWithoutLeaving() throws {
         let (model, _) = loaded(withFast(false))
         let row = try #require(model.groups.flatMap(\.rows).first { $0.id == fast })
         #expect(row.control == .toggle(on: false))
         #expect(row.action == .toggle(fast))
         #expect(!row.opens)
-        #expect(model.keyRows(for: .home).contains(.toggle(fast)))
+        #expect(model.keyRows(for: .topic(.model)).contains(.toggle(fast)))
         #expect(AgentsAction.toggle(fast).inList)
         #expect(AgentsAction.toggle(fast).isRow)
         #expect(!AgentsAction.toggle(fast).hasChevron)
@@ -1751,7 +1771,7 @@ private let openModel = HarnessRowID("claude.model")
         let (pinned, fake) = loaded(locked)
         pinned.perform(.toggle(fast))
         #expect(pinned.question == nil)
-        #expect(!pinned.keyRows(for: .home).contains(.toggle(fast)))
+        #expect(!pinned.keyRows(for: .topic(.model)).contains(.toggle(fast)))
         let (model, _) = loaded(claudeHome)
         model.perform(.toggle(HarnessRowID("claude.model")))
         model.perform(.toggle(HarnessRowID("claude.nothing")))
@@ -1803,7 +1823,7 @@ private let openModel = HarnessRowID("claude.model")
         let (model, fake) = try writing()
         #expect(model.saving != nil)
         #expect(model.keyRows(for: .list(openModel)).isEmpty)
-        #expect(model.keyRows(for: .home).allSatisfy { if case .toggle = $0 { false } else { true } })
+        #expect(model.keyRows(for: .topic(.model)).allSatisfy { if case .toggle = $0 { false } else { true } })
         let before = fake.calls.count
         model.perform(.pick(0))
         model.perform(.toggle(HarnessRowID("claude.fast")))
@@ -1859,7 +1879,7 @@ private let openModel = HarnessRowID("claude.model")
 
     @Test func backDuringAWriteStillAppliesItsResultAndReadsAgain() throws {
         let (model, fake) = try writing()
-        #expect(model.back(from: .list(openModel)) == .home)
+        #expect(model.back(from: .list(openModel)) == .topic(.model))
         #expect(model.saving != nil, "the write keeps running")
         let reads = fake.calls.count
         answerLastWrite(fake, HarnessWriteResult(status: "ok", file: "settings.json", version: "sha256:two"))

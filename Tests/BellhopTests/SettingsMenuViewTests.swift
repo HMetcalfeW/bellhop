@@ -1086,19 +1086,23 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(EffectLog())
         model.perform(.openPage(.agents))
         #expect(model.route == .agents(.home))
-        #expect(model.pageTitle == "Agents")
+        #expect(model.pageTitle == "Agent settings")
         model.perform(.back)
         #expect(model.route == .root)
         #expect(model.pageTitle == "Settings")
     }
 
-    @Test func backWalksFromAListAndFromFolderToHomeAndHomeToTheRoot() {
+    @Test func backWalksFromADetailAndFromFolderToHomeAndHomeToTheRoot() {
         let model = opened(EffectLog(), agents: .demo(.claude))
         model.perform(.openPage(.agents))
+        model.perform(.agents(.openTopic(.tools)))
+        #expect(model.route == .agents(.topic(.tools)) && model.pageTitle == "Tools & plugins")
         model.perform(.agents(.open(plugins)))
         #expect(model.route == .agents(.list(plugins)))
         #expect(model.pageTitle == "Plugins", "a list is titled with its row's label")
         #expect(model.direction.forward)
+        model.perform(.back)
+        #expect(model.route == .agents(.topic(.tools)) && !model.direction.forward)
         model.perform(.back)
         #expect(model.route == .agents(.home) && !model.direction.forward)
         model.perform(.agents(.openFolder))
@@ -1249,10 +1253,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.agents))
         let rows = model.keyRows
         #expect(rows == model.agents.keyRows(for: .home).map(SettingsAction.agents))
-        #expect(rows.first == .agents(.openFolder) && rows.last == .agents(.reveal(.claude)))
-        #expect(rows.contains(.agents(.open(plugins))))
+        #expect(rows == [.agents(.openFolder)] + AgentsTopic.homeList.map { .agents(.openTopic($0)) })
         for row in rows { #expect(row.isRow, "\(row)") }
         #expect(!rows.contains(.agents(.tab(.codex))) && !rows.contains(.agents(.retry)), "pointer-only controls")
+        model.perform(.agents(.openTopic(.tools)))
+        #expect(model.keyRows == model.agents.keyRows(for: .topic(.tools)).map(SettingsAction.agents))
+        #expect(model.keyRows.contains(.agents(.open(plugins))))
+        for row in model.keyRows { #expect(row.isRow, "\(row)") }
+        model.perform(.back)
         model.perform(.agents(.openFolder))
         #expect(model.keyRows == [SettingsAction.agents(.pickFolder(nil))] + model.agents.folderChoices.map { SettingsAction.agents(.pickFolder($0)) })
     }
@@ -1262,6 +1270,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             (.tab(.claude), false, false, false), (.openFolder, true, true, true), (.pickFolder(nil), true, true, false),
             (.pickFolder("/a"), true, true, false), (.open(plugins), true, true, true),
             (.retry, true, false, false), (.reveal(.codex), true, true, false),
+            (.openTopic(.model), true, true, true), (.fold(.model), true, true, false),
         ]
         for (action, inList, isRow, chevron) in table {
             let wrapped = SettingsAction.agents(action)
@@ -1273,13 +1282,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func everyAgentsRouteIsTheFullHeightAndDeeperThanTheRoot() {
-        for route in [AgentsRoute.home, .folder, .list(plugins)] {
+        for route in [AgentsRoute.home, .folder, .topic(.tools), .topic(.git), .list(plugins)] {
             #expect(SettingsLayout.height(for: .agents(route)) == SettingsLayout.full)
             #expect(AgentsSettingsView.height == SettingsLayout.full)
             #expect(SettingsRoute.agents(route).depth > SettingsRoute.root.depth)
         }
         #expect(SettingsRoute.agents(.home).depth == 2)
-        #expect(SettingsRoute.agents(.folder).depth == 3 && SettingsRoute.agents(.list(plugins)).depth == 3)
+        #expect(SettingsRoute.agents(.folder).depth == 3 && SettingsRoute.agents(.topic(.more)).depth == 3)
+        #expect(SettingsRoute.agents(.topic(.git)).depth == 4 && SettingsRoute.agents(.list(plugins)).depth == 5)
         let model = opened(EffectLog())
         model.perform(.openPage(.agents))
         #expect(model.pageHeight == 488 && !model.shrinking, "the root grows into Agents")
@@ -1293,9 +1303,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.highlight(.openPage(.agents))
         #expect(model.agentsReveal == nil, "a root row is not an Agents row")
         model.perform(.openPage(.agents))
+        model.perform(.agents(.openTopic(.more)))
         model.highlight(.agents(.reveal(.claude)))
         #expect(model.agentsReveal == .reveal(.claude) && model.keyFocus == .agents(.reveal(.claude)))
-        model.perform(.agents(.openFolder))
+        model.perform(.agents(.openTopic(.git)))
         #expect(model.agentsReveal == nil, "a page change clears it")
     }
 
@@ -1308,6 +1319,20 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                                                       agentsValue: opened(EffectLog()).agents.rootValue)
             .first { $0.kind == .agents })
         #expect(quiet.value == "Models & permissions" && quiet.dot == nil)
+    }
+
+    @Test func everyAgentsTitleFitsTheHeaderBoxAndALongerLabelIsNotUsed() {
+        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        let labels = HarnessCatalog.all.map { AgentRows.clean($0.label) }
+        let titles = ["Agent settings", "Folder"] + AgentsTopic.allCases.map(\.title)
+            + labels.map(AgentTopics.headerTitle)
+        for title in titles {
+            #expect(width(title) <= SettingsHeader.titleWidth, "\(title) is \(width(title)) pt")
+        }
+        let long = labels.filter { $0.count > AgentTopics.headerLimit }
+        #expect(long.contains { width($0) > SettingsHeader.titleWidth }, "some labels would be cut off")
+        #expect(long.allSatisfy { AgentTopics.headerTitle($0) == "Setting" })
     }
 
     @Test func aSnapshotScrollIsSetOnlyByTheDemo() {
@@ -1698,6 +1723,31 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.opened.value == [AboutInfo.repositoryURL])
         rig.controller.perform(.settings(.quit))
         #expect(rig.quits.value == 1)
+    }
+
+    @Test func rightOnAnAgentsPageOpensWhatTheRowPromisesAndAsksNothing() {
+        let rig = Rig()
+        let snapshot = HarnessSnapshot(
+            harness: AgentHarness.claude, version: "sha256:t",
+            files: [HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")],
+            readings: [])
+        rig.controller.harnessStore = HarnessSettingsStore(demo: [.claude: .loaded(snapshot)])
+        rig.controller.wireSettings()
+        rig.gear()
+        rig.light(.openPage(.agents))
+        rig.press(.right)
+        rig.light(.agents(.openTopic(.model)))
+        rig.press(.right)
+        #expect(rig.model.route == .agents(.topic(.model)))
+        rig.light(.agents(.fold(.model)))
+        rig.press(.right)
+        #expect(rig.model.agents.isExpanded(.model), "Right opens a closed disclosure")
+        rig.press(.right)
+        #expect(rig.model.agents.isExpanded(.model), "and does not close it again")
+        rig.light(.agents(.toggle(HarnessRowID("claude.fast"))))
+        rig.press(.right)
+        #expect(rig.model.route == .agents(.list(HarnessRowID("claude.fast"))))
+        #expect(rig.model.agents.question == nil && rig.model.agents.saving == nil)
     }
 
     @Test func theRightClickMenuStillHasQuitAndOpensConnections() {

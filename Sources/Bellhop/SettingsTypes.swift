@@ -47,7 +47,9 @@ enum SettingsRoute: Equatable {
         case .agents(let route):
             switch route {
             case .home: 2
-            case .folder, .list: 3
+            case .folder: 3
+            case .topic(let topic): topic.parent == nil ? 3 : 4
+            case .list: 5
             }
         }
     }

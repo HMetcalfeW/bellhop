@@ -19,11 +19,13 @@ extension HarnessRowID {
 }
 
 enum AgentsRoute: Equatable {
-    case home, folder, list(HarnessRowID)
+    case home, folder, topic(AgentsTopic), list(HarnessRowID)
 }
 
 enum AgentsAction: Hashable {
     case tab(AgentHarness), openFolder, pickFolder(String?), open(HarnessRowID), retry, reveal(AgentHarness)
+    /// A row that opens a topic, and the disclosure of a topic's folded rows.
+    case openTopic(AgentsTopic), fold(AgentsTopic)
     /// The choice at this position among the open choice page's choices, a switch, and the two buttons
     /// of the open question.
     case pick(Int), toggle(HarnessRowID), confirm, cancel
@@ -36,7 +38,7 @@ enum AgentsAction: Hashable {
     /// scroll with the list. The segments and "Try Again" are not.
     var inList: Bool {
         switch self {
-        case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle, .confirm, .cancel,
+        case .openFolder, .pickFolder, .open, .reveal, .openTopic, .fold, .pick, .toggle, .confirm, .cancel,
              .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
         case .tab, .retry: false
         }
@@ -47,7 +49,7 @@ enum AgentsAction: Hashable {
     /// confirm a loosening change.
     var isRow: Bool {
         switch self {
-        case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle: true
+        case .openFolder, .pickFolder, .open, .reveal, .openTopic, .fold, .pick, .toggle: true
         case .tab, .retry, .confirm, .cancel,
              .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
@@ -56,8 +58,8 @@ enum AgentsAction: Hashable {
     /// The row opens a page: Right performs it.
     var hasChevron: Bool {
         switch self {
-        case .openFolder, .open: true
-        case .tab, .pickFolder, .retry, .reveal, .pick, .toggle, .confirm, .cancel,
+        case .openFolder, .open, .openTopic: true
+        case .tab, .pickFolder, .retry, .reveal, .fold, .pick, .toggle, .confirm, .cancel,
              .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
     }
@@ -1092,12 +1094,14 @@ final class AgentsSettingsModel {
     private(set) var writeStatus: AgentsResultStatus?
     /// The choice page that is open: the page `AgentsAction.pick` means.
     private(set) var openChoice: HarnessRowID?
+    /// The topics whose folded rows are shown.
+    private var expanded: Set<AgentsTopic> = []
 
     /// The agents the page lists, in the registry's order.
     let roster: [AgentDescriptor]
 
     private let liveFolders: () -> [String]
-    private let home: String
+    private let homeDirectory: String
     private let fileExists: (String) -> Bool
     private let revealFile: (URL) -> Void
     private let catalog: (String) -> HarnessSetting?
@@ -1114,7 +1118,7 @@ final class AgentsSettingsModel {
         self.store = store
         self.restart = restart
         liveFolders = folders
-        self.home = home
+        homeDirectory = home
         self.fileExists = fileExists
         revealFile = reveal
         self.catalog = catalog
@@ -1129,6 +1133,7 @@ final class AgentsSettingsModel {
     /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two.
     func settingsDidOpen(pageIsOpen: Bool = false) {
         folder = nil
+        expanded = []
         // The island closed on a question or a result: neither is there when it comes back. A restart that
         // is running, or failed, is not a question: it stays, and a finished one is dropped.
         question = nil
@@ -1138,6 +1143,14 @@ final class AgentsSettingsModel {
         for harness in AgentHarness.allCases where !(pageIsOpen && harness == tab) {
             store.refresh(harness, cwd: nil, force: false, models: false)
         }
+    }
+
+    /// The root row opened the page, or a caller that names an agent: choose the tab, then read.
+    func enter(showing named: AgentHarness? = nil) {
+        tab = AgentTopics.entryTab(named: named, claude: store.last[.claude].flatMap(AgentRows.rootWarning),
+                                   codex: store.last[.codex].flatMap(AgentRows.rootWarning), last: tab)
+        expanded = []
+        pageDidOpen()
     }
 
     /// The Agents page opened: read the shown harness, forced, with `model/list`.
@@ -1207,9 +1220,9 @@ final class AgentsSettingsModel {
 
     /// `~` for the home folder, so a path reads as the owner writes it.
     func shortPath(_ path: String) -> String {
-        guard home.count > 1, !home.isEmpty else { return path }
-        if path == home { return "~" }
-        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        guard homeDirectory.count > 1 else { return path }
+        if path == homeDirectory { return "~" }
+        return path.hasPrefix(homeDirectory + "/") ? "~" + path.dropFirst(homeDirectory.count) : path
     }
 
     /// Distinct folders of live sessions, newest first, at most eight.
@@ -1238,13 +1251,66 @@ final class AgentsSettingsModel {
         snapshot.flatMap { AgentRows.choicePage(id, tab, in: $0, catalog: catalog) }
     }
 
-    /// A choice page, if any, else a list: the page the `list` route shows.
     func title(for route: AgentsRoute) -> String {
-        switch route {
-        case .home: "Agents"
+        let page = "Agent settings"
+        return switch route {
+        case .home: page
         case .folder: "Folder"
-        case .list(let id): choicePage(id)?.title ?? listPage(id)?.title ?? "Agents"
+        case .topic(let topic): topic.title
+        case .list(let id): detail(id)?.headerTitle ?? page
         }
+    }
+
+    // MARK: Home, topics and details
+
+    /// The folder on the page as the builders draw it; nil is "Your defaults".
+    private var shownFolder: String? { folder == nil ? nil : folderValue }
+
+    var home: AgentHomePage? { snapshot.map { AgentTopics.home(tab, $0, folder: shownFolder) } }
+
+    func topicPage(_ topic: AgentsTopic) -> AgentTopicPage? {
+        snapshot.map {
+            AgentTopics.page(topic, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
+                             saving: saving?.row)
+        }
+    }
+
+    /// The page of one setting, which the `list` route shows.
+    func detail(_ id: HarnessRowID) -> AgentDetailPage? {
+        snapshot.flatMap {
+            AgentTopics.detail(id, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
+                               saving: saving?.row, catalog: catalog)
+        }
+    }
+
+    func isExpanded(_ topic: AgentsTopic) -> Bool { expanded.contains(topic) }
+
+    /// The setting rows the topic page draws now: the folded ones only while they are shown.
+    private func drawnRows(_ topic: AgentsTopic) -> [AgentTopicRow] {
+        guard let page = topicPage(topic) else { return [] }
+        return page.rows + (isExpanded(topic) ? page.folded : [])
+    }
+
+    /// The first row the open disclosure shows; nil while it is closed.
+    func firstRevealed(_ topic: AgentsTopic) -> AgentsAction? {
+        isExpanded(topic) ? topicPage(topic)?.folded.first?.keyAction : nil
+    }
+
+    /// The row that opened `route`, as the page Back returns to draws it now; nil when it draws none.
+    func opener(of route: AgentsRoute) -> AgentsAction? {
+        switch route {
+        case .home: nil
+        case .folder: .openFolder
+        case .topic(let topic): .openTopic(topic)
+        case .list(let id):
+            AgentTopics.topic(of: id).flatMap { drawnRows($0).first { $0.detail == id }?.keyAction }
+        }
+    }
+
+    /// The switch of a setting's own page, while it is a target.
+    private func detailSwitch(_ id: HarnessRowID) -> AgentsAction? {
+        guard case .toggle(let row)? = detail(id)?.body, row.action == .toggle(id) else { return nil }
+        return row.action
     }
 
     /// Whether a choice page's choices are targets: not while a write runs, a read failed or a
@@ -1378,18 +1444,36 @@ final class AgentsSettingsModel {
 
     // MARK: Keys
 
-    /// Every row of the page in order, on screen or not, for Down and Up: on `home`, the Folder row,
-    /// every row that is a target, then the reveal row. Information and locked rows are skipped.
+    /// Every row of the page in order, on screen or not, for Down and Up. A topic lists its rows, the
+    /// disclosure, the rows it shows, then on More settings its links and the reveal row.
     func keyRows(for route: AgentsRoute) -> [AgentsAction] {
         switch route {
         case .home:
-            return [.openFolder] + groups.flatMap(\.rows).compactMap(\.action)
-                + (revealTitle == nil ? [] : [.reveal(tab)])
+            return [.openFolder] + (home?.rows.map { .openTopic($0.topic) } ?? [])
         case .folder:
             return folderRows.map { .pickFolder($0.path) }
+        case .topic(let topic):
+            guard let page = topicPage(topic) else { return [] }
+            var rows = page.rows.compactMap(\.keyAction)
+            if !page.folded.isEmpty { rows.append(.fold(topic)) }
+            if isExpanded(topic) { rows += page.folded.compactMap(\.keyAction) }
+            rows += page.links.map { .openTopic($0.topic) }
+            if topic == .more, revealTitle != nil { rows.append(.reveal(tab)) }
+            return rows
         case .list(let id):
-            guard let page = choicePage(id), choicesAreTargets(page) else { return [] }
-            return page.rows.compactMap(\.option).map { .pick($0) }
+            guard let page = choicePage(id) else { return detailSwitch(id).map { [$0] } ?? [] }
+            return choicesAreTargets(page) ? page.rows.compactMap(\.option).map { .pick($0) } : []
+        }
+    }
+
+    /// What Right does on a highlighted row of `page`: what the row promises. A switch row of a topic
+    /// opens its setting's page, so Right asks nothing.
+    func rightAction(of action: AgentsAction, on page: AgentsRoute) -> AgentsAction? {
+        if action.hasChevron { return action }
+        switch (page, action) {
+        case (.topic, .toggle(let id)): return .open(id)
+        case (.topic, .fold(let topic)): return isExpanded(topic) ? nil : action
+        default: return nil
         }
     }
 
@@ -1446,6 +1530,7 @@ final class AgentsSettingsModel {
         switch action {
         case .tab(let harness):
             tab = harness
+            expanded = []
             refreshPage()
             return nil
         case .openFolder:
@@ -1453,14 +1538,18 @@ final class AgentsSettingsModel {
         case .pickFolder(let path):
             guard path == nil || path == folder || folderChoices.contains(path ?? "") else { return nil }
             folder = path
+            expanded = []
             refreshPage()
             return .home
         case .open(let id):
-            if choicePage(id) != nil {
-                openChoice = id
-                return .list(id)
-            }
-            return listPage(id) == nil ? nil : .list(id)
+            guard detail(id) != nil else { return nil }
+            openChoice = choicePage(id) == nil ? nil : id
+            return .list(id)
+        case .openTopic(let topic):
+            return .topic(topic)
+        case .fold(let topic):
+            expanded.formSymmetricDifference([topic])
+            return nil
         case .retry:
             refreshPage()
             return nil
@@ -1484,30 +1573,56 @@ final class AgentsSettingsModel {
             return nil
         case .folder:
             return .home
-        case .list:
+        case .topic(let topic):
+            expanded.remove(topic)
+            return topic.parent.map(AgentsRoute.topic) ?? .home
+        case .list(let id):
             openChoice = nil
-            return .home
+            return AgentTopics.topic(of: id).map(AgentsRoute.topic) ?? .home
         }
     }
 
     // MARK: Changes
 
     /// Whether `action` is valid on `page`: the one place that says which actions each Agents page draws a
-    /// target for. A choice's actions belong to the choice page that is open.
+    /// target for. A choice's actions belong to the choice page that is open, and a switch's question to
+    /// the page that draws its row.
     func accepts(_ action: AgentsAction, on page: AgentsRoute) -> Bool {
-        switch (page, action) {
-        case (.home, .tab), (.home, .openFolder), (.home, .open), (.home, .retry), (.home, .reveal),
-             (.home, .toggle), (.home, .confirm), (.home, .cancel),
-             (.home, .restart), (.home, .confirmRestart), (.home, .cancelRestart), (.home, .resumeAgain),
-             (.home, .dismissRestart):
-            return true
-        case (.folder, .pickFolder):
-            return true
-        case (.list(let id), .pick), (.list(let id), .confirm), (.list(let id), .cancel):
-            return id == openChoice
-        default:
-            return false
+        switch page {
+        case .home:
+            switch action {
+            case .tab, .openFolder, .retry,
+                 .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
+            case .openTopic(let topic): AgentsTopic.homeList.contains(topic)
+            default: false
+            }
+        case .folder:
+            if case .pickFolder = action { true } else { false }
+        case .topic(let topic):
+            switch action {
+            case .open(let id): drawnRows(topic).contains { $0.detail == id }
+            case .toggle(let id): drawnRows(topic).contains { $0.row.action == .toggle(id) }
+            case .fold(let folded): folded == topic && topicPage(topic)?.folded.isEmpty == false
+            case .confirm, .cancel: asksSwitch(in: drawnRows(topic).map(\.id))
+            case .openTopic(let child): child.parent == topic
+            case .reveal: topic == .more
+            case .retry: true
+            default: false
+            }
+        case .list(let id):
+            switch action {
+            case .pick: id == openChoice
+            case .confirm, .cancel: id == openChoice || asksSwitch(in: [id])
+            case .toggle(let asked): asked == id && detailSwitch(id) != nil
+            case .retry: true
+            default: false
+            }
         }
+    }
+
+    /// Whether the open question is a switch's, under one of these rows.
+    private func asksSwitch(in rows: [HarnessRowID]) -> Bool {
+        question.map { $0.option == nil && rows.contains($0.row) } ?? false
     }
 
     /// A choice was picked: when it is not what the user's file holds, the question opens under it. A

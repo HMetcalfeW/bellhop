@@ -147,6 +147,9 @@ private let everyRestartAction: [AgentsAction] = [
             #expect(page.accepts(action, on: .home), "\(action)")
             #expect(!page.accepts(action, on: .folder), "\(action)")
             #expect(!page.accepts(action, on: list), "\(action)")
+            for other in AgentsTopic.allCases.map(AgentsRoute.topic) + [.list(HarnessRowID("claude.fast"))] {
+                #expect(!page.accepts(action, on: other), "\(action) on \(other)")
+            }
         }
     }
 }

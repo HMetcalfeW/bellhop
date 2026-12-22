@@ -58,6 +58,8 @@ struct AgentsSettingsView: View {
                            snapshotOffset: snapshotOffset)
         case .folder:
             AgentsFolderPage(model: model, ui: ui, targets: targets, reveal: reveal)
+        case .topic:
+            EmptyView()
         case .list(let id):
             if model.choicePage(id) != nil {
                 AgentsChoicePageView(model: model, id: id, ui: ui, targets: targets, reveal: reveal,

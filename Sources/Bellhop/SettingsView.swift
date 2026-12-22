@@ -243,6 +243,7 @@ private extension AgentsRoute {
         switch self {
         case .home: "home"
         case .folder: "folder"
+        case .topic(let topic): "topic-\(topic.rawValue)"
         case .list: "list"
         }
     }
@@ -315,8 +316,8 @@ struct SettingsHeader: View {
         .frame(height: ui.notch.height)
     }
 
-    /// A title ends by x 172 and truncates at its tail.
-    static let titleWidth: CGFloat = 116
+    /// A title ends by x 174, short of the widest notch, and truncates at its tail.
+    static let titleWidth: CGFloat = 118
 }
 
 /// "● Codex · Finished" at the far side of the camera, in the picker and the editor. It is 160 pt

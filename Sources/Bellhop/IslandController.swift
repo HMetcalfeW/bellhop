@@ -4407,7 +4407,7 @@ final class IslandController: NSObject {
             else if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
         case .right:
             if clip { adjustFocusedClipControl(model, .increase) }
-            else if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
+            else if let row = highlightedSettingsRow(model), let next = model.rightAction(of: row) { performSettings(next) }
         }
     }
 

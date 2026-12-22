@@ -2385,12 +2385,14 @@ private final class Rig {
 
     @Test func aChoiceRowOpensItsPageThroughTheSettingsModel() {
         let (model, _) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         #expect(model.route == .agents(.list(modelRow)))
     }
 
     @Test func aPickAsksAndAConfirmWritesOnceThroughTheStore() throws {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         model.perform(.agents(.pick(opus(model))))
         #expect(model.agents.question != nil)
@@ -2404,8 +2406,9 @@ private final class Rig {
         #expect(writes(fake).count == 1, "the question is gone and a write is running")
     }
 
-    @Test func aSwitchClickAsksOnHomeAndAConfirmWrites() throws {
+    @Test func aSwitchClickAsksOnItsTopicAndAConfirmWrites() throws {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.toggle(fast)))
         #expect(model.agents.question?.row == fast)
         model.perform(.agents(.confirm))
@@ -2434,6 +2437,7 @@ private final class Rig {
         model.perform(.agents(.toggle(fast)))
         #expect(model.agents.question == nil, "the Folder page draws neither")
         model.perform(.back)
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         model.perform(.agents(.pick(opus(model))))
         model.perform(.back)  // Back closes the question and the page
@@ -2453,6 +2457,7 @@ private final class Rig {
 
     @Test func returnOnTheAskedChoiceConfirmsAndOnAnotherChoiceDoesNot() {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         let index = opus(model)
         #expect(model.activation(of: .agents(.pick(index))) == .agents(.pick(index)), "nothing asked yet")
@@ -2465,6 +2470,7 @@ private final class Rig {
 
     @Test func escapeAndLeftCloseTheQuestionBeforeTheyGoBack() {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         model.perform(.agents(.pick(opus(model))))
         #expect(model.keyBack() == nil, "the question closed")
@@ -2475,6 +2481,7 @@ private final class Rig {
 
     @Test func movingTheHighlightClosesAQuestionThatBelongsToAnotherRow() {
         let (model, _) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         let index = opus(model)
         model.perform(.agents(.pick(index)))
@@ -2486,11 +2493,318 @@ private final class Rig {
 
     @Test func closingTheIslandClosesAnOpenQuestion() {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.toggle(fast)))
         #expect(model.agents.question != nil)
         model.islandClosed()
         #expect(model.agents.question == nil)
         model.perform(.agents(.confirm))
         #expect(writes(fake).isEmpty)
+    }
+}
+
+// MARK: - Agent settings routing
+
+/// Which action each page takes, where Back and the keys lead, and what the disclosure keeps.
+@MainActor @Suite struct AgentsSettingsViaSettingsModelRoutingTests {
+    private let modelRow = HarnessRowID("claude.model")
+    private let fast = HarnessRowID("claude.fast")
+    private let web = HarnessRowID("codex.web")
+    private let server = HarnessRowID("codex.mcp", "linear")
+
+    private func snapshot(_ harness: AgentHarness, _ readings: [HarnessReading]) -> HarnessSnapshot {
+        HarnessSnapshot(harness: harness, version: "sha256:t",
+                        files: [HarnessFile(layer: .user, path: "/Users/you/.\(harness.rawValue)/"
+                            + (harness == .claude ? "settings.json" : "config.toml"), state: "ok")],
+                        readings: readings)
+    }
+
+    private func held(_ id: String, _ value: HarnessValue, instance: String? = nil) -> HarnessReading {
+        var reading = HarnessReading(id: id, instance: instance, value: value, origin: .user,
+                                     layers: [HarnessLayerValue(layer: .user, value: value)])
+        if instance != nil { reading.inUserFile = true }
+        return reading
+    }
+
+    private var claude: HarnessSnapshot { snapshot(.claude, [held("claude.model", .string("fable"))]) }
+    private var codex: HarnessSnapshot {
+        snapshot(.codex, [held("codex.web", .string("cached")), held("codex.mcp", .bool(false), instance: "linear")])
+    }
+
+    /// The settings menu at its root over a store whose reads are answered here.
+    private func rig(claude first: HarnessSnapshot? = nil,
+                     codex second: HarnessSnapshot? = nil) -> (SettingsModel, FakeHarnessRunner) {
+        let fake = FakeHarnessRunner()
+        let agents = AgentsSettingsModel(
+            store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner),
+            folders: { ["/Users/you/work/site"] }, home: "/Users/you")
+        let model = SettingsModel.demo(route: .root, agents: agents)
+        agents.settingsDidOpen()
+        fake.answer(0, 0, harnessJSON(first ?? claude))
+        fake.answer(1, 0, harnessJSON(second ?? codex))
+        return (model, fake)
+    }
+
+    /// Opens the page from the root row and answers its forced read.
+    private func enter(_ model: SettingsModel, _ fake: FakeHarnessRunner) {
+        model.perform(.openPage(.agents))
+        let shown = model.agents.tab == .claude ? claude : codex
+        fake.answer(fake.calls.count - 1, 0, harnessJSON(shown))
+    }
+
+    private func show(_ harness: AgentHarness, _ model: SettingsModel, _ fake: FakeHarnessRunner) {
+        model.perform(.agents(.tab(harness)))
+        fake.answer(fake.calls.count - 1, 0, harnessJSON(harness == .claude ? claude : codex))
+    }
+
+    private func writes(_ fake: FakeHarnessRunner) -> [[String]] {
+        fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" }
+    }
+
+    private func option(_ value: HarnessValue, of id: HarnessRowID, _ model: SettingsModel) -> Int {
+        guard let shown = model.agents.snapshot, let setting = HarnessCatalog.setting(id.setting),
+              let index = HarnessCatalog.options(for: setting, instance: id.instance, in: shown)
+                .firstIndex(where: { $0.value == value }) else { return -1 }
+        return index
+    }
+
+    private var everyAction: [AgentsAction] {
+        [.tab(.codex), .openFolder, .pickFolder(nil), .retry, .reveal(.claude), .pick(0), .confirm, .cancel,
+         .open(modelRow), .open(fast), .open(HarnessRowID("claude.hooks")), .open(HarnessRowID("claude.rules")),
+         .toggle(fast), .restart("a"), .confirmRestart, .cancelRestart, .resumeAgain("a"), .dismissRestart("a")]
+            + AgentsTopic.allCases.flatMap { [.openTopic($0), .fold($0)] }
+    }
+
+    @Test func eachPageAcceptsExactlyTheActionsItDraws() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        let agents = model.agents
+        let restarts: [AgentsAction] = [.restart("a"), .confirmRestart, .cancelRestart, .resumeAgain("a"),
+                                        .dismissRestart("a")]
+        func check(_ route: AgentsRoute, _ expected: [AgentsAction], sourceLocation: SourceLocation = #_sourceLocation) {
+            for action in everyAction {
+                #expect(agents.accepts(action, on: route) == expected.contains(action), "\(action) on \(route)",
+                        sourceLocation: sourceLocation)
+            }
+        }
+        check(.home, [.tab(.codex), .openFolder, .retry] + restarts + AgentsTopic.homeList.map { .openTopic($0) })
+        check(.folder, [.pickFolder(nil)])
+        check(.topic(.model), [.open(modelRow), .open(fast), .toggle(fast), .fold(.model), .retry])
+        check(.topic(.tools), [.open(HarnessRowID("claude.hooks")), .retry]
+              + (agents.topicPage(.tools)?.folded.isEmpty == false ? [.fold(.tools)] : []))
+        check(.topic(.more), [.reveal(.claude), .retry] + AgentsTopic.moreList.map { .openTopic($0) })
+        model.perform(.agents(.openTopic(.model)))
+        model.perform(.agents(.open(modelRow)))
+        check(.list(modelRow), [.pick(0), .confirm, .cancel, .retry])
+        check(.list(fast), [.toggle(fast), .retry])
+    }
+
+    @Test func aSwitchQuestionIsAnsweredOnlyOnAPageThatDrawsItsRow() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        model.perform(.agents(.toggle(fast)))
+        let agents = model.agents
+        for action in [AgentsAction.confirm, .cancel] {
+            #expect(agents.accepts(action, on: .topic(.model)))
+            #expect(agents.accepts(action, on: .list(fast)))
+            for route in [AgentsRoute.home, .folder, .topic(.tools), .topic(.more), .list(modelRow)] {
+                #expect(!agents.accepts(action, on: route), "\(action) on \(route)")
+            }
+        }
+    }
+
+    @Test func aFoldedRowIsNoTargetUntilTheDisclosureShowsIt() throws {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        let hidden = try #require(model.agents.topicPage(.model)?.folded.first?.id)
+        model.perform(.agents(.open(hidden)))
+        #expect(model.route == .agents(.topic(.model)))
+        model.perform(.agents(.fold(.model)))
+        #expect(model.agentsReveal == .open(hidden), "the first row it shows is scrolled into view")
+        model.perform(.agents(.open(hidden)))
+        #expect(model.route == .agents(.list(hidden)))
+        model.perform(.back)
+        #expect(model.route == .agents(.topic(.model)) && model.agents.isExpanded(.model),
+                "the disclosure stays open through a setting's page")
+        #expect(model.agentsReveal == .open(hidden) && model.keyRows.contains(.agents(.open(hidden))))
+    }
+
+    @Test func theDisclosureClosesAgainAndItsQuestionGoesWithIt() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        let closed = model.keyRows
+        model.perform(.agents(.toggle(fast)))
+        model.perform(.agents(.fold(.model)))
+        #expect(model.agents.question == nil)
+        #expect(model.keyRows.count > closed.count)
+        model.perform(.agents(.fold(.model)))
+        #expect(model.keyRows == closed && !model.agents.isExpanded(.model))
+        #expect(model.agentsReveal == nil)
+    }
+
+    @Test func backOutOfATopicATabAFolderAndReopeningCloseTheDisclosure() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        func open() {
+            model.perform(.agents(.openTopic(.model)))
+            #expect(!model.agents.isExpanded(.model))
+            model.perform(.agents(.fold(.model)))
+            #expect(model.agents.isExpanded(.model))
+        }
+        open()
+        model.perform(.back)
+        #expect(!model.agents.isExpanded(.model), "Back out of the topic")
+        open()
+        model.agents.perform(.tab(.codex))
+        #expect(!model.agents.isExpanded(.model), "a tab")
+        model.agents.perform(.tab(.claude))
+        fake.answer(fake.calls.count - 1, 0, harnessJSON(claude))
+        model.agents.perform(.fold(.model))
+        model.agents.perform(.pickFolder("/Users/you/work/site"))
+        #expect(!model.agents.isExpanded(.model), "a folder")
+        model.agents.perform(.fold(.model))
+        model.islandClosed()
+        model.perform(.open)
+        #expect(!model.agents.isExpanded(.model), "settings opened again")
+    }
+
+    @Test func backReturnsToTheRowThatOpenedThePageWithKeyFocusOnlyForTheKeyboard() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openFolder))
+        model.perform(.back)
+        #expect(model.agentsReveal == .openFolder && model.returnedAgentsRow == .openFolder)
+        #expect(model.keyFocus == nil, "the pointer was in use")
+        model.perform(.agents(.openTopic(.more)))
+        #expect(model.returnedAgentsRow == nil, "only the return lands there")
+        model.perform(.agents(.openTopic(.git)))
+        model.perform(.back)
+        #expect(model.route == .agents(.topic(.more)) && model.agentsReveal == .openTopic(.git))
+        #expect(model.keyFocus == nil)
+        model.perform(.back)
+        #expect(model.route == .agents(.home) && model.agentsReveal == .openTopic(.more))
+
+        // Opened with the keyboard: the focus comes back, although the new page had none.
+        model.highlight(.agents(.openTopic(.model)))
+        model.perform(.agents(.openTopic(.model)))
+        #expect(model.keyFocus == nil)
+        model.highlight(.agents(.toggle(fast)))
+        model.perform(model.rightAction(of: .agents(.toggle(fast))) ?? .back)
+        model.perform(.back)
+        #expect(model.keyFocus == .agents(.toggle(fast)) && model.agentsReveal == .toggle(fast))
+        model.perform(.back)
+        #expect(model.keyFocus == .agents(.openTopic(.model)))
+        model.perform(.back)
+        #expect(model.route == .root && model.returnedAgentsRow == nil)
+    }
+
+    @Test func returnAndSpaceOnATopicSwitchAsk() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        let row = SettingsAction.agents(.toggle(fast))
+        model.highlight(row)
+        #expect(model.activation(of: row) == row && model.spaceAction(of: row) == row)
+        model.perform(model.activation(of: row))
+        #expect(model.agents.question?.row == fast)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func noKeyConfirmsALooseningSwitchFromATopicOrItsPage(onDetail: Bool) throws {
+        let (model, fake) = rig()
+        enter(model, fake)
+        show(.codex, model, fake)
+        model.perform(.agents(.openTopic(.tools)))
+        if onDetail { model.perform(.agents(.open(server))) }
+        let row = SettingsAction.agents(.toggle(server))
+        model.highlight(row)
+        model.perform(model.activation(of: row))
+        #expect(try #require(model.agents.question).pointerOnly)
+        for _ in 0..<2 {
+            model.perform(model.activation(of: row))
+            model.perform(model.spaceAction(of: row))
+        }
+        #expect(writes(fake).isEmpty && model.agents.saving == nil)
+        #expect(model.agents.question?.row == server, "still asking")
+        model.perform(.agents(.confirm))
+        #expect(writes(fake).count == 1, "a click or an accessibility press confirms it")
+    }
+
+    @Test func noKeyConfirmsALooseningChoice() throws {
+        let (model, fake) = rig()
+        enter(model, fake)
+        show(.codex, model, fake)
+        model.perform(.agents(.openTopic(.tools)))
+        model.perform(.agents(.open(web)))
+        let row = SettingsAction.agents(.pick(option(.string("live"), of: web, model)))
+        model.highlight(row)
+        model.perform(model.activation(of: row))
+        #expect(try #require(model.agents.question).pointerOnly)
+        model.perform(model.activation(of: row))
+        model.perform(model.spaceAction(of: row))
+        #expect(writes(fake).isEmpty && model.agents.saving == nil)
+    }
+
+    @Test func rightOpensOnlyWhatARowPromises() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        #expect(model.rightAction(of: .agents(.toggle(fast))) == .agents(.open(fast)))
+        #expect(model.rightAction(of: .agents(.open(modelRow))) == .agents(.open(modelRow)))
+        #expect(model.rightAction(of: .agents(.fold(.model))) == .agents(.fold(.model)))
+        #expect(model.rightAction(of: .agents(.reveal(.claude))) == nil)
+        model.perform(.agents(.fold(.model)))
+        #expect(model.rightAction(of: .agents(.fold(.model))) == nil, "Right does not close it")
+        model.perform(.agents(.open(fast)))
+        #expect(model.rightAction(of: .agents(.toggle(fast))) == nil, "a setting's own switch opens nothing")
+        #expect(model.keyRows == [.agents(.toggle(fast))])
+    }
+
+    @Test func aWriteConfirmedOnATopicOrASettingPageReachesTheStoreOnceAndStaysThere() {
+        for onDetail in [false, true] {
+            let (model, fake) = rig()
+            enter(model, fake)
+            model.perform(.agents(.openTopic(.model)))
+            if onDetail { model.perform(.agents(.open(fast))) }
+            let page = model.route
+            model.perform(.agents(.toggle(fast)))
+            model.perform(.agents(.confirm))
+            model.perform(.agents(.confirm))
+            #expect(writes(fake).count == 1)
+            fake.answer(fake.calls.count - 1, 0, #"{"status":"ok","file":"settings.json","version":"sha256:two"}"#)
+            #expect(model.agents.writeStatus != nil && model.route == page, "\(page)")
+            model.perform(.back)
+            #expect(model.agents.writeStatus == nil)
+        }
+    }
+
+    @Test func theRootRowOpensTheOneWarnedAgentAndReopeningKeepsTheTab() {
+        let warned = snapshot(.codex, [held("codex.approval", .string("never"))])
+        let (model, fake) = rig(codex: warned)
+        model.perform(.openPage(.agents))
+        #expect(model.agents.tab == .codex)
+        model.agents.perform(.tab(.claude))
+        model.islandClosed()
+        model.perform(.open)
+        #expect(model.route == .agents(.home) && model.agents.tab == .claude, "a kept page keeps its tab")
+        model.perform(.back)
+        model.perform(.openPage(.agents))
+        #expect(model.agents.tab == .codex)
+        #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
+    }
+
+    @Test func withNoWarningTheLastTabIsKeptAndANamedAgentWins() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        show(.codex, model, fake)
+        model.perform(.back)
+        model.perform(.openPage(.agents))
+        #expect(model.agents.tab == .codex)
+        model.agents.enter(showing: .claude)
+        #expect(model.agents.tab == .claude)
     }
 }
