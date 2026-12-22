@@ -315,8 +315,9 @@ import Testing
             }
         }
         mounted.host.rootView.phase = 2
-        let peekStaysStill = try mounted.pixels().bytes == peek.bytes
-        #expect(peekStaysStill)
+        _ = try await mounted.waitForFrame("Peek uses the same moving reflection") {
+            $0.peakDifference(from: peek) > 35
+        }
     }
 
     @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
@@ -330,16 +331,23 @@ import Testing
         let stationary = MountedView(LiveSurface(size: size, appearance: appearance), size: bounds)
         let moving = MountedView(LiveSurface(size: size, appearance: appearance, animate: true), size: bounds)
         let still = try await stationary.waitForFrame("The motion-off field is painted", until: hasGlacierField)
-        let first = try await moving.waitForFrame("The live clock paints a rim on the loaded field") {
-            hasGlacierField($0) && $0.peakDifference(from: still) > 60
+        let first = try await moving.waitForFrame("The live clock paints a glint on the loaded field") { frame in
+            hasGlacierField(frame) && (0..<frame.height).contains { y in
+                (0..<frame.width).contains { x in frame.lumaGain(from: still, atX: x, y: y) > 6 }
+            }
         }
-        let second = try await moving.waitForFrame("The timeline advances without an environment update") {
-            $0.peakDifference(from: first) > 45 && $0.peakDifference(from: still) > 60
+        let second = try await moving.waitForFrame("The glint moves away from a previously bright pixel") { frame in
+            (0..<frame.height).contains { y in
+                (0..<frame.width).contains { x in
+                    first.lumaGain(from: still, atX: x, y: y) > 6 &&
+                        first.lumaGain(from: frame, atX: x, y: y) > 2
+                }
+            }
         }
 
         let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(.expanded))
         let edge = shape.path(in: CGRect(origin: .zero, size: bounds))
-            .strokedPath(StrokeStyle(lineWidth: 14, lineJoin: .round))
+            .strokedPath(StrokeStyle(lineWidth: 22, lineJoin: .round))
         let xScale = bounds.width / CGFloat(second.width)
         let yScale = bounds.height / CGFloat(second.height)
         let changesOutsideRim = (0..<second.height).contains { y in
@@ -363,15 +371,15 @@ import Testing
         let mounted = MountedView(LiveSurface(size: size, appearance: appearance, control: true),
                                   size: CGSize(width: size.width + 2 * ear, height: size.height))
         let still = try await mounted.waitForFrame("The field behind the native control is painted", until: hasGlacierField)
-        let point = CGPoint(x: ear + 1, y: size.height / 2)
+        let point = CGPoint(x: ear + 0.5, y: size.height / 2)
         let control = try #require(mounted.host.hitTest(point) as? RimTestButton.NativeButton)
 
-        mounted.host.rootView.phase = 3.5
+        mounted.host.rootView.phase = 5.6
         mounted.host.rootView.animate = true
         _ = try await mounted.waitForFrame("The rim is painted across the control's edge") { frame in
             let x = Int(point.x * CGFloat(frame.width) / mounted.host.bounds.width)
             let y = Int(point.y * CGFloat(frame.height) / mounted.host.bounds.height)
-            return frame.difference(from: still, atX: x, y: y) > 20
+            return frame.lumaGain(from: still, atX: x, y: y) > 20
         }
         #expect(mounted.host.hitTest(point) === control)
     }
@@ -388,11 +396,9 @@ import Testing
     func expandedAppearancePreviewPaintsMovingRimWhenItInheritsMotion() async throws {
         let housing = LiveAppearancePreview.housing
         let appearance = LiveAppearancePreview.preferences
-        let sample = AgentSession(id: "preview-row", at: .distantPast)
-        let rowHeight = SessionRowLayout(sample, detail: appearance.detail).height
-        let body = CGSize(width: 424, height: housing.height + 8 + 2 * rowHeight)
+        let body = LiveAppearancePreview.expandedBody
         try await preloadSurface(size: body, housing: housing, preferences: appearance)
-        let mounted = MountedView(LiveAppearancePreview(), size: CGSize(width: 480, height: 160))
+        let mounted = MountedView(LiveAppearancePreview(mode: .expanded), size: CGSize(width: 480, height: 160))
         let still = try await mounted.waitForFrame("The static Ember preview field is painted") { pixels in
             pixels.hasPixel(x: (pixels.width / 15)..<(pixels.width / 8),
                             y: (pixels.height / 3)..<(2 * pixels.height / 3)) {
@@ -417,7 +423,138 @@ import Testing
         }
     }
 
-    private func preloadSurface(size: CGSize, mode: IslandMode = .expanded, housing: CGSize = LiveSurface.housing,
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                   "The live preview disables gradients while Increase Contrast is on"))
+    func mountedPeekAppearancePreviewPaintsItsRimAndRespectsParentMotion() async throws {
+        let body = CGSize(width: 480, height: 125)
+        let housing = LiveAppearancePreview.housing
+        let appearance = LiveAppearancePreview.preferences
+        try await preloadSurface(size: body, mode: .peek, housing: housing, preferences: appearance)
+        let ear = Metrics.ear(.peek)
+        let radius = Metrics.bottomRadius(.peek)
+        let bounds = CGSize(width: body.width + 2 * ear, height: max(body.height, LiveAppearancePreview.expandedBody.height))
+        let staticHost = MountedView(LiveAppearancePreview(mode: .peek), size: bounds)
+        let liveHost = MountedView(LiveAppearancePreview(mode: .peek, animate: true), size: bounds)
+        let quietHost = MountedView(LiveAppearancePreview(mode: .peek, animate: true, quietRail: true), size: bounds)
+        func hasEmberRail(_ frame: Pixels) -> Bool {
+            let scale = CGFloat(frame.width) / bounds.width
+            let bottom = Int(body.height * scale)
+            guard bottom <= frame.height else { return false }
+            return frame.hasPixel(x: Int(0.70 * CGFloat(frame.width))..<Int(0.86 * CGFloat(frame.width)),
+                                  y: (bottom - Int(4 * scale))..<(bottom - Int(scale))) {
+                Int($0[0]) > 80 && Int($0[0]) > Int($0[2]) + 15
+            }
+        }
+        let still = try await staticHost.waitForFrame("Peek's 480×125 Ember field paints the inward rail", until: hasEmberRail)
+        try #require(staticHost.host.bounds.size == bounds)
+
+        let shape = NotchShape(ear: ear, bottomRadius: radius)
+        let outline = shape.path(in: CGRect(x: 0, y: 0, width: bounds.width, height: body.height))
+        let band = outline.strokedPath(StrokeStyle(lineWidth: 8, lineJoin: .round))
+        let scale = CGFloat(still.width) / bounds.width
+        let rows = Int((body.height - radius - 8) * scale)..<Int(body.height * scale)
+        let rail = rows.flatMap { y in
+            (0..<still.width).compactMap { x -> CGPoint? in
+                let center = CGPoint(x: (CGFloat(x) + 0.5) / scale, y: (CGFloat(y) + 0.5) / scale)
+                return outline.contains(center) && band.contains(center) ? CGPoint(x: x, y: y) : nil
+            }
+        }
+        let lowerRightTurn = rail.filter {
+            $0.x >= (bounds.width - ear - radius) * scale && $0.y >= (body.height - radius) * scale
+        }
+        try #require(!lowerRightTurn.isEmpty)
+        func sameDimensions(_ frame: Pixels) -> Bool { frame.width == still.width && frame.height == still.height }
+        func peakGain(_ frame: Pixels, over baseline: Pixels, along points: [CGPoint]) -> Int {
+            points.map { frame.lumaGain(from: baseline, atX: Int($0.x), y: Int($0.y)) }.max() ?? 0
+        }
+
+        let quiet = try await quietHost.waitForFrame("Peek's dimmed Ember rail is painted") { frame in
+            sameDimensions(frame) && hasEmberRail(frame) && peakGain(still, over: frame, along: rail) > 18
+        }
+        let freshDimensions = try liveHost.pixels()
+        try #require(liveHost.host.bounds.size == bounds)
+        try #require(sameDimensions(freshDimensions), "Peek's fresh live mount has the static mount's bitmap dimensions")
+        var freshGain = 0
+        var freshDifference = 0
+        let fresh: Pixels
+        do {
+            fresh = try await liveHost.waitForFrame("Fresh animated Peek lights its lower-right turn at phase 0") { frame in
+                guard sameDimensions(frame) else { return false }
+                freshGain = max(freshGain, peakGain(frame, over: quiet, along: lowerRightTurn))
+                freshDifference = max(freshDifference, frame.peakDifference(from: still))
+                return freshGain > 18
+            }
+        } catch {
+            Issue.record("Peek phase 0 lower-right gain \(freshGain), peak RGB difference \(freshDifference), bitmap \(still.width)×\(still.height)")
+            throw error
+        }
+        staticHost.host.rootView.animate = true
+        let first = try await staticHost.waitForFrame("Enabling motion on the same Peek mount paints phase 0") {
+            sameDimensions($0) && $0.bytes == fresh.bytes
+        }
+        staticHost.host.rootView.phase = 2
+        let second = try await staticHost.waitForFrame("Peek's lower rail moves to a different bright position at phase 2") {
+            sameDimensions($0) && peakGain($0, over: first, along: rail) > 35 && peakGain($0, over: quiet, along: rail) > 18
+        }
+        let textX = (second.width / 4)..<(3 * second.width / 4)
+        let textY = Int(housing.height * scale)..<Int((body.height - radius) * scale)
+        #expect(textY.allSatisfy { y in textX.allSatisfy { x in second.rgb(x, y) == still.rgb(x, y) } })
+        staticHost.host.rootView.animate = false
+        _ = try await staticHost.waitForFrame("Disabling motion at phase 2 restores Peek exactly") {
+            sameDimensions($0) && $0.bytes == still.bytes
+        }
+        staticHost.host.rootView.animate = true
+        _ = try await staticHost.waitForFrame("Peek restores phase 2 on the same mount") {
+            sameDimensions($0) && $0.bytes == second.bytes
+        }
+        staticHost.host.rootView.snapshot = true
+        _ = try await staticHost.waitForFrame("The outer snapshot environment keeps Peek still") {
+            sameDimensions($0) && $0.bytes == still.bytes
+        }
+        staticHost.host.rootView.snapshot = false
+        _ = try await staticHost.waitForFrame("Leaving snapshot mode restores Peek's current phase") {
+            sameDimensions($0) && $0.bytes == second.bytes
+        }
+        staticHost.host.rootView.increasedContrast = true
+        let bottom = Int(body.height * scale) - 1
+        _ = try await staticHost.waitForFrame("Increase Contrast removes Peek's field and moving reflection") { frame in
+            sameDimensions(frame) && (Int(0.69 * CGFloat(frame.width))..<Int(0.87 * CGFloat(frame.width)))
+                .allSatisfy { frame.rgb($0, bottom) == [0, 0, 0] }
+        }
+    }
+
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                   "The live surface disables gradients while Increase Contrast is on"))
+    func collapsedSurfacePaintsMovingWingsAroundAStaticHousing() async throws {
+        let size = CGSize(width: 290, height: 37)
+        let appearance = IslandAppearance(AppearancePreferences(palette: .glacier, finish: .rim))
+        let housing = CGSize(width: 200, height: 37)
+        try await preloadSurface(size: size, mode: .collapsed, housing: housing, preferences: appearance.preferences)
+        let bounds = CGSize(width: size.width + 2 * Metrics.ear(.collapsed), height: size.height)
+        let mounted = MountedView(LiveSurface(size: size, appearance: appearance, mode: .collapsed, housing: housing),
+                                  size: bounds)
+        let still = try await mounted.waitForFrame("The static wings are painted", until: hasGlacierField)
+        mounted.host.rootView.phase = 0
+        mounted.host.rootView.animate = true
+        let first = try await mounted.waitForFrame("The first compact reflection is painted") {
+            $0.peakDifference(from: still) > 35
+        }
+        mounted.host.rootView.phase = Motion.rimPeriod / 2
+        let second = try await mounted.waitForFrame("The compact reflection trades wings") {
+            $0.peakDifference(from: first) > 35
+        }
+        let center = second.width / 2
+        let halfHousing = Int(housing.width * CGFloat(second.width) / (2 * bounds.width)) - 1
+        for frame in [first, second] {
+            let camera = (center - halfHousing)..<(center + halfHousing)
+            let cameraLit = frame.hasPixel(x: camera, y: 0..<frame.height) { $0 != [0, 0, 0] }
+            #expect(!cameraLit)
+        }
+        mounted.host.rootView.animate = false
+        _ = try await mounted.waitForFrame("A disabled animation leaves both wings still") { $0.bytes == still.bytes }
+    }
+
+    private func preloadSurface(size: CGSize, mode: IslandMode = .expanded, housing: CGSize = LiveSurface.defaultHousing,
                                 preferences: AppearancePreferences) async throws {
         let request = try #require(IslandSurface.request(size: size, mode: mode, housing: housing,
                                                          preferences: preferences, scale: 1, increasedContrast: false))
@@ -425,10 +562,11 @@ import Testing
     }
 
     private struct LiveSurface: View {
-        nonisolated static let housing = CGSize(width: 60, height: 24)
+        nonisolated static let defaultHousing = CGSize(width: 60, height: 24)
         let size: CGSize
         let appearance: IslandAppearance
         var mode: IslandMode = .expanded
+        var housing: CGSize = LiveSurface.defaultHousing
         var animate = false
         var phase: Double?
         var snapshot = false
@@ -439,7 +577,7 @@ import Testing
             Group {
                 if control { RimTestButton() } else { Color.clear }
             }
-            .modifier(IslandSurface(size: size, mode: mode, housing: Self.housing, preferences: appearance.preferences))
+            .modifier(IslandSurface(size: size, mode: mode, housing: housing, preferences: appearance.preferences))
             .environment(\.displayScale, 1)
             .environment(\.bellhopSnapshot, snapshot)
             .environment(\.bellhopSnapshotContrast, increasedContrast)
@@ -467,15 +605,26 @@ import Testing
     private struct LiveAppearancePreview: View {
         static let housing = CGSize(width: 200, height: 37)
         static let preferences = AppearancePreferences(palette: .ember, finish: .rim, light: .reference, detail: .brief)
+        static var expandedBody: CGSize {
+            let sample = AgentSession(id: "preview-row", at: .distantPast)
+            let rowHeight = SessionRowLayout(sample, detail: preferences.detail).height
+            return CGSize(width: 424, height: housing.height + 8 + 2 * rowHeight)
+        }
+        let mode: AppearancePreviewMode
         var animate = false
         var phase: TimeInterval = 0
+        var snapshot = false
+        var increasedContrast = false
+        var quietRail = false
 
         var body: some View {
-            AppearancePreview(mode: .expanded, preferences: Self.preferences, notch: Self.housing,
+            AppearancePreview(mode: mode, preferences: Self.preferences, notch: Self.housing,
                               housing: Self.housing, contrastFallback: false)
                 .environment(\.displayScale, 1)
                 .environment(\.bellhopAnimate, animate)
-                .environment(\.islandRimDate, Date(timeIntervalSinceReferenceDate: phase))
+                .environment(\.bellhopSnapshot, snapshot)
+                .environment(\.bellhopSnapshotContrast, increasedContrast)
+                .environment(\.islandRimFrame, quietRail ? .quietRail : .fixed(Date(timeIntervalSinceReferenceDate: phase)))
         }
     }
 

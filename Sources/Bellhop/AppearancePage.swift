@@ -293,7 +293,7 @@ struct AppearancePreview: View {
             case .peek:
                 PeekView(session: Self.question, sessions: [Self.question], ui: peekUI,
                          referenceDate: Self.sampleDate.addingTimeInterval(12))
-                    // Use the static fuse so the sample holds still while the user edits.
+                    // Freeze the sample fuse while the user edits. The surface still inherits motion.
                     .environment(\.bellhopSnapshot, true)
                     .environment(\.bellhopAnimate, false)
                     .modifier(IslandSurface(size: peekSize, mode: .peek, housing: housing, preferences: preferences))

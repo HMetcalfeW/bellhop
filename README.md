@@ -185,7 +185,8 @@ For a gradient, choose **Glacier**, **Iris**, **Ember**, **Jade**, **Pearl** or 
 Choose **Custom** to edit and save your own gradient. Pick a **Silk**,
 [Mist](docs/screens/18-appearance-mist-peek.png) or [Rim](docs/screens/18-appearance-rim-no-notch.png)
 finish and adjust **Light** from 10% to 100% in steps of 5%. **Reset** returns to Classic.
-Rim sends moving palette highlights around the open island and the Expanded sample. It stays still with
+Rim sends a palette reflection around the open island and Peek, including both Appearance samples.
+In the collapsed notch, the reflection travels between the visible wings. The rim stays still with
 Reduce Motion or Counts Only.
 
 <p align="center">

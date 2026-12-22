@@ -98,7 +98,7 @@ struct IslandSurface: ViewModifier {
                 .frame(width: size.width, height: size.height)
         } else {
             CachedIslandField(request: request, preferences: preferences, shape: shape,
-                              housingHeight: housing.height, animate: animate)
+                              housing: housing, animate: animate)
         }
     }
 }
@@ -147,7 +147,7 @@ struct CachedIslandField: View, Animatable {
     let request: IslandGradient.Request
     let preferences: AppearancePreferences
     var shape: NotchShape
-    let housingHeight: CGFloat
+    let housing: CGSize
     let animate: Bool
     @State private var display = IslandGradientDisplay()
 
@@ -168,7 +168,7 @@ struct CachedIslandField: View, Animatable {
             .overlay {
                 if let style = IslandRim.Style(appearance: preferences, kind: request.kind,
                                               loadedKind: frame?.request.kind, animate: animate) {
-                    IslandRim(style: style, shape: shape, housingHeight: housingHeight)
+                    IslandRim(style: style, shape: shape, housing: housing)
                         .transition(.identity)
                 }
             }
