@@ -231,9 +231,17 @@ private struct SettingsContent: View {
         case .about: SettingsAboutPage(model: model, ui: ui)
         case .agents(let page):
             AgentsSettingsView(model: model.agents, ui: ui, route: page, targets: AgentsTargets { .settings(.agents($0)) },
-                               reveal: model.agentsReveal, scrollsToEnd: model.agentsScroll.toEnd,
+                               reveal: model.agentsReveal, keyFocus: model.agentsKeyFocus,
+                               returned: model.returnedAgentsRow, scrollsToEnd: model.agentsScroll.toEnd,
                                snapshotOffset: model.agentsScroll.offset)
         }
+    }
+}
+
+private extension SettingsModel {
+    var agentsKeyFocus: AgentsAction? {
+        guard case .agents(let action)? = keyFocus else { return nil }
+        return action
     }
 }
 

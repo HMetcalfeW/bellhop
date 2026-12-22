@@ -668,12 +668,27 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.handle(.close)
         #expect(rig.model.route == .agents(.home), "Esc goes back one level")
         rig.ui.hovered = nil
-        rig.controller.handle(.move(1))
         rig.controller.handle(.activate)
-        #expect(rig.model.route == .agents(.folder), "Return performs the highlighted row")
+        #expect(rig.model.route == .agents(.folder), "Return performs the row Back returned to")
         rig.controller.handle(.left)
         rig.controller.handle(.left)
         #expect(rig.model.route == .root, "Left goes back, home to the root")
+    }
+
+    @Test func downAfterAKeyboardBackGoesToTheRowAfterTheOneThatOpenedThePage() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        for _ in 0..<3 { rig.controller.handle(.move(1)) }
+        #expect(rig.ui.hovered == .settings(.agents(.openTopic(.model))))
+        rig.controller.handle(.right)
+        #expect(rig.model.route == .agents(.topic(.model)))
+        rig.controller.handle(.close)
+        #expect(rig.model.route == .agents(.home))
+        #expect(rig.model.keyFocus == .agents(.openTopic(.model)), "Return would act on the opener")
+        rig.ui.hovered = nil  // the rows moved: nothing is under the pointer
+        rig.controller.handle(.move(1))
+        #expect(rig.ui.hovered == .settings(.agents(.openTopic(.context))))
     }
 
     @Test func thePointerNeverSetsTheRevealAndRightDoesNothingOnARowWithoutAChevron() {
@@ -683,10 +698,11 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.perform(.settings(.agents(.openFolder)))
         #expect(rig.model.route == .agents(.folder) && rig.model.reveal == nil, "a click is not a key")
         rig.controller.perform(.settings(.back))
+        rig.controller.perform(.settings(.agents(.openTopic(.more))))
         rig.ui.hovered = .settings(.agents(.reveal(.claude)))
         rig.model.highlight(.agents(.reveal(.claude)))
         rig.controller.handle(.right)
-        #expect(rig.model.route == .agents(.home), "the reveal row has no chevron")
+        #expect(rig.model.route == .agents(.topic(.more)), "the reveal row has no chevron")
     }
 
     @Test func revealOpensFinderOnTheSnapshotsUserFileAndOnlyWhenItExists() throws {
@@ -698,18 +714,21 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let rig = Rig(harness: claudeStore(userFile: file.path))
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.perform(.settings(.agents(.openTopic(.more))))
         rig.controller.perform(.settings(.agents(.reveal(.claude))))
         #expect(rig.revealed.value == [file])
 
         let missing = Rig(harness: claudeStore(userFile: dir.appendingPathComponent("gone/settings.json").path))
         missing.controller.perform(.settings(.open))
         missing.controller.perform(.settings(.openPage(.agents)))
+        missing.controller.perform(.settings(.agents(.openTopic(.more))))
         missing.controller.perform(.settings(.agents(.reveal(.claude))))
         #expect(missing.revealed.value.isEmpty, "a path that does not exist is never shown")
 
         let other = Rig(harness: claudeStore(userFile: dir.appendingPathComponent("notes.txt").path))
         other.controller.perform(.settings(.open))
         other.controller.perform(.settings(.openPage(.agents)))
+        other.controller.perform(.settings(.agents(.openTopic(.more))))
         other.controller.perform(.settings(.agents(.reveal(.claude))))
         #expect(other.revealed.value.isEmpty, "only settings.json and config.toml")
     }

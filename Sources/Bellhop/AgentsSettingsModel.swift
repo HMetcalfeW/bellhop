@@ -1762,11 +1762,17 @@ enum AgentsDemoState: String, CaseIterable {
     case rootWarning = "root-agents-warning"
     case claude = "agents-claude", codex = "agents-codex", project = "agents-project"
     case managed = "agents-managed", noPrompt = "agents-noprompt", long = "agents-long"
-    /// The `long` page scrolled to the permission profile row, which the `long` shot does not reach.
+    /// Codex's permissions with a long permission profile name, which the `long` home does not show.
     case longProfile = "agents-long-profile"
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
-    case invalid = "agents-invalid", noCodex = "agents-no-codex", end = "agents-end"
+    case invalid = "agents-invalid", noCodex = "agents-no-codex"
     case folder = "agents-folder", list = "agents-list"
+    // Topic pages: folded, open, the widest header title, More, and rows kept after a failed read.
+    case topic = "agents-topic", topicOpen = "agents-topic-open", topicContext = "agents-topic-context"
+    case more = "agents-more", topicFailedStale = "agents-topic-failed-stale"
+    // One setting's page: read-only, unset, a switch, a choice with its timing, and a long name.
+    case detailInfo = "agents-detail-info", detailUnset = "agents-detail-unset"
+    case detailToggle = "agents-detail-toggle", detailMode = "agents-detail-mode", detailLong = "agents-detail-long"
     // Choice pages, the question a change asks, and what a write said.
     case choice = "agents-choice", choiceConfirm = "agents-choice-confirm", choiceSaving = "agents-choice-saving"
     case choiceSaved = "agents-choice-saved", choiceOverridden = "agents-choice-overridden"
@@ -1798,12 +1804,29 @@ enum AgentsDemoState: String, CaseIterable {
         case .choiceReadonly, .choiceLoosen: .list(HarnessRowID("codex.web"))
         case .choiceCompact: .list(HarnessRowID("codex.compactAt"))
         case .choiceUnknownModel: .list(HarnessRowID("codex.effort"))
+        case .topic, .topicOpen: .topic(.model)
+        case .topicContext: .topic(.context)
+        case .more: .topic(.more)
+        case .managed, .toggleConfirm, .topicFailedStale: .topic(.tools)
+        case .longProfile: .topic(.permissions)
+        case .detailInfo: .list(HarnessRowID("codex.sandbox"))
+        case .detailUnset: .list(HarnessRowID("claude.sandbox"))
+        case .detailToggle: .list(HarnessRowID("claude.fast"))
+        case .detailMode: .list(HarnessRowID("claude.mode"))
+        case .detailLong: .list(HarnessRowID("claude.blockWrites"))
         default: .home
         }
     }
 
     /// The list is scrolled to its end.
-    var scrollsToEnd: Bool { self == .end || self == .choiceModels }
+    var scrollsToEnd: Bool {
+        switch self {
+        // The restart list closes the home page, past the fold.
+        case .choiceModels, .restart, .restartCodex, .restartConfirm, .restartStopping, .restartDone,
+             .restartFailedStop, .restartFailedResume, .restartLong: true
+        default: false
+        }
+    }
 
     /// The restart list's demo sessions this shot shows, nil for a shot with none.
     var restartDemo: SessionRestartModel.Demo? {
@@ -1833,7 +1856,19 @@ extension AgentsSettingsModel {
         case .rootWarning:
             loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never"))
             tab = .claude
-        case .claude, .end, .list: tab = .claude
+        case .claude, .list, .topic, .topicOpen, .topicContext, .more, .detailUnset, .detailToggle: tab = .claude
+        case .detailMode:
+            loads[.claude] = .loaded(AgentsDemoData.claude(mode: "default"))
+            tab = .claude
+        case .detailLong:
+            var blocked = claude
+            blocked.readings.append(AgentsDemoData.reading("claude.blockWrites", .bool(true)))
+            loads[.claude] = .loaded(blocked)
+            tab = .claude
+        case .detailInfo: loads[.codex] = .loaded(AgentsDemoData.codex(sandbox: "danger-full-access"))
+        case .topicFailedStale:
+            loads[.codex] = .failed(.noAnswer)
+            kept[.codex] = AgentsDemoData.codexMCP()
         case .codex: break
         case .project:
             loads[.codex] = .loaded(AgentsDemoData.codexProject())
@@ -1904,15 +1939,12 @@ extension AgentsSettingsModel {
             return AgentRows.resultStatus(result, request: request, snapshot: snapshot,
                                           folder: folder.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
         }
-        // The restart shots follow a saved Model: the result line is what the list is about.
-        if state.restartDemo != nil, state.route == .home {
-            let id = "\(tab.rawValue).model"
-            writeStatus = result(HarnessWriteResult(status: "ok", version: "sha256:next"), id, value: .string("opus"))
+        switch state {
+        case .toggleConfirm: perform(.toggle(HarnessRowID("codex.mcp", "linear")))
+        case .topicOpen: perform(.fold(.model))
+        default: break
         }
-        guard case .list(let id)? = state.route else {
-            if state == .toggleConfirm { perform(.toggle(HarnessRowID("codex.mcp", "linear"))) }
-            return
-        }
+        guard case .list(let id)? = state.route else { return }
         perform(.open(id))
         let opus = HarnessValue.string("opus")
         switch state {
@@ -1968,7 +2000,7 @@ private enum AgentsDemoData {
         reading(id, .list(states.map { ($0.1 ? "on:" : "off:") + $0.0 }))
     }
 
-    static func claude(model: String = "fable") -> HarnessSnapshot {
+    static func claude(model: String = "fable", mode: String = "acceptEdits") -> HarnessSnapshot {
         let plugins: [(String, Bool)] = [
             ("commit-commands", true), ("code-review", true), ("frontend-design", false), ("pr-review-toolkit", true),
             ("security-guidance", true), ("feature-dev", false), ("hookify", true), ("explanatory-output-style", false),
@@ -1981,7 +2013,7 @@ private enum AgentsDemoData {
                 reading("claude.model", .string(model)),
                 reading("claude.effort", .string("high"), instance: "claude-fable-5-2"),
                 reading("claude.effort", .string("xhigh"), instance: "claude-opus-5-5"),
-                reading("claude.mode", .string("acceptEdits")),
+                reading("claude.mode", .string(mode)),
                 reading("claude.allow", rules(45, "Bash")),
                 reading("claude.ask", rules(17, "Edit")),
                 reading("claude.deny", rules(108, "Read")),

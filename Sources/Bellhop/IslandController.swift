@@ -4350,6 +4350,7 @@ final class IslandController: NSObject {
         let clip = model.isEditingClip
         let appearancePage = model.route == .appearance
         let generalPages = model.route == .general || model.route == .usageAndCosts
+        let agentsPage = if case .agents? = model.route { true } else { false }
         let recovery = isDeletingClip || (clip && model.keyFocus != nil) ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny:
@@ -4376,7 +4377,7 @@ final class IslandController: NSObject {
             } else if appearancePage, model.textFocused, let stop = model.customFieldFocus {
                 current = .settings(.appearance(.customColor(stop)))
             } else if let focus = highlightedSettingsRow(model),
-                      model.route == .root || appearancePage || generalPages || model.currentSlot != nil {
+                      model.route == .root || appearancePage || generalPages || agentsPage || model.currentSlot != nil {
                 current = .settings(focus)
             } else {
                 current = ui.hovered

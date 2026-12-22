@@ -1,8 +1,8 @@
 import SwiftUI
 
-// The Agents settings pages: home, Folder, the choice pages and the read-only lists. Everything shown
-// comes from `AgentsSettingsModel`; every tap is an `AgentsAction` that the controller routes, so this
-// file holds layout and drawing only. It is built from the settings kit (SettingsKit.swift) and follows
+// The Agent settings pages: the route switch, home, Folder, and the rows the pages share. Everything
+// shown comes from `AgentsSettingsModel`; every tap is an `AgentsAction` that the controller routes, so
+// this file holds layout and drawing only. It is built from the settings kit (SettingsKit.swift) and follows
 // the grid the other settings pages use: groups on `fillRaised` from x 10 to 550, content from 20
 // to 540, a 16 pt foot under the last group.
 //
@@ -12,12 +12,15 @@ import SwiftUI
 
 // MARK: - Targets
 
-/// How an Agents action becomes an island click target. The pointer's highlight and the keyboard's
-/// are both `ui.hovered`, so one comparison lights a row either way.
+/// How an Agents action becomes an island click target, and which row is lit.
 struct AgentsTargets {
     let map: (AgentsAction) -> IslandTarget
+    /// The keyboard's row. Back sets it without moving `ui.hovered`, and Return acts on it.
+    var focused: AgentsAction?
+    /// The row Back returned to, for VoiceOver to land on.
+    var returned: AgentsAction?
 
-    func isHot(_ action: AgentsAction, in ui: IslandUI) -> Bool { ui.hovered == map(action) }
+    func isHot(_ action: AgentsAction, in ui: IslandUI) -> Bool { ui.hovered == map(action) || focused == action }
 }
 
 extension View {
@@ -27,6 +30,7 @@ extension View {
     func agentsTarget(_ action: AgentsAction, _ targets: AgentsTargets, isToggle: Bool = false) -> some View {
         if action.inList {
             islandTarget(targets.map(action), isToggle: isToggle).id(action)
+                .modifier(MovesVoiceOverHere(enabled: targets.returned == action))
         } else {
             islandTarget(targets.map(action), isToggle: isToggle)
         }
@@ -45,6 +49,8 @@ struct AgentsSettingsView: View {
     let route: AgentsRoute
     let targets: AgentsTargets
     var reveal: AgentsAction?
+    var keyFocus: AgentsAction?
+    var returned: AgentsAction?
     var scrollsToEnd = false
     var snapshotOffset: CGFloat = 0
 
@@ -52,28 +58,26 @@ struct AgentsSettingsView: View {
     static let height = SettingsLayout.full
 
     var body: some View {
+        let targets = AgentsTargets(map: targets.map, focused: keyFocus, returned: returned)
         switch route {
         case .home:
             AgentsHomePage(model: model, ui: ui, targets: targets, reveal: reveal, scrollsToEnd: scrollsToEnd,
                            snapshotOffset: snapshotOffset)
         case .folder:
             AgentsFolderPage(model: model, ui: ui, targets: targets, reveal: reveal)
-        case .topic:
-            EmptyView()
+        case .topic(let topic):
+            AgentsTopicPageView(model: model, topic: topic, ui: ui, targets: targets, reveal: reveal,
+                                scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset)
         case .list(let id):
-            if model.choicePage(id) != nil {
-                AgentsChoicePageView(model: model, id: id, ui: ui, targets: targets, reveal: reveal,
-                                     scrollsToEnd: scrollsToEnd)
-            } else {
-                AgentsListPageView(model: model, id: id)
-            }
+            AgentsDetailPageView(model: model, id: id, ui: ui, targets: targets, reveal: reveal,
+                                 scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset)
         }
     }
 }
 
 /// A page's scrolling list under `top`, to the island's bottom edge, which publishes its visible
 /// region so a row scrolled out of view cannot be clicked.
-private struct AgentsListFrame<Content: View>: View {
+struct AgentsListFrame<Content: View>: View {
     let keyRows: () -> [AgentsAction]
     var reveal: AgentsAction?
     var scrollsToEnd = false
@@ -151,8 +155,8 @@ struct AgentsList<Content: View>: View {
 
 // MARK: - Home
 
-/// The segmented control (y 8 to 36), then the list from y 44: the Folder row, the headed groups of
-/// the shown agent, the row that shows its file in Finder, and the footer.
+/// The segmented control (y 8 to 36), then the list from y 44: the Folder row, the topics of the shown
+/// agent, the sessions to restart and the note on what the read can see.
 struct AgentsHomePage: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -174,61 +178,34 @@ struct AgentsHomePage: View {
         .padding(.horizontal, SettingsGrid.inset)
     }
 
-    /// Under the Folder group the page is what the read says: nothing yet, the groups, or a failure
-    /// (above the last groups when there are some). The Folder group's footer says where changes go,
-    /// which means nothing before there is anything to read, so it comes with the groups.
     @ViewBuilder
     private var content: some View {
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
-                       action: .openFolder, ui: ui, targets: targets)
-        pageContent
-        notes
-    }
-
-    @ViewBuilder
-    private var pageContent: some View {
-        switch model.pageState {
-        case .loading:
-            SettingsNote(text: model.readingText)
-        case .failed(let status):
-            AgentsStatusBlock(status: status, ui: ui, targets: targets)
-            AgentsRestartSection(model: model, ui: ui, targets: targets)
-        case .failedStale(let status):
-            SettingsGroupFooter(text: AgentsSettingsModel.folderFooter)
-            AgentsStatusBlock(status: status, ui: ui, targets: targets)
-            AgentsRestartSection(model: model, ui: ui, targets: targets)
-            groups
-        case .loaded, .refreshing:
-            SettingsGroupFooter(text: AgentsSettingsModel.folderFooter)
-            // Under the Folder group and not at the foot of a long page, where a result would be out of view.
-            if let result = model.writeStatus { AgentsResultLine(status: result) }
-            AgentsRestartSection(model: model, ui: ui, targets: targets)
-            groups
+                       action: .openFolder, symbol: "folder", ui: ui, targets: targets)
+        AgentsPageStatus(model: model, ui: ui, targets: targets)
+        if let home = model.home {
+            group(home.rows.filter { $0.sentence != nil })
+            group(home.rows.filter { $0.sentence == nil })
         }
+        if model.pageState != .loading {
+            AgentsRestartSection(model: model, ui: ui, targets: targets)
+        }
+        if let home = model.home { SettingsGroupFooter(text: home.note) }
+        // Why each dimmed tab is dimmed, at the end of the list in every state of the page.
+        ForEach(model.unavailableNotes, id: \.self) { SettingsGroupFooter(text: $0) }
     }
 
     private var spokenFolder: String {
         model.folder.map(model.shortPath) ?? AgentRows.defaultsName
     }
 
-    /// The headed groups, the reveal row and the footer.
-    @ViewBuilder
-    private var groups: some View {
-        ForEach(model.groups) { group in
-            SettingsGroupHeader(title: group.title).accessibilityAddTraits(.isHeader)
-            AgentsGroupLines(model: model, rows: group.rows, ui: ui, targets: targets)
+    private func group(_ rows: [AgentHomeRow]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                AgentsHomeRowView(row: row, place: RowPlace(index, of: rows.count), ui: ui, targets: targets)
+            }
         }
-        if let title = model.revealTitle {
-            AgentsRevealRow(title: title, harness: model.tab, ui: ui, targets: targets)
-                .padding(.top, SettingsMetrics.sectionGap * 2)
-        }
-        SettingsGroupFooter(text: model.footer)
-    }
-
-    /// Why each dimmed tab is dimmed, at the end of the list in every state of the page.
-    @ViewBuilder
-    private var notes: some View {
-        ForEach(model.unavailableNotes, id: \.self) { SettingsGroupFooter(text: $0) }
+        .padding(.top, SettingsMetrics.sectionGap)
     }
 }
 
@@ -305,71 +282,6 @@ struct AgentsStatusLine: View {
 
 // MARK: - Rows
 
-/// A group's lines top to bottom: each row, and under the one that asks its question and the 8 pt that
-/// close it, as on Hooks.
-struct AgentsGroupLines: View {
-    let model: AgentsSettingsModel
-    let rows: [AgentRow]
-    let ui: IslandUI
-    let targets: AgentsTargets
-
-    private enum Line: Identifiable {
-        case row(AgentRow), question, pad(HarnessRowID)
-
-        var id: String {
-            switch self {
-            case .row(let row): "row:\(row.id.setting):\(row.id.instance ?? "")"
-            case .question: "question"
-            case .pad: "pad"
-            }
-        }
-    }
-
-    private var lines: [Line] {
-        rows.flatMap { row -> [Line] in
-            model.question?.row == row.id ? [.row(row), .question, .pad(row.id)] : [.row(row)]
-        }
-    }
-
-    var body: some View {
-        let all = lines
-        VStack(spacing: 0) {
-            ForEach(Array(all.enumerated()), id: \.element.id) { index, line in
-                let place = RowPlace(index, of: all.count)
-                switch line {
-                case .row(let row):
-                    AgentsRowView(row: row, place: place, asking: model.question?.row == row.id, ui: ui,
-                                  targets: targets)
-                case .question:
-                    if let question = model.question {
-                        AgentsQuestionView(question: question, place: place, indent: 0, ui: ui, targets: targets)
-                    }
-                case .pad:
-                    SettingsRow(height: 8, place: place, ruleFrom: nil) { EmptyView() }
-                }
-            }
-        }
-    }
-}
-
-/// A catalog row: its label, an optional dot and value, the layer it comes from, and a chevron when it
-/// opens a page, or a switch when it is one. A row that is information or locked is not a target.
-struct AgentsRowView: View {
-    let row: AgentRow
-    let place: RowPlace
-    var asking = false
-    let ui: IslandUI
-    let targets: AgentsTargets
-
-    var body: some View {
-        AgentsValueRow(label: row.label, value: row.value, spoken: row.fullValue, unset: row.valueIsUnset,
-                       origin: row.origin, warning: row.warning, locked: row.locked,
-                       chevron: row.action?.hasChevron == true, action: row.action, control: row.control,
-                       switchDim: !row.enabled, saving: row.saving, asking: asking, place: place, ui: ui,
-                       targets: targets)
-    }
-}
-
 /// The page's one row shape: the label at x 20 keeps 160 pt; at the right, ending at x 540 (8 pt
 /// before a chevron), an optional 6 pt dot, the value in secondary and the layer in 11 tertiary. The
 /// value is cut in the middle to fit. With an `action` the whole row is the target; without one the
@@ -388,6 +300,8 @@ struct AgentsValueRow: View {
     var chevron = false
     var action: AgentsAction?
     var control: AgentControl?
+    /// A glyph in the mark column, before the label.
+    var symbol: String?
     /// The switch is drawn dimmed: a write is running, a read failed or it has no side to move to.
     var switchDim = false
     /// The write for this row is running: `Saving…` stands where the layer was.
@@ -413,7 +327,9 @@ struct AgentsValueRow: View {
 
     var body: some View {
         let hot = action.map { targets.isHot($0, in: ui) } ?? false
-        let row = SettingsRow(place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
+        let edge = symbol == nil ? SettingsGrid.marginEdge : SettingsGrid.markEdge
+        let row = SettingsRow(place: place, hot: hot, ruleFrom: asking ? nil : edge) {
+            if let symbol { AgentsRowMark(symbol: symbol) }
             Text(label)
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.text1)
@@ -774,89 +690,6 @@ struct AgentsFolderRowView: View {
 
 // MARK: - Choice
 
-/// A choice page: the row's choices with a tick on the user's own value, the question under the choice
-/// that was picked, the layers that set the row, and what the change applies to. Under all of it, the
-/// last write's result.
-struct AgentsChoicePageView: View {
-    let model: AgentsSettingsModel
-    let id: HarnessRowID
-    let ui: IslandUI
-    let targets: AgentsTargets
-    var reveal: AgentsAction?
-    var scrollsToEnd = false
-
-    private enum Line: Identifiable {
-        case choice(AgentChoiceRow), question, pad
-
-        var id: String {
-            switch self {
-            case .choice(let row): "choice:\(row.option.map(String.init) ?? "hand")"
-            case .question: "question"
-            case .pad: "pad"
-            }
-        }
-    }
-
-    var body: some View {
-        let page = model.choicePage(id)
-        AgentsListFrame(keyRows: { model.keyRows(for: .list(id)) }, reveal: reveal, scrollsToEnd: scrollsToEnd) {
-            if let page {
-                let lines = lines(of: page)
-                let targetsOn = model.choicesAreTargets(page)
-                if let projectOverride = page.projectOverride {
-                    VStack(spacing: 0) {
-                        AgentsValueRow(label: "In effect for this folder", value: projectOverride.effectiveValue,
-                                       place: .first, ui: ui, targets: targets)
-                        AgentsValueRow(label: "Saved in \(projectOverride.savedFile)", value: projectOverride.savedValue,
-                                       place: .last, ui: ui, targets: targets)
-                    }
-                    .padding(.bottom, SettingsMetrics.sectionGap)
-                }
-                ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                    let place = RowPlace(index, of: lines.count)
-                    switch line {
-                    case .choice(let row):
-                        AgentsChoiceRowView(row: row, place: place, targetsOn: targetsOn,
-                                            saving: model.saving?.row == id && model.saving?.option == row.option,
-                                            asking: model.question?.row == id && model.question?.option == row.option,
-                                            ui: ui, targets: targets)
-                    case .question:
-                        if let question = model.question {
-                            AgentsQuestionView(question: question, place: place,
-                                               indent: SettingsGrid.markEdge - SettingsGrid.marginEdge,
-                                               ui: ui, targets: targets)
-                        }
-                    case .pad:
-                        SettingsRow(height: 8, place: place, ruleFrom: nil) { EmptyView() }
-                    }
-                }
-                SettingsGroupHeader(title: "WHERE IT COMES FROM").accessibilityAddTraits(.isHeader)
-                ForEach(Array(page.sources.enumerated()), id: \.offset) { index, source in
-                    AgentsSourceRowView(source: source, place: RowPlace(index, of: page.sources.count))
-                }
-                SettingsGroupFooter(text: page.footer)
-                if let result = model.writeStatus {
-                    AgentsResultLine(status: result)
-                    // The home page lists them; this page only says they are there.
-                    if let notice = model.restartNotice {
-                        AgentsResultLine(status: AgentsResultStatus(text: notice, dot: nil))
-                    }
-                }
-            }
-        }
-        .padding(.top, SettingsMetrics.pageInset)
-        .padding(.horizontal, SettingsGrid.inset)
-    }
-
-    /// The choices top to bottom, and under the asked one its question and the 8 pt that close it.
-    private func lines(of page: AgentChoicePage) -> [Line] {
-        page.rows.flatMap { row -> [Line] in
-            let asking = model.question?.row == id && model.question?.option != nil && model.question?.option == row.option
-            return asking ? [.choice(row), .question, .pad] : [.choice(row)]
-        }
-    }
-}
-
 /// One choice: a tick in the mark column, the name at x 44 and a note at the right. A value set by
 /// hand is shown and is no target.
 struct AgentsChoiceRowView: View {
@@ -949,29 +782,7 @@ struct AgentsSourceRowView: View {
 
 // MARK: - List
 
-/// A read-only list: one group of 32 pt rows, the item at x 20 and `On`, `Off` or its origin at the
-/// right. Nothing in it is a target.
-struct AgentsListPageView: View {
-    let model: AgentsSettingsModel
-    let id: HarnessRowID
-
-    var body: some View {
-        let page = model.listPage(id)
-        AgentsListFrame(keyRows: { [] }) {
-            if let page, !page.items.isEmpty {
-                ForEach(Array(page.items.enumerated()), id: \.offset) { index, item in
-                    AgentsListItemRow(item: item, place: RowPlace(index, of: page.items.count))
-                }
-                if let footer = page.footer { SettingsGroupFooter(text: footer) }
-            } else {
-                SettingsNote(text: "None")
-            }
-        }
-        .padding(.top, SettingsMetrics.pageInset)
-        .padding(.horizontal, SettingsGrid.inset)
-    }
-}
-
+/// One item of a list setting: the item at x 20 and `On`, `Off` or its origin at the right.
 struct AgentsListItemRow: View {
     let item: AgentListItem
     let place: RowPlace

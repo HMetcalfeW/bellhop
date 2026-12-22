@@ -1172,7 +1172,11 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                      "settings-agents-long", "settings-agents-long-profile", "settings-agents-loading",
                      "settings-agents-failed",
                      "settings-agents-failed-stale", "settings-agents-invalid", "settings-agents-no-codex",
-                     "settings-agents-end", "settings-agents-folder", "settings-agents-list",
+                     "settings-agents-folder", "settings-agents-list", "settings-agents-topic",
+                     "settings-agents-topic-open", "settings-agents-topic-context", "settings-agents-more",
+                     "settings-agents-topic-failed-stale", "settings-agents-detail-info",
+                     "settings-agents-detail-unset", "settings-agents-detail-toggle", "settings-agents-detail-mode",
+                     "settings-agents-detail-long",
                      "settings-agents-choice", "settings-agents-choice-confirm", "settings-agents-choice-saving",
                      "settings-agents-choice-saved", "settings-agents-choice-overridden",
                      "settings-agents-choice-conflict", "settings-agents-choice-refused",
@@ -1202,11 +1206,20 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test(arguments: [
         (AgentsDemoState.rootWarning, AgentsRoute?.none, false), (.claude, .home, false), (.codex, .home, false),
-        (.project, .home, false), (.managed, .home, false), (.noPrompt, .home, false), (.long, .home, false),
-        (.longProfile, .home, false),
+        (.project, .home, false), (.noPrompt, .home, false), (.long, .home, false),
         (.loading, .home, false), (.failed, .home, false), (.failedStale, .home, false), (.invalid, .home, false),
-        (.noCodex, .home, false), (.end, .home, true), (.folder, .folder, false),
+        (.noCodex, .home, false), (.folder, .folder, false),
         (.list, .list(HarnessRowID("claude.plugins")), false),
+        (.topic, .topic(.model), false), (.topicOpen, .topic(.model), false), (.topicContext, .topic(.context), false),
+        (.more, .topic(.more), false), (.managed, .topic(.tools), false), (.toggleConfirm, .topic(.tools), false),
+        (.topicFailedStale, .topic(.tools), false), (.longProfile, .topic(.permissions), false),
+        (.detailInfo, .list(HarnessRowID("codex.sandbox")), false),
+        (.detailUnset, .list(HarnessRowID("claude.sandbox")), false),
+        (.detailToggle, .list(HarnessRowID("claude.fast")), false),
+        (.detailMode, .list(HarnessRowID("claude.mode")), false),
+        (.detailLong, .list(HarnessRowID("claude.blockWrites")), false),
+        (.restart, .home, true), (.restartCodex, .home, true), (.restartConfirm, .home, true),
+        (.restartLong, .home, true), (.choiceModels, .list(HarnessRowID("codex.model")), true),
     ])
     func eachStateNamesItsPageAndScroll(_ state: AgentsDemoState, _ route: AgentsRoute?, _ end: Bool) {
         #expect(state.route == route)
@@ -1215,7 +1228,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func theLoadedStatesShowGroupsForTheirHarness() {
         for (state, tab) in [(AgentsDemoState.claude, AgentHarness.claude), (.codex, .codex), (.project, .codex),
-                             (.managed, .codex), (.noPrompt, .codex), (.long, .codex), (.end, .claude),
+                             (.managed, .codex), (.noPrompt, .codex), (.long, .codex), (.topic, .claude),
                              (.list, .claude), (.folder, .claude)] {
             let model = AgentsSettingsModel.demo(state)
             #expect(model.tab == tab, "\(state)")
@@ -1320,13 +1333,52 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(model.folderChoices.count == 3)
     }
 
-    @Test func theEndShotEndsWithTheFixedProviderRowAndTheRevealRow() {
-        let model = AgentsSettingsModel.demo(.end)
-        #expect(model.groups.last?.title == "PROVIDER")
-        #expect(model.groups.last?.rows.first?.value == "Anthropic")
-        #expect(model.keyRows(for: .home).last == .reveal(.claude))
+    @Test func theMoreShotEndsWithTheRevealRow() {
+        let model = AgentsSettingsModel.demo(.more)
+        #expect(model.topicPage(.more)?.links.map(\.topic) == AgentsTopic.moreList)
+        #expect(model.keyRows(for: .topic(.more)).last == .reveal(.claude))
+        #expect(model.topicPage(.provider)?.rows.first?.row.value == "Anthropic")
+    }
+
+    @Test func theTopicShotsFoldFourRowsAndOpenThem() {
+        let folded = AgentsSettingsModel.demo(.topic), open = AgentsSettingsModel.demo(.topicOpen)
+        #expect(folded.topicPage(.model)?.folded.count == 4)
+        #expect(!folded.isExpanded(.model))
+        #expect(open.isExpanded(.model))
+        #expect(folded.topicPage(.model)?.foldHint != nil)
+    }
+
+    @Test func theProfileToggleAndStaleShotsShowTheirRows() {
+        let profile = AgentsSettingsModel.demo(.longProfile).topicPage(.permissions)
+        #expect(profile?.rows.contains { $0.id.setting == "codex.profile" } == true,
+                "the profile is drawn without opening the fold")
+        #expect(AgentsSettingsModel.demo(.toggleConfirm).question?.row == HarnessRowID("codex.mcp", "linear"))
+        let stale = AgentsSettingsModel.demo(.topicFailedStale)
+        let rows = stale.topicPage(.tools)?.rows.map(\.row) ?? []
+        #expect(stale.pageState == .failedStale(AgentsReadStatus(text: "Codex didn't answer.", dot: .red)))
+        #expect(rows.contains { $0.control != nil })
+        #expect(rows.allSatisfy { $0.control == nil || !$0.enabled })
+    }
+
+    @Test func theDetailShotsShowOneKindOfPageEach() throws {
+        func page(_ state: AgentsDemoState) throws -> AgentDetailPage {
+            guard case .list(let id)? = state.route else { throw NoDetail() }
+            return try #require(AgentsSettingsModel.demo(state).detail(id))
+        }
+        let info = try page(.detailInfo)
+        #expect(info.body == .none && info.metaNote == "Read-only")
+        #expect(try page(.detailUnset).sources.map(\.layer) == ["No value in visible settings"])
+        guard case .toggle = try page(.detailToggle).body else { Issue.record("no switch"); return }
+        let mode = try page(.detailMode)
+        #expect(mode.valueSentence != nil && mode.timing != nil && mode.body == .none)
+        #expect(mode.sources.first?.value == "Manual")
+        let long = try page(.detailLong)
+        #expect(long.headerTitle == "Setting")
+        #expect(long.heading == "Block writes outside the folder")
     }
 }
+
+private struct NoDetail: Error {}
 
 // MARK: - Changing settings
 

@@ -89,6 +89,7 @@ import Testing
     /// Writes the Claude model through the page, as the owner would, and answers it with `status`. Leaves
     /// the page where it is (the choice page); `home()` goes back.
     private func write(_ s: Setup, status: String = "ok", version: String = "sha256:next") throws {
+        s.perform(.openTopic(.model))
         s.perform(.open(modelRow))
         let setting = try #require(HarnessCatalog.setting("claude.model"))
         let snapshot = try #require(s.agents.snapshot)
@@ -103,6 +104,8 @@ import Testing
     }
 
     private func home(_ s: Setup) async throws {
+        // Back from the setting's page to its topic, then to the home.
+        s.rig.c.perform(.settings(.back))
         s.rig.c.perform(.settings(.back))
         try await s.rig.settle { s.rig.c.settingsModel?.route == .agents(.home) }
     }
