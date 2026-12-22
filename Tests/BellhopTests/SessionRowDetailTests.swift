@@ -31,6 +31,66 @@ import Testing
         #expect(RowText.headerRight([session], now: at(305)) == nil)
     }
 
+    @MainActor @Test(arguments: [
+        (.standard, "Check focus after returning from Usage", false, false, true),
+        (.detailed, "Check focus after returning from Usage", false, false, true),
+        (.standard, "Run the fresh-install and upgrade checks", false, false, true),
+        (.standard, "Run tests", false, false, false),
+        (.brief, "Check focus after returning from Usage", false, false, false),
+        (.standard, "Check focus after returning from Usage", true, false, false),
+        (.standard, "Check focus after returning from Usage", false, true, false),
+    ] as [(AppearancePreferences.Detail, String, Bool, Bool, Bool)])
+    func projectMovesWhenItMakesRoomForAWholeWorkingTitle(detail: AppearancePreferences.Detail, title: String,
+                                                          longActivity: Bool, failed: Bool, projectMoves: Bool) throws {
+        var session = AgentSession(id: "working", at: at(1))
+        session.apply("SessionStart", ["session_title": title], at: at(2))
+        if failed {
+            session.apply("StopFailure", ["error_details": "The fixture timed out"], at: at(3))
+        } else if longActivity {
+            let file = String(repeating: "WideName", count: 7) + ".swift"
+            session.apply("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/Projects/\(file)"]], at: at(3))
+        } else {
+            session.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test"]], at: at(3))
+        }
+
+        var other = AgentSession(id: "other", at: at(1))
+        other.cwd = "/Projects/Release/Client"
+        let width = Metrics.expandedWidth - 2 * SessionRowLayout.listInset
+        let layout = SessionRowLayout(session, detail: detail)
+        let ui = IslandUI()
+        ui.mode = .expanded
+
+        func render(_ project: String) throws -> Shot {
+            var rowSession = session
+            rowSession.cwd = "/Projects/\(project)/Client"
+            let readout = try #require(SessionReadout.make([rowSession, other], now: at(4), home: "/").first)
+            try #require(readout.project == "\(project)/Client")
+            let row = SessionListRow(session: rowSession, readout: readout, ui: ui, layout: layout)
+            let renderer = ImageRenderer(content: row.frame(width: width)
+                .background(Color.black).environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark))
+            return Shot(try #require(renderer.cgImage))
+        }
+
+        let first = try render("Keyboard")
+        let second = try render("Accessibility")
+        #expect(CGFloat(first.height) == layout.height && first.height == second.height)
+        #expect(CGFloat(first.width) == width && first.width == second.width)
+
+        let hasActivity = failed || detail != .brief
+        let top = (layout.height - SessionRowLayout.line - (hasActivity ? 18 : 0) - (layout.showsMetadata ? 18 : 0)) / 2
+        let left = SessionRowLayout.leading + Metrics.markColumn + SessionRowLayout.contentGap
+        let statusLeft = width - 6 - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap
+            - SessionRowLayout.statusWidth(for: detail)
+        let headline = CGRect(x: left, y: top, width: statusLeft - left, height: SessionRowLayout.line)
+        #expect(first.matches(headline, second, headline) == projectMoves)
+        if hasActivity {
+            let activity = headline.offsetBy(dx: 0, dy: SessionRowLayout.line + 2)
+            #expect(first.matches(activity, second, activity) != projectMoves)
+        }
+        let status = CGRect(x: statusLeft, y: 0, width: width - statusLeft, height: layout.height)
+        #expect(first.matches(status, second, status))
+    }
+
     @MainActor @Test(arguments: AppearancePreferences.Detail.allCases)
     func optedInClaudeCostRendersOnlyInDetailsAndDisappearsOnRevocation(detail: AppearancePreferences.Detail) throws {
         _ = TestEnv.support

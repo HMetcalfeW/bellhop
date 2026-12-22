@@ -195,8 +195,7 @@ struct SessionListRow: View {
                 .padding(.top, 1)
                 .accessibilityLabel(readout.agent ?? session.harnessLabel)
             VStack(alignment: .leading, spacing: 2) {
-                headline
-                activityLine
+                readoutLines
                 if layout.showsMetadata, let context = RowText.sessionContext(readout, includesPullRequest: false) {
                     MetaText(text: context, spokenText: context, keepsEnd: true, tone: Theme.glanceMetadata)
                         .frame(height: SessionRowLayout.line)
@@ -213,6 +212,39 @@ struct SessionListRow: View {
     }
 
     @ViewBuilder
+    private var readoutLines: some View {
+        let project = RowText.sessionProject(readout, tag: projectTag) ?? readout.agent
+        if leadingQuestion == nil, readout.state == .working, !session.possiblyStaleApproval,
+           let project, let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
+            // Only move the project when the headline needs room and both lines can fit whole.
+            ViewThatFits(in: .horizontal) {
+                if RowMeasure.meta(project) <= SessionRowLayout.maxProjectWidth {
+                    activityBelowHeadline(project: project, activity: activity)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    headline(project: nil)
+                    HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
+                        activityView(activity)
+                        projectLabel(project).fixedSize(horizontal: true, vertical: false)
+                    }
+                    .frame(height: SessionRowLayout.line)
+                }
+                activityBelowHeadline(project: project, activity: activity)
+            }
+        } else {
+            headline(project: project)
+            activityLine
+        }
+    }
+
+    private func activityBelowHeadline(project: String, activity: RowText.Activity) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            headline(project: project)
+            activityView(activity).frame(height: SessionRowLayout.line)
+        }
+    }
+
+    @ViewBuilder
     private var activityLine: some View {
         if let question = leadingQuestion {
             let wording = question.text.map(SessionReadout.plainActivity) ?? "Waiting for an answer in the session"
@@ -223,15 +255,26 @@ struct SessionListRow: View {
                 .frame(height: SessionRowLayout.line * 2, alignment: .topLeading)
                 .help(wording)
         } else if let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
-            ActivityLine(activity: activity, accessibilityStatus: SessionReadout.staleRequestAccessibilityDetails(for: session),
-                         tone: Theme.glanceActivity, mutedTone: Theme.glanceMetadata)
-                .frame(height: SessionRowLayout.line)
+            activityView(activity).frame(height: SessionRowLayout.line)
         }
     }
 
-    private var headline: some View {
+    private func activityView(_ activity: RowText.Activity) -> some View {
+        ActivityLine(activity: activity, accessibilityStatus: SessionReadout.staleRequestAccessibilityDetails(for: session),
+                     tone: Theme.glanceActivity, mutedTone: Theme.glanceMetadata)
+    }
+
+    private func projectLabel(_ project: String) -> some View {
+        Text(project)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.glanceMetadata)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(project)
+    }
+
+    private func headline(project: String?) -> some View {
         let title = readout.task ?? SessionLabels.placeholder
-        let project = RowText.sessionProject(readout, tag: projectTag) ?? readout.agent
         return HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
@@ -241,14 +284,9 @@ struct SessionListRow: View {
                 .layoutPriority(1)
                 .help(title)
             if let project {
-                Text(project)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.glanceMetadata)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                projectLabel(project)
                     .frame(width: min(SessionRowLayout.maxProjectWidth, RowMeasure.meta(project)), alignment: .leading)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help(project)
             }
         }
         .frame(height: SessionRowLayout.line)
