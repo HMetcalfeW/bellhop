@@ -153,22 +153,28 @@ private final class LiveProbe {
         return Double(all.reduce(0, +)) / Double(max(1, all.count))
     }
 
+    /// The fill left of a button's words, in a render.
+    private func fill(_ button: CGRect) -> CGRect {
+        CGRect(x: ear + button.minX + 3, y: button.midY - 4, width: 6, height: 8)
+    }
+
     @Test("the question's Restart is a primary button, an ordinary row's Restart is not")
-    func confirmHasAPrimaryButton() throws {
+    func confirmHasAPrimaryButton() async throws {
         let asking = try shot(.restartConfirm), rest = try shot(.restart)
-        // The second row's button, ending at x 540: 24 pt tall, centred in the row. The question's row is
-        // 60 pt tall, an ordinary one 48, and both start at y 235, so the centres differ: scan the fill left of the text.
-        let button = CGRect(x: ear + 475, y: 258, width: 8, height: 8)
-        #expect(mean(asking, button) > 180, "black text on a white fill")
-        #expect(mean(rest, button) < 120, "a plain button is dark")
+        let askingPage = try await live(.demo(.restartConfirm)), restPage = try await live(.demo(.restart))
+        let confirm = try #require(askingPage.frame(.confirmRestart))
+        let plain = try #require(restPage.frame(.restart("demo-idle")))
+        #expect(mean(asking, fill(confirm)) > 180, "black text on a white fill")
+        #expect(mean(rest, fill(plain)) < 120, "a plain button is dark")
     }
 
     @Test("a busy row's Restart is drawn dimmer than an idle row's")
-    func busyIsDim() throws {
+    func busyIsDim() async throws {
         let px = try shot(.restart)
-        // The busy row is first, the idle one second; each button is at the right, ending at x 540.
-        let busy = CGRect(x: ear + 480, y: 192, width: 55, height: 22)
-        let idle = CGRect(x: ear + 480, y: 240, width: 55, height: 22)
+        let probe = try await live(.demo(.restart))
+        // The busy row is first, the idle one second, 48 pt apart; only the idle button is a target.
+        let idle = try #require(probe.frame(.restart("demo-idle"))).offsetBy(dx: ear, dy: 0)
+        let busy = idle.offsetBy(dx: 0, dy: -48)
         #expect(px.brightest(in: busy) > 60, "still readable")
         #expect(px.brightest(in: busy) < px.brightest(in: idle))
     }

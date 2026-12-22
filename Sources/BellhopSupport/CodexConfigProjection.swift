@@ -10,7 +10,8 @@ import Foundation
 public enum CodexConfigProjection {
     /// `configRead`: the `result` of `config/read` called with `includeLayers`. `models`: the `data`
     /// of `model/list`, or empty. `profiles`: the `data` of `permissionProfile/list`, or empty.
-    /// `requirements`: the `result` of `configRequirements/read`, or nil when the call failed. A
+    /// `requirements`: the `result` of `configRequirements/read`, or nil when the call failed, which
+    /// makes the snapshot blind to "requirements": no answer is not "there are none". A
     /// dictionary with no `requirements` member is taken as the requirements object itself, so a
     /// caller that unwraps the reply cannot silently drop the restrictions. `fileNames`: names found
     /// in a folder of the Codex home, keyed by the directory the catalog row names (`agents`,
@@ -37,14 +38,13 @@ public enum CodexConfigProjection {
             models: models.compactMap(model),
             profiles: profiles.compactMap(profile),
             requirements: requirements.flatMap(self.requirements),
-            blind: [])
+            blind: requirements == nil ? ["requirements"] : [])
     }
 
     /// What a Codex home that does not exist reads as: its `config.toml` is missing and nothing is
     /// set. Starting `codex app-server` would create the home and its databases, so the hook builds
     /// this instead when it finds no home folder. No system or managed layer and no requirements were
-    /// asked for, so the snapshot says it is blind to "managed" (requirements are managed settings,
-    /// and the contract has no separate word for them).
+    /// asked for, so the snapshot says it is blind to "managed", which covers the requirements too.
     public static func notSetUp(userFile: String, cwd: String?) -> HarnessSnapshot {
         let empty: [String: Any] = ["config": [String: Any](), "origins": [String: Any]()]
         var result = snapshot(configRead: empty, models: [], profiles: [], requirements: nil,

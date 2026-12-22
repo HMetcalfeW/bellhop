@@ -89,11 +89,13 @@ public struct HarnessSetting: Equatable, Sendable {
     /// Display only, apart from `write`: its `unsetName` is the entry that removes the key and
     /// must read the same.
     public let unsetText: String?
+    public let explanation: String           // one sentence: what the setting does
 
     public init(id: String, harness: Harness, group: HarnessGroup, label: String, path: [HarnessPathPart],
                 kind: HarnessKind, tier: HarnessTier, read: HarnessRead, write: HarnessWrite? = nil,
                 applies: HarnessApplies = .unknown, consequence: String? = nil, shownWhenUnset: Bool = true,
-                envOverride: String? = nil, alsoPaths: [[HarnessPathPart]] = [], unsetText: String? = nil) {
+                envOverride: String? = nil, alsoPaths: [[HarnessPathPart]] = [], unsetText: String? = nil,
+                explanation: String = "") {
         self.id = id
         self.harness = harness
         self.group = group
@@ -109,6 +111,7 @@ public struct HarnessSetting: Equatable, Sendable {
         self.envOverride = envOverride
         self.alsoPaths = alsoPaths
         self.unsetText = unsetText
+        self.explanation = explanation
     }
 }
 
@@ -242,7 +245,12 @@ public enum HarnessCatalog {
         }
         let allowed = entries(ClaudeKeys.allowed)
         let allowedKeys = allowed.map { Set($0.map(normalize)) }
-        let denied = (entries(ClaudeKeys.denied) ?? []).map(normalize)
+        // Claude Code reads its deny list from managed settings alone, so one in a file Bellhop reads has no
+        // value in effect. Its models are still not offered.
+        let listed = snapshot.readings.first { $0.id == ClaudeKeys.denied && $0.value == nil }?.layers ?? []
+        let denied = (entries(ClaudeKeys.denied) ?? listed.flatMap { layer -> [String] in
+            if case .list(let items) = layer.value { return items } else { return [] }
+        }).map(normalize)
         var seen = Set<String>()
         var result: [HarnessOption] = []
         func add(_ id: String) {
@@ -429,7 +437,8 @@ private enum HarnessTable {
                     write: HarnessWrite? = nil) -> HarnessSetting {
         HarnessSetting(id: "\(harness.rawValue).\(id)", harness: harness, group: group, label: label, path: path,
                        kind: kind, tier: tier, read: read, write: write, applies: applies, consequence: nil,
-                       shownWhenUnset: shown, envOverride: env, alsoPaths: also, unsetText: unset)
+                       shownWhenUnset: shown, envOverride: env, alsoPaths: also, unsetText: unset,
+                       explanation: HarnessExplanation.byID["\(harness.rawValue).\(id)"] ?? "")
     }
 
     static let claude: [HarnessSetting] = {
@@ -447,7 +456,8 @@ private enum HarnessTable {
             r("effort", "Effort", .model, keys("modelSettings", "*", "effortLevel"), .choice, .edit, .scalar,
               applies: .newSessions, env: "CLAUDE_CODE_EFFORT_LEVEL",
               write: choice(efforts, unset: "Default", existingMembersOnly: true)),
-            r("effortAll", "Effort (all models)", .model, keys("effortLevel"), .info, .view, .scalar, shown: false),
+            r("effortAll", "Effort (all models)", .model, keys("effortLevel"), .info, .view, .scalar, shown: false,
+              env: "CLAUDE_CODE_EFFORT_LEVEL"),
             r("effortCap", "Effort cap", .model, keys("maxEffortLevel"), .choice, .edit, .scalar, unset: "None",
               write: choice(efforts + texts(("max", "Max")), unset: "None")),
             r("fast", "Fast mode", .model, keys("fastMode"), .toggle, .toggle, .scalar, unset: "Off",

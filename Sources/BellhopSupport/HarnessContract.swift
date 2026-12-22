@@ -94,7 +94,7 @@ public struct HarnessFile: Codable, Equatable, Sendable {
 
 public struct HarnessLayerValue: Codable, Equatable, Sendable {
     public var layer: HarnessLayer
-    public var detail: String?
+    public var detail: String?               // the key it comes from, when that is not the setting's own
     public var value: HarnessValue
     public var ignored: Bool
 
@@ -199,7 +199,8 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
     public var models: [HarnessModel]        // Codex with --models: model/list. Otherwise empty
     public var profiles: [HarnessProfile]    // Codex: permissionProfile/list. Claude: empty
     public var requirements: HarnessRequirements?   // Codex: configRequirements/read's allow-lists only. nil: none, or Claude
-    public var blind: [String]               // what this read cannot see: "managed", "shellEnvironment", "settingsFlag"
+    public var blind: [String]               // what this read cannot see: "managed", "shellEnvironment", "settingsFlag",
+                                             // "requirements" (Codex did not answer; nil `requirements` alone means none)
 
     public init(v: Int = 1, harness: Harness, version: String = "", cwd: String? = nil, files: [HarnessFile] = [],
                 readings: [HarnessReading] = [], models: [HarnessModel] = [], profiles: [HarnessProfile] = [],

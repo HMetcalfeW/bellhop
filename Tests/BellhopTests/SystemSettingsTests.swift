@@ -652,7 +652,7 @@ private let updateFailed = HookState.updateFailed
 @Suite struct RootRowTests {
     @Test func theRowsPutConnectionsBeforeDefaultsInLayoutOrder() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent defaults",
+        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent settings",
                                       "Smart Titles", "General", "Usage & Costs", "About"])
         #expect(rows.map(\.kind) == RootRowKind.allCases)
         #expect(rows.map(\.kind) == RootRowKind.groups.flatMap { $0 })

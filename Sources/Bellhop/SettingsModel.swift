@@ -232,7 +232,11 @@ final class SettingsModel {
     private(set) var confirmingHookOff: AgentID?   // the Hooks page's open "Turn off ...?" line
     private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
-    private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
+    private(set) var keyFocus: SettingsAction? {    // the keyboard highlight, for rows the pointer cannot light
+        get { onItsRow(focusedAction) }
+        set { focusedAction = newValue }
+    }
+    private var focusedAction: SettingsAction?
     private var finishedAtKeyMove: UUID?             // the Phone test that had last come back at the last key move
     private var sendingAtKeyMove: UUID?              // the Phone test that was still sending at the last key move
     private(set) var shrinking = false               // the last page change made the island shorter
@@ -250,6 +254,10 @@ final class SettingsModel {
     private var appearanceReturnFocus = false
     private var usageReturnFocus = false
     private var usageOpenedFromRoot = false
+    /// An Agents page was opened while the keyboard was in use: Back gives the row that opened it the focus.
+    private var agentsReturnFocus = false
+    /// The Agents row Back returned to, for VoiceOver to land on.
+    private(set) var returnedAgentsRow: AgentsAction?
     private(set) var restoresUsageDisclosure = false
     private(set) var returnedRootRow: RootRowKind?
     private(set) var customGradientDraft: CustomGradientDraft?
@@ -557,7 +565,7 @@ final class SettingsModel {
                 backToRoot(from: .appearance, restoringKeyFocus: appearanceReturnFocus)
                 appearanceReturnFocus = false
             case .main, .hooks, .smart, .general, .about: go(.root)
-            case .agents(let page): go(agents.back(from: page).map(SettingsRoute.agents) ?? .root)
+            case .agents(let page): backInAgents(from: page)
             case .root:
                 go(nil)
                 isShown = false
@@ -791,6 +799,8 @@ final class SettingsModel {
         phone.clearPageFeedback()
         restoresUsageDisclosure = false
         returnedRootRow = nil
+        returnedAgentsRow = nil
+        agentsReturnFocus = false
         isShown = false
     }
 
@@ -937,6 +947,7 @@ final class SettingsModel {
         direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
         restoresUsageDisclosure = route == .usageAndCosts && r == .general
         returnedRootRow = nil
+        returnedAgentsRow = nil
         route = r
         if r == .smart { smart.pageOpened() }
         if r == .smartModel { smart.controls.loadModels() }
@@ -1067,7 +1078,10 @@ extension SettingsModel {
                 usageReturnFocus = keyFocus == a
             }
             go(kind.route)
-            if kind == .agents { agents.pageDidOpen() }
+            if kind == .agents {
+                agentsReturnFocus = false
+                agents.enter()
+            }
         case .toggleHook(let agent): toggleHook(agent)
         case .confirmHookOff(let agent):
             guard route == .hooks, confirmingHookOff == agent else { return }
@@ -1242,7 +1256,23 @@ extension SettingsModel {
     /// entered through `go`, like every other route change.
     private func performAgents(_ action: AgentsAction) {
         guard isShown, case .agents(let page) = route, agents.accepts(action, on: page) else { return }
-        if let next = agents.perform(action) { go(.agents(next)) }
+        if let next = agents.perform(action) {
+            agentsReturnFocus = keyFocus != nil
+            go(.agents(next))
+        } else if case .fold(let topic) = action {
+            reveal = agents.firstRevealed(topic).map(SettingsAction.agents)
+        }
+    }
+
+    /// Back within the Agents pages returns to the row that opened the page just left.
+    private func backInAgents(from page: AgentsRoute) {
+        let keyboard = agentsReturnFocus || keyFocus != nil
+        guard let next = agents.back(from: page) else { return go(.root) }
+        go(.agents(next))
+        guard let opener = agents.opener(of: page), keyRows.contains(.agents(opener)) else { return }
+        returnedAgentsRow = opener
+        reveal = .agents(opener)
+        if keyboard { keyFocus = reveal }
     }
 
     @MainActor
@@ -1554,6 +1584,20 @@ extension SettingsModel {
         }
     }
 
+    /// A switch cannot be used while its page reads, so its row's key action is `.open` until the read
+    /// ends and `.toggle` after. The highlight stays with the row, and only between those two actions.
+    private func onItsRow(_ focus: SettingsAction?) -> SettingsAction? {
+        guard case .agents(let action)? = focus else { return focus }
+        let other: AgentsAction
+        switch action {
+        case .open(let id): other = .toggle(id)
+        case .toggle(let id): other = .open(id)
+        default: return focus
+        }
+        let rows = keyRows
+        return !rows.contains(.agents(action)) && rows.contains(.agents(other)) ? .agents(other) : focus
+    }
+
     /// A key moved the highlight to `row`: the list scrolls to show it, and a Hooks question that
     /// belongs to another row closes. The pointer never calls this.
     func highlight(_ row: SettingsAction) {
@@ -1629,6 +1673,13 @@ extension SettingsModel {
         // A key confirms an Agents question only when the change does not loosen what the agent asks.
         if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row
+    }
+
+    /// What Right does on a highlighted row: opens what the row promises, or nothing.
+    func rightAction(of row: SettingsAction) -> SettingsAction? {
+        if row.hasChevron { return row }
+        guard case .agents(let action) = row, case .agents(let page) = route else { return nil }
+        return agents.rightAction(of: action, on: page).map(SettingsAction.agents)
     }
 
     /// Space plays sounds in the grid and picker. Return activates the highlighted row.

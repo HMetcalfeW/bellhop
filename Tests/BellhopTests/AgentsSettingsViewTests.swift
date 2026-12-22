@@ -134,6 +134,24 @@ private let pageTop = notch.height + SettingsMetrics.pageInset
 private let listTop = pageTop + SettingsMetrics.tabRowHeight + SettingsMetrics.sectionGap
 private let bottom = notch.height + pageHeight
 
+/// The groups of a render, top to bottom: the runs of group fill in the 10 pt margin left of the text.
+private func groupRuns(_ px: Shot) -> [ClosedRange<CGFloat>] {
+    let x = Metrics.ear(.expanded) + 14
+    var runs: [ClosedRange<CGFloat>] = []
+    for y in stride(from: pageTop - SettingsMetrics.pageInset, to: bottom, by: 1)
+    where px.isColour(x, y, Theme.fillRaisedHex) {
+        if let last = runs.last, y - last.upperBound <= 1 { runs[runs.count - 1] = last.lowerBound...y }
+        else { runs.append(y...y) }
+    }
+    return runs
+}
+
+/// The list a setting's own page draws.
+@MainActor private func listBody(_ model: AgentsSettingsModel, _ id: String) -> AgentListPage? {
+    guard case .list(let list)? = model.detail(HarnessRowID(id))?.body else { return nil }
+    return list
+}
+
 private func model(claude readings: [HarnessReading], files: [HarnessFile] = []) -> AgentsSettingsModel {
     let snapshot = HarnessSnapshot(harness: .claude, version: "sha256:test", files: files, readings: readings)
     return AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(snapshot)]), home: "/Users/you")
@@ -166,7 +184,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(px.isColour(ear + 500, listTop - 2, "000000"), "the list starts at y 44")
         #expect(px.isColour(ear + 500, listTop + 2, Theme.fillRaisedHex))
         #expect(px.isColour(ear + 500, listTop + 30, Theme.fillRaisedHex), "a 32 pt row")
-        #expect(px.isColour(ear + 500, listTop + 34, "000000"), "then the footer's black")
+        #expect(px.isColour(ear + 500, listTop + 34, "000000"), "then the gap before the topics")
     }
 
     @Test func theSegmentedControlIsAt8To36AndTheShownAgentIsTheSelectedSegment() throws {
@@ -220,7 +238,8 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     init() { _ = TestEnv.support }
     private let ear = Metrics.ear(.expanded)
 
-    @Test(arguments: [AgentsDemoState.claude, .codex, .project, .managed, .long, .loading, .end, .folder, .list])
+    @Test(arguments: [AgentsDemoState.claude, .codex, .project, .managed, .long, .loading, .folder, .list, .topic,
+                      .topicOpen, .topicContext, .more, .detailUnset, .detailToggle, .detailMode, .detailLong])
     func aPageWithNothingToWarnAboutHasNoHueAtAll(state: AgentsDemoState) throws {
         let px = try shot(state)
         #expect(dots(in: px).isEmpty, "\(state): \(dots(in: px).prefix(3))")
@@ -238,19 +257,14 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(dot.minX < ear + 30, "at the status line's left, x 20")
     }
 
-    @Test func theTopOfTheNoPromptPageHasNoDotBecausePermissionsAreBelowTheFold() throws {
-        #expect(dots(in: try shot(.noPrompt)).isEmpty)
-    }
-
-    @Test func aNoPromptModeLightsOneAmberDotPerWarningRowAndNothingElse() throws {
-        // Permissions are under the fold at the top of the page: a snapshot scrolls to them.
-        let px = try render(.demo(.noPrompt), snapshotOffset: 250)
-        let found = dots(in: px)
-        #expect(found.count == 2, "Ask before acting and Sandbox: \(found)")
+    @Test func aNoPromptModeLightsOneAmberDotPerWarningOnTheHomeAndNothingElse() throws {
+        let found = dots(in: try shot(.noPrompt))
+        #expect(found.count == 2, "Prompts off and Full access: \(found)")
+        let px = try shot(.noPrompt)
         for dot in found {
             #expect(dot.width <= 7 && dot.height <= 7, "\(dot)")
             #expect(px.isColour(dot.midX, dot.midY, Phase.attention.tintHex, tolerance: 8), "\(dot)")
-            #expect(dot.minX > ear + 300, "the dot sits before the value, not before the label: \(dot)")
+            #expect(dot.minX > ear + 200, "the dot sits before its word, on the value side: \(dot)")
         }
     }
 
@@ -266,9 +280,10 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     }
 
     @Test func aLockedRowShowsItsLockInGreyAndItsOriginWithoutHue() throws {
-        let row = try #require(AgentsSettingsModel.demo(.managed).groups.flatMap(\.rows).first { $0.locked })
+        let row = try #require(AgentsSettingsModel.demo(.managed).topicRows.first { $0.locked })
         #expect(row.origin == "Managed" && row.action == nil)
-        let px = try rowShot(AgentsRowView(row: row, place: .only, ui: notchUI(), targets: stubTargets))
+        let px = try rowShot(AgentsTopicRowView(item: AgentTopicRow(row: row, explanation: nil, detail: nil, keyAction: nil),
+                                                   harness: .claude, place: .only, ui: notchUI(), targets: stubTargets))
         #expect(dots(in: px).isEmpty)
     }
 }
@@ -363,43 +378,34 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     @Test func aFailureOverACachedReadKeepsTheGroupsUnderTheStatusLine() throws {
         let px = try shot(.failedStale)
-        let groups = AgentsSettingsModel.demo(.failedStale).groups
-        #expect(!groups.isEmpty && AgentsSettingsModel.demo(.failedStale).pageState != .loaded)
+        let stale = AgentsSettingsModel.demo(.failedStale)
+        #expect(stale.home != nil && stale.pageState != .loaded)
         // Below the button the first headed group still draws its rows on fillRaised.
         let rows = px.brightness(in: CGRect(x: ear + 12, y: listTop + 120, width: 6, height: 300))
         #expect(rows.filter { $0 > 20 && $0 < 40 }.count > 600, "groups are drawn under the status")
     }
 
-    @Test func theFolderFooterSitsUnderTheFolderRowAboveTheStatusLineOfAStaleRead() throws {
-        let stale = try shot(.failedStale), failed = try shot(.failed)
-        // The footer runs to about x 386; the short status line of a failed Codex read stops by x 160.
-        let under = CGRect(x: ear + 260, y: listTop + 32 + 6, width: 120, height: 14)
-        #expect(stale.brightest(in: under) > 60, "Changes are saved to your own settings…")
-        let staleDot = try #require(dots(in: stale).first), failedDot = try #require(dots(in: failed).first)
-        #expect(staleDot.midY > failedDot.midY + 15, "the status line comes after that footer")
-        #expect(failed.brightest(in: under) < 60, "with nothing read there is no footer about changes")
+    @Test func aStaleReadHasItsStatusLineWhereAFailedOneDoes() throws {
+        let stale = try #require(dots(in: try shot(.failedStale)).first)
+        let failed = try #require(dots(in: try shot(.failed)).first)
+        #expect(stale.midY == failed.midY, "nothing comes between the Folder row and the status line")
     }
 
-    @Test func theEndOfTheListShowsTheFooterAndTheSixteenPointFootAndNotTheStart() throws {
-        let end = try shot(.end)
-        let start = try shot(.claude)
-        // Most of "Your defaults", short of x 500: the Status line row's "None" tops the scrolled list and starts at 507.
-        let folderValue = CGRect(x: ear + 430, y: listTop + 8, width: 70, height: 16)
-        #expect(start.brightest(in: folderValue) > 100, "from the top the Folder row's value is there")
-        #expect(end.brightest(in: folderValue) < 60, "scrolled past the Folder row")
-        #expect(end.brightest(in: CGRect(x: ear + 20, y: bottom - 16 - 44, width: 520, height: 40)) > 60, "the footer")
+    @Test func aPageDrawnFromItsEndShowsTheFooterAndTheSixteenPointFootAndNotTheStart() throws {
+        let end = try shot(.choiceModels)
+        let start = try render(.demo(.choiceModels), route: .list(HarnessRowID("codex.model")))
+        #expect(end.brightness(in: CGRect(x: ear, y: pageTop, width: 560, height: 40))
+                != start.brightness(in: CGRect(x: ear, y: pageTop, width: 560, height: 40)), "scrolled past the top")
+        #expect(end.brightest(in: CGRect(x: ear + 20, y: bottom - 16 - 30, width: 520, height: 28)) > 60, "the footer")
         #expect(end.brightest(in: CGRect(x: ear, y: bottom - 14, width: 560, height: 12)) < 5, "a 16 pt foot under it")
     }
 
-    @Test func aRowThatIsOnlyInformationHasNoTargetAndNeitherDoesALockedOne() throws {
-        let agents = AgentsSettingsModel.demo(.managed)
-        let rows = agents.groups.flatMap(\.rows)
-        let locked = try #require(rows.first { $0.locked })
-        #expect(locked.action == nil && locked.warning == nil)
-        #expect(rows.contains { $0.action == nil && !$0.locked }, "and information rows exist")
-        #expect(!agents.keyRows(for: .home).contains { action in
-            if case .open(let id) = action { id == locked.id } else { false }
-        })
+    @Test func aRowThatOnlyStatesAFactIsNoKeyRow() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let page = try #require(agents.topicPage(.permissions))
+        let fact = try #require(page.rows.first { $0.detail == nil })
+        #expect(fact.row.label == "Rules" && fact.keyAction == nil)
+        #expect(!agents.keyRows(for: .topic(.permissions)).contains(.open(fact.id)))
     }
 }
 
@@ -441,17 +447,20 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(agents.folderRows.allSatisfy { $0.title.count <= AgentsSettingsModel.folderLimit })
     }
 
-    @Test func theListPageDrawsOneGroupOfRowsAndNoSegmentedControl() throws {
+    @Test func theListPageDrawsItsItemsInOneGroupAndNoSegmentedControl() throws {
         let px = try shot(.list)
         let agents = AgentsSettingsModel.demo(.list)
-        let page = try #require(agents.listPage(HarnessRowID("claude.plugins")))
+        let page = try #require(listBody(agents, "claude.plugins"))
         #expect(page.items.count == 11)
-        let end = pageTop + 32 * CGFloat(page.items.count)
-        #expect(px.isColour(ear + 500, pageTop + 2, Theme.fillRaisedHex), "the group starts at y 8, there is no tab row")
-        #expect(px.isColour(ear + 500, end - 2, Theme.fillRaisedHex) && px.isColour(ear + 500, end + 4, "000000"))
+        #expect(!px.isColour(ear + 30, pageTop + 14, Theme.fillControlHex), "there is no tab row")
+        let items = try #require(groupRuns(px).last)
+        #expect(items.upperBound - items.lowerBound > 150, "the items are one group of 32 pt rows: \(groupRuns(px))")
+        let whole = try render(agents, route: .list(HarnessRowID("claude.plugins")), scrollsToEnd: true)
+        let end = try #require(groupRuns(whole).last)
         // On and Off are drawn at the right of each row, in secondary.
-        for index in page.items.indices {
-            #expect(px.brightest(in: CGRect(x: ear + 500, y: rowY(index) - 8, width: 40, height: 16)) > 100, "row \(index)")
+        for index in 0..<4 {
+            let y = end.upperBound - 32 * CGFloat(index) - 16
+            #expect(whole.brightest(in: CGRect(x: ear + 500, y: y - 8, width: 40, height: 16)) > 100, "row \(index)")
         }
     }
 
@@ -460,18 +469,22 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let folders = model(claude: [user("claude.extraFolders", .list(["/Users/you/notes"]))])
         let withFooter = try render(effort, route: .list(HarnessRowID("claude.effortAll")))
         let without = try render(folders, route: .list(HarnessRowID("claude.extraFolders")))
-        #expect(effort.listPage(HarnessRowID("claude.effortAll"))?.footer
-                == "Claude Code ignores this for current models. Effort is set per model.")
-        #expect(folders.listPage(HarnessRowID("claude.extraFolders"))?.footer == nil)
-        let under = CGRect(x: ear + 20, y: pageTop + 32 + 6, width: 520, height: 40)
-        #expect(withFooter.brightest(in: under) > 60)
-        #expect(without.brightest(in: under) < 5)
+        #expect(listBody(effort, "claude.effortAll")?.footer
+                == "Current models ignore this in your own settings, but follow it in a project’s.")
+        let extra = try #require(listBody(folders, "claude.extraFolders"))
+        #expect(extra.footer == nil)
+        func under(_ px: Shot) throws -> Int {
+            let group = try #require(groupRuns(px).last)
+            return px.brightest(in: CGRect(x: ear + 20, y: group.upperBound + 6, width: 520, height: 40))
+        }
+        #expect(try under(withFooter) > 60)
+        #expect(try under(without) < 5)
     }
 
     @Test func aListThatIsGoneShowsNoneOnBlackAndNoGroup() throws {
         // The Codex tab has no Claude Plugins list: the page the route names does not exist.
         let agents = AgentsSettingsModel.demo(.codex)
-        #expect(agents.listPage(HarnessRowID("claude.plugins")) == nil)
+        #expect(agents.detail(HarnessRowID("claude.plugins")) == nil)
         let px = try render(agents, route: .list(HarnessRowID("claude.plugins")))
         #expect(px.isColour(ear + 500, rowY(0), "000000"), "no group")
         #expect(px.brightest(in: CGRect(x: ear + 20, y: rowY(0) - 8, width: 60, height: 16)) > 60, "None")
@@ -481,8 +494,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let rule = "Bash(" + String(repeating: "m", count: 140) + " *)"
         let agents = model(claude: [user("claude.extraFolders", .list([rule, "/short"]))])
         let px = try render(agents, route: .list(HarnessRowID("claude.extraFolders")))
-        #expect(px.brightest(in: CGRect(x: ear + 552, y: pageTop, width: 6, height: 70)) < 20)
-        #expect(px.brightest(in: CGRect(x: ear + 20, y: rowY(0) - 8, width: 500, height: 16)) > 100)
+        let items = try #require(groupRuns(px).last)
+        #expect(px.brightest(in: CGRect(x: ear + 552, y: items.lowerBound, width: 6, height: 64)) < 20)
+        #expect(px.brightest(in: CGRect(x: ear + 20, y: items.lowerBound + 8, width: 500, height: 16)) > 100)
     }
 }
 
@@ -493,9 +507,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     /// A page tall enough to lay out every row of the demo catalog, the last row included.
     private static let tall: CGFloat = 1_200
-    /// A catalog row that opens a list, one on each tab: the controls that rows register their actions at all.
-    private static let claudeCatalogRow = AgentsAction.open(HarnessRowID("claude.extraFolders"))
-    private static let codexCatalogRow = AgentsAction.open(HarnessRowID("codex.rules"))
+    /// A row of Tools & plugins, one on each tab: the controls that rows register their actions at all.
+    private static let claudeCatalogRow = AgentsAction.open(HarnessRowID("claude.plugins"))
+    private static let codexCatalogRow = AgentsAction.open(HarnessRowID("codex.web"))
 
     private func candidates(_ agents: AgentsSettingsModel, _ route: AgentsRoute = .home) -> [AgentsAction] {
         agents.keyRows(for: route) + [.tab(.claude), .tab(.codex), .retry]
@@ -520,26 +534,18 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(region.minX == 10 && region.maxX == 550)
     }
 
-    @Test func onlyTheRowsTheKeysReachAreTargetsAndInTheModelsOrder() async throws {
+    @Test func everyKeyRowOfTheHomeIsATargetInTheModelsOrder() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
         let keys = agents.keyRows(for: .home)
-        try #require(keys.contains(Self.claudeCatalogRow))
-        // The page is tall enough to draw every row, and the order is read once a catalog row has
-        // registered: a view that registered only the Folder row would otherwise pass the prefix check.
-        let catalog = Self.claudeCatalogRow
-        let probe = try await live(agents, height: Self.tall, until: { $0.frame(.openFolder) != nil && $0.frame(catalog) != nil })
-        let registered = probe.actions(among: keys)
-        #expect(registered.first == .openFolder, "the Folder row leads")
-        #expect(registered.contains(catalog), "a catalog row is registered after the Folder row")
-        #expect(registered == Array(keys.prefix(registered.count)),
-                "information rows register nothing, so what is laid out is the front of the key order")
+        #expect(keys == [.openFolder] + AgentsTopic.homeList.map { .openTopic($0) })
+        let probe = try await live(agents, height: Self.tall, until: { $0.frame(.openTopic(.more)) != nil })
+        #expect(probe.actions(among: keys) == keys)
     }
 
     @Test func aRowBelowTheFoldIsNotLaidOutSoItHasNoGeometryButKeysStillReachIt() async throws {
-        let agents = AgentsSettingsModel.demo(.claude)
-        let probe = try await live(agents, until: { $0.frame(.openFolder) != nil })
-        let keys = agents.keyRows(for: .home)
-        #expect(keys.last == .reveal(.claude))
+        let agents = AgentsSettingsModel.demo(.more)
+        let probe = try await live(agents, route: .topic(.more), height: 90, until: { $0.frame(.openTopic(.git)) != nil })
+        #expect(agents.keyRows(for: .topic(.more)).last == .reveal(.claude))
         #expect(probe.frame(.reveal(.claude)) == nil, "the list is lazy: the last row is not laid out")
     }
 
@@ -625,14 +631,12 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     @Test func theShownTabChoosesWhichRowsAreTargets() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
         let (claudeRow, codexRow) = (Self.claudeCatalogRow, Self.codexCatalogRow)
-        try #require(agents.keyRows(for: .home).contains(claudeRow))
-        let claude = try await live(agents, height: Self.tall, until: { $0.frame(.openFolder) != nil && $0.frame(claudeRow) != nil })
+        let route = AgentsRoute.topic(.tools)
+        let claude = try await live(agents, route: route, height: Self.tall, until: { $0.frame(claudeRow) != nil })
         agents.perform(.tab(.codex))
-        try #require(agents.keyRows(for: .home).contains(codexRow))
-        let codex = try await live(agents, height: Self.tall, until: { $0.frame(.openFolder) != nil && $0.frame(codexRow) != nil })
+        let codex = try await live(agents, route: route, height: Self.tall, until: { $0.frame(codexRow) != nil })
         #expect(claude.frame(codexRow) == nil, "a Codex row is not on the Claude tab")
         #expect(codex.frame(claudeRow) == nil, "a Claude row is not on the Codex tab")
-        #expect(codex.frame(.open(HarnessRowID("claude.plugins"))) == nil, "a Claude list is not on the Codex tab")
     }
 
     @Test func eachActionTheViewRegistersIsOneOfTheModelsOrATabOrTryAgain() async throws {
@@ -652,11 +656,12 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 @MainActor @Suite struct AgentsSettingsViewChangeTests {
     init() { _ = TestEnv.support }
     private let fast = HarnessRowID("claude.fast")
+    private static let tall: CGFloat = 1_200
 
     @Test func aChoicePageRegistersOnePickTargetPerChoiceThatIsNotTheHandSetOne() async throws {
         let agents = AgentsSettingsModel.demo(.choice)
         let id = HarnessRowID("claude.model")
-        let probe = try await live(agents, route: .list(id))
+        let probe = try await live(agents, route: .list(id), height: Self.tall)
         let keys = agents.keyRows(for: .list(id))
         #expect(!keys.isEmpty)
         #expect(probe.actions(among: keys) == keys, "every choice of the page is a target, top to bottom")
@@ -667,26 +672,30 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(probe.frame(.confirm) == nil && probe.frame(.cancel) == nil, "no question is open")
     }
 
-    @Test func theProjectSummaryIsAboveTheSavedChoicesAndAddsNoTargets() async throws {
+    @Test func theProjectNoteSitsAboveTheSavedChoicesAndAddsNoTargets() async throws {
         let route = AgentsRoute.list(HarnessRowID("claude.model"))
         let defaults = AgentsSettingsModel.demo(.choiceSaved)
         let project = AgentsSettingsModel.demo(.choiceOverridden)
         let keys = defaults.keyRows(for: route)
         let first = try #require(keys.first)
-        let defaultsProbe = try await live(defaults, route: route)
-        let projectProbe = try await live(project, route: route)
+        let defaultsProbe = try await live(defaults, route: route, height: Self.tall)
+        let projectProbe = try await live(project, route: route, height: Self.tall)
         let firstDefault = try #require(defaultsProbe.frame(first))
         let firstAfterSummary = try #require(projectProbe.frame(first))
-        #expect(firstAfterSummary.minY == firstDefault.minY + 2 * SettingsMetrics.rowHeight + SettingsMetrics.sectionGap)
+        #expect(firstAfterSummary.minY > firstDefault.minY)
         #expect(project.keyRows(for: route) == keys)
         #expect(projectProbe.actions(among: keys) == keys)
         #expect(projectProbe.targets.count == defaultsProbe.targets.count)
+        // Where it comes from and your default: the note is text between them, not a group.
+        let noted = groupRuns(try shot(.choiceOverridden)), plain = groupRuns(try shot(.choiceSaved))
+        try #require(noted.count == 2 && plain.count == 2)
+        #expect(noted[1].lowerBound - noted[0].upperBound > plain[1].lowerBound - plain[0].upperBound)
     }
 
     @Test func theQuestionRegistersItsTwoButtonsAndTheChoicesStayTargets() async throws {
         let agents = AgentsSettingsModel.demo(.choiceConfirm)
         let id = HarnessRowID("claude.model")
-        let probe = try await live(agents, route: .list(id))
+        let probe = try await live(agents, route: .list(id), height: Self.tall)
         let confirm = try #require(probe.frame(.confirm)), cancel = try #require(probe.frame(.cancel))
         #expect(cancel.maxX < confirm.minX, "Cancel then the confirm button")
         #expect(confirm.maxX <= 550)
@@ -706,44 +715,54 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     }
 
     @Test func aSwitchIsA44By32TargetEndingAtX540AndTheQuestionOpensUnderItsRow() async throws {
-        let agents = AgentsSettingsModel.demo(.claude)
+        let agents = AgentsSettingsModel.demo(.topicOpen)
         agents.perform(.toggle(fast))
         #expect(agents.question?.row == fast)
-        let probe = try await live(agents)
+        let probe = try await live(agents, route: .topic(.model), height: Self.tall)
         let frame = try #require(probe.frame(.toggle(fast)))
         #expect(frame.width == 44 && frame.height == 32)
         #expect(frame.maxX == 546, "the switch drawn in its middle ends at x 540, as on the Hooks page")
+        let row = try #require(probe.frame(.open(fast)))
         let confirm = try #require(probe.frame(.confirm))
-        #expect(confirm.minY >= frame.maxY, "the question is under the row it asks about")
+        #expect(confirm.minY >= row.maxY, "the question is under the row it asks about")
         #expect(probe.frame(.cancel) != nil)
     }
 
-    @Test func aSwitchWithNoQuestionRegistersOnlyTheSwitchNotTheRow() async throws {
-        let agents = AgentsSettingsModel.demo(.claude)
-        let probe = try await live(agents)
-        let frame = try #require(probe.frame(.toggle(fast)))
-        #expect(frame.width == 44, "the row is not the target")
-        #expect(probe.frame(.confirm) == nil)
-    }
-
-    @Test func aSwitchThatCannotBeChangedRegistersNothing() async throws {
+    @Test func aSwitchThatCannotBeChangedRegistersNoSwitchTarget() async throws {
         let saving = AgentsSettingsModel.demo(.choiceSaving)
-        saving.perform(.tab(.claude))
-        let probe = try await live(saving)
+        saving.perform(.fold(.model))
+        let probe = try await live(saving, route: .topic(.model), height: Self.tall,
+                                   until: { $0.frame(.open(fast)) != nil })
         #expect(probe.frame(.toggle(fast)) == nil, "while a write runs")
         let locked = model(claude: [HarnessReading(id: "claude.fast", value: .bool(true), origin: .managed,
                                                    layers: [HarnessLayerValue(layer: .managed, value: .bool(true))],
                                                    locked: true)])
-        let lockedProbe = try await live(locked)
+        locked.perform(.fold(.model))
+        let lockedProbe = try await live(locked, route: .topic(.model), height: Self.tall,
+                                         until: { $0.frame(.open(fast)) != nil })
         #expect(lockedProbe.frame(.toggle(fast)) == nil, "locked by managed settings")
+        let projected = model(claude: [HarnessReading(id: "claude.fast", value: .bool(true), origin: .project,
+                                                      layers: [HarnessLayerValue(layer: .project, value: .bool(true))])])
+        projected.perform(.fold(.model))
+        let projectedProbe = try await live(projected, route: .topic(.model), height: Self.tall,
+                                            until: { $0.frame(.open(fast)) != nil })
+        #expect(projectedProbe.frame(.toggle(fast)) == nil, "a project turns it on and the user has not")
     }
 
-    @Test func aResultShowsOnHomeUnderTheFolderFooterAndIsNoTarget() throws {
+    @Test func aResultIsDrawnOnTheHomeTheFolderPageATopicAndTheDetailPage() throws {
         let agents = AgentsSettingsModel.demo(.choiceSaved)
         let status = try #require(agents.writeStatus)
         #expect(status.dot == nil)
-        let px = try render(agents)
-        #expect(dots(in: px).isEmpty, "a quiet result has no dot")
+        let route = AgentsRoute.list(HarnessRowID("claude.model"))
+        let routes: [AgentsRoute] = [.home, .folder, .topic(.model), route]
+        let drawn = try routes.map { try render(agents, route: $0) }
+        agents.settingsDidOpen()
+        #expect(agents.writeStatus == nil, "opening Settings again drops the last write")
+        let area = CGRect(x: 0, y: pageTop, width: bodyWidth, height: pageHeight - 16)
+        for (page, before) in zip(routes, drawn) {
+            #expect(try render(agents, route: page).brightness(in: area) != before.brightness(in: area), "\(page)")
+        }
+        #expect(dots(in: try #require(drawn.last)).isEmpty, "a quiet result has no dot")
     }
 
     @Test(arguments: [AgentsDemoState.choiceOverridden, .choiceConflict, .choiceRefused, .choiceReadonly])
