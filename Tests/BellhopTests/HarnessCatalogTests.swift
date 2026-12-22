@@ -246,7 +246,8 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         func setting(_ id: String) -> HarnessSetting? { HarnessCatalog.setting(id) }
         #expect(setting("claude.model")?.envOverride == "ANTHROPIC_MODEL")
         #expect(setting("claude.effort")?.envOverride == "CLAUDE_CODE_EFFORT_LEVEL")
-        #expect(HarnessCatalog.all.filter { $0.envOverride != nil }.map(\.id) == ["claude.model", "claude.effort"])
+        #expect(HarnessCatalog.all.filter { $0.envOverride != nil }.map(\.id)
+                == ["claude.model", "claude.effort", "claude.effortAll"])
         #expect(setting("claude.idleCompact")?.applies == .live)
         #expect(setting("claude.allow")?.applies == .live)
         #expect(setting("codex.mcp")?.applies == .reload)

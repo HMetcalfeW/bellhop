@@ -182,7 +182,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(pick("claude.mdExcludes", in: result)?.value == .count(3))
         #expect(pick("claude.mdExcludes", in: result)?.layers.map(\.value) == [.count(1), .count(2)])
         #expect(pick("claude.marketplaces", in: result)?.value == .count(3))
-        #expect(pick("claude.autoRules", in: result)?.value == .count(6))
+        #expect(pick("claude.autoRules", in: result)?.value == .count(3), "a project's auto mode rules are skipped")
         #expect(pick("claude.sandboxNetwork", in: result)?.value == .count(2))
         #expect(pick("claude.mdExcludes", in: project(user: #"{"claudeMdExcludes":"a"}"#)) == nil)
     }
@@ -255,6 +255,234 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         let data = try JSONEncoder().encode(snapshot)
         #expect(HarnessSnapshot.decode(data, expecting: .claude) == snapshot)
         #expect(HarnessSnapshot.decode(data, expecting: .codex) == nil)
+    }
+}
+
+// MARK: - Exceptions to precedence
+
+@Suite struct ClaudeSettingsProjectionExceptionTests {
+    /// The value, its origin and the layers that are skipped, for the file contents given.
+    private func expect(_ id: String, _ instance: String? = nil, user: String? = nil, project projectFile: String? = nil,
+                        local: String? = nil, is value: HarnessValue?, from origin: HarnessLayer?,
+                        ignoring ignored: [HarnessLayer] = [], sourceLocation: SourceLocation = #_sourceLocation) throws {
+        let found = try #require(pick(id, instance, in: project(user: user, project: projectFile, local: local)),
+                                 sourceLocation: sourceLocation)
+        #expect(found.value == value, sourceLocation: sourceLocation)
+        #expect(found.origin == origin, sourceLocation: sourceLocation)
+        #expect(found.layers.filter(\.ignored).map(\.layer) == ignored, sourceLocation: sourceLocation)
+        let files = [user, projectFile, local].compactMap { $0 }.count
+        #expect(found.layers.count == files, sourceLocation: sourceLocation)
+    }
+
+    @Test func theLowestEffortCapWinsWhicheverFileHasIt() throws {
+        func cap(_ word: String) -> String { #"{"maxEffortLevel":"\#(word)"}"# }
+        let order = ["low", "medium", "high", "xhigh", "max"]
+        for (index, lower) in order.enumerated() {
+            for higher in order[(index + 1)...] {
+                try expect("claude.effortCap", user: cap(lower), project: cap(higher), is: .string(lower), from: .user)
+                try expect("claude.effortCap", user: cap(higher), project: cap(lower), is: .string(lower), from: .project)
+            }
+        }
+        // The user's own file keeps a tie; between a project's two files the higher one does.
+        try expect("claude.effortCap", user: cap("low"), project: cap("low"), local: cap("high"),
+                   is: .string("low"), from: .user)
+        try expect("claude.effortCap", user: cap("low"), project: cap("low"), local: cap("low"),
+                   is: .string("low"), from: .user)
+        try expect("claude.effortCap", user: cap("high"), project: cap("low"), local: cap("low"),
+                   is: .string("low"), from: .local)
+        try expect("claude.effortCap", user: cap("high"), project: cap("tiny"), is: .string("high"), from: .user)
+        try expect("claude.effortCap", user: cap("tiny"), project: cap("small"), is: .string("tiny"), from: .user)
+    }
+
+    @Test(arguments: [
+        ("claude.blockReads", #"{"permissions":{"blockReadsOutsideWorkingDirectories":V}}"#),
+        ("claude.blockWrites", #"{"permissions":{"blockWritesOutsideWorkingDirectories":V}}"#),
+        ("claude.remoteOff", #"{"disableRemoteControl":V}"#),
+    ])
+    func trueInAnyFileBeatsFalse(id: String, document: String) throws {
+        let on = document.replacingOccurrences(of: "V", with: "true")
+        let off = document.replacingOccurrences(of: "V", with: "false")
+        try expect(id, user: on, project: off, local: off, is: .bool(true), from: .user)
+        try expect(id, user: off, project: on, is: .bool(true), from: .project)
+        try expect(id, user: on, project: on, is: .bool(true), from: .user)
+        try expect(id, user: off, project: off, is: .bool(false), from: .user)
+    }
+
+    @Test func anOrdinarySwitchStillFollowsTheHighestFile() throws {
+        try expect("claude.fast", user: #"{"fastMode":true}"#, project: #"{"fastMode":false}"#, is: .bool(false), from: .project)
+    }
+
+    @Test func crossSessionMessagesFollowTheStrictestWord() throws {
+        func word(_ word: String) -> String { #"{"crossSessionInbound":"\#(word)"}"# }
+        try expect("claude.crossSession", user: word("refuse"), project: word("hold"), is: .string("refuse"), from: .user)
+        try expect("claude.crossSession", user: word("hold"), project: word("refuse"), is: .string("refuse"), from: .project)
+        try expect("claude.crossSession", user: word("accept"), local: word("later"), is: .string("later"), from: .local)
+        try expect("claude.crossSession", user: word("refuse"), local: word("later"), is: .string("refuse"), from: .user)
+        // A project's value applies only when it is stricter than the user's.
+        try expect("claude.crossSession", user: word("hold"), project: word("hold"), is: .string("hold"), from: .user)
+        try expect("claude.crossSession", project: word("hold"), local: word("hold"), is: .string("hold"), from: .local)
+        try expect("claude.crossSession", user: word("hold"), project: word("accept"), local: word("accept"),
+                   is: .string("hold"), from: .user, ignoring: [.local, .project])
+        try expect("claude.crossSession", project: word("accept"), is: nil, from: nil, ignoring: [.project])
+        try expect("claude.crossSession", user: word("accept"), is: .string("accept"), from: .user)
+    }
+
+    @Test func aProjectCannotStartRemoteControlButCanKeepItOff() throws {
+        let on = #"{"remoteControlAtStartup":true}"#, off = #"{"remoteControlAtStartup":false}"#
+        try expect("claude.remoteStart", user: off, project: on, local: on, is: .bool(false), from: .user,
+                   ignoring: [.local, .project])
+        try expect("claude.remoteStart", user: on, project: off, is: .bool(false), from: .project)
+        try expect("claude.remoteStart", project: on, is: nil, from: nil, ignoring: [.project])
+    }
+
+    @Test func settingsAProjectMayNotSetComeFromTheUsersFile() throws {
+        let deny = #"{"permissions":{"denyInsteadOfPrompting":true}}"#
+        try expect("claude.denyNoPrompt", user: deny, project: deny, local: deny, is: .bool(true), from: .user,
+                   ignoring: [.local, .project])
+        try expect("claude.denyNoPrompt", local: deny, is: nil, from: nil, ignoring: [.local])
+        let rules = #"{"autoMode":{"allow":["a","b"]}}"#
+        try expect("claude.autoRules", user: rules, project: rules, local: rules, is: .count(2), from: .user,
+                   ignoring: [.local, .project])
+        try expect("claude.autoRules", project: rules, is: nil, from: nil, ignoring: [.project])
+    }
+
+    @Test func theBypassWarningIsHiddenByTheUserOrLocalFileOnly() throws {
+        let hide = #"{"skipDangerousModePermissionPrompt":true}"#, show = #"{"skipDangerousModePermissionPrompt":false}"#
+        try expect("claude.warningHidden", project: hide, is: nil, from: nil, ignoring: [.project])
+        try expect("claude.warningHidden", local: hide, is: .bool(true), from: .local)
+        try expect("claude.warningHidden", user: hide, local: show, is: .bool(true), from: .user)
+    }
+
+    @Test func theDenyListCountsInNoFileBellhopReads() throws {
+        let deny = #"{"deniedModels":["opus"]}"#
+        try expect("claude.blockedModels", user: deny, project: deny, local: deny, is: nil, from: nil,
+                   ignoring: [.local, .project, .user])
+        try expect("claude.allowedModels", user: #"{"availableModels":["opus"]}"#, is: .list(["opus"]), from: .user)
+    }
+
+    @Test(arguments: ["commit", "pr"]) func attributionInAnyFileReplacesTheOldKey(key: String) throws {
+        let old = #"{"includeCoAuthoredBy":false}"#
+        try expect("claude.coAuthored", user: old, is: .bool(false), from: .user)
+        let result = project(user: #"{"attribution":{"\#(key)":""}}"#, project: old)
+        let found = try #require(pick("claude.coAuthored", in: result))
+        #expect(found.value == nil)
+        #expect(found.origin == nil)
+        #expect(found.layers == [HarnessLayerValue(layer: .project, value: .bool(false), ignored: true)])
+        let other = project(user: #"{"attribution":{"other":""}}"#, project: old)
+        #expect(pick("claude.coAuthored", in: other)?.value == .bool(false))
+    }
+
+    @Test func aModelsEffortFollowsTheHighestFileThatSetsItOrAProjectsSharedEffort() throws {
+        let model = "claude-opus-5-5"
+        func own(_ word: String) -> String { #"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"\#(word)"}}}"# }
+        func all(_ word: String) -> String { #"{"effortLevel":"\#(word)"}"# }
+        try expect("claude.effort", model, user: own("low"), project: all("high"), is: .string("high"), from: .project)
+        try expect("claude.effort", model, user: own("low"), project: own("medium"), local: all("high"),
+                   is: .string("high"), from: .local)
+        try expect("claude.effort", model, user: own("low"), project: all("high"), local: own("medium"),
+                   is: .string("medium"), from: .local)
+        let both = #"{"effortLevel":"high","modelSettings":{"claude-opus-5-5":{"effortLevel":"medium"}}}"#
+        try expect("claude.effort", model, project: both, is: .string("medium"), from: .project)
+
+        // The user's own shared key gives a model nothing, and no shared key makes a model's row.
+        let userShared = #"{"effortLevel":"high","modelSettings":{"claude-opus-5-5":{}}}"#
+        let unset = try #require(pick("claude.effort", model, in: project(user: userShared)))
+        #expect(unset.value == nil)
+        #expect(unset.layers.isEmpty)
+        #expect(unset.inUserFile == true)
+        #expect(pick("claude.effort", model, in: project(project: all("high"))) == nil)
+        #expect(pick("claude.effort", model, in: project(user: "{}", project: both))?.inUserFile == false)
+    }
+
+    @Test func theEffortVariableBeatsTheSharedKey() throws {
+        let result = project(user: #"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#, project: #"{"effortLevel":"high"}"#)
+        let shared = try #require(pick("claude.effortAll", in: result))
+        #expect(shared.value == .string("low"))
+        #expect(shared.origin == .environment)
+    }
+
+    @Test func aMarketplaceTwoFilesNameCountsOnce() throws {
+        try expect("claude.marketplaces", user: #"{"extraKnownMarketplaces":{"a":{},"b":{}}}"#,
+                   project: #"{"extraKnownMarketplaces":{"b":{},"c":{}}}"#, is: .count(3), from: .project)
+    }
+
+    @Test func aServerAnyFileRejectsIsNotApproved() throws {
+        let approved = #"{"enabledMcpjsonServers":["a","b"]}"#
+        try expect("claude.mcpOn", user: approved, is: .list(["a", "b"]), from: .user)
+        let some = project(user: #"{"disabledMcpjsonServers":["a"]}"#, project: approved)
+        #expect(pick("claude.mcpOn", in: some)?.value == .list(["b"]))
+        #expect(pick("claude.mcpOff", in: some)?.value == .list(["a"]))
+        let every = try #require(pick("claude.mcpOn", in: project(user: #"{"disabledMcpjsonServers":["a","b"]}"#,
+                                                                  project: approved)))
+        #expect(every.value == nil)
+        #expect(every.origin == nil)
+        #expect(every.layers.map(\.value) == [.list(["a", "b"])])
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
+    func theOldKeyOrAFalseAttributionTurnsTheTextsOff(id: String) throws {
+        let old = #"{"includeCoAuthoredBy":false}"#, new = #"{"includeCoAuthoredBy":true}"#
+        try expect(id, user: old, is: .string(""), from: .user)
+        try expect(id, user: #"{"attribution":false}"#, is: .string(""), from: .user)
+        #expect(pick(id, in: project(user: new))?.value == nil)
+        #expect(pick(id, in: project(user: old, project: new))?.value == nil)
+        #expect(pick(id, in: project(user: #"{"attribution":true}"#))?.value == nil)
+        // Either text, in any file, ends the old key's say over both.
+        let either = project(user: old, project: #"{"attribution":{"commit":"x"}}"#)
+        #expect(pick("claude.commitTrailer", in: either)?.value == .string("x"))
+        #expect(pick("claude.prLine", in: either)?.value == nil)
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
+    func aTextAnotherKeyTurnsOffNamesThatKey(id: String) {
+        func details(_ user: String, _ projectFile: String? = nil) -> [String?]? {
+            pick(id, in: project(user: user, project: projectFile))?.layers.map(\.detail)
+        }
+        #expect(details(#"{"attribution":false}"#) == ["attribution"])
+        #expect(details(#"{"includeCoAuthoredBy":false}"#) == ["includeCoAuthoredBy"])
+        #expect(details(#"{"attribution":false,"includeCoAuthoredBy":false}"#) == ["attribution"])
+        #expect(details(#"{"attribution":{"commit":"","pr":""},"includeCoAuthoredBy":false}"#) == [nil])
+        #expect(details("{}", #"{"attribution":false}"#) == ["attribution"])
+    }
+
+    @Test(arguments: [
+        ("claude.compactOn", "DISABLE_AUTO_COMPACT", #""autoCompactEnabled":true"#, false),
+        ("claude.idleCompact", "DISABLE_AUTO_COMPACT", #""idleCompaction":true"#, false),
+        ("claude.memory", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", #""autoMemoryEnabled":true"#, false),
+        ("claude.fast", "CLAUDE_CODE_DISABLE_FAST_MODE", #""fastMode":true"#, false),
+        ("claude.agentView", "CLAUDE_CODE_DISABLE_AGENT_VIEW", #""disableAgentView":false"#, true),
+    ])
+    func aVariableInAnyFileSettlesTheSwitch(id: String, name: String, setting: String, forced: Bool) throws {
+        func variable(_ value: String) -> String { #"{"env":{"\#(name)":"\#(value)"}}"# }
+        let found = try #require(pick(id, in: project(user: variable("1"), project: "{\(setting)}")))
+        #expect(found.value == .bool(forced))
+        #expect(found.origin == .environment)
+        #expect(found.layers.map(\.layer) == [.environment, .project])
+        #expect(pick(id, in: project(user: variable("maybe"), project: "{\(setting)}"))?.value == .bool(!forced))
+        // A file that already holds that value is where it comes from.
+        let same = setting.replacingOccurrences(of: "\(!forced)", with: "\(forced)")
+        #expect(pick(id, in: project(user: variable("1"), project: "{\(same)}"))?.origin == .project)
+    }
+
+    @Test func theMemoryVariableAlsoTurnsMemoryOnAndTheOthersDoNot() {
+        let memory = project(user: #"{"autoMemoryEnabled":false,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}"#)
+        #expect(pick("claude.memory", in: memory)?.value == .bool(true))
+        let compact = project(user: #"{"autoCompactEnabled":false,"env":{"DISABLE_AUTO_COMPACT":"0"}}"#)
+        #expect(pick("claude.compactOn", in: compact)?.value == .bool(false))
+        #expect(pick("claude.compactOn", in: compact)?.origin == .user)
+    }
+
+    @Test func theWindowVariableBeatsTheFilesUnlessClaudeCodeIgnoresIt() {
+        func window(_ value: String) -> HarnessReading? {
+            pick("claude.compactAt", in: project(user: #"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"\#(value)"}}"#,
+                                                 project: #"{"autoCompactWindow":300000}"#))
+        }
+        #expect(window("200000")?.value == .int(200_000))
+        #expect(window("200000")?.origin == .environment)
+        for ignored in ["5000", "many"] {
+            #expect(window(ignored)?.value == .int(300_000), "\(ignored)")
+            #expect(window(ignored)?.origin == .project, "\(ignored)")
+        }
     }
 }
 

@@ -245,7 +245,12 @@ public enum HarnessCatalog {
         }
         let allowed = entries(ClaudeKeys.allowed)
         let allowedKeys = allowed.map { Set($0.map(normalize)) }
-        let denied = (entries(ClaudeKeys.denied) ?? []).map(normalize)
+        // Claude Code reads its deny list from managed settings alone, so one in a file Bellhop reads has no
+        // value in effect. Its models are still not offered.
+        let listed = snapshot.readings.first { $0.id == ClaudeKeys.denied && $0.value == nil }?.layers ?? []
+        let denied = (entries(ClaudeKeys.denied) ?? listed.flatMap { layer -> [String] in
+            if case .list(let items) = layer.value { return items } else { return [] }
+        }).map(normalize)
         var seen = Set<String>()
         var result: [HarnessOption] = []
         func add(_ id: String) {
@@ -451,7 +456,8 @@ private enum HarnessTable {
             r("effort", "Effort", .model, keys("modelSettings", "*", "effortLevel"), .choice, .edit, .scalar,
               applies: .newSessions, env: "CLAUDE_CODE_EFFORT_LEVEL",
               write: choice(efforts, unset: "Default", existingMembersOnly: true)),
-            r("effortAll", "Effort (all models)", .model, keys("effortLevel"), .info, .view, .scalar, shown: false),
+            r("effortAll", "Effort (all models)", .model, keys("effortLevel"), .info, .view, .scalar, shown: false,
+              env: "CLAUDE_CODE_EFFORT_LEVEL"),
             r("effortCap", "Effort cap", .model, keys("maxEffortLevel"), .choice, .edit, .scalar, unset: "None",
               write: choice(efforts + texts(("max", "Max")), unset: "None")),
             r("fast", "Fast mode", .model, keys("fastMode"), .toggle, .toggle, .scalar, unset: "Off",

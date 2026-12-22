@@ -11,6 +11,94 @@ import Foundation
 // member is looked at but the ones the catalog names, and a hook's command is compared with
 // `bellhop-hook` inside one initialiser and dropped there.
 
+/// Claude Code's documented exceptions to "the highest file wins", for the files Bellhop reads.
+public enum ClaudePrecedence {
+    /// The strictest value in any file applies, so no file can relax what another one sets.
+    public static let strictestWins: Set<String> = [
+        "claude.effortCap", "claude.blockReads", "claude.blockWrites", "claude.remoteOff", "claude.crossSession",
+    ]
+    /// An ordered chain: the whole list comes from one file.
+    public static let oneFileOnly: Set<String> = ["claude.fallback"]
+
+    /// `env` members of a settings file that settle a switch: the value `1` gives it, and the one `0` does
+    /// where the variable works both ways.
+    static let switchVariables: [String: (name: String, one: Bool, zero: Bool?)] = [
+        "claude.compactOn": ("DISABLE_AUTO_COMPACT", false, nil),
+        "claude.idleCompact": ("DISABLE_AUTO_COMPACT", false, nil),
+        "claude.memory": ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", false, true),
+        "claude.fast": ("CLAUDE_CODE_DISABLE_FAST_MODE", false, nil),
+        "claude.agentView": ("CLAUDE_CODE_DISABLE_AGENT_VIEW", true, nil),
+    ]
+    static let windowVariable = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+
+    private static let caps = ["max", "xhigh", "high", "medium", "low"]
+    private static let projectIgnoredModes: [HarnessValue] = [.string("auto"), .string("bypassPermissions")]
+
+    /// How strict a value is where the file's rank does not decide; nil where it does.
+    static func strictness(_ id: String, _ value: HarnessValue) -> Int? {
+        switch id {
+        case "claude.effortCap":
+            // A word that is no effort level caps nothing, so it never beats one that is.
+            guard case .string(let word) = value else { return -1 }
+            return caps.firstIndex(of: word) ?? -1
+        case "claude.crossSession":
+            switch value {
+            case .string("accept"): return 0
+            case .string("refuse"): return 2
+            default: return 1   // Claude Code holds messages on a word it does not know
+            }
+        // The bypass warning stays hidden when any file that counts hides it.
+        case "claude.blockReads", "claude.blockWrites", "claude.remoteOff", "claude.warningHidden":
+            return value == .bool(true) ? 1 : 0
+        default:
+            return nil
+        }
+    }
+
+    /// Whether Claude Code skips this value because of the file it is in.
+    static func isIgnored(_ id: String, _ value: HarnessValue, in layer: HarnessLayer, attributionSet: Bool) -> Bool {
+        let fromProject = layer == .project || layer == .local
+        switch id {
+        case "claude.mode": return fromProject && projectIgnoredModes.contains(value)
+        case "claude.crossSession": return fromProject && value == .string("accept")
+        case "claude.remoteStart": return fromProject && value == .bool(true)
+        case "claude.denyNoPrompt", "claude.autoRules": return fromProject
+        case "claude.warningHidden": return layer == .project
+        case "claude.blockedModels": return layer != .managed
+        case "claude.coAuthored": return attributionSet
+        default: return false
+        }
+    }
+
+    /// The `env` member that settles a row's key, and its value as the row would hold it.
+    static func variable(for row: HarnessSetting, _ member: (String) -> String?) -> (key: String, value: HarnessValue)? {
+        if let key = row.envOverride { return member(key).map { (key, .string($0)) } }
+        if row.id == "claude.compactAt" {
+            // Claude Code ignores a window it cannot use.
+            guard let tokens = member(windowVariable).flatMap(Int.init), tokens >= 100_000 else { return nil }
+            return (windowVariable, .int(tokens))
+        }
+        guard let variable = switchVariables[row.id] else { return nil }
+        switch member(variable.name) {
+        case "1", "true": return (variable.name, .bool(variable.one))
+        case "0", "false": return variable.zero.map { (variable.name, .bool($0)) }
+        default: return nil
+        }
+    }
+
+    /// The entry that decides, from those that count, highest file first: the highest file's, or the
+    /// strictest where strictness decides, and then the user's own file keeps a tie.
+    static func winner<Entry>(_ id: String, _ live: [Entry], layer: (Entry) -> HarnessLayer,
+                              value: (Entry) -> HarnessValue) -> Entry? {
+        guard var best = live.first else { return nil }
+        for entry in live.dropFirst() {
+            guard let rank = strictness(id, value(entry)), let top = strictness(id, value(best)) else { break }
+            if rank > top || (rank == top && layer(entry) == .user) { best = entry }
+        }
+        return best
+    }
+}
+
 public enum ClaudeSettingsProjection {
     /// The readings for every Claude row of the catalog, and one state per layer, in `layers`' order:
     /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, nested deeper than `JSONTextEdit.maxDepth`,
@@ -127,11 +215,9 @@ public enum ClaudeSettingsProjection {
 
     // MARK: - Assembling a reading
 
-    private static let highestLayerOnly: Set<String> = ["claude.fallback"]   // an ordered chain: the whole value comes from one file
-    private static let projectIgnoredModes: Set<String> = ["auto", "bypassPermissions"]
-
     private struct Entry {
         let layer: HarnessLayer
+        var detail: String?   // the key a derived value comes from
         let value: HarnessValue
         let ignored: Bool
     }
@@ -150,20 +236,33 @@ public enum ClaudeSettingsProjection {
             }
         default:
             let slot = Slot(id: row.id, instance: instance)
+            let attributionSet = layers.contains { parsed in
+                ["claude.commitTrailer", "claude.prLine"].contains {
+                    parsed.facts?.values[Slot(id: $0, instance: nil)] != nil
+                }
+            }
             for parsed in layers {
-                guard let value = parsed.facts?.values[slot] else { continue }
-                entries.append(Entry(layer: parsed.layer, value: value,
-                                     ignored: isIgnored(row, layer: parsed.layer, value: value)))
+                let set = parsed.facts?.values[slot] ?? sharedEffort(for: row, in: parsed)
+                let offKey = set == nil
+                    ? attributionOffKey(for: row, in: parsed, of: layers, attributionSet: attributionSet) : nil
+                guard let value = set ?? offKey.map({ _ in .string("") }) else { continue }
+                let ignored = ClaudePrecedence.isIgnored(row.id, value, in: parsed.layer, attributionSet: attributionSet)
+                entries.append(Entry(layer: parsed.layer, detail: offKey, value: value, ignored: ignored))
             }
         }
 
-        let environment = environmentValue(for: row, in: layers)
+        let combined = combine(row, entries.filter { !$0.ignored }, in: layers)
+        var environment = ClaudePrecedence.variable(for: row) { name in
+            layers.lazy.compactMap { $0.facts?.environment[name] }.first
+        }
+        // A file that already holds what the variable would force decides for itself.
+        if ClaudePrecedence.switchVariables[row.id] != nil, environment?.value == combined?.value { environment = nil }
         var layerValues = entries.map {
-            HarnessLayerValue(layer: $0.layer, value: $0.value, ignored: $0.ignored)
+            HarnessLayerValue(layer: $0.layer, detail: $0.detail, value: $0.value, ignored: $0.ignored)
         }
         if let environment {
             layerValues.insert(HarnessLayerValue(layer: .environment, detail: environment.key,
-                                                 value: .string(environment.value)), at: 0)
+                                                 value: environment.value), at: 0)
         }
         guard instance != nil || row.shownWhenUnset || !layerValues.isEmpty else { return nil }
 
@@ -177,48 +276,65 @@ public enum ClaudeSettingsProjection {
                 && !repeated && HarnessWriteGuard.isMember(instance, of: .claude)
         }
         if let environment {
-            reading.value = .string(environment.value)
+            reading.value = environment.value
             reading.origin = .environment
             reading.originDetail = environment.key
-        } else if let combined = combine(row, entries.filter { !$0.ignored }) {
+        } else if let combined {
             reading.value = combined.value
             reading.origin = combined.origin
         }
         return reading
     }
 
-    /// Project and local files cannot turn on `auto` or `bypassPermissions`.
-    private static func isIgnored(_ row: HarnessSetting, layer: HarnessLayer, value: HarnessValue) -> Bool {
-        guard row.id == "claude.mode", layer == .project || layer == .local,
-              case .string(let mode) = value else { return false }
-        return projectIgnoredModes.contains(mode)
+    /// The top-level `effortLevel` a project's file gives a model it has no entry for. Current models ignore
+    /// that key in the user's own file.
+    private static func sharedEffort(for row: HarnessSetting, in parsed: ParsedLayer) -> HarnessValue? {
+        guard row.id == "claude.effort", parsed.layer == .project || parsed.layer == .local else { return nil }
+        return parsed.facts?.values[Slot(id: "claude.effortAll", instance: nil)]
     }
 
-    /// The `env` member that beats a row's key, from the highest layer that sets it.
-    private static func environmentValue(for row: HarnessSetting, in layers: [ParsedLayer]) -> (key: String, value: String)? {
-        guard let key = row.envOverride else { return nil }
-        for parsed in layers {
-            if let value = parsed.facts?.environment[key] { return (key, value) }
-        }
-        return nil
+    /// The key that empties an attribution text a file does not name: `attribution` set to `false`, or the
+    /// old `includeCoAuthoredBy: false` while no file sets either text.
+    private static func attributionOffKey(for row: HarnessSetting, in parsed: ParsedLayer, of layers: [ParsedLayer],
+                                          attributionSet: Bool) -> String? {
+        guard row.id == "claude.commitTrailer" || row.id == "claude.prLine", let facts = parsed.facts else { return nil }
+        if facts.attributionOff { return "attribution" }
+        let old = Slot(id: "claude.coAuthored", instance: nil)
+        guard !attributionSet, facts.values[old] == .bool(false),
+              layers.first(where: { $0.facts?.values[old] != nil })?.layer == parsed.layer else { return nil }
+        return "includeCoAuthoredBy"
     }
 
-    /// What is in effect, from the layers that count, highest first. A scalar or a presence comes
-    /// from the highest layer. A list is the union, in layer order; counts add up; plugin switches
-    /// merge by name with the highest layer's on or off.
-    private static func combine(_ row: HarnessSetting, _ live: [Entry]) -> (value: HarnessValue, origin: HarnessLayer)? {
+    /// What is in effect, from the layers that count, highest first. A scalar or a presence comes from the
+    /// layer `ClaudePrecedence` names. A list is the union, in layer order, without the
+    /// project servers a file rejects; counts add up, except that a marketplace two files name is one; plugin
+    /// switches merge by name with the highest layer's on or off.
+    private static func combine(_ row: HarnessSetting, _ live: [Entry],
+                                in layers: [ParsedLayer]) -> (value: HarnessValue, origin: HarnessLayer)? {
         guard let top = live.first else { return nil }
         switch row.read {
         case .names, .merged, .fileNames:
-            if highestLayerOnly.contains(row.id) { return (top.value, top.layer) }
+            if ClaudePrecedence.oneFileOnly.contains(row.id) { return (top.value, top.layer) }
             var seen = Set<String>()
             var items: [String] = []
+            if row.id == "claude.mcpOn" {
+                for parsed in layers {
+                    guard case .list(let rejected)? = parsed.facts?.values[Slot(id: "claude.mcpOff", instance: nil)]
+                    else { continue }
+                    seen.formUnion(rejected)
+                }
+            }
             for entry in live {
                 guard case .list(let list) = entry.value else { continue }
                 for item in list where seen.insert(item).inserted { items.append(item) }
             }
+            if items.isEmpty, !seen.isEmpty { return nil }
             return (.list(Array(items.prefix(maxListItems))), top.layer)
         case .count:
+            if row.id == "claude.marketplaces" {
+                let names = layers.reduce(into: Set<String>()) { $0.formUnion($1.facts?.marketplaces ?? []) }
+                return (.count(names.count), top.layer)
+            }
             let total = live.reduce(0) { sum, entry in
                 if case .count(let number) = entry.value { return sum + number }
                 return sum
@@ -236,7 +352,7 @@ public enum ClaudeSettingsProjection {
             let merged = state.keys.sorted().prefix(maxListItems).map { "\(state[$0] ?? "off"):\($0)" }
             return (.list(Array(merged)), top.layer)
         default:
-            return (top.value, top.layer)
+            return ClaudePrecedence.winner(row.id, live, layer: \.layer, value: \.value).map { ($0.value, $0.layer) }
         }
     }
 
@@ -262,7 +378,9 @@ private struct LayerFacts {
     var values: [Slot: HarnessValue] = [:]
     var members: [String: [String]] = [:]       // row id: the members of an `each` table, as written
     var repeated: [String: JSONTextEdit.RepeatedMembers] = [:]   // row id: members the editor cannot address
-    var environment: [String: String] = [:]     // `envOverride` members that this file sets
+    var environment: [String: String] = [:]     // the `env` members in `ProbePlan.environmentKeys` that this file sets
+    var marketplaces: Set<String> = []          // names, only to count one that two files share once
+    var attributionOff = false                  // `attribution` is `false`, not a table
 }
 
 /// The catalog's Claude rows that are read from a file, and the `env` members that override them.
@@ -271,7 +389,8 @@ private enum ProbePlan {
 
     static let environmentKeys: [String] = {
         var seen = Set<String>()
-        return rows.compactMap(\.envOverride).filter { seen.insert($0).inserted }
+        return (rows.compactMap(\.envOverride) + ClaudePrecedence.switchVariables.values.map(\.name)
+            + [ClaudePrecedence.windowVariable]).filter { seen.insert($0).inserted }
     }()
 }
 
@@ -300,6 +419,10 @@ private struct SettingsProbe: Decodable {
                 facts.values[Slot(id: row.id, instance: nil)] = value
             }
         }
+        if let table = Self.table(root, ["extraKnownMarketplaces"]) {
+            facts.marketplaces = Set(table.allKeys.map(\.stringValue))
+        }
+        facts.attributionOff = (try? root.decode(Bool.self, forKey: DynamicKey("attribution"))) == false
         if let env = Self.table(root, ["env"]) {
             for key in ProbePlan.environmentKeys {
                 // Only the members the catalog names; never `allKeys` on `env`.

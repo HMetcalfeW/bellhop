@@ -304,6 +304,12 @@ enum AgentRows {
         }
     }
 
+    /// Rows of file names come from a folder, not from the settings file `originName` names.
+    static func originName(_ layer: HarnessLayer, of setting: HarnessSetting) -> String {
+        guard case .fileNames = setting.read, layer == .user else { return originName(layer, setting.harness) }
+        return setting.harness == .claude ? "Your Claude folder" : "Your Codex folder"
+    }
+
     // MARK: Text hygiene
 
     /// Control characters, line and paragraph separators and the bidirectional overrides never reach a label.
@@ -468,10 +474,11 @@ enum AgentRows {
     }
 
     /// Codex takes `sandbox_mode` from any loaded config file over the permission profile, unless managed
-    /// settings list the profiles it may use. A read that did not ask for those settings cannot rule that out.
+    /// settings list the profiles it may use. A read that got no answer about those settings cannot rule that out.
     static func ignoresProfile(_ snapshot: HarnessSnapshot) -> Bool {
         lookup("codex.sandbox", in: snapshot)?.value != nil
-            && snapshot.requirements?.allowedPermissionProfiles == nil && !snapshot.blind.contains("managed")
+            && snapshot.requirements?.allowedPermissionProfiles == nil
+            && !snapshot.blind.contains { $0 == "managed" || $0 == "requirements" }
     }
 
     /// A reading's own dot: an ignored permission profile grants nothing.
@@ -535,6 +542,12 @@ enum AgentRows {
     /// The value in the user's own file, the one a change writes.
     static func userValue(_ reading: HarnessReading?) -> HarnessValue? {
         reading?.layers.first { $0.layer == .user }?.value
+    }
+
+    /// The other key in the user's file that turns this setting off. Writing the setting's own key leaves
+    /// that one in place, so no switch can turn it back on.
+    static func offKey(_ reading: HarnessReading?) -> String? {
+        reading?.layers.first { $0.layer == .user }?.detail
     }
 
     /// A setting's row as the user's own file alone gives it, whatever another layer puts in effect.
@@ -614,7 +627,7 @@ enum AgentRows {
     /// A member row has a control only for a member the user's own file holds: a member that only a project
     /// file has would be refused, and a snapshot that does not say is treated as not holding it.
     private static func control(_ setting: HarnessSetting, _ reading: HarnessReading?) -> AgentControl? {
-        guard setting.write != nil, reading?.locked != true else { return nil }
+        guard setting.write != nil, reading?.locked != true, offKey(reading) == nil else { return nil }
         if setting.path.contains(.each), reading?.inUserFile != true { return nil }
         switch setting.kind {
         case .choice:
@@ -715,7 +728,7 @@ enum AgentRows {
         guard opensAPage(setting, reading), let reading else { return nil }
         if setting.id == "claude.effortAll" {
             let items = reading.layers.map {
-                AgentListItem(text: effortText($0.value), trailing: originName($0.layer, harness))
+                AgentListItem(text: effortText($0.value), trailing: originName($0.layer, of: setting))
             }
             return AgentListPage(title: setting.label, items: items,
                                  footer: "Current models ignore this in your own settings, but follow it in a project’s.")
@@ -727,7 +740,7 @@ enum AgentRows {
             return AgentListPage(title: setting.label, items: items, footer: nil)
         }
         let items = members(of: reading).map { name in
-            AgentListItem(text: name, trailing: itemOrigin(name, in: reading).map { originName($0, harness) })
+            AgentListItem(text: name, trailing: itemOrigin(name, in: reading).map { originName($0, of: setting) })
         }
         return AgentListPage(title: setting.label, items: items, footer: nil)
     }
@@ -865,28 +878,71 @@ enum AgentRows {
         return AgentChoiceOverride(effectiveValue: effectiveValue, savedValue: savedValue)
     }
 
-    /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the first one the
-    /// harness does not skip in effect. Nothing set anywhere reads as the row's unset state. No layer is
-    /// marked on a list whose value in effect several layers make and the top one does not hold alone, or
-    /// on the user's own `effortLevel`, which current models ignore.
+    /// Whether several layers make a list's value, so that the top one does not hold it alone.
+    static func isMerged(_ setting: HarnessSetting, _ reading: HarnessReading) -> Bool {
+        let live = reading.layers.filter { !$0.ignored }
+        return setting.kind == .list && live.count > 1 && live[0].value != reading.value
+    }
+
+    /// Whether some file sets the switch, and the value in effect is `on`. An unset switch holds neither side.
+    static func holds(_ id: String, _ on: Bool, in snapshot: HarnessSnapshot) -> Bool {
+        normalized(lookup(id, in: snapshot)?.value) == .bool(on)
+    }
+
+    /// Whether another setting keeps a value from doing anything, or leaves open which of the two does.
+    private static func isInert(_ setting: HarnessSetting, _ reading: HarnessReading, in snapshot: HarnessSnapshot) -> Bool {
+        switch setting.id {
+        case "claude.hooks", "claude.statusLine":
+            return holds("claude.hooksOff", true, in: snapshot)
+        case "claude.idleCompact":
+            return holds("claude.compactOn", false, in: snapshot) && !holds(setting.id, false, in: snapshot)
+        case "claude.compactAt", "claude.compactPct":
+            return holds("claude.compactOn", false, in: snapshot)
+        case "claude.compactAtModel":
+            if holds("claude.compactOn", false, in: snapshot) { return true }
+            // A model's own window beats the general one in the same file. Across files Claude Code's
+            // reference does not say which wins.
+            let highestFirst: [HarnessLayer] = [.environment, .local, .project, .user]
+            guard let general = lookup("claude.compactAt", in: snapshot)?.origin.flatMap(highestFirst.firstIndex(of:)),
+                  let own = reading.origin.flatMap(highestFirst.firstIndex(of:)) else { return false }
+            return general < own
+        case "claude.sandboxNetwork", "claude.sandboxFiles":
+            return !holds("claude.sandbox", true, in: snapshot)
+        case "codex.sandboxNetwork", "codex.sandboxFolders":
+            // Both belong to Codex's `workspace-write` sandbox, and an unset mode does not say which one runs.
+            return lookup("codex.sandbox", in: snapshot)?.value != .string("workspace-write")
+        default:
+            return false
+        }
+    }
+
+    /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the one that holds the
+    /// value in effect marked. Nothing set anywhere reads as the row's unset state. No layer is marked on a
+    /// merged list, on a value another setting makes inert, or on the user's own `effortLevel`, which
+    /// current models ignore.
     static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
                                 in snapshot: HarnessSnapshot) -> [AgentSource] {
-        guard let layers = reading?.layers, !layers.isEmpty else {
+        var layers = reading?.layers ?? []
+        if layers.isEmpty, let value = reading?.value, let origin = reading?.origin {
+            layers = [HarnessLayerValue(layer: origin, detail: reading?.originDetail, value: value)]
+        }
+        guard let reading, !layers.isEmpty else {
             return [AgentSource(layer: "No value in visible settings",
                                 value: unsetDescription(setting).text, note: nil)]
         }
-        let winner = layers.firstIndex { !$0.ignored }
         let skipped = setting.id == "codex.profile" && ignoresProfile(snapshot)
-        let merged = setting.kind == .list && layers.filter { !$0.ignored }.count > 1
-            && winner.map { layers[$0].value } != reading?.value
+        let unmarked = isMerged(setting, reading) || isInert(setting, reading, in: snapshot)
+        let winner = unmarked ? nil : layers.firstIndex {
+            !$0.ignored && $0.layer == reading.origin && $0.value == reading.value
+        }
         return layers.enumerated().map { index, layer in
             var note: String?
             if layer.ignored || skipped {
                 note = "Ignored"
-            } else if index == winner, !merged, !(setting.id == "claude.effortAll" && layer.layer == .user) {
+            } else if index == winner, !(setting.id == "claude.effortAll" && layer.layer == .user) {
                 note = "In effect"
             }
-            return AgentSource(layer: originName(layer.layer, setting.harness),
+            return AgentSource(layer: originName(layer.layer, of: setting),
                                value: cut(valueText(setting, layer.value, in: snapshot), limit: 40), note: note)
         }
     }
@@ -1700,7 +1756,8 @@ final class AgentsSettingsModel {
         // member that only a project file has would be refused.
         if id.instance != nil, reading?.inUserFile != true { return }
         let current = AgentRows.userValue(reading)
-        guard reading?.locked != true, let isOn = AgentRows.switchState(setting, current) else { return }
+        guard reading?.locked != true, AgentRows.offKey(reading) == nil,
+              let isOn = AgentRows.switchState(setting, current) else { return }
         let turnOn = !isOn
         let operation: (op: String, value: HarnessValue?)
         switch turnOn ? onSide : offSide {

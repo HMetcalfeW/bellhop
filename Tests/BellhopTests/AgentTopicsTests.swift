@@ -1,6 +1,7 @@
 import Testing
 @testable import Bellhop
 @testable import BellhopSupport
+import Foundation
 
 private func reading(_ id: String, _ value: HarnessValue?, instance: String? = nil, origin: HarnessLayer = .user,
                      layers: [HarnessLayerValue]? = nil, locked: Bool = false,
@@ -840,7 +841,8 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
     private let readOnly = text("codex.sandbox", "read-only")
 
     private func shows(_ snapshot: HarnessSnapshot) -> (home: [AgentWarning], sentence: String?, row: AgentWarning?,
-                                                        root: AgentWarning?, note: String?, explanation: String?) {
+                                                        root: AgentWarning?, note: String?, explanation: String?,
+                                                        rowExplanation: String?) {
         let home = AgentTopics.home(.codex, snapshot, folder: nil).rows.first { $0.topic == .permissions }
         let topic = AgentTopics.page(.permissions, harness: .codex, snapshot: snapshot, folder: nil,
                                      writable: true, saving: nil)
@@ -848,7 +850,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         let own = AgentTopics.detail(HarnessRowID("codex.profile"), harness: .codex, snapshot: snapshot,
                                      folder: nil, writable: true, saving: nil)
         return (home?.warnings ?? [], home?.sentence, row?.row.warning, AgentRows.rootWarning(snapshot),
-                own?.sources.first?.note, own?.explanation)
+                own?.sources.first?.note, own?.explanation, row?.explanation)
     }
 
     @Test func aProfileTheSandboxSettingOverridesWarnsNowhereAndSaysWhy() {
@@ -859,6 +861,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(ignored.root == nil)
         #expect(ignored.note == "Ignored")
         #expect(ignored.explanation == AgentTopics.profileIgnored)
+        #expect(ignored.rowExplanation == AgentTopics.profileIgnored)
     }
 
     @Test(arguments: [
@@ -875,6 +878,55 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(used.root == .fullAccess)
         #expect(used.note == "In effect")
         #expect(used.explanation == explanation("codex.profile"))
+        #expect(used.rowExplanation == explanation("codex.profile"))
+    }
+
+    /// `config/read`'s reply for a user file with both keys, through the real projection.
+    private func read(requirements: [String: Any]?) throws -> HarnessSnapshot {
+        let config: [String: Any] = ["sandbox_mode": "workspace-write", "default_permissions": ":danger-full-access"]
+        let name: [String: Any] = ["type": "user", "file": "/Users/you/.codex/config.toml"]
+        let origin: [String: Any] = ["name": name, "version": "sha256:u"]
+        let reply: [String: Any] = [
+            "config": config, "origins": ["sandbox_mode": origin, "default_permissions": origin],
+            "layers": [["name": name, "version": "sha256:u", "config": config]],
+        ]
+        return try #require(CodexConfigProjection.snapshot(
+            configRead: reply, models: [], profiles: [], requirements: requirements, fileNames: [:], cwd: nil))
+    }
+
+    @Test func aFailedRequirementsReadKeepsTheFullAccessWarning() throws {
+        let unanswered = shows(try read(requirements: nil))
+        #expect(unanswered.home == [.fullAccess])
+        #expect(unanswered.row == .fullAccess)
+        #expect(unanswered.root == .fullAccess)
+        #expect(unanswered.note == "In effect")
+
+        let none = shows(try read(requirements: ["requirements": NSNull()]))
+        #expect(none.home == [])
+        #expect(none.row == nil)
+        #expect(none.root == nil)
+        #expect(none.note == "Ignored")
+    }
+
+    @Test(arguments: [("workspace-write", "In effect"), ("read-only", nil), (nil, nil)] as [(String?, String?)])
+    func workspaceRulesAreInEffectOnlyInThatSandbox(mode: String?, note: String?) throws {
+        var config: [String: Any] = ["sandbox_workspace_write": ["network_access": true, "writable_roots": ["/a"]]]
+        config["sandbox_mode"] = mode
+        let name: [String: Any] = ["type": "user", "file": "/Users/you/.codex/config.toml"]
+        let origin: [String: Any] = ["name": name, "version": "sha256:u"]
+        let keys = ["sandbox_mode", "sandbox_workspace_write.network_access", "sandbox_workspace_write.writable_roots",
+                    "sandbox_workspace_write.writable_roots.0"]
+        let reply: [String: Any] = [
+            "config": config, "origins": Dictionary(uniqueKeysWithValues: keys.map { ($0, origin) }),
+            "layers": [["name": name, "version": "sha256:u", "config": config]],
+        ]
+        let snapshot = try #require(CodexConfigProjection.snapshot(
+            configRead: reply, models: [], profiles: [], requirements: ["requirements": NSNull()], fileNames: [:], cwd: nil))
+        for id in ["codex.sandboxNetwork", "codex.sandboxFolders"] {
+            let page = try #require(AgentTopics.detail(HarnessRowID(id), harness: .codex, snapshot: snapshot, folder: nil,
+                                                       writable: true, saving: nil))
+            #expect(page.sources.map(\.note) == [note], "\(id)")
+        }
     }
 
     @Test func aSandboxWithoutLimitsStillWarnsOverAnIgnoredProfile() {
@@ -916,7 +968,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
 }
 
 @Suite struct AgentTopicsEffortCapTests {
-    private let limited = "An effort cap limits every model to Low."
+    private let limited = "An effort cap of Low is set."
 
     private func sentence(_ readings: [HarnessReading], harness: AgentHarness = .claude) -> String? {
         homeRow(.model, harness, readings)?.sentence
@@ -950,13 +1002,274 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
 
     @Test func anUnfamiliarCapCountsAsUnderEveryEffort() {
         #expect(sentence([perModel("low"), text("claude.effortCap", "tiny")])
-                == "An effort cap limits every model to \(AgentRows.effortName("tiny")).")
+                == "An effort cap of Tiny is set.")
     }
 
     @Test func codexHasNoCapSentence() {
         let found = sentence([text("codex.model", "gpt"), text("codex.effort", "high"),
                               text("claude.effortCap", "low")], harness: .codex)
         #expect(found == "New sessions use High effort.")
+    }
+}
+
+/// What the pages say about Claude Code's settings files, through the real projection.
+@Suite struct AgentTopicsClaudeRulesTests {
+    private func files(user: String = "{}", project: String? = nil, local: String? = nil) -> [HarnessReading] {
+        ClaudeSettingsProjection.readings(
+            layers: [(.local, local.map { Data($0.utf8) }), (.project, project.map { Data($0.utf8) }),
+                     (.user, Data(user.utf8))], fileNames: [:]).readings
+    }
+
+    private func notes(_ id: String, _ readings: [HarnessReading], model: String? = nil) -> [String?]? {
+        detail(id, model, readings)?.sources.map(\.note)
+    }
+
+    private func home(_ topic: AgentsTopic, _ readings: [HarnessReading]) -> AgentHomeRow? {
+        homeRow(topic, .claude, readings)
+    }
+
+    // MARK: The strictest value
+
+    @Test func theLowerCapIsInEffectWhicheverFileHasIt() {
+        let ownIsLower = files(user: #"{"maxEffortLevel":"low"}"#, project: #"{"maxEffortLevel":"high"}"#)
+        #expect(notes("claude.effortCap", ownIsLower) == [nil, "In effect"])
+        #expect(detail("claude.effortCap", nil, ownIsLower)?.overrideNote == nil)
+
+        let projectIsLower = files(user: #"{"maxEffortLevel":"high"}"#, project: #"{"maxEffortLevel":"low"}"#)
+        #expect(notes("claude.effortCap", projectIsLower) == ["In effect", nil])
+        #expect(detail("claude.effortCap", nil, projectIsLower)?.overrideNote
+                == "This project sets it to Low. The strictest value applies.")
+    }
+
+    @Test(arguments: [
+        ("claude.blockReads", #"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#, "On"),
+        ("claude.blockWrites", #"{"permissions":{"blockWritesOutsideWorkingDirectories":true}}"#, "On"),
+        ("claude.remoteOff", #"{"disableRemoteControl":true}"#, "On"),
+        ("claude.crossSession", #"{"crossSessionInbound":"refuse"}"#, "Refuse"),
+    ])
+    func theNoteOfAStrictestValueSettingNeverSaysAChangeIsLost(id: String, project: String, word: String) throws {
+        let note = try #require(detail(id, nil, files(project: project))?.overrideNote)
+        #expect(note.lowercased() == "This project sets it to \(word). The strictest value applies.".lowercased())
+    }
+
+    @Test(arguments: [
+        ("claude.effortCap", .model, #"{"maxEffortLevel":"low"}"#),
+        ("claude.blockReads", .permissions, #"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#),
+        ("claude.blockWrites", .permissions, #"{"permissions":{"blockWritesOutsideWorkingDirectories":true}}"#),
+        ("claude.remoteOff", .more, #"{"disableRemoteControl":true}"#),
+        ("claude.crossSession", .subagents, #"{"crossSessionInbound":"refuse"}"#),
+    ] as [(String, AgentsTopic, String)])
+    func aProjectsEqualStrictValueOverridesNothing(id: String, topic: AgentsTopic, document: String) {
+        let equal = files(user: document, project: document)
+        #expect(notes(id, equal) == [nil, "In effect"])
+        #expect(detail(id, nil, equal)?.overrideNote == nil)
+        #expect(AgentTopics.home(.claude, snap(.claude, equal), folder: "~/x").rows.allSatisfy { !$0.projectOverride })
+        let projectOnly = files(project: document)
+        #expect(notes(id, projectOnly) == ["In effect"])
+        #expect(home(topic, projectOnly)?.projectOverride == true)
+    }
+
+    @Test func anOrdinarySettingKeepsItsNote() {
+        let readings = files(user: #"{"fastMode":false}"#, project: #"{"fastMode":true}"#)
+        #expect(detail("claude.fast", nil, readings)?.overrideNote
+                == "This project sets it to On. Changing your default won’t change it here.")
+    }
+
+    // MARK: Layers Claude Code skips
+
+    @Test(arguments: [
+        ("claude.crossSession", #"{"crossSessionInbound":"accept"}"#),
+        ("claude.remoteStart", #"{"remoteControlAtStartup":true}"#),
+        ("claude.denyNoPrompt", #"{"permissions":{"denyInsteadOfPrompting":true}}"#),
+        ("claude.autoRules", #"{"autoMode":{"allow":["a"]}}"#),
+        ("claude.warningHidden", #"{"skipDangerousModePermissionPrompt":true}"#),
+    ])
+    func aSkippedProjectValueIsIgnoredAndTheUsersOwnIsInEffect(id: String, document: String) {
+        #expect(notes(id, files(project: document)) == ["Ignored"])
+        #expect(detail(id, nil, files(project: document))?.overrideNote == nil)
+        #expect(notes(id, files(user: document)) == ["In effect"])
+    }
+
+    @Test(arguments: [
+        #"{"crossSessionInbound":"accept"}"#, #"{"remoteControlAtStartup":true}"#, #"{"deniedModels":["opus"]}"#,
+        #"{"permissions":{"denyInsteadOfPrompting":true}}"#, #"{"autoMode":{"allow":["a"]}}"#,
+        #"{"skipDangerousModePermissionPrompt":true}"#, #"{"includeCoAuthoredBy":true,"attribution":{"pr":""}}"#,
+    ])
+    func aSkippedValueTakesNoWarningOrSentenceOffTheHome(project: String) {
+        let user = #"{"permissions":{"defaultMode":"bypassPermissions"},"skipDangerousModePermissionPrompt":true}"#
+        func shown(_ readings: [HarnessReading]) -> [String] {
+            AgentsTopic.allCases.compactMap { topic in
+                home(topic, readings).map { "\(topic) \($0.value) \($0.sentence ?? "") \($0.warnings)" }
+            }
+        }
+        let skipped = files(user: user, project: project)
+        #expect(home(.permissions, skipped)?.warnings == [.promptsOff])
+        #expect(shown(skipped) == shown(files(user: user)))
+        #expect(rowWarning(skipped) == .caution)
+    }
+
+    @Test func aProjectsHiddenBypassWarningRaisesNoCaution() {
+        let hidden = #"{"skipDangerousModePermissionPrompt":true}"#
+        #expect(rowWarning(files(project: hidden)) == nil)
+        #expect(rowWarning(files(local: hidden)) == .caution)
+    }
+
+    private func rowWarning(_ readings: [HarnessReading]) -> AgentWarning? {
+        readings.first { $0.id == "claude.warningHidden" }
+            .flatMap { AgentRows.warning($0, in: snap(.claude, readings)) }
+    }
+
+    @Test func aDenyListOutsideManagedSettingsIsIgnoredAndItsModelsAreStillNotOffered() throws {
+        let readings = files(user: #"{"deniedModels":["opus"]}"#)
+        #expect(notes("claude.blockedModels", readings) == ["Ignored"])
+        guard case .choices(let choices)? = detail("claude.model", nil, readings)?.body else {
+            Issue.record("the model page has no choices")
+            return
+        }
+        #expect(!choices.rows.contains { $0.name == "Opus" })
+        #expect(choices.rows.contains { $0.name == "Sonnet" })
+    }
+
+    @Test func theOldCoAuthoredKeyIsIgnoredOnceAttributionIsSet() {
+        #expect(notes("claude.coAuthored", files(user: #"{"includeCoAuthoredBy":true}"#)) == ["In effect"])
+        let both = files(user: #"{"includeCoAuthoredBy":true}"#, project: #"{"attribution":{"pr":""}}"#)
+        #expect(notes("claude.coAuthored", both) == ["Ignored"])
+    }
+
+    // MARK: Attribution another key turns off
+
+    private func attribution(_ id: String, _ readings: [HarnessReading]) throws -> (row: AgentTopicRow, page: AgentDetailPage) {
+        let topic = page(.git, .claude, readings)
+        return (try #require(topic.rows.first { $0.id.setting == id }), try #require(detail(id, nil, readings)))
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"],
+          [(#"{"attribution":false}"#, "attribution"), (#"{"includeCoAuthoredBy":false}"#, "includeCoAuthoredBy")])
+    func aTextAnotherKeyTurnsOffHasNoSwitchAndNamesTheKey(id: String, file: (document: String, key: String)) throws {
+        let (row, page) = try attribution(id, files(user: file.document))
+        #expect(row.row.control == nil)
+        #expect(row.row.value == "Off" && !row.row.valueIsUnset)
+        #expect(row.keyAction == .open(HarnessRowID(id)))
+        #expect(page.body == .none)
+        #expect(page.metaNote == "Turned off by “\(file.key)” in settings.json, which Bellhop can’t change.")
+        #expect(page.sources == [AgentSource(layer: "settings.json", value: "Off", note: "In effect")])
+    }
+
+    @Test(arguments: [
+        ("{}", true), (#"{"attribution":{"commit":"","pr":""}}"#, false),
+        (#"{"attribution":{"commit":"Mine","pr":"Mine"}}"#, true),
+        (#"{"attribution":{"commit":"","pr":""},"includeCoAuthoredBy":false}"#, false),
+    ])
+    func aTextTheUserSetsKeepsItsSwitch(document: String, on: Bool) throws {
+        for id in ["claude.commitTrailer", "claude.prLine"] {
+            let (row, page) = try attribution(id, files(user: document))
+            #expect(row.row.control == .toggle(on: on), "\(id)")
+            #expect(row.keyAction == .toggle(HarnessRowID(id)), "\(id)")
+            guard case .toggle(let own) = page.body else { Issue.record("\(id) has no switch"); continue }
+            #expect(own.control == .toggle(on: on), "\(id)")
+            #expect(page.metaNote == nil, "\(id)")
+        }
+    }
+
+    // MARK: Effort
+
+    @Test func aProjectsSharedEffortIsInEffectForAModel() {
+        let own = #"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}"#
+        let shared = files(user: own, project: #"{"effortLevel":"high"}"#)
+        #expect(notes("claude.effort", shared, model: "claude-opus-5-5") == ["In effect", nil])
+        #expect(home(.model, shared)?.sentence == "Opus 5.5 uses High effort.")
+        let userOnly = files(user: #"{"effortLevel":"high","modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}"#)
+        #expect(notes("claude.effort", userOnly, model: "claude-opus-5-5") == ["In effect"])
+        #expect(home(.model, userOnly)?.sentence == "Opus 5.5 uses Low effort.")
+    }
+
+    @Test func theEffortVariableBeatsAProjectsSharedEffort() {
+        let readings = files(user: #"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#, project: #"{"effortLevel":"high"}"#)
+        #expect(notes("claude.effortAll", readings) == ["In effect", nil])
+        #expect(home(.model, readings)?.sentence == "New sessions use Low effort.")
+        #expect(home(.model, files(user: #"{"effortLevel":"high"}"#))?.sentence == explanation("claude.model"))
+    }
+
+    @Test func theHomeNamesTheLowestCapAndMaxIsNoCap() {
+        func capped(_ user: String, _ project: String) -> String? {
+            home(.model, files(user: #"{"maxEffortLevel":"\#(user)","modelSettings":{"claude-opus-5-5":{"effortLevel":"turbo"}}}"#,
+                               project: #"{"maxEffortLevel":"\#(project)"}"#))?.sentence
+        }
+        #expect(capped("low", "high") == "An effort cap of Low is set.")
+        #expect(capped("max", "medium") == "An effort cap of Medium is set.")
+        #expect(capped("max", "max") == "Opus 5.5 uses \(AgentRows.effortName("turbo")) effort.")
+    }
+
+    // MARK: A value another setting makes inert
+
+    @Test func hooksAndTheStatusLineAreNotInEffectWhileAllHooksAreOff() {
+        let set = #""hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]},"statusLine":{"command":"y"}"#
+        for (off, note) in [("true", nil), ("false", "In effect")] as [(String, String?)] {
+            let readings = files(user: "{\(set),\"disableAllHooks\":\(off)}")
+            #expect(notes("claude.hooks", readings) == [note], "\(off)")
+            #expect(notes("claude.statusLine", readings) == [note], "\(off)")
+            #expect(home(.tools, readings)?.value == (note == nil ? "" : "1 hook"), "\(off)")
+        }
+    }
+
+    @Test func idleCompactionIsNotInEffectWhileAutoCompactIsOff() {
+        #expect(notes("claude.idleCompact", files(user: #"{"idleCompaction":true,"autoCompactEnabled":false}"#)) == [nil])
+        #expect(notes("claude.idleCompact", files(user: #"{"idleCompaction":false,"autoCompactEnabled":false}"#)) == ["In effect"])
+        #expect(notes("claude.idleCompact", files(user: #"{"idleCompaction":true}"#)) == ["In effect"])
+    }
+
+    @Test func compactionLimitsAreNotInEffectWhileAutoCompactIsOff() {
+        let limits = #""autoCompactWindow":300000,"modelSettings":{"claude-opus-5-5":{"autoCompactWindow":200000}}"#
+        for (tail, note) in [(#","autoCompactEnabled":false"#, nil), (#","env":{"DISABLE_AUTO_COMPACT":"1"}"#, nil),
+                             ("", "In effect")] as [(String, String?)] {
+            let readings = files(user: "{\(limits)\(tail)}")
+            #expect(notes("claude.compactAt", readings) == [note], "\(tail)")
+            #expect(notes("claude.compactAtModel", readings, model: "claude-opus-5-5") == [note], "\(tail)")
+        }
+    }
+
+    @Test func aModelsWindowIsNotCalledInEffectUnderAHigherFilesGeneralOne() {
+        let model = #"{"modelSettings":{"claude-opus-5-5":{"autoCompactWindow":200000}}}"#
+        let general = #"{"autoCompactWindow":300000}"#
+        #expect(notes("claude.compactAtModel", files(user: model, project: general), model: "claude-opus-5-5") == [nil])
+        #expect(notes("claude.compactAtModel", files(user: general, project: model), model: "claude-opus-5-5")
+                == ["In effect"])
+    }
+
+    @Test func sandboxRulesAreInEffectOnlyWithTheSandboxOn() {
+        for (enabled, note) in [("true", "In effect"), ("false", nil)] as [(String, String?)] {
+            let readings = files(user: #"{"sandbox":{"enabled":\#(enabled),"network":{"allowedDomains":["a"]},"filesystem":{"denyRead":["b"]}}}"#)
+            #expect(notes("claude.sandboxNetwork", readings) == [note], "\(enabled)")
+            #expect(notes("claude.sandboxFiles", readings) == [note], "\(enabled)")
+        }
+    }
+
+    // MARK: Project override on the home
+
+    @Test func aProjectThatTurnsOffTheUsersPluginOverridesIt() {
+        func plugin(_ name: String, _ on: Bool) -> String { #"{"enabledPlugins":{"\#(name)":\#(on)}}"# }
+        let tagged = { (project: String) in
+            AgentsTopic.allCases.contains { home($0, files(user: plugin("a@m", true), project: project))?.projectOverride == true }
+        }
+        #expect(tagged(plugin("a@m", false)))
+        #expect(!tagged(plugin("b@m", true)))
+        #expect(!tagged(#"{"enabledPlugins":{"a@m":true,"b@m":true}}"#))
+    }
+
+    @Test func aSettingWhoseEveryLayerIsSkippedKeepsItsRow() {
+        let snapshot = snap(.claude, files(project: #"{"crossSessionInbound":"accept"}"#))
+        let pages = AgentsTopic.allCases.map {
+            AgentTopics.page($0, harness: .claude, snapshot: snapshot, folder: nil, writable: true, saving: nil)
+        }
+        #expect(pages.contains { $0.rows.contains { $0.id.setting == "claude.crossSession" } })
+    }
+
+    @Test func aListThatMergesWithTheUsersOwnIsNoOverride() {
+        func folder(_ name: String) -> String { #"{"permissions":{"additionalDirectories":["\#(name)"]}}"# }
+        #expect(home(.permissions, files(user: folder("/a"), project: folder("/b")))?.projectOverride == false)
+        #expect(home(.permissions, files(project: folder("/b")))?.projectOverride == true)
+        #expect(home(.model, files(user: #"{"fallbackModel":["opus"]}"#, project: #"{"fallbackModel":["haiku"]}"#))?
+            .projectOverride == true)
     }
 }
 

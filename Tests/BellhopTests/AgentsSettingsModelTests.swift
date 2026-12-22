@@ -916,7 +916,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     @Test func aListWithNoLayersTakesTheReadingsOwnOrigin() {
         let files = HarnessReading(id: "codex.rules", value: .list(["a.rules"]), origin: .user)
         #expect(AgentRows.listPage(HarnessRowID("codex.rules"), .codex, in: snap(.codex, [files]))?.items
-                == [AgentListItem(text: "a.rules", trailing: "config.toml")])
+                == [AgentListItem(text: "a.rules", trailing: "Your Codex folder")])
         let none = HarnessReading(id: "codex.rules", value: .list(["a.rules"]))
         #expect(AgentRows.listPage(HarnessRowID("codex.rules"), .codex, in: snap(.codex, [none]))?.items.first?.trailing == nil)
     }
@@ -987,6 +987,21 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         return Dictionary(uniqueKeysWithValues: items.map { ($0.text, $0.trailing) })
     }
 
+    private func sources(_ id: String, in snapshot: HarnessSnapshot) -> [AgentSource]? {
+        HarnessCatalog.setting(id).map {
+            AgentRows.sources($0, AgentRows.lookup(id, in: snapshot), in: snapshot)
+        }
+    }
+
+    @Test func claudeAgentFilesNameTheirFolderAndAFileSettingItsFile() {
+        let subject = claude(user: #"{"fallbackModel":["opus"]}"#,
+                             agents: ["user": ["reviewer.md"], "project": ["site.md"]])
+        #expect(sources("claude.agentFiles", in: subject)?.map(\.layer) == ["Project", "Your Claude folder"])
+        #expect(sources("claude.fallback", in: subject)?.map(\.layer) == ["settings.json"])
+        let missing = claude(user: "{}")
+        #expect(sources("claude.agentFiles", in: missing)?.map(\.layer) == ["No value in visible settings"])
+    }
+
     @Test func claudeExtraFoldersShowTheLayerThatHoldsEachFolder() {
         let subject = claude(
             user: #"{"permissions":{"additionalDirectories":["/Users/you/notes","/Users/you/shared"]}}"#,
@@ -1013,7 +1028,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let subject = claude(user: "{}", agents: ["user": ["reviewer.md", "planner.md"], "project": ["planner.md", "site.md"]])
         let shown = origins("claude.agentFiles", .claude, in: subject)
         #expect(shown.count == 3)
-        #expect(shown["reviewer.md"] == "settings.json")
+        #expect(shown["reviewer.md"] == "Your Claude folder")
         #expect(shown["planner.md"] == "Project", "the project's copy is the one in effect")
         #expect(shown["site.md"] == "Project")
     }
@@ -1052,12 +1067,20 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(origins("codex.docNames", .codex, in: subject) == ["TEAM.md": "Project", "LOCAL.md": "Project"])
     }
 
-    @Test func codexRuleFilesAndAgentFilesShowTheUserFile() {
+    @Test func codexRuleFilesAndAgentFilesNameTheirFolder() {
         let subject = codex(config: "{}", origins: "{}",
                             layers: #"[{"name":\#(userName),"version":"sha256:u","config":{}}]"#,
                             fileNames: ["rules": ["default.rules", "git.rules"], "agents": ["triage.toml"]])
-        #expect(origins("codex.rules", .codex, in: subject) == ["default.rules": "config.toml", "git.rules": "config.toml"])
-        #expect(origins("codex.agentFiles", .codex, in: subject) == ["triage.toml": "config.toml"])
+        let folder = "Your Codex folder"
+        #expect(origins("codex.rules", .codex, in: subject) == ["default.rules": folder, "git.rules": folder])
+        #expect(origins("codex.agentFiles", .codex, in: subject) == ["triage.toml": folder])
+        // These readings have a value and an origin and no layers.
+        #expect(sources("codex.rules", in: subject)
+                == [AgentSource(layer: folder, value: "2", note: "In effect")])
+        #expect(sources("codex.agentFiles", in: subject)
+                == [AgentSource(layer: folder, value: "1", note: "In effect")])
+        #expect(sources("codex.docNames", in: subject)
+                == [AgentSource(layer: "No value in visible settings", value: "None", note: nil)])
     }
 
     @Test func codexPluginsShowOnAndOff() {
@@ -2229,6 +2252,45 @@ private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> Agen
             .firstIndex { $0.value == nil })) ?? -1
         model.perform(.pick(none))
         #expect(model.question?.pointerOnly == false, "lax to the default of normal is a tightening")
+    }
+}
+
+/// A switch whose setting another key in the user's file turns off, from that file's bytes.
+@Suite struct AgentsSettingsModelOffKeyTests {
+    private func model(_ user: String) -> (AgentsSettingsModel, FakeHarnessRunner) {
+        let result = ClaudeSettingsProjection.readings(layers: [(.user, Data(user.utf8))], fileNames: [:])
+        let fake = FakeHarnessRunner()
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner),
+                                        home: "/Users/you")
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snap(.claude, result.readings)))
+        return (model, fake)
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"],
+          [#"{"attribution":false}"#, #"{"includeCoAuthoredBy":false}"#])
+    func noActionOpensTheQuestion(id: String, document: String) {
+        let row = HarnessRowID(id)
+        let (model, fake) = model(document)
+        #expect(!model.keyRows(for: .topic(.git)).contains(.toggle(row)))
+        #expect(model.keyRows(for: .topic(.git)).contains(.open(row)))
+        #expect(model.keyRows(for: .list(row)).isEmpty)
+        model.perform(.toggle(row))
+        #expect(model.question == nil)
+        model.perform(.confirm)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
+    func aTextTheUserSetsStillAsks(id: String) {
+        let row = HarnessRowID(id)
+        let (model, fake) = model(#"{"attribution":{"commit":"","pr":""}}"#)
+        #expect(model.keyRows(for: .topic(.git)).contains(.toggle(row)))
+        #expect(model.keyRows(for: .list(row)) == [.toggle(row)])
+        model.perform(.toggle(row))
+        #expect(model.question?.row == row)
+        model.perform(.confirm)
+        #expect(sentRequest(fake)?.op == "unset")
     }
 }
 

@@ -126,6 +126,9 @@ enum AgentTopics {
     static let claudeModelFoldHint = "Model availability and the older effort setting."
     static let readOnlyNote = "Read-only"
     static let lockedNote = "Locked by managed settings."
+    static func offKeyNote(_ key: String) -> String {
+        "Turned off by “\(key)” in settings.json, which Bellhop can’t change."
+    }
     /// The longest label the header box holds at its font.
     static let headerLimit = 16
 
@@ -248,9 +251,10 @@ enum AgentTopics {
     private static func effortSentence(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> String? {
         let perModel = harness == .claude ? perModelEffort(snapshot) : nil
         guard let claim = perModel ?? sharedEffort(harness, snapshot) else { return nil }
-        if harness == .claude, case .string(let cap)? = effective("claude.effortCap", snapshot),
+        // `max` sets no cap, and a model can be exempted in a place Bellhop doesn't read.
+        if harness == .claude, case .string(let cap)? = effective("claude.effortCap", snapshot), cap != "max",
            claim.words.contains(where: { exceeds($0, cap) }) {
-            return "An effort cap limits every model to \(effort(cap))."
+            return "An effort cap of \(effort(cap)) is set."
         }
         return claim.sentence
     }
@@ -277,7 +281,7 @@ enum AgentTopics {
     private static func sharedEffort(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> EffortClaim? {
         let reading = AgentRows.lookup(harness == .claude ? "claude.effortAll" : "codex.effort", in: snapshot)
         // Claude Code ignores this key in the user's own file for current models, and follows a project's.
-        if harness == .claude, reading?.origin != .project, reading?.origin != .local { return nil }
+        if harness == .claude, reading?.origin == .user { return nil }
         guard case .string(let word)? = reading?.value else { return nil }
         return ("New sessions use \(effort(word)) effort.", [word])
     }
@@ -320,7 +324,8 @@ enum AgentTopics {
         if case .list(let items)? = effective("claude.plugins", snapshot) {
             plugins = AgentRows.enabledMembers(items).filter { $0.on == true }.count
         }
-        let hooks = switch effective("claude.hooks", snapshot) {
+        let hooksOff = AgentRows.holds("claude.hooksOff", true, in: snapshot)
+        let hooks = switch hooksOff ? nil : effective("claude.hooks", snapshot) {
         case .count(let number)?: number
         case .list(let items)?: items.count
         default: 0
@@ -343,9 +348,18 @@ enum AgentTopics {
         let groups = topic.group.map { [$0] } ?? AgentsTopic.moreList.compactMap(\.group)
         return snapshot.readings.contains { reading in
             guard reading.origin == .project || reading.origin == .local,
-                  let group = HarnessCatalog.setting(reading.id)?.group else { return false }
-            return groups.contains(group)
+                  let setting = HarnessCatalog.setting(reading.id) else { return false }
+            return groups.contains(setting.group) && overridesUser(setting, reading)
         }
+    }
+
+    /// A project's items that join the user's own override nothing, unless one of the user's is gone from the
+    /// value in effect, such as a plugin the project turns off.
+    private static func overridesUser(_ setting: HarnessSetting, _ reading: HarnessReading) -> Bool {
+        guard !ClaudePrecedence.oneFileOnly.contains(setting.id), setting.kind == .list,
+              case .list(let own)? = AgentRows.userValue(reading), case .list(let all)? = reading.value
+        else { return !AgentRows.isMerged(setting, reading) }
+        return !Set(own).isSubset(of: all)
     }
 
     private static func sourceNote(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, folder: String?) -> String {
@@ -421,7 +435,7 @@ enum AgentTopics {
 
     private static func explanation(_ id: HarnessRowID, _ snapshot: HarnessSnapshot) -> String? {
         if id == rulesRow { return rulesExplanation }
-        if id.setting == "codex.profile", effective("codex.sandbox", snapshot) != nil { return profileIgnored }
+        if id.setting == "codex.profile", AgentRows.ignoresProfile(snapshot) { return profileIgnored }
         return HarnessCatalog.setting(id.setting)?.explanation
     }
 
@@ -448,7 +462,7 @@ enum AgentTopics {
             guard !snapshot.readings.contains(where: { $0.id == setting.id && $0.instance != nil }) else { return nil }
         }
         let body = body(setting, id, snapshot, writable: writable, saving: saving, catalog: catalog)
-        var note = setting.write == nil ? readOnlyNote : nil
+        var note = setting.write == nil ? readOnlyNote : AgentRows.offKey(reading).map(offKeyNote)
         if reading?.locked == true { note = lockedNote }
         var fixed: String?
         if case .fixed(let text) = setting.read { fixed = text }
@@ -471,7 +485,8 @@ enum AgentTopics {
         guard setting.kind != .list, let override = AgentRows.projectOverride(
             setting, reading: reading, user: AgentRows.userValue(reading), in: snapshot) else { return nil }
         let value = AgentRows.cut(override.effectiveValue, limit: 40)
-        return "This project sets it to \(value). Changing your default won’t change it here."
+        return "This project sets it to \(value). " + (ClaudePrecedence.strictestWins.contains(setting.id)
+            ? "The strictest value applies." : "Changing your default won’t change it here.")
     }
 
     private static func body(_ setting: HarnessSetting, _ id: HarnessRowID, _ snapshot: HarnessSnapshot,

@@ -30,9 +30,11 @@ import Testing
             rig.c.harnessStore = store
             rig.c.wireSettings()
             let size = Metrics.panelSize(notch: rig.c.ui.notch)
-            // A window that is never shown gets no display frames to end a page transition on.
+            // A window that is never shown, or a display that sleeps, gives no frames to end a page transition or
+            // an animated scroll on.
             let root = IslandView(store: rig.c.store, history: rig.c.history, ui: rig.c.ui)
                 .frame(width: size.width, height: size.height)
+                .environment(\._accessibilityReduceMotion, true)
                 .transaction {
                     $0.animation = nil
                     $0.disablesAnimations = true
@@ -70,16 +72,13 @@ import Testing
                 .contentView.bounds.origin.y
         }
 
-        /// Waits for `done`, forcing a layout on every turn. The limit is a count of turns, not a clock: it
-        /// only ends a wait whose state can never come, so that the test fails by name.
-        func settle(_ what: String, sourceLocation: SourceLocation = #_sourceLocation,
-                    until done: () -> Bool) async throws {
-            for _ in 0..<600 {
+        /// Waits for `done` with no limit, forcing a layout before every check. `what` names the state for
+        /// the reader of a test that hangs.
+        func settle(_ what: String, until done: () -> Bool) async throws {
+            try await mainActorWait {
                 host.layoutSubtreeIfNeeded()
-                if done() { return }
-                try await Task.sleep(nanoseconds: 5_000_000)
+                return done()
             }
-            try #require(done(), "gave up waiting for \(what)", sourceLocation: sourceLocation)
         }
 
         /// The Model topic, opened forward and laid out from its top.
@@ -136,11 +135,8 @@ import Testing
         try await island.settle("the topic page to leave") { island.frame(far) == nil }
 
         try await island.openModel()
-        // A scroll asked for at the mount would be queued behind it, so give it turns to arrive.
-        for _ in 0..<20 {
-            island.host.layoutSubtreeIfNeeded()
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        // The list scrolls only to a row the model asks it to reveal, so with none asked for no scroll is queued.
+        #expect(island.model.reveal == nil)
         #expect(island.scrolled == 0)
         #expect(!island.shows(far))
     }
