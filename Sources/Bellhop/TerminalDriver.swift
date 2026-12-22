@@ -129,18 +129,13 @@ struct TerminalDriver {
             end repeat
             if chosenSettings is missing value then return "bellhop-profile-unavailable"
             if my textID(name of chosenSettings) is not requestedID then return "bellhop-profile-unavailable"
-            set knownWindowIDs to id of every window
+            set knownWindowIDs to (get id of every window)
             if not running then return "bellhop-terminal-not-running"
             set createdTab to do script ""
             set createdTTY to tty of createdTab
             if createdTTY is missing value or createdTTY is "" then return "bellhop-window-unavailable"
-            set createdWindowID to missing value
-            repeat with candidateID in (id of every window)
-                if (contents of candidateID) is not in knownWindowIDs then
-                    if createdWindowID is not missing value then return "bellhop-window-unavailable"
-                    set createdWindowID to contents of candidateID
-                end if
-            end repeat
+            set currentWindowIDs to (get id of every window)
+            set createdWindowID to my newWindowID(knownWindowIDs, currentWindowIDs)
             if createdWindowID is missing value then return "bellhop-window-unavailable"
 
             -- An idle tab can contain unsubmitted input. Leave it open on refusal.
@@ -175,5 +170,30 @@ struct TerminalDriver {
         -- Compare exact Unicode characters, including case, spaces and diacritics.
         return id of (profileName as text)
     end textID
+
+    on newWindowID(beforeSnapshot, afterSnapshot)
+        -- Compare values outside Terminal's terminology, which defines its own contents property.
+        set knownWindowIDs to my windowIDList(beforeSnapshot)
+        set currentWindowIDs to my windowIDList(afterSnapshot)
+        if knownWindowIDs is missing value or currentWindowIDs is missing value then return missing value
+        set createdWindowID to missing value
+        repeat with idIndex from 1 to (count of currentWindowIDs)
+            set candidateID to item idIndex of currentWindowIDs
+            if candidateID is not in knownWindowIDs then
+                if createdWindowID is not missing value then return missing value
+                set createdWindowID to candidateID
+            end if
+        end repeat
+        return createdWindowID
+    end newWindowID
+
+    on windowIDList(snapshot)
+        if class of snapshot is integer then return {snapshot}
+        if class of snapshot is not list then return missing value
+        repeat with idIndex from 1 to (count of snapshot)
+            if class of item idIndex of snapshot is not integer then return missing value
+        end repeat
+        return snapshot
+    end windowIDList
     """
 }
