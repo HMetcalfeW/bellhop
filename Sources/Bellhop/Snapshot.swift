@@ -195,7 +195,7 @@ enum Snapshot {
             shots += UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
-            shots += questionFocusShots(now: referenceDate, history: noHistory)
+            shots += questionFocusShots(now: referenceDate, history: noHistory, placement: realNotch)
             shots += ApprovalDemo.allCases.map {
                 Shot(name: $0.fileName, store: $0.store, history: noHistory, mode: $0.mode, peek: $0.peek,
                      hover: $0.hover, referenceDate: $0.referenceDate, notices: $0.notices, approval: $0)
@@ -292,7 +292,7 @@ enum Snapshot {
         }
     }
 
-    private static func questionFocusShots(now: Date, history: HistoryStore) -> [Shot] {
+    private static func questionFocusShots(now: Date, history: HistoryStore, placement: IslandPlacement) -> [Shot] {
         let palettes: [AppearancePreferences.Palette] = [.classic, .dune, .focus]
         let standard = palettes.map { palette in
             Shot(name: "20-questions-\(palette.rawValue)", store: QuestionFocusSnapshot.store(now: now),
@@ -304,7 +304,12 @@ enum Snapshot {
                           appearance: AppearancePreferences(palette: .dune))
         let empty = Shot(name: "20-questions-empty", store: inlineStore(),
                          history: history, mode: .expanded, questions: .empty, referenceDate: now)
-        return standard + [narrow, empty]
+        let mixed = QuestionFocusSnapshot.staleStore(now: now)
+        let stale = Shot(name: "20-questions-possibly-stale", store: mixed, history: history, mode: .expanded,
+                         questions: .possiblyStale, referenceDate: now, placement: placement)
+        let finder = Shot(name: "12-session-finder-possibly-stale", store: mixed, history: history, mode: .expanded,
+                          finderQuery: "is:question ", referenceDate: now, placement: placement)
+        return standard + [narrow, empty, stale, finder]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.

@@ -52,6 +52,7 @@ struct QuestionIndex {
         var text: String? { wording?.text }
         var isClipped: Bool { wording?.isClipped == true }
         let count: Int
+        let possiblyStale: Bool
     }
 
     let entries: [Entry]
@@ -63,11 +64,13 @@ struct QuestionIndex {
             let lifetime = context(session.id)
             return session.questionRequests.flatMap { request -> [Entry] in
                 let order = session.questionReceiptOrders[request.id]
+                let possiblyStale = session.possiblyStaleDetachedApproval ||
+                    request.workerID.map { session.possiblyStaleWorkerIDs.contains($0) } == true
                 func entry(at position: Int, wording: Wording?, count: Int) -> Entry {
                     let id = Entry.ID(sessionID: session.id, context: lifetime,
                                       requestID: request.id, position: position)
                     return Entry(id: id, workerID: request.workerID, at: request.at,
-                                 receiptOrder: order, wording: wording, count: count)
+                                 receiptOrder: order, wording: wording, count: count, possiblyStale: possiblyStale)
                 }
                 guard let wording = request.wording else { return [entry(at: 0, wording: nil, count: request.count)] }
                 return wording.enumerated().map { entry(at: $0.offset, wording: $0.element, count: 1) }

@@ -260,6 +260,7 @@ import Testing
         let index = live.questionIndex
         #expect(index.entries.map(\.text) == ["First from the worker?", "Second from the worker?"])
         #expect(index.entries.map(\.workerID) == ["worker", "worker"])
+        #expect(index.entries.allSatisfy { !$0.possiblyStale })
         #expect(index.entries.map(\.receiptOrder) == [2, 3])
         #expect(live.sessions["root"]?.attention?.kind == .permission)
         #expect(live.sessions["root"]?.openQuestions?.count == 2)

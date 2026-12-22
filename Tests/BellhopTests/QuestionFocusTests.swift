@@ -52,7 +52,7 @@ import Testing
         store.ingest(agentEnvelope("PreToolUse", session: "older", ts: 1, extra: ask("older", ["Before sleep?"])))
         let initialIndex = store.questionIndex
         let initial = QuestionFocusQueue(index: initialIndex, newIDs: brief.newQuestionIDs(in: initialIndex))
-        #expect(initial.ids.map { initial.label(for: $0) } == ["Waiting"])
+        #expect(initial.entries.map { initial.label(for: $0) } == ["Waiting"])
 
         store.clock = { at(5) }
         brief.willSleep(store: store, external: external)
@@ -66,7 +66,7 @@ import Testing
         let index = store.questionIndex
         let queue = QuestionFocusQueue(index: index, newIDs: brief.newQuestionIDs(in: index))
         #expect(queue.entries.map(\.text) == ["While away?", "After return?", "Before sleep?", "Delayed delivery?"])
-        #expect(queue.ids.map { queue.label(for: $0) } == ["New", "New", "Waiting", "Waiting"])
+        #expect(queue.entries.map { queue.label(for: $0) } == ["New", "New", "Waiting", "Waiting"])
         brief.presentOnOpen()
         let projection = ReturnBriefPresentation.make(controller.ui, store: store, snapshot: nil)
         #expect(projection.question?.entry.sessionID == "away")
@@ -454,6 +454,78 @@ import Testing
         #expect(QuestionFocusLayout.width(ui) < QuestionFocusLayout.twoColumnWidth)
         #expect(entry.isClipped)
         #expect(entry.text?.contains("The old profile still works") == true)
+    }
+
+    @Test(arguments: [410.0, 540.0])
+    func theQuestionListAndReaderExposePossiblyStaleStatusAtBothWidths(width: Double) async throws {
+        _ = TestEnv.support
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = QuestionFocusSnapshot.staleStore(now: now)
+        let ui = IslandUI()
+        ui.availableQuestionWidth = width
+        QuestionFocusSnapshot.possiblyStale.prepare(ui, store: store, now: now)
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: [])
+        let view = QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
+            .environment(\.bellhopSnapshot, true)
+        let labels = try await spokenLabels(in: view, width: width, afterMounting: "Open Session")
+        #expect(labels.contains { $0.contains("Should the migration note") && $0.contains("Possibly stale") }, "\(labels)")
+        #expect(labels.contains { $0.hasPrefix("Possibly stale · 40m") && $0.contains("Codex · Subagent") }, "\(labels)")
+        #expect(labels.contains { $0.contains("Which changes should lead") && $0.contains("Waiting") }, "\(labels)")
+    }
+
+    @Test func theFinderSpeaksTheWarningForThePreviewAndForAdditionalQuestions() async throws {
+        _ = TestEnv.support
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = QuestionFocusSnapshot.staleStore(now: now)
+        let ui = IslandUI()
+        ui.finderOpen = true
+        ui.finderQuery = "is:question "
+        let results = SessionMatch.find(ui.finderQuery, live: store.ordered, history: [])
+        let view = SessionFinderView(ui: ui, results: results, now: now)
+            .environment(\.bellhopSnapshot, true)
+        let labels = try await spokenLabels(in: view, width: Metrics.expandedWidth, afterMounting: "Which example")
+        #expect(labels.contains { $0.contains("Which example") && $0.contains("Possibly stale") })
+        #expect(labels.contains { $0.contains("Which changes should lead") && $0.contains("Waiting") &&
+            $0.contains("1 more question, 1 possibly stale") })
+    }
+
+    private func spokenLabels(in view: some View, width: CGFloat, afterMounting text: String) async throws -> [String] {
+        let host = NSHostingView(rootView: view.frame(width: width)
+            .coordinateSpace(name: IslandSpace.name)
+            .transformEnvironment(\.accessibilityEnabled) { $0 = true })
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 560),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        var labels: [String] = []
+        for _ in 0..<240 {
+            host.layoutSubtreeIfNeeded()
+            labels = accessibilityLabels(in: host)
+            if labels.contains(where: { $0.contains(text) }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(labels.contains { $0.contains(text) }, "Accessibility tree did not contain \(text): \(labels)")
+        return labels
+    }
+
+    private func accessibilityLabels(in view: NSView) -> [String] {
+        var labels: [String] = []
+        var visited: Set<ObjectIdentifier> = []
+        var nodes = NSAccessibility.unignoredChildrenForOnlyChild(from: view).compactMap { $0 as? NSObject }
+        while let node = nodes.popLast() {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            for name in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"] {
+                let selector = NSSelectorFromString(name)
+                if node.responds(to: selector), let text = node.perform(selector)?.takeUnretainedValue() as? String {
+                    labels.append(text)
+                }
+            }
+            let children = NSSelectorFromString("accessibilityChildren")
+            if node.responds(to: children), let values = node.perform(children)?.takeUnretainedValue() as? [Any] {
+                nodes.append(contentsOf: NSAccessibility.unignoredChildren(from: values).compactMap { $0 as? NSObject })
+            }
+        }
+        return labels
     }
 
     private func makeController() -> IslandController {

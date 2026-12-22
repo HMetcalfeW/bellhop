@@ -73,7 +73,10 @@ struct QuestionFocusQueue {
 
     var ids: [ID] { entries.map(\.id) }
 
-    func label(for id: ID) -> String { newIDs.contains(id) ? "New" : "Waiting" }
+    func label(for entry: QuestionIndex.Entry) -> String {
+        if entry.possiblyStale { return RowText.possiblyStale }
+        return newIDs.contains(entry.id) ? "New" : "Waiting"
+    }
 
     func neighbour(of id: ID, by delta: Int) -> ID? {
         guard let offset = entries.firstIndex(where: { $0.id == id }), entries.indices.contains(offset + delta) else { return nil }
@@ -250,7 +253,7 @@ struct QuestionFocusView: View {
                             .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
                             .foregroundStyle(Theme.text1)
-                        Text("\(queue.label(for: entry.id)) · \(age(entry))")
+                        Text("\(queue.label(for: entry)) · \(age(entry))")
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.text2)
                     }
@@ -268,6 +271,10 @@ struct QuestionFocusView: View {
 
     private func detail(_ entry: QuestionIndex.Entry, scrollWording: Bool) -> some View {
         let session = sessions[entry.sessionID]
+        let source = asker(entry, in: session)
+        let sourceAndStatus = entry.possiblyStale
+            ? "\(RowText.possiblyStale) · \(age(entry))\n\(source)"
+            : "\(source) · \(age(entry)) waiting"
         let openTarget = IslandTarget.question(.open(entry.id))
         let recovery = ui.questionRecovery.flatMap { $0.id == entry.id ? $0 : nil }
         let waiting = ui.questionJumpInProgress == entry.id
@@ -279,7 +286,7 @@ struct QuestionFocusView: View {
                         .foregroundStyle(Theme.text1)
                         .lineLimit(2)
                         .accessibilityAddTraits(.isHeader)
-                    Text("\(asker(entry, in: session)) · \(age(entry)) waiting")
+                    Text(sourceAndStatus)
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.text2)
                         .lineLimit(2)

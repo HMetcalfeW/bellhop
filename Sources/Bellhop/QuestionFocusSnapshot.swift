@@ -3,6 +3,7 @@ import Foundation
 enum QuestionFocusSnapshot {
     case standard
     case excerpt
+    case possiblyStale
     case empty
 
     @MainActor func prepare(_ ui: IslandUI, store: SessionStore, now: Date) {
@@ -10,7 +11,7 @@ enum QuestionFocusSnapshot {
         store.clock = { now.addingTimeInterval(-47 * 60) }
         ui.returnBrief.willSleep(store: store, external: external)
         store.clock = { now }
-        if self != .empty {
+        if self == .standard || self == .excerpt {
             Self.ask(in: store, session: "sounds", fields: [
                 ["question": "When a task finishes while you’re working in another app, should Bellhop play a sound or only show the alert?"],
                 ["question": "Should quiet hours silence sounds until morning?"]
@@ -24,7 +25,38 @@ enum QuestionFocusSnapshot {
             if let excerpt = index.entries.first(where: \.isClipped) {
                 ui.questionSelection.select(excerpt.id, in: index.entries.map(\.id))
             }
+        } else if self == .possiblyStale {
+            let index = store.questionIndex
+            if let stale = index.entries.first(where: \.possiblyStale) {
+                ui.questionSelection.select(stale.id, in: index.entries.map(\.id))
+            }
         }
+    }
+
+    static func staleStore(now: Date) -> SessionStore {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.clock = { now }
+        let root = "release"
+        let worker = "release-reviewer"
+        let detached = "docs-reviewer"
+        let age = AgentSession.subagentExpiry
+        send("SessionStart", to: store, session: root, at: now.addingTimeInterval(-age - 900),
+             fields: ["session_title": "Review the CLI release notes"], agent: "codex")
+        send("PreToolUse", to: store, session: root, at: now.addingTimeInterval(-age - 780), fields: [
+            "tool_name": "AskUserQuestion", "tool_use_id": "release-question",
+            "tool_input": ["questions": [["question": "Which changes should lead the release notes?"]]]
+        ], agent: "codex")
+        for (id, text, offset) in [(worker, "Should the migration note link to the profiles guide?", 600.0),
+                                   (detached, "Which example should the documentation include?", 420.0)] {
+            send("PermissionRequest", to: store, session: id, at: now.addingTimeInterval(-age - offset), fields: [
+                "agent_id": id, "tool_name": "AskUserQuestion", "tool_use_id": "\(id)-question",
+                "tool_input": ["questions": [["question": text]]]
+            ], agent: "codex")
+        }
+        send("SubagentStart", to: store, session: root, at: now.addingTimeInterval(-age - 540),
+             fields: ["agent_id": worker], agent: "codex")
+        store.prune(now: now, alive: { _ in false }, descendants: { _ in [] })
+        return store
     }
 
     static func store(now: Date, long: Bool = false) -> SessionStore {
@@ -54,11 +86,12 @@ enum QuestionFocusSnapshot {
         ])
     }
 
-    private static func send(_ name: String, to store: SessionStore, session: String, at: Date, fields: [String: Any]) {
+    private static func send(_ name: String, to store: SessionStore, session: String, at: Date, fields: [String: Any],
+                             agent: String = "claude") {
         var event = fields
         event["hook_event_name"] = name
         event["session_id"] = session
         event["cwd"] = "/Example/Bellhop"
-        store.ingest(["ts": at.timeIntervalSince1970, "event": event])
+        store.ingest(["ts": at.timeIntervalSince1970, "event": event, "agent": agent])
     }
 }

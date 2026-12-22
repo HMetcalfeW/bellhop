@@ -1349,7 +1349,7 @@ final class SessionStore {
         row.possiblyStaleDetachedApproval = request != nil && worker.worker.approvalIsInactive(for: id, asOf: approvalObservedAt)
         row.setPhase(.working, at: request?.time ?? row.updatedAt)
         let questions = worker.worker.questions(for: id).filter { $0.at > worker.ancestryCutoff }
-        row.replaceCodexSubagents([], requests: [], questions: questions, at: row.updatedAt)
+        row.replaceCodexSubagents([], requests: [], questions: questions, possiblyStaleWorkerIDs: [], at: row.updatedAt)
         worker.detachedSession = row
         codexProvisionalWorkers[id] = worker
         // Without an identified host, the normal session row remains the way to reach an approval.
@@ -1531,7 +1531,13 @@ final class SessionStore {
         let requests = codexSubagents.requests(for: children, since: start,
                                               after: boundary, asOf: approvalObservedAt)
         let questions = codexSubagents.questions(for: children, since: start, after: boundary)
-        session.replaceCodexSubagents(children, requests: requests, questions: questions, at: time)
+        // An older transferred request can keep an inactive worker visible under a newer request.
+        let possiblyStaleWorkerIDs = Set(children.filter { child in
+            codexSubagents.hasTransferredApproval(child.id, since: start, after: boundary) &&
+                codexSubagents.approvalIsInactive(for: child.id, asOf: approvalObservedAt)
+        }.map(\.id))
+        session.replaceCodexSubagents(children, requests: requests, questions: questions,
+                                      possiblyStaleWorkerIDs: possiblyStaleWorkerIDs, at: time)
     }
 
     private var codexRoots: Set<String> {
