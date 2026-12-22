@@ -539,7 +539,10 @@ final class SettingsModel {
             agents.settingsDidOpen()
         case .back:
             switch route {
-            case .clip(let slot): go(.picker(slot))
+            case .clip(let slot):
+                guard isShown else { return }
+                go(.picker(slot))
+                discardDraft(for: slot)
             case .phonePairing, .phoneSubscription, .phoneAlerts: go(.phone)
             case .smartModel, .smartSent: go(.smart)
             case .phone:
@@ -923,7 +926,7 @@ final class SettingsModel {
         if restoringKeyFocus { keyFocus = row }
     }
 
-    /// Every route change goes through here: it drops what belonged to the old page.
+    /// Every route change goes through here to reset transient page state.
     private func go(_ r: SettingsRoute?) {
         let before = pageHeight
         let oldSlot = currentSlot
@@ -931,8 +934,6 @@ final class SettingsModel {
         let editing = oldSlot.map { route == .picker($0) && r == .clip($0) } ?? false
         if isShown {
             if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
-            // Closing suspends the clip. Leaving a visible editor with Back discards it.
-            if case .clip(let slot) = route { discardDraft(for: slot) }
             smart.commitDrafts()
             smart.discardDrafts()
         }
@@ -1932,8 +1933,8 @@ extension SettingsModel {
     }
 
     private func presentDraft(_ d: ClipDraft) {
-        discardDraft(for: d.slot)
         go(.clip(d.slot))
+        discardDraft(for: d.slot)
         draft = d
         effect(.clipOpened)
         highlight(d.error == nil ? .clipControl(.start) : .back)
@@ -1978,6 +1979,7 @@ extension SettingsModel {
             return
         }
         go(.main)
+        discardDraft(for: d.slot)
     }
 
     static func step(_ value: Double, _ size: Double) -> Double {

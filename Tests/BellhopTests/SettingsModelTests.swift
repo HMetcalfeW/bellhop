@@ -1814,6 +1814,36 @@ private final class Rig {
         #expect(!FileManager.default.fileExists(atPath: before.source.path))
     }
 
+    @Test func openingConnectionsFromTheClipEditorKeepsTheDraft() async throws {
+        let rig = Rig()
+        rig.openPicker()
+        let model = rig.model
+        model.perform(.tab(.search))
+        model.setQuery("x")
+        model.perform(.submitSearch)
+        await rig.settle()
+        model.perform(.searchResult(1001))
+        await rig.settle()
+        model.adjustClip(.length, .decrease)
+        let before = try #require(model.draft)
+        #expect(before.disposable && model.route == .clip(codexFinished) && model.isShown)
+        model.perform(.playDraft)
+        rig.player.calls.removeAll()
+
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.isShown)
+        #expect(rig.player.calls == [.stop])
+        #expect(FileManager.default.fileExists(atPath: before.source.path))
+        model.perform(.back)
+        model.perform(.openPage(.sounds))
+        #expect(model.row(for: codexFinished).draftLabel == "Unsaved clip")
+        model.perform(.editSlot(codexFinished))
+        #expect(model.route == .clip(codexFinished) && model.draft == before)
+
+        model.perform(.back)
+        #expect(!FileManager.default.fileExists(atPath: before.source.path))
+    }
+
     @Test func anotherSlotKeepsItsOwnUnsavedClipAndDownload() async throws {
         let rig = Rig()
         let model = rig.model
