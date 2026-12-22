@@ -116,19 +116,27 @@ import Testing
         #expect(controller.ui.navigationFocus?.focus == .target(.settings(.open)))
     }
 
-    @Test func reopeningTheRememberedHooksPageThroughTheGearReturnsFocusToTheGear() {
+    @Test(arguments: [false, true])
+    func theGearOpensTheSettingsMenuAndBackFocusesTheGear(byKeyboard: Bool) {
         let controller = makeController()
         controller.perform(.settings(.openHooks))
         #expect(controller.settingsModel?.route == .hooks)
         controller.set(.collapsed)
         controller.set(.expanded, opener: .click)
-        controller.perform(.settings(.open))
-        #expect(controller.settingsModel?.route == .hooks)
+        let gear = IslandTarget.settings(.open)
+        if byKeyboard {
+            controller.ui.hovered = gear
+            controller.ui.keyHighlighted = true
+            controller.handle(.activate)
+        } else {
+            controller.perform(gear)
+        }
+        #expect(controller.ui.destination == .settings)
+        #expect(controller.settingsModel?.route == .root)
 
         controller.handle(.close)
-        controller.handle(.close)
         #expect(controller.ui.destination == .glance)
-        #expect(controller.ui.navigationFocus?.focus == .target(.settings(.open)))
+        #expect(controller.ui.navigationFocus?.focus == .target(gear))
     }
 
     @Test(arguments: [IslandDestination.settings, .newTask])

@@ -319,7 +319,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.model.route == .picker(slot))
     }
 
-    @Test func closingTheIslandClosesSettingsKeepsTheRouteAndTheGearComesBack() {
+    @Test func closingTheIslandClearsSettingsFocusAndTheGearOpensTheMenu() {
         let rig = Rig()
         let slot = SoundSlot(bucket: "codex", moment: .finished)
         rig.controller.perform(.settings(.open))
@@ -328,13 +328,13 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.set(.collapsed)
         #expect(!rig.ui.settingsOpen)
         #expect(!rig.model.textFocused, "islandClosed dropped the focus")
-        #expect(rig.model.route == .picker(slot), "the place is kept")
 
         rig.controller.set(.expanded, opener: .click)
         #expect(!rig.ui.settingsOpen, "reopening shows the list until the gear is pressed")
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsOpen)
-        #expect(rig.model.route == .picker(slot))
+        #expect(rig.model.route == .root)
+        #expect(rig.model.keyFocus == nil)
     }
 
     @Test func aHoverOpenedIslandOpensSettingsToo() {
@@ -714,16 +714,18 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(other.revealed.value.isEmpty, "only settings.json and config.toml")
     }
 
-    @Test func closingTheIslandKeepsTheAgentsRouteAndTheGearComesBackToIt() {
+    @Test func theGearReopensAtTheMenuFromTheAgentsFolderPicker() {
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
         rig.controller.perform(.settings(.agents(.openFolder)))
         rig.controller.set(.collapsed)
-        #expect(rig.model.route == .agents(.folder) && !rig.model.isShown)
+        #expect(!rig.model.isShown)
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
-        #expect(rig.model.route == .agents(.folder) && rig.ui.settingsOpen)
+        #expect(rig.model.route == .root && rig.ui.settingsOpen)
+        rig.controller.perform(.settings(.openPage(.agents)))
+        #expect(rig.model.route == .agents(.home))
     }
 }
 

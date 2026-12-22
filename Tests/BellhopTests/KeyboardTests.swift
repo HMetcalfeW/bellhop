@@ -530,6 +530,23 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         rig.controller.set(.collapsed)
         #expect(rig.controller.ui.hovered == nil)
     }
+
+    @Test func closingImmediatelyDisablesDepartingAccessibilityTargets() async {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        let action = rig.controller.actionForCurrentPresentation()
+
+        rig.controller.set(.collapsed)
+        action(.jump("a"))
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+
+        action(.open)
+        #expect(rig.controller.ui.mode == .expanded)
+        rig.controller.actionForCurrentPresentation()(.jump("a"))
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
+    }
 }
 
 // MARK: - Deferred actions

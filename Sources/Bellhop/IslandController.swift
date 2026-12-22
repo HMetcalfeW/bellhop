@@ -15,7 +15,7 @@ enum Opener: String {
     case reopen
 }
 
-final class IslandPanel: NSPanel {
+class IslandPanel: NSPanel {
     private var priorPhoneSharing: NSWindow.SharingType?
     private var restorePhoneSharing: DispatchWorkItem?
 
@@ -584,7 +584,7 @@ final class IslandController: NSObject {
 
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
     /// tests call this alone to get a real panel.
-    func buildWindow() {
+    func buildWindow(using suppliedPanel: IslandPanel? = nil) {
         // Before the host exists, so the first report cannot be lost.
         ui.onFrame = { [weak self] size, mode in
             // Not inside the SwiftUI update that produced it.
@@ -619,7 +619,7 @@ final class IslandController: NSObject {
                 self.voiceOverMoved(onCard: onCard, byUser: byUser)
             }
         }
-        panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
+        panel = suppliedPanel ?? IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
         panel.ignoresMouseEvents = true
         // The settings model is built on the first gear press, not at launch.
@@ -658,7 +658,9 @@ final class IslandController: NSObject {
     func actionForCurrentPresentation() -> (IslandTarget) -> Void {
         let generation = privacyGeneration
         return { [weak self] target in
+            // A departing branch can still draw after its interactive state is gone.
             guard let self, self.privacyGeneration == generation,
+                  self.ui.mode != .collapsed || target == .open,
                   !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
             self.perform(target)
         }
@@ -1694,8 +1696,9 @@ final class IslandController: NSObject {
     private func updateKeyFocus(mode: IslandMode, previous: IslandMode, opener: Opener, wasPassive: Bool) {
         guard let panel else { return }
         if mode == .collapsed {
-            guard panel.keyAllowed || panel.isKeyWindow else { return }
             panel.keyAllowed = false
+            // A panel that already lost key can keep rendering the retreat in place.
+            guard panel.isKeyWindow else { return }
             // Ordering out and back in gives key to the active app's window again. With the menu bar
             // item the panel stays up for the close animation; `hideWork` takes it down after.
             panel.orderOut(nil)

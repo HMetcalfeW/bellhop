@@ -1124,10 +1124,7 @@ final class AgentsSettingsModel {
 
     /// Settings became visible: the folder is back to "Your defaults" and each harness is read again
     /// unless a result under five minutes old exists, without `model/list`.
-    ///
-    /// `pageIsOpen`: settings reopen onto the Agents page, whose `pageDidOpen` reads the shown harness
-    /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two.
-    func settingsDidOpen(pageIsOpen: Bool = false) {
+    func settingsDidOpen() {
         folder = nil
         // The island closed on a question or a result: neither is there when it comes back. A restart that
         // is running, or failed, is not a question: it stays, and a finished one is dropped.
@@ -1135,7 +1132,7 @@ final class AgentsSettingsModel {
         writeStatus = nil
         restart.cancel()
         restart.settingsDidOpen()
-        for harness in AgentHarness.allCases where !(pageIsOpen && harness == tab) {
+        for harness in AgentHarness.allCases {
             store.refresh(harness, cwd: nil, force: false, models: false)
         }
     }

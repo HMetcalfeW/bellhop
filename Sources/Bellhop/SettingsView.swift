@@ -58,7 +58,9 @@ extension SlotRow {
 
     /// The same words with the section named as the page that draws it names it: `roster` is the agents it lists.
     func label(in roster: [AgentDescriptor]) -> String {
-        ([SoundAgent.label(slot.bucket, in: roster), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
+        [SoundAgent.label(slot.bucket, in: roster), moment, sound, detail, draftLabel ?? ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
     }
 }
 
@@ -743,8 +745,8 @@ private struct VolumeRow: View {
 }
 
 /// One moment of one agent: its dot, the moment, the sound with where it came from, a chevron. The
-/// mark column is the play target; the rest of the row opens the picker. Highlighted, the dot
-/// gives way to a play disc.
+/// mark column is the play target; the rest of the row opens the picker or resumes its draft.
+/// Highlighted, the dot gives way to a play disc.
 private struct SlotRowView: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -769,6 +771,13 @@ private struct SlotRowView: View {
                       metaStyle: row.missing ? Theme.text1 : SettingsText.tertiary(hot: hot))
                 .padding(.leading, SettingsGrid.gap)
             Spacer(minLength: 8)
+            if let draftLabel = row.draftLabel {
+                Text(draftLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .fixedSize()
+                    .padding(.trailing, SettingsGrid.gap)
+            }
             SettingsChevron()
         }
         .contentShape(Rectangle())
