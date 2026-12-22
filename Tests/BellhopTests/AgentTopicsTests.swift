@@ -1136,6 +1136,54 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(notes("claude.coAuthored", both) == ["Ignored"])
     }
 
+    // MARK: Prompts Claude Code denies
+
+    private func mode(_ raw: String?, deny: String?) -> String {
+        let parts = [raw.map { #""defaultMode":"\#($0)""# }, deny.map { #""denyInsteadOfPrompting":\#($0)"# }]
+        return "{\"permissions\":{\(parts.compactMap { $0 }.joined(separator: ","))}}"
+    }
+
+    @Test(arguments: [("default", "Manual"), ("manual", "Manual"), ("auto", "Auto"), ("delegate", ""), (nil, "")]
+        as [(String?, String)])
+    @MainActor func aModeThatWouldAskSaysClaudeDeclinesWhenPromptsAreDenied(raw: String?, name: String) throws {
+        let declines = "Claude declines actions that would need approval without asking you."
+        let readings = files(user: mode(raw, deny: "true"))
+        let row = try #require(home(.permissions, readings))
+        #expect(row.sentence == declines)
+        #expect(row.warnings == [])
+        #expect(row.value == name)
+        #expect(AgentsHomeRowView.spoken(row).contains(declines))
+        #expect(detail("claude.mode", nil, readings)?.valueSentence == declines)
+    }
+
+    @Test(arguments: ["plan", "acceptEdits", "dontAsk", "bypassPermissions"])
+    func aModeWhoseSentenceStaysTrueKeepsItWhenPromptsAreDenied(raw: String) {
+        let plain = files(user: mode(raw, deny: nil)), denied = files(user: mode(raw, deny: "true"))
+        #expect(home(.permissions, denied) == home(.permissions, plain))
+        #expect(home(.permissions, denied)?.warnings
+                == (["dontAsk", "bypassPermissions"].contains(raw) ? [.promptsOff] : []))
+        #expect(detail("claude.mode", nil, denied)?.valueSentence == detail("claude.mode", nil, plain)?.valueSentence)
+    }
+
+    @Test(arguments: ["default", "manual", "auto", "delegate", nil] as [String?])
+    func onlyATrueClaudeCodeReadsChangesTheModesSentence(raw: String?) {
+        let plain = files(user: mode(raw, deny: nil))
+        let others = [files(user: mode(raw, deny: "false")), files(user: mode(raw, deny: #""true""#)),
+                      files(user: mode(raw, deny: nil), project: mode(nil, deny: "true"))]
+        for readings in others {
+            #expect(home(.permissions, readings)?.sentence == home(.permissions, plain)?.sentence)
+            #expect(detail("claude.mode", nil, readings)?.valueSentence
+                    == detail("claude.mode", nil, plain)?.valueSentence)
+        }
+    }
+
+    @Test func codexKeepsItsSentenceWhenClaudeDeniesPrompts() {
+        let readings = [text("codex.approval", "on-request"), reading("claude.denyNoPrompt", .bool(true))]
+        let asks = "Codex can request approval when it needs more access."
+        #expect(homeRow(.permissions, .codex, readings)?.sentence == asks)
+        #expect(detail("codex.approval", nil, readings)?.valueSentence == asks)
+    }
+
     // MARK: Attribution another key turns off
 
     private func attribution(_ id: String, _ readings: [HarnessReading]) throws -> (row: AgentTopicRow, page: AgentDetailPage) {
@@ -1218,6 +1266,23 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(notes("claude.idleCompact", files(user: #"{"idleCompaction":true}"#)) == ["In effect"])
     }
 
+    @Test func remoteControlAtStartupIsNotInEffectWhileRemoteControlIsOff() {
+        for (start, off, note) in [("true", "true", nil), ("false", "true", "In effect"), ("true", "false", "In effect"),
+                                   ("false", "false", "In effect")] as [(String, String, String?)] {
+            let readings = files(user: #"{"remoteControlAtStartup":\#(start),"disableRemoteControl":\#(off)}"#)
+            #expect(notes("claude.remoteStart", readings) == [note], "\(start) \(off)")
+        }
+        #expect(notes("claude.remoteStart", files(user: #"{"remoteControlAtStartup":true}"#)) == ["In effect"])
+    }
+
+    @Test func theMemoryFolderIsNotInEffectWhileMemoryIsOff() {
+        for (tail, note) in [(#","autoMemoryEnabled":false"#, nil), (#","autoMemoryEnabled":true"#, "In effect"),
+                             ("", "In effect")] as [(String, String?)] {
+            let readings = files(user: "{\"autoMemoryDirectory\":\"~/m\"\(tail)}")
+            #expect(notes("claude.memoryFolder", readings) == [note], "\(tail)")
+        }
+    }
+
     @Test func compactionLimitsAreNotInEffectWhileAutoCompactIsOff() {
         let limits = #""autoCompactWindow":300000,"modelSettings":{"claude-opus-5-5":{"autoCompactWindow":200000}}"#
         for (tail, note) in [(#","autoCompactEnabled":false"#, nil), (#","env":{"DISABLE_AUTO_COMPACT":"1"}"#, nil),
@@ -1262,6 +1327,40 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
             AgentTopics.page($0, harness: .claude, snapshot: snapshot, folder: nil, writable: true, saving: nil)
         }
         #expect(pages.contains { $0.rows.contains { $0.id.setting == "claude.crossSession" } })
+    }
+
+    private func hook(_ command: String) -> String {
+        #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\#(command)"}]}]}}"#
+    }
+
+    @Test func aProjectsHookBesideBellhopsOwnIsNoOverride() {
+        let readings = files(user: hook("/x/bellhop-hook claude"), project: hook("lint"))
+        #expect(home(.tools, readings)?.projectOverride == false)
+        #expect(notes("claude.hooks", readings) == [nil, nil])
+    }
+
+    @Test func aMarketplaceTwoFilesShareIsNoOverride() {
+        let shared = #"{"extraKnownMarketplaces":{"a":{}}}"#
+        let readings = files(user: shared, project: shared)
+        #expect(home(.tools, readings)?.projectOverride == false)
+        #expect(notes("claude.marketplaces", readings) == [nil, nil])
+    }
+
+    @Test func aHookOnlyTheProjectSetsKeepsItsTagAndItsMark() {
+        let readings = files(project: hook("lint"))
+        #expect(home(.tools, readings)?.projectOverride == true)
+        #expect(notes("claude.hooks", readings) == ["In effect"])
+    }
+
+    @Test func codexFoldersComeWholeFromTheHighestFile() {
+        let one = HarnessValue.count(1)
+        let folders = [layered("codex.sandboxFolders", [(.project, one), (.user, one)]),
+                       text("codex.sandbox", "workspace-write")]
+        #expect(homeRow(.permissions, .codex, folders)?.projectOverride == true)
+        #expect(notes("codex.sandboxFolders", folders) == ["In effect", nil])
+        let providers = [layered("codex.providers", [(.project, one), (.user, one)])]
+        #expect(homeRow(.more, .codex, providers)?.projectOverride == false)
+        #expect(notes("codex.providers", providers) == [nil, nil])
     }
 
     @Test func aListThatMergesWithTheUsersOwnIsNoOverride() {

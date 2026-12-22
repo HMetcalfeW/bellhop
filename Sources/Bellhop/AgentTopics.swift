@@ -211,7 +211,7 @@ enum AgentTopics {
         let found = snapshot.readings.filter { $0.instance == nil }
             .compactMap { AgentRows.warning($0, in: snapshot) }
         let warnings = [AgentWarning.promptsOff, .fullAccess].filter(found.contains)
-        var sentence = valueSentence(id, value) ?? unknownAsk
+        var sentence = sentenceInEffect(id, value, snapshot) ?? unknownAsk
         if warnings.contains(.fullAccess) {
             if harness == .codex, value == .string("never") {
                 sentence = neverWithoutSandbox
@@ -473,7 +473,7 @@ enum AgentTopics {
             meta: meta(harness, folder), metaNote: note,
             explanation: setting.id == "codex.profile" && AgentRows.ignoresProfile(snapshot)
                 ? profileIgnored : setting.explanation,
-            valueSentence: fixed ?? valueSentence(setting.id, reading?.value),
+            valueSentence: fixed ?? sentenceInEffect(setting.id, reading?.value, snapshot),
             timing: timing(setting, body),
             sources: fixed == nil ? AgentRows.sources(setting, reading, in: snapshot) : [],
             overrideNote: overrideNote(setting, reading, snapshot), body: body)
@@ -574,5 +574,17 @@ enum AgentTopics {
     /// What the value in effect means. A missing or unfamiliar mode says so, and never reads as one.
     private static func valueSentence(_ id: String, _ value: HarnessValue?) -> String? {
         tableSentence(id, value) ?? (askRows.contains(id) ? unknownAsk : nil)
+    }
+
+    /// Claude modes whose sentence stays true when a call that would prompt is denied.
+    private static let modesWithoutAskClaim: Set<String> = ["plan", "acceptEdits", "dontAsk", "bypassPermissions"]
+
+    /// `valueSentence`, unless `claude.denyNoPrompt` has Claude Code decline what the mode would ask about.
+    private static func sentenceInEffect(_ id: String, _ value: HarnessValue?, _ snapshot: HarnessSnapshot) -> String? {
+        guard id == "claude.mode", effective("claude.denyNoPrompt", snapshot) == .bool(true) else {
+            return valueSentence(id, value)
+        }
+        if case .string(let raw)? = value, modesWithoutAskClaim.contains(raw) { return valueSentence(id, value) }
+        return tableSentence(id, .string("dontAsk"))
     }
 }

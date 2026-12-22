@@ -881,7 +881,11 @@ enum AgentRows {
     /// Whether several layers make a list's value, so that the top one does not hold it alone.
     static func isMerged(_ setting: HarnessSetting, _ reading: HarnessReading) -> Bool {
         let live = reading.layers.filter { !$0.ignored }
-        return setting.kind == .list && live.count > 1 && live[0].value != reading.value
+        guard setting.kind == .list, live.count > 1 else { return false }
+        // Equal counts do not show that the top file holds every item: another file's may be zero or name the
+        // same one. Codex takes an array whole from its highest file, so its folder count is that file's alone.
+        if case .count = setting.read, setting.id != "codex.sandboxFolders" { return true }
+        return live[0].value != reading.value
     }
 
     /// Whether some file sets the switch, and the value in effect is `on`. An unset switch holds neither side.
@@ -896,6 +900,10 @@ enum AgentRows {
             return holds("claude.hooksOff", true, in: snapshot)
         case "claude.idleCompact":
             return holds("claude.compactOn", false, in: snapshot) && !holds(setting.id, false, in: snapshot)
+        case "claude.remoteStart":
+            return holds("claude.remoteOff", true, in: snapshot) && !holds(setting.id, false, in: snapshot)
+        case "claude.memoryFolder":
+            return holds("claude.memory", false, in: snapshot)
         case "claude.compactAt", "claude.compactPct":
             return holds("claude.compactOn", false, in: snapshot)
         case "claude.compactAtModel":
