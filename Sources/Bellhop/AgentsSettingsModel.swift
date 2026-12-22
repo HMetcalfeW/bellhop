@@ -550,6 +550,20 @@ enum AgentRows {
         reading?.layers.first { $0.layer == .user }?.detail
     }
 
+    /// Whether removing the user's empty attribution text leaves no text set in any file while
+    /// `includeCoAuthoredBy` is false. Claude Code then follows that key, which turns both texts off.
+    static func fallsBackToOldKey(_ reading: HarnessReading?, in snapshot: HarnessSnapshot) -> Bool {
+        let texts = ["claude.commitTrailer", "claude.prLine"]
+        guard let reading, texts.contains(reading.id), offKey(reading) == nil, userValue(reading) == .string(""),
+              // The key has no value in effect while a text is set, so its highest file says what would apply.
+              lookup("claude.coAuthored", in: snapshot)?.layers.first?.value == .bool(false) else { return false }
+        return !texts.contains { id in
+            lookup(id, in: snapshot)?.layers.contains {
+                $0.detail == nil && !(id == reading.id && $0.layer == .user)
+            } ?? false
+        }
+    }
+
     /// A setting's row as the user's own file alone gives it, whatever another layer puts in effect.
     static func ownRow(_ setting: HarnessSetting, _ id: HarnessRowID, in snapshot: HarnessSnapshot, writable: Bool,
                        saving: HarnessRowID?) -> AgentRow {
@@ -610,7 +624,7 @@ enum AgentRows {
                              fullValue: described.text, valueIsUnset: described.unset, origin: origin,
                              warning: reading.flatMap { warning($0, in: snapshot) }, locked: locked,
                              opens: !locked && opensAPage(setting, reading))
-        built.control = control(setting, reading)
+        built.control = control(setting, reading, in: snapshot)
         built.enabled = writable
         // A one-way switch that is already on has no side to move to: it is shown and is no target.
         if case .toggle(let on)? = built.control, case .onOff(let onSide, let offSide)? = setting.write?.options,
@@ -626,8 +640,10 @@ enum AgentRows {
     /// A choice or a switch, when the catalog lets the page change the row and no managed layer pins it.
     /// A member row has a control only for a member the user's own file holds: a member that only a project
     /// file has would be refused, and a snapshot that does not say is treated as not holding it.
-    private static func control(_ setting: HarnessSetting, _ reading: HarnessReading?) -> AgentControl? {
-        guard setting.write != nil, reading?.locked != true, offKey(reading) == nil else { return nil }
+    private static func control(_ setting: HarnessSetting, _ reading: HarnessReading?,
+                                in snapshot: HarnessSnapshot) -> AgentControl? {
+        guard setting.write != nil, reading?.locked != true, offKey(reading) == nil,
+              !fallsBackToOldKey(reading, in: snapshot) else { return nil }
         if setting.path.contains(.each), reading?.inUserFile != true { return nil }
         switch setting.kind {
         case .choice:
@@ -1765,6 +1781,7 @@ final class AgentsSettingsModel {
         if id.instance != nil, reading?.inUserFile != true { return }
         let current = AgentRows.userValue(reading)
         guard reading?.locked != true, AgentRows.offKey(reading) == nil,
+              !AgentRows.fallsBackToOldKey(reading, in: snapshot),
               let isOn = AgentRows.switchState(setting, current) else { return }
         let turnOn = !isOn
         let operation: (op: String, value: HarnessValue?)

@@ -1219,6 +1219,98 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         }
     }
 
+    private static let oldKeyNote = "Bellhop can’t turn this on while “includeCoAuthoredBy” is false."
+    private static let commitOff = #"{"attribution":{"commit":""}}"#
+    private static let prOff = #"{"attribution":{"pr":""}}"#
+    private static let oldOff = #"{"includeCoAuthoredBy":false}"#
+
+    @Test(arguments: [
+        ("claude.commitTrailer", #"{"attribution":{"commit":""},"includeCoAuthoredBy":false}"#, nil),
+        ("claude.prLine", #"{"attribution":{"pr":""},"includeCoAuthoredBy":false}"#, nil),
+        ("claude.commitTrailer", commitOff, oldOff), ("claude.prLine", prOff, oldOff),
+        ("claude.commitTrailer", commitOff, #"{"attribution":false,"includeCoAuthoredBy":false}"#),
+        ("claude.prLine", prOff, #"{"attribution":false,"includeCoAuthoredBy":false}"#),
+    ] as [(String, String, String?)])
+    func aTextTheOldKeyWouldKeepOffHasNoSwitch(id: String, user: String, project: String?) throws {
+        var readings = files(user: user, project: project)
+        let (row, page) = try attribution(id, readings)
+        #expect(row.row.control == nil)
+        #expect(row.row.value == "Off" && !row.row.valueIsUnset)
+        #expect(row.keyAction == .open(HarnessRowID(id)))
+        #expect(page.body == .none)
+        #expect(page.metaNote == Self.oldKeyNote)
+
+        let index = try #require(readings.firstIndex { $0.id == id })
+        readings[index].locked = true
+        #expect(try attribution(id, readings).page.metaNote == "Locked by managed settings.")
+    }
+
+    @Test(arguments: [
+        ("claude.commitTrailer", #"{"attribution":{"commit":"","pr":""},"includeCoAuthoredBy":false}"#, nil, false),
+        ("claude.prLine", #"{"attribution":{"commit":"","pr":""},"includeCoAuthoredBy":false}"#, nil, false),
+        ("claude.commitTrailer", #"{"attribution":{"commit":""},"includeCoAuthoredBy":true}"#, nil, false),
+        ("claude.prLine", #"{"attribution":{"pr":""},"includeCoAuthoredBy":true}"#, nil, false),
+        ("claude.commitTrailer", commitOff, nil, false), ("claude.prLine", prOff, nil, false),
+        ("claude.commitTrailer", #"{"attribution":{"commit":"x"},"includeCoAuthoredBy":false}"#, nil, true),
+        ("claude.prLine", #"{"attribution":{"pr":"x"},"includeCoAuthoredBy":false}"#, nil, true),
+        ("claude.commitTrailer", #"{"attribution":{"commit":""},"includeCoAuthoredBy":false}"#, prOff, false),
+        ("claude.prLine", #"{"attribution":{"pr":""},"includeCoAuthoredBy":false}"#, commitOff, false),
+        ("claude.commitTrailer", #"{"attribution":{"commit":""},"includeCoAuthoredBy":false}"#,
+         #"{"includeCoAuthoredBy":true}"#, false),
+        ("claude.prLine", #"{"attribution":{"pr":""},"includeCoAuthoredBy":false}"#,
+         #"{"includeCoAuthoredBy":true}"#, false),
+    ] as [(String, String, String?, Bool)])
+    func aTextTheOldKeyCannotReachKeepsItsSwitch(id: String, user: String, project: String?, on: Bool) throws {
+        let (row, page) = try attribution(id, files(user: user, project: project))
+        #expect(row.row.control == .toggle(on: on))
+        #expect(row.keyAction == .toggle(HarnessRowID(id)))
+        guard case .toggle(let own) = page.body else { Issue.record("no switch"); return }
+        #expect(own.control == .toggle(on: on))
+        #expect(page.metaNote == nil)
+    }
+
+    /// Every switch offered does what it says to its own text and nothing to the other one.
+    @Test func everyOfferedAttributionSwitchFlipsItsOwnTextAlone() throws {
+        let paths = ["claude.commitTrailer": ["attribution", "commit"], "claude.prLine": ["attribution", "pr"]]
+        func state(_ id: String, _ readings: [HarnessReading]) throws -> Bool {
+            let setting = try #require(HarnessCatalog.setting(id))
+            return try #require(AgentRows.switchState(setting, readings.first { $0.id == id }?.value) as Bool?)
+        }
+        var withheld: [String] = []
+        for commit in [nil, "", "x"] as [String?] {
+            for pr in [nil, "", "x"] as [String?] {
+                for old in [nil, true, false] as [Bool?] {
+                    let texts = [commit.map { #""commit":"\#($0)""# }, pr.map { #""pr":"\#($0)""# }].compactMap { $0 }
+                    let members = [texts.isEmpty ? nil : "\"attribution\":{\(texts.joined(separator: ","))}",
+                                   old.map { "\"includeCoAuthoredBy\":\($0)" }].compactMap { $0 }
+                    let document = "{\(members.joined(separator: ","))}"
+                    let before = files(user: document)
+                    for (id, other) in [("claude.commitTrailer", "claude.prLine"),
+                                        ("claude.prLine", "claude.commitTrailer")] {
+                        let (row, page) = try attribution(id, before)
+                        guard case .toggle(let on)? = row.row.control else {
+                            #expect(page.body == .none, "\(id) in \(document)")
+                            withheld.append("\(id) \(document)")
+                            continue
+                        }
+                        #expect(try state(id, before) == on, "\(id) in \(document)")
+                        let path = try #require(paths[id])
+                        let edited = try JSONTextEdit.apply(on ? .set(json: "\"\"") : .remove, at: path,
+                                                            to: Data(document.utf8))
+                        let after = files(user: String(decoding: edited, as: UTF8.self))
+                        #expect(try state(id, after) == !on, "\(id) in \(document)")
+                        #expect(try state(other, after) == state(other, before), "\(other) after \(id) in \(document)")
+                    }
+                }
+            }
+        }
+        #expect(withheld == [
+            #"claude.commitTrailer {"includeCoAuthoredBy":false}"#, #"claude.prLine {"includeCoAuthoredBy":false}"#,
+            #"claude.prLine {"attribution":{"pr":""},"includeCoAuthoredBy":false}"#,
+            #"claude.commitTrailer {"attribution":{"commit":""},"includeCoAuthoredBy":false}"#,
+        ])
+    }
+
     // MARK: Effort
 
     @Test func aProjectsSharedEffortIsInEffectForAModel() {

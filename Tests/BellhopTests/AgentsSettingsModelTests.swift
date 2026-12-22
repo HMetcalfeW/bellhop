@@ -2257,8 +2257,9 @@ private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> Agen
 
 /// A switch whose setting another key in the user's file turns off, from that file's bytes.
 @Suite struct AgentsSettingsModelOffKeyTests {
-    private func model(_ user: String) -> (AgentsSettingsModel, FakeHarnessRunner) {
-        let result = ClaudeSettingsProjection.readings(layers: [(.user, Data(user.utf8))], fileNames: [:])
+    private func model(_ user: String, project: String? = nil) -> (AgentsSettingsModel, FakeHarnessRunner) {
+        let result = ClaudeSettingsProjection.readings(
+            layers: [(.project, project.map { Data($0.utf8) }), (.user, Data(user.utf8))], fileNames: [:])
         let fake = FakeHarnessRunner()
         let model = AgentsSettingsModel(store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner),
                                         home: "/Users/you")
@@ -2279,6 +2280,30 @@ private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> Agen
         #expect(model.question == nil)
         model.perform(.confirm)
         #expect(writes(fake).isEmpty)
+    }
+
+    @Test(arguments: [("claude.commitTrailer", "commit"), ("claude.prLine", "pr")], [true, false])
+    func noActionAsksToTurnOnATextTheOldKeyKeepsOff(setting: (id: String, key: String), inUserFile: Bool) {
+        let row = HarnessRowID(setting.id), old = #""includeCoAuthoredBy":false"#
+        let text = #""attribution":{"\#(setting.key)":""}"#
+        let (model, fake) = inUserFile ? model("{\(text),\(old)}") : model("{\(text)}", project: "{\(old)}")
+        #expect(!model.keyRows(for: .topic(.git)).contains(.toggle(row)))
+        #expect(model.keyRows(for: .topic(.git)).contains(.open(row)))
+        #expect(model.keyRows(for: .list(row)).isEmpty)
+        model.perform(.toggle(row))
+        #expect(model.question == nil)
+        model.perform(.confirm)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test(arguments: [("claude.commitTrailer", "commit"), ("claude.prLine", "pr")])
+    func aCustomTextStillAsksToTurnOffWhileTheOldKeyIsFalse(id: String, key: String) {
+        let row = HarnessRowID(id)
+        let (model, fake) = model("{\"attribution\":{\"\(key)\":\"x\"},\"includeCoAuthoredBy\":false}")
+        model.perform(.toggle(row))
+        #expect(model.question?.row == row)
+        model.perform(.confirm)
+        #expect(sentRequest(fake)?.op == "set" && sentRequest(fake)?.value == .string(""))
     }
 
     @Test(arguments: ["claude.commitTrailer", "claude.prLine"])

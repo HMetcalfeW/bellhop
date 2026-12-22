@@ -129,6 +129,7 @@ enum AgentTopics {
     static func offKeyNote(_ key: String) -> String {
         "Turned off by “\(key)” in settings.json, which Bellhop can’t change."
     }
+    static let oldKeyNote = "Bellhop can’t turn this on while “includeCoAuthoredBy” is false."
     /// The longest label the header box holds at its font.
     static let headerLimit = 16
 
@@ -463,6 +464,7 @@ enum AgentTopics {
         }
         let body = body(setting, id, snapshot, writable: writable, saving: saving, catalog: catalog)
         var note = setting.write == nil ? readOnlyNote : AgentRows.offKey(reading).map(offKeyNote)
+        if AgentRows.fallsBackToOldKey(reading, in: snapshot) { note = oldKeyNote }
         if reading?.locked == true { note = lockedNote }
         var fixed: String?
         if case .fixed(let text) = setting.read { fixed = text }
