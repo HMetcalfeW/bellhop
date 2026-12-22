@@ -731,6 +731,7 @@ struct IslandView: View {
     var externalStore: ExternalNoticeStore? = nil
     let ui: IslandUI
     var referenceDate: Date?
+    var destinationTransition: AnyTransition = .reveal
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.islandPresentationIsCurrent) private var presentationIsCurrent
@@ -857,7 +858,7 @@ struct IslandView: View {
                         .environment(\.settingsModel, ui.settingsModel)
                     editorRecovery(canRetry: canRetry)
                 }
-                .transition(.reveal)
+                .transition(destinationTransition)
             case .usage:
                 if let usage = ui.taskUsage, let page = ui.usagePage {
                     VStack(spacing: 0) {
@@ -885,7 +886,7 @@ struct IslandView: View {
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
                              signals: signals, brief: brief)
-                    .transition(ui.returningFromPermissionReview ? .identity : .reveal)
+                    .transition(ui.returningFromPermissionReview ? .identity : destinationTransition)
             }
         }
     }

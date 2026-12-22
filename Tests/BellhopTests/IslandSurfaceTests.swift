@@ -252,13 +252,80 @@ import Testing
         #expect(classic.alphaComponent == 1)
     }
 
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                   "The live surface disables gradients while Increase Contrast is on"))
+    func mountedRimCoversTheEarsAndIsRemovedWhenMotionStopsOrTheIslandPeeks() async throws {
+        let size = CGSize(width: 160, height: 100)
+        let appearance = IslandAppearance(AppearancePreferences(palette: .glacier, finish: .rim))
+        let host = NSHostingView(rootView: LiveSurface(size: size, appearance: appearance, animate: true))
+        let width = size.width + 2 * Metrics.ear(.expanded)
+        host.frame = CGRect(x: 0, y: 0, width: width, height: size.height)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = host
+        defer { withExtendedLifetime(window) {} }
+
+        func rim(in view: NSView) -> IslandRim.RimView? {
+            if let rim = view as? IslandRim.RimView { return rim }
+            return view.subviews.lazy.compactMap { rim(in: $0) }.first
+        }
+
+        func conicGradient(in layer: CALayer) -> CAGradientLayer? {
+            if let gradient = layer as? CAGradientLayer, gradient.type == .conic { return gradient }
+            return layer.sublayers?.lazy.compactMap { conicGradient(in: $0) }.first
+        }
+
+        func waitForUpdate(_ description: Comment, until matches: () throws -> Bool) async throws {
+            // The field and representable are published on later display passes.
+            for _ in 0..<400 {
+                host.layoutSubtreeIfNeeded()
+                if try matches() { return }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try #require(try matches(), description)
+        }
+
+        try await waitForUpdate("The expanded Rim mounts at the full island width") {
+            guard let rim = rim(in: host), let layer = rim.layer, let gradient = conicGradient(in: layer) else { return false }
+            return rim.bounds.width == width && !gradient.bounds.isEmpty
+        }
+        let expanded = try #require(rim(in: host))
+        let backingLayer = try #require(expanded.layer)
+        let gradient = try #require(conicGradient(in: backingLayer))
+        let outline = try #require(gradient.superlayer?.mask as? CAShapeLayer)
+        let path = try #require(outline.path)
+        #expect(!path.isEmpty)
+        #expect(outline.bounds.size == CGSize(width: width, height: size.height))
+        let shoulder = try #require(backingLayer.mask as? CAGradientLayer)
+        #expect(shoulder.bounds.size == outline.bounds.size)
+        #expect(shoulder.startPoint.y > shoulder.endPoint.y)
+
+        host.rootView = LiveSurface(size: size, appearance: appearance)
+        try await waitForUpdate("Disabling motion unmounts the Rim") { rim(in: host) == nil }
+
+        // A distinct palette proves the peek field has loaded before checking for its rim.
+        let ember = IslandAppearance(AppearancePreferences(palette: .ember, finish: .rim))
+        host.rootView = LiveSurface(size: size, appearance: ember, mode: .peek, animate: true)
+        try await waitForUpdate("The new Ember peek field is visible") {
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let x = Int(Metrics.ear(.peek) * CGFloat(bitmap.pixelsWide) / width) + 2
+            let color = try #require(bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+            return color.redComponent > color.blueComponent
+        }
+        #expect(rim(in: host) == nil)
+    }
+
     private struct LiveSurface: View {
         let size: CGSize
         let appearance: IslandAppearance
+        var mode: IslandMode = .expanded
+        var animate = false
 
         var body: some View {
-            Color.clear.modifier(IslandSurface(size: size, mode: .expanded, housing: CGSize(width: 60, height: 24),
+            Color.clear.modifier(IslandSurface(size: size, mode: mode, housing: CGSize(width: 60, height: 24),
                                                preferences: appearance.preferences))
+                .environment(\.bellhopAnimate, animate)
         }
     }
 

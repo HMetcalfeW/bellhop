@@ -2182,12 +2182,26 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     return made
 }
 
+enum ExpectedSettingsRootTiles {
+    static let sounds: CGFloat = 68
+    static let phone: CGFloat = 108
+    static let connections: CGFloat = 164
+    static let defaults: CGFloat = 204
+    static let smartTitles: CGFloat = 244
+
+    static func rects(ear: CGFloat, notchHeight: CGFloat) -> [CGRect] {
+        [sounds, phone, connections, defaults, smartTitles].map { center in
+            CGRect(x: ear + 20, y: notchHeight + center - 12, width: 24, height: 24)
+        }
+    }
+}
+
 @MainActor @Suite struct SettingsMenuDrawingTests {
     init() { _ = TestEnv.support }
     private let ear = Metrics.ear(.expanded)
     private var body: CGRect { CGRect(x: ear + 10, y: notch.height, width: 540, height: 216) }
-    private var connectionsCenterY: CGFloat { notch.height + 164 }
-    private var defaultsCenterY: CGFloat { notch.height + 204 }
+    private var connectionsCenterY: CGFloat { notch.height + ExpectedSettingsRootTiles.connections }
+    private var defaultsCenterY: CGFloat { notch.height + ExpectedSettingsRootTiles.defaults }
 
     @Test(arguments: SettingsMenuDemoState.allCases)
     func everyMenuStateRendersAtItsPagesHeight(state: SettingsMenuDemoState) throws {
@@ -2245,11 +2259,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theHealthyRootHasExactlyFiveColouredTilesInOrder() async throws {
         let px = try shot(.root)
         let ear = ear
-        #expect(px.isColour(ear + 22, notch.height + 68, "FF2D55", tolerance: 3), "Sounds is pink")
-        #expect(px.isColour(ear + 22, notch.height + 108, "40C8E0", tolerance: 3), "Phone is teal")
+        #expect(px.isColour(ear + 22, notch.height + ExpectedSettingsRootTiles.sounds, "FF2D55", tolerance: 3), "Sounds is pink")
+        #expect(px.isColour(ear + 22, notch.height + ExpectedSettingsRootTiles.phone, "40C8E0", tolerance: 3), "Phone is teal")
         #expect(px.isColour(ear + 22, connectionsCenterY, "5E5CE6", tolerance: 3), "Agent connections is indigo")
         #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent settings is brown")
-        #expect(px.isColour(ear + 22, notch.height + 244, "BF5AF2", tolerance: 3), "Smart Titles is purple")
+        #expect(px.isColour(ear + 22, notch.height + ExpectedSettingsRootTiles.smartTitles, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
@@ -2259,7 +2273,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     private var rootTiles: [CGRect] {
-        [56, 96, 152, 192, 232].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
+        ExpectedSettingsRootTiles.rects(ear: ear, notchHeight: notch.height)
     }
 
     @Test func aCodexProblemAddsOneDotSizedRegionBesideTheConnectionsValue() async throws {

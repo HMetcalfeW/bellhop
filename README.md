@@ -185,6 +185,7 @@ For a gradient, choose **Glacier**, **Iris**, **Ember**, **Jade**, **Pearl** or 
 Choose **Custom** to edit and save your own gradient. Pick a **Silk**,
 [Mist](docs/screens/18-appearance-mist-peek.png) or [Rim](docs/screens/18-appearance-rim-no-notch.png)
 finish and adjust **Light** from 10% to 100% in steps of 5%. **Reset** returns to Classic.
+Rim sends a slow ribbon of palette light around the open island and stays still with Reduce Motion or Counts Only.
 
 <p align="center">
   <a href="docs/screens/18-appearance-page-dune.png"><img src="docs/screens/18-appearance-page-dune.png" width="520" alt="Appearance settings with Dune selected, a sample session preview, finish choices and the Light slider at 80%"></a>

@@ -213,15 +213,15 @@ check "the summary table has its own row for the release stage" grep -Eqx 'PASS 
 check "the summary table has its own row for the swift stage" grep -Eqx 'PASS +[0-9]+s  swift tests' <<<"$out"
 check "the summary table follows the per-stage lines" grep -qx '== summary' <<<"$out"
 check "the hook binary is built before the hook stages" grep -q "^build|build --product bellhop-hook|" "$dir/swift.log"
-FAKE_SWIFT_OUTPUT='\xe2\x9c\x94 Test run with 2,870 tests in 100 suites passed after 3.2 seconds.' run
+FAKE_SWIFT_OUTPUT='\xe2\x9c\x94 Test run with 2,870 tests in 100 suites passed after 3.2 seconds.' run unit
 check "a glyph and a thousands comma still parse" has "swift test pass A ran 2870 tests"
 check "a glyph and comma count passes" test "$code" -eq 0
 FAKE_SWIFT_OUTPUT="Test run with 1 test in 1 suite passed after 0.1 seconds.
-$GOOD" run
+$GOOD" run unit
 check "the last count line of a pass wins" has "swift test pass A ran 2870 tests"
 
 # (b) Zero tests, or no count line at all, fails the Swift stage and the run.
-FAKE_SWIFT_OUTPUT="Test run with 0 tests in 0 suites passed after 0.0 seconds." run
+FAKE_SWIFT_OUTPUT="Test run with 0 tests in 0 suites passed after 0.0 seconds." run unit
 check "zero tests exits non-zero" test "$code" -ne 0
 check "zero tests in a pass says that pass ran nothing" has "swift test pass A ran 0 tests: a pass that runs nothing is not a pass"
 check "zero tests names the swift stage" has "FAILED: swift tests"
@@ -229,26 +229,26 @@ FAKE_SWIFT_OUTPUT="Build complete!" run
 check "no count line exits non-zero" test "$code" -ne 0
 check "no count line says so, naming the pass" has "swift test pass A printed no \"Test run with N tests\" line"
 check "no count line still runs the later stages" test "$(stage_count)" -eq "$n_stages"
-FAKE_SWIFT_OUTPUT="" run
+FAKE_SWIFT_OUTPUT="" run unit
 check "empty swift output exits non-zero" test "$code" -ne 0
 
 # (c) Below the floor fails; the floor can be overridden.
 # The floor applies to the sum of the two passes.
 FAKE_SWIFT_OUTPUT="Test run with 1900 tests in 90 suites passed after 3.2 seconds." \
-  FAKE_SWIFT_OUTPUT_B="Test run with 99 tests in 5 suites passed after 1.2 seconds." run
+  FAKE_SWIFT_OUTPUT_B="Test run with 99 tests in 5 suites passed after 1.2 seconds." run unit
 check "one under the default floor exits non-zero" test "$code" -ne 0
 check "one under the default floor says so, with both counts" has "ran 1999 tests (pass A 1900, pass B 99), below the floor of 2000"
 check "one under the default floor names the swift stage" has "FAILED: swift tests"
 FAKE_SWIFT_OUTPUT="Test run with 1900 tests in 90 suites passed after 3.2 seconds." \
-  FAKE_SWIFT_OUTPUT_B="Test run with 100 tests in 5 suites passed after 1.2 seconds." run
+  FAKE_SWIFT_OUTPUT_B="Test run with 100 tests in 5 suites passed after 1.2 seconds." run unit
 check "exactly the default floor passes" test "$code" -eq 0
 FAKE_SWIFT_OUTPUT="Test run with 1999 tests in 90 suites passed after 3.2 seconds." \
-  FAKE_SWIFT_OUTPUT_B="Test run with 1 test in 1 suite passed after 1.2 seconds." run
+  FAKE_SWIFT_OUTPUT_B="Test run with 1 test in 1 suite passed after 1.2 seconds." run unit
 check "a pass B of one test counts toward the floor" test "$code" -eq 0
 RUN_ENV=(BELLHOP_TEST_MIN_TESTS=10)
-FAKE_SWIFT_OUTPUT="Test run with 8 tests in 2 suites passed after 0.1 seconds." FAKE_SWIFT_OUTPUT_B="Test run with 4 tests in 1 suite passed after 0.1 seconds." run
+FAKE_SWIFT_OUTPUT="Test run with 8 tests in 2 suites passed after 0.1 seconds." FAKE_SWIFT_OUTPUT_B="Test run with 4 tests in 1 suite passed after 0.1 seconds." run unit
 check "BELLHOP_TEST_MIN_TESTS lowers the floor" test "$code" -eq 0
-FAKE_SWIFT_OUTPUT="Test run with 5 tests in 2 suites passed after 0.1 seconds." FAKE_SWIFT_OUTPUT_B="Test run with 4 tests in 1 suite passed after 0.1 seconds." run
+FAKE_SWIFT_OUTPUT="Test run with 5 tests in 2 suites passed after 0.1 seconds." FAKE_SWIFT_OUTPUT_B="Test run with 4 tests in 1 suite passed after 0.1 seconds." run unit
 check "BELLHOP_TEST_MIN_TESTS=10 fails 9 tests in total" test "$code" -ne 0
 RUN_ENV=(BELLHOP_TEST_MIN_TESTS=many)
 run
@@ -260,12 +260,12 @@ for floor in 0 00; do
   check "a floor of '$floor' runs nothing" test "$(stage_count)" -eq 0
 done
 RUN_ENV=()
-FAKE_SWIFT_EXIT=1 run
+FAKE_SWIFT_EXIT=1 run unit
 check "a failing swift test exits non-zero" test "$code" -ne 0
 check "a failing swift test reports its exit code, naming the pass" has "swift test pass A exited 1"
-FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="E5RT encountered an exception" FAKE_SWIFT_EXIT=1 run
+FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="E5RT encountered an exception" FAKE_SWIFT_EXIT=1 run unit
 check "the exit message starts on its own line after unterminated output" grep -qx "swift test pass A exited 1" <<<"$out"
-FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="$GOOD" run
+FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="$GOOD" run unit
 check "the count message starts on its own line after unterminated output" grep -qx "swift test pass A ran 2870 tests" <<<"$out"
 
 # A count line that says failed does not pass, even when swift exits 0.
