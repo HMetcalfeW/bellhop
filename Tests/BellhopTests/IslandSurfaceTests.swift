@@ -257,6 +257,7 @@ import Testing
     func mountedRimMovesWithTimeAndRespectsSurfaceGates() async throws {
         let size = CGSize(width: 240, height: 132)
         let appearance = IslandAppearance(AppearancePreferences(palette: .glacier, finish: .rim))
+        try await preloadSurface(size: size, preferences: appearance.preferences)
         let width = size.width + 2 * Metrics.ear(.expanded)
         let mounted = MountedView(LiveSurface(size: size, appearance: appearance),
                                   size: CGSize(width: width, height: size.height))
@@ -301,7 +302,9 @@ import Testing
             return pixels.rgb(x, y) == [0, 0, 0]
         }
 
-        try appearance.apply(AppearancePreferences(palette: .ember, finish: .rim))
+        let ember = AppearancePreferences(palette: .ember, finish: .rim)
+        try await preloadSurface(size: size, mode: .peek, preferences: ember)
+        try appearance.apply(ember)
         mounted.host.rootView.increasedContrast = false
         mounted.host.rootView.mode = .peek
         let peek = try await mounted.waitForFrame("The Ember Peek field is painted") { pixels in
@@ -321,6 +324,7 @@ import Testing
     func mountedRimAdvancesOnTheLiveClockOnlyWhenMotionIsEnabled() async throws {
         let size = CGSize(width: 240, height: 132)
         let appearance = IslandAppearance(AppearancePreferences(palette: .glacier, finish: .rim))
+        try await preloadSurface(size: size, preferences: appearance.preferences)
         let ear = Metrics.ear(.expanded)
         let bounds = CGSize(width: size.width + 2 * ear, height: size.height)
         let stationary = MountedView(LiveSurface(size: size, appearance: appearance), size: bounds)
@@ -354,6 +358,7 @@ import Testing
     func aPaintedRimLeavesTheControlUnderItsEdgeHittable() async throws {
         let size = CGSize(width: 240, height: 132)
         let appearance = IslandAppearance(AppearancePreferences(palette: .glacier, finish: .rim))
+        try await preloadSurface(size: size, preferences: appearance.preferences)
         let ear = Metrics.ear(.expanded)
         let mounted = MountedView(LiveSurface(size: size, appearance: appearance, control: true),
                                   size: CGSize(width: size.width + 2 * ear, height: size.height))
@@ -381,6 +386,12 @@ import Testing
     @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
                    "The live preview disables gradients while Increase Contrast is on"))
     func expandedAppearancePreviewPaintsMovingRimWhenItInheritsMotion() async throws {
+        let housing = LiveAppearancePreview.housing
+        let appearance = LiveAppearancePreview.preferences
+        let sample = AgentSession(id: "preview-row", at: .distantPast)
+        let rowHeight = SessionRowLayout(sample, detail: appearance.detail).height
+        let body = CGSize(width: 424, height: housing.height + 8 + 2 * rowHeight)
+        try await preloadSurface(size: body, housing: housing, preferences: appearance)
         let mounted = MountedView(LiveAppearancePreview(), size: CGSize(width: 480, height: 160))
         let still = try await mounted.waitForFrame("The static Ember preview field is painted") { pixels in
             pixels.hasPixel(x: (pixels.width / 15)..<(pixels.width / 8),
@@ -406,7 +417,15 @@ import Testing
         }
     }
 
+    private func preloadSurface(size: CGSize, mode: IslandMode = .expanded, housing: CGSize = LiveSurface.housing,
+                                preferences: AppearancePreferences) async throws {
+        let request = try #require(IslandSurface.request(size: size, mode: mode, housing: housing,
+                                                         preferences: preferences, scale: 1, increasedContrast: false))
+        _ = try #require(await IslandGradientCache.shared.image(for: request))
+    }
+
     private struct LiveSurface: View {
+        nonisolated static let housing = CGSize(width: 60, height: 24)
         let size: CGSize
         let appearance: IslandAppearance
         var mode: IslandMode = .expanded
@@ -420,8 +439,8 @@ import Testing
             Group {
                 if control { RimTestButton() } else { Color.clear }
             }
-            .modifier(IslandSurface(size: size, mode: mode, housing: CGSize(width: 60, height: 24),
-                                    preferences: appearance.preferences))
+            .modifier(IslandSurface(size: size, mode: mode, housing: Self.housing, preferences: appearance.preferences))
+            .environment(\.displayScale, 1)
             .environment(\.bellhopSnapshot, snapshot)
             .environment(\.bellhopSnapshotContrast, increasedContrast)
             .environment(\.bellhopAnimate, animate)
@@ -446,20 +465,21 @@ import Testing
     }
 
     private struct LiveAppearancePreview: View {
+        static let housing = CGSize(width: 200, height: 37)
+        static let preferences = AppearancePreferences(palette: .ember, finish: .rim, light: .reference, detail: .brief)
         var animate = false
         var phase: TimeInterval = 0
 
         var body: some View {
-            AppearancePreview(mode: .expanded, preferences: AppearancePreferences(palette: .ember, finish: .rim,
-                                                                                    light: .reference, detail: .brief),
-                              notch: CGSize(width: 200, height: 37), housing: CGSize(width: 200, height: 37),
-                              contrastFallback: false)
+            AppearancePreview(mode: .expanded, preferences: Self.preferences, notch: Self.housing,
+                              housing: Self.housing, contrastFallback: false)
+                .environment(\.displayScale, 1)
                 .environment(\.bellhopAnimate, animate)
                 .environment(\.islandRimDate, Date(timeIntervalSinceReferenceDate: phase))
         }
     }
 
-    @MainActor private final class MountedView<Content: View> {
+    @MainActor final class MountedView<Content: View> {
         let host: NSHostingView<Content>
         private let window: NSWindow
 
@@ -701,6 +721,14 @@ import Testing
         func difference(from other: Pixels, atX x: Int, y: Int) -> Int {
             let offset = (y * width + x) * 4
             return (0..<3).reduce(0) { $0 + abs(Int(bytes[offset + $1]) - Int(other.bytes[offset + $1])) }
+        }
+
+        func lumaGain(from other: Pixels, atX x: Int, y: Int) -> Int {
+            let index = (y * width + x) * 4
+            let red = Int(bytes[index]) - Int(other.bytes[index])
+            let green = Int(bytes[index + 1]) - Int(other.bytes[index + 1])
+            let blue = Int(bytes[index + 2]) - Int(other.bytes[index + 2])
+            return (2126 * red + 7152 * green + 722 * blue) / 10_000
         }
 
         func peakDifference(from other: Pixels) -> Int {

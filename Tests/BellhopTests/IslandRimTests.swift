@@ -36,26 +36,29 @@ import Testing
                                         mode: .expanded, housing: housing, preferences: preferences))
                 .environment(\.displayScale, scale)
                 .environment(\.bellhopSnapshot, true)
-            let still = try pixels(background, scale: scale)
+            let frozenField = try #require(Snapshot.render(background, scale: scale))
+            let backdrop = Image(decorative: frozenField, scale: scale).interpolation(.none)
+            let still = try pixels(backdrop, scale: scale)
             let edge = perimeter(scale: scale)
+            let sides = [edge.filter { $0.x < 20 * scale },
+                         edge.filter { $0.y > (size.height - 3) * scale },
+                         edge.filter { $0.x > (size.width - 20) * scale }]
             let center = Int(size.width * scale) / 2
-            var peaks = [CGPoint]()
-            var lightsRightSide = false
+            var tracks = [[(point: CGPoint, gain: Int)]](repeating: [], count: sides.count)
 
-            for phase in 0..<8 {
-                let frame = try pixels(background.overlay {
+            for step in 0..<16 {
+                let frame = try pixels(backdrop.overlay {
                     IslandRim(style: style, shape: shape, housingHeight: housing.height)
-                        .environment(\.islandRimDate, date(Double(phase)))
+                        .environment(\.islandRimDate, date(Motion.rimPeriod * Double(step) / 16))
                 }, scale: scale)
-                let deltas = edge.map { point in
-                    frame.difference(from: still, atX: Int(point.x), y: Int(point.y))
+                var visibleGain = 0
+                for (index, points) in sides.enumerated() {
+                    let gains = points.map { ($0, frame.lumaGain(from: still, atX: Int($0.x), y: Int($0.y))) }
+                    let peak = try #require(gains.max { $0.1 < $1.1 })
+                    tracks[index].append(peak)
+                    visibleGain = max(visibleGain, peak.1)
                 }
-                let peak = try #require(deltas.indices.max { deltas[$0] < deltas[$1] })
-                #expect(deltas[peak] > 65, "A visible accent remains even while a crest crosses the top")
-                peaks.append(edge[peak])
-                lightsRightSide = lightsRightSide || zip(edge, deltas).contains { point, delta in
-                    point.x > (size.width - 20) * scale && delta > 55
-                }
+                #expect(visibleGain > 18, "A crest brightens the visible rim even while the other crosses the top")
                 let top = Int(5 * scale)
                 #expect(frame.rgb(center, top) == still.rgb(center, top))
                 if housing != .zero { #expect(frame.rgb(center, top) == [0, 0, 0]) }
@@ -64,13 +67,22 @@ import Testing
                 #expect(textY.allSatisfy { y in textX.allSatisfy { frame.rgb($0, y) == still.rgb($0, y) } })
             }
 
-            #expect(peaks.contains { $0.x < 20 * scale })
-            #expect(peaks.contains { $0.y > (size.height - 3) * scale })
-            #expect(lightsRightSide)
+            // Each side tracks its own crest even if the opposing one is brighter.
+            for (label, track) in zip(["left", "bottom", "right"], tracks) {
+                let visible = track.filter { $0.gain > 18 }
+                let peakGain = track.map { $0.gain }.max() ?? 0
+                let travels = visible.contains { peak in
+                    visible.contains {
+                        hypot($0.point.x - peak.point.x, $0.point.y - peak.point.y) > 10 * scale
+                    }
+                }
+                #expect(peakGain > 25, "A crest brightens the \(label) edge")
+                #expect(travels, "A visible luma peak moves along the \(label) edge")
+            }
         }
     }
 
-    @Test func cycleWrapIsContinuousAndAResizedOpeningUsesTheSamePhase() throws {
+    @Test func cycleWrapIsContinuousAcrossRemount() throws {
         let nextCycle = Motion.rimPeriod
         let initial = try rimFrame(time: 0.01, scale: 2)
         let beforeWrap = try rimFrame(time: nextCycle - 0.01, scale: 2)
@@ -79,23 +91,40 @@ import Testing
         #expect(edge.allSatisfy { initial.difference(from: beforeWrap, atX: Int($0.x), y: Int($0.y)) < 30 })
         let repeatsFrame = initial.bytes == remount.bytes
         #expect(repeatsFrame)
+    }
 
-        let request = try #require(IslandSurface.request(size: size, mode: .expanded, housing: .zero,
-                                                         preferences: appearance, scale: 1, increasedContrast: false))
-        var field = CachedIslandField(request: request, preferences: appearance, shape: shape,
-                                      housingHeight: 0, animate: true)
+    @Test func mountedCachedFieldFollowsTheOpeningSilhouetteAtAFixedPhase() async throws {
         for sample in [NotchShape(ear: 6, bottomRadius: 9), NotchShape(ear: 9, bottomRadius: 15.5), shape] {
-            field.animatableData = sample.animatableData
-            let resized = CGSize(width: size.width + sample.ear * 2, height: size.height + sample.bottomRadius)
-            let frame = try rimFrame(time: 2, shape: field.shape, size: resized)
-            let samePhase = try rimFrame(time: nextCycle + 2, shape: field.shape, size: resized)
+            let content = CGSize(width: size.width, height: size.height + sample.bottomRadius)
+            let bounds = CGSize(width: content.width + 2 * sample.ear, height: content.height)
+            let request = try #require(IslandSurface.request(size: content, mode: .expanded, housing: .zero,
+                                                             preferences: appearance, scale: 1, increasedContrast: false))
+            _ = try #require(await IslandGradientCache.shared.image(for: request))
+            func mount(animate: Bool) -> some View {
+                var field = CachedIslandField(request: request, preferences: appearance, shape: shape,
+                                              housingHeight: 0, animate: animate)
+                field.animatableData = sample.animatableData
+                return field.background(.black).environment(\.islandRimDate, date(2.5))
+            }
+            let staticHost = IslandSurfaceTests.MountedView(mount(animate: false), size: bounds)
+            let rimHost = IslandSurfaceTests.MountedView(mount(animate: true), size: bounds)
             let ear = Int(sample.ear)
-            let repeatsResizedFrame = frame.bytes == samePhase.bytes
-            #expect(repeatsResizedFrame)
-            #expect(frame.rgb(ear + 1, 78).contains { $0 > 10 })
-            #expect(frame.rgb(ear - 1, 78) == [0, 0, 0])
-            #expect(frame.rgb(Int(resized.width) - ear - 2, 78).contains { $0 > 10 })
-            #expect(frame.rgb(ear + 7, 78) == [0, 0, 0])
+            let middle = Int(bounds.height / 2)
+            let fieldProbe = Int(shape.ear) + 8
+            let still = try await staticHost.waitForFrame("The static field is painted at the sampled opening shape") {
+                $0.rgb(fieldProbe, middle).contains { $0 > 0 }
+            }
+            let frame = try await rimHost.waitForFrame("The loaded field paints the rim at the fixed phase") {
+                $0.rgb(fieldProbe, middle) == still.rgb(fieldProbe, middle) && $0.peakDifference(from: still) > 60
+            }
+            let cornerX = Int(sample.ear + sample.bottomRadius / 4 + 1)
+            let cornerY = Int(bounds.height - sample.bottomRadius / 4 - 1)
+            let sideGain = frame.lumaGain(from: still, atX: ear + 1, y: middle)
+            let cornerGain = frame.lumaGain(from: still, atX: cornerX, y: cornerY)
+            let outsideChange = frame.difference(from: still, atX: ear - 1, y: middle)
+            #expect(sideGain > 18, "The rim follows the \(sample.ear)-point ear")
+            #expect(cornerGain > 18, "The rim follows the \(sample.bottomRadius)-point corner")
+            #expect(outsideChange == 0)
         }
     }
 
@@ -138,11 +167,10 @@ import Testing
         try #require(IslandRim.Style(appearance: preferences, kind: .list, loadedKind: .list, animate: true))
     }
 
-    private func rimFrame(time: Double, shape: NotchShape? = nil, size: CGSize? = nil, scale: CGFloat = 1,
+    private func rimFrame(time: Double, scale: CGFloat = 1,
                           style: IslandRim.Style? = nil) throws -> IslandSurfaceTests.Pixels {
-        let dimensions = size ?? self.size
-        let rim = IslandRim(style: try style ?? rimStyle(appearance), shape: shape ?? self.shape, housingHeight: 0)
-        return try pixels(Color.black.overlay { rim }.frame(width: dimensions.width, height: dimensions.height)
+        let rim = IslandRim(style: try style ?? rimStyle(appearance), shape: shape, housingHeight: 0)
+        return try pixels(Color.black.overlay { rim }.frame(width: size.width, height: size.height)
             .environment(\.islandRimDate, date(time)), scale: scale)
     }
 
