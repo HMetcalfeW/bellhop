@@ -723,7 +723,8 @@ extension AgentSession {
     }
 
     mutating func replaceCodexSubagents(_ children: [Subagent], requests: [CodexSubagents.Request],
-                                       questions: [QuestionIndex.Request], at ts: Date) {
+                                       questions: [QuestionIndex.Request], possiblyStaleWorkerIDs: Set<String>,
+                                       at ts: Date) {
         let verifiedIDs = Set(children.map { $0.id.lowercased() })
         let fallback = subagents.filter { child in
             guard child.isCodexThread else { return false }
@@ -735,7 +736,7 @@ extension AgentSession {
         codexSubagentRequests = requests
         codexWorkerQuestions = questions
         codexWaitingSubagentIDs = Set(requests.map(\.id))
-        possiblyStaleWorkerIDs = Set(requests.lazy.filter(\.possiblyStale).map(\.id))
+        self.possiblyStaleWorkerIDs = possiblyStaleWorkerIDs
         settle(at: max(phaseSince, ts, request?.time ?? ts))
     }
 

@@ -742,7 +742,12 @@ import Testing
         #expect(queue.label(for: entry) == "Possibly stale")
     }
 
-    @Test func transferredWorkerQuestionsKeepTheirWarningUnderANewerPermission() throws {
+    enum LaterWorkerRequest: CaseIterable {
+        case permissionBeforeTransfer, permissionAfterTransfer, questionAfterTransfer
+    }
+
+    @Test(arguments: LaterWorkerRequest.allCases)
+    func transferredWorkerQuestionsKeepTheirWarningUnderANewerRequest(later: LaterWorkerRequest) throws {
         let h = try Harness()
         defer { h.clean() }
         _ = try h.ownSpool()
@@ -756,9 +761,15 @@ import Testing
         h.store.clock = { observed }
         h.event("SessionStart", "root", 0)
         h.event("PermissionRequest", id, 1, child: id, turn: turn, extra: first)
-        h.event("PermissionRequest", id, 2, child: id, turn: turn, extra: second)
-        h.event("PermissionRequest", id, 3, child: id, turn: turn, extra: permission)
-        h.event("SubagentStart", "root", 4, child: id)
+        if later == .permissionBeforeTransfer {
+            h.event("PermissionRequest", id, 2, child: id, turn: turn, extra: second)
+            h.event("PermissionRequest", id, 3, child: id, turn: turn, extra: permission)
+            h.event("SubagentStart", "root", 4, child: id)
+        } else {
+            h.event("SubagentStart", "root", 2, child: id)
+            h.event("PermissionRequest", id, 3, child: id, turn: turn,
+                    extra: later == .permissionAfterTransfer ? permission : second)
+        }
 
         let expiry = AgentSession.subagentExpiry + 5
         h.event("PreToolUse", "root", expiry - 1, extra: detachedAsk("Which project?"))
@@ -766,31 +777,36 @@ import Testing
         observed = at(h.time + expiry)
         h.store.prune(now: observed, alive: { _ in false })
 
+        let root = try #require(h.store.sessions["root"])
         let index = h.store.questionIndex
-        try #require(h.store.sessions["root"]?.possiblyStaleWorkerIDs == [id])
-        #expect(index.count == 3)
+        let workerTexts = later == .permissionAfterTransfer ? ["Which fixture?"] : ["Which fixture?", "Which branch?"]
+        let count = workerTexts.count + 1
+        #expect(root.possiblyStaleWorkerIDs == [id])
+        #expect(index.count == count)
         #expect(index.sessionCount == 1)
-        #expect(index.entries.map(\.text) == ["Which fixture?", "Which branch?", "Which project?"])
-        #expect(h.store.sessions["root"]?.attention?.kind == .permission)
+        #expect(index.entries.map(\.text) == workerTexts + ["Which project?"])
+        #expect(root.attention?.kind == .permission)
+        #expect(root.briefRequests.contains { $0.at == at(h.time + 3) } == (later != .permissionBeforeTransfer))
+        #expect(Metrics.leadingQuestion([root])?.text == "Which project?")
         let queue = QuestionFocusQueue(index: index, newIDs: [])
-        #expect(queue.entries.map { queue.label(for: $0) } == ["Possibly stale", "Possibly stale", "Waiting"])
+        #expect(queue.entries.map { queue.label(for: $0) } == Array(repeating: "Possibly stale", count: count - 1) + ["Waiting"])
         let matches = SessionMatch.find("is:question", live: h.store.ordered, history: [])
         #expect(matches.map(\.target) == [.jump("root")])
         let questions = try #require(matches.first?.openQuestions)
-        #expect(questions.count == 3)
+        #expect(questions.count == count)
         #expect(questions.previewPossiblyStale)
-        #expect(questions.otherPossiblyStaleCount == 1)
+        #expect(questions.otherPossiblyStaleCount == count - 2)
 
         h.event("PreToolUse", id, expiry + 1, child: id, turn: turn, extra: ["tool_name": "Write"])
         let live = h.store.questionIndex
         #expect(live.entries.map(\.id) == index.entries.map(\.id))
         let liveQueue = QuestionFocusQueue(index: live, newIDs: [])
-        #expect(liveQueue.entries.map { liveQueue.label(for: $0) } == ["Waiting", "Waiting", "Waiting"])
+        #expect(liveQueue.entries.map { liveQueue.label(for: $0) } == Array(repeating: "Waiting", count: count))
         #expect(h.store.sessions["root"]?.openQuestions?.possiblyStaleCount == 0)
 
         h.event("PostToolUse", id, expiry + 2, child: id, turn: turn, extra: first)
         #expect(h.store.questionIndex.entries.map(\.id) == Array(index.entries.map(\.id).dropFirst()))
-        #expect(h.store.sessions["root"]?.openQuestions?.count == 2)
+        #expect(h.store.sessions["root"]?.openQuestions?.count == count - 1)
     }
 
     @Test func theLiveApprovalWaiterKeepsTheAnswerPromptOverAStaleLabelInThePeek() throws {

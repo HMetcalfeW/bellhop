@@ -115,12 +115,14 @@ import Testing
         let attention = Attention(kind: .question, title: "Question for you", detail: wording.text)
         let request = QuestionIndex.Request(id: requestID, workerID: workerID, at: at(2), wording: [wording], count: 1)
         var workerRequest = CodexSubagents.Request(id: workerID, time: at(2), attention: attention, briefIdentity: requestID)
-        session.replaceCodexSubagents([worker], requests: [workerRequest], questions: [request], at: at(2))
+        session.replaceCodexSubagents([worker], requests: [workerRequest], questions: [request],
+                                      possiblyStaleWorkerIDs: [], at: at(2))
         let frozen = FrozenOrder(Metrics.groups([session]))
         #expect(frozen.leadingQuestionID?.requestID == requestID)
 
         workerRequest.possiblyStale = true
-        session.replaceCodexSubagents([worker], requests: [workerRequest], questions: [request], at: at(3))
+        session.replaceCodexSubagents([worker], requests: [workerRequest], questions: [request],
+                                      possiblyStaleWorkerIDs: [workerID], at: at(3))
         session.apply("PermissionRequest", ["tool_name": "Bash", "tool_use_id": "permission"], at: at(4))
         #expect(!session.possiblyStaleApproval && session.possiblyStaleWorkerIDs == [workerID])
         #expect(Metrics.leadingQuestion([session]) == nil && Metrics.leadingQuestion([session], frozen: frozen) == nil)
