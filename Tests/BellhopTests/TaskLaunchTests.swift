@@ -385,18 +385,28 @@ import Testing
 
     @Test func usageStripAndNewTaskFitWithinPanel() {
         let ui = IslandUI()
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: .installed)
         let sessions = (0..<30).map { session("\($0)") }
         let original = Metrics.bodySize(.expanded, ui, sessions, [])
-        let nothingToShow = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: nil)
-        ui.taskUsage = nothingToShow
-        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height, "no data, no strip")
+        let now = Date()
+        ui.taskUsage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support,
+                                 claudeStatus: .absent, agyStatus: .absent, showCodex: false)
+        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height, "all providers disabled")
+
+        let withoutAgy = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed)
+        ui.taskUsage = withoutAgy
+        #expect(withoutAgy.stripLines(now: now) == [.claude, .codex])
+        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height,
+                "Claude and Codex reserve the strip while waiting for readings")
+
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support,
+                              claudeStatus: .installed, agyStatus: .installed)
         ui.taskUsage = usage
-        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height(lines: 1),
-                "the waiting line counts like any other line")
+        #expect(usage.stripLines(now: now) == [.claude, .codex, .agy])
+        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height,
+                "Antigravity fits in the same strip while waiting for readings")
+        let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
         for source in UsageSource.allCases {
-            let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
-            usage.record(UsageReading(windows: [window], seenAt: Date()), for: source)
+            usage.record(UsageReading(windows: [window], seenAt: now), for: source)
         }
         #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height)
         let size = Metrics.panelSize(notch: ui.notch)

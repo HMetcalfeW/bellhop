@@ -167,11 +167,12 @@ import Testing
         let gate = "if targetTab is missing value then return \"bellhop-window-unavailable\""
         let phases = script.components(separatedBy: gate)
         try #require(phases.count == 3)
-        #expect(phases[0].contains("set knownWindowIDs to id of every window"))
+        #expect(phases[0].contains("set knownWindowIDs to (get id of every window)"))
         #expect(phases[0].contains("set createdTab to do script \"\"\n"))
         #expect(phases[0].contains("set createdTTY to tty of createdTab"))
-        #expect(phases[0].contains("(contents of candidateID) is not in knownWindowIDs"))
-        #expect(phases[0].contains("if createdWindowID is not missing value then return \"bellhop-window-unavailable\""))
+        #expect(phases[0].contains("set currentWindowIDs to (get id of every window)"))
+        #expect(phases[0].contains("set createdWindowID to my newWindowID(knownWindowIDs, currentWindowIDs)"))
+        #expect(phases[0].contains("if createdWindowID is missing value then return \"bellhop-window-unavailable\""))
         #expect(phases[0].contains("my readyTab(createdWindowID, createdTTY, 30)"))
         #expect(phases[1].contains("set current settings of targetTab to chosenSettings"))
         #expect(phases[1].contains("my textID(name of current settings of targetTab) is not requestedID"))
@@ -187,6 +188,43 @@ import Testing
         #expect(!script.contains("close "))
         #expect(!script.contains("default settings"))
         #expect(!script.contains("System Events"))
+    }
+
+    @Test func profileScriptFindsOneNewIntegerWindowIDFromSnapshots() async throws {
+        let script = TerminalDriver.profileWindowScript
+        let start = try #require(script.range(of: "\non newWindowID("))
+        let handlers = script[start.lowerBound...]
+        try #require(!handlers.contains("application"))
+        let cases: [(before: String, after: String, expected: String)] = [
+            ("{10, 20}", "{30, 20, 10}", "30"),
+            ("{}", "{30}", "30"),
+            ("{}", "30", "30"),
+            ("10", "{10, 30}", "30"),
+            ("{10, 20}", "{20, 10}", "missing value"),
+            ("{10}", "{}", "missing value"),
+            ("{10}", "{10, 30, 40}", "missing value"),
+            ("{10}", "{10, 30, 30}", "missing value"),
+            ("{10}", "{10, \"30\"}", "missing value"),
+            ("{\"10\"}", "{10, 30}", "missing value"),
+            ("{10, missing value}", "{10, 30}", "missing value"),
+            ("missing value", "{30}", "missing value"),
+        ]
+        let calls = cases.map { "my newWindowID(\($0.before), \($0.after))" }.joined(separator: ", ")
+        let fixture = """
+        using terms from application "/System/Applications/Utilities/Terminal.app"
+            on run
+                return {\(calls)}
+            end run
+        end using terms from
+        \(handlers)
+        """
+        let run = TaskLauncher.liveRunner()
+        let (status, output): (Int32, String) = await withCheckedContinuation { done in
+            run(Jumper.osascript, ["-s", "s", "-e", fixture]) { done.resume(returning: ($0, $1)) }
+        }
+        try #require(status == 0, "\(output)")
+        let expected = "{\(cases.map(\.expected).joined(separator: ", "))}"
+        #expect(output.trimmingCharacters(in: .newlines) == expected)
     }
 
     @MainActor @Test(arguments: [TerminalDestinationError.profileUnavailable, .terminalNotRunning,
