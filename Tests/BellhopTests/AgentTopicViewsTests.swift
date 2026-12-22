@@ -42,10 +42,6 @@ private func notchUI(hovering action: AgentsAction? = nil) -> IslandUI {
     })
 }
 
-private func everything(_ px: Shot) -> [Int] {
-    px.brightness(in: CGRect(x: 0, y: 0, width: CGFloat(px.width), height: CGFloat(px.height)))
-}
-
 private func hues(_ px: Shot) -> Int {
     px.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(px.width), height: CGFloat(px.height)), over: 24).count
 }
@@ -261,10 +257,10 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
     func theKeyboardsRowIsDrawnAsAHoveredOne(state: AgentsDemoState, focus: AgentsAction, hovered: AgentsAction) throws {
         let agents = AgentsSettingsModel.demo(state)
         let route = try #require(state.route)
-        let plain = everything(try render(agents, route: route))
-        let focused = everything(try render(agents, route: route, focus: focus))
-        #expect(focused != plain, "Return would act on an unlit row")
-        #expect(focused == everything(try render(agents, route: route, hover: hovered)))
+        let plain = try render(agents, route: route)
+        let focused = try render(agents, route: route, focus: focus)
+        #expect(!focused.isEqual(to: plain), "Return would act on an unlit row")
+        #expect(try focused.isEqual(to: render(agents, route: route, hover: hovered)))
     }
 
     @Test func theSettingsViewLightsTheRowBackReturnedToForTheKeys() throws {
@@ -279,17 +275,17 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         let model = try #require(rig.c.settingsModel)
         let opener = SettingsAction.agents(.openTopic(.model))
         #expect(model.route == .agents(.home) && model.keyFocus == opener)
-        func drawn(hovering: IslandTarget?) throws -> [Int] {
+        func drawn(hovering: IslandTarget?) throws -> Shot {
             let ui = notchUI()
             ui.hovered = hovering
             let size = SettingsView.bodySize(notch: notch, pageHeight: model.pageHeight)
-            return everything(try image(SettingsIslandFrame(model: model, ui: ui)
-                .frame(width: 760, height: size.height, alignment: .top)))
+            return try image(SettingsIslandFrame(model: model, ui: ui)
+                .frame(width: 760, height: size.height, alignment: .top))
         }
         let focused = try drawn(hovering: nil)
-        #expect(focused == (try drawn(hovering: .settings(opener))), "lit as the pointer would light it")
+        #expect(try focused.isEqual(to: drawn(hovering: .settings(opener))), "lit as the pointer would light it")
         model.clearKeyFocus()
-        #expect(focused != (try drawn(hovering: nil)))
+        #expect(try !focused.isEqual(to: drawn(hovering: nil)))
     }
 }
 
@@ -311,7 +307,7 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
 
     @Test func projectOverrideIsGreyTextAndOnlyAWarningDrawsColour() throws {
         let plain = try home(row()), overridden = try home(row(override: true))
-        #expect(everything(plain) != everything(overridden), "the words are drawn")
+        #expect(!plain.isEqual(to: overridden), "the words are drawn")
         #expect(hues(overridden) == 0, "and they are grey")
         #expect(hues(try home(row(value: "", warnings: [.promptsOff]))) > 0)
     }
