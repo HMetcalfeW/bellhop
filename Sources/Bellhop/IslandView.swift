@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 enum IslandMode: Equatable { case collapsed, peek, expanded }
@@ -303,8 +304,7 @@ struct FrozenOrder: Equatable {
     var slots: [String: Int] = [:]
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
-    var sessionHeights: [String: CGFloat] = [:]
-    var sessionProjectFits: [String: SessionRowLayout.ProjectFit] = [:]
+    var sessionFits: [String: SessionRowLayout.Fit] = [:]
     let leadingQuestionID: QuestionIndex.Entry.ID?
     var leadingQuestionSessionID: String? { leadingQuestionID?.sessionID }
     let detail: AppearancePreferences.Detail
@@ -318,23 +318,15 @@ struct FrozenOrder: Equatable {
         let sessions = groups.flatMap(\.sessions)
         leadingQuestionID = Metrics.leadingQuestion(sessions)?.id
         let labels = RowLabels(sessions)
-        let readouts = detail == .brief ? [] : SessionReadout.make(sessions, now: now, home: NSHomeDirectory())
-        let readoutsByID = Dictionary(uniqueKeysWithValues: readouts.map { ($0.id, $0) })
-        let projectTags = RowMeasure.glanceTags(sessions, readouts: readouts, labels: labels, detail: detail)
+        let readouts = Dictionary(uniqueKeysWithValues:
+            SessionReadout.make(sessions, now: now, home: NSHomeDirectory()).map { ($0.id, $0) })
         var slot = 0
         for g in groups {
             for s in g.sessions {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
-                sessionHeights[s.id] = SessionRowLayout(s, detail: detail,
-                    promotesQuestion: s.id == leadingQuestionSessionID).height
-                if s.id != leadingQuestionSessionID, !s.possiblyStaleApproval,
-                   let readout = readoutsByID[s.id], readout.state == .working,
-                   let project = RowText.sessionProject(readout, tag: projectTags[s.id]) ?? readout.agent,
-                   let activity = RowText.sessionActivity(s, readout: readout, detail: detail) {
-                    sessionProjectFits[s.id] = .init(phaseSince: s.phaseSince, title: readout.task,
-                                                     project: project, activity: activity)
-                }
+                sessionFits[s.id] = SessionRowLayout(s, readout: readouts[s.id], detail: detail, section: g.title,
+                                                    promotesQuestion: s.id == leadingQuestionSessionID).fit
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 let tree = AgentTreeLayout(session: s, disclosure: agentTree)
                 treeHeights[s.id] = tree.height
@@ -343,6 +335,33 @@ struct FrozenOrder: Equatable {
                 slot += 1
             }
         }
+    }
+}
+
+struct GlanceRows {
+    let groups: [SessionGroup]
+    let readouts: [String: SessionReadout]
+    let layouts: [String: SessionRowLayout]
+    let leadingQuestion: QuestionIndex.Entry?
+
+    init(_ sessions: [AgentSession], detail: AppearancePreferences.Detail, frozen: FrozenOrder?, now: Date) {
+        groups = Metrics.groups(sessions, frozen: frozen)
+        leadingQuestion = Metrics.leadingQuestion(sessions, frozen: frozen)
+        let measured = SessionReadout.make(sessions, now: now, home: NSHomeDirectory())
+        let readouts = Dictionary(uniqueKeysWithValues: measured.map { ($0.id, $0) })
+        self.readouts = readouts
+        let leadingID = leadingQuestion?.sessionID
+        layouts = Dictionary(uniqueKeysWithValues: groups.flatMap { group in
+            group.sessions.compactMap { session -> (String, SessionRowLayout)? in
+                guard let readout = readouts[session.id] else { return nil }
+                return (session.id, SessionRowLayout(session, readout: readout, detail: detail, section: group.title,
+                                                     frozen: frozen, promotesQuestion: leadingID == session.id))
+            }
+        })
+    }
+
+    static func liveDate(for tick: Date, wallClock: Date = .now) -> Date {
+        max(tick, wallClock)
     }
 }
 
@@ -566,18 +585,18 @@ enum Metrics {
                               agentTree: AgentTreeDisclosure = .init(),
                               detail: AppearancePreferences.Detail = .standard,
                               sessionDetails: [String: SessionDetailLayout] = [:],
-                              represented: Set<String> = []) -> CGFloat {
-        let groups = listGroups(Self.groups(ss, frozen: frozen), represented: represented, frozen: frozen,
+                              represented: Set<String> = [], now: Date = .now, rows: GlanceRows? = nil) -> CGFloat {
+        let rows = rows ?? GlanceRows(ss, detail: detail, frozen: frozen, now: now)
+        let groups = listGroups(rows.groups, represented: represented, frozen: frozen,
                                 agentTree: agentTree, sessionDetails: sessionDetails)
         let questionSection = questionControl(in: groups, live: ss)?.sectionID
-        let leadingID = leadingQuestion(ss, frozen: frozen)?.sessionID
         var blocks: [CGFloat] = groups.map { g in
             let heading = showsListHeading(g, represented: represented, questionSection: questionSection) ? sectionHeader : 0
             return heading + g.sessions.map {
                 let extra = AgentTreeLayout(session: $0, disclosure: agentTree, frozen: frozen).height
                     + (sessionDetails[$0.id]?.height ?? 0)
                 guard !represented.contains($0.id) else { return extra }
-                return SessionRowLayout($0, detail: detail, frozen: frozen, promotesQuestion: $0.id == leadingID).height + extra
+                return (rows.layouts[$0.id]?.height ?? 0) + extra
             }.reduce(0, +)
         }
         if ss.isEmpty {
@@ -600,14 +619,16 @@ enum Metrics {
                            agentTree: AgentTreeDisclosure = .init(),
                            detail: AppearancePreferences.Detail = .standard,
                            sessionDetails: [String: SessionDetailLayout] = [:],
-                           represented: Set<String> = []) -> CGFloat {
+                           represented: Set<String> = [], now: Date = .now, rows: GlanceRows? = nil) -> CGFloat {
         min(contentHeight(ss, hist, historyOpen: historyOpen,
                           historyExpanded: historyExpanded, frozen: frozen, setup: setup, agentTree: agentTree,
-                          detail: detail, sessionDetails: sessionDetails, represented: represented), maxList)
+                          detail: detail, sessionDetails: sessionDetails, represented: represented, now: now,
+                          rows: rows), maxList)
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
-                         now: Date = Date(), signals: PinnedSignals = .empty, brief: ReturnBriefPresentation = .empty) -> CGSize {
+                         now: Date = Date(), signals: PinnedSignals = .empty, brief: ReturnBriefPresentation = .empty,
+                         rows: GlanceRows? = nil) -> CGSize {
         let n = ui.notch
         if ui.privacy.masksDetails {
             let summary = IslandPrivacySummary(ss, localWaiting: ui.countsOnlyWaiting)
@@ -652,7 +673,7 @@ enum Metrics {
                                       historyExpanded: ui.historyExpanded, frozen: ui.frozen,
                                       setup: ui.setup, agentTree: ui.agentTree,
                                       detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
-                                      represented: approval.represented)
+                                      represented: approval.represented, now: now, rows: rows)
                 let layout = glanceLayout(ui, now: now,
                                           minimumBriefHeightForCost: brief.costSummary(ui, sessions: ss).map { _ in brief.minimumHeight })
                 let height = expandedListHeight(ui, limit: layout.listLimit, sessions: list, signals: signals, brief: brief)
@@ -745,8 +766,9 @@ struct IslandView: View {
         } else if let referenceDate {
             island(now: referenceDate)
         } else {
-            TimelineView(.periodic(from: .now, by: Motion.quietCheck)) { tl in
-                island(now: tl.date)
+            let interval = ui.mode == .expanded && ui.destination == .glance ? 1 : Motion.quietCheck
+            TimelineView(.periodic(from: .now, by: interval)) { tl in
+                island(now: GlanceRows.liveDate(for: tl.date))
             }
         }
     }
@@ -778,8 +800,10 @@ struct IslandView: View {
         let mode = Metrics.mode(ui, sessions, externalNotices: signalSnapshot?.notices ?? [])
         let signals = PinnedSignals.make(ui, snapshot: signalSnapshot)
         let brief = ReturnBriefPresentation.make(ui, store: store, snapshot: signalSnapshot)
-        let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief)
-        let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief)
+        let showsRows = mode == .expanded && ui.permissionReview == nil && (ui.destination == .glance || ui.destination == .signals)
+        let rows = showsRows ? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now) : nil
+        let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
+        let frame = CGSize(width: size.width + 2 * Metrics.ear(mode), height: size.height)
         // The island closes as it shrinks: Back from a tall settings page.
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
         let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
@@ -788,7 +812,7 @@ struct IslandView: View {
         // shows between it and the notch's edge.
         let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
-        return content(mode, sessions, hist, now: now, signals: signals, brief: brief)
+        return content(mode, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
                                     preferences: ui.surfaceAppearance, bleed: grow))
             .modifier(IslandShareAccessibility(available: mode == .expanded && !snapshot))
@@ -819,7 +843,7 @@ struct IslandView: View {
 
     @ViewBuilder
     private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date,
-                         signals: PinnedSignals, brief: ReturnBriefPresentation) -> some View {
+                         signals: PinnedSignals, brief: ReturnBriefPresentation, rows: GlanceRows?) -> some View {
         switch mode {
         case .collapsed:
             CollapsedView(sessions: sessions, ui: ui, now: now, signalCount: signals.indicatorCount)
@@ -885,7 +909,7 @@ struct IslandView: View {
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
-                             signals: signals, brief: brief)
+                             signals: signals, brief: brief, measuredRows: rows)
                     .transition(ui.returningFromPermissionReview ? .identity : destinationTransition)
             }
         }
@@ -1370,21 +1394,30 @@ enum RowMeasure {
     static func historyTitle(_ text: String) -> CGFloat { width(text, historyTitleFont) }
 
     static func glanceTags(_ sessions: [AgentSession], readouts: [SessionReadout], labels: RowLabels,
-                           detail: AppearancePreferences.Detail) -> [String: String] {
+                           layouts: [String: SessionRowLayout]) -> [String: String] {
         let sameProject = Dictionary(grouping: readouts.filter { !$0.taskIsDisambiguated }, by: { $0.project ?? $0.agent })
         return sameProject.reduce(into: [:]) { tags, projectGroup in
-            let (project, rows) = projectGroup
+            let rows = projectGroup.value
             guard rows.count > 1 else { return }
-            let limit = SessionRowLayout.maximumTitleWidth(for: detail, project: project)
             for row in rows {
-                guard let task = row.task, title(task) > limit,
+                guard let task = row.task, let layout = layouts[row.id], title(task) > layout.titleWidth,
                       rows.contains(where: { other in
-                          guard other.id != row.id, let otherTask = other.task, title(otherTask) > limit else { return false }
-                          return title(task.commonPrefix(with: otherTask) + "…") >= limit
+                          guard other.id != row.id, let otherTask = other.task else { return false }
+                          let shared = task.commonPrefix(with: otherTask)
+                          if layout.fit.titleLines == 1 { return title(shared + "…") >= layout.titleWidth }
+                          return titleRemainder(shared, limit: layout.titleWidth).map { title($0 + "…") >= layout.titleWidth } ?? false
                       }), let session = sessions.first(where: { $0.id == row.id }) else { continue }
                 tags[row.id] = labels.tags[row.id] ?? "id \(RowLabels.idSuffix(session, in: sessions))"
             }
         }
+    }
+
+    private static func titleRemainder(_ text: String, limit: CGFloat) -> String? {
+        guard title(text) > limit else { return nil }
+        let attributed = NSAttributedString(string: text, attributes: [.font: titleFont])
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        let used = CTTypesetterSuggestLineBreak(typesetter, 0, max(1, limit - slack))
+        return (text as NSString).substring(from: used)
     }
 
     /// The meta plan; its placement is the frozen one while the row's height is frozen.
@@ -1418,17 +1451,18 @@ struct ExpandedView: View {
     var matches: [SessionMatch] = []
     var signals = PinnedSignals.empty
     var brief = ReturnBriefPresentation.empty
+    var measuredRows: GlanceRows?
 
     var body: some View {
         let approvalDisplay = ui.approval
         let approval = ApprovalListPresentation(ui, sessions: sessions)
-        let groups = Metrics.groups(sessions, frozen: ui.frozen)
-        let jumpOrder = groups.flatMap { $0.sessions.map(\.id) }
+        let rows = measuredRows ?? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now)
+        let jumpOrder = rows.groups.flatMap { $0.sessions.map(\.id) }
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen,
                                             setup: ui.setup, agentTree: ui.agentTree,
                                             detail: ui.appearance.preferences.detail, sessionDetails: ui.sessionDetails,
-                                            represented: approval.represented)
+                                            represented: approval.represented, now: now, rows: rows)
         let costs = brief.costSummary(ui, sessions: sessions)
         let layout = Metrics.glanceLayout(ui, now: now, minimumBriefHeightForCost: costs.map { _ in brief.minimumHeight })
         let height = Metrics.expandedListHeight(ui, limit: layout.listLimit, sessions: content, signals: signals, brief: brief)
@@ -1456,13 +1490,7 @@ struct ExpandedView: View {
                     ReturnBriefView(brief: brief, ui: ui, now: now, height: height)
                 } else {
                     IslandList(ui: ui, height: height) {
-                        if let referenceDate {
-                            list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: referenceDate)
-                        } else {
-                            TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                                list(groups, represented: approval.represented, jumpOrder: jumpOrder, at: timeline.date)
-                            }
-                        }
+                        list(rows, represented: approval.represented, jumpOrder: jumpOrder, at: now)
                     }
                 }
             }
@@ -1485,17 +1513,16 @@ struct ExpandedView: View {
                   briefShowing: !ui.finderOpen && !brief.isEmpty)
     }
 
-    private func list(_ allGroups: [SessionGroup], represented: Set<String>, jumpOrder: [String], at date: Date) -> some View {
-        let groups = Metrics.listGroups(allGroups, represented: represented, frozen: ui.frozen, agentTree: ui.agentTree,
+    private func list(_ rows: GlanceRows, represented: Set<String>, jumpOrder: [String], at date: Date) -> some View {
+        let groups = Metrics.listGroups(rows.groups, represented: represented, frozen: ui.frozen, agentTree: ui.agentTree,
                                         sessionDetails: ui.sessionDetails)
-        let labels = RowLabels(sessions)
-        let detail = ui.appearance.preferences.detail
-        let measured = SessionReadout.make(sessions, now: date, home: NSHomeDirectory())
-        let readouts = Dictionary(uniqueKeysWithValues: measured.map { ($0.id, $0) })
-        let projectTags = RowMeasure.glanceTags(sessions, readouts: measured, labels: labels, detail: detail)
+        let readouts = rows.readouts
         let recent = Metrics.historyRows(history, expanded: ui.historyExpanded)
         let questionControl = Metrics.questionControl(in: groups, live: sessions)
-        let leadingQuestion = Metrics.leadingQuestion(sessions, frozen: ui.frozen)
+        let leadingQuestion = rows.leadingQuestion
+        let visibleLayouts = rows.layouts.filter { !represented.contains($0.key) }
+        let projectTags = RowMeasure.glanceTags(sessions, readouts: Array(readouts.values), labels: RowLabels(sessions),
+                                               layouts: visibleLayouts)
         let ranks = Dictionary(uniqueKeysWithValues: jumpOrder.enumerated().map { ($0.element, $0.offset) })
         let next = jumpOrder.count
         return VStack(spacing: Metrics.sectionGap) {
@@ -1510,21 +1537,21 @@ struct ExpandedView: View {
                     let firstRow = g.sessions.first { !represented.contains($0.id) }?.id
                     VStack(spacing: 0) {
                         ForEach(g.sessions) { s in
+                            let tree = AgentTreeLayout(session: s, disclosure: ui.agentTree, frozen: ui.frozen)
                             if let readout = readouts[s.id] {
-                                if !represented.contains(s.id) {
+                                if let layout = visibleLayouts[s.id] {
                                     let question = leadingQuestion?.sessionID == s.id ? leadingQuestion : nil
                                     SessionListRow(session: s, readout: readout, ui: ui,
-                                                   layout: SessionRowLayout(s, detail: detail, frozen: ui.frozen,
-                                                                            promotesQuestion: question != nil),
-                                                   order: ranks[s.id] ?? 0, leadingQuestion: question,
-                                                   showsDivider: s.id != firstRow, projectTag: projectTags[s.id])
+                                                   layout: layout, order: ranks[s.id] ?? 0, leadingQuestion: question,
+                                                   showsDivider: s.id != firstRow, projectTag: projectTags[s.id],
+                                                   showsAgentSummary: tree.shows)
                                 }
                                 if let layout = ui.sessionDetails[s.id] {
                                     SessionDetailsView(readout: readout, layout: layout, now: date,
                                                        session: s, usage: ui.taskUsage, leadingQuestion: leadingQuestion)
                                 }
                             }
-                            AgentTreeView(session: s, ui: ui, referenceDate: referenceDate)
+                            AgentTreeView(tree: tree, ui: ui, referenceDate: referenceDate)
                         }
                     }
                     .modifier(GlanceSectionBacking())
