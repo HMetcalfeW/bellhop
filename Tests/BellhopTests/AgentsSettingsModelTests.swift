@@ -220,10 +220,11 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func theFooterSaysWhatEachReadCanSee() {
         let model = AgentsSettingsModel()
-        #expect(model.footer == "Read from settings.json and the folder's project files. Bellhop can't see managed "
-                + "settings, your shell's environment or a --settings flag, and any of them can override these.")
+        #expect(model.footer == "Managed settings, your shell environment or a --settings flag can override these "
+                + "values. Bellhop can’t see them.")
         model.perform(.tab(.codex))
-        #expect(model.footer == "Read from Codex itself, so project files and managed settings are included.")
+        #expect(model.footer == "Codex reports these settings, including project and managed settings.")
+        #expect(AgentsSettingsModel.codexUnaskedFooter == "Bellhop can’t see project or managed settings yet.")
     }
 }
 
@@ -480,7 +481,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
 @Suite struct AgentsSettingsModelRowTextTests {
     @Test(arguments: [
-        ("claude.mode", "plan", "Plan"), ("claude.mode", "default", "Ask"), ("claude.mode", "manual", "Ask"),
+        ("claude.mode", "plan", "Plan"), ("claude.mode", "default", "Manual"), ("claude.mode", "manual", "Manual"),
         ("claude.mode", "acceptEdits", "Accept edits"), ("claude.mode", "auto", "Auto"),
         ("claude.mode", "dontAsk", "Don't ask"), ("claude.mode", "bypassPermissions", "Bypass permissions"),
         ("claude.mode", "somethingNew", "somethingNew"),
@@ -1999,11 +2000,15 @@ private let openModel = HarnessRowID("claude.model")
     }
 
     @Test func everyAppliesCaseHasItsSentence() {
-        #expect(AgentRows.appliesText(.newSessions) == "Applies to new sessions.")
-        #expect(AgentRows.appliesText(.live) == "Open sessions pick this up at once.")
-        #expect(AgentRows.appliesText(.reload) == "Open Codex sessions reload it.")
-        #expect(AgentRows.appliesText(.restart) == "Applies after Codex restarts.")
-        #expect(AgentRows.appliesText(.unknown).hasPrefix("Applies to new sessions."))
+        for harness in AgentHarness.allCases {
+            #expect(AgentRows.appliesText(.newSessions, harness: harness) == "Applies to new sessions.")
+            #expect(AgentRows.appliesText(.live, harness: harness) == "Open sessions pick this up at once.")
+            #expect(AgentRows.appliesText(.reload, harness: harness) == "Open Codex sessions reload it.")
+            #expect(AgentRows.appliesText(.restart, harness: harness) == "Applies after Codex restarts.")
+        }
+        #expect(AgentRows.appliesText(.unknown, harness: .claude)
+                == "Claude Code doesn’t specify when this takes effect.")
+        #expect(AgentRows.appliesText(.unknown, harness: .codex) == "Codex doesn’t specify when this takes effect.")
     }
 }
 

@@ -432,7 +432,7 @@ enum AgentRows {
     /// The fixed vocabularies, by row, since `auto` means three things.
     private static func namedValue(_ id: String, _ raw: String) -> String? {
         let table: [String: [String: String]] = [
-            "claude.mode": ["plan": "Plan", "default": "Ask", "manual": "Ask", "acceptEdits": "Accept edits",
+            "claude.mode": ["plan": "Plan", "default": "Manual", "manual": "Manual", "acceptEdits": "Accept edits",
                             "auto": "Auto", "dontAsk": "Don't ask", "bypassPermissions": "Bypass permissions"],
             "codex.approval": ["on-request": "On request", "never": "Never ask", "untrusted": "Untrusted only",
                                "granular": "Custom"],
@@ -728,13 +728,13 @@ enum AgentRows {
     // MARK: Choices
 
     /// What a change applies to, as the footer of a choice page and the end of a question.
-    static func appliesText(_ applies: HarnessApplies) -> String {
+    static func appliesText(_ applies: HarnessApplies, harness: AgentHarness) -> String {
         switch applies {
         case .newSessions: "Applies to new sessions."
         case .live: "Open sessions pick this up at once."
         case .reload: "Open Codex sessions reload it."
         case .restart: "Applies after Codex restarts."
-        case .unknown: "Applies to new sessions. Open ones may pick it up."
+        case .unknown: "\(agentName(harness)) doesn’t specify when this takes effect."
         }
     }
 
@@ -815,7 +815,7 @@ enum AgentRows {
             rows.insert(byHand, at: options.first?.value == nil && !options.isEmpty ? 1 : 0)
         }
         let projectOverride = Self.projectOverride(setting, reading: reading, user: user, in: snapshot)
-        var footer = appliesText(setting.applies)
+        var footer = appliesText(setting.applies, harness: setting.harness)
         if followedModel(write) != nil, followed == nil { footer += " " + unlistedModelNote }
         return AgentChoicePage(id: id, title: rowLabel(setting, id.instance), rows: rows, projectOverride: projectOverride,
                                sources: sources(setting, reading, in: snapshot), footer: footer,
@@ -843,7 +843,8 @@ enum AgentRows {
     private static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
                                 in snapshot: HarnessSnapshot) -> [AgentSource] {
         guard let layers = reading?.layers, !layers.isEmpty else {
-            return [AgentSource(layer: "Not set anywhere", value: unsetDescription(setting).text, note: nil)]
+            return [AgentSource(layer: "No value in visible settings",
+                                value: unsetDescription(setting).text, note: nil)]
         }
         let winner = layers.firstIndex { !$0.ignored }
         return layers.enumerated().map { index, layer in
@@ -1053,7 +1054,7 @@ enum AgentsRestartText {
     static func notice(_ notice: SessionRestartNotice) -> String {
         let sessions = notice.count == 1 ? "1 open session may" : "\(notice.count) open sessions may"
         let them = notice.count == 1 ? "it" : "them"
-        return "\(sessions) still use the old \(listed(notice.labels)). Restart \(them) from the Agents page."
+        return "\(sessions) still use the old \(listed(notice.labels)). Restart \(them) from Agent settings."
     }
 }
 
@@ -1066,12 +1067,11 @@ enum AgentsRestartText {
 final class AgentsSettingsModel {
     static let folderFooter = "Changes are saved to your own settings, whichever folder is shown."
     static let folderPageFooter = "Folders of your open sessions. A folder shows what its project settings change."
-    static let claudeFooter = "Read from settings.json and the folder's project files. Bellhop can't see managed "
-        + "settings, your shell's environment or a --settings flag, and any of them can override these."
-    static let codexFooter = "Read from Codex itself, so project files and managed settings are included."
+    static let claudeFooter = "Managed settings, your shell environment or a --settings flag can override these "
+        + "values. Bellhop can’t see them."
+    static let codexFooter = "Codex reports these settings, including project and managed settings."
     /// A Codex that has no settings folder was not asked, so nothing beyond the user's own file was read.
-    static let codexUnaskedFooter = "Codex has no settings folder yet. Bellhop can't see project files or managed "
-        + "settings until it does."
+    static let codexUnaskedFooter = "Bellhop can’t see project or managed settings yet."
     /// Folders of live sessions: at most this many.
     static let maxFolders = 8
     /// Characters of the folder on its row.
@@ -1528,7 +1528,8 @@ final class AgentsSettingsModel {
         question = AgentsQuestion(
             row: id, option: index,
             text: "Set \(page.title) to \(AgentRows.cut(row.name)) for \(agent)?",
-            detail: ([note, AgentRows.appliesText(setting.applies)].compactMap { $0 }).joined(separator: " "),
+            detail: ([note, AgentRows.appliesText(setting.applies, harness: setting.harness)]
+                .compactMap { $0 }).joined(separator: " "),
             confirm: "Set",
             request: HarnessWriteRequest(harness: tab, id: setting.id, instance: id.instance,
                                          op: option.value == nil ? "unset" : "set", value: option.value,
@@ -1565,7 +1566,8 @@ final class AgentsSettingsModel {
         question = AgentsQuestion(
             row: id, option: nil,
             text: "Turn \(turnOn ? "on" : "off") \(label) for \(agent)?",
-            detail: ([note, AgentRows.appliesText(setting.applies)].compactMap { $0 }).joined(separator: " "),
+            detail: ([note, AgentRows.appliesText(setting.applies, harness: setting.harness)]
+                .compactMap { $0 }).joined(separator: " "),
             confirm: turnOn ? "Turn On" : "Turn Off",
             request: HarnessWriteRequest(harness: tab, id: setting.id, instance: id.instance, op: operation.op,
                                          value: operation.value, version: snapshot.version, cwd: folder),

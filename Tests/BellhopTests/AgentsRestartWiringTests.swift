@@ -122,7 +122,7 @@ import Testing
         #expect(s.agents.restartLines.isEmpty, "nothing was written yet")
         try write(s)
         #expect(s.restart.tracker.changes.count == 1, "didWrite ran once for the one result")
-        #expect(s.agents.restartNotice == "1 open session may still use the old Model. Restart it from the Agents page.")
+        #expect(s.agents.restartNotice == "1 open session may still use the old Model. Restart it from Agent settings.")
         try await home(s)
         #expect(s.agents.restartLines.map(\.id) == ["c1"])
         #expect(s.agents.restartLines.first?.state == "Idle")

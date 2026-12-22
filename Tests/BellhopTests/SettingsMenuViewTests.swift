@@ -969,7 +969,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let state = SystemSettingsState(hooks: [.claude: .counted(9, of: 13), .codex: .installed, .agy: .notInstalled])
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent defaults",
+        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent settings",
                                     "Smart Titles", "General", "Usage & Costs", "About"])
         #expect(rows[2].value == "Set up")
         #expect(rows[3].value == "Claude Code needs repair" && rows[3].dot == .amber, "before opening Connections")
@@ -2248,7 +2248,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(px.isColour(ear + 22, notch.height + 68, "FF2D55", tolerance: 3), "Sounds is pink")
         #expect(px.isColour(ear + 22, notch.height + 108, "40C8E0", tolerance: 3), "Phone is teal")
         #expect(px.isColour(ear + 22, connectionsCenterY, "5E5CE6", tolerance: 3), "Agent connections is indigo")
-        #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent defaults is brown")
+        #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent settings is brown")
         #expect(px.isColour(ear + 22, notch.height + 244, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
@@ -2288,7 +2288,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
-        #expect(abs(ys.min()! - defaultsCenterY) < 6, "on the Agent defaults row")
+        #expect(abs(ys.min()! - defaultsCenterY) < 6, "on the Agent settings row")
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 

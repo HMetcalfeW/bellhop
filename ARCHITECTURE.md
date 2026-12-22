@@ -63,8 +63,8 @@ A last message over 4,000 characters is sent as its first 1,500 and last 2,500 j
 The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
 codex-models` asks `codex app-server` for the account's models, and falls back to the catalog built
 into the installed Codex (`codex debug models --bundled`, offline); the New Task form reads it.
-`bellhop-hook harness-config read codex --models` asks for the same list only while the Agents page
-is open.
+`bellhop-hook harness-config read codex --models` asks for the same list only while the Agent settings
+page is open.
 
 **Show external signals** starts the owner-only `external.sock` listener for local publishers
 such as Doorman. Turning it off stops the listener and clears the in-memory notices. Doorman runs

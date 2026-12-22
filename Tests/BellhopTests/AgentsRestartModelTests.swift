@@ -706,10 +706,10 @@ private let everyRestartAction: [AgentsAction] = [
 // MARK: - The choice page's line
 
 @Suite("AgentsRestartChoiceHint") struct AgentsRestartChoiceHintTests {
-    @Test("one open session says it, and points to the Agents page")
+    @Test("one open session says it, and points to Agent settings")
     func one() {
         let page = agentsRestartPage(AgentsRestartFakes([restartClaude("a")]))
-        #expect(page.restartNotice == "1 open session may still use the old Model. Restart it from the Agents page.")
+        #expect(page.restartNotice == "1 open session may still use the old Model. Restart it from Agent settings.")
     }
 
     @Test("several say how many, and both labels when two settings changed")
@@ -720,7 +720,7 @@ private let everyRestartAction: [AgentsAction] = [
             changes: [SettingsChange(harness: .claude, label: "Model", at: at, exempt: nil),
                       SettingsChange(harness: .claude, label: "Effort", at: at, exempt: nil)])
         #expect(page.restartNotice
-            == "2 open sessions may still use the old Model and Effort. Restart them from the Agents page.")
+            == "2 open sessions may still use the old Model and Effort. Restart them from Agent settings.")
     }
 
     @Test("a busy session counts, an unavailable one does not")

@@ -242,7 +242,7 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
 - [**Appearance**](#appearance) shows your current palette and opens the preview and controls.
 - **Sounds** shows the current volume or mute state and opens the sound grid below.
 - **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
-- **Agent defaults** opens the [Agents page](#agent-settings) for Claude Code and Codex.
+- **Agent settings** shows and changes how [Claude Code and Codex are set up](#agent-settings).
 - **Agent connections** shows the hook switches. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
   whether the hooks are whole, need repair or failed, with a Repair button when they do. A
@@ -271,7 +271,7 @@ hover, Open at Login, Quit. The gear in the open header opens the settings menu 
 
 ### Agent settings
 
-Open **Settings → Agent defaults** to see how Claude Code and Codex are set up. The page shows
+Open **Settings → Agent settings** to see how Claude Code and Codex are set up. The page shows
 their default model and effort, when the context is compacted, subagent defaults, permissions,
 plugins and more. Each value says where
 it comes from: your own file, a project or managed settings. Pick a folder to see what its
@@ -281,11 +281,14 @@ Codex's settings are read from Codex itself. Claude Code's are read from `~/.cla
 and the folder's `.claude` files; Bellhop can't see managed settings, your shell's environment or
 a `--settings` flag, and any of them can override what is shown.
 
-Rows with a chevron or a switch can be changed. Bellhop asks first, keeps the file as it was
-before its first change and a backup of the last three, and writes only that one setting: through
-Codex's own configuration service for `config.toml`, and as a one-key edit of `settings.json` that
-leaves the rest of the file exactly as it was. If the file changed while the page was open,
-nothing is written. Changes apply to new sessions unless the row says otherwise.
+Settings are grouped into topics such as Permissions and Model & effort, and each topic page says
+in a sentence what each of its settings does. A setting's own page shows where its value comes from
+and, when Bellhop can change it, the choices. Bellhop asks first, keeps the file as it was before
+its first change and a backup of the last three, and writes only that one setting: through Codex's
+own configuration service for `config.toml`, and as a one-key edit of `settings.json` that leaves
+the rest of the file exactly as it was. If the file changed while the page was open, nothing is
+written. When a change takes effect depends on the setting, and its page or the question says so,
+including when the agent doesn't specify.
 
 ![restart to apply](docs/screens/settings-agents-restart.png)
 
@@ -302,7 +305,7 @@ terminal is on, which it reads from the thread's open session file; when it cann
 so and nothing is stopped (that may be often). Claude Code Restart needs its recorded process and
 terminal. If Terminal does not answer within 30 seconds the row stops waiting and offers
 **Resume Again**; a Terminal that opens the session late and a click on Resume Again can leave two windows. Bellhop can't see a `--model` flag, your shell's environment or managed
-settings, so the list says a session *may* still use the old setting. After a change, the choice
+settings, so the list says a session *may* still use the old setting. After a change, the setting's
 page also says how many open sessions may still use the old one.
 
 ### Phone alerts

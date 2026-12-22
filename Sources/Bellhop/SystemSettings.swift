@@ -293,7 +293,7 @@ enum SystemRows {
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
             RootRow(kind: .hooks, title: agentConnectionsTitle, symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),
-            RootRow(kind: .agents, title: "Agent defaults", symbol: "slider.horizontal.3", tile: .agents,
+            RootRow(kind: .agents, title: "Agent settings", symbol: "slider.horizontal.3", tile: .agents,
                     value: agentsValue.isEmpty ? "Models & permissions" : agentsValue, dot: agentsValue.isEmpty ? nil : .amber),
             RootRow(kind: .smart, title: "Smart Titles", symbol: "textformat", tile: .smart,
                     value: smart.text, dot: smartDot(smart.tone)),

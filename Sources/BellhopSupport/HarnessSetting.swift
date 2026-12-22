@@ -89,11 +89,13 @@ public struct HarnessSetting: Equatable, Sendable {
     /// Display only, apart from `write`: its `unsetName` is the entry that removes the key and
     /// must read the same.
     public let unsetText: String?
+    public let explanation: String           // one sentence: what the setting does
 
     public init(id: String, harness: Harness, group: HarnessGroup, label: String, path: [HarnessPathPart],
                 kind: HarnessKind, tier: HarnessTier, read: HarnessRead, write: HarnessWrite? = nil,
                 applies: HarnessApplies = .unknown, consequence: String? = nil, shownWhenUnset: Bool = true,
-                envOverride: String? = nil, alsoPaths: [[HarnessPathPart]] = [], unsetText: String? = nil) {
+                envOverride: String? = nil, alsoPaths: [[HarnessPathPart]] = [], unsetText: String? = nil,
+                explanation: String = "") {
         self.id = id
         self.harness = harness
         self.group = group
@@ -109,6 +111,7 @@ public struct HarnessSetting: Equatable, Sendable {
         self.envOverride = envOverride
         self.alsoPaths = alsoPaths
         self.unsetText = unsetText
+        self.explanation = explanation
     }
 }
 
@@ -429,7 +432,8 @@ private enum HarnessTable {
                     write: HarnessWrite? = nil) -> HarnessSetting {
         HarnessSetting(id: "\(harness.rawValue).\(id)", harness: harness, group: group, label: label, path: path,
                        kind: kind, tier: tier, read: read, write: write, applies: applies, consequence: nil,
-                       shownWhenUnset: shown, envOverride: env, alsoPaths: also, unsetText: unset)
+                       shownWhenUnset: shown, envOverride: env, alsoPaths: also, unsetText: unset,
+                       explanation: HarnessExplanation.byID["\(harness.rawValue).\(id)"] ?? "")
     }
 
     static let claude: [HarnessSetting] = {
