@@ -151,7 +151,7 @@ struct CachedIslandField: View, Animatable {
     let animate: Bool
     @State private var display = IslandGradientDisplay()
 
-    // The field is already mounted if the ribbon appears partway through the opening spring.
+    // The field and rim follow the same silhouette during the opening spring.
     var animatableData: NotchShape.AnimatableData {
         get { shape.animatableData }
         set { shape.animatableData = newValue }
@@ -168,7 +168,7 @@ struct CachedIslandField: View, Animatable {
             .overlay {
                 if let style = IslandRim.Style(appearance: preferences, kind: request.kind,
                                               loadedKind: frame?.request.kind, animate: animate) {
-                    IslandRim(style: style, shape: shape, housingHeight: housingHeight, scale: request.scale)
+                    IslandRim(style: style, shape: shape, housingHeight: housingHeight)
                         .transition(.identity)
                 }
             }

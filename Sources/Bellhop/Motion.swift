@@ -29,7 +29,8 @@ enum Motion {
     static let earOpen: CGFloat = 12
     static let radiusCollapsed: CGFloat = 9
     static let radiusOpen: CGFloat = 22
-    static let rimPeriod: TimeInterval = 14
+    static let rimPeriod: TimeInterval = 8
+    static let rimFrameInterval: TimeInterval = 1.0 / 30
 
     // Content
     static let contentInDuration: Double = 0.14

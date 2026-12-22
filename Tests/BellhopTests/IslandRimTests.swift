@@ -1,10 +1,10 @@
-import AppKit
-import QuartzCore
+import SwiftUI
 import Testing
 @testable import Bellhop
 
 @MainActor @Suite struct IslandRimTests {
     private let shape = NotchShape(ear: 12, bottomRadius: 22)
+    private let size = CGSize(width: 448, height: 156)
     private let appearance = AppearancePreferences(palette: .glacier, finish: .rim)
 
     @Test func animatesOnlyAnExpandedRimWithALoadedExpandedFieldAndMotionEnabled() {
@@ -22,138 +22,131 @@ import Testing
         #expect(style(AppearancePreferences(palette: .focus, finish: .rim)) == nil)
     }
 
-    @Test func usesAllCustomStopsAndLightControlsTheSeamlessRibbon() throws {
+    @Test(arguments: [AppearancePreferences.Palette.ember, .glacier], [CGFloat(1), 2])
+    func highlightTravelsOverStaticRimWithoutMovingTextOrLightingTheCamera(
+        palette: AppearancePreferences.Palette, scale: CGFloat
+    ) throws {
+        let preferences = AppearancePreferences(palette: palette, finish: .rim, light: .reference, detail: .brief)
+        let style = try rimStyle(preferences)
+        for housing in [CGSize.zero, CGSize(width: 200, height: 37)] {
+            let background = Text("Refine the navigation")
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(IslandSurface(size: CGSize(width: size.width - 2 * shape.ear, height: size.height),
+                                        mode: .expanded, housing: housing, preferences: preferences))
+                .environment(\.displayScale, scale)
+                .environment(\.bellhopSnapshot, true)
+            let still = try pixels(background, scale: scale)
+            let edge = perimeter(scale: scale)
+            let center = Int(size.width * scale) / 2
+            var peaks = [CGPoint]()
+            var lightsRightSide = false
+
+            for phase in 0..<8 {
+                let frame = try pixels(background.overlay {
+                    IslandRim(style: style, shape: shape, housingHeight: housing.height)
+                        .environment(\.islandRimDate, date(Double(phase)))
+                }, scale: scale)
+                let deltas = edge.map { point in
+                    frame.difference(from: still, atX: Int(point.x), y: Int(point.y))
+                }
+                let peak = try #require(deltas.indices.max { deltas[$0] < deltas[$1] })
+                #expect(deltas[peak] > 65, "A visible accent remains even while a crest crosses the top")
+                peaks.append(edge[peak])
+                lightsRightSide = lightsRightSide || zip(edge, deltas).contains { point, delta in
+                    point.x > (size.width - 20) * scale && delta > 55
+                }
+                let top = Int(5 * scale)
+                #expect(frame.rgb(center, top) == still.rgb(center, top))
+                if housing != .zero { #expect(frame.rgb(center, top) == [0, 0, 0]) }
+                let textX = (center - Int(75 * scale))..<(center + Int(75 * scale))
+                let textY = Int(65 * scale)..<Int(91 * scale)
+                #expect(textY.allSatisfy { y in textX.allSatisfy { frame.rgb($0, y) == still.rgb($0, y) } })
+            }
+
+            #expect(peaks.contains { $0.x < 20 * scale })
+            #expect(peaks.contains { $0.y > (size.height - 3) * scale })
+            #expect(lightsRightSide)
+        }
+    }
+
+    @Test func cycleWrapIsContinuousAndAResizedOpeningUsesTheSamePhase() throws {
+        let nextCycle = Motion.rimPeriod
+        let initial = try rimFrame(time: 0.01, scale: 2)
+        let beforeWrap = try rimFrame(time: nextCycle - 0.01, scale: 2)
+        let remount = try rimFrame(time: nextCycle + 0.01, scale: 2)
+        let edge = perimeter(scale: 2)
+        #expect(edge.allSatisfy { initial.difference(from: beforeWrap, atX: Int($0.x), y: Int($0.y)) < 30 })
+        let repeatsFrame = initial.bytes == remount.bytes
+        #expect(repeatsFrame)
+
+        let request = try #require(IslandSurface.request(size: size, mode: .expanded, housing: .zero,
+                                                         preferences: appearance, scale: 1, increasedContrast: false))
+        var field = CachedIslandField(request: request, preferences: appearance, shape: shape,
+                                      housingHeight: 0, animate: true)
+        for sample in [NotchShape(ear: 6, bottomRadius: 9), NotchShape(ear: 9, bottomRadius: 15.5), shape] {
+            field.animatableData = sample.animatableData
+            let resized = CGSize(width: size.width + sample.ear * 2, height: size.height + sample.bottomRadius)
+            let frame = try rimFrame(time: 2, shape: field.shape, size: resized)
+            let samePhase = try rimFrame(time: nextCycle + 2, shape: field.shape, size: resized)
+            let ear = Int(sample.ear)
+            let repeatsResizedFrame = frame.bytes == samePhase.bytes
+            #expect(repeatsResizedFrame)
+            #expect(frame.rgb(ear + 1, 78).contains { $0 > 10 })
+            #expect(frame.rgb(ear - 1, 78) == [0, 0, 0])
+            #expect(frame.rgb(Int(resized.width) - ear - 2, 78).contains { $0 > 10 })
+            #expect(frame.rgb(ear + 7, 78) == [0, 0, 0])
+        }
+    }
+
+    @Test func customColorsAndLightControlThePaintedRibbon() throws {
         let stops = try #require(AppearancePreferences.GradientStops(base: "FF0000", light: "00FF00", shadow: "0000FF"))
         let high = try #require(AppearancePreferences.Light(rawValue: 100))
         let low = try #require(AppearancePreferences.Light(rawValue: 20))
         let strong = AppearancePreferences(palette: .custom, finish: .rim, light: high, customStops: stops)
         let dim = AppearancePreferences(palette: .custom, finish: .rim, light: low, customStops: stops)
-        let brightColors = try style(strong).colors
-        let dimColors = try style(dim).colors
-
-        #expect(brightColors.first == brightColors.last)
-        #expect(brightColors.allSatisfy { $0.alpha == 1 })
-        let saturations = brightColors.compactMap(\.components)
-        #expect(saturations.contains { Array($0.prefix(3)) == [1, 0, 0] })
-        #expect(saturations.contains { Array($0.prefix(3)) == [0, 1, 0] })
-        #expect(saturations.contains { Array($0.prefix(3)) == [0, 0, 1] })
-        #expect(saturations.filter { $0[0] > 0 && $0[1] == 1 && $0[2] > 0 }.count == 1)
-        for (bright, dimmed) in zip(brightColors, dimColors) {
-            #expect(abs(bright.alpha * 0.2 - dimmed.alpha) < 0.001)
+        let brightFrame = try rimFrame(time: 0, style: rimStyle(strong))
+        let dimFrame = try rimFrame(time: 0, style: rimStyle(dim))
+        let edge = perimeter(scale: 1)
+        let bright = edge.map { brightFrame.rgb(Int($0.x), Int($0.y)) }
+        let darker = edge.map { dimFrame.rgb(Int($0.x), Int($0.y)) }
+        for channel in 0..<3 {
+            let otherChannels = (0..<3).filter { $0 != channel }
+            #expect(bright.contains { color in
+                otherChannels.allSatisfy { Int(color[channel]) > Int(color[$0]) + 12 }
+            })
         }
+        let brightGreen = try #require(bright.map { $0[1] }.max())
+        let dimGreen = try #require(darker.map { $0[1] }.max())
+        #expect(brightGreen > 180 && dimGreen < brightGreen / 2)
     }
 
-    @Test func sweepSurvivesRedrawResizeAndPaletteUpdatesAndStopsOnUnmount() throws {
-        let view = IslandRim.RimView(frame: CGRect(x: 0, y: 0, width: 500, height: 240))
-        let rim = IslandRim(style: try style(appearance), shape: shape, housingHeight: 37, scale: 2)
-        view.configure(rim)
-        view.layoutSubtreeIfNeeded()
-        let container = try #require(view.layer?.sublayers?.first)
-        let ribbon = try #require(container.sublayers?.first as? CAGradientLayer)
-        let running = try #require(ribbon.animation(forKey: "sweep") as? CABasicAnimation)
-        #expect(ribbon.type == .conic)
-        #expect(running.duration == 14)
-        #expect(running.repeatCount.isInfinite)
-        #expect((running.fromValue as? Double) == 0)
-        #expect((running.toValue as? Double) == -2 * .pi)
-        #expect(view.hitTest(CGPoint(x: 200, y: 110)) == nil)
-
-        let colors = try #require(ribbon.colors as? [CGColor])
-        #expect(ribbon.locations?.count == colors.count)
-        view.configure(rim)
-        view.setFrameSize(CGSize(width: 580, height: 310))
-        view.layoutSubtreeIfNeeded()
-        let outline = try #require(container.mask as? CAShapeLayer)
-        let resizedPath = try #require(outline.path)
-        #expect(abs(resizedPath.boundingBox.maxX - (580 - outline.lineWidth / 2)) < 0.001)
-        #expect(ribbon.position == CGPoint(x: 290, y: 155))
-        #expect(ribbon.bounds.width == hypot(580, 310))
-
-        let ember = AppearancePreferences(palette: .ember, finish: .rim)
-        view.configure(IslandRim(style: try style(ember), shape: shape, housingHeight: 35, scale: 1))
-        view.layoutSubtreeIfNeeded()
-        #expect(ribbon.animation(forKey: "sweep") === running)
-        #expect((ribbon.colors as? [CGColor]) != colors)
-
-        IslandRim.dismantleNSView(view, coordinator: ())
-        #expect(ribbon.animationKeys() == nil)
-    }
-
-    @Test func rimOutlineFollowsTheFieldsInterpolatedShapeWithoutRestartingTheSweep() throws {
-        let size = CGSize(width: 500, height: 240)
-        let request = try #require(IslandSurface.request(size: size, mode: .expanded, housing: .zero,
-                                                         preferences: appearance, scale: 1, increasedContrast: false))
-        var field = CachedIslandField(request: request, preferences: appearance, shape: shape,
-                                      housingHeight: 0, animate: true)
-        let view = IslandRim.RimView(frame: CGRect(origin: .zero, size: size))
-        let style = try style(appearance)
-        let container = try #require(view.layer?.sublayers?.first)
-        let outline = try #require(container.mask as? CAShapeLayer)
-        let ribbon = try #require(container.sublayers?.first)
-        let collapsed = NotchShape(ear: 6, bottomRadius: 9)
-        view.configure(IslandRim(style: style, shape: collapsed, housingHeight: 0, scale: 1))
-        let sweep = try #require(ribbon.animation(forKey: "sweep"))
-
-        for sample in [collapsed, NotchShape(ear: 9, bottomRadius: 15.5), shape] {
-            field.animatableData = sample.animatableData
-            view.configure(IslandRim(style: style, shape: field.shape, housingHeight: 0, scale: 1))
-            view.layoutSubtreeIfNeeded()
-            let path = try #require(outline.path)
-            var cornerStart: CGPoint?
-            path.applyWithBlock { element in
-                if element.pointee.type == .addLineToPoint, cornerStart == nil {
-                    cornerStart = element.pointee.points[0]
-                }
-            }
-            let point = try #require(cornerStart)
-            #expect(abs(point.x - (sample.ear + outline.lineWidth / 2)) < 0.001)
-            #expect(abs(point.y - sample.bottomRadius) < 0.001)
-            #expect(ribbon.animation(forKey: "sweep") === sweep)
+    private func perimeter(scale: CGFloat) -> [CGPoint] {
+        let left = Int((shape.ear + 1) * scale)
+        let right = Int((size.width - shape.ear - 1) * scale) - 1
+        let bottom = Int((size.height - 1) * scale) - 1
+        let sides = (Int(20 * scale)..<Int((size.height - shape.bottomRadius) * scale)).flatMap { y in
+            [CGPoint(x: left, y: y), CGPoint(x: right, y: y)]
         }
+        let corner = Int((shape.ear + shape.bottomRadius) * scale)
+        return sides + (corner..<(Int(size.width * scale) - corner)).map { CGPoint(x: $0, y: bottom) }
     }
 
-    @Test func aFreshRimResumesTheSameCycleAfterRemount() throws {
-        let frame = CGRect(x: 0, y: 0, width: 500, height: 240)
-        let rim = IslandRim(style: try style(appearance), shape: shape, housingHeight: 37, scale: 2)
-        func beginTime(_ view: IslandRim.RimView) -> CFTimeInterval? {
-            view.layer?.sublayers?.first?.sublayers?.first?.animation(forKey: "sweep")?.beginTime
-        }
+    private func date(_ time: Double) -> Date { Date(timeIntervalSinceReferenceDate: time) }
 
-        let first = IslandRim.RimView(frame: frame)
-        first.configure(rim, clock: { 60.5 })
-        #expect(beginTime(first) == 56)
-        IslandRim.dismantleNSView(first, coordinator: ())
-
-        let remounted = IslandRim.RimView(frame: frame)
-        remounted.configure(rim, clock: { 65.25 })
-        #expect(beginTime(remounted) == 56)
+    private func rimStyle(_ preferences: AppearancePreferences) throws -> IslandRim.Style {
+        try #require(IslandRim.Style(appearance: preferences, kind: .list, loadedKind: .list, animate: true))
     }
 
-    @Test(arguments: [CGFloat(0), 42]) func strokeHugsTheSidesAndBottomAndFadesBelowTheTop(housing: CGFloat) throws {
-        let view = IslandRim.RimView(frame: CGRect(x: 0, y: 0, width: 500, height: 250))
-        view.configure(IslandRim(style: try style(appearance), shape: shape, housingHeight: housing, scale: 2))
-        view.layoutSubtreeIfNeeded()
-        let mask = try #require(view.layer?.sublayers?.first?.mask as? CAShapeLayer)
-        let path = try #require(mask.path)
-        let stroke = path.copy(strokingWithWidth: mask.lineWidth, lineCap: .butt, lineJoin: .miter, miterLimit: 10)
-        #expect(mask.contentsScale == 2)
-        #expect(mask.lineWidth < 1.5)
-        #expect(stroke.contains(CGPoint(x: 13, y: 110)))
-        #expect(stroke.contains(CGPoint(x: 487, y: 110)))
-        #expect(stroke.contains(CGPoint(x: 250, y: 1)))
-        #expect(!stroke.contains(CGPoint(x: 13, y: 1)))
-        #expect(!stroke.contains(CGPoint(x: 250, y: 110)))
-
-        let fade = try #require(view.layer?.mask as? CAGradientLayer)
-        let start = 250 * (1 - fade.startPoint.y)
-        let end = 250 * (1 - fade.endPoint.y)
-        #expect(abs(start - max(shape.ear, housing - 4)) < 0.001)
-        #expect(abs(end - start - 32) < 0.001)
-        let colors = try #require(fade.colors as? [CGColor])
-        #expect(colors.map(\.alpha) == [0, 0.15625, 0.5, 0.84375, 1])
+    private func rimFrame(time: Double, shape: NotchShape? = nil, size: CGSize? = nil, scale: CGFloat = 1,
+                          style: IslandRim.Style? = nil) throws -> IslandSurfaceTests.Pixels {
+        let dimensions = size ?? self.size
+        let rim = IslandRim(style: try style ?? rimStyle(appearance), shape: shape ?? self.shape, housingHeight: 0)
+        return try pixels(Color.black.overlay { rim }.frame(width: dimensions.width, height: dimensions.height)
+            .environment(\.islandRimDate, date(time)), scale: scale)
     }
 
-    private func style(_ appearance: AppearancePreferences) throws -> IslandRim.Style {
-        try #require(IslandRim.Style(appearance: appearance, kind: .list, loadedKind: .list, animate: true))
+    private func pixels(_ view: some View, scale: CGFloat) throws -> IslandSurfaceTests.Pixels {
+        IslandSurfaceTests.Pixels(try #require(Snapshot.render(view, scale: scale)))
     }
 }

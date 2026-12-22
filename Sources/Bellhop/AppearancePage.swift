@@ -287,6 +287,7 @@ struct AppearancePreview: View {
             switch mode {
             case .expanded:
                 expandedSample(layouts: layouts)
+                    .environment(\.bellhopAnimate, false)
                     .modifier(IslandSurface(size: expandedSize, mode: .expanded, housing: housing,
                                             preferences: preferences))
             case .peek:
@@ -294,11 +295,11 @@ struct AppearancePreview: View {
                          referenceDate: Self.sampleDate.addingTimeInterval(12))
                     // Use the static fuse so the sample holds still while the user edits.
                     .environment(\.bellhopSnapshot, true)
+                    .environment(\.bellhopAnimate, false)
                     .modifier(IslandSurface(size: peekSize, mode: .peek, housing: housing, preferences: preferences))
             }
         }
         .environment(\.islandPerform, nil)
-        .environment(\.bellhopAnimate, false)
         .transformPreference(TargetFramesKey.self) { $0 = [] }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)

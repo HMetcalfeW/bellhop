@@ -1,129 +1,93 @@
-import AppKit
-import QuartzCore
 import SwiftUI
 
-struct IslandRim: NSViewRepresentable {
-    struct Style: Equatable {
-        let stops: AppearancePreferences.GradientStops
-        let light: CGFloat
+private struct IslandRimDateKey: EnvironmentKey { static let defaultValue: Date? = nil }
+
+extension EnvironmentValues {
+    /// Supplies a fixed frame to visual tests of the live surface.
+    var islandRimDate: Date? {
+        get { self[IslandRimDateKey.self] }
+        set { self[IslandRimDateKey.self] = newValue }
+    }
+}
+
+struct IslandRim: View {
+    struct Style {
+        let gradient: Gradient
 
         init?(appearance: AppearancePreferences, kind: IslandGradient.Kind,
               loadedKind: IslandGradient.Kind?, animate: Bool) {
             guard animate, kind == .list, loadedKind == .list, appearance.finish == .rim,
                   let stops = appearance.gradientStops else { return nil }
-            self.stops = stops
-            light = CGFloat(appearance.light.rawValue) / 100
-        }
-
-        var colors: [CGColor] {
-            func tint(_ hex: String, white: CGFloat = 0) -> CGColor {
+            let light = Double(appearance.light.rawValue) / 100
+            func tint(_ hex: String, white: Double = 0, opacity: Double) -> Color {
                 let rgb = ColorMath.rgb(hex)
-                return CGColor(srgbRed: rgb.r * (1 - white) + white,
-                               green: rgb.g * (1 - white) + white,
-                               blue: rgb.b * (1 - white) + white, alpha: light)
+                return Color(red: rgb.r * (1 - white) + white, green: rgb.g * (1 - white) + white,
+                             blue: rgb.b * (1 - white) + white, opacity: light * opacity)
             }
-            let base = tint(stops.base)
-            let shadow = tint(stops.shadow)
-            let highlight = tint(stops.light)
-            let crest = tint(stops.light, white: 0.32)
-            return [base, base, shadow, shadow, highlight, crest, highlight, base, base]
+            let base = tint(stops.base, opacity: 0.12)
+            let shadow = tint(stops.shadow, opacity: 0.14)
+            let tail = tint(stops.light, opacity: 0.55)
+            let crest = tint(stops.light, white: 0.58, opacity: 1)
+            let echo = tint(stops.light, white: 0.42, opacity: 0.93)
+            // The second crest stays visible while the first crosses the faded top edge.
+            gradient = Gradient(stops: [
+                .init(color: base, location: 0),
+                .init(color: tail, location: 0.08), .init(color: crest, location: 0.12),
+                .init(color: tail, location: 0.17), .init(color: shadow, location: 0.26),
+                .init(color: base, location: 0.5),
+                .init(color: tail, location: 0.58), .init(color: echo, location: 0.62),
+                .init(color: tail, location: 0.67), .init(color: shadow, location: 0.76),
+                .init(color: base, location: 1),
+            ])
         }
     }
 
     let style: Style
     let shape: NotchShape
     let housingHeight: CGFloat
-    let scale: CGFloat
+    @Environment(\.islandRimDate) private var fixedDate
 
-    func makeNSView(context: Context) -> RimView { RimView() }
-    func updateNSView(_ view: RimView, context: Context) { view.configure(self) }
-    static func dismantleNSView(_ view: RimView, coordinator: ()) { view.stop() }
-
-    final class RimView: NSView {
-        private let masked = CALayer()
-        private let ribbon = CAGradientLayer()
-        private let outline = CAShapeLayer()
-        private let shoulder = CAGradientLayer()
-        private var config: IslandRim?
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            layer?.addSublayer(masked)
-            layer?.mask = shoulder
-            masked.addSublayer(ribbon)
-            masked.mask = outline
-
-            ribbon.type = .conic
-            ribbon.startPoint = CGPoint(x: 0.5, y: 0.5)
-            ribbon.endPoint = CGPoint(x: 1, y: 0.5)
-            ribbon.locations = [0, 0.08, 0.22, 0.32, 0.49, 0.55, 0.61, 0.83, 1]
-            outline.fillColor = nil
-            outline.strokeColor = CGColor(gray: 1, alpha: 1)
-            outline.lineWidth = 1.35
-            shoulder.colors = [0.0, 0.15625, 0.5, 0.84375, 1].map { CGColor(gray: 1, alpha: $0) }
-        }
-
-        required init?(coder: NSCoder) { nil }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func layout() {
-            super.layout()
-            guard let config else { return }
-            let rect = CGRect(origin: .zero, size: bounds.size)
-            let inset = outline.lineWidth / 2
-            let inner = rect.insetBy(dx: inset, dy: inset)
-            guard inner.width > config.shape.ear * 2, inner.height > 0 else {
-                withoutActions { outline.path = nil }
-                return
-            }
-
-            // The rotating square covers every corner at every angle. Its masks stay fixed.
-            let diameter = hypot(rect.width, rect.height)
-            let shape = NotchShape(ear: config.shape.ear, bottomRadius: max(0, config.shape.bottomRadius - inset))
-            var flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: rect.height)
-            let fadeStart = min(rect.height, max(shape.ear, config.housingHeight - 4))
-            let fadeEnd = min(rect.height, fadeStart + 32)
-            withoutActions {
-                masked.frame = rect
-                outline.frame = rect
-                outline.path = shape.path(in: inner).cgPath.copy(using: &flip)
-                outline.contentsScale = config.scale
-                ribbon.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-                ribbon.position = CGPoint(x: rect.midX, y: rect.midY)
-                shoulder.frame = rect
-                shoulder.startPoint = CGPoint(x: 0.5, y: 1 - fadeStart / rect.height)
-                shoulder.endPoint = CGPoint(x: 0.5, y: 1 - fadeEnd / rect.height)
+    var body: some View {
+        Group {
+            if let fixedDate {
+                outline(at: fixedDate)
+            } else {
+                TimelineView(.animation(minimumInterval: Motion.rimFrameInterval)) { timeline in
+                    outline(at: timeline.date)
+                }
             }
         }
+        .mask { GeometryReader { proxy in shoulderFade(height: proxy.size.height) } }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
 
-        func configure(_ updated: IslandRim, clock: () -> CFTimeInterval = CACurrentMediaTime) {
-            let previous = config
-            config = updated
-            if previous?.style != updated.style {
-                withoutActions { ribbon.colors = updated.style.colors }
-            }
-            if previous?.shape.ear != updated.shape.ear || previous?.shape.bottomRadius != updated.shape.bottomRadius
-                || previous?.housingHeight != updated.housingHeight || previous?.scale != updated.scale {
-                needsLayout = true
-            }
-            guard ribbon.animation(forKey: "sweep") == nil else { return }
-            let animation = CABasicAnimation(keyPath: "transform.rotation.z")
-            animation.fromValue = 0
-            animation.toValue = -2 * Double.pi
-            animation.duration = Motion.rimPeriod
-            animation.timingFunction = CAMediaTimingFunction(name: .linear)
-            animation.repeatCount = .infinity
-            // A cache miss can unmount the rim. A common phase keeps the sweep in step when it returns.
-            let now = clock()
-            let cycleStart = now - now.truncatingRemainder(dividingBy: Motion.rimPeriod)
-            animation.beginTime = ribbon.convertTime(cycleStart, from: nil)
-            ribbon.add(animation, forKey: "sweep")
+    private func outline(at date: Date) -> some View {
+        // An absolute phase survives cache misses, presentation remounts and size changes.
+        let elapsed = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: Motion.rimPeriod)
+        let angle = Angle.degrees(360 * elapsed / Motion.rimPeriod)
+        return Canvas { context, size in
+            guard size.width > 2 * shape.ear, size.height > 0 else { return }
+            let path = shape.path(in: CGRect(origin: .zero, size: size))
+            let ribbon = GraphicsContext.Shading.conicGradient(
+                style.gradient, center: CGPoint(x: size.width / 2, y: size.height / 2), angle: angle)
+            context.clip(to: path)
+            context.opacity = 0.14
+            context.stroke(path, with: ribbon, style: StrokeStyle(lineWidth: 9, lineJoin: .round))
+            context.opacity = 0.18
+            context.stroke(path, with: ribbon, style: StrokeStyle(lineWidth: 6, lineJoin: .round))
+            context.opacity = 1
+            // Only the inner half of the stroke shows along the silhouette.
+            context.stroke(path, with: ribbon, style: StrokeStyle(lineWidth: 4, lineJoin: .round))
         }
+    }
 
-        func stop() {
-            ribbon.removeAnimation(forKey: "sweep")
-        }
+    private func shoulderFade(height: CGFloat) -> some View {
+        let height = max(1, height)
+        let start = min(height, max(shape.ear, housingHeight - 4))
+        let end = min(height, start + 32)
+        return LinearGradient(colors: [0, 0.15625, 0.5, 0.84375, 1].map { Color.white.opacity($0) },
+                              startPoint: UnitPoint(x: 0.5, y: start / height),
+                              endPoint: UnitPoint(x: 0.5, y: end / height))
     }
 }
