@@ -11,8 +11,16 @@ struct SessionRowLayout {
     static let ageWidth: CGFloat = 32
     static let statusGap: CGFloat = 8
 
+    struct ProjectFit: Equatable {
+        let phaseSince: Date
+        let title: String?
+        let project: String
+        let activity: RowText.Activity
+    }
+
     let detail: AppearancePreferences.Detail
     let height: CGFloat
+    let frozenProjectFit: ProjectFit?
 
     init(_ session: AgentSession, detail: AppearancePreferences.Detail, frozen: FrozenOrder? = nil,
          promotesQuestion: Bool = false) {
@@ -24,6 +32,7 @@ struct SessionRowLayout {
         }
         let frozenHeight = frozen?.detail == detail ? frozen?.sessionHeights[session.id] : nil
         height = frozenHeight ?? base + (promotesQuestion ? Self.line : 0)
+        frozenProjectFit = frozen?.detail == detail ? frozen?.sessionProjectFits[session.id] : nil
     }
 
     var showsAge: Bool { detail != .brief }
@@ -216,15 +225,16 @@ struct SessionListRow: View {
         let project = RowText.sessionProject(readout, tag: projectTag) ?? readout.agent
         if leadingQuestion == nil, readout.state == .working, !session.possiblyStaleApproval,
            let project, let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
-            // Only move the project when the headline needs room and both lines can fit whole.
+            // Give the title or a wide project more room when the activity has space to share.
             ViewThatFits(in: .horizontal) {
                 if RowMeasure.meta(project) <= SessionRowLayout.maxProjectWidth {
                     activityBelowHeadline(project: project, activity: activity)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     headline(project: nil)
+                        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
                     HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
-                        activityView(activity)
+                        activityBesideProject(activity, project: project)
                         projectLabel(project).fixedSize(horizontal: true, vertical: false)
                     }
                     .frame(height: SessionRowLayout.line)
@@ -240,7 +250,21 @@ struct SessionListRow: View {
     private func activityBelowHeadline(project: String, activity: RowText.Activity) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             headline(project: project)
-            activityView(activity).frame(height: SessionRowLayout.line)
+            activityView(activity)
+                .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .frame(height: SessionRowLayout.line)
+        }
+    }
+
+    @ViewBuilder
+    private func activityBesideProject(_ activity: RowText.Activity, project: String) -> some View {
+        if let fit = layout.frozenProjectFit, fit.phaseSince == session.phaseSince,
+           fit.title == readout.task, fit.project == project, fit.activity != activity {
+            // Keep the original fit while the row is held. Only the current activity is visible and spoken.
+            activityView(fit.activity).hidden().accessibilityHidden(true)
+                .overlay(alignment: .leading) { activityView(activity) }
+        } else {
+            activityView(activity)
         }
     }
 
