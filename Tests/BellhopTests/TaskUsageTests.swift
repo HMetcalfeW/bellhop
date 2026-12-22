@@ -350,8 +350,9 @@ import Testing
     // MARK: Antigravity's line
 
     private func usage(agy: TaskUsage.ClaudeStatus?, claude: TaskUsage.ClaudeStatus? = .installed,
-                       sources: [UsageSource] = UsageSource.allCases, seen: Date = Date()) -> TaskUsage {
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: claude, agyStatus: agy)
+                       codex: Bool = true, sources: [UsageSource] = UsageSource.allCases, seen: Date = Date()) -> TaskUsage {
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: claude, agyStatus: agy,
+                              showCodex: codex)
         let window = LimitWindow(minutes: 300, used: 20, reset: nil)!
         for source in sources { usage.record(UsageReading(windows: [window], seenAt: seen), for: source) }
         return usage
@@ -371,8 +372,8 @@ import Testing
         let now = Date()
         let waiting = usage(agy: .installed, sources: [.claude, .codex])
         #expect(waiting.stripLines(now: now) == [.claude, .codex, .agy])
-        #expect(waiting.isWaiting(.agy, now: now) && waiting.summary(for: .agy, now: now).status == .missing)
-        let empty = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
+        #expect(waiting.providerDetail(for: .agy, now: now).summary?.status == .missing)
+        let empty = usage(agy: .installed, claude: .absent, codex: false, sources: [])
         empty.record(UsageReading(windows: [], seenAt: Date()), for: .agy)
         #expect(empty.readings[.agy] == nil && empty.stripLines(now: now) == [.agy], "a reading with no windows is no reading")
         #expect(UsageStrip.height(lines: waiting.stripLines(now: now).count) == UsageStrip.height)
@@ -382,45 +383,50 @@ import Testing
     @Test func theWaitingLineGoesAwayTheMomentAReadingIsRecorded() {
         let now = Date()
         let usage = usage(agy: .installed, sources: [])
-        #expect(usage.isWaiting(.agy, now: now))
+        #expect(usage.providerDetail(for: .agy, now: now).summary?.status == .missing)
         let window = LimitWindow(minutes: 300, used: 20, reset: nil)!
         usage.record(UsageReading(windows: [window], seenAt: now), for: .agy)
-        #expect(!usage.isWaiting(.agy, now: now) && usage.stripLines(now: now).contains(.agy))
-        #expect(usage.summary(for: .agy, now: now).status == .fresh)
+        #expect(usage.stripLines(now: now).contains(.agy))
+        #expect(usage.providerDetail(for: .agy, now: now).summary?.status == .fresh)
     }
 
     @Test func theWaitingLineNeedsAnInstalledStatusLine() {
         for status in [nil, .absent, .custom, .unavailable] as [TaskUsage.ClaudeStatus?] {
             let usage = usage(agy: status, sources: [])
-            #expect(!usage.isWaiting(.agy, now: Date()) && !usage.stripLines(now: Date()).contains(.agy),
+            #expect(usage.providerDetail(for: .agy, now: Date()).summary == nil
+                    && !usage.stripLines(now: Date()).contains(.agy),
                     "\(String(describing: status))")
         }
     }
 
-    @Test func onlyAntigravityWaitsClaudeAndCodexStayHiddenWithoutAReading() {
+    @Test func allEnabledProvidersWaitWithoutAReading() {
         let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed,
                               agyStatus: .installed, showCodex: true)
-        let now = Date()
-        #expect(!usage.isWaiting(.claude, now: now) && !usage.isWaiting(.codex, now: now))
-        #expect(usage.stripLines(now: now) == [.agy], "Claude installed with no reading stays hidden, and so does Codex")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(usage.stripLines(now: now) == [.claude, .codex, .agy])
+        for source in UsageSource.allCases {
+            let detail = usage.providerDetail(for: source, now: now)
+            #expect(detail.summary?.status == .missing)
+            #expect(detail.reading == nil && detail.summary?.tightestWindow == nil)
+        }
     }
 
     @Test func aRealReadingNeverReadsAsWaiting() throws {
         let now = Date()
         let fresh = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-60))
-        #expect(fresh.summary(for: .agy, now: now).status == .fresh && !fresh.isWaiting(.agy, now: now))
+        #expect(fresh.providerDetail(for: .agy, now: now).summary?.status == .fresh)
         let stale = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-3600))
-        #expect(stale.summary(for: .agy, now: now).status == .stale && !stale.isWaiting(.agy, now: now))
+        #expect(stale.providerDetail(for: .agy, now: now).summary?.status == .stale)
         let window = try #require(LimitWindow(minutes: 300, used: 90, reset: now.addingTimeInterval(60).timeIntervalSince1970))
         let spent = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
         spent.record(UsageReading(windows: [window], seenAt: now), for: .agy)
         let after = now.addingTimeInterval(120)
-        #expect(spent.summary(for: .agy, now: after).status == .reset && !spent.isWaiting(.agy, now: after))
+        #expect(spent.providerDetail(for: .agy, now: after).summary?.status == .reset)
     }
 
     @Test func antigravityGoesStaleAndResetLikeTheOthers() throws {
         let now = Date()
-        let old = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-3600))
+        let old = usage(agy: .installed, claude: .absent, codex: false, sources: [.agy], seen: now.addingTimeInterval(-3600))
         let stale = old.summary(for: .agy, now: now)
         #expect(stale.status == .stale && stale.headroom == nil)
         #expect(old.stripLines(now: now) == [.agy], "a stale reading is still drawn, as Stale")
@@ -433,10 +439,12 @@ import Testing
     }
 
     @Test func antigravityHasNoRateLimitFailureLine() {
-        let usage = usage(agy: .installed, sources: [])
-        usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: Date())
-        #expect(usage.summary(for: .agy, now: Date()).status == .missing && !usage.summary(for: .agy, now: Date()).reportedLimit)
-        #expect(usage.stripLines(now: Date()) == [.claude, .agy], "Claude shows its reported limit, Antigravity waits")
+        let usage = usage(agy: .installed, codex: false, sources: [])
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: now)
+        #expect(usage.summary(for: .claude, now: now).limitReportedAt == now)
+        #expect(usage.summary(for: .agy, now: now).status == .missing && !usage.summary(for: .agy, now: now).reportedLimit)
+        #expect(usage.stripLines(now: now) == [.claude, .agy])
     }
 
     @Test func theStripFitsTwoOrThreeProvidersInTheSameBand() {
@@ -554,7 +562,7 @@ import Testing
         usage.receive(["kind": "usage", "agent": "agy"])
         #expect(await eventually { usage.readings[.agy] != nil })
         #expect(usage.readings[.agy] == reading && usage.readings[.claude] == nil)
-        #expect(usage.stripLines(now: Date()) == [.agy])
+        #expect(usage.stripLines(now: Date()) == [.codex, .agy])
     }
 
     @MainActor @Test func anAntigravityPlanPingAlsoRefreshesChangedQuotaWithoutStoringDetails() async throws {

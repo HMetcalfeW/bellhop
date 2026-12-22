@@ -234,6 +234,9 @@ enum Snapshot {
                 if let demo = shot.usage {
                     ui.newTaskModel = NewTaskModel()
                     ui.taskUsage = demoUsage(demo, now: referenceDate)
+                    if demo == .waiting {
+                        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now)) }
+                    }
                 }
                 if shot.newTask {
                     ui.newTaskOpen = true
@@ -380,20 +383,25 @@ enum Snapshot {
     fileprivate enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
         case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy", waitingAgy = "waiting-agy"
+        case waiting
 
         var sources: [UsageSource] {
             switch self {
             case .fresh, .stale: [.claude, .codex]
             case .codexOnly: [.codex]
             case .none: []
-            case .threeLines, .staleAgy: [.claude, .codex, .agy]
+            case .threeLines, .staleAgy, .waitingAgy, .waiting: [.claude, .codex, .agy]
             case .agyOnly: [.agy]
-            case .waitingAgy: [.claude, .codex, .agy]
             }
         }
 
-        /// The sources that have a reading; Antigravity's status line is on without one in `waitingAgy`.
-        var readings: [UsageSource] { self == .waitingAgy ? [.claude, .codex] : sources }
+        var readings: [UsageSource] {
+            switch self {
+            case .waitingAgy: [.claude, .codex]
+            case .waiting: []
+            default: sources
+            }
+        }
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date, nearLimit: Bool = false,
@@ -421,8 +429,9 @@ enum Snapshot {
 
     @MainActor private static func writeUsagePanelShots(_ out: URL, now: Date) {
         let readings = demoUsage(.staleAgy, now: now)
-        let statuses = demoUsage(.waitingAgy, now: now, omitting: .claude)
-        statuses.receiveClaude(name: "StopFailure", error: "rate_limit", at: now)
+        let statuses = demoUsage(.waitingAgy, now: now)
+        statuses.receiveClaude(name: "StopFailure", error: "rate_limit", at: now.addingTimeInterval(-60))
+        let waitingProviders = demoUsage(.waiting, now: now)
         if let reset = LimitWindow(minutes: 300, used: 84, reset: now.timeIntervalSince1970 - 60) {
             statuses.record(UsageReading(windows: [reset], seenAt: now), for: .codex)
         }
@@ -448,7 +457,7 @@ enum Snapshot {
                 write(view, out.appendingPathComponent("14-usage-panel-\(palette.rawValue)-\(name).png"))
             }
         }
-        for (name, usage) in [("readings", readings), ("statuses", statuses)] {
+        for (name, usage) in [("readings", readings), ("statuses", statuses), ("waiting", waitingProviders)] {
             writePanel(name, panel: UsagePanel(usage: usage, now: now), palettes: [.classic, .dune, .focus])
         }
 

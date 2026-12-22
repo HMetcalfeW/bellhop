@@ -155,10 +155,10 @@ private final class OnceBox<Value>: @unchecked Sendable {
         let fake = FakeAgyHook(state: "installed")
         let usage = usage(fake, status: .installed)
         usage.record(reading(), for: .agy)
-        #expect(usage.stripLines(now: Date()) == [.agy])
+        #expect(usage.stripLines(now: Date()) == [.codex, .agy])
         let result = await change(usage, install: false)
         #expect(result.status == .absent && result.succeeded && fake.state == "absent")
-        #expect(usage.readings[.agy] == nil && usage.stripLines(now: Date()).isEmpty)
+        #expect(usage.readings[.agy] == nil && usage.stripLines(now: Date()) == [.codex])
     }
 
     @Test func aStatusLineOfTheUsersOwnIsRefusedAndNothingChanges() async {

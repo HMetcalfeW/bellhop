@@ -2,14 +2,15 @@ import BellhopSupport
 import SwiftUI
 
 enum UsageStripReading: Equatable {
-    case quota(LimitWindow), waiting, reset, stale(String), limit
+    case quota(LimitWindow), waiting(UsageSource), reset, stale(String), limit(age: String, isStale: Bool)
 
-    init(_ summary: UsageSummary, now: Date) {
-        if let window = summary.tightestWindow { self = .quota(window) }
+    init(_ summary: UsageSummary, source: UsageSource, now: Date) {
+        if let report = summary.limitReportedAt {
+            self = .limit(age: UsageLabel.ageSince(report, now: now), isStale: summary.status == .stale)
+        } else if let window = summary.tightestWindow { self = .quota(window) }
         else if summary.status == .stale { self = .stale(UsageLabel.detail(summary, now: now, compact: true)) }
-        else if summary.reportedLimit { self = .limit }
         else if summary.status == .reset { self = .reset }
-        else { self = .waiting }
+        else { self = .waiting(source) }
     }
 
     var status: String {
@@ -18,7 +19,7 @@ enum UsageStripReading: Equatable {
         case .waiting: "Waiting for usage"
         case .reset: "Window reset"
         case let .stale(status): status
-        case .limit: "Rate limit reported"
+        case let .limit(age, isStale): isStale ? "Past limit · \(age)" : "Rate limit reported"
         }
     }
 
@@ -27,9 +28,11 @@ enum UsageStripReading: Equatable {
         case let .quota(window):
             let duration = window.minutes == nil ? "Window length unknown" : usageWindowName(window)
             return "\(UsageLabel.spokenPercent(window)) remaining. \(duration)."
-        case .waiting:
-            return "\(UsageLabel.waitingLine.text). \(UsageLabel.waitingLine.detail)."
-        case .reset, .stale, .limit:
+        case let .waiting(source):
+            return "\(UsageLabel.waitingTitle). \(UsageLabel.waitingDetail(for: source))."
+        case let .limit(age, isStale):
+            return "\(UsageLabel.rateLimitTitle(isStale: isStale)), \(age)."
+        case .reset, .stale:
             return status
         }
     }
@@ -50,17 +53,27 @@ struct UsageStrip: View {
         summary.windows.prefix(2).map { UsageLabel.window($0, now: now) }
     }
 
+    static func accessibilityLabel(_ details: [UsageProviderDetail], now: Date) -> String {
+        let providers = details.compactMap { detail -> String? in
+            guard let summary = detail.summary else { return nil }
+            let reading = UsageStripReading(summary, source: detail.source, now: now)
+            return "\(detail.source.name). \(reading.accessibilityValue)"
+        }
+        return (["Usage."] + providers).joined(separator: " ")
+    }
+
     var body: some View {
-        let sources = usage.stripLines(now: now)
-        let height = Self.height(lines: sources.count, hasCostEntry: opensUsage && usage.showClaudeCost)
+        let details = usage.stripLines(now: now).map { usage.providerDetail(for: $0, now: now) }
+        let height = Self.height(lines: details.count, hasCostEntry: opensUsage && usage.showClaudeCost)
         if height > 0 {
             Group {
                 if opensUsage {
-                    strip(sources)
+                    strip(details)
                         .islandTarget(.openUsage)
+                        .accessibilityLabel(Self.accessibilityLabel(details, now: now))
                         .accessibilityHint("Opens Usage")
                 } else {
-                    strip(sources)
+                    strip(details)
                 }
             }
             .padding(.horizontal, Self.horizontalInset)
@@ -68,14 +81,15 @@ struct UsageStrip: View {
         }
     }
 
-    private func strip(_ sources: [UsageSource]) -> some View {
+    private func strip(_ details: [UsageProviderDetail]) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let allWaiting = details.allSatisfy { $0.summary?.status == .missing }
         return HStack(spacing: 12) {
-            Text(sources.isEmpty ? "Usage" : "Remaining")
+            Text(allWaiting ? "Usage" : "Remaining")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.text2)
                 .fixedSize()
-            if sources.isEmpty { Spacer(minLength: 0) } else { providers(sources) }
+            if details.isEmpty { Spacer(minLength: 0) } else { providers(details) }
             if opensUsage {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
@@ -90,27 +104,23 @@ struct UsageStrip: View {
         .overlay { shape.strokeBorder(Theme.hairline) }
     }
 
-    private func providers(_ sources: [UsageSource]) -> some View {
+    private func providers(_ details: [UsageProviderDetail]) -> some View {
         // Fit the whole row so a longer provider can use space left by its neighbors.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 0) {
-                ForEach(sources, id: \.self) { source in
-                    provider(source, stacked: false).fixedSize()
-                    Spacer(minLength: source == sources.last ? 0 : 12)
+                ForEach(details, id: \.source) { detail in
+                    UsageStripItem(detail: detail, now: now, stacked: false).fixedSize()
+                    Spacer(minLength: detail.source == details.last?.source ? 0 : 12)
                 }
             }
             HStack(spacing: 12) {
-                ForEach(sources, id: \.self) { source in
-                    provider(source, stacked: true)
+                ForEach(details, id: \.source) { detail in
+                    UsageStripItem(detail: detail, now: now, stacked: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func provider(_ source: UsageSource, stacked: Bool) -> some View {
-        UsageStripItem(detail: usage.providerDetail(for: source, now: now), now: now, stacked: stacked)
     }
 }
 
@@ -123,7 +133,7 @@ private struct UsageStripItem: View {
 
     var body: some View {
         if let summary = detail.summary {
-            let reading = UsageStripReading(summary, now: now)
+            let reading = UsageStripReading(summary, source: detail.source, now: now)
             let resets = UsagePanelLabel.resetHelp(detail, now: now, locale: locale, timeZone: timeZone)
             if let resets {
                 item(reading).help(resets)
@@ -356,11 +366,6 @@ private struct UsageProviderRow: View {
                 Text(status)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text2)
-                if detail.summary?.reportedLimit == true, let reading = detail.reading {
-                    Text(UsageLabel.readAge(reading.seenAt, now: now))
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.text2)
-                }
             }
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -368,30 +373,43 @@ private struct UsageProviderRow: View {
 
     @ViewBuilder private var allowances: some View {
         if let reading = detail.reading {
-            if reading.windows.count == 1, let window = reading.windows.first {
-                cell(window)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 16, alignment: .topLeading)],
-                          alignment: .leading, spacing: 10) {
-                    ForEach(Array(reading.windows.enumerated()), id: \.offset) { _, window in
-                        cell(window)
-                    }
+            VStack(alignment: .leading, spacing: 6) {
+                if detail.summary?.reportedLimit == true {
+                    let age = UsageLabel.ageSince(reading.seenAt, now: now)
+                    note("Previous allowance · read \(age)")
                 }
+                windows(reading.windows)
             }
-        } else if detail.enablement == .on, detail.source == .agy {
-            note(UsageLabel.waitingLine.detail)
         } else if detail.enablement == .off, detail.source == .agy {
             note("Antigravity CLI hooks are required to show usage.")
         } else if detail.summary?.reportedLimit == true {
             note("No allowance windows reported")
+        } else if detail.summary?.status == .missing {
+            note(UsageLabel.waitingDetail(for: detail.source))
+        }
+    }
+
+    @ViewBuilder private func windows(_ windows: [LimitWindow]) -> some View {
+        if windows.count == 1, let window = windows.first {
+            cell(window)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 16, alignment: .topLeading)],
+                      alignment: .leading, spacing: 10) {
+                ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
+                    cell(window)
+                }
+            }
         }
     }
 
     private var status: String {
         switch detail.enablement {
         case .on:
-            guard let summary = detail.summary else { return "No reading yet" }
-            if summary.reportedLimit { return summary.status == .stale ? "Past rate limit report" : "Rate limit reported" }
+            guard let summary = detail.summary, summary.status != .missing else { return UsageLabel.waitingTitle }
+            if let report = summary.limitReportedAt {
+                let title = UsageLabel.rateLimitTitle(isStale: summary.status == .stale)
+                return "\(title)\n\(UsageLabel.ageSince(report, now: now))"
+            }
             return UsageLabel.detail(summary, now: now, compact: true)
         case .off: return "Usage off"
         case .checking: return "Status line not checked"

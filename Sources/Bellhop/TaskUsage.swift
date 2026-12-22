@@ -542,17 +542,9 @@ final class TaskUsage {
         }
     }
 
-    /// The sources whose lines the island's strip draws: switched on, and with something to say.
-    func stripLines(now: Date) -> [UsageSource] {
-        UsageSource.allCases.filter { shows($0) && (summary(for: $0, now: now).status != .missing || isWaiting($0, now: now)) }
-    }
-
-    /// Antigravity's line is switched on but no number exists yet, so the switch would otherwise look
-    /// broken. Its status line is known to run in a session that starts after the switch; whether a running
-    /// session picks it up is untested, and a payload without quota never produces a reading. Claude's and
-    /// Codex's lines stay hidden until they have something to say.
-    func isWaiting(_ source: UsageSource, now: Date) -> Bool {
-        source == .agy && shows(.agy) && summary(for: .agy, now: now).status == .missing
+    /// Enabled providers get a line even before the first reading arrives.
+    func stripLines(now _: Date) -> [UsageSource] {
+        UsageSource.allCases.filter { shows($0) }
     }
 
     func summary(for source: UsageSource, now: Date) -> UsageSummary {
@@ -838,19 +830,21 @@ struct UsageSummary {
     enum Status: Equatable { case missing, reset, fresh, stale }
 
     let status: Status
-    let seenAt: Date?
+    let quotaSeenAt: Date?
+    let limitReportedAt: Date?
     let windows: [LimitWindow]
-    let reportedLimit: Bool
+    var reportedLimit: Bool { limitReportedAt != nil }
 
     init(reading: UsageReading?, failure: Date?, now: Date) {
         // A hook can land between the island clock's 30-second ticks.
         let liveFailure = failure.flatMap { (-60...5 * 60 * 60).contains(now.timeIntervalSince($0)) ? $0 : nil }
-        let newerFailure = liveFailure.flatMap { $0 >= (reading?.seenAt ?? .distantPast) ? $0 : nil }
-        seenAt = newerFailure ?? reading?.seenAt
+        let quotaTime = reading?.seenAt
+        let reportTime = liveFailure.flatMap { $0 >= (quotaTime ?? .distantPast) ? $0 : nil }
+        quotaSeenAt = quotaTime
+        limitReportedAt = reportTime
         windows = (reading?.windows ?? []).filter { $0.resetsAt.map { $0 > now } ?? true }
-        reportedLimit = newerFailure != nil
-        if let seenAt {
-            if windows.isEmpty && !reportedLimit { status = .reset }
+        if let seenAt = reportTime ?? quotaTime {
+            if windows.isEmpty && reportTime == nil { status = .reset }
             else { status = (-60...15 * 60).contains(now.timeIntervalSince(seenAt)) ? .fresh : .stale }
         } else {
             status = .missing
