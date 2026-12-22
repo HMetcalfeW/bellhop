@@ -135,6 +135,36 @@ import Testing
         #expect(model.destination == .default && model.prompt == "Keep my draft" && model.folder == TestEnv.support.path)
     }
 
+    @Test(arguments: [(SIGTERM, ""), (Int32(0), "not JSON")])
+    func profileDiscoveryFailureKeepsTheSelectedProfileAndDraft(status: Int32, output: String) {
+        var discoveries = 0
+        let driver = terminal { _, args, reply in
+            #expect(args == ["-e", TerminalDriver.profileNamesScript])
+            discoveries += 1
+            if discoveries == 2 { reply(status, output) }
+            else { reply(0, #"["Ocean"]"#) }
+        }
+        let model = NewTaskModel()
+        model.use(.init(terminal: driver))
+        model.finishChoosing(TestEnv.support)
+        model.prompt = "Keep my draft"
+        model.toggleList(.style)
+        model.pick(.profile("Ocean"))
+        model.toggleList(.style)
+
+        #expect(discoveries == 2)
+        #expect(model.listLayout?.status?.text == "Couldn’t load Terminal profiles.")
+        #expect(model.listLayout?.status?.actions == [.retryProfiles])
+        #expect(model.listLayout?.rows.map(\.kind) == [.profile(nil)])
+        #expect(model.destination == TerminalDestination(app: .appleTerminal, location: .window, profile: "Ocean"))
+        #expect(model.prompt == "Keep my draft" && model.folder == TestEnv.support.path)
+
+        model.refreshProfiles()
+        #expect(discoveries == 3)
+        #expect(model.listLayout?.status == nil)
+        #expect(model.listLayout?.rows.filter(\.selected).map(\.kind) == [.profile("Ocean")])
+    }
+
     @Test func aProfileNamedDefaultProfileHasADistinctLabelAndKeepsItsRawName() throws {
         let name = "Default profile"
         let namedLabel = "Named profile “Default profile”"

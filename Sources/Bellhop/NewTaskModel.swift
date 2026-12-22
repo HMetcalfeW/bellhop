@@ -356,7 +356,11 @@ final class NewTaskModel {
         case .unloaded, .loading:
             return .make(shown, base: .init(text: "Loading terminal profiles…"))
         case .failed(let error):
-            var status = NewTaskListLayout.Status(text: error.message)
+            let text = switch error {
+            case .timedOut, .terminalFailed: "Couldn’t load Terminal profiles."
+            default: error.message
+            }
+            var status = NewTaskListLayout.Status(text: text)
             status.actions = [.retryProfiles]
             return .make(shown, base: status)
         case .loaded(let names):
