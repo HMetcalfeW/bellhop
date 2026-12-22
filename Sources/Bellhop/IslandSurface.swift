@@ -143,13 +143,19 @@ final class IslandGradientDisplay {
     }
 }
 
-private struct CachedIslandField: View {
+struct CachedIslandField: View, Animatable {
     let request: IslandGradient.Request
     let preferences: AppearancePreferences
-    let shape: NotchShape
+    var shape: NotchShape
     let housingHeight: CGFloat
     let animate: Bool
     @State private var display = IslandGradientDisplay()
+
+    // The field is already mounted if the ribbon appears partway through the opening spring.
+    var animatableData: NotchShape.AnimatableData {
+        get { shape.animatableData }
+        set { shape.animatableData = newValue }
+    }
 
     var body: some View {
         let frame = display.visibleFrame(for: request, preferences: preferences)

@@ -62,16 +62,54 @@ import Testing
         #expect(ribbon.locations?.count == colors.count)
         view.configure(rim)
         view.setFrameSize(CGSize(width: 580, height: 310))
+        view.layoutSubtreeIfNeeded()
+        let outline = try #require(container.mask as? CAShapeLayer)
+        let resizedPath = try #require(outline.path)
+        #expect(abs(resizedPath.boundingBox.maxX - (580 - outline.lineWidth / 2)) < 0.001)
+        #expect(ribbon.position == CGPoint(x: 290, y: 155))
+        #expect(ribbon.bounds.width == hypot(580, 310))
+
         let ember = AppearancePreferences(palette: .ember, finish: .rim)
         view.configure(IslandRim(style: try style(ember), shape: shape, housingHeight: 35, scale: 1))
         view.layoutSubtreeIfNeeded()
         #expect(ribbon.animation(forKey: "sweep") === running)
         #expect((ribbon.colors as? [CGColor]) != colors)
-        #expect(ribbon.position == CGPoint(x: 290, y: 155))
-        #expect(ribbon.bounds.width == hypot(580, 310))
 
         IslandRim.dismantleNSView(view, coordinator: ())
         #expect(ribbon.animationKeys() == nil)
+    }
+
+    @Test func rimOutlineFollowsTheFieldsInterpolatedShapeWithoutRestartingTheSweep() throws {
+        let size = CGSize(width: 500, height: 240)
+        let request = try #require(IslandSurface.request(size: size, mode: .expanded, housing: .zero,
+                                                         preferences: appearance, scale: 1, increasedContrast: false))
+        var field = CachedIslandField(request: request, preferences: appearance, shape: shape,
+                                      housingHeight: 0, animate: true)
+        let view = IslandRim.RimView(frame: CGRect(origin: .zero, size: size))
+        let style = try style(appearance)
+        let container = try #require(view.layer?.sublayers?.first)
+        let outline = try #require(container.mask as? CAShapeLayer)
+        let ribbon = try #require(container.sublayers?.first)
+        let collapsed = NotchShape(ear: 6, bottomRadius: 9)
+        view.configure(IslandRim(style: style, shape: collapsed, housingHeight: 0, scale: 1))
+        let sweep = try #require(ribbon.animation(forKey: "sweep"))
+
+        for sample in [collapsed, NotchShape(ear: 9, bottomRadius: 15.5), shape] {
+            field.animatableData = sample.animatableData
+            view.configure(IslandRim(style: style, shape: field.shape, housingHeight: 0, scale: 1))
+            view.layoutSubtreeIfNeeded()
+            let path = try #require(outline.path)
+            var cornerStart: CGPoint?
+            path.applyWithBlock { element in
+                if element.pointee.type == .addLineToPoint, cornerStart == nil {
+                    cornerStart = element.pointee.points[0]
+                }
+            }
+            let point = try #require(cornerStart)
+            #expect(abs(point.x - (sample.ear + outline.lineWidth / 2)) < 0.001)
+            #expect(abs(point.y - sample.bottomRadius) < 0.001)
+            #expect(ribbon.animation(forKey: "sweep") === sweep)
+        }
     }
 
     @Test func aFreshRimResumesTheSameCycleAfterRemount() throws {
