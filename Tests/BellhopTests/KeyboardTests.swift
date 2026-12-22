@@ -547,6 +547,43 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         await rig.turn()
         #expect(rig.jumps.value == ["a"])
     }
+
+    @Test func theSoundsAccessibilityToggleRequiresTheVisibleSoundsPage() throws {
+        let rig = Rig()
+        let controller = rig.controller
+        let sounds = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sounds.json"), legacySound: { nil })
+        controller.soundStore = sounds
+        controller.wireSettings()
+        let action = controller.actionForCurrentPresentation()
+        action(.settings(.open))
+        action(.settings(.openPage(.sounds)))
+        try #require(controller.ui.settingsModel?.route == .main)
+        let initial = sounds.settings.enabled
+        action(.settings(.toggleEnabled))
+        try #require(sounds.settings.enabled != initial)
+
+        controller.set(.collapsed)
+        action(.open)
+        try #require(controller.ui.mode == .expanded && controller.ui.destination == .glance)
+        action(.settings(.toggleEnabled))
+        #expect(sounds.settings.enabled != initial)
+
+        action(.settings(.open))
+        try #require(controller.ui.settingsModel?.route == .root)
+        action(.settings(.toggleEnabled))
+        #expect(sounds.settings.enabled != initial)
+
+        action(.settings(.openPage(.sounds)))
+        try #require(controller.ui.settingsModel?.route == .main)
+        action(.settings(.toggleEnabled))
+        #expect(sounds.settings.enabled == initial)
+
+        action(.settings(.back))
+        action(.settings(.back))
+        try #require(controller.ui.destination == .glance)
+        action(.settings(.openHooks))
+        #expect(controller.ui.settingsModel?.route == .hooks && controller.ui.settingsOpen)
+    }
 }
 
 // MARK: - Deferred actions

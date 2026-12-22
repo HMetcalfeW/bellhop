@@ -2931,7 +2931,7 @@ private final class Rig {
         }
     }
 
-    @Test func theRootRowOpensTheOneWarnedAgentAndReopeningKeepsTheTab() {
+    @Test func theRootRowOpensTheWarnedAgentAfterReopeningAtTheMenu() {
         let warned = snapshot(.codex, [held("codex.approval", .string("never"))])
         let (model, fake) = rig(codex: warned)
         model.perform(.openPage(.agents))
@@ -2939,9 +2939,9 @@ private final class Rig {
         model.agents.perform(.tab(.claude))
         model.islandClosed()
         model.perform(.open)
-        #expect(model.route == .agents(.home) && model.agents.tab == .claude, "a kept page keeps its tab")
-        model.perform(.back)
+        #expect(model.route == .root && model.agents.tab == .claude, "opening the menu does not select an agent")
         model.perform(.openPage(.agents))
+        #expect(model.route == .agents(.home))
         #expect(model.agents.tab == .codex)
         #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
     }

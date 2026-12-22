@@ -841,7 +841,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(page.rig.model.route == .agents(.topic(page.topic)))
     }
 
-    @Test func closingTheIslandKeepsTheAgentsRouteAndTheGearComesBackToIt() {
+    @Test func theGearReopensAtTheMenuFromTheAgentsFolderPicker() {
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))

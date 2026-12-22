@@ -662,6 +662,11 @@ final class IslandController: NSObject {
             guard let self, self.privacyGeneration == generation,
                   self.ui.mode != .collapsed || target == .open,
                   !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
+            if case .settings(let action) = target, action != .open, action != .openHooks {
+                guard self.ui.mode == .expanded, self.ui.settingsOpen,
+                      let settings = self.settingsModel, settings.isShown else { return }
+                if action == .toggleEnabled, settings.route != .main { return }
+            }
             self.perform(target)
         }
     }
