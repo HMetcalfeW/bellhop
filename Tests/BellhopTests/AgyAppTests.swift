@@ -25,7 +25,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         let runs = Box<[String]>([])
         private let pending = Box<[(String, (Int32, String) -> Void)]>([])
 
-        init() {
+        init(startExpanded: Bool = true) {
             _ = TestEnv.support
             let codex = CodexHooks(binary: "/x/bellhop-hook",
                                    hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
@@ -44,7 +44,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
             c.general = fakeGeneralControls()
             c.openExternal = { _ in }
             c.scheduleClose = { _, _ in }
-            c.set(.expanded, opener: .click)
+            if startExpanded { c.set(.expanded, opener: .click) }
             c.wireSettings()
         }
 
@@ -75,22 +75,31 @@ private final class LaunchStatusItem: StatusItemPresenting {
 
     /// The real `show()` on a display without a notch, so the panel is never ordered on screen
     /// and the menu bar item is a fake. Setup reads its stores through fakes, never the real homes.
-    private func launchedRig() -> Rig {
-        let rig = Rig()
+    private func launchedRig() throws -> Rig {
+        let rig = Rig(startExpanded: false)
         let c = rig.c
-        c.layoutScreens = { [DisplayGeometryTests.plainLaptop] }
+        c.layoutScreens = { [weak c] in
+            // show() builds the panel before the first layout. Record ordering without showing it.
+            c?.islandPanel?.ordersFront = false
+            return [DisplayGeometryTests.plainLaptop]
+        }
         c.makeStatusItem = { _ in LaunchStatusItem() }
         c.hookPresence = { HookPresence() }
         c.detectAgents = { [] }
         c.setupStore = SetupStore(load: { true }, save: { _ in })
         c.codexHooksPath = { SetupInputs.defaultCodexPath }
         rig.runs.value = []
+        try #require(c.ui.mode == .collapsed, "an expanded fixture would order the panel to the front during launch")
         c.show()
+        let panel = try #require(c.islandPanel)
+        #expect(c.ui.mode == .collapsed)
+        #expect(panel.lastOrdering != .front)
+        #expect(!panel.isVisible)
         return rig
     }
 
-    @Test func launchingReadsAgyStatusBeforeSettingsIsEverOpened() {
-        let rig = launchedRig()
+    @Test func launchingReadsAgyStatusBeforeSettingsIsEverOpened() throws {
+        let rig = try launchedRig()
         #expect(rig.count("agy-status") == 1)
         #expect(rig.count("status") == 1)
         #expect(rig.agy == .unknown)
@@ -101,7 +110,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
     /// The first-run guide the controller shows while no Claude or Codex hook is present, with the
     /// Antigravity state it holds after each answer to `agy-status`.
     @Test func installedAntigravityDoesNotConnectTheGuide() throws {
-        let rig = launchedRig()
+        let rig = try launchedRig()
         rig.answer("agy-status", code: 1)
         #expect(rig.agy == .notInstalled)
         let baseline = try #require(rig.c.ui.setup, "no Claude or Codex hook, so the guide is up")
@@ -115,8 +124,8 @@ private final class LaunchStatusItem: StatusItemPresenting {
         }
     }
 
-    @Test func launchingStartsNoInstallOrRemoval() {
-        let rig = launchedRig()
+    @Test func launchingStartsNoInstallOrRemoval() throws {
+        let rig = try launchedRig()
         #expect(!rig.runs.value.contains { $0 == "agy-install" || $0 == "agy-uninstall" })
         #expect(rig.hooks.running.isEmpty)
     }
