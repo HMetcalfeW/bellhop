@@ -29,6 +29,7 @@ enum Motion {
     static let earOpen: CGFloat = 12
     static let radiusCollapsed: CGFloat = 9
     static let radiusOpen: CGFloat = 22
+    static let rimPeriod: TimeInterval = 14
 
     // Content
     static let contentInDuration: Double = 0.14
@@ -147,14 +148,14 @@ private func cgColor(_ hex: String, alpha: CGFloat = 1) -> CGColor {
     return CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: alpha)
 }
 
-private func withoutActions(_ body: () -> Void) {
+func withoutActions(_ body: () -> Void) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     body()
     CATransaction.commit()
 }
 
-/// A flat dot that can pulse (1.0 to 0.5 and back). Nothing else in the open island moves.
+/// A flat dot that can pulse (1.0 to 0.5 and back).
 struct SignalDot: NSViewRepresentable {
     var hex: String
     var diameter: CGFloat
