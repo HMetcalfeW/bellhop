@@ -108,20 +108,31 @@ import Testing
             }
             let staticHost = IslandSurfaceTests.MountedView(mount(animate: false), size: bounds)
             let rimHost = IslandSurfaceTests.MountedView(mount(animate: true), size: bounds)
-            let ear = Int(sample.ear)
-            let middle = Int(bounds.height / 2)
-            let fieldProbe = Int(shape.ear) + 8
+            func pixel(_ x: CGFloat, _ y: CGFloat, in frame: IslandSurfaceTests.Pixels,
+                       hostSize: CGSize) -> (x: Int, y: Int) {
+                (Int(x * CGFloat(frame.width) / hostSize.width), Int(y * CGFloat(frame.height) / hostSize.height))
+            }
+            let fieldProbe = shape.ear + 8
             let still = try await staticHost.waitForFrame("The static field is painted at the sampled opening shape") {
-                $0.rgb(fieldProbe, middle).contains { $0 > 0 }
+                let hostSize = staticHost.host.bounds.size
+                let probe = pixel(fieldProbe, hostSize.height / 2, in: $0, hostSize: hostSize)
+                return $0.rgb(probe.x, probe.y).contains { $0 > 0 }
             }
+            let hostSize = staticHost.host.bounds.size
+            let middle = hostSize.height / 2
+            let probe = pixel(fieldProbe, middle, in: still, hostSize: hostSize)
             let frame = try await rimHost.waitForFrame("The loaded field paints the rim at the fixed phase") {
-                $0.rgb(fieldProbe, middle) == still.rgb(fieldProbe, middle) && $0.peakDifference(from: still) > 60
+                guard $0.width == still.width, $0.height == still.height,
+                      rimHost.host.bounds.size == hostSize else { return false }
+                return $0.rgb(probe.x, probe.y) == still.rgb(probe.x, probe.y) && $0.peakDifference(from: still) > 60
             }
-            let cornerX = Int(sample.ear + sample.bottomRadius / 4 + 1)
-            let cornerY = Int(bounds.height - sample.bottomRadius / 4 - 1)
-            let sideGain = frame.lumaGain(from: still, atX: ear + 1, y: middle)
-            let cornerGain = frame.lumaGain(from: still, atX: cornerX, y: cornerY)
-            let outsideChange = frame.difference(from: still, atX: ear - 1, y: middle)
+            let side = pixel(sample.ear + 1, middle, in: frame, hostSize: hostSize)
+            let corner = pixel(sample.ear + sample.bottomRadius / 4 + 1,
+                               hostSize.height - sample.bottomRadius / 4 - 1, in: frame, hostSize: hostSize)
+            let outside = pixel(sample.ear - 1, middle, in: frame, hostSize: hostSize)
+            let sideGain = frame.lumaGain(from: still, atX: side.x, y: side.y)
+            let cornerGain = frame.lumaGain(from: still, atX: corner.x, y: corner.y)
+            let outsideChange = frame.difference(from: still, atX: outside.x, y: outside.y)
             #expect(sideGain > 18, "The rim follows the \(sample.ear)-point ear")
             #expect(cornerGain > 18, "The rim follows the \(sample.bottomRadius)-point corner")
             #expect(outsideChange == 0)
