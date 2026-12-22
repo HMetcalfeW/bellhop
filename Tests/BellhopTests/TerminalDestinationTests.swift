@@ -218,7 +218,7 @@ import Testing
         end using terms from
         \(handlers)
         """
-        let run = TaskLauncher.liveRunner()
+        let run = TaskLauncher.liveRunner(schedule: Run.Schedule { _, _ in })
         let (status, output): (Int32, String) = await withCheckedContinuation { done in
             run(Jumper.osascript, ["-s", "s", "-e", fixture]) { done.resume(returning: ($0, $1)) }
         }
