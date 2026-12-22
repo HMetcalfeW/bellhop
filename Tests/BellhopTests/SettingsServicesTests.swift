@@ -714,7 +714,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(other.revealed.value.isEmpty, "only settings.json and config.toml")
     }
 
-    @Test func theGearReopensAtTheMenuFromTheAgentsFolderPicker() {
+    @Test func closingTheIslandKeepsTheAgentsRouteAndTheGearComesBackToIt() {
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
