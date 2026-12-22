@@ -38,13 +38,14 @@ struct IslandShareAccessibility: ViewModifier {
     @Environment(\.islandPerform) private var perform
 
     func body(content: Content) -> some View {
-        if available {
-            content.accessibilityElement(children: .contain)
-                .accessibilityLabel("Bellhop")
-                .accessibilityAction(named: Text(IslandPrivacy.menuEnable)) { perform?(.shareIslandCounts) }
-        } else {
-            content
-        }
+        // Changing the action list keeps the same surface mounted through the mode change.
+        content.accessibilityElement(children: .contain)
+            .accessibilityLabel("Bellhop")
+            .accessibilityActions {
+                if available {
+                    Button(IslandPrivacy.menuEnable) { perform?(.shareIslandCounts) }
+                }
+            }
     }
 }
 
