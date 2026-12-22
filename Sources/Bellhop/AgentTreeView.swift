@@ -214,14 +214,13 @@ extension IslandUI {
 }
 
 struct AgentTreeView: View {
-    let session: AgentSession
+    let tree: AgentTreeLayout
     let ui: IslandUI
     @Environment(\.islandGradientActive) private var gradientActive
     @Environment(\.contrastIncreased) private var increasedContrast
     var referenceDate: Date?
 
     var body: some View {
-        let tree = AgentTreeLayout(session: session, disclosure: ui.agentTree, frozen: ui.frozen)
         if tree.height > 0 {
             VStack(spacing: 0) {
                 if tree.shows {
@@ -243,10 +242,9 @@ struct AgentTreeView: View {
 
     private func summary(_ tree: AgentTreeLayout) -> some View {
         let count = RowText.agentCount(tree.agents.count)
-        let names = tree.agents.prefix(2).map { AgentTreeLayout.label($0, harness: session.agent) }.joined(separator: ", ")
+        let names = tree.agents.prefix(2).map { AgentTreeLayout.label($0, harness: tree.session.agent) }.joined(separator: ", ")
         return HStack(spacing: 7) {
             disclosure(tree.isOpen)
-            Image(systemName: "arrow.triangle.branch").font(.system(size: 10))
             Text(count).font(.system(size: 11, weight: .medium)).fixedSize()
             if !tree.isOpen {
                 Text("·").accessibilityHidden(true)
@@ -257,7 +255,7 @@ struct AgentTreeView: View {
             }
             Spacer(minLength: 0)
         }
-        .foregroundStyle(Theme.text3)
+        .foregroundStyle(Theme.glanceMetadata)
         .font(.system(size: 11))
         .frame(height: AgentTreeLayout.summaryHeight)
         .padding(.leading, Metrics.textInset)

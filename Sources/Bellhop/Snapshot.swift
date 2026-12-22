@@ -259,7 +259,7 @@ enum Snapshot {
                         if row.id == "d2" { row.phase = .working; row.attention = nil }
                         return row
                     }
-                    ui.frozen = FrozenOrder(Metrics.groups(before), agentTree: ui.agentTree)
+                    ui.frozen = FrozenOrder(Metrics.groups(before), agentTree: ui.agentTree, now: referenceDate)
                 }
                 let hist = Metrics.historyShown(shot.history, sessions)
                 let island = shot.island(ui: ui, external: external)
@@ -933,7 +933,7 @@ enum Snapshot {
                     if earlier.id == "child" { earlier.phase = .working; earlier.attention = nil }
                     return earlier
                 }
-                ui.frozen = FrozenOrder(Metrics.groups(before), detail: .brief)
+                ui.frozen = FrozenOrder(Metrics.groups(before), detail: .brief, now: now)
             }
             if detail == .detailed, let child = readouts.first(where: { $0.id == "child" }),
                let session = sessions.first(where: { $0.id == child.id }) {

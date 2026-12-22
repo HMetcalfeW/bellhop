@@ -269,6 +269,7 @@ struct AppearancePreview: View {
         sample("claude", title: "Refine the navigation", folder: "studio", phase: .working),
         sample("codex", title: "Review the settings layout", folder: "design", phase: .yourTurn),
     ]
+    private static let sampleReadouts = SessionReadout.make(samples, now: sampleDate.addingTimeInterval(12), home: "/")
 
     private static let question: AgentSession = {
         var session = sample("claude", title: "Refine the navigation", folder: "studio", phase: .attention)
@@ -279,8 +280,12 @@ struct AppearancePreview: View {
 
     var body: some View {
         let appearance = contrastFallback ? "Black with Increase Contrast" : preferences.palette.title
-        let layouts = Self.samples.map { SessionRowLayout($0, detail: preferences.detail) }
-        let expandedSize = CGSize(width: 424, height: notch.height + 8 + layouts.reduce(0) { $0 + $1.height })
+        let expandedWidth: CGFloat = 424
+        let layouts = zip(Self.samples, Self.sampleReadouts).map {
+            SessionRowLayout($0.0, readout: $0.1, detail: preferences.detail,
+                             width: expandedWidth - 24, showsDisclosure: false)
+        }
+        let expandedSize = CGSize(width: expandedWidth, height: notch.height + 8 + layouts.reduce(0) { $0 + $1.height })
         let peekUI = makePeekUI()
         let peekSize = Metrics.bodySize(.peek, peekUI, [Self.question], [])
         Group {
@@ -319,12 +324,11 @@ struct AppearancePreview: View {
     }
 
     private func expandedSample(layouts: [SessionRowLayout]) -> some View {
-        let readouts = SessionReadout.make(Self.samples, now: Self.sampleDate.addingTimeInterval(12), home: "/")
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             Color.clear.frame(height: notch.height)
             VStack(spacing: 0) {
                 ForEach(Array(Self.samples.enumerated()), id: \.element.id) { index, session in
-                    SessionListRow(session: session, readout: readouts[index], ui: ui,
+                    SessionListRow(session: session, readout: Self.sampleReadouts[index], ui: ui,
                                    layout: layouts[index], showsDivider: index > 0, previewPreferences: preferences)
                 }
             }

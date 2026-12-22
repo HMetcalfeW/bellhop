@@ -7,44 +7,57 @@ struct SessionRowLayout {
     static let contentGap: CGFloat = 12
     static let disclosureWidth: CGFloat = 28
     static let disclosureGap: CGFloat = 4
-    static let maxProjectWidth: CGFloat = 132
+    static let trailing: CGFloat = 6
+    static let maxProjectWidth: CGFloat = 176
     static let ageWidth: CGFloat = 32
     static let statusGap: CGFloat = 8
+    static let spacing: CGFloat = 2
+    static let hoverActionsWidth: CGFloat = 68
+    static let width = Metrics.expandedWidth - 2 * listInset
 
-    struct ProjectFit: Equatable {
-        let phaseSince: Date
-        let title: String?
-        let project: String
-        let activity: RowText.Activity
+    struct Fit: Equatable {
+        let titleLines: Int
+        let statusWidth: CGFloat
+        let questionLines: Int
     }
 
     let detail: AppearancePreferences.Detail
+    let fit: Fit
     let height: CGFloat
-    let frozenProjectFit: ProjectFit?
+    let titleWidth: CGFloat
+    let caption: String
+    let showsCaption: Bool
 
-    init(_ session: AgentSession, detail: AppearancePreferences.Detail, frozen: FrozenOrder? = nil,
-         promotesQuestion: Bool = false) {
+    init(_ session: AgentSession, readout: SessionReadout? = nil, detail: AppearancePreferences.Detail,
+         section: String? = nil, frozen: FrozenOrder? = nil, promotesQuestion: Bool = false,
+         width: CGFloat = Self.width, showsDisclosure: Bool = true) {
         self.detail = detail
+        let readout = readout ?? SessionReadout.make([session], now: session.updatedAt, home: NSHomeDirectory())[0]
+        caption = promotesQuestion ? "Question" : RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApproval)
+        showsCaption = RowText.showsGlanceStatus(caption, section: section ?? frozen?.sections[session.id])
+        let captionWidth = showsCaption ? RowMeasure.meta(caption) + 8 : 0
+        let statusWidth = captionWidth + (detail == .brief ? 0 : Self.ageWidth + (showsCaption ? Self.statusGap : 0))
+        let held = frozen?.detail == detail ? frozen?.sessionFits[session.id] : nil
+        let trailingWidth = showsDisclosure ? Self.disclosureWidth + Self.disclosureGap + Self.trailing : 0
+        let textWidth = width - Self.leading - Metrics.markColumn - Self.contentGap - trailingWidth
+        let statusRoom = max(statusWidth, held?.statusWidth ?? 0)
+        titleWidth = max(0, textWidth - statusRoom - (statusRoom > 0 ? Self.contentGap : 0))
+        let title = readout.task ?? SessionLabels.placeholder
+        fit = held ?? Fit(titleLines: RowMeasure.title(title) > titleWidth ? 2 : 1,
+                          statusWidth: statusWidth, questionLines: promotesQuestion ? 2 : 0)
         let base: CGFloat = switch detail {
         case .brief: 44
         case .standard: 48
         case .detailed: 62
         }
-        let frozenHeight = frozen?.detail == detail ? frozen?.sessionHeights[session.id] : nil
-        height = frozenHeight ?? base + (promotesQuestion ? Self.line : 0)
-        frozenProjectFit = frozen?.detail == detail ? frozen?.sessionProjectFits[session.id] : nil
+        height = base + CGFloat(fit.titleLines - 1) * Self.line
+            + (fit.questionLines > 0 ? CGFloat(fit.questionLines) * Self.line + Self.spacing : 0)
     }
 
     var showsAge: Bool { detail != .brief }
     var showsMetadata: Bool { detail == .detailed }
-
-    static func statusWidth(for detail: AppearancePreferences.Detail) -> CGFloat { detail == .brief ? 89 : 123 }
-
-    static func maximumTitleWidth(for detail: AppearancePreferences.Detail, project: String?) -> CGFloat {
-        let projectWidth = project.map { min(maxProjectWidth, RowMeasure.meta($0)) + RowText.metaGap } ?? 0
-        return Metrics.expandedWidth - 2 * listInset - leading - Metrics.markColumn - 2 * contentGap
-            - statusWidth(for: detail) - disclosureWidth - disclosureGap - projectWidth
-    }
+    var titleHeight: CGFloat { Self.line * CGFloat(fit.titleLines) }
+    var top: CGFloat { detail == .standard ? 7 : 5 }
 }
 
 struct SessionDetailLayout: Equatable {
@@ -164,6 +177,7 @@ struct SessionListRow: View {
     var showsDivider = false
     var projectTag: String? = nil
     var previewPreferences: AppearancePreferences? = nil
+    var showsAgentSummary = false
     @Environment(\.islandGradientActive) private var gradientActive
     @Environment(\.contrastIncreased) private var increasedContrast
 
@@ -199,121 +213,113 @@ struct SessionListRow: View {
     }
 
     private var main: some View {
-        HStack(alignment: .top, spacing: SessionRowLayout.contentGap) {
+        let harness = readout.agent ?? session.harnessLabel
+        return HStack(alignment: .top, spacing: SessionRowLayout.contentGap) {
             HarnessMark(phase: markPhase, agent: session.agent, stateTint: tones?.dot)
                 .padding(.top, 1)
-                .accessibilityLabel(readout.agent ?? session.harnessLabel)
-            VStack(alignment: .leading, spacing: 2) {
-                readoutLines
-                if layout.showsMetadata, let context = RowText.sessionContext(readout, includesPullRequest: false) {
-                    MetaText(text: context, spokenText: context, keepsEnd: true, tone: Theme.glanceMetadata)
-                        .frame(height: SessionRowLayout.line)
+                .accessibilityLabel(layout.showsCaption ? harness : "\(harness), \(layout.caption)")
+                .overlay(alignment: .topLeading) {
+                    if let shortcut {
+                        Text("\(shortcut)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(Theme.glanceMetadata)
+                            .padding(.horizontal, 3)
+                            .background(Theme.surface, in: Capsule())
+                            .offset(x: -4, y: -3)
+                            .accessibilityHidden(true)
+                    }
+                }
+            VStack(alignment: .leading, spacing: SessionRowLayout.spacing) {
+                headline
+                secondaryLine
+                if layout.fit.questionLines > 0 {
+                    questionPreview
+                }
+                if layout.showsMetadata {
+                    if let context = RowText.sessionContext(readout, includesPullRequest: false) {
+                        MetaText(text: context, spokenText: context, keepsEnd: true, tone: Theme.glanceMetadata)
+                            .frame(height: SessionRowLayout.line)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            status
+            .overlay(alignment: .topTrailing) { status }
         }
         .padding(.leading, SessionRowLayout.leading)
-        .frame(height: layout.height)
+        .padding(.top, layout.top)
+        .frame(height: layout.height, alignment: .topLeading)
         .islandTarget(.jump(session.id))
         .accessibilityHint(shortcut.map { "Press \($0) to jump to this session" } ?? "Open session")
         .id(IslandTarget.jump(session.id))
     }
 
-    @ViewBuilder
-    private var readoutLines: some View {
-        let project = RowText.sessionProject(readout, tag: projectTag) ?? readout.agent
-        if leadingQuestion == nil, readout.state == .working, !session.possiblyStaleApproval,
-           let project, let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
-            // Give the title or a wide project more room when the activity has space to share.
-            ViewThatFits(in: .horizontal) {
-                if RowMeasure.meta(project) <= SessionRowLayout.maxProjectWidth {
-                    activityBelowHeadline(project: project, activity: activity)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    headline(project: nil)
-                        .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
-                        activityBesideProject(activity, project: project)
-                        projectLabel(project).fixedSize(horizontal: true, vertical: false)
-                    }
-                    .frame(height: SessionRowLayout.line)
-                }
-                activityBelowHeadline(project: project, activity: activity)
-            }
-        } else {
-            headline(project: project)
-            activityLine
-        }
-    }
-
-    private func activityBelowHeadline(project: String, activity: RowText.Activity) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            headline(project: project)
-            activityView(activity)
-                .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .frame(height: SessionRowLayout.line)
-        }
-    }
-
-    @ViewBuilder
-    private func activityBesideProject(_ activity: RowText.Activity, project: String) -> some View {
-        if let fit = layout.frozenProjectFit, fit.phaseSince == session.phaseSince,
-           fit.title == readout.task, fit.project == project, fit.activity != activity {
-            // Keep the original fit while the row is held. Only the current activity is visible and spoken.
-            activityView(fit.activity).hidden().accessibilityHidden(true)
-                .overlay(alignment: .leading) { activityView(activity) }
-        } else {
-            activityView(activity)
-        }
-    }
-
-    @ViewBuilder
-    private var activityLine: some View {
-        if let question = leadingQuestion {
-            let wording = question.text.map(SessionReadout.plainActivity) ?? "Waiting for an answer in the session"
-            Text(wording)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.glanceActivity)
-                .lineLimit(2)
-                .frame(height: SessionRowLayout.line * 2, alignment: .topLeading)
-                .help(wording)
-        } else if let activity = RowText.sessionActivity(session, readout: readout, detail: layout.detail) {
-            activityView(activity).frame(height: SessionRowLayout.line)
-        }
-    }
-
-    private func activityView(_ activity: RowText.Activity) -> some View {
-        ActivityLine(activity: activity, accessibilityStatus: SessionReadout.staleRequestAccessibilityDetails(for: session),
-                     tone: Theme.glanceActivity, mutedTone: Theme.glanceMetadata)
-    }
-
-    private func projectLabel(_ project: String) -> some View {
-        Text(project)
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.glanceMetadata)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .help(project)
-    }
-
-    private func headline(project: String?) -> some View {
+    private var headline: some View {
         let title = readout.task ?? SessionLabels.placeholder
+        return Text(title)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(readout.task == nil ? Theme.glanceActivity : Theme.glanceTitle)
+            .lineLimit(layout.fit.titleLines)
+            .truncationMode(readout.taskIsDisambiguated || projectTag != nil ? .middle : .tail)
+            .help(title)
+            .frame(width: layout.titleWidth, height: layout.titleHeight, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var secondaryLine: some View {
+        let project = RowText.sessionProject(readout, tag: projectTag) ?? readout.agent
+        let activity = leadingQuestion == nil
+            ? RowText.sessionActivity(session, readout: readout, detail: layout.detail, showsAgentSummary: showsAgentSummary)
+            : nil
         return HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(readout.task == nil ? Theme.glanceActivity : Theme.glanceTitle)
-                .lineLimit(1)
-                .truncationMode(readout.taskIsDisambiguated || projectTag != nil ? .middle : .tail)
-                .layoutPriority(1)
-                .help(title)
             if let project {
-                projectLabel(project)
-                    .frame(width: min(SessionRowLayout.maxProjectWidth, RowMeasure.meta(project)), alignment: .leading)
+                Text(project)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.glanceMetadata)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: SessionRowLayout.maxProjectWidth, alignment: .leading)
                     .fixedSize(horizontal: true, vertical: false)
+                    .help(project)
+            }
+            if let activity {
+                if project != nil {
+                    Text("·")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.glanceMetadata)
+                        .accessibilityHidden(true)
+                }
+                ActivityLine(activity: activity,
+                             accessibilityStatus: SessionReadout.staleRequestAccessibilityDetails(for: session),
+                             tone: Theme.glanceActivity, mutedTone: Theme.glanceMetadata)
+                    .help(activity.original ?? activity.text)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, previewPreferences == nil ? SessionRowLayout.hoverActionsWidth : 0)
+        .frame(height: SessionRowLayout.line)
+        .overlay(alignment: .trailing) {
+            if hot {
+                HStack(spacing: 5) {
+                    Text("Jump ↗").font(.system(size: 11)).foregroundStyle(Theme.glanceActivity)
+                    DismissButton(hot: ui.hovered == .dismiss(session.id), id: session.id, armed: true)
+                }
+                .frame(width: SessionRowLayout.hoverActionsWidth, alignment: .trailing)
             }
         }
-        .frame(height: SessionRowLayout.line)
+    }
+
+    private var questionPreview: some View {
+        Group {
+            if let question = leadingQuestion {
+                let wording = question.text.map(SessionReadout.plainActivity) ?? "Waiting for an answer in the session"
+                Text(wording)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.glanceTitle)
+                    .lineLimit(layout.fit.questionLines)
+                    .help(wording)
+            }
+        }
+        .frame(height: SessionRowLayout.line * CGFloat(layout.fit.questionLines), alignment: .topLeading)
     }
 
     private var tones: Theme.SessionStateTint? {
@@ -322,13 +328,13 @@ struct SessionListRow: View {
     }
 
     private var status: some View {
-        let caption = leadingQuestion == nil
-            ? RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApproval) : "Question"
         let accent = markPhase == .attention || markPhase == .error ? tones : nil
         let tone = tones.map { AnyShapeStyle(Color(hex: $0.label)) } ?? AnyShapeStyle(Theme.glanceMetadata)
-        return VStack(alignment: .trailing, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: SessionRowLayout.statusGap) {
-                Text(caption)
+        let age = layout.showsAge ? RowText.sessionAge(readout.freshness) : nil
+        let ageDescription = age.map { "Updated \($0) ago" } ?? ""
+        return HStack(alignment: .firstTextBaseline, spacing: SessionRowLayout.statusGap) {
+            if layout.showsCaption {
+                Text(layout.caption)
                     .font(.system(size: 11))
                     .foregroundStyle(tone)
                     .lineLimit(1)
@@ -336,35 +342,18 @@ struct SessionListRow: View {
                     .background {
                         if accent != nil { Capsule().fill(Theme.sessionStateBacking) }
                     }
-                    .layoutPriority(1)
-                if layout.showsAge {
-                    let age = RowText.sessionAge(readout.freshness)
-                    Text(age ?? "").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.glanceMetadata)
-                        .frame(width: SessionRowLayout.ageWidth, alignment: .trailing)
-                        .accessibilityLabel(age.map { "Updated \($0) ago" } ?? "")
-                        .accessibilityHidden(age == nil)
-                }
             }
-            .frame(height: SessionRowLayout.line)
-            Group {
-                if hot {
-                    HStack(spacing: 5) {
-                        Text("Jump ↗").font(.system(size: 11)).foregroundStyle(Theme.glanceActivity)
-                        DismissButton(hot: ui.hovered == .dismiss(session.id), id: session.id, armed: true)
-                    }
-                } else {
-                    Color.clear.accessibilityHidden(true)
-                }
-            }
-            .frame(height: SessionRowLayout.line)
-        }
-        .frame(width: SessionRowLayout.statusWidth(for: layout.detail), alignment: .trailing)
-        .overlay(alignment: .topLeading) {
-            if let shortcut {
-                Text("\(shortcut)").font(.system(size: 10).monospacedDigit()).foregroundStyle(Theme.glanceMetadata)
-                    .offset(x: -8, y: 2).accessibilityHidden(true)
+            if layout.showsAge {
+                Text(age ?? "").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.glanceMetadata)
+                    .frame(width: SessionRowLayout.ageWidth, alignment: .trailing)
             }
         }
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(height: SessionRowLayout.line)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(layout.showsCaption ? layout.caption : ageDescription)
+        .accessibilityValue(layout.showsCaption ? ageDescription : "")
+        .accessibilityHidden(!layout.showsCaption && age == nil)
     }
 
     private var disclosure: some View {
@@ -377,6 +366,6 @@ struct SessionListRow: View {
             .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
             .islandTarget(detailTarget)
             .id(detailTarget)
-            .padding(.trailing, 6)
+            .padding(.trailing, SessionRowLayout.trailing)
     }
 }

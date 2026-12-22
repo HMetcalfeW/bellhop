@@ -252,7 +252,8 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
     }
 
     @Test func liveListHeightCountsTheChildLineAtTheDensitiesThatShowIt() {
-        let longTitle = long()
+        var longTitle = long()
+        longTitle.title = "Confirm how Workflow Monitoring displays Warnings for Multiple Workers in Finder"
         var shortTitle = longTitle
         shortTitle.title = "Fix the parser"
         var withChild = shortTitle
@@ -260,7 +261,7 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
 
         for density in AppearancePreferences.Detail.allCases {
             let base = Metrics.contentHeight([shortTitle], [], detail: density)
-            #expect(Metrics.contentHeight([longTitle], [], detail: density) == base)
+            #expect(Metrics.contentHeight([longTitle], [], detail: density) == base + SessionRowLayout.line)
             let withChildHeight = Metrics.contentHeight([withChild], [], detail: density)
             #expect(withChildHeight == base)
             #expect(SessionReadout.detailLines(for: withChild).map(\.text) == ["swift build"])

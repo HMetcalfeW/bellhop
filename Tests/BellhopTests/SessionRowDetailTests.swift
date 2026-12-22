@@ -32,148 +32,135 @@ import Testing
         #expect(RowText.headerRight([session], now: at(305)) == nil)
     }
 
-    @MainActor @Test(arguments: [
-        (.standard, "Check focus after returning from Usage", false, false, false, true),
-        (.detailed, "Check focus after returning from Usage", false, false, false, true),
-        (.standard, "Run the fresh-install and upgrade checks", false, false, false, true),
-        (.standard, "Refactor the Codex hook installer to preserve all session IDs across fresh installs and upgrades",
-         false, false, false, true),
-        (.standard, "Run tests", false, false, false, false),
-        (.standard, "Run tests", false, false, true, true),
-        (.standard, "Run tests", true, false, true, false),
-        (.brief, "Check focus after returning from Usage", false, false, false, false),
-        (.standard, "Check focus after returning from Usage", true, false, false, false),
-        (.standard, "Check focus after returning from Usage", false, true, false, false),
-    ] as [(AppearancePreferences.Detail, String, Bool, Bool, Bool, Bool)])
-    func projectMovesWhenTheWorkingTitleNeedsRoom(detail: AppearancePreferences.Detail, title: String,
-                                                  longActivity: Bool, failed: Bool, wideProject: Bool,
-                                                  projectMoves: Bool) throws {
+    @MainActor @Test(arguments: AppearancePreferences.Detail.allCases, [false, true])
+    func longTitlesGetTwoLinesAndProjectStaysBelow(detail: AppearancePreferences.Detail, wideProject: Bool) throws {
+        let now = at(5)
+        let title = "Check keyboard navigation when several sessions ask a question at once"
         var session = AgentSession(id: "working", at: at(1))
         session.apply("SessionStart", ["session_title": title], at: at(2))
-        if failed {
-            session.apply("StopFailure", ["error_details": "The fixture timed out"], at: at(3))
-        } else if longActivity {
-            let file = String(repeating: "WideName", count: 7) + ".swift"
-            session.apply("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/Projects/\(file)"]], at: at(3))
-        } else {
-            session.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test"]], at: at(3))
-        }
-
-        var other = AgentSession(id: "other", at: at(1))
-        other.cwd = "/Projects/Release/Client"
-        let width = Metrics.expandedWidth - 2 * SessionRowLayout.listInset
-        let layout = SessionRowLayout(session, detail: detail)
+        session.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test"]], at: at(3))
+        // An exception claims some of the title's width for its caption.
+        session.apply("StopFailure", ["error_details": "The fixture timed out"], at: at(4))
         let ui = IslandUI()
         ui.mode = .expanded
 
-        func render(_ project: String) throws -> Shot {
-            var rowSession = session
-            rowSession.cwd = "/Projects/\(project)/Client"
-            let readout = try #require(SessionReadout.make([rowSession, other], now: at(4), home: "/").first)
-            try #require(readout.project == "\(project)/Client")
-            #expect((RowMeasure.meta("\(project)/Client") > SessionRowLayout.maxProjectWidth) == wideProject)
-            let row = SessionListRow(session: rowSession, readout: readout, ui: ui, layout: layout)
-            let renderer = ImageRenderer(content: row.frame(width: width)
+        func render(project: String) throws -> (Shot, SessionRowLayout) {
+            session.cwd = "/Projects/\(project)"
+            let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
+            let label = try #require(readout.project)
+            #expect((RowMeasure.meta(label) > SessionRowLayout.maxProjectWidth) == wideProject)
+            let layout = SessionRowLayout(session, readout: readout, detail: detail, section: "Needs you")
+            let row = SessionListRow(session: session, readout: readout, ui: ui, layout: layout)
+            let renderer = ImageRenderer(content: row.frame(width: SessionRowLayout.width)
                 .background(Color.black).environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark))
-            return Shot(try #require(renderer.cgImage))
+            return (Shot(try #require(renderer.cgImage)), layout)
         }
 
-        let first = try render(wideProject ? "Keyboard Workflow Studio" : "Keyboard")
-        let second = try render(wideProject ? "Accessibility Layout Studio" : "Accessibility")
-        #expect(CGFloat(first.height) == layout.height && first.height == second.height)
-        #expect(CGFloat(first.width) == width && first.width == second.width)
-
-        let hasActivity = failed || detail != .brief
-        let top = (layout.height - SessionRowLayout.line - (hasActivity ? 18 : 0) - (layout.showsMetadata ? 18 : 0)) / 2
+        let (first, layout) = try render(project: wideProject ? "Keyboard Workflow and Rendering Prototype" : "Keyboard")
+        let (second, _) = try render(project: wideProject ? "Accessibility Workflow and Rendering Prototype" : "Accessibility")
         let left = SessionRowLayout.leading + Metrics.markColumn + SessionRowLayout.contentGap
-        let statusLeft = width - 6 - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap
-            - SessionRowLayout.statusWidth(for: detail)
-        let headline = CGRect(x: left, y: top, width: statusLeft - left, height: SessionRowLayout.line)
-        #expect(first.matches(headline, second, headline) == projectMoves)
-        if hasActivity {
-            let activity = headline.offsetBy(dx: 0, dy: SessionRowLayout.line + 2)
-            #expect(first.matches(activity, second, activity) != projectMoves)
-        }
-        let status = CGRect(x: statusLeft, y: 0, width: width - statusLeft, height: layout.height)
-        #expect(first.matches(status, second, status))
+        let headline = CGRect(x: left, y: layout.top, width: layout.titleWidth, height: layout.titleHeight)
+        let secondary = CGRect(x: left, y: headline.maxY + SessionRowLayout.spacing,
+                               width: SessionRowLayout.maxProjectWidth, height: SessionRowLayout.line)
+        #expect(layout.fit.titleLines == 2)
+        #expect(CGFloat(first.height) == layout.height && first.height == second.height)
+        #expect(CGFloat(first.width) == SessionRowLayout.width && first.width == second.width)
+        #expect(first.matches(headline, second, headline))
+        #expect(!first.matches(secondary, second, secondary))
     }
 
-    @MainActor @Test func frozenWorkingRowKeepsPlacementWhenItsActivityChanges() throws {
+    @MainActor @Test func aFrozenTitleKeepsItsHeightAndSpeaksTheCurrentActivityAndStatus() throws {
         let now = at(5)
         var session = AgentSession(id: "working", at: at(1))
         session.cwd = "/Work/Projects/Bellhop"
         session.apply("SessionStart", ["session_title": "Check focus after returning from Usage"], at: at(2))
         session.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test"]], at: at(3))
-        var other = AgentSession(id: "other", at: at(1))
-        other.cwd = "/Work/Release/Bellhop"
-
-        let frozen = FrozenOrder(Metrics.groups([session, other]), now: now)
-        let width = Metrics.expandedWidth - 2 * SessionRowLayout.listInset
+        let frozen = FrozenOrder(Metrics.groups([session]), now: now)
+        let initial = SessionRowLayout(session, detail: .standard, section: "Working", frozen: frozen)
         let ui = IslandUI()
         ui.mode = .expanded
 
-        func render(_ rowSession: AgentSession, frozen: FrozenOrder?, checksAccessibility: Bool = false) throws -> Shot {
-            let readouts = SessionReadout.make([rowSession, other], now: now, home: "/")
-            let readout = try #require(readouts.first { $0.id == rowSession.id })
-            try #require(readout.project == "Projects/Bellhop")
-            let layout = SessionRowLayout(rowSession, detail: .standard, frozen: frozen)
-            let row = SessionListRow(session: rowSession, readout: readout, ui: ui, layout: layout).frame(width: width)
-                .background(Color.black).environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark)
-            if checksAccessibility {
-                let host = NSHostingView(rootView: row.environment(\.accessibilityEnabled, true))
-                let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: layout.height),
-                                      styleMask: [.borderless], backing: .buffered, defer: false)
-                window.contentView = host
-                host.layoutSubtreeIfNeeded()
-                let names = accessibleRowNames(in: host)
-                #expect(names.contains { $0.contains("Requested edit RequestedSessionRowDetailTests.swift") })
-                #expect(names.contains { $0.contains("Projects/Bellhop") })
-                #expect(!names.contains { $0.contains("Called shell") })
-            }
-            let renderer = ImageRenderer(content: row)
-            return Shot(try #require(renderer.cgImage))
+        session.title = "Check keyboard navigation when several sessions ask a question at the same time in different sessions"
+        session.apply("PreToolUse", ["tool_name": "Edit", "tool_input": ["file_path": "/Projects/IslandView.swift"]], at: at(4))
+        let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
+        let layout = SessionRowLayout(session, readout: readout, detail: .standard, section: "Working", frozen: frozen)
+        let natural = SessionRowLayout(session, readout: readout, detail: .standard, section: "Working")
+        #expect(!layout.showsCaption)
+        #expect(layout.fit == initial.fit && layout.height == initial.height)
+        #expect(natural.fit.titleLines == 2 && natural.height == initial.height + SessionRowLayout.line)
+        #expect(Metrics.contentHeight([session], [], detail: .standard, now: now)
+                == Metrics.contentHeight([session], [], frozen: frozen, detail: .standard, now: now) + SessionRowLayout.line)
+
+        let names = rowNames(SessionListRow(session: session, readout: readout, ui: ui, layout: layout), height: layout.height)
+        #expect(names.contains { $0.contains("Requested edit IslandView.swift") })
+        #expect(names.contains { $0.contains("Bellhop") })
+        #expect(names.contains { $0.contains("Working") })
+        #expect(!names.contains { $0.contains("Called shell") })
+    }
+
+    @MainActor @Test func briefSpeaksTheQuietStatusWithoutAnAge() throws {
+        var session = AgentSession(id: "working", at: at(1))
+        session.apply("UserPromptSubmit", ["prompt": "Check layout"], at: at(2))
+        let readout = try #require(SessionReadout.make([session], now: at(5), home: "/").first)
+        let layout = SessionRowLayout(session, readout: readout, detail: .brief, section: "Working")
+        let row = SessionListRow(session: session, readout: readout, ui: IslandUI(), layout: layout)
+        let names = rowNames(row, height: layout.height)
+        #expect(!layout.showsCaption && !layout.showsAge)
+        #expect(names.contains { $0.contains("Claude Code, Working") })
+        #expect(!names.contains { $0.contains("Updated") })
+    }
+
+    @MainActor @Test func hoveringLeavesSecondaryTextInPlace() throws {
+        var session = AgentSession(id: "working", at: at(1))
+        session.cwd = "/Projects/Bellhop"
+        session.apply("SessionStart", ["session_title": "Check the fixture"], at: at(2))
+        session.apply("Stop", ["last_assistant_message":
+            "The navigation fixture now covers moving between rows and returning from the last row to the beginning."], at: at(3))
+        let readout = try #require(SessionReadout.make([session], now: at(5), home: "/").first)
+        let layout = SessionRowLayout(session, readout: readout, detail: .standard, section: "Your turn")
+        let ui = IslandUI()
+        ui.mode = .expanded
+        func render() throws -> Shot {
+            let row = SessionListRow(session: session, readout: readout, ui: ui, layout: layout)
+                .frame(width: SessionRowLayout.width)
+                .background(Color.black)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(ImageRenderer(content: row).cgImage))
         }
-
-        let initial = try render(session, frozen: frozen)
-        let beforeFreeze = try render(session, frozen: nil)
-        session.apply("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/Projects/IslandView.swift"]], at: at(3.5))
-        let reading = try render(session, frozen: frozen)
-        let unfrozenRead = try render(session, frozen: nil)
-        let file = "/Projects/RequestedSessionRowDetailTests.swift"
-        session.apply("PreToolUse", ["tool_name": "Edit", "tool_input": ["file_path": file]], at: at(4))
-        let frozenWhileEditing = FrozenOrder(Metrics.groups([session, other]), now: now)
-        let editing = try render(session, frozen: frozen, checksAccessibility: true)
-        let initialEdit = try render(session, frozen: frozenWhileEditing)
-        let unfrozen = try render(session, frozen: nil)
-        session.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift build"]], at: at(5))
-        let back = try render(session, frozen: frozen)
-        let stillPlacedForEdit = try render(session, frozen: frozenWhileEditing)
-        session.setPhase(.yourTurn, at: at(5))
-        session.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift build"]], at: at(5))
-        let nextTurn = try render(session, frozen: frozenWhileEditing)
-
+        // The hover backing also changes. Match the bright text mask, independent of the backing.
+        let before = try render()
+        ui.hovered = .jump(session.id)
+        let after = try render()
         let left = SessionRowLayout.leading + Metrics.markColumn + SessionRowLayout.contentGap
-        let statusLeft = width - 6 - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap
-            - SessionRowLayout.statusWidth(for: .standard)
-        let top = (CGFloat(initial.height) - 2 * SessionRowLayout.line - 2) / 2
-        let headline = CGRect(x: left, y: top, width: statusLeft - left, height: SessionRowLayout.line)
-        let twoLines = headline.union(headline.offsetBy(dx: 0, dy: SessionRowLayout.line + 2))
-        let project = CGRect(x: statusLeft - 88, y: top + SessionRowLayout.line + 2, width: 88,
-                             height: SessionRowLayout.line)
-        let activity = CGRect(x: left, y: project.minY, width: project.minX - left, height: SessionRowLayout.line)
+        let actionsLeft = SessionRowLayout.width - SessionRowLayout.trailing - SessionRowLayout.disclosureWidth
+            - SessionRowLayout.disclosureGap - SessionRowLayout.hoverActionsWidth
+        let top = layout.top + layout.titleHeight + SessionRowLayout.spacing
+        let region = CGRect(x: left, y: top, width: actionsLeft - left, height: SessionRowLayout.line)
+        let beforeBright = before.brightness(in: region)
+        let afterBright = after.brightness(in: region)
+        let stride = Int(region.width)
+        let changed = zip(beforeBright, afterBright).filter { abs($0.0 - $0.1) > 40 }
+        #expect(stride > 0 && changed.isEmpty)
+    }
 
-        #expect(initial.height == editing.height && initial.height == unfrozen.height && initial.height == back.height)
-        #expect(initial.matches(twoLines, beforeFreeze, twoLines))
-        #expect(initial.matches(headline, reading, headline))
-        #expect(reading.matches(twoLines, unfrozenRead, twoLines))
-        #expect(initial.matches(headline, editing, headline))
-        #expect(initial.matches(project, editing, project))
-        #expect(!initial.matches(activity, editing, activity))
-        #expect(!initial.matches(headline, unfrozen, headline))
-        #expect(initial.matches(twoLines, back, twoLines))
-        #expect(initialEdit.matches(twoLines, unfrozen, twoLines))
-        #expect(initialEdit.matches(headline, stillPlacedForEdit, headline))
-        #expect(initial.matches(twoLines, nextTurn, twoLines))
+    @MainActor private func rowNames(_ row: SessionListRow, height: CGFloat) -> [String] {
+        let host = NSHostingView(rootView: row.frame(width: SessionRowLayout.width).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: SessionRowLayout.width, height: height),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        return withExtendedLifetime(window) { accessibleRowNames(in: host) }
+    }
+
+    @Test func onlyRoutineStatusMatchingTheHeadingIsQuiet() {
+        #expect(!RowText.showsGlanceStatus("Working", section: "Working"))
+        #expect(!RowText.showsGlanceStatus("Your turn", section: "Your turn"))
+        #expect(RowText.showsGlanceStatus("Your turn", section: "Working"))
+        #expect(RowText.showsGlanceStatus("Working", section: nil))
+        for caption in ["Ready", "Needs you", "Failed", "Question", "Permission", "Possibly stale", "Stale", "Unknown"] {
+            #expect(RowText.showsGlanceStatus(caption, section: caption))
+        }
     }
 
     @MainActor private func accessibleRowNames(in host: NSView) -> [String] {
@@ -314,7 +301,7 @@ import Testing
         for density in AppearancePreferences.Detail.allCases {
             let frozen = FrozenOrder(before, detail: density)
             let visible = SessionRowLayout(session, detail: density, frozen: frozen)
-            #expect(visible.height == frozen.sessionHeights[session.id])
+            #expect(visible.fit == frozen.sessionFits[session.id])
             let activity = try #require(RowText.sessionActivity(session, readout: row, detail: density))
             #expect(activity.text == "Explore asks: Choose a fixture")
             #expect(activity.original == "Explore asks: Which fixture should I use?")
