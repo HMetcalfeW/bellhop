@@ -1446,6 +1446,8 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let controller = rig.controller
         let ui = controller.ui
         controller.wireSettings()
+        let settingsModel = try #require(ui.settingsModel)
+        try #require(controller.settingsModel === settingsModel)
         controller.perform(.find)
         let query = "deep result"
         ui.finderQuery = query
@@ -1463,8 +1465,14 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         defer { window.orderOut(nil) }
 
         func mount() -> NSHostingView<some View> {
-            let root = IslandView(store: rig.store, history: controller.history, ui: ui, referenceDate: t0)
+            // The hidden window cannot rely on display frames to settle a destination change.
+            let root = IslandView(store: rig.store, history: controller.history, ui: ui, referenceDate: t0,
+                                  destinationTransition: .identity)
                 .frame(width: size.width, height: size.height)
+                .transaction {
+                    $0.animation = nil
+                    $0.disablesAnimations = true
+                }
             let host = NSHostingView(rootView: root)
             host.sizingOptions = []
             window.contentView = host
@@ -1473,8 +1481,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         }
         let originalHost = mount()
         var host = originalHost
-        var immediate = Transaction(animation: nil)
-        immediate.disablesAnimations = true
 
         func frame(of target: IslandTarget) -> CGRect? {
             ui.targets.first { $0.target == target }?.rect
@@ -1489,14 +1495,10 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         let appearance = IslandTarget.settings(.openPage(.appearance))
         let back = IslandTarget.settings(.back)
-        func settle(_ step: String, destinationChange: Bool = false, sourceLocation: SourceLocation = #_sourceLocation,
+        func settle(_ step: String, sourceLocation: SourceLocation = #_sourceLocation,
                     until ready: () -> Bool) async throws {
             for _ in 0..<60 {
                 try Task.checkCancellation()
-                if destinationChange {
-                    // The hidden window has no display frames to advance the destination transition.
-                    host._renderForTest(interval: 1.0 / 60.0)
-                }
                 host.needsLayout = true
                 host.layoutSubtreeIfNeeded()
                 // Request a SwiftUI layout pass even though AppKit never displays this window.
@@ -1544,7 +1546,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
                 && abs(nativeViewport.minY - originalNativeViewport.minY) > 1
         }
 
-        withTransaction(immediate) { controller.handle(.move(results.count - 1)) }
+        controller.handle(.move(results.count - 1))
         try #require(ui.hovered == deepResult && ui.keyHighlighted)
         let selectionRequest = try #require(ui.scrollRequest)
         try await settle("the keyboard selection to scroll into view", until: selectionIsVisible)
@@ -1559,9 +1561,11 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         }
         try #require(ui.hovered == deepResult && ui.keyHighlighted)
 
-        withTransaction(immediate) { controller.perform(.settings(.open)) }
+        controller.perform(.settings(.open))
         try #require(ui.destination == .settings)
-        try await settle("Settings to replace Finder and lay out Appearance and Back", destinationChange: true) {
+        try #require(ui.settingsModel === settingsModel && controller.settingsModel === settingsModel)
+        try #require(settingsModel.route == .root)
+        try await settle("Settings to replace Finder and lay out Appearance and Back") {
             guard let viewport = ui.scrollRegions[.subMode], let row = frame(of: appearance),
                   !row.isEmpty else { return false }
             return frame(of: deepResult) == nil && viewport.contains(row) && frame(of: back)?.isEmpty == false
@@ -1570,7 +1574,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         // In the fresh case, Back issues its request before the Finder's new scroll view exists.
         if !reuseHost { window.contentView = nil }
-        withTransaction(immediate) { controller.perform(back) }
+        controller.perform(back)
         try #require(ui.destination == .finder)
         try #require(ui.finderQuery == query)
         #expect(ui.navigationFocus?.focus == .target(.settings(.open)))
@@ -1581,7 +1585,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         try #require(host.window === window)
         #expect((host === originalHost) == reuseHost)
 
-        try await settle("the returned Finder to scroll the selected result fully into view", destinationChange: true) {
+        try await settle("the returned Finder to scroll the selected result fully into view") {
             frame(of: appearance) == nil && frame(of: back) == nil && selectionIsVisible()
         }
         let visibleFrame = try #require(frame(of: deepResult))
