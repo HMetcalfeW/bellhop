@@ -261,6 +261,64 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.mode == .expanded, "nothing in settings closes the island")
     }
 
+    @Test func staleSoundsAccessibilityActionsLeaveTheResumedDownloadIntact() async throws {
+        let rig = Rig(wired: false)
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        let downloadedBytes = Data([1, 2, 3, 4])
+        let fetch = FakeFetch { request in
+            request.url?.host == "itunes.apple.com" ? (Data(PreviewFixtures.threeSongs.utf8), 200) : (downloadedBytes, 200)
+        }
+        let clips = ClipWork(inspect: { _ in .success(8) },
+                             export: { _, _, _ in throw ClipError.writeFailed },
+                             waveform: { _ in Waveform(duration: 8, peaks: [0.5]) }, length: { _ in 8 })
+        let directory = soundTempDir("sounds-accessibility")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        rig.controller.wireSettings(clips: clips, search: MusicPreviewSearch(fetch: fetch.fetch), previewsDir: directory)
+        rig.model.store.update { $0.set(.builtin("system/Glass"), bucket: slot.bucket, moment: slot.moment) }
+
+        let action = rig.controller.actionForCurrentPresentation()
+        let edit = IslandTarget.settings(.editSlot(slot))
+        let play = IslandTarget.settings(.playSlot(slot))
+        action(.settings(.open))
+        action(.settings(.openPage(.sounds)))
+        action(play)
+        try #require(rig.output.plays.count == 1)
+        action(edit)
+        try #require(rig.model.route == .picker(slot))
+        action(.settings(.tab(.search)))
+        rig.model.setQuery("come together")
+        action(.settings(.submitSearch))
+        await rig.model.settled()
+        action(.settings(.searchResult(1001)))
+        await rig.model.settled()
+        rig.model.adjustClip(.length, .decrease)
+        let draft = try #require(rig.model.draft)
+        try #require(draft.disposable && rig.model.route == .clip(slot))
+
+        func reopenMenu() {
+            rig.controller.set(.collapsed)
+            action(.open)
+            action(.settings(.open))
+        }
+
+        reopenMenu()
+        try #require(rig.model.route == .root)
+        action(play)
+        action(edit)
+        #expect(rig.output.plays.count == 1)
+        #expect(rig.model.route == .root)
+
+        reopenMenu()
+        action(.settings(.openPage(.sounds)))
+        action(edit)
+        try #require(rig.model.route == .clip(slot) && rig.model.draft == draft)
+        action(edit)
+        action(play)
+        #expect(rig.output.plays.count == 1)
+        #expect(rig.model.route == .clip(slot) && rig.model.draft == draft)
+        #expect(try Data(contentsOf: draft.source) == downloadedBytes)
+    }
+
     @Test func aGearClickRoutedByTheTableOpensSettings() throws {
         let rig = Rig()
         let gear = CGRect(x: 300, y: 4, width: 28, height: 28)

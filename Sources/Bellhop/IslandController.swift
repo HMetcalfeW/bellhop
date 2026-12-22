@@ -665,7 +665,11 @@ final class IslandController: NSObject {
             if case .settings(let action) = target, action != .open, action != .openHooks {
                 guard self.ui.mode == .expanded, self.ui.settingsOpen,
                       let settings = self.settingsModel, settings.isShown else { return }
-                if action == .toggleEnabled, settings.route != .main { return }
+                switch action {
+                case .toggleEnabled, .editSlot, .playSlot:
+                    guard settings.route == .main else { return }
+                default: break
+                }
             }
             self.perform(target)
         }
@@ -673,10 +677,11 @@ final class IslandController: NSObject {
 
     /// Creates the settings model and routes every `.settings` target to it. The first gear press
     /// calls this; tests call it after replacing the sound store, library and player.
-    func wireSettings(phonePairing: PhonePairing? = nil, clips: ClipWork = .live) {
+    func wireSettings(phonePairing: PhonePairing? = nil, clips: ClipWork = .live,
+                      search: MusicPreviewSearch = MusicPreviewSearch(), previewsDir: URL = SettingsServices.previewsDirectory) {
         let model = SettingsModel(
-            store: soundStore, tones: soundLibrary, player: sounds, search: MusicPreviewSearch(),
-            libraries: SettingsServices.libraries(), clips: clips, previewsDir: SettingsServices.previewsDirectory,
+            store: soundStore, tones: soundLibrary, player: sounds, search: search,
+            libraries: SettingsServices.libraries(), clips: clips, previewsDir: previewsDir,
             phone: PhoneSettingsModel(pairing: phonePairing, onComparison: { [weak self] in
                 guard let self else { return }
                 self.phoneComparisonShownAt = self.now
