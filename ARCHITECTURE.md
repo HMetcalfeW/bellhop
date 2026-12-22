@@ -134,7 +134,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 
 | Program | When | Where |
 |---|---|---|
-| `/usr/bin/osascript` | Focus the right Terminal or iTerm2 tab, open a new task, resume a session | `Jumper.swift`, `TaskLauncher.swift` |
+| `/usr/bin/osascript` | Focus the right Terminal or iTerm2 tab, open a new task, list Terminal profiles and apply the chosen profile to a new window, or resume a session | `Jumper.swift`, `TaskLauncher.swift`, `TerminalDriver.swift` |
 | `/usr/bin/open` | Relaunch the app after an update or restart | `StatusNotices.swift` |
 | `codex` | `codex app-server` (hook trust and status and opt-in `account/rateLimits/read`) from `bellhop-hook`; New Task starts it. Found in `/opt/homebrew/bin`, `/usr/local/bin`, `PATH`, and the copies bundled inside the VS Code and Cursor `openai.chatgpt-*` extensions | `CodexRPC.swift`, `TaskCommand.swift`, `CodexLocator.swift` |
 | `claude` | Detected on `PATH` to know Claude Code is installed. New Task starts it. Idle quota refresh uses the fixed `/usage` command in JSON print mode with tools and session persistence disabled, on version 2.1.353 or later | `Setup.swift`, `TaskCommand.swift`, `IdleUsageReader.swift` |

@@ -237,7 +237,7 @@ extension NewTaskSources {
             codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
             memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")),
             codexSettings: HarnessSettingsStore.live(),
-            terminal: .live())
+            terminal: .live(profileWindowsVerified: true))
     }
 }
 

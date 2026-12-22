@@ -308,9 +308,20 @@ final class NewTaskModel {
         TerminalDestination.App.allCases.filter { !locations(for: $0).isEmpty }
     }
 
-    var terminalStyleTitle: String { destination.profile ?? "Default profile" }
+    var terminalStyleTitle: String { Self.profileTitle(destination.profile) }
     var terminalLocationTitle: String { Self.locationTitle(destination.location) }
     var destinationSummary: String { "\(destination.app.name) · \(terminalLocationTitle) · \(terminalStyleTitle)" }
+
+    private static func profileTitle(_ profile: String?) -> String {
+        let inherited = "Default profile"
+        guard let profile else { return inherited }
+        let namedPrefix = "Named profile "
+        if profile.caseInsensitiveCompare(inherited) == .orderedSame ||
+            profile.range(of: namedPrefix, options: [.anchored, .caseInsensitive]) != nil {
+            return "\(namedPrefix)“\(profile)”"
+        }
+        return profile
+    }
 
     private static func locationTitle(_ location: TerminalDestination.Location) -> String {
         switch location {
@@ -335,7 +346,7 @@ final class NewTaskModel {
     }
 
     private var styleLayout: NewTaskListLayout {
-        let inherited = NewTaskListLayout.Row(kind: .profile(nil), name: "Default profile",
+        let inherited = NewTaskListLayout.Row(kind: .profile(nil), name: Self.profileTitle(nil),
                                               selected: destination.profile == nil)
         let shown = [inherited]
         guard capabilities(destination.app).profiles == .supported else {
@@ -345,12 +356,16 @@ final class NewTaskModel {
         case .unloaded, .loading:
             return .make(shown, base: .init(text: "Loading terminal profiles…"))
         case .failed(let error):
-            var status = NewTaskListLayout.Status(text: error.message)
+            let text = switch error {
+            case .timedOut, .terminalFailed: "Couldn’t load Terminal profiles."
+            default: error.message
+            }
+            var status = NewTaskListLayout.Status(text: text)
             status.actions = [.retryProfiles]
             return .make(shown, base: status)
         case .loaded(let names):
             let rows = shown + names.map {
-                NewTaskListLayout.Row(kind: .profile($0), name: $0, selected: destination.profile == $0)
+                NewTaskListLayout.Row(kind: .profile($0), name: Self.profileTitle($0), selected: destination.profile == $0)
             }
             return profileLayout(rows)
         }

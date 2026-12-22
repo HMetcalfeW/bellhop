@@ -144,9 +144,10 @@ thing.
 Bellhop needs no permission to show your sessions. Each prompt below appears the first time you
 use the feature that needs it.
 
-- **Automation**, the first time you click a session that runs in Terminal or iTerm2. Bellhop asks
-  the terminal to bring the right tab forward. If you decline, clicking a session shows "Allow
-  Bellhop to control your terminal in Automation settings." with a button that opens that pane.
+- **Automation**, when Bellhop first controls Terminal or iTerm2. This can happen when you bring
+  a session's tab forward, launch a task, or open **Terminal style** in New Task while Terminal is
+  running. If you decline, Bellhop tells you where to allow access. A session's error message
+  includes a button that opens the Automation pane.
 - **Media & Apple Music**, the first time you open the Apple Music tab when choosing a sound. If
   you decline, the tab explains and links to *Privacy & Security > Media & Apple Music*.
 - **Files in your Documents, Desktop or Downloads folder, or on a network or external volume.**
@@ -569,8 +570,9 @@ An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 
 and must start with something other than a dash. The usual harness permissions apply.
 
 **Model** and **Effort** sit under the Claude and Codex tiles. **Open in**, **Terminal style**
-and **Launch as** show the available destination choices. Bellhop currently opens a new
-Terminal window with your default profile. The pickers open beneath their controls. Use
+and **Launch as** show the available destination choices. New tasks open in a new Apple Terminal
+window with your default profile. To use a named profile for this task, open Terminal first,
+then choose a profile under **Terminal style**. The pickers open beneath their controls. Use
 **↑** or **↓** to move, **Return** or **Space** to choose, and **Esc** to close a picker.
 A fresh task inherits the agent's model and effort for that folder. **Default · High**
 shows a known setting. **Agent default** leaves the choice to the agent when Bellhop can't
