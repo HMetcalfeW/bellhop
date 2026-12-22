@@ -461,7 +461,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let withFooter = try render(effort, route: .list(HarnessRowID("claude.effortAll")))
         let without = try render(folders, route: .list(HarnessRowID("claude.extraFolders")))
         #expect(effort.listPage(HarnessRowID("claude.effortAll"))?.footer
-                == "Claude Code ignores this for current models. Effort is set per model.")
+                == "Current models ignore this in your own settings, but follow it in a project’s.")
         #expect(folders.listPage(HarnessRowID("claude.extraFolders"))?.footer == nil)
         let under = CGRect(x: ear + 20, y: pageTop + 32 + 6, width: 520, height: 40)
         #expect(withFooter.brightest(in: under) > 60)

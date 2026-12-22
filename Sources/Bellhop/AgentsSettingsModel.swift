@@ -345,7 +345,7 @@ enum AgentRows {
 
     // MARK: Values
 
-    private struct Described {
+    struct Described {
         let text: String
         let unset: Bool
         /// Raw text from a harness file: cut on a row. A fixed note is not.
@@ -368,7 +368,7 @@ enum AgentRows {
         return Described(text: valueText(setting, value, in: snapshot), unset: false, cuttable: true)
     }
 
-    private static func unsetDescription(_ setting: HarnessSetting) -> Described {
+    static func unsetDescription(_ setting: HarnessSetting) -> Described {
         func described(_ text: String) -> Described { Described(text: text, unset: true, cuttable: false) }
         // The catalog's own display text first (a toggle reads its default state), then the list's "None".
         if let text = setting.unsetText { return described(text) }
@@ -383,7 +383,7 @@ enum AgentRows {
         return described("Default")
     }
 
-    private static func valueText(_ setting: HarnessSetting, _ value: HarnessValue,
+    static func valueText(_ setting: HarnessSetting, _ value: HarnessValue,
                                   in snapshot: HarnessSnapshot) -> String {
         switch value {
         case .present: return "Set"
@@ -689,7 +689,7 @@ enum AgentRows {
                 AgentListItem(text: effortText($0.value), trailing: originName($0.layer, harness))
             }
             return AgentListPage(title: setting.label, items: items,
-                                 footer: "Claude Code ignores this for current models. Effort is set per model.")
+                                 footer: "Current models ignore this in your own settings, but follow it in a project’s.")
         }
         if setting.read == .enabledMembers, case .list(let entries)? = reading.value {
             let items = enabledMembers(entries).map { member in
@@ -822,7 +822,7 @@ enum AgentRows {
                                locked: reading?.locked ?? false)
     }
 
-    private static func projectOverride(_ setting: HarnessSetting, reading: HarnessReading?, user: HarnessValue?,
+    static func projectOverride(_ setting: HarnessSetting, reading: HarnessReading?, user: HarnessValue?,
                                         in snapshot: HarnessSnapshot) -> AgentChoiceOverride? {
         guard let reading, let effective = reading.value, reading.origin == .project || reading.origin == .local,
               effective != user, !isCurrent(effective, user) else { return nil }
@@ -840,7 +840,7 @@ enum AgentRows {
 
     /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the first one the
     /// harness does not skip in effect. Nothing set anywhere reads as the row's unset state.
-    private static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
+    static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
                                 in snapshot: HarnessSnapshot) -> [AgentSource] {
         guard let layers = reading?.layers, !layers.isEmpty else {
             return [AgentSource(layer: "No value in visible settings",

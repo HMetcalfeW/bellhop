@@ -1,0 +1,524 @@
+import BellhopSupport
+import Foundation
+
+// What the Agent settings pages show, as values: the home, a topic and one setting's detail, built
+// from a snapshot. Pure: no model state and no view lives here.
+
+/// A page of settings under the home. Every one but `more` draws one catalog group.
+enum AgentsTopic: String, CaseIterable, Hashable {
+    case permissions, model, context, subagents, tools, more, git, notifications, privacy, provider
+
+    static let homeList: [AgentsTopic] = [.permissions, .model, .context, .subagents, .tools, .more]
+    static let moreList: [AgentsTopic] = [.git, .notifications, .privacy, .provider]
+
+    var title: String {
+        switch self {
+        case .permissions: "Permissions"
+        case .model: "Model & effort"
+        case .context: "Context & memory"
+        case .subagents: "Subagents"
+        case .tools: "Tools & plugins"
+        case .more: "More settings"
+        case .git: "Git"
+        case .notifications: "Notifications"
+        case .privacy: "Privacy & updates"
+        case .provider: "Provider"
+        }
+    }
+
+    var group: HarnessGroup? {
+        switch self {
+        case .permissions: .permissions
+        case .model: .model
+        case .context: .context
+        case .subagents: .subagents
+        case .tools: .tools
+        case .more: nil
+        case .git: .git
+        case .notifications: .notifications
+        case .privacy: .privacy
+        case .provider: .provider
+        }
+    }
+
+    /// The topic that lists this one; nil for a topic the home lists.
+    var parent: AgentsTopic? { Self.moreList.contains(self) ? .more : nil }
+}
+
+struct AgentHomeRow: Equatable, Identifiable {
+    let topic: AgentsTopic
+    let title: String
+    /// Empty when the row has nothing to say, or when `warnings` are drawn in its place.
+    let value: String
+    /// The value comes from a default and no visible layer: it is tertiary.
+    let valueIsFallback: Bool
+    let sentence: String?
+    /// Each is drawn with a dot of its own.
+    let warnings: [AgentWarning]
+    let projectOverride: Bool
+    var id: AgentsTopic { topic }
+}
+
+struct AgentHomePage: Equatable {
+    let rows: [AgentHomeRow]
+    let note: String
+}
+
+struct AgentTopicRow: Equatable, Identifiable {
+    let row: AgentRow
+    let explanation: String?
+    /// The setting whose page the row opens; nil for a row that states a fact and opens nothing.
+    let detail: HarnessRowID?
+    let keyAction: AgentsAction?
+    var id: HarnessRowID { row.id }
+}
+
+/// A row of More settings that opens another topic.
+struct AgentTopicLink: Equatable, Identifiable {
+    let topic: AgentsTopic
+    let value: String
+    var id: AgentsTopic { topic }
+}
+
+struct AgentTopicPage: Equatable {
+    let topic: AgentsTopic
+    let meta: String
+    let metaNote: String?
+    let rows: [AgentTopicRow]
+    /// The rows behind the disclosure.
+    let folded: [AgentTopicRow]
+    let foldHint: String?
+    let links: [AgentTopicLink]
+}
+
+struct AgentDetailPage: Equatable {
+    enum Body: Equatable {
+        case choices(AgentChoicePage)
+        case toggle(AgentRow)
+        case list(AgentListPage)
+        /// A per-model setting with no member in the user's own file.
+        case noEntries
+        case none
+    }
+
+    let headerTitle: String
+    let heading: String?
+    let meta: String
+    let metaNote: String?
+    let explanation: String
+    let valueSentence: String?
+    /// Nil where the choice page's footer says it.
+    let timing: String?
+    let sources: [AgentSource]
+    let projectOverride: AgentChoiceOverride?
+    let body: Body
+}
+
+enum AgentTopics {
+    static let projectOverrideTag = "Project override"
+    static let ownSettingsNote = "Changes go to your own settings."
+    static let noEntriesText = "No entries in your own settings. Bellhop can only change existing entries."
+    static let unknownAsk = "Bellhop can’t tell when this agent will ask."
+    static let neverWithoutSandbox = "Codex won’t ask for approval. Its commands run without a sandbox."
+    static let rulesExplanation = "Open sessions pick up rule changes at once."
+    static let profileIgnored = "Codex ignores the permission profile wherever Sandbox is set."
+    static let claudeModelFoldHint = "Model availability and the older effort setting."
+    static let readOnlyNote = "Read-only"
+    static let lockedNote = "Locked by managed settings."
+    /// The longest label the header box holds at its font.
+    static let headerLimit = 16
+
+    private static let rulesRow = HarnessRowID("claude.rules")
+    private static let providerRow = HarnessRowID("claude.provider")
+    private static let effortPlaceholder = HarnessRowID("claude.effort")
+    private static let sharedEffortRow = HarnessRowID("claude.effortAll")
+    private static let ruleLists: Set<String> = ["claude.allow", "claude.ask", "claude.deny"]
+    private static let askRows: Set<String> = ["claude.mode", "codex.approval"]
+
+    /// Rows a topic shows although nothing sets them.
+    static let essentialIDs: Set<String> = [
+        "claude.mode", "claude.sandbox", "claude.subagentEffort", "claude.plugins", "claude.hooks", "claude.retention",
+        "codex.sandbox", "codex.approval", "codex.reviewer", "codex.profile", "codex.rules", "codex.plugins",
+        "codex.attribution", "codex.history", "codex.provider",
+    ]
+
+    private static let sentences: [String: [String: String]] = [
+        "claude.mode": [
+            "plan": "Claude can explore and plan before making changes.",
+            "default": "Claude asks before actions that need your approval.",
+            "manual": "Claude asks before actions that need your approval.",
+            "acceptEdits": "Claude can edit files without asking. Rules can still restrict edits.",
+            "auto": "Claude reviews actions automatically and may still ask you.",
+            "dontAsk": "Claude declines actions that would need approval without asking you.",
+            "bypassPermissions": "Claude skips permission prompts and can act without your approval.",
+        ],
+        "codex.approval": [
+            "on-request": "Codex can request approval when it needs more access.",
+            "untrusted": "Codex asks before running commands it doesn’t classify as trusted.",
+            "granular": "Your approval rules determine when Codex asks.",
+            "never": "Codex won’t ask for approval.",
+        ],
+        "codex.reviewer": [
+            "user": "Approval requests go to you.",
+            "auto_review": "Codex sends approval requests for automatic review.",
+            "guardian_subagent": "Codex sends approval requests for automatic review.",
+        ],
+        "codex.sandbox": [
+            "read-only": "The sandbox prevents commands from changing files.",
+            "workspace-write": "Commands can change files in the workspace and other writable folders.",
+            "danger-full-access": "Commands run without a sandbox.",
+        ],
+    ]
+
+    // MARK: Home
+
+    static func home(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, folder: String?) -> AgentHomePage {
+        let rows = AgentsTopic.homeList.map { topic in
+            let fact = fact(topic, harness, snapshot)
+            return AgentHomeRow(topic: topic, title: topic.title, value: fact.value, valueIsFallback: fact.fallback,
+                                sentence: fact.sentence, warnings: fact.warnings,
+                                projectOverride: hasProjectOverride(topic, snapshot))
+        }
+        return AgentHomePage(rows: rows, note: sourceNote(harness, snapshot, folder: folder))
+    }
+
+    private struct Fact {
+        var value = ""
+        var fallback = false
+        var sentence: String?
+        var warnings: [AgentWarning] = []
+    }
+
+    private static func fact(_ topic: AgentsTopic, _ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+        switch topic {
+        case .permissions: permissionsFact(harness, snapshot)
+        case .model: modelFact(harness, snapshot)
+        case .context: harness == .claude ? claudeContextFact(snapshot) : codexContextFact(snapshot)
+        case .subagents: subagentsFact(harness, snapshot)
+        case .tools: harness == .claude ? claudeToolsFact(snapshot) : codexToolsFact(snapshot)
+        case .more: Fact(value: "Git, notifications, privacy, provider")
+        case .git, .notifications, .privacy, .provider: Fact()
+        }
+    }
+
+    private static func permissionsFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+        let id = harness == .claude ? "claude.mode" : "codex.approval"
+        let value = effective(id, snapshot)
+        let found = snapshot.readings.filter { $0.instance == nil }.compactMap { AgentRows.warning($0.id, $0.value) }
+        let warnings = [AgentWarning.promptsOff, .fullAccess].filter(found.contains)
+        var sentence = valueSentence(id, value) ?? unknownAsk
+        if warnings.contains(.fullAccess) {
+            if harness == .codex, value == .string("never") {
+                sentence = neverWithoutSandbox
+            } else if let access = tableSentence("codex.sandbox", .string("danger-full-access")) {
+                sentence += " " + access
+            }
+        }
+        // Only a value with a sentence of its own is named: an unfamiliar one says nothing reliable.
+        var name = ""
+        if warnings.isEmpty, tableSentence(id, value) != nil, let value, let setting = HarnessCatalog.setting(id) {
+            name = AgentRows.valueText(setting, value, in: snapshot)
+        }
+        return Fact(value: name, sentence: sentence, warnings: warnings)
+    }
+
+    private static func modelFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+        guard let setting = HarnessCatalog.setting("\(harness.rawValue).model"),
+              let row = AgentRows.settingRows(setting, in: snapshot).first else { return Fact() }
+        let sentence = overriddenDefault(setting, snapshot)
+            ?? (harness == .claude ? perModelEffort(snapshot) : nil)
+            ?? sharedEffort(harness, snapshot)
+            ?? setting.explanation
+        return Fact(value: row.value, fallback: row.valueIsUnset, sentence: sentence)
+    }
+
+    private static func overriddenDefault(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot) -> String? {
+        let reading = AgentRows.lookup(setting.id, in: snapshot)
+        guard let user = userValue(reading),
+              let override = AgentRows.projectOverride(setting, reading: reading, user: user, in: snapshot)
+        else { return nil }
+        let saved = AgentRows.cut(override.savedValue, limit: 40)
+        return "Your default is \(saved). Changing it won’t affect this project."
+    }
+
+    private static func perModelEffort(_ snapshot: HarnessSnapshot) -> String? {
+        let found = snapshot.readings.filter { $0.id == "claude.effort" }.compactMap { reading -> String? in
+            guard let instance = reading.instance, case .string(let word)? = reading.value else { return nil }
+            let model = AgentRows.clean(instance)
+            return "\(AgentRows.cut(ModelNames.display(model) ?? model)) uses \(effort(word)) effort."
+        }
+        return found.isEmpty ? nil : found.prefix(2).joined(separator: " ")
+    }
+
+    private static func sharedEffort(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> String? {
+        let reading = AgentRows.lookup(harness == .claude ? "claude.effortAll" : "codex.effort", in: snapshot)
+        // Claude Code ignores this key in the user's own file for current models, and follows a project's.
+        if harness == .claude, reading?.origin != .project, reading?.origin != .local { return nil }
+        guard case .string(let word)? = reading?.value else { return nil }
+        return "New sessions use \(effort(word)) effort."
+    }
+
+    private static func effort(_ word: String) -> String {
+        AgentRows.cut(AgentRows.effortName(AgentRows.clean(word)))
+    }
+
+    private static func claudeContextFact(_ snapshot: HarnessSnapshot) -> Fact {
+        guard let compact = switchState("claude.compactOn", snapshot),
+              let memory = switchState("claude.memory", snapshot) else { return Fact() }
+        let text = switch (compact, memory) {
+        case (true, true): "Auto-compact and memory on"
+        case (true, false): "Auto-compact on, memory off"
+        case (false, true): "Auto-compact off, memory on"
+        case (false, false): "Auto-compact and memory off"
+        }
+        let unset = effective("claude.compactOn", snapshot) == nil && effective("claude.memory", snapshot) == nil
+        return Fact(value: text, fallback: unset)
+    }
+
+    private static func codexContextFact(_ snapshot: HarnessSnapshot) -> Fact {
+        let tokens: Int? = switch effective("codex.compactAt", snapshot) {
+        case .int(let number)?: number
+        case .string(let text)?: Int(text)
+        default: nil
+        }
+        return Fact(value: tokens.map { "Compact at \(AgentRows.grouped($0)) tokens" } ?? "")
+    }
+
+    private static func subagentsFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+        if harness == .codex, switchState("codex.agentsOn", snapshot) == false { return Fact(value: "Off") }
+        guard let setting = HarnessCatalog.setting("\(harness.rawValue).subagentModel"),
+              let row = AgentRows.settingRows(setting, in: snapshot).first else { return Fact() }
+        return Fact(value: row.valueIsUnset ? "Same model as session" : row.value, fallback: row.valueIsUnset)
+    }
+
+    private static func claudeToolsFact(_ snapshot: HarnessSnapshot) -> Fact {
+        var plugins = 0
+        if case .list(let items)? = effective("claude.plugins", snapshot) {
+            plugins = AgentRows.enabledMembers(items).filter { $0.on == true }.count
+        }
+        let hooks = switch effective("claude.hooks", snapshot) {
+        case .count(let number)?: number
+        case .list(let items)?: items.count
+        default: 0
+        }
+        var parts: [String] = []
+        if plugins > 0 { parts.append(counted(plugins, "plugin") + " on") }
+        if hooks > 0 { parts.append(counted(hooks, "hook")) }
+        return Fact(value: parts.joined(separator: " · "))
+    }
+
+    private static func codexToolsFact(_ snapshot: HarnessSnapshot) -> Fact {
+        guard let setting = HarnessCatalog.setting("codex.web"),
+              case .string(let mode)? = effective(setting.id, snapshot) else { return Fact() }
+        if mode == "disabled" { return Fact(value: "Web search off") }
+        let name = AgentRows.cut(AgentRows.valueText(setting, .string(mode), in: snapshot))
+        return Fact(value: "\(name) web search")
+    }
+
+    private static func hasProjectOverride(_ topic: AgentsTopic, _ snapshot: HarnessSnapshot) -> Bool {
+        let groups = topic.group.map { [$0] } ?? AgentsTopic.moreList.compactMap(\.group)
+        return snapshot.readings.contains { reading in
+            guard reading.origin == .project || reading.origin == .local,
+                  let group = HarnessCatalog.setting(reading.id)?.group else { return false }
+            return groups.contains(group)
+        }
+    }
+
+    private static func sourceNote(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, folder: String?) -> String {
+        let note: String
+        if harness == .claude {
+            note = AgentsSettingsModel.claudeFooter
+        } else if snapshot.blind.contains("managed") {
+            note = AgentsSettingsModel.codexUnaskedFooter
+        } else {
+            note = AgentsSettingsModel.codexFooter
+        }
+        return folder == nil ? note : "\(ownSettingsNote) \(note)"
+    }
+
+    // MARK: Topic
+
+    /// `folder` is the folder on the page, already shortened; nil is "Your defaults".
+    static func page(_ topic: AgentsTopic, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
+                     writable: Bool, saving: HarnessRowID?) -> AgentTopicPage {
+        let rows = topic.group.map {
+            groupRows($0, harness, snapshot, writable: writable, saving: saving)
+        } ?? []
+        let shown = rows.filter { isShown($0, snapshot) }.map { topicRow($0, snapshot) }
+        let folded = rows.filter { !isShown($0, snapshot) }.map { topicRow($0, snapshot) }
+        // The hint names the older effort setting, so it holds only while that one is behind the disclosure.
+        let hinted = folded.contains { $0.id == sharedEffortRow }
+        return AgentTopicPage(topic: topic, meta: meta(harness, folder),
+                              metaNote: folder == nil ? nil : ownSettingsNote,
+                              rows: shown, folded: folded, foldHint: hinted ? claudeModelFoldHint : nil,
+                              links: topic == .more ? links(harness) : [])
+    }
+
+    /// The group's rows in catalog order, with a row for every setting that has none while unset.
+    private static func groupRows(_ group: HarnessGroup, _ harness: AgentHarness, _ snapshot: HarnessSnapshot,
+                                  writable: Bool, saving: HarnessRowID?) -> [AgentRow] {
+        let listed = AgentRows.groups(harness, snapshot, writable: writable, saving: saving)
+            .first { $0.group == group }?.rows ?? []
+        var rows = listed.filter { $0.id == providerRow }
+        for setting in HarnessCatalog.settings(harness, group) {
+            // The three rule lists are one row, listed where the first of them is.
+            if ruleLists.contains(setting.id), setting.id != "claude.allow" { continue }
+            let listedAs = ruleLists.contains(setting.id) ? rulesRow.setting : setting.id
+            let found = listed.filter { $0.id.setting == listedAs }
+            rows += found.isEmpty ? [unsetRow(setting)] : found
+        }
+        return rows
+    }
+
+    private static func unsetRow(_ setting: HarnessSetting) -> AgentRow {
+        let text = AgentRows.unsetDescription(setting).text
+        return AgentRow(id: HarnessRowID(setting.id), label: AgentRows.clean(setting.label), value: text,
+                        fullValue: text, valueIsUnset: true, origin: nil, warning: nil, locked: false, opens: false)
+    }
+
+    private static func isShown(_ row: AgentRow, _ snapshot: HarnessSnapshot) -> Bool {
+        if row.id.instance != nil || row.control != nil || essentialIDs.contains(row.id.setting) { return true }
+        if [rulesRow, providerRow, effortPlaceholder].contains(row.id) { return true }
+        guard let reading = AgentRows.lookup(row.id.setting, in: snapshot) else { return false }
+        // An ignored value is still one somebody set.
+        return reading.value != nil || !reading.layers.isEmpty
+    }
+
+    private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot) -> AgentTopicRow {
+        let detail = row.id == rulesRow || row.id == providerRow ? nil : row.id
+        var keyAction = detail.map(AgentsAction.open)
+        if case .toggle? = row.action { keyAction = row.action }
+        return AgentTopicRow(row: row, explanation: explanation(row.id, snapshot), detail: detail,
+                             keyAction: keyAction)
+    }
+
+    private static func explanation(_ id: HarnessRowID, _ snapshot: HarnessSnapshot) -> String? {
+        if id == rulesRow { return rulesExplanation }
+        if id.setting == "codex.profile", effective("codex.sandbox", snapshot) != nil { return profileIgnored }
+        return HarnessCatalog.setting(id.setting)?.explanation
+    }
+
+    private static func links(_ harness: AgentHarness) -> [AgentTopicLink] {
+        AgentsTopic.moreList.map { topic in
+            let count = topic.group.map { HarnessCatalog.settings(harness, $0).count } ?? 0
+            return AgentTopicLink(topic: topic, value: counted(count, "setting"))
+        }
+    }
+
+    // MARK: Detail
+
+    /// Nil for an id that has no page: a rule list, another harness's setting, or a member the
+    /// snapshot does not hold.
+    static func detail(_ id: HarnessRowID, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
+                       writable: Bool, saving: HarnessRowID?,
+                       catalog: (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) -> AgentDetailPage? {
+        guard let setting = catalog(id.setting), setting.harness == harness,
+              !ruleLists.contains(setting.id) else { return nil }
+        let reading = AgentRows.lookup(id.setting, id.instance, in: snapshot)
+        if id.instance != nil {
+            guard setting.path.contains(.each), reading != nil else { return nil }
+        } else if setting.path.contains(.each) {
+            guard !snapshot.readings.contains(where: { $0.id == setting.id && $0.instance != nil }) else { return nil }
+        }
+        let body = body(setting, id, snapshot, writable: writable, saving: saving, catalog: catalog)
+        var note = setting.write == nil ? readOnlyNote : nil
+        if reading?.locked == true { note = lockedNote }
+        var fixed: String?
+        if case .fixed(let text) = setting.read { fixed = text }
+        let header = headerTitle(AgentRows.clean(setting.label))
+        let label = AgentRows.rowLabel(setting, id.instance)
+        // A list merges its layers, so no one saved value stands against the one in effect.
+        let projectOverride = setting.kind == .list ? nil : AgentRows.projectOverride(
+            setting, reading: reading, user: userValue(reading), in: snapshot)
+        return AgentDetailPage(
+            headerTitle: header, heading: label == header ? nil : label,
+            meta: meta(harness, folder), metaNote: note, explanation: setting.explanation,
+            valueSentence: fixed ?? valueSentence(setting.id, reading?.value),
+            timing: timing(setting, body),
+            sources: fixed == nil ? AgentRows.sources(setting, reading, in: snapshot) : [],
+            projectOverride: projectOverride, body: body)
+    }
+
+    private static func body(_ setting: HarnessSetting, _ id: HarnessRowID, _ snapshot: HarnessSnapshot,
+                             writable: Bool, saving: HarnessRowID?,
+                             catalog: (String) -> HarnessSetting?) -> AgentDetailPage.Body {
+        guard setting.write != nil else {
+            return AgentRows.listPage(id, setting.harness, in: snapshot).map { .list($0) } ?? .none
+        }
+        let reading = AgentRows.lookup(id.setting, id.instance, in: snapshot)
+        if setting.path.contains(.each), reading?.inUserFile != true { return .noEntries }
+        if let page = AgentRows.choicePage(id, setting.harness, in: snapshot, catalog: catalog) {
+            return .choices(page)
+        }
+        let row = AgentRows.settingRows(setting, in: snapshot, writable: writable, saving: saving)
+            .first { $0.id == id }
+        if let row, case .toggle? = row.control { return .toggle(row) }
+        return .none
+    }
+
+    private static func timing(_ setting: HarnessSetting, _ body: AgentDetailPage.Body) -> String? {
+        if case .choices = body { return nil }
+        guard setting.write != nil || setting.applies != .unknown else { return nil }
+        return AgentRows.appliesText(setting.applies, harness: setting.harness)
+    }
+
+    // MARK: Small builders
+
+    static func topic(of id: HarnessRowID) -> AgentsTopic? {
+        // The two rows that are no setting's own stand where these settings do.
+        let standIns = [rulesRow.setting: "claude.allow", providerRow.setting: "claude.bedrock"]
+        guard let group = HarnessCatalog.setting(standIns[id.setting] ?? id.setting)?.group else { return nil }
+        return AgentsTopic.allCases.first { $0.group == group }
+    }
+
+    static func headerTitle(_ label: String) -> String {
+        label.count <= headerLimit ? label : "Setting"
+    }
+
+    /// Empty when nothing is folded: there is no disclosure then.
+    static func foldLabel(count: Int, expanded: Bool) -> String {
+        guard count > 0 else { return "" }
+        if expanded { return "Hide \(counted(count, "setting"))" }
+        return count == 1 ? "1 more setting" : "\(count) more settings"
+    }
+
+    static func entryTab(named: AgentHarness?, claude: AgentWarning?, codex: AgentWarning?,
+                         last: AgentHarness) -> AgentHarness {
+        if let named { return named }
+        switch (claude, codex) {
+        case (_?, nil): return .claude
+        case (nil, _?): return .codex
+        default: return last
+        }
+    }
+
+    private static func meta(_ harness: AgentHarness, _ folder: String?) -> String {
+        "\(AgentRows.agentName(harness)) · \(folder.map(AgentRows.clean) ?? AgentRows.defaultsName)"
+    }
+
+    private static func counted(_ count: Int, _ noun: String) -> String {
+        "\(count) \(noun)\(count == 1 ? "" : "s")"
+    }
+
+    private static func effective(_ id: String, _ snapshot: HarnessSnapshot) -> HarnessValue? {
+        AgentRows.lookup(id, in: snapshot)?.value
+    }
+
+    private static func userValue(_ reading: HarnessReading?) -> HarnessValue? {
+        reading?.layers.first { $0.layer == .user }?.value
+    }
+
+    private static func switchState(_ id: String, _ snapshot: HarnessSnapshot) -> Bool? {
+        HarnessCatalog.setting(id).flatMap { AgentRows.switchState($0, effective(id, snapshot)) }
+    }
+
+    private static func tableSentence(_ id: String, _ value: HarnessValue?) -> String? {
+        guard case .string(let raw)? = value else { return nil }
+        return sentences[id]?[raw]
+    }
+
+    /// What the value in effect means. A missing or unfamiliar mode says so, and never reads as one.
+    private static func valueSentence(_ id: String, _ value: HarnessValue?) -> String? {
+        tableSentence(id, value) ?? (askRows.contains(id) ? unknownAsk : nil)
+    }
+}

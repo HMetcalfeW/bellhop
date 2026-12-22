@@ -941,7 +941,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let page = AgentRows.listPage(HarnessRowID("claude.effortAll"), .claude, in: subject)
         #expect(page?.items == [AgentListItem(text: "Max", trailing: "Project"),
                                 AgentListItem(text: "Extra high", trailing: "settings.json")])
-        #expect(page?.footer == "Claude Code ignores this for current models. Effort is set per model.")
+        #expect(page?.footer == "Current models ignore this in your own settings, but follow it in a project’s.")
     }
 }
 
