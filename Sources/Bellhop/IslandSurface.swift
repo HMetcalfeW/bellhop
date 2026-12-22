@@ -42,6 +42,7 @@ struct IslandSurface: ViewModifier {
     var bleed: CGFloat = 0
     @Environment(\.displayScale) private var scale
     @Environment(\.bellhopSnapshot) private var snapshot
+    @Environment(\.bellhopAnimate) private var animate
     @Environment(\.contrastIncreased) private var increasedContrast
 
     static func request(size: CGSize, mode: IslandMode, housing: CGSize, preferences: AppearancePreferences,
@@ -71,8 +72,7 @@ struct IslandSurface: ViewModifier {
                 ZStack {
                     Theme.surface
                     if let request {
-                        field(request)
-                            .frame(width: size.width, height: size.height)
+                        field(request, shape: shape)
                     }
                 }
                 .accessibilityHidden(true)
@@ -92,11 +92,13 @@ struct IslandSurface: ViewModifier {
     }
 
     @ViewBuilder
-    private func field(_ request: IslandGradient.Request) -> some View {
+    private func field(_ request: IslandGradient.Request, shape: NotchShape) -> some View {
         if snapshot {
             IslandFieldImage(image: IslandGradient.render(request), scale: request.scale)
+                .frame(width: size.width, height: size.height)
         } else {
-            CachedIslandField(request: request, preferences: preferences)
+            CachedIslandField(request: request, preferences: preferences, shape: shape,
+                              housingHeight: housing.height, animate: animate)
         }
     }
 }
@@ -144,6 +146,9 @@ final class IslandGradientDisplay {
 private struct CachedIslandField: View {
     let request: IslandGradient.Request
     let preferences: AppearancePreferences
+    let shape: NotchShape
+    let housingHeight: CGFloat
+    let animate: Bool
     @State private var display = IslandGradientDisplay()
 
     var body: some View {
@@ -152,6 +157,14 @@ private struct CachedIslandField: View {
         Color.clear
             .overlay {
                 IslandFieldImage(image: frame?.image, scale: frame?.request.scale ?? request.scale)
+                    .padding(.horizontal, shape.ear)
+            }
+            .overlay {
+                if let style = IslandRim.Style(appearance: preferences, kind: request.kind,
+                                              loadedKind: frame?.request.kind, animate: animate) {
+                    IslandRim(style: style, shape: shape, housingHeight: housingHeight, scale: request.scale)
+                        .transition(.identity)
+                }
             }
             .task(id: request) {
                 await display.update(request, preferences: preferences)
