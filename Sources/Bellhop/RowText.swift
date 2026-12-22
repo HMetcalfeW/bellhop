@@ -34,8 +34,14 @@ enum RowText {
         }
     }
 
+    static func showsGlanceStatus(_ caption: String, section: String?) -> Bool {
+        guard caption == section else { return true }
+        return caption != "Working" && caption != "Your turn"
+    }
+
     static func sessionActivity(
-        _ session: AgentSession, readout: SessionReadout, detail: AppearancePreferences.Detail
+        _ session: AgentSession, readout: SessionReadout, detail: AppearancePreferences.Detail,
+        showsAgentSummary: Bool = false
     ) -> Activity? {
         switch readout.state {
         case .request, .needsYou, .failed:
@@ -45,13 +51,21 @@ enum RowText {
         guard detail != .brief else { return nil }
         switch readout.state {
         case .working:
+            let workers = session.runningSubagentCount
+            let workerActivity = "\(agentCount(workers)) working"
             guard let action = readout.lastAction else {
                 let runningShells = session.shells.filter { $0.endedAt == nil }.count
                 if runningShells == 1 { return Activity(text: "Running a background command") }
                 if runningShells > 1 { return Activity(text: "Running \(runningShells) background commands") }
-                let workers = session.runningSubagentCount
-                if workers > 0 { return Activity(text: workers == 1 ? "1 agent working" : "\(workers) agents working") }
+                if workers > 0 {
+                    return showsAgentSummary ? nil : Activity(text: workerActivity)
+                }
                 return Activity(text: "No tool activity reported", style: .dim)
+            }
+            // The readout can also count workers resuming after a shell, which the disclosure omits.
+            if showsAgentSummary, workers > 0,
+               action == .init(verb: workerActivity, object: nil, source: .session) {
+                return nil
             }
             let actor: String? = switch action.source {
             case .subagent(let name): name ?? "Subagent"

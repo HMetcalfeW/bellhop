@@ -6,7 +6,7 @@ import Testing
 @MainActor @Suite struct AppearanceIntegrationTests {
     @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
                    "The system contrast setting disables gradient colors"))
-    func paletteRoundTripUpdatesSurfaceDotAndLabelForTheSameSessions() throws {
+    func paletteRoundTripUpdatesSurfaceAndDotsWhileRoutineLabelsStayQuiet() throws {
         _ = TestEnv.support
         let demo = ApprovalDemo.armed
         let store = demo.store
@@ -40,10 +40,10 @@ import Testing
         let side = CGPoint(x: 115, y: 25)
         let dotColumns = 40..<75
         let statusEnd = frame.width - Metrics.ear(.expanded) - SessionRowLayout.listInset
-            - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap
-        let statusStart = statusEnd - SessionRowLayout.statusWidth(for: .standard)
+            - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap - SessionRowLayout.trailing
         let labelEnd = statusEnd - SessionRowLayout.ageWidth - SessionRowLayout.statusGap
-        let labelColumns = Int(statusStart)..<Int(labelEnd)
+        let labelStart = labelEnd - RowMeasure.meta("Your turn") - 8
+        let labelColumns = Int(labelStart)..<Int(labelEnd)
         let glacier = try capture()
         model.perform(.appearance(.palette(.ember)))
         let ember = try capture()
@@ -53,7 +53,7 @@ import Testing
         let oldDot = ember.includes(glacierTint.dot, inColumns: dotColumns, scale: 2)
         let oldLabel = ember.includes(glacierTint.label, inColumns: labelColumns, scale: 2)
         #expect(emberDot && !oldDot, "The dot adopts the Ember tint")
-        #expect(emberLabel && !oldLabel, "The state label adopts the Ember tint")
+        #expect(!emberLabel && !oldLabel, "The Your turn heading replaces the routine state label")
         #expect(ui.approval == originalApproval && ui.approval.open?.id == request.id)
         #expect(ui.hovered == row && ui.keyHighlighted && model.keyFocus == control)
 
@@ -62,7 +62,7 @@ import Testing
         #expect(restored.color(at: side, scale: 2) == glacier.color(at: side, scale: 2))
         let restoredDot = restored.includes(glacierTint.dot, inColumns: dotColumns, scale: 2)
         let restoredLabel = restored.includes(glacierTint.label, inColumns: labelColumns, scale: 2)
-        #expect(restoredDot && restoredLabel, "The dot and state label return to the Glacier tint")
+        #expect(restoredDot && !restoredLabel, "The dot returns to the Glacier tint and the routine label stays quiet")
         #expect(store.ordered == sessions && ui.approval == originalApproval)
         #expect(ui.hovered == row && ui.keyHighlighted && model.keyFocus == control)
     }

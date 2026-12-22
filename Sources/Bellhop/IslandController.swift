@@ -1427,7 +1427,7 @@ final class IslandController: NSObject {
         }
         if ui.hovering, ui.frozen == nil {
             ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree,
-                                    detail: ui.appearance.preferences.detail)
+                                    detail: ui.appearance.preferences.detail, now: wallClock())
         }
     }
 

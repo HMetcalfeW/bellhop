@@ -14,7 +14,7 @@ import Testing
         #expect(rows.first?.id == leading.sessionID)
         #expect(rows.contains { $0.phase == .error })
         #expect(Set(rows.map(\.agent)).count == 3)
-        #expect(Metrics.contentHeight(rows, []) < Metrics.maxList)
+        #expect(Metrics.contentHeight(rows, [], now: now) < Metrics.maxList)
 
         let command = try #require(rows.first { $0.id.hasSuffix("000002") })
         let readout = try #require(SessionReadout.make(rows, now: now, home: "/").first { $0.id == command.id })
@@ -23,9 +23,78 @@ import Testing
         let commands = SessionReadout.detailLines(for: command).filter(\.isCommand)
         #expect(commands.count == 1 && commands.first?.text.contains("--filter") == true)
 
-        let team = try #require(rows.first { $0.id.hasSuffix("000007") })
+        var team = try #require(rows.first { $0.id.hasSuffix("000007") })
         let teamReadout = try #require(SessionReadout.make([team], now: now, home: "/").first)
-        #expect(RowText.sessionActivity(team, readout: teamReadout, detail: .standard)?.text == "2 agents working")
+        let summary = AgentTreeLayout(session: team, disclosure: .init())
+        #expect(summary.targets == [.agentTree(team.id)])
+        #expect(RowText.sessionActivity(team, readout: teamReadout, detail: .standard,
+                                        showsAgentSummary: summary.shows) == nil)
+
+        var teamBeforeWorkers = team
+        teamBeforeWorkers.subagents = []
+        let freeze = FrozenOrder(Metrics.groups([teamBeforeWorkers]), now: now)
+        let hidden = AgentTreeLayout(session: team, disclosure: .init(), frozen: freeze)
+        #expect(hidden.targets.isEmpty)
+        #expect(RowText.sessionActivity(team, readout: teamReadout, detail: .standard,
+                                        showsAgentSummary: hidden.shows)?.text == "2 agents working")
+
+        team.shells = [BackgroundShell(id: "shell", command: "swift test", startedAt: now)]
+        #expect(RowText.sessionActivity(team, readout: teamReadout, detail: .standard,
+                                        showsAgentSummary: summary.shows)?.text == "Running a background command")
+        team.apply("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/Projects/RowText.swift"]], at: now)
+        let reading = try #require(SessionReadout.make([team], now: now, home: "/").first)
+        #expect(RowText.sessionActivity(team, readout: reading, detail: .standard,
+                                        showsAgentSummary: summary.shows)?.text == "Requested read RowText.swift")
+    }
+
+    @MainActor @Test func yieldedWorkerCountOnlyAppearsWithoutTheAgentSummary() throws {
+        var team = AgentSession(id: "yielded", at: at(1))
+        team.apply("UserPromptSubmit", ["prompt": "Check the fixtures"], at: at(2))
+        let frozen = FrozenOrder(Metrics.groups([team]), now: at(2))
+        team.apply("SubagentStart", ["agent_id": "worker", "agent_type": "Tester"], at: at(3))
+        team.apply("Stop", [:], at: at(4))
+
+        let readout = try #require(SessionReadout.make([team], now: at(4), home: "/").first)
+        #expect(readout.lastAction == .init(verb: "1 agent working", object: nil, source: .session))
+        let summary = AgentTreeLayout(session: team, disclosure: .init())
+        let hidden = AgentTreeLayout(session: team, disclosure: .init(), frozen: frozen)
+        #expect(summary.shows && !hidden.shows)
+        #expect(RowText.sessionActivity(team, readout: readout, detail: .standard,
+                                        showsAgentSummary: summary.shows) == nil)
+        #expect(RowText.sessionActivity(team, readout: readout, detail: .standard,
+                                        showsAgentSummary: hidden.shows)?.text == "1 agent working")
+    }
+
+    @Test func agentSummaryKeepsActivityItDoesNotRepresent() throws {
+        func text(_ session: AgentSession) throws -> String? {
+            let readout = try #require(SessionReadout.make([session], now: session.updatedAt, home: "/").first)
+            let summary = AgentTreeLayout(session: session, disclosure: .init())
+            return RowText.sessionActivity(session, readout: readout, detail: .standard,
+                                           showsAgentSummary: summary.shows)?.text
+        }
+
+        var team = AgentSession(id: "team", at: at(1))
+        team.pid = 4242
+        team.apply("UserPromptSubmit", ["prompt": "Check the fixtures"], at: at(2))
+        team.apply("SubagentStart", ["agent_id": "worker", "agent_type": "Tester"], at: at(3))
+        team.apply("PreToolUse", ["tool_name": "Agent", "tool_use_id": "agent-call"], at: at(4))
+        #expect(try text(team) == "Waiting on 1 agent")
+
+        team.apply("Stop", [:], at: at(5))
+        team.shells = [BackgroundShell(id: "shell", command: "swift test", agentID: "other", endedAt: at(5))]
+        #expect(try text(team) == "2 agents working")
+        team.shells[0].endedAt = nil
+        #expect(try text(team) == "1 agent, 1 command running")
+
+        var shellOnly = team
+        shellOnly.apply("SubagentStop", ["agent_id": "worker"], at: at(6))
+        #expect(try text(shellOnly) == "1 command running")
+
+        team.apply("PreToolUse", ["agent_id": "worker", "tool_name": "Read",
+                                  "tool_input": ["file_path": "/work/Fixture.swift"]], at: at(6))
+        #expect(try text(team) == "Tester · Requested read Fixture.swift")
+        team.apply("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test"]], at: at(7))
+        #expect(try text(team) == "Called shell")
     }
 
     @Test func detailKeepsDistinctShellsThatShareTheirFirstLine() {
@@ -176,18 +245,68 @@ import Testing
     }
 
     @MainActor @Test(arguments: AppearancePreferences.Detail.allCases)
-    func matchingVisibleTitlePrefixesKeepDistinctProjectTags(detail: AppearancePreferences.Detail) throws {
-        let sessions = Snapshot.demoSameFolderStore().ordered
-        let readouts = SessionReadout.make(sessions, now: at(1_800_003_640), home: "/")
-        let labels = RowLabels(sessions)
-        let tags = RowMeasure.glanceTags(sessions, readouts: readouts, labels: labels, detail: detail)
-
-        #expect(tags == ["f3": "id f3", "f4": "id f4"])
-        for id in ["f1", "f2", "f3", "f4"] {
-            let readout = try #require(readouts.first { $0.id == id })
-            let expected = ["f3", "f4"].contains(id) ? "api · id \(id)" : "api"
-            #expect(RowText.sessionProject(readout, tag: tags[id]) == expected)
+    func relatedLongTitlesKeepTheirDistinctEndings(detail: AppearancePreferences.Detail) throws {
+        let prefix = "Confirm how Workflow Monitoring displays Warnings for Multiple Workers"
+        let now = at(5)
+        let sessions = ["Settings", "Finder"].map { ending in
+            var session = AgentSession(id: ending, at: now)
+            session.cwd = "/Projects/Bellhop"
+            session.apply("SessionStart", ["session_title": "\(prefix) \(ending)"], at: now)
+            session.setPhase(.working, at: now)
+            return session
         }
+        let readouts = SessionReadout.make(sessions, now: now, home: "/")
+        let layouts = zip(sessions, readouts).map {
+            SessionRowLayout($0.0, readout: $0.1, detail: detail, section: "Working")
+        }
+        let byID = Dictionary(uniqueKeysWithValues: zip(sessions.map(\.id), layouts))
+        #expect(layouts.allSatisfy { $0.fit.titleLines == 2 })
+        #expect(zip(readouts, sessions).allSatisfy { $0.0.task?.hasSuffix($0.1.id) == true })
+        #expect(RowMeasure.glanceTags(sessions, readouts: readouts, labels: RowLabels(sessions), layouts: byID).isEmpty)
+
+        let shots = try sessions.indices.map { index in
+            let row = SessionListRow(session: sessions[index], readout: readouts[index], ui: IslandUI(), layout: layouts[index])
+                .frame(width: SessionRowLayout.width)
+                .background(Color.black)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(ImageRenderer(content: row).cgImage))
+        }
+        let firstLine = CGRect(x: SessionRowLayout.leading + Metrics.markColumn + SessionRowLayout.contentGap,
+                               y: layouts[0].top, width: layouts[0].titleWidth, height: SessionRowLayout.line)
+        let secondLine = firstLine.offsetBy(dx: 0, dy: SessionRowLayout.line)
+        #expect(shots[0].matches(firstLine, shots[1], firstLine))
+        #expect(!shots[0].matches(secondLine, shots[1], secondLine))
+
+        let shortTitles = sessions.map { session in
+            var short = session
+            short.title = session.id
+            return short
+        }
+        let freeze = FrozenOrder(Metrics.groups(shortTitles), detail: detail, now: now)
+        let held = GlanceRows(sessions, detail: detail, frozen: freeze, now: now)
+        #expect(held.layouts.values.allSatisfy { $0.fit.titleLines == 1 })
+        let tags = RowMeasure.glanceTags(sessions, readouts: readouts, labels: RowLabels(sessions), layouts: held.layouts)
+        #expect(tags.count == 2 && Set(tags.values).count == 2)
+    }
+
+    @Test func liveLayoutReadsEventsAfterTheLastTickWithoutTreatingFutureEventsAsFresh() throws {
+        let tick = at(20)
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(envelope("SessionStart", session: "working", ts: 19), replay: true)
+        store.ingest(envelope("PreToolUse", session: "working", ts: 21, extra: [
+            "tool_name": "Read", "tool_input": ["file_path": "/Projects/IslandView.swift"],
+        ]), replay: true)
+        let now = GlanceRows.liveDate(for: tick, wallClock: at(22))
+        let live = GlanceRows(store.ordered, detail: .standard, frozen: nil, now: now)
+        let readout = try #require(live.readouts["working"])
+        #expect(readout.state == .working && readout.freshness == .fresh(age: 1))
+        #expect(!((try #require(live.layouts["working"])).showsCaption))
+
+        let future = GlanceRows(store.ordered, detail: .standard, frozen: nil,
+                                now: GlanceRows.liveDate(for: tick, wallClock: at(20.5)))
+        #expect(future.readouts["working"]?.state == .unknown)
+        #expect(future.layouts["working"]?.caption == "Unknown")
     }
 
     @Test func promotingAnOlderQuestionKeepsOneRowAndFreezesPriorityUntilThePointerLeaves() throws {

@@ -284,9 +284,7 @@ private let notchBody = [
             for s in g.sessions {
                 let isLeading = s.id == leadingID
                 let plan = SessionRowLayout(s, detail: .standard, promotesQuestion: isLeading)
-                let contentHeight = SessionRowLayout.line * (isLeading ? 3 : 2) + 2
-                // The icon and its 1 pt nudge are top-aligned inside the centered content.
-                centres.append(CGPoint(x: left + 20 + 29, y: y + (plan.height - contentHeight) / 2 + 1 + 29))
+                centres.append(CGPoint(x: left + 20 + 29, y: y + plan.top + 1 + 29))
                 y += plan.height + AgentTreeLayout(session: s, disclosure: .init()).height
             }
             y += Metrics.sectionGap
