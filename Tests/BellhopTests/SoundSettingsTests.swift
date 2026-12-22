@@ -638,7 +638,8 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(PickerTab.library("a") != .library("b"))
     }
 
-    @Test func settingsBodyIsOneFixedHeight() {
-        #expect(SettingsLayout.height == 488)
+    @Test func soundsAndItsPickerHaveOneFixedHeight() {
+        #expect(SettingsLayout.height(for: .main) == 488)
+        #expect(SettingsLayout.height(for: .picker(Self.slot)) == 488)
     }
 }

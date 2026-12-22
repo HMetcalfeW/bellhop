@@ -257,6 +257,13 @@ import Testing
             TargetFrame(target: .jump(id), rect: CGRect(x: centre - 250, y: y, width: 500, height: 56))
         }
 
+        /// A shared edge fully inside the rendered list, regardless of row height.
+        func adjacentRowFrames() throws -> (upper: CGRect, lower: CGRect) {
+            let row = try #require(ui.targets.first { $0.target == .jump("a") }).rect
+            let (upper, lower) = row.divided(atDistance: row.height / 2, from: .minYEdge)
+            return (upper, lower)
+        }
+
         /// Lets the view lay out and the controller's queued re-reads of the pointer run.
         func settleHops(_ condition: String, sourceLocation: SourceLocation = #_sourceLocation,
                         _ until: () -> Bool) async throws {
@@ -551,15 +558,17 @@ import Testing
     @Test func aNudgeAcrossARowEdgeIsThePointerMovingNotTheRows() async throws {
         let rig = try await Rig()
         try await rig.settleStable()
-        rig.ui.targets = [rig.row("a", y: 200), rig.row("b", y: 256)]
+        let (upper, lower) = try rig.adjacentRowFrames()
+        let x = upper.midX, edge = upper.maxY
+        rig.ui.targets = [TargetFrame(target: .jump("a"), rect: upper), TargetFrame(target: .jump("b"), rect: lower)]
         rig.ui.listRegion = nil
         rig.clock.value = 600
-        rig.point(rig.centre, 255.6)
+        rig.point(x, edge - 0.4)
         #expect(rig.ui.hovered == .jump("a"))
         rig.clock.value = 601
-        rig.point(rig.centre, 256.4)  // under two points, over the edge
+        rig.point(x, edge + 0.4)  // under two points, over the edge
         #expect(rig.ui.hovered == .jump("b"))
-        rig.click(rig.centre, 256.4, at: 601.1)
+        rig.click(x, edge + 0.4, at: 601.1)
         await rig.turn()
         #expect(rig.jumps.value == ["b"], "nothing moved but the pointer, so the click is not held back")
     }
@@ -567,15 +576,18 @@ import Testing
     @Test func aNudgeWhileTheRowsReallyMovedIsStillHeldBack() async throws {
         let rig = try await Rig()
         try await rig.settleStable()
-        rig.ui.targets = [rig.row("a", y: 200), rig.row("b", y: 256)]
+        let (upper, lower) = try rig.adjacentRowFrames()
+        let x = upper.midX, edge = upper.maxY
+        rig.ui.targets = [TargetFrame(target: .jump("a"), rect: upper), TargetFrame(target: .jump("b"), rect: lower)]
         rig.ui.listRegion = nil
         rig.clock.value = 700
-        rig.point(rig.centre, 255.6)
+        rig.point(x, edge - 0.4)
         #expect(rig.ui.hovered == .jump("a"))
         rig.clock.value = 701
-        rig.ui.targets = [rig.row("b", y: 200), rig.row("a", y: 256)]  // the rows swapped
-        rig.point(rig.centre, 256.4)
-        rig.click(rig.centre, 256.4, at: 701.1)
+        rig.ui.targets = [TargetFrame(target: .jump("b"), rect: upper), TargetFrame(target: .jump("a"), rect: lower)]
+        rig.point(x, edge + 0.4)
+        #expect(rig.ui.hovered == .jump("a"))
+        rig.click(x, edge + 0.4, at: 701.1)
         await rig.turn()
         #expect(rig.jumps.value.isEmpty)
     }

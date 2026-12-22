@@ -142,14 +142,17 @@ private let setup: [SettingsAction] = [.smart(.pasteKey), .smart(.chooseCommand)
     @Test(arguments: [SmartSettingsDemoState.rootOnDeviceNotReady, .rootOnDeviceNotResponding])
     func theRootRowGainsOneDotBesideItsValue(_ shot: SmartSettingsDemoState) async throws {
         let ear = Metrics.ear(.expanded)
-        let tiles = [16, 56, 112, 152, 192].map { CGRect(x: ear + 20, y: notch.height + CGFloat($0), width: 24, height: 24) }
+        let smartCenterY = notch.height + ExpectedSettingsRootTiles.smartTitles
+        let tiles = ExpectedSettingsRootTiles.rects(ear: ear, notchHeight: notch.height)
         let px = try render(shot.makeModel())
         let extra = await px.scan { s in
             s.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(s.width), height: CGFloat(s.height)), over: 24)
                 .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
         }
+        try #require(!extra.isEmpty, "\(shot): a visible dot")
         let xs = extra.map(\.x), ys = extra.map(\.y)
-        #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "\(shot): one dot")
-        #expect(abs(ys.min()! - (notch.height + 204)) < 6, "on the Smart Titles row")
+        #expect(xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "\(shot): one dot")
+        #expect(abs(ys.min()! - smartCenterY) < 6, "on the Smart Titles row")
+        #expect(xs.min()! > ear + 300, "beside the value")
     }
 }
