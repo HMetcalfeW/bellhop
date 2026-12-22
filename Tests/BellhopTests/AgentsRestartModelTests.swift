@@ -1,5 +1,6 @@
 import BellhopSupport
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -147,6 +148,9 @@ private let everyRestartAction: [AgentsAction] = [
             #expect(page.accepts(action, on: .home), "\(action)")
             #expect(!page.accepts(action, on: .folder), "\(action)")
             #expect(!page.accepts(action, on: list), "\(action)")
+            for other in AgentsTopic.allCases.map(AgentsRoute.topic) + [.list(HarnessRowID("claude.fast"))] {
+                #expect(!page.accepts(action, on: other), "\(action) on \(other)")
+            }
         }
     }
 }
@@ -474,6 +478,24 @@ private let everyRestartAction: [AgentsAction] = [
         #expect(page.restartFooter(for: page.restartLines).hasPrefix("These sessions started before Model changed"))
     }
 
+    @MainActor @Test("the restart notice is drawn under a result on topic and setting pages only")
+    func restartNoticeRoutes() throws {
+        let fakes = twoClaude()
+        let runner = FakeHarnessRunner()
+        let page = livePage(fakes, runner)
+        try write(page, runner, status: "ok")
+        #expect(page.restartNotice != nil)
+        func height(_ route: AgentsRoute) throws -> CGFloat {
+            let view = AgentsWriteResult(model: page, route: route).frame(width: 560)
+                .fixedSize(horizontal: false, vertical: true)
+            return try #require(ImageRenderer(content: view).nsImage).size.height
+        }
+        let (setting, topic) = (try height(.list(HarnessRowID("claude.model"))), try height(.topic(.model)))
+        let (home, folder) = (try height(.home), try height(.folder))
+        #expect(home == folder)
+        #expect(topic >= home + SettingsMetrics.sectionGap && setting >= home + SettingsMetrics.sectionGap)
+    }
+
     @Test("a write that fails records nothing: conflict, refused, readonly, invalid", arguments: [
         "conflict", "refused", "readonly", "invalid", "failed",
     ])
@@ -706,10 +728,10 @@ private let everyRestartAction: [AgentsAction] = [
 // MARK: - The choice page's line
 
 @Suite("AgentsRestartChoiceHint") struct AgentsRestartChoiceHintTests {
-    @Test("one open session says it, and points to the Agents page")
+    @Test("one open session says it, and points to Agent settings")
     func one() {
         let page = agentsRestartPage(AgentsRestartFakes([restartClaude("a")]))
-        #expect(page.restartNotice == "1 open session may still use the old Model. Restart it from the Agents page.")
+        #expect(page.restartNotice == "1 open session may still use the old Model. Restart it from Agent settings.")
     }
 
     @Test("several say how many, and both labels when two settings changed")
@@ -720,7 +742,7 @@ private let everyRestartAction: [AgentsAction] = [
             changes: [SettingsChange(harness: .claude, label: "Model", at: at, exempt: nil),
                       SettingsChange(harness: .claude, label: "Effort", at: at, exempt: nil)])
         #expect(page.restartNotice
-            == "2 open sessions may still use the old Model and Effort. Restart them from the Agents page.")
+            == "2 open sessions may still use the old Model and Effort. Restart them from Agent settings.")
     }
 
     @Test("a busy session counts, an unavailable one does not")

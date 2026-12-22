@@ -106,6 +106,8 @@ enum HarnessConfig {
     /// the hash of, so a write can compare against the very bytes it was shown.
     struct ClaudeLoad {
         let snapshot: HarnessSnapshot
+        /// Every settings file's bytes, highest precedence first.
+        let layers: [(layer: HarnessLayer, data: Data?)]
         let userData: Data?
         /// "ok", "missing" or "invalid".
         let userState: String
@@ -165,8 +167,8 @@ enum HarnessConfig {
         let snapshot = HarnessSnapshot(
             harness: .claude, version: ClaudeSettingsProjection.version(of: layers[userIndex].data), cwd: request.cwd,
             files: files, readings: readings, blind: ["managed", "shellEnvironment", "settingsFlag"])
-        return ClaudeLoad(snapshot: snapshot, userData: layers[userIndex].data, userState: states[userIndex],
-                          userTarget: userFile)
+        return ClaudeLoad(snapshot: snapshot, layers: layers, userData: layers[userIndex].data,
+                          userState: states[userIndex], userTarget: userFile)
     }
 
     /// Opened without blocking and read once: a project's file can be a FIFO, and a blocking open

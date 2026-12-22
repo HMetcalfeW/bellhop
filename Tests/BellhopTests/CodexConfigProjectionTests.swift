@@ -76,7 +76,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
     }
 
     @Test func projectsValuesOriginsAndLayersFromASchemaShapedReply() throws {
-        let snapshot = try #require(project(twoLayers(), cwd: "/Users/you/work/site"))
+        let snapshot = try #require(project(twoLayers(), requirements: ["requirements": NSNull()], cwd: "/Users/you/work/site"))
         #expect(snapshot.v == 1)
         #expect(snapshot.harness == .codex)
         #expect(snapshot.cwd == "/Users/you/work/site")
@@ -99,6 +99,15 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
         #expect(reading(snapshot, "codex.approval")?.value == .string("on-request"))
         #expect(reading(snapshot, "codex.maxThreads")?.value == .int(3))
         #expect(reading(snapshot, "codex.notifications")?.value == .bool(true))
+    }
+
+    @Test func onlyAReadWithNoAnswerAboutRequirementsIsBlindToThem() throws {
+        let unanswered = try #require(project(twoLayers(), requirements: nil))
+        #expect(unanswered.blind == ["requirements"])
+        #expect(unanswered.requirements == nil)
+        for reply in [["requirements": NSNull()], [:], ["requirements": ["allowedWebSearchModes": ["cached"]]]] as [[String: Any]] {
+            #expect(try #require(project(twoLayers(), requirements: reply)).blind == [], "\(reply)")
+        }
     }
 
     @Test func filesListEachLayerThatHasAFileHighestFirst() throws {

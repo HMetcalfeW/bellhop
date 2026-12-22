@@ -233,9 +233,17 @@ private struct SettingsContent: View {
         case .about: SettingsAboutPage(model: model, ui: ui)
         case .agents(let page):
             AgentsSettingsView(model: model.agents, ui: ui, route: page, targets: AgentsTargets { .settings(.agents($0)) },
-                               reveal: model.agentsReveal, scrollsToEnd: model.agentsScroll.toEnd,
+                               reveal: model.agentsReveal, keyFocus: model.agentsKeyFocus,
+                               returned: model.returnedAgentsRow, scrollsToEnd: model.agentsScroll.toEnd,
                                snapshotOffset: model.agentsScroll.offset)
         }
+    }
+}
+
+private extension SettingsModel {
+    var agentsKeyFocus: AgentsAction? {
+        guard case .agents(let action)? = keyFocus else { return nil }
+        return action
     }
 }
 
@@ -245,6 +253,7 @@ private extension AgentsRoute {
         switch self {
         case .home: "home"
         case .folder: "folder"
+        case .topic(let topic): "topic-\(topic.rawValue)"
         case .list: "list"
         }
     }
@@ -317,8 +326,8 @@ struct SettingsHeader: View {
         .frame(height: ui.notch.height)
     }
 
-    /// A title ends by x 172 and truncates at its tail.
-    static let titleWidth: CGFloat = 116
+    /// A title ends by x 174, short of the widest notch, and truncates at its tail.
+    static let titleWidth: CGFloat = 118
 }
 
 /// "● Codex · Finished" at the far side of the camera, in the picker and the editor. It is 160 pt
