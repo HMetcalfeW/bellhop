@@ -284,6 +284,8 @@ final class SettingsModel {
         get { phone.notifications }
         set { phone.notifications = newValue }
     }
+    /// The app's own; a test or a render hands in another.
+    var approvalSocket = ApprovalSocketStatus.app
 
     let store: SoundSettingsStore
     let tones: SoundLibrary
@@ -1062,6 +1064,7 @@ extension SettingsModel {
     /// The hook, login, hover and history state the menu draws, with the saved sound controls read live.
     var systemState: SystemSettingsState {
         var state = system
+        if approvalSocket.failed { state.approvalUnreachable = true }
         state.soundsOn = store.settings.enabled
         state.soundVolumePercent = SoundSettings.percent(store.settings.volume)
         return state

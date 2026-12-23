@@ -374,12 +374,35 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(!blocked.switchEnabled, "turning on still waits for the hooks command")
     }
 
+    @Test func aSocketThatCannotBeOpenedIsSaidFirstWhileASwitchIsOn() {
+        var state = SystemSettingsState.approval(on: [.claude])
+        state.approvalUnreachable = true
+        #expect(SystemRows.approvalFooters(state).map(\.text) ==
+                [SystemRows.approvalUnreachableFooter, SystemRows.approvalFooter, SystemRows.approvalAppliesFooter])
+        #expect(SystemRows.approvalUnreachableFooter ==
+                "Bellhop can’t receive requests right now, so they stay in the agent’s own prompt. Turn the switch off and on to try again.")
+        #expect(SystemRows.approvalRow(agent: .claude, state).switchOn, "the saved switch is left as it was")
+    }
+
+    @Test func aSocketThatCannotBeOpenedIsNotSaidWhenNoSwitchHereIsOn() {
+        var off = SystemSettingsState.approval()
+        off.approvalUnreachable = true
+        var needsHooks = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude])
+        needsHooks.approvalUnreachable = true
+        for state in [off, needsHooks] {
+            #expect(SystemRows.approvalFooters(state).map(\.text) == [SystemRows.approvalFooter])
+        }
+    }
+
     /// The page's height is built from line counts. This is the same text in the same font at the
     /// footer's width, so a longer paragraph or a narrower page cannot clip one unnoticed.
     @Test func everyFooterTakesNoMoreLinesThanTheHeightAllowsFor() {
         let width = 560 - 2 * (SettingsGrid.inset + SettingsGrid.pad)
         let font = NSFont.systemFont(ofSize: 11)
-        let all = SystemRows.approvalFooters(.approval(on: [.claude, .codex]))
+        var unreachable = SystemSettingsState.approval(on: [.claude, .codex])
+        unreachable.approvalUnreachable = true
+        let all = SystemRows.approvalFooters(unreachable)
+        #expect(all.count == 4)
         for footer in all {
             let bounds = (footer.text as NSString).boundingRect(
                 with: CGSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin],

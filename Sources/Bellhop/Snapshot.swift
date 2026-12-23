@@ -1560,6 +1560,9 @@ extension Snapshot {
                                   to: out.appendingPathComponent("\(shot.fileName)-contrast.png"))
             }
         }
+        let unreachable = SettingsModel.demo(.hooksApprovalClaude)
+        unreachable.approvalSocket = ApprovalSocketStatus(failed: true)
+        writeSettingsShot(unreachable, hover: nil, to: out.appendingPathComponent("settings-hooks-approval-unreachable.png"))
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }

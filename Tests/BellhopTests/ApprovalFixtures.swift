@@ -271,6 +271,8 @@ func approvalSettle() async {
 final class ApprovalLog {
     var audit: [RelayAuditEntry] = []
     var listening: [Bool] = []
+    /// Makes every start fail, as a socket that cannot be opened does.
+    var listenFails = false
     var titles: [String: String] = [:]
     /// The agents whose local switch is on, and the sessions the store does not know.
     var localOn: Set<String> = []
@@ -329,7 +331,7 @@ final class ApprovalRig {
             notifications: notifications, presence: presence, clock: scheduler,
             sleep: { try await scheduler.sleep($0) }, randomBytes: randomBytes ?? ApprovalCoordinator.systemRandom,
             title: { log.titles[$0] ?? "" }, audit: { log.audit.append($0) },
-            setListening: { log.listening.append($0) },
+            setListening: { log.listening.append($0); return !($0 && log.listenFails) },
             local: { log.localOn.contains($0) }, sessionKnown: { _, sid in !log.unknownSessions.contains(sid) },
             onLocalChange: { log.localLists.append($0); log.onLocalList?($0) },
             onLocalDecision: { log.localDecisions.append(($0, $1)) }, check: check)

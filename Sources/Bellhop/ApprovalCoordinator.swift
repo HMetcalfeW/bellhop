@@ -1,5 +1,6 @@
 import BellhopSupport
 import Foundation
+import Observation
 
 // The approval path: one waiting hook, two channels that may answer it. The phone channel turns
 // the request into an encrypted request on the paired phone and a signed reply into allow or deny
@@ -12,6 +13,17 @@ import Foundation
 // verified reply to its own request id or for `decideLocally` on a request in the local list;
 // every other end (timeout, error, unknown id, replay, flood, record change, expiry, the waiter
 // leaving, the session moving on) closes it with `nil`, exactly once.
+
+/// Whether Bellhop wants approval requests and could not open the socket they arrive on. The
+/// coordinator writes it and the Hooks page reads it. `app` is the running app's; everything else
+/// makes its own.
+@Observable
+final class ApprovalSocketStatus {
+    static let app = ApprovalSocketStatus()
+    var failed: Bool
+
+    init(failed: Bool = false) { self.failed = failed }
+}
 
 @MainActor
 final class ApprovalCoordinator {
@@ -119,7 +131,8 @@ final class ApprovalCoordinator {
     private let randomBytes: (Int) -> Data
     private let title: (String) -> String
     private let audit: (RelayAuditEntry) -> Void
-    private let setListening: (Bool) -> Void
+    private let setListening: (Bool) -> Bool
+    let socketStatus: ApprovalSocketStatus
     private let local: (String) -> Bool
     private let sessionKnown: (String, String) -> Bool
     private let onLocalChange: ([LocalRequest]) -> Void
@@ -155,7 +168,8 @@ final class ApprovalCoordinator {
          randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
          title: @escaping (String) -> String,
          audit: @escaping (RelayAuditEntry) -> Void,
-         setListening: @escaping (Bool) -> Void,
+         setListening: @escaping (Bool) -> Bool,
+         socketStatus: ApprovalSocketStatus = ApprovalSocketStatus(),
          local: @escaping (String) -> Bool = { _ in false },
          sessionKnown: @escaping (String, String) -> Bool = { _, _ in false },
          onLocalChange: @escaping ([LocalRequest]) -> Void = { _ in },
@@ -174,6 +188,7 @@ final class ApprovalCoordinator {
         self.title = title
         self.audit = audit
         self.setListening = setListening
+        self.socketStatus = socketStatus
         limiter = RateLimiter(clock: clock)
         for agent in Self.agents { lastLocal[agent] = local(agent) }
     }
@@ -796,12 +811,21 @@ final class ApprovalCoordinator {
     }
 
     /// The socket listens while phone approval is armed or local approval is on for any agent, so a
-    /// default install never listens.
+    /// default install never listens. A start that fails leaves `listening` false, so the next change
+    /// of the pairing or a switch tries again. Nothing retries on a timer.
     private func updateListening() {
         let want = armed || Self.agents.contains { local($0) }
-        guard want != listening else { return }
-        listening = want
-        setListening(want)
+        guard want else {
+            guard listening || socketStatus.failed else { return }
+            listening = false
+            socketStatus.failed = false
+            _ = setListening(false)
+            return
+        }
+        guard !listening else { return }
+        listening = setListening(true)
+        if !listening && !socketStatus.failed { log(.relayError, reason: "listen_failed") }
+        socketStatus.failed = !listening
     }
 
     private static func armed(_ config: RelayConfig) -> Bool {
