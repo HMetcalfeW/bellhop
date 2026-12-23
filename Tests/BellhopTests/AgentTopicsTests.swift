@@ -1065,6 +1065,54 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(model?.valueSentence == nil)
     }
 
+    @Test(arguments: [
+        ("codex.sandbox", "danger-full-access", false, true),
+        ("codex.sandbox", "read-only", false, false),
+        ("codex.profile", ":danger-full-access", false, true),
+        ("codex.profile", ":danger-full-access", true, false),
+    ])
+    func accessTopicRowsStayUnconfirmedUntilTheRetryFinishes(id: String, raw: String, ignored: Bool, warns: Bool) throws {
+        let access = reading(id, .string(raw), origin: .managed, locked: true)
+        let snapshot = snap(.codex, ignored ? [access, text("codex.sandbox", "read-only")] : [access])
+        let fake = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        let model = AgentsSettingsModel(store: store, home: "/Users/you")
+        func row() -> AgentTopicRow? { model.topicPage(.permissions)?.rows.first { $0.id.setting == id } }
+
+        model.perform(.tab(.codex))
+        fake.answer(0, 0, harnessJSON(snapshot))
+        let fresh = try #require(row())
+        let spoken = AgentsTopicRowView.spoken(fresh)
+        #expect(fresh.row.value != "Unknown")
+        #expect(fresh.lastKnownWarning == nil)
+        #expect(spoken.contains("from Managed, Locked by managed settings."))
+        #expect(spoken.contains(AgentTopics.profileIgnored) == ignored)
+
+        model.perform(.retry)
+        let refreshing = try #require(row())
+        #expect(AgentsTopicRowView.spoken(refreshing) == spoken)
+        #expect(!refreshing.row.enabled)
+        fake.answer(1, 6)
+        let failed = try #require(row())
+        #expect(failed.row.value == "Unknown")
+        #expect(failed.row.fullValue == "Unknown")
+        #expect(failed.row.origin == nil)
+        #expect(failed.row.locked && !failed.showsLock)
+        #expect(failed.keyAction == .open(HarnessRowID(id)))
+        #expect(failed.lastKnownWarning == (warns ? "Last known · Full access." : nil))
+        let failureSpeech = AgentsTopicRowView.spoken(failed)
+        #expect(failureSpeech.hasPrefix("Unknown, "))
+        #expect(failureSpeech.contains("The latest read failed."))
+        #expect(failureSpeech.contains("Last known · Full access.") == warns)
+        #expect(!failureSpeech.contains("Managed") && !failureSpeech.contains(AgentTopics.profileIgnored))
+
+        model.perform(.retry)
+        #expect(model.pageState == .refreshing)
+        #expect(row() == failed)
+        fake.answer(2, 0, harnessJSON(snapshot))
+        #expect(row() == fresh)
+    }
+
     @Test func homeQualifiesAConflictingPolicyWithoutChangingTheCurrentSandboxWarning() throws {
         let policy = overridden("codex.approval", "never", saved: "on-request")
         var snapshot = snap(.codex, [policy, text("codex.sandbox", "danger-full-access")],
@@ -1072,18 +1120,31 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         let home = try #require(AgentTopics.home(.codex, snapshot, folder: nil).rows.first)
         #expect(!home.projectOverride)
         #expect(home.warnings == [.promptsOff, .fullAccess])
-        #expect(home.lastKnownWarnings == [.promptsOff])
-        #expect(AgentsHomeRowView.spoken(home) == "Last known warning, Prompts off, Full access, "
+        #expect(home.lastKnownWarnings.isEmpty)
+        #expect(home.savedWarning == .promptsOff)
+        #expect(AgentsHomeRowView.spoken(home) == "Saved · Prompts off, Full access, "
             + "The saved value conflicts with managed policy. Commands run without a sandbox.")
-        #expect(reviewRow(policy.id, in: snapshot)?.lastKnownWarning == "Last known · Prompts off.")
+        let approval = try #require(reviewRow(policy.id, in: snapshot))
+        #expect(approval.lastKnownWarning == nil)
+        #expect(approval.savedWarning == "Saved · Prompts off.")
+        #expect(AgentsTopicRowView.spoken(approval).contains("Saved · Prompts off."))
         #expect(reviewRow("codex.sandbox", in: snapshot)?.lastKnownWarning == nil)
+        #expect(reviewRow("codex.sandbox", in: snapshot)?.savedWarning == nil)
 
         snapshot.readings[1] = overridden("codex.sandbox", "danger-full-access", saved: "workspace-write")
         let independent = try #require(AgentTopics.home(.codex, snapshot, folder: nil).rows.first)
         #expect(independent.projectOverride)
         #expect(AgentsHomeRowView.spoken(independent).contains(AgentTopics.projectOverrideTag))
-        #expect(independent.lastKnownWarnings == [.promptsOff])
+        #expect(independent.lastKnownWarnings.isEmpty)
+        #expect(independent.savedWarning == .promptsOff)
         #expect(independent.warnings == home.warnings)
+
+        let stale = try #require(AgentTopics.home(.codex, snapshot, folder: nil, stale: true).rows.first)
+        #expect(stale.lastKnownWarnings == [.promptsOff, .fullAccess])
+        #expect(stale.savedWarning == nil)
+        let staleApproval = try #require(reviewRow(policy.id, in: snapshot, stale: true))
+        #expect(staleApproval.savedWarning == nil)
+        #expect(staleApproval.lastKnownWarning == "Last known · Prompts off.")
     }
 
     @Test func aFailedFolderRefreshHidesUnconfirmedOverrideBadgesUntilAMatchingReadSucceeds() throws {
@@ -1101,6 +1162,8 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         fake.answer(0, 0, harnessJSON(snapshot))
         let confirmed = try #require(model.home)
         #expect(confirmed.rows.filter(\.projectOverride).map(\.topic) == [.permissions, .model])
+        let confirmedModel = try #require(confirmed.rows.first { $0.topic == .model })
+        #expect(confirmedModel.sentence == "Your default is Opus. Changing it won’t affect this project.")
 
         model.perform(.retry)
         #expect(model.home == confirmed, "the last successful read still holds while refreshing")
@@ -1110,6 +1173,9 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(failed.rows.allSatisfy { !$0.projectOverride })
         #expect(failed.rows.allSatisfy { !AgentsHomeRowView.spoken($0).contains(AgentTopics.projectOverrideTag) })
         #expect(failed.rows.first?.sentence == "The latest read failed.")
+        let failedModel = try #require(failed.rows.first { $0.topic == .model })
+        #expect(failedModel.sentence == explanation("claude.model"))
+        #expect(!AgentsHomeRowView.spoken(failedModel).contains("Changing it won’t affect this project."))
 
         model.perform(.retry)
         #expect(model.home == failed, "a retry does not confirm the old overrides")

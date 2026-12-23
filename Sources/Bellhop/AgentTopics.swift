@@ -56,6 +56,7 @@ struct AgentHomeRow: Equatable, Identifiable {
     /// Each is drawn with a dot of its own.
     let warnings: [AgentWarning]
     var lastKnownWarnings: [AgentWarning] = []
+    var savedWarning: AgentWarning? = nil
     let projectOverride: Bool
     var id: AgentsTopic { topic }
 }
@@ -69,6 +70,8 @@ struct AgentTopicRow: Equatable, Identifiable {
     let row: AgentRow
     let explanation: String?
     var lastKnownWarning: String? = nil
+    var savedWarning: String? = nil
+    var showsLock = true
     /// The setting whose page the row opens; nil for a row that states a fact and opens nothing.
     let detail: HarnessRowID?
     let keyAction: AgentsAction?
@@ -129,6 +132,7 @@ enum AgentTopics {
     static let neverWithoutSandbox = "Codex won’t ask for approval. Its commands run without a sandbox."
     static let rulesExplanation = "Open sessions pick up rule changes at once."
     static let profileIgnored = "Codex ignores the permission profile wherever Sandbox is set."
+    static let codexAccessSettings: Set<String> = ["codex.sandbox", "codex.profile"]
     static let claudeModelFoldHint = "Model availability and the older effort setting."
     static let readOnlyNote = "Read-only"
     static let lockedNote = "Locked by managed settings."
@@ -190,6 +194,7 @@ enum AgentTopics {
             return AgentHomeRow(topic: topic, title: topic.title, value: fact.value, valueIsFallback: fact.fallback,
                                 sentence: fact.sentence, warnings: fact.warnings,
                                 lastKnownWarnings: fact.lastKnownWarnings,
+                                savedWarning: fact.savedWarning,
                                 projectOverride: !stale && hasProjectOverride(topic, snapshot))
         }
         return AgentHomePage(rows: rows, note: sourceNote(harness, snapshot, folder: folder))
@@ -201,12 +206,13 @@ enum AgentTopics {
         var sentence: String?
         var warnings: [AgentWarning] = []
         var lastKnownWarnings: [AgentWarning] = []
+        var savedWarning: AgentWarning?
     }
 
     private static func fact(_ topic: AgentsTopic, _ harness: AgentHarness, _ snapshot: HarnessSnapshot, stale: Bool) -> Fact {
         switch topic {
         case .permissions: permissionsFact(harness, snapshot, stale: stale)
-        case .model: modelFact(harness, snapshot)
+        case .model: modelFact(harness, snapshot, stale: stale)
         case .context: harness == .claude ? claudeContextFact(snapshot) : codexContextFact(snapshot)
         case .subagents: subagentsFact(harness, snapshot)
         case .tools: harness == .claude ? claudeToolsFact(snapshot) : codexToolsFact(snapshot)
@@ -226,9 +232,11 @@ enum AgentTopics {
         let visibility = harness == .codex && snapshot.blind.contains("managed") ? " " + codexRequirementsGap : ""
         if let issue = review?.issue, issue != .unfamiliarValue {
             let incomplete = reviewReadIssue(snapshot, stale: stale) != nil
-            let lastKnown = warnings.filter { incomplete || $0 == .promptsOff }
+            let savedWarning: AgentWarning? = issue == .policyConflict && warnings.contains(.promptsOff) ? .promptsOff : nil
+            let lastKnown = warnings.filter { incomplete || ($0 == .promptsOff && $0 != savedWarning) }
             let access = warnings.contains(.fullAccess) && !incomplete ? " Commands run without a sandbox." : ""
-            return Fact(sentence: issue.sentence + access + visibility, warnings: warnings, lastKnownWarnings: lastKnown)
+            return Fact(sentence: issue.sentence + access + visibility, warnings: warnings, lastKnownWarnings: lastKnown,
+                        savedWarning: savedWarning)
         }
         var sentence = sentenceInEffect(id, value, snapshot) ?? unknownAsk
         if harness == .claude, value == .string("auto"),
@@ -251,10 +259,10 @@ enum AgentTopics {
         return Fact(value: name, sentence: sentence + visibility, warnings: warnings)
     }
 
-    private static func modelFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+    private static func modelFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, stale: Bool) -> Fact {
         guard let setting = HarnessCatalog.setting("\(harness.rawValue).model"),
               let row = AgentRows.settingRows(setting, in: snapshot).first else { return Fact() }
-        let sentence = overriddenDefault(setting, snapshot)
+        let sentence = (stale ? nil : overriddenDefault(setting, snapshot))
             ?? effortSentence(harness, snapshot)
             ?? setting.explanation
         return Fact(value: row.value, fallback: row.valueIsUnset, sentence: sentence)
@@ -457,16 +465,24 @@ enum AgentTopics {
         var keyAction = detail.map(AgentsAction.open)
         if case .toggle? = row.action { keyAction = row.action }
         let review = reviewStatus(row.id.setting, snapshot, stale: stale)
-        let uncertain = review?.issue != nil || reviewReadIssue(snapshot, stale: stale) != nil
-        let lastKnown = uncertain ? lastKnownWarning(row.warning) : nil
-        if let review {
-            row = AgentRow(id: row.id, label: review.title, value: review.value, fullValue: review.value,
-                           valueIsUnset: review.isDefault, origin: review.issue == nil ? row.origin : nil,
-                           warning: row.warning, locked: !stale && row.locked, opens: row.opens,
+        let readIssue = reviewReadIssue(snapshot, stale: stale)
+        let accessIssue = codexAccessSettings.contains(row.id.setting) ? readIssue : nil
+        let conflict = review?.issue == .policyConflict
+        let uncertain = review?.issue != nil || readIssue != nil
+        let lastKnown = uncertain && !conflict ? lastKnownWarning(row.warning) : nil
+        let savedWarning = conflict ? row.warning.flatMap(AgentRows.phrase).map { "Saved · \($0)." } : nil
+        if review != nil || accessIssue != nil {
+            let value = review?.value ?? "Unknown"
+            let origin = review?.issue == nil && accessIssue == nil ? row.origin : nil
+            row = AgentRow(id: row.id, label: review?.title ?? row.label, value: value, fullValue: value,
+                           valueIsUnset: review?.isDefault == true, origin: origin,
+                           warning: row.warning, locked: row.locked, opens: row.opens,
                            control: row.control, enabled: row.enabled, saving: row.saving)
         }
-        let text = review?.topicSentence ?? explanation(row.id, snapshot)
-        return AgentTopicRow(row: row, explanation: text, lastKnownWarning: lastKnown, detail: detail, keyAction: keyAction)
+        let text = review?.topicSentence ?? accessIssue?.sentence ?? explanation(row.id, snapshot)
+        let showsLock = readIssue == nil || (review == nil && accessIssue == nil)
+        return AgentTopicRow(row: row, explanation: text, lastKnownWarning: lastKnown, savedWarning: savedWarning,
+                             showsLock: showsLock, detail: detail, keyAction: keyAction)
     }
 
     private static func lastKnownWarning(_ warning: AgentWarning?) -> String? {

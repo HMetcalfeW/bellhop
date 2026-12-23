@@ -419,6 +419,33 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(!during.isEqual(to: before), "the inline checking message is visible")
     }
 
+    @Test(arguments: [("codex.sandbox", "read-only"), ("codex.profile", ":read-only")])
+    func cachedRefreshShowsInlineCheckingOnCodexAccessDetails(setting: String, raw: String) throws {
+        let id = HarnessRowID(setting)
+        let reading = HarnessReading(id: setting, value: .string(raw), origin: .user,
+                                     layers: [HarnessLayerValue(layer: .user, value: .string(raw))])
+        let snapshot = HarnessSnapshot(harness: .codex, version: "sha256:test", readings: [reading])
+        let fake = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        let model = AgentsSettingsModel(store: store, home: "/Users/you")
+        model.perform(.tab(.codex))
+        fake.answer(0, 0, harnessJSON(snapshot))
+        let page = try #require(model.detail(id))
+        #expect(page.reviewScope == nil)
+        #expect(page.metaNote == AgentTopics.readOnlyNote)
+
+        let before = try render(model, route: .list(id))
+        model.perform(.retry)
+        try #require(model.pageState == .refreshing)
+        #expect(model.detail(id) == page)
+        let during = try render(model, route: .list(id))
+        let groups = groupRuns(before)
+        let first = try #require(groups.first)
+        #expect(groupRuns(during) == groups)
+        let details = CGRect(x: ear + 65, y: pageTop, width: 220, height: first.lowerBound - pageTop)
+        #expect(!during.matches(details, before, details), "checking is visible in the detail text")
+    }
+
     @Test func aStaleReadHasItsStatusLineWhereAFailedOneDoes() throws {
         let stale = try #require(dots(in: try shot(.failedStale)).first)
         let failed = try #require(dots(in: try shot(.failed)).first)

@@ -130,12 +130,16 @@ struct AgentsHomeRowView: View {
             parts.append(lastKnown.count == 1 ? "Last known warning" : "Last known warnings")
             parts += lastKnown
         }
-        parts += row.warnings.filter { !row.lastKnownWarnings.contains($0) }.compactMap(AgentRows.phrase)
+        parts += row.warnings.filter { !row.lastKnownWarnings.contains($0) }.compactMap { warningLabel($0, in: row) }
         if !row.value.isEmpty { parts.append(row.value) }
         if row.valueIsFallback { parts.append("No value in visible settings") }
         if row.projectOverride { parts.append(AgentTopics.projectOverrideTag) }
         if let sentence = row.sentence { parts.append(sentence) }
         return parts.joined(separator: ", ")
+    }
+
+    private static func warningLabel(_ warning: AgentWarning, in row: AgentHomeRow) -> String? {
+        AgentRows.phrase(warning).map { row.savedWarning == warning ? "Saved · \($0)" : $0 }
     }
 
     private var sentence: String? {
@@ -172,7 +176,7 @@ struct AgentsHomeRowView: View {
                             SettingsDot(color: SettingsTint.dot(.amber))
                                 .padding(.leading, index == 0 ? 0 : 12)
                                 .padding(.trailing, 6)
-                            Text(AgentRows.phrase(warning) ?? "")
+                            Text(Self.warningLabel(warning, in: row) ?? "")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.text2)
                                 .lineLimit(1)
@@ -256,9 +260,9 @@ struct AgentsTopicRowView: View {
         var parts: [String] = []
         if case .toggle? = row.control {} else { parts.append(row.fullValue) }
         if row.valueIsUnset { parts.append("No value in visible settings") }
-        if let phrase = item.lastKnownWarning ?? row.warning.flatMap(AgentRows.phrase) { parts.append(phrase) }
+        if let phrase = item.savedWarning ?? item.lastKnownWarning ?? row.warning.flatMap(AgentRows.phrase) { parts.append(phrase) }
         if let origin = row.origin { parts.append("from \(origin)") }
-        if row.locked { parts.append(AgentTopics.lockedNote) }
+        if item.showsLock && row.locked { parts.append(AgentTopics.lockedNote) }
         if row.saving { parts.append("saving") }
         if let explanation = item.explanation { parts.append(explanation) }
         return parts.joined(separator: ", ")
@@ -322,14 +326,14 @@ struct AgentsTopicRowView: View {
                 } else if let origin {
                     meta(origin)
                 }
-                if row.locked {
+                if item.showsLock && row.locked {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 9))
                         .foregroundStyle(SettingsText.tertiary(hot: hot))
                         .padding(.leading, SettingsGrid.gap)
                 }
             }
-            let explanation = [item.lastKnownWarning, item.explanation].compactMap { $0 }.joined(separator: " ")
+            let explanation = [item.savedWarning ?? item.lastKnownWarning, item.explanation].compactMap { $0 }.joined(separator: " ")
             if !explanation.isEmpty {
                 Text(explanation)
                     .font(.system(size: 11))
@@ -574,17 +578,21 @@ struct AgentsDetailPageView: View {
 
     @ViewBuilder
     private func content(_ page: AgentDetailPage) -> some View {
+        let checking = model.pageState == .refreshing
         if let heading = page.heading {
             AgentsPageText(text: heading, size: 13, weight: .semibold, color: Theme.text1, top: 0)
                 .accessibilityAddTraits(.isHeader)
         }
         AgentsPageText(text: page.meta, top: page.heading == nil ? 0 : 4)
-        if let note = page.metaNote { AgentsPageText(text: note, top: 2) }
+        if let note = page.metaNote {
+            AgentsPageText(text: note, top: 2, checking: checking && page.reviewScope == nil
+                           && AgentTopics.codexAccessSettings.contains(id.setting))
+        }
         AgentsPageText(text: page.explanation, size: 13, color: Theme.text1, top: 8)
         if let sentence = page.valueSentence { AgentsPageText(text: sentence, size: 13, color: Theme.text1) }
         if let timing = page.timing { AgentsPageText(text: timing, color: Theme.text2, top: 6) }
         if let scope = page.reviewScope {
-            AgentsPageText(text: scope, color: Theme.text2, top: 2, checking: model.pageState == .refreshing)
+            AgentsPageText(text: scope, color: Theme.text2, top: 2, checking: checking)
         }
         if let visibility = page.reviewVisibility { AgentsPageText(text: visibility, top: 2) }
         AgentsPageStatus(model: model, ui: ui, targets: targets)
