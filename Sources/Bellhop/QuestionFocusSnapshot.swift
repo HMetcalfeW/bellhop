@@ -3,6 +3,7 @@ import Foundation
 enum QuestionFocusSnapshot {
     case standard
     case excerpt
+    case recovery
     case possiblyStale
     case ended
     case index
@@ -25,10 +26,11 @@ enum QuestionFocusSnapshot {
         let queue = QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
         ui.questionSelection.begin(in: queue.ids, restoring: false)
         switch self {
-        case .excerpt:
+        case .excerpt, .recovery:
             ui.availableQuestionWidth = 410
             if let excerpt = queue.entries.first(where: \.isClipped) {
                 ui.questionSelection.select(excerpt.id, in: queue.ids)
+                if self == .recovery { ui.questionRecovery = QuestionFocusRecovery(id: excerpt.id, issue: .appUnavailable) }
             }
         case .possiblyStale:
             if let stale = queue.entries.first(where: \.possiblyStale) {

@@ -3637,7 +3637,9 @@ final class IslandController: NSObject {
         questionReturnGeneration = nil
         ui.questionSelection.begin(in: queue.ids, restoring: restoring)
         if let selection { ui.questionSelection.select(selection, in: queue.ids) }
-        let focus = ui.questionSelection.current(in: queue.ids).map(IslandFocus.questionWording) ?? .heading
+        let focus = ui.questionSelection.selected.map { id in
+            queue.ids.contains(id) ? IslandFocus.questionWording(id) : .questionEnded(id)
+        } ?? .heading
         ui.navigationFocus = IslandFocusRequest(focus: focus)
         syncJumpHints()
         syncArming()
@@ -3697,15 +3699,14 @@ final class IslandController: NSObject {
     private func moveQuestionSelection(by delta: Int) {
         guard !externalActionsBlocked() else { return }
         let queue = questionQueue
-        if !ui.questionSelection.isReading {
+        guard let id = ui.questionSelection.current(in: queue.ids) else {
             let rows: [IslandTarget] = queue.ids.map { .question(.select($0)) }
             if let target = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) {
                 selectWithKeyboard(target)
             }
             return
         }
-        guard let id = ui.questionSelection.current(in: queue.ids),
-              let adjacent = queue.neighbour(of: id, by: delta) else { return }
+        guard let adjacent = queue.neighbour(of: id, by: delta) else { return }
         perform(.question(.step(from: id, to: adjacent)))
     }
 

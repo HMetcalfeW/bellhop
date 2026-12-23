@@ -148,7 +148,7 @@ struct QuestionFocusLayout {
     static func height(_ ui: IslandUI, hasQuestions: Bool) -> CGFloat {
         let preferred: CGFloat
         if ui.questionSelection.isReading {
-            preferred = width(ui) < narrowWidth ? 446 : 352
+            preferred = width(ui) < narrowWidth ? 458 : 352
         } else {
             preferred = hasQuestions ? 218 : 80
         }
@@ -156,7 +156,7 @@ struct QuestionFocusLayout {
     }
 
     static func readerHeight(_ height: CGFloat, ui: IslandUI) -> CGFloat {
-        let preferred: CGFloat = width(ui) < narrowWidth ? 320 : 226
+        let preferred: CGFloat = width(ui) < narrowWidth ? 332 : 226
         return min(preferred, max(0, height - min(126, height * 0.25)))
     }
 }
@@ -189,7 +189,7 @@ struct QuestionFocusHeader: View {
 struct QuestionFocusView: View {
     let ui: IslandUI
     let queue: QuestionFocusQueue
-    let sessions: [String: AgentSession]
+    let store: SessionStore
     let now: Date
     @Environment(\.bellhopSnapshot) private var snapshot
 
@@ -221,6 +221,16 @@ struct QuestionFocusView: View {
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: height, alignment: .top)
+        .onChange(of: endedSelection) { _, id in
+            guard !snapshot, ui.mode == .expanded, ui.destination == .questions, !ui.privacy.masksDetails, let id else { return }
+            ui.navigationFocus?.cancel()
+            ui.navigationFocus = IslandFocusRequest(focus: .questionEnded(id))
+        }
+    }
+
+    private var endedSelection: QuestionIndex.Entry.ID? {
+        guard ui.questionSelection.isReading, let id = ui.questionSelection.selected, !queue.ids.contains(id) else { return nil }
+        return id
     }
 
     private var countHeading: String {
@@ -256,7 +266,7 @@ struct QuestionFocusView: View {
 
     private func indexRow(_ entry: QuestionIndex.Entry) -> some View {
         let target = IslandTarget.question(.select(entry.id))
-        let session = sessions[entry.sessionID]
+        let session = store.sessions[entry.sessionID]
         return HStack(spacing: 8) {
             Image(systemName: "circle")
                 .font(.system(size: 8, weight: .medium))
@@ -267,10 +277,13 @@ struct QuestionFocusView: View {
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)
                     .foregroundStyle(Theme.text1)
-                Text("\(session?.displayTitle ?? "New session") · \(queue.label(for: entry))")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.text2)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("\(session?.displayTitle ?? "New session") · \(queue.label(for: entry))")
+                        .lineLimit(1)
+                    if entry.isClipped { Text("· Excerpt").fixedSize() }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.text2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Text(age(entry))
@@ -291,15 +304,18 @@ struct QuestionFocusView: View {
         let entry = queue.entries.first { $0.id == id }
         let recovery = entry.flatMap { item in ui.questionRecovery.flatMap { $0.id == item.id ? $0 : nil } }
         return VStack(alignment: .leading, spacing: 8) {
-            if let entry { readerHeader(entry) }
-            readerContent(entry, recovery: recovery)
+            if let entry {
+                readerHeader(entry)
+            } else if let context = id.context, store.sessionContext(for: id.sessionID) == context,
+                      let title = store.sessions[id.sessionID]?.displayTitle {
+                ownerTitle(title)
+            }
+            readerContent(entry, id: id)
                 .id(id)
             if entry?.isClipped == true {
-                Text("Open the session to read the full question.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.text2)
-                    .fixedSize(horizontal: false, vertical: true)
+                readerNotice("Open the session to read the full question.")
             }
+            if let recovery { readerNotice(recovery.message) }
             Divider().overlay(Theme.hairline)
             readerActions(entry, recovery: recovery)
                 .frame(height: 28, alignment: .leading)
@@ -310,19 +326,30 @@ struct QuestionFocusView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.hairline).allowsHitTesting(false))
     }
 
+    private func readerNotice(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.text2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func ownerTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Theme.text1)
+            .lineLimit(2)
+            .accessibilityAddTraits(.isHeader)
+    }
+
     private func readerHeader(_ entry: QuestionIndex.Entry) -> some View {
-        let session = sessions[entry.sessionID]
+        let session = store.sessions[entry.sessionID]
         let source = asker(entry, in: session)
         let sourceAndStatus = entry.possiblyStale
             ? "\(RowText.possiblyStale) · \(age(entry))\n\(source)"
             : "\(source) · \(age(entry)) waiting"
         return HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(session?.displayTitle ?? "New session")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.text1)
-                    .lineLimit(2)
-                    .accessibilityAddTraits(.isHeader)
+                ownerTitle(session?.displayTitle ?? "New session")
                 Text(sourceAndStatus)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text2)
@@ -343,33 +370,25 @@ struct QuestionFocusView: View {
     }
 
     @ViewBuilder
-    private func readerContent(_ entry: QuestionIndex.Entry?, recovery: QuestionFocusRecovery?) -> some View {
-        let content = VStack(alignment: .leading, spacing: 8) {
-            if let entry {
-                wording(entry)
-                    .accessibilityElement(children: .combine)
-                    .modifier(IslandAccessibilityFocus(destination: .questionWording(entry.id)))
-                if let recovery {
-                    Text(recovery.message)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.text2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+    private func readerContent(_ entry: QuestionIndex.Entry?, id: QuestionIndex.Entry.ID) -> some View {
+        if let entry {
+            let content = wording(entry)
+                .accessibilityElement(children: .combine)
+                .modifier(IslandAccessibilityFocus(destination: .questionWording(entry.id)))
+            if snapshot {
+                // ImageRenderer draws the same wording at the top of a static viewport.
+                content.frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading).clipped()
             } else {
-                Text("This request ended.")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(Theme.text1)
-                    .accessibilityAddTraits(.isHeader)
+                ScrollView(.vertical) { content.background { scrollViewport } }
+                    .scrollBounceBehavior(.basedOnSize)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-
-        if snapshot {
-            // ImageRenderer draws the same wording at the top of a static viewport.
-            content.frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading).clipped()
         } else {
-            ScrollView(.vertical) { content.background { scrollViewport } }
-                .scrollBounceBehavior(.basedOnSize)
+            Text("This request ended.")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Theme.text1)
+                .accessibilityAddTraits(.isHeader)
+                .modifier(IslandAccessibilityFocus(destination: .questionEnded(id)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 

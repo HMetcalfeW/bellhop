@@ -321,6 +321,9 @@ enum Snapshot {
         let narrow = Shot(name: "20-questions-narrow-excerpt", store: QuestionFocusSnapshot.store(now: now, long: true),
                           history: history, mode: .expanded, questions: .excerpt, referenceDate: now,
                           appearance: AppearancePreferences(palette: .dune))
+        let recovery = Shot(name: "20-questions-recovery", store: QuestionFocusSnapshot.store(now: now, long: true),
+                            history: history, mode: .expanded, questions: .recovery, referenceDate: now,
+                            appearance: AppearancePreferences(palette: .dune))
         let empty = Shot(name: "20-questions-empty", store: inlineStore(),
                          history: history, mode: .expanded, questions: .empty, referenceDate: now)
         let mixed = QuestionFocusSnapshot.staleStore(now: now)
@@ -330,9 +333,9 @@ enum Snapshot {
                           finderQuery: "is:question ", referenceDate: now, placement: placement)
         let ended = Shot(name: "20-questions-ended", store: QuestionFocusSnapshot.store(now: now),
                          history: history, mode: .expanded, questions: .ended, referenceDate: now)
-        let index = Shot(name: "20-questions-index", store: QuestionFocusSnapshot.store(now: now),
+        let index = Shot(name: "20-questions-index", store: QuestionFocusSnapshot.store(now: now, long: true),
                          history: history, mode: .expanded, questions: .index, referenceDate: now)
-        return standard + [narrow, empty, stale, ended, index, finder]
+        return standard + [narrow, recovery, empty, stale, ended, index, finder]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
