@@ -290,20 +290,13 @@ import Testing
     @Test func cancellationFinishesOnlyItsOwnRequest() async throws {
         let home = try fixture()
         defer { try? FileManager.default.removeItem(at: home) }
-        let fifo = home.appendingPathComponent("release")
-        try #require(mkfifo(fifo.path, 0o600) == 0)
-        let fifoFD = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
-        try #require(fifoFD >= 0)
-        let release = FileHandle(fileDescriptor: fifoFD, closeOnDealloc: true)
-        defer {
-            try? release.write(contentsOf: Data("release\n".utf8))
-            try? FileManager.default.removeItem(at: fifo)
-            try? release.close()
-        }
+        // Lets the hook end if the test fails before cancelling it.
+        let release = home.appendingPathComponent("release").path
+        defer { FileManager.default.createFile(atPath: release, contents: nil) }
         let hook = try script("hook", in: home, """
         trap ': > "$HOME/stopped"; exit 0' TERM
         : > "$HOME/ready"
-        IFS= read -r _ <> "$HOME/release"
+        \(fixtureWait(release: "\"$HOME/release\""))
         """)
         let ready = home.appendingPathComponent("ready").path
         let stopped = home.appendingPathComponent("stopped").path

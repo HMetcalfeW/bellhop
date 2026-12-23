@@ -759,13 +759,11 @@ private final class Rig {
         return p.processIdentifier
     }
 
-    /// A live process that is not our child, so ending it leaves no zombie behind. It blocks reading a
-    /// pipe nobody writes to, so only a kill ends it, and its command line names a path under `dir`,
-    /// which is how the run-level guard finds one that outlives its test.
+    /// A live process that is not our child, so ending it leaves no zombie behind. While this process
+    /// lives only a kill ends it, and its command line names a path under `dir`, which is how the
+    /// run-level guard finds one that outlives its test.
     private func livePid(in dir: URL) throws -> Int32 {
-        let pipe = dir.appendingPathComponent("hold")
-        try #require(mkfifo(pipe.path, 0o600) == 0, "mkfifo failed with errno \(errno)")
-        try write("#!/bin/sh\nread _ < '\(pipe.path)'\n", to: "hold.sh", in: dir)
+        try write("#!/bin/sh\n\(fixtureWait())\n", to: "hold.sh", in: dir)
         let p = Process()
         let out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")

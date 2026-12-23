@@ -20,9 +20,9 @@ private final class FakeAgyHook {
         case "$1" in
           agy-statusline-status)
             if mv "$dir/hold" "$dir/held" 2>/dev/null; then
-              trap 'echo > "$dir/finished"' EXIT
-              echo > "$dir/started"
-              cat "$dir/gate" > /dev/null
+              trap ': > "$dir/finished"' EXIT
+              : > "$dir/started"
+              \(fixtureWait(release: "\"$dir/gate\""))
             fi
             case "$state" in installed|locked-on) exit 0;; absent|locked-off) exit 1;; custom) exit 2;; *) exit 3;; esac ;;
           agy-statusline-install)
@@ -51,37 +51,24 @@ private final class FakeAgyHook {
             .split(separator: "\n").map(String.init)
     }
 
-    /// The next status read answers with the state it saw, then waits on a pipe until `releaseHeldRead`;
-    /// the pipes order the test against the process without a pause.
+    /// The next status read answers with the state it saw, then waits until `releaseHeldRead`;
+    /// marker files order the test against the process.
     func holdNextStatusRead() {
-        for name in ["started", "gate", "finished"] { mkfifo(dir.appendingPathComponent(name).path, 0o600) }
+        for name in ["started", "gate", "finished"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
         FileManager.default.createFile(atPath: dir.appendingPathComponent("hold").path, contents: Data())
     }
 
-    func heldReadStarted() async { await through("started", writing: false) }
+    func heldReadStarted() async { await appears("started") }
 
     /// Lets the held read finish, and returns once its process is exiting.
     func releaseHeldRead() async {
-        await through("gate", writing: true)
-        await through("finished", writing: false)
+        FileManager.default.createFile(atPath: dir.appendingPathComponent("gate").path, contents: Data())
+        await appears("finished")
     }
 
-    private func through(_ pipe: String, writing: Bool) async {
-        let file = dir.appendingPathComponent(pipe).path
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global().async {
-                if writing {
-                    let handle = FileHandle(forWritingAtPath: file)
-                    try? handle?.write(contentsOf: Data("\n".utf8))
-                    try? handle?.close()
-                } else {
-                    let handle = FileHandle(forReadingAtPath: file)
-                    _ = try? handle?.readToEnd()
-                    try? handle?.close()
-                }
-                done.resume()
-            }
-        }
+    private func appears(_ name: String) async {
+        let file = dir.appendingPathComponent(name).path
+        while !FileManager.default.fileExists(atPath: file) { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
     init(state: String) {

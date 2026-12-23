@@ -325,9 +325,9 @@ private final class Harness {
         return try #require(rig.details().last)
     }
 
-    /// A `tail -f` of a file in the run's directory, started through `Run.detached` the way the app starts
-    /// children. It runs until `end()` or `terminate()`; its arguments name that directory, so the run's
-    /// cleanup finds it if the test is killed.
+    /// A shell started through `Run.detached` the way the app starts children. While this process lives it
+    /// runs until `end()` or `terminate()`; its arguments name a file in the run's directory, so the run's
+    /// cleanup finds it too.
     @MainActor
     final class Child {
         private(set) var exited = false
@@ -341,7 +341,7 @@ private final class Harness {
         }
 
         func start() {
-            Run.detached("/usr/bin/tail", ["-f", file], handle: handle) { [self] _, _ in
+            Run.detached("/bin/sh", ["-c", fixtureWait(), file], handle: handle) { [self] _, _ in
                 exited = true
                 waiting?.resume()
                 waiting = nil
