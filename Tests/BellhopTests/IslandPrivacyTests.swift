@@ -254,6 +254,59 @@ struct IslandPrivacyTests {
         #expect(rig.ui.finderOpen)
     }
 
+    private struct SurfaceIdentityProbe: View {
+        let mode: IslandMode
+        @State private var identity = UUID()
+
+        var body: some View {
+            Text(verbatim: "fixture-\(mode)-\(identity.uuidString)")
+        }
+    }
+
+    @Test func shareActionFollowsTheModeWithoutRemountingTheLiveSurface() async throws {
+        let size = CGSize(width: 540, height: 100)
+        func fixture(_ mode: IslandMode) -> some View {
+            SurfaceIdentityProbe(mode: mode)
+                .modifier(IslandSurface(size: size, mode: mode, housing: .zero, preferences: .classic))
+                .modifier(IslandShareAccessibility(available: mode == .expanded))
+                .transformEnvironment(\.accessibilityEnabled) { $0 = true }
+                .transaction { $0.disablesAnimations = true }
+        }
+
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: fixture(.expanded))
+        window.contentView = host
+        defer { withExtendedLifetime(window) {} }
+
+        func present(_ mode: IslandMode, source: SourceLocation = #_sourceLocation) async throws -> UUID {
+            host.rootView = fixture(mode)
+            let prefix = "fixture-\(mode)-"
+            for _ in 0..<60 {
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+                _ = host.fittingSize
+                let label = accessibilityText(in: host).first { $0.hasPrefix(prefix) }
+                if let label, (shareAccessibilityAction(in: host) != nil) == (mode == .expanded) {
+                    return try #require(UUID(uuidString: String(label.dropFirst(prefix.count))), sourceLocation: source)
+                }
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+            Issue.record("Waiting for the \(mode) surface and its accessibility actions", sourceLocation: source)
+            throw CancellationError()
+        }
+
+        let opened = try await present(.expanded)
+        let closed = try await present(.collapsed)
+        let reopened = try await present(.expanded)
+        let peek = try await present(.peek)
+        #expect(closed == opened)
+        #expect(reopened == opened)
+        #expect(peek == opened)
+    }
+
     private func shareAccessibilityAction(in view: NSView) -> NSAccessibilityCustomAction? {
         accessibilityNodes(in: view).lazy.compactMap {
             accessibilityValue("accessibilityCustomActions", of: $0) as? [NSAccessibilityCustomAction]

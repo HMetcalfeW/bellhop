@@ -471,7 +471,7 @@ import Testing
                 "only Turn Off carries the question's clock")
     }
 
-    @Test func reopeningSettingsOntoARememberedPageRestartsThePageChangeGuard() {
+    @Test func reopeningTheSettingsMenuRestartsThePageChangeGuard() {
         let rig = Rig()
         let clock = Box<TimeInterval>(1000)
         rig.c.uptime = { clock.value }
@@ -483,10 +483,10 @@ import Testing
         rig.c.set(.collapsed)
         rig.c.set(.expanded, opener: .click)
         clock.value += 1
-        rig.c.perform(.settings(.open))  // the kept page comes back with the route unchanged
-        #expect(rig.c.settingsModel?.route == .about)
+        rig.c.perform(.settings(.open))
+        #expect(rig.c.settingsModel?.route == .root)
         clock.value += 0.1
-        #expect(rig.c.settingsChangeSince(clock.value, for: quit)! < Motion.rowClickGuard)
+        #expect(rig.c.settingsChangeSince(clock.value, for: .settings(.openPage(.about)))! < Motion.rowClickGuard)
     }
 
     @Test func reopeningSettingsDuringAHeldCodexRunKeepsTheRowAndStartsNothingNew() {
@@ -498,7 +498,8 @@ import Testing
         #expect(rig.codexRuns.value == ["codex-install"])
         rig.c.set(.collapsed)
         rig.c.set(.expanded, opener: .click)
-        rig.c.perform(.settings(.open))  // reopening reads the statuses again
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.hooks)))
         #expect(rig.c.settingsModel?.system.running[.codex] == .installing)
         rig.c.perform(.settings(.toggleHook(.codex)))
         rig.c.perform(.settings(.repairHook(.codex)))
