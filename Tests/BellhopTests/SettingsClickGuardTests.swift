@@ -1610,6 +1610,205 @@ private struct SilentTransport: AlertTransport {
     }
 }
 
+// MARK: - A saved switch without the hooks, or before their status arrives
+
+/// A hook driver whose status arrives, and whose command ends, only when the test says so.
+private final class HeldHookDriver: HookDriving {
+    private(set) var state = HookState()
+    var onChange: (() -> Void)?
+    var onFinish: (() -> Void)?
+
+    func refresh(force: Bool) {}
+    func run(_ command: HookCommand, onConfigured: @escaping () -> Void) {}
+    func arrive(_ new: HookState) {
+        state = new
+        onChange?()
+    }
+    func finish() { onFinish?() }
+}
+
+/// The controller with each approval agent's hook status held, the switches on a private defaults
+/// suite, and its own installer wiring over a runner that records and holds each command.
+@MainActor private struct HeldHooksRig {
+    let rig: SettingsClickGuardTests.Rig
+    let suite = PrivateDefaults()
+    private let drivers: [AgentID: HeldHookDriver]
+    let commands = SettingsClickGuardTests.Box<[[String]]>([])
+    let completions = SettingsClickGuardTests.Box<[(Int32, String) -> Void]>([])
+    var c: IslandController { rig.c }
+    var model: SettingsModel { rig.c.settingsModel! }
+
+    init(saved: Set<AgentID>, status: HookState? = nil, phoneNotifications: PhoneNotifications? = nil) {
+        rig = SettingsClickGuardTests.Rig(phoneNotifications: phoneNotifications)
+        rig.c.localApproval = LocalApprovalControls(defaults: suite.defaults)
+        for agent in saved { LocalApprovalSetting.set(true, agent: agent, in: suite.defaults) }
+        var drivers: [AgentID: HeldHookDriver] = [:]
+        for agent in LocalApprovalSetting.agents {
+            let driver = HeldHookDriver()
+            drivers[agent] = driver
+            rig.c.setHookDriver(driver, for: agent)
+        }
+        self.drivers = drivers
+        let (commands, completions) = (commands, completions)
+        rig.c.approvalHooks = rig.c.makeApprovalHooks(run: { arguments, completion in
+            commands.value.append(arguments)
+            completions.value.append(completion)
+        })
+        rig.c.perform(.settings(.open))
+        if let status { for driver in drivers.values { driver.arrive(status) } }
+        rig.c.perform(.settings(.openPage(.hooks)))
+    }
+
+    func driver(_ agent: AgentID) -> HeldHookDriver { drivers[agent]! }
+    func saved(_ agent: AgentID) -> Bool { LocalApprovalSetting.isOn(agent, in: suite.defaults) }
+    func row(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, model.systemState) }
+    func toggle(_ agent: AgentID) { c.perform(.settings(.toggleApproval(agent))) }
+
+    /// Ends the oldest running change of the hook entry.
+    func finishChange() {
+        guard !completions.value.isEmpty else {
+            Issue.record("no change to the hook entry is running")
+            return
+        }
+        completions.value.removeFirst()(0, "")
+    }
+
+    /// Every route that could turn the switch on.
+    func tryToTurnOn(_ agent: AgentID) {
+        toggle(agent)
+        c.perform(.settings(.confirmApprovalOn(agent)))
+        c.perform(.settings(.repairApproval(agent)))
+    }
+}
+
+@MainActor @Suite(.serialized) struct SettingsClickGuardSavedApprovalTests {
+    private static let missing = HookState(condition: .notInstalled)
+    private static let installed = HookState(condition: .installed)
+
+    private func needsHooks(_ agent: AgentID, on: Bool) -> HookRowModel {
+        HookRowModel(status: "Needs \(SystemRows.name(agent)) hooks", dot: nil, level: .tertiary,
+                     switchOn: on, switchEnabled: on, offersRepair: false)
+    }
+
+    private func checking(on: Bool) -> HookRowModel {
+        HookRowModel(status: "Checking…", dot: nil, level: .tertiary, switchOn: on, switchEnabled: on, offersRepair: false)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, [false, true])
+    func savedOnWithoutTheHooksTurnsOffAndRunsOneRemoval(agent: AgentID, byKey: Bool) {
+        let r = HeldHooksRig(saved: [agent], status: Self.missing)
+        defer { r.suite.remove() }
+        #expect(r.row(agent) == needsHooks(agent, on: true))
+        #expect(r.commands.value.isEmpty, "opening the page changes no config")
+        if byKey {
+            r.model.highlight(.toggleApproval(agent))
+            r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        } else {
+            r.toggle(agent)
+        }
+        #expect(!r.saved(agent), "saved at once")
+        #expect(r.commands.value == [["approve-uninstall", agent.rawValue]])
+        #expect(r.row(agent).status == "Turning off…")
+        r.finishChange()
+        #expect(r.row(agent) == needsHooks(agent, on: false))
+        #expect(!r.model.keyRows.contains(.toggleApproval(agent)))
+        r.tryToTurnOn(agent)
+        #expect(!r.saved(agent) && r.commands.value.count == 1 && r.model.confirmingApprovalOn == nil)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, [true, false])
+    func savedOffWithoutTheHooksOrTheirStatusIsNotATargetAndNothingTurnsItOn(agent: AgentID, statusArrived: Bool) {
+        let r = HeldHooksRig(saved: [], status: statusArrived ? Self.missing : nil)
+        defer { r.suite.remove() }
+        #expect(r.row(agent) == (statusArrived ? needsHooks(agent, on: false) : checking(on: false)))
+        #expect(!r.model.keyRows.contains(.toggleApproval(agent)))
+        r.tryToTurnOn(agent)
+        r.model.highlight(.toggleApproval(agent))
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(!r.saved(agent) && r.commands.value.isEmpty && r.model.confirmingApprovalOn == nil)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, [true, false])
+    func offBeforeTheStatusArrivesIsSavedAtOnceAndTheEntryFollowsOnce(agent: AgentID, hooksFound: Bool) {
+        let r = HeldHooksRig(saved: [agent])
+        defer { r.suite.remove() }
+        #expect(r.row(agent) == checking(on: true))
+        r.toggle(agent)
+        #expect(!r.saved(agent))
+        #expect(r.commands.value.isEmpty, "an unread status would read as no hooks")
+        #expect(r.row(agent) == checking(on: false), "not Turning off…")
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
+        r.tryToTurnOn(agent)
+
+        let other = LocalApprovalSetting.agents.first { $0 != agent }!
+        r.driver(other).arrive(Self.installed)
+        #expect(r.commands.value.isEmpty, "another agent's status syncs nothing")
+
+        r.driver(agent).arrive(hooksFound ? Self.installed : Self.missing)
+        #expect(r.commands.value == [["approve-uninstall", agent.rawValue]])
+        #expect(r.row(agent).status != "Turning off…" && !r.saved(agent))
+        r.finishChange()
+        r.driver(agent).arrive(HookState(condition: .partial))
+        #expect(r.commands.value.count == 1, "once")
+        #expect(r.model.systemState.localApproval.syncing.isEmpty)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func offBeforeTheStatusArrivesLeavesThePhonesEntryInPlace(agent: AgentID) throws {
+        _ = TestEnv.support
+        let secrets = PairingSecrets()
+        var config = RelayConfig(secret: Data(repeating: 0x42, count: 32), phoneKey: Data(repeating: 0x04, count: 65))
+        config.approval = [agent.rawValue: true]
+        secrets.data = try StrictJSON.encode(config)
+        let phone = PhoneNotifications(secrets: secrets, presence: AwayPresence(), clock: StillClock(),
+                                       makeTransport: { _, _ in SilentTransport() })
+        let r = HeldHooksRig(saved: [agent], phoneNotifications: phone)
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        #expect(!r.saved(agent) && r.commands.value.isEmpty)
+        r.driver(agent).arrive(Self.installed)
+        #expect(r.commands.value == [["approve-install", agent.rawValue]], "never removed")
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func aStatusArrivingWithNothingClickedSyncsNothing(agent: AgentID) {
+        let r = HeldHooksRig(saved: [agent])
+        defer { r.suite.remove() }
+        r.driver(agent).arrive(Self.installed)
+        #expect(r.commands.value.isEmpty && r.saved(agent))
+        #expect(r.row(agent).status == "On")
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents,
+          [(offFirst: true, statusDuringCommand: true), (true, false), (false, true), (false, false)])
+    func aHooksCommandStartedBeforeTheStatusArrivesStillEndsInOneSync(
+        agent: AgentID, order: (offFirst: Bool, statusDuringCommand: Bool)
+    ) {
+        let r = HeldHooksRig(saved: [agent])
+        defer { r.suite.remove() }
+        if order.offFirst { r.toggle(agent) }
+        r.c.runHook(agent, .installing)
+        if !order.offFirst {
+            #expect(r.row(agent).status == "Waiting for \(SystemRows.name(agent)) hooks…" && r.row(agent).switchEnabled)
+            r.toggle(agent)
+        }
+        #expect(!r.saved(agent) && r.commands.value.isEmpty)
+        #expect(r.model.systemState.localApproval.running.isEmpty)
+        if order.statusDuringCommand {
+            r.driver(agent).arrive(Self.installed)
+            #expect(r.commands.value.isEmpty, "the command is still rewriting the file")
+            r.driver(agent).finish()
+        } else {
+            r.driver(agent).finish()
+            #expect(r.commands.value.isEmpty, "the status is still unread")
+            r.driver(agent).arrive(Self.installed)
+        }
+        #expect(r.commands.value == [["approve-uninstall", agent.rawValue]])
+        r.finishChange()
+        #expect(r.commands.value.count == 1 && r.row(agent).status == "Off")
+    }
+}
+
 // MARK: - The configured Phone page scrolls like the Hooks page
 
 @MainActor @Suite(.serialized) struct SettingsClickGuardPhoneListTests {

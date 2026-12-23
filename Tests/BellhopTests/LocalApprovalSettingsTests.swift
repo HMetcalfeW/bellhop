@@ -279,13 +279,13 @@ func fakeLocalApproval() -> LocalApprovalControls {
             switchOn: true, switchEnabled: true, offersRepair: true))
     }
 
-    @Test func withTheAgentsHooksOffTheSwitchIsDimmedReadsNeedsHooksAndIsOff() {
-        let state = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude, .codex])
-        for agent in LocalApprovalSetting.agents {
-            let dimmed = row(agent, state)
-            #expect(dimmed.status == "Needs \(SystemRows.name(agent)) hooks")
-            #expect(!dimmed.switchOn && !dimmed.switchEnabled && !dimmed.offersRepair, "\(agent)")
-        }
+    @Test(arguments: LocalApprovalSetting.agents)
+    func withTheAgentsHooksOffASwitchSavedOffIsDimmedAndOneSavedOnCanStillBeTurnedOff(agent: AgentID) {
+        let needs = "Needs \(SystemRows.name(agent)) hooks"
+        #expect(row(agent, .approval(base: .nothingInstalled)) == HookRowModel(
+            status: needs, dot: nil, level: .tertiary, switchOn: false, switchEnabled: false, offersRepair: false))
+        #expect(row(agent, .approval(base: .nothingInstalled, on: [agent])) == HookRowModel(
+            status: needs, dot: nil, level: .tertiary, switchOn: true, switchEnabled: true, offersRepair: false))
     }
 
     @Test func aPartialClaudeInstallStillHasHooksOn() {
@@ -293,10 +293,13 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(row(.claude, state).switchEnabled)
     }
 
-    @Test func beforeTheStatusArrivesTheRowChecksAndIsNotATarget() {
-        let state = SystemSettingsState.approval(base: .checking, on: [.claude])
-        #expect(row(.claude, state).status == "Checking…" && !row(.claude, state).switchEnabled)
-        #expect(SystemRows.hooksAreOn(agent: .claude, .checking) == nil)
+    @Test(arguments: LocalApprovalSetting.agents)
+    func beforeTheStatusArrivesTheRowChecksAndOnlyASwitchSavedOnIsATarget(agent: AgentID) {
+        #expect(row(agent, .approval(base: .checking)) == HookRowModel(
+            status: "Checking…", dot: nil, level: .tertiary, switchOn: false, switchEnabled: false, offersRepair: false))
+        #expect(row(agent, .approval(base: .checking, on: [agent])) == HookRowModel(
+            status: "Checking…", dot: nil, level: .tertiary, switchOn: true, switchEnabled: true, offersRepair: false))
+        #expect(SystemRows.hooksAreOn(agent: agent, .checking) == nil)
     }
 
     @Test func aFailedHookUpdateThatKeptEventsStillCountsAsHooksOn() {
@@ -415,14 +418,36 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(answer(.codex, state) == unavailable)
     }
 
-    @Test func aRowKeepsItsOwnReasonWhenTheAgentCannotUseBellhop() throws {
-        var needsHooks = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude])
-        needsHooks.approvalUnreachable = true
-        let missing = try #require(answer(.claude, needsHooks))
-        let disabledSwitch = row(.claude, needsHooks)
-        #expect(!disabledSwitch.switchOn && !disabledSwitch.switchEnabled)
-        #expect(missing.spoken(switchOn: disabledSwitch.switchOn, switchEnabled: disabledSwitch.switchEnabled)
-                == "Saved on, Switch off, Unavailable, Answer in Terminal, Needs Claude Code hooks")
+    @Test(arguments: LocalApprovalSetting.agents, [false, true])
+    func aRowKeepsItsOwnReasonWhenTheAgentCannotUseBellhop(agent: AgentID, unreachable: Bool) throws {
+        let needs = "Needs \(SystemRows.name(agent)) hooks"
+        // Codex's approval hook is an entry of its own, so with the listener up it may still run.
+        let savedOnDestination = agent == .codex && !unreachable ? "Bellhop availability unknown" : "Answer in Terminal"
+        func spoken(savedOn: Bool) throws -> String {
+            var state = SystemSettingsState.approval(base: .nothingInstalled, on: savedOn ? [agent] : [])
+            state.approvalUnreachable = unreachable
+            let presentation = try #require(answer(agent, state))
+            #expect(presentation.destination == (savedOn ? savedOnDestination : "Answer in Terminal"))
+            #expect(presentation.reason == needs)
+            let drawn = row(agent, state)
+            return presentation.spoken(switchOn: drawn.switchOn, switchEnabled: drawn.switchEnabled)
+        }
+        #expect(try spoken(savedOn: true) == "Saved on, \(savedOnDestination), \(needs)")
+        #expect(try spoken(savedOn: false)
+                == "Saved off, Switch off, Unavailable, Answer in Terminal, \(needs)")
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func beforeTheStatusArrivesTheSpokenLabelPromisesNoDestinationAndNoRetry(agent: AgentID) throws {
+        var state = SystemSettingsState.approval(base: .checking, on: [agent])
+        let pending = try #require(answer(agent, state))
+        let drawn = row(agent, state)
+        #expect(pending.spoken(switchOn: drawn.switchOn, switchEnabled: drawn.switchEnabled)
+                == "Saved on, Checking where to answer")
+        state.approvalUnreachable = true
+        let down = try #require(answer(agent, state))
+        #expect(down.spoken(switchOn: drawn.switchOn, switchEnabled: drawn.switchEnabled)
+                == "Saved on, Answer in Terminal, Bellhop can’t receive requests. After the hook check, turn this off and on.")
     }
 
     @Test(arguments: [HookState.Condition.installed, .untrusted, .trustUnknown, .needsReload])
@@ -579,10 +604,14 @@ func fakeLocalApproval() -> LocalApprovalControls {
         var state = SystemSettingsState.approval(on: [.claude])
         state.hooks[.claude] = HookState(condition: .failed(.read))
         state.approvalUnreachable = true
-        #expect(!row(.claude, state).switchEnabled)
+        #expect(row(.claude, state).switchOn && row(.claude, state).switchEnabled, "it can still be turned off")
         #expect(SystemRows.hookRow(agent: .claude, state).offersRepair)
         #expect(answer(.claude, state)?.destination == "Answer in Terminal")
         #expect(answer(.claude, state)?.reason == "Bellhop can’t receive requests. Repair the hooks above first.")
+
+        // Hooks that can be read and are on leave the switch to retry with, not Repair.
+        state.hooks[.claude] = HookState(condition: .failed(.read), lastCount: 13)
+        #expect(answer(.claude, state)?.reason == SystemRows.approvalUnreachableReason)
     }
 
     @Test func aPartialInstallOrFailedUpdateLeavesAvailabilityUnknown() throws {
@@ -628,7 +657,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         disabled.approvalUnreachable = true
         #expect(answer(.claude, disabled)?.destination == "Answer in Terminal")
         #expect(answer(.claude, disabled)?.reason
-                == "Bellhop can’t receive requests. When the switch is available, turn it off and on.")
+                == "Bellhop can’t receive requests. After the hook check, turn this off and on.")
     }
 
     @Test func reasonTextFitsBesideTheSavedLabelAndControls() throws {
