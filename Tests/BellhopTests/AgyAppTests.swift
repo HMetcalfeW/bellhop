@@ -353,12 +353,16 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(SoundDefaults.choice(bucket: "agy", moment: .finished) == SoundDefaults.choice(bucket: "other", moment: .finished))
     }
 
-    @Test func nothingAboutAntigravityTurnsOnAlertsLaunchResumeOrApprovals() {
-        #expect(PhoneSettingsModel().alertRows.filter(\.isAvailable).map(\.id.rawValue) == ["claude", "codex"])
+    @Test func antigravityAlertsStartOffAndItHasNoLaunchResumeOrApprovals() {
+        #expect(PhoneSettingsModel().alertRows.filter(\.isAvailable).map(\.id.rawValue) == ["claude", "codex", "agy"])
+        #expect(!RelayConfig.alertsOnUnlessSaved.contains("agy"))
+        for moment in SoundMoment.allCases {
+            #expect(!RelayConfig.alertEnabled([:], bucket: "agy", moment: moment.rawValue), "\(moment)")
+        }
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(AgentHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(DecisionWire.timing(for: .agy) == nil)
-        for feature in [AgentDescriptor.Feature.phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings] {
+        for feature in [AgentDescriptor.Feature.phoneApprovals, .launch, .resume, .harnessSettings] {
             #expect(!AgentID.agy.support(feature).isAvailable, "\(feature)")
         }
     }

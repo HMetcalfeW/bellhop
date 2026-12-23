@@ -172,7 +172,7 @@ private func localApprovalProblems(_ descriptors: [AgentDescriptor]) -> [String]
         case .subagent: .unsupported("a subagent conversation sends its own events with the parent as rootConversationId; they are dropped so only the parent gets a row")
         case .stop: .native
         case .hookInstall: .native
-        case .phoneAlerts: .unsupported("not offered for Antigravity yet")
+        case .phoneAlerts: .native
         case .phoneApprovals: .unsupported("comes with notch approvals")
         case .launch: .unsupported("not offered for Antigravity yet")
         case .resume: .unsupported("not offered for Antigravity yet")
@@ -204,7 +204,7 @@ private func localApprovalProblems(_ descriptors: [AgentDescriptor]) -> [String]
 
     @Test func antigravityCanBeSeenButNotLaunchedOrApproved() {
         let available = AgentDescriptor.Feature.allCases.filter { AgentID.agy.support($0).isAvailable }
-        #expect(available == [.sessionStart, .prompt, .shell, .stop, .hookInstall, .usage])
+        #expect(available == [.sessionStart, .prompt, .shell, .stop, .hookInstall, .phoneAlerts, .usage])
         #expect(DecisionWire.timing(for: .agy) == nil)
     }
 

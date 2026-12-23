@@ -9,6 +9,7 @@ import Testing
 /// empty name and a wrong-case name.
 private enum Gate {
     static let names = ["agy", "other", "future", "", "Claude"]
+    static let unalertable = ["other", "future", "", "Claude"]
     static let approvable = ["claude", "codex"]
     /// Every name that must not pass a gate, listed in an approval set to prove the set alone is not enough.
     static let pinned: Set<String> = ["claude", "codex", "other", "agy", "future", "", "Claude"]
@@ -83,7 +84,7 @@ private func isEligible(_ eligibility: Eligibility) -> Bool {
         return rig.notifications.transition(session, from: old)
     }
 
-    @Test(arguments: Gate.names)
+    @Test(arguments: Gate.unalertable)
     func aTransitionForTheAgentSendsNothingEvenWithEveryMomentSavedOn(_ name: String) async throws {
         var config = ApprovalRig.qrConfig(FakePhone(), approval: [:])
         config.alerts[name] = Dictionary(uniqueKeysWithValues: SoundMoment.allCases.map { ($0.rawValue, true) })
@@ -93,6 +94,21 @@ private func isEligible(_ eligibility: Eligibility) -> Bool {
         }
         await approvalSettle()
         #expect(rig.transport.publishes(on: rig.keys.alertTopic).isEmpty && rig.scheduler.sleepRequests.isEmpty)
+    }
+
+    @Test(arguments: [Phase.yourTurn, .error])
+    func antigravityAlertsOnlyForAMomentThatIsSavedOn(_ phase: Phase) async throws {
+        let moment = try #require(SoundMoment(phase: phase, from: .working))
+        let silent = try ApprovalRig(approval: [:], start: false)
+        #expect(transition(silent, agent: "agy", to: phase) == nil)
+
+        var config = ApprovalRig.qrConfig(FakePhone(), approval: [:])
+        config.alerts["agy"] = [moment.rawValue: true]
+        let rig = try ApprovalRig(config: config, start: false)
+        let task = try #require(transition(rig, agent: "agy", to: phase))
+        try await task.value.get()
+        #expect(rig.transport.publishes(on: rig.keys.alertTopic).count == 1)
+        #expect(silent.transport.publishes(on: silent.keys.alertTopic).isEmpty)
     }
 
     @Test(arguments: Gate.approvable)

@@ -113,7 +113,7 @@ public struct AgentDescriptor: Equatable, Sendable {
 
     private static func agySupport(_ feature: Feature) -> Support {
         switch feature {
-        case .sessionStart, .stop, .hookInstall, .usage:
+        case .sessionStart, .stop, .hookInstall, .usage, .phoneAlerts:
             .native
         case .prompt:
             .emulated("PreInvocation with invocationNum 0 is the user's prompt")
@@ -127,7 +127,7 @@ public struct AgentDescriptor: Equatable, Sendable {
             .unsupported("agy has no question event")
         case .subagent:
             .unsupported("a subagent conversation sends its own events with the parent as rootConversationId; they are dropped so only the parent gets a row")
-        case .phoneAlerts, .launch, .resume, .harnessSettings:
+        case .launch, .resume, .harnessSettings:
             .unsupported("not offered for Antigravity yet")
         case .phoneApprovals:
             .unsupported("comes with notch approvals")

@@ -9,6 +9,15 @@ struct AgentListing: Equatable, Identifiable {
     var isAvailable: Bool { unavailable == nil }
 }
 
+/// One moment's place on an agent's alert page.
+struct MomentListing: Equatable, Identifiable {
+    let moment: SoundMoment
+    /// Nil when the agent can report the moment; otherwise the one line drawn beside its dimmed name.
+    let unavailable: String?
+    var id: SoundMoment { moment }
+    var isAvailable: Bool { unavailable == nil }
+}
+
 enum AgentMenu {
     /// Shown for an agent that declares the feature while this build has nothing to drive it.
     static let notBuilt = "Not available in this version of Bellhop"
@@ -30,6 +39,17 @@ enum AgentMenu {
             case .native, .emulated:
                 AgentListing(descriptor: descriptor, unavailable: built(descriptor.id) ? nil : notBuilt)
             }
+        }
+    }
+
+    /// Every moment, in its order. A session needs you only when its agent says it is waiting, by an
+    /// approval or a question; every agent reports how a turn ends.
+    static func moments(for descriptor: AgentDescriptor) -> [MomentListing] {
+        let reportsWaiting = [AgentDescriptor.Feature.permissionRequest, .question]
+            .contains { descriptor.support[$0]?.isAvailable == true }
+        return SoundMoment.allCases.map { moment in
+            MomentListing(moment: moment, unavailable: moment == .attention && !reportsWaiting
+                ? "\(descriptor.shortName) doesn’t report this" : nil)
         }
     }
 
