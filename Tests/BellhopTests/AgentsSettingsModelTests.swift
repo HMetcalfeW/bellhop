@@ -352,6 +352,37 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(model.detail(mode)?.sources.first?.note == "Configured")
     }
 
+    @Test func aFailedSandboxReadStaysUnconfirmedWhileTheRetryIsPending() throws {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        let sandbox = HarnessRowID("codex.sandbox")
+        let full = snap(.codex, [reading(sandbox.setting, .string("danger-full-access"))])
+        model.perform(.tab(.codex))
+        fake.answer(0, 0, harnessJSON(full))
+        let fresh = try #require(model.detail(sandbox))
+        #expect(fresh.valueSentence == "Commands run without a sandbox.")
+        #expect(fresh.sources.first?.note == "In effect")
+
+        model.perform(.retry)
+        #expect(model.detail(sandbox) == fresh)
+        fake.answer(1, 6)
+        let failed = try #require(model.detail(sandbox))
+        #expect(failed.valueSentence == "Last known · Full access. The latest read failed.")
+        #expect(failed.sources.first?.note == "Unconfirmed")
+
+        model.perform(.retry)
+        #expect(model.pageState == .refreshing)
+        #expect(model.topicPage(.permissions)?.rows.first { $0.id == sandbox }?.lastKnownWarning == "Last known · Full access.")
+        #expect(model.perform(.open(sandbox)) == .list(sandbox))
+        #expect(model.detail(sandbox) == failed)
+
+        let restricted = snap(.codex, [reading(sandbox.setting, .string("read-only"))])
+        fake.answer(2, 0, harnessJSON(restricted))
+        #expect(model.pageState == .loaded)
+        #expect(model.detail(sandbox)?.valueSentence == "The sandbox prevents commands from changing files.")
+        #expect(model.detail(sandbox)?.sources.first?.note == "In effect")
+    }
+
     @Test func anUnconfirmedReadStaysWithItsHarnessAndExactFolder() {
         let fake = FakeHarnessRunner()
         let folder = "/Users/you/work/site"

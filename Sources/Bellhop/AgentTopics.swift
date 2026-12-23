@@ -457,13 +457,8 @@ enum AgentTopics {
         var keyAction = detail.map(AgentsAction.open)
         if case .toggle? = row.action { keyAction = row.action }
         let review = reviewStatus(row.id.setting, snapshot, stale: stale)
-        let warning = row.warning.flatMap(AgentRows.phrase)
-        let lastKnown: String? = warning.flatMap { phrase in
-            if review?.issue != nil || reviewReadIssue(snapshot, stale: stale) != nil {
-                return "Last known · \(phrase)."
-            }
-            return nil
-        }
+        let uncertain = review?.issue != nil || reviewReadIssue(snapshot, stale: stale) != nil
+        let lastKnown = uncertain ? lastKnownWarning(row.warning) : nil
         if let review {
             row = AgentRow(id: row.id, label: review.title, value: review.value, fullValue: review.value,
                            valueIsUnset: review.isDefault, origin: review.issue == nil ? row.origin : nil,
@@ -472,6 +467,10 @@ enum AgentTopics {
         }
         let text = review?.topicSentence ?? explanation(row.id, snapshot)
         return AgentTopicRow(row: row, explanation: text, lastKnownWarning: lastKnown, detail: detail, keyAction: keyAction)
+    }
+
+    private static func lastKnownWarning(_ warning: AgentWarning?) -> String? {
+        warning.flatMap(AgentRows.phrase).map { "Last known · \($0)." }
     }
 
     private static func explanation(_ id: HarnessRowID, _ snapshot: HarnessSnapshot) -> String? {
@@ -504,36 +503,46 @@ enum AgentTopics {
             guard !snapshot.readings.contains(where: { $0.id == setting.id && $0.instance != nil }) else { return nil }
         }
         let body = body(setting, id, snapshot, writable: writable, saving: saving, catalog: catalog)
+        let permissionReadIssue = setting.group == .permissions ? reviewReadIssue(snapshot, stale: stale) : nil
         var note = setting.write == nil ? readOnlyNote : AgentRows.offKey(reading).map(offKeyNote)
         if AgentRows.fallsBackToOldKey(reading, in: snapshot) { note = oldKeyNote }
-        if reading?.locked == true, !stale || ReviewSetting(rawValue: setting.id) == nil { note = lockedNote }
+        if reading?.locked == true, permissionReadIssue == nil { note = lockedNote }
         var fixed: String?
         if case .fixed(let text) = setting.read { fixed = text }
         let review = reviewStatus(setting.id, snapshot, stale: stale)
         let header = headerTitle(review?.title ?? AgentRows.clean(setting.label))
         let label = review?.title ?? AgentRows.rowLabel(setting, id.instance)
-        var sources = fixed == nil ? AgentRows.sources(setting, reading, in: snapshot) : []
+        let settingSources = fixed == nil ? AgentRows.settingSources(setting, reading, in: snapshot) : []
+        let sources: [AgentSource]
         let valueSentence: String?
         if let review {
-            sources = reviewSources(sources, review, id: setting.id)
+            sources = reviewSources(settingSources, review, id: setting.id)
             valueSentence = review.detailSentence
+        } else if let permissionReadIssue {
+            sources = settingSources.filter { $0.status != .unset }.map {
+                AgentSource(layer: $0.layer, value: $0.value, note: "Unconfirmed")
+            }
+            let warning = lastKnownWarning(reading.flatMap { AgentRows.warning($0, in: snapshot) })
+            valueSentence = warning.map { "\($0) \(permissionReadIssue.sentence)" } ?? permissionReadIssue.sentence
         } else {
+            sources = settingSources.map(\.display)
             valueSentence = fixed ?? sentenceInEffect(setting.id, reading?.value, snapshot)
         }
+        let unconfirmed = permissionReadIssue != nil || review?.issue != nil
         return AgentDetailPage(
             headerTitle: header, heading: label == header ? nil : label,
             meta: meta(harness, folder), metaNote: note,
-            explanation: detailExplanation(setting, snapshot),
+            explanation: detailExplanation(setting, snapshot, confirmed: permissionReadIssue == nil),
             valueSentence: valueSentence,
             reviewScope: review == nil ? nil : reviewScope,
             reviewVisibility: review == nil ? nil : reviewVisibility(snapshot),
             timing: timing(setting, body),
             sources: sources,
-            overrideNote: review?.issue != nil ? nil : overrideNote(setting, reading, snapshot), body: body)
+            overrideNote: unconfirmed ? nil : overrideNote(setting, reading, snapshot), body: body)
     }
 
-    private static func detailExplanation(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot) -> String {
-        if setting.id == "codex.profile", AgentRows.ignoresProfile(snapshot) { return profileIgnored }
+    private static func detailExplanation(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot, confirmed: Bool) -> String {
+        if confirmed, setting.id == "codex.profile", AgentRows.ignoresProfile(snapshot) { return profileIgnored }
         return setting.id == ReviewSetting.autoModeOff.rawValue ? autoModeExplanation : setting.explanation
     }
 
@@ -741,24 +750,24 @@ enum AgentTopics {
         id == ReviewSetting.autoModeOff.rawValue && value == "disable" ? autoDisabledLabel : value
     }
 
-    private static func reviewSources(_ sources: [AgentSource], _ review: ReviewStatus, id: String) -> [AgentSource] {
+    private static func reviewSources(_ sources: [AgentRows.SettingSource], _ review: ReviewStatus, id: String) -> [AgentSource] {
         let sources = sources.map { source in
-            AgentSource(layer: source.layer, value: reviewSourceValue(source.value, id: id), note: source.note)
+            AgentRows.SettingSource(layer: source.layer, value: reviewSourceValue(source.value, id: id), status: source.status)
         }
         if review.issue != nil {
-            return sources.filter { $0.layer != "No value in visible settings" }.map { source in
-                AgentSource(layer: source.layer, value: source.value, note: source.note == "Ignored" ? source.note : "Unconfirmed")
+            return sources.filter { $0.status != .unset }.map { source in
+                AgentSource(layer: source.layer, value: source.value, note: source.status == .ignored ? source.note : "Unconfirmed")
             }
         }
         if review.isDefault {
-            let visible = sources.filter { $0.note == "Ignored" }
-            return visible + [AgentSource(layer: "No value in visible settings", value: review.value, note: nil)]
+            let visible = sources.filter { $0.status == .ignored }.map(\.display)
+            return visible + [AgentRows.SettingSource.unset(review.value).display]
         }
-        if sources.count == 1, sources.first?.layer == "No value in visible settings" {
+        if sources.count == 1, sources.first?.status == .unset {
             return [AgentSource(layer: "Source unknown", value: review.sourceValue, note: nil)]
         }
         return sources.map { source in
-            guard source.note == "In effect" else { return source }
+            guard source.status == .inEffect else { return source.display }
             return AgentSource(layer: source.layer, value: review.sourceValue, note: "Configured")
         }
     }

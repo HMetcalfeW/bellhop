@@ -1004,7 +1004,9 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
 
     @Test func anInvalidFileLabelsRetainedWarningsAsLastKnown() throws {
         let mode = text("codex.approval", "never")
-        var snapshot = snap(.codex, [mode, text("codex.sandbox", "danger-full-access")])
+        let locked = reading("codex.sandbox", .string("danger-full-access"), origin: .managed, locked: true)
+        #expect(detail(locked.id, nil, [locked])?.metaNote == AgentTopics.lockedNote)
+        var snapshot = snap(.codex, [mode, locked])
         snapshot.files = [HarnessFile(layer: .project, path: "/folder/config.toml", state: "invalid")]
         let home = try #require(AgentTopics.home(.codex, snapshot, folder: "folder").rows.first)
         let row = try #require(reviewRow(mode.id, in: snapshot))
@@ -1017,6 +1019,50 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(AgentsTopicRowView.spoken(row).contains("Last known · Prompts off."))
         #expect(row.explanation == "A settings file is invalid.")
         #expect(sandbox.lastKnownWarning == "Last known · Full access.")
+        let details = try #require(AgentTopics.detail(HarnessRowID(locked.id), harness: .codex, snapshot: snapshot,
+                                                      folder: "folder", writable: false, saving: nil))
+        #expect(details.valueSentence == "Last known · Full access. A settings file is invalid.")
+        #expect(details.metaNote == AgentTopics.readOnlyNote)
+        #expect(details.sources.first?.note == "Unconfirmed")
+    }
+
+    @Test(arguments: ["codex.sandbox", "codex.profile"])
+    func aRetainedFullAccessDetailQualifiesTheWarningAndSources(_ id: String) throws {
+        let setting = HarnessRowID(id)
+        let full = id == "codex.sandbox" ? "danger-full-access" : ":danger-full-access"
+        let restricted = id == "codex.sandbox" ? "read-only" : ":read-only"
+        let snapshot = snap(.codex, [overridden(id, full, saved: restricted)])
+        let fresh = try #require(detail(id, nil, snapshot.readings))
+        #expect(fresh.sources.map(\.note) == ["In effect", nil])
+        #expect(fresh.overrideNote != nil)
+
+        let stale = try #require(AgentTopics.detail(setting, harness: .codex, snapshot: snapshot,
+                                                   folder: nil, writable: false, saving: nil, stale: true))
+        #expect(stale.valueSentence == "Last known · Full access. The latest read failed.")
+        #expect(stale.sources == [
+            AgentSource(layer: "Project", value: "Full access", note: "Unconfirmed"),
+            AgentSource(layer: "config.toml", value: "Read only", note: "Unconfirmed"),
+        ])
+        #expect(stale.overrideNote == nil)
+    }
+
+    @Test func aRetainedSandboxCannotEstablishThatCodexIgnoresTheProfile() throws {
+        let profile = text("codex.profile", ":danger-full-access")
+        let snapshot = snap(.codex, [profile, text("codex.sandbox", "read-only"), text("codex.model", "some-model")])
+        let fresh = try #require(detail(profile.id, nil, snapshot.readings))
+        #expect(fresh.explanation == AgentTopics.profileIgnored)
+        #expect(fresh.sources.first?.note == "Ignored")
+
+        let stale = try #require(AgentTopics.detail(HarnessRowID(profile.id), harness: .codex, snapshot: snapshot,
+                                                   folder: nil, writable: false, saving: nil, stale: true))
+        #expect(stale.explanation == explanation(profile.id))
+        #expect(stale.valueSentence == "The latest read failed.")
+        #expect(stale.sources.first?.note == "Unconfirmed")
+
+        let model = AgentTopics.detail(HarnessRowID("codex.model"), harness: .codex, snapshot: snapshot,
+                                       folder: nil, writable: false, saving: nil, stale: true)
+        #expect(model?.sources.first?.note == "In effect")
+        #expect(model?.valueSentence == nil)
     }
 
     @Test func homeQualifiesAConflictingPolicyWithoutChangingTheCurrentSandboxWarning() throws {

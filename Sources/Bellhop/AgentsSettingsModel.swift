@@ -169,7 +169,8 @@ struct AgentChoiceRow: Equatable {
 struct AgentSource: Equatable {
     let layer: String
     let value: String
-    /// `In effect` on the winning layer, `Ignored` on one the harness skips.
+    /// `In effect` or `Configured` on the winning layer, `Ignored` on a skipped layer,
+    /// and `Unconfirmed` when the read cannot establish the value in effect.
     let note: String?
 }
 
@@ -968,19 +969,44 @@ enum AgentRows {
         }
     }
 
+    struct SettingSource {
+        enum Status { case unmarked, inEffect, ignored, unset }
+
+        let layer: String
+        let value: String
+        let status: Status
+
+        static func unset(_ value: String) -> SettingSource {
+            SettingSource(layer: "No value in visible settings", value: value, status: .unset)
+        }
+
+        var note: String? {
+            switch status {
+            case .inEffect: "In effect"
+            case .ignored: "Ignored"
+            case .unmarked, .unset: nil
+            }
+        }
+
+        var display: AgentSource { AgentSource(layer: layer, value: value, note: note) }
+    }
+
+    static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?, in snapshot: HarnessSnapshot) -> [AgentSource] {
+        settingSources(setting, reading, in: snapshot).map(\.display)
+    }
+
     /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the one that holds the
     /// value in effect marked. Nothing set anywhere reads as the row's unset state. No layer is marked on a
     /// merged list, on a value another setting makes inert, or on the user's own `effortLevel`, which
     /// current models ignore.
-    static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
-                                in snapshot: HarnessSnapshot) -> [AgentSource] {
+    static func settingSources(_ setting: HarnessSetting, _ reading: HarnessReading?,
+                               in snapshot: HarnessSnapshot) -> [SettingSource] {
         var layers = reading?.layers ?? []
         if layers.isEmpty, let value = reading?.value, let origin = reading?.origin {
             layers = [HarnessLayerValue(layer: origin, detail: reading?.originDetail, value: value)]
         }
         guard let reading, !layers.isEmpty else {
-            return [AgentSource(layer: "No value in visible settings",
-                                value: unsetDescription(setting).text, note: nil)]
+            return [.unset(unsetDescription(setting).text)]
         }
         let skipped = setting.id == "codex.profile" && ignoresProfile(snapshot)
         let unmarked = isMerged(setting, reading) || isInert(setting, reading, in: snapshot)
@@ -988,14 +1014,16 @@ enum AgentRows {
             !$0.ignored && $0.layer == reading.origin && $0.value == reading.value
         }
         return layers.enumerated().map { index, layer in
-            var note: String?
+            let status: SettingSource.Status
             if layer.ignored || skipped {
-                note = "Ignored"
+                status = .ignored
             } else if index == winner, !(setting.id == "claude.effortAll" && layer.layer == .user) {
-                note = "In effect"
+                status = .inEffect
+            } else {
+                status = .unmarked
             }
-            return AgentSource(layer: originName(layer.layer, of: setting),
-                               value: cut(valueText(setting, layer.value, in: snapshot), limit: 40), note: note)
+            return SettingSource(layer: originName(layer.layer, of: setting),
+                                 value: cut(valueText(setting, layer.value, in: snapshot), limit: 40), status: status)
         }
     }
 

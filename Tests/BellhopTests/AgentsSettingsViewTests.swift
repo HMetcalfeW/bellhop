@@ -349,6 +349,25 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(px.brightest(in: CGRect(x: ear + 552, y: listTop, width: 6, height: 40)) < 20, "nothing past the group's edge")
         #expect(AgentsSettingsModel.demo(.long).folderValue.count <= AgentsSettingsModel.folderLimit)
     }
+
+    @Test func aLongFolderAndItsChevronStayInPlaceWhileChecking() throws {
+        let folder = "~/WWW Working Group/archive/export"
+        #expect(folder.count == AgentsSettingsModel.folderLimit)
+        let ui = notchUI()
+        func draw(checking: Bool) throws -> Shot {
+            try rowShot(AgentsValueRow(label: "Folder", value: folder, chevron: true, action: .openFolder,
+                                       symbol: "folder", checking: checking, ui: ui, targets: stubTargets))
+        }
+        let loaded = try draw(checking: false)
+        let refreshing = try draw(checking: true)
+        let valueAndChevron = CGRect(x: SettingsGrid.markEdge + 160, y: 4, width: 337, height: 24)
+        #expect(loaded.matches(valueAndChevron, refreshing, valueAndChevron))
+        let labelEnd = try #require((44..<90).last { lit(loaded, columns: $0...$0) })
+        #expect(!lit(loaded, columns: 90...200))
+        #expect(lit(refreshing, columns: 90...200), "checking is visible beside Folder")
+        #expect(!lit(refreshing, columns: (labelEnd + 1)...(labelEnd + 5)),
+                "a gap separates the label and the checking text")
+    }
 }
 
 // MARK: - The failure and loading states
