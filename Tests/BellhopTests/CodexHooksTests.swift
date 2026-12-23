@@ -28,6 +28,8 @@ private func hooksFile(_ contents: String?) -> URL {
     return url
 }
 
+private let noHookInFile = HookState(condition: .notInstalled, absentFromFile: true)
+
 private let installedJSON = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/A/bellhop-hook' codex"}]}]}}"#
 
 /// A clock the test moves by hand.
@@ -69,12 +71,57 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         let fake = FakeHookRunner()
         let hooks = make(hooksFile(nil), fake)
         hooks.refresh()
-        #expect(hooks.state == .notInstalled)
+        #expect(hooks.state == noHookInFile)
         #expect(fake.calls.isEmpty)
         let other = make(hooksFile(#"{"hooks":{}}"#), fake)
         other.refresh()
-        #expect(other.state == .notInstalled)
+        #expect(other.state == noHookInFile)
         #expect(fake.calls.isEmpty)
+    }
+
+    @Test func aFileThatCannotBeReadIsNotProofThereIsNoHook() throws {
+        let folder = hooksFile(nil)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let notText = hooksFile(nil)
+        try Data([0xFF, 0xFE, 0xFD]).write(to: notText)
+        for file in [folder, notText] {
+            let fake = FakeHookRunner()
+            let hooks = make(file, fake)
+            hooks.refresh()
+            #expect(!CodexHooks.provablyLacksHook(at: file))
+            #expect(hooks.state == .notInstalled && !hooks.state.absentFromFile)
+            #expect(fake.calls.isEmpty)
+        }
+    }
+
+    @Test func aFileThatBecomesUnreadableDropsTheProof() throws {
+        let file = hooksFile(nil)
+        let hooks = make(file, FakeHookRunner())
+        hooks.refresh()
+        #expect(hooks.state.absentFromFile)
+        try Data([0xFF, 0xFE, 0xFD]).write(to: file)
+        hooks.refresh()
+        #expect(hooks.state == .notInstalled)
+    }
+
+    @Test(arguments: [
+        (Int32(1), HookState.Condition.notInstalled),
+        (-1, .failed(.read)),
+    ])
+    func findingTheMentionDropsTheProofAndNoStatusAnswerBringsItBack(
+        exitCode: Int32, condition: HookState.Condition) throws {
+        let fake = FakeHookRunner()
+        let file = hooksFile(nil)
+        let hooks = make(file, fake)
+        var changes = 0
+        hooks.onChange = { changes += 1 }
+        hooks.refresh()
+        #expect(hooks.state == noHookInFile && changes == 1)
+        try Data(installedJSON.utf8).write(to: file)
+        hooks.refresh()
+        #expect(hooks.state == .notInstalled && changes == 2, "dropped before the status command answers")
+        fake.answer(0, exitCode)
+        #expect(hooks.state.condition == condition && !hooks.state.absentFromFile)
     }
 
     @Test func refreshRunsStatusAndMapsTheCode() {
@@ -118,7 +165,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         #expect(fake.calls == [["codex-uninstall"]])
         try? Data(#"{"hooks":{}}"#.utf8).write(to: file)  // what a real uninstall leaves
         fake.answer(0, 0)
-        #expect(hooks.state == .notInstalled)
+        #expect(hooks.state == noHookInFile)
         #expect(fake.calls.count == 1)  // the pre-check answered; no status call needed
     }
 
@@ -191,7 +238,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         fake.answer(0, 0)
         try? Data(#"{"hooks":{}}"#.utf8).write(to: file)  // removed behind the app's back
         hooks.refresh()
-        #expect(hooks.state == .notInstalled)
+        #expect(hooks.state == noHookInFile)
         #expect(fake.calls.count == 1)
     }
 
@@ -200,7 +247,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         let file = hooksFile(#"{"hooks":{}}"#)
         let hooks = make(file, fake)
         hooks.refresh()
-        #expect(hooks.state == .notInstalled)
+        #expect(hooks.state == noHookInFile)
         #expect(fake.calls.isEmpty)
         try? Data(installedJSON.utf8).write(to: file)  // installed from a terminal, inside the interval
         hooks.refresh()
@@ -276,7 +323,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         #expect(fake.calls == [["codex-uninstall"]])
         try? Data(#"{"hooks":{}}"#.utf8).write(to: file)
         fake.answer(0, 0)
-        #expect(hooks.state == .notInstalled)
+        #expect(hooks.state == noHookInFile)
     }
 
     @Test func refreshWorksAgainOnceTheInstallIsDone() {
