@@ -527,7 +527,14 @@ enum SystemRows {
         let on = state.localApproval.on.intersection(available)
             .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
-        if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
+        if on.contains(.codex), state.hook(.codex).condition == .needsReload {
+            let restart = on.contains(.claude)
+                ? "Restart open Claude sessions and affected Codex instances."
+                : "Restart Codex where needed in VS Code or Terminal."
+            footers.append(ApprovalFooter(text: restart, lines: 1))
+        } else if !on.isEmpty {
+            footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1))
+        }
         if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
         return footers
     }
@@ -573,8 +580,8 @@ enum SystemRows {
         case .trustUnknown:
             return show("Bellhop availability unknown", reason: "Couldn’t confirm hook trust. Use Repair above.", level: .secondary)
         case .needsReload:
-            return show(configuredApprovalAnswer,
-                        reason: "For sessions opened before the hooks changed, use Terminal or restart them.", level: .secondary)
+            return show("Answer in Bellhop where hooks have loaded",
+                        reason: "Use Codex’s prompt where it still needs a restart.", level: .secondary)
         case .partial:
             return show("Bellhop availability unknown", reason: "Some hooks are missing or changed. Use Repair above.", level: .secondary)
         case .failed(let failure):

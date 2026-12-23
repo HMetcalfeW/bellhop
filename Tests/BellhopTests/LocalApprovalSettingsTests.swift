@@ -341,6 +341,17 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(texts(.approval(base: .checking, on: [.claude])) == [SystemRows.approvalFooter], "not known yet")
     }
 
+    @Test func codexReloadFooterScopesRestartToTheAffectedInstances() {
+        var state = SettingsMenuDemoState.hooksApprovalReload.system
+        #expect(SystemRows.approvalFooters(state).map(\.text) == [
+            SystemRows.approvalFooter, "Restart Codex where needed in VS Code or Terminal.", SystemRows.approvalCodexFooter,
+        ])
+        state.localApproval.on.insert(.claude)
+        #expect(SystemRows.approvalFooters(state).map(\.text) == [
+            SystemRows.approvalFooter, "Restart open Claude sessions and affected Codex instances.", SystemRows.approvalCodexFooter,
+        ])
+    }
+
     @Test func anApprovalChangeInFlightDimsTheHookRowButKeepsItsWords() {
         let settled = SystemRows.hookRow(agent: .claude, .healthy)
         for state in [SystemSettingsState.approval(running: [.claude]), .approval(syncing: [.claude])] {
@@ -424,7 +435,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let cases: [(HookState.Condition, String, String)] = [
             (.untrusted, "Answer in Terminal", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
             (.trustUnknown, "Bellhop availability unknown", "Couldn’t confirm hook trust. Use Repair above."),
-            (.needsReload, "Set to answer in Bellhop for new sessions", "For sessions opened before the hooks changed, use Terminal or restart them."),
+            (.needsReload, "Answer in Bellhop where hooks have loaded", "Use Codex’s prompt where it still needs a restart."),
         ]
         for (condition, destination, reason) in cases {
             var state = SystemSettingsState.approval(on: [.claude, .codex])
@@ -582,9 +593,12 @@ func fakeLocalApproval() -> LocalApprovalControls {
     @Test func everyFooterTakesNoMoreLinesThanTheHeightAllowsFor() {
         let width = 560 - 2 * (SettingsGrid.inset + SettingsGrid.pad)
         let font = NSFont.systemFont(ofSize: 11)
-        let all = SystemRows.approvalFooters(.approval(on: [.claude, .codex]))
-        #expect(all.count == 3)
-        for footer in all {
+        var bothOnWithReload = SettingsMenuDemoState.hooksApprovalReload.system
+        bothOnWithReload.localApproval.on.insert(.claude)
+        let states: [SystemSettingsState] = [
+            .approval(on: [.claude, .codex]), SettingsMenuDemoState.hooksApprovalReload.system, bothOnWithReload,
+        ]
+        for footer in states.flatMap(SystemRows.approvalFooters) {
             let bounds = (footer.text as NSString).boundingRect(
                 with: CGSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin],
                 attributes: [.font: font])
