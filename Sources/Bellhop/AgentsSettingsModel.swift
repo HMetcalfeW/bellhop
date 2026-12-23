@@ -233,6 +233,10 @@ struct AgentsRestartQuestion: Equatable {
 struct AgentsRestartLine: Equatable, Identifiable {
     let id: String
     let title: String
+    var titleIsShortened = false
+    var titleSuffix: String?
+    var titleEnding: String { titleSuffix.map { " · \($0)" } ?? "" }
+    var namedTitle: String { title + titleEnding }
     /// "Claude Code · ~/Projects/web-app": the first words of the second line.
     let place: String
     /// Where the restart stands: "Idle", "Working. Restart when it is idle.", "Stopping…".
@@ -1481,15 +1485,17 @@ final class AgentsSettingsModel {
         let title = AgentRows.clean(row.title ?? AgentsRestartText.untitled)
         let folder = AgentRows.cut(shortPath(row.cwd), limit: AgentsRestartText.folderLimit)
         let place = "\(row.harnessLabel) · \(folder)"
-        let spokenPlace = "\(row.harnessLabel) session \(title)"
+        let titleEnding = row.titleSuffix.map { " · \($0)" } ?? ""
+        let spokenPlace = "\(row.harnessLabel) session \(title)\(titleEnding)"
         func line(_ state: String, spoken: String, dot: AgentsDot? = nil, quiet: Bool = false,
                   buttons: [AgentsRestartButton] = [], question: AgentsRestartQuestion? = nil) -> AgentsRestartLine {
-            AgentsRestartLine(id: row.id, title: title, place: place, state: state, dot: dot, quiet: quiet,
+            AgentsRestartLine(id: row.id, title: title, titleIsShortened: row.projectedTitle?.isShortened == true,
+                              titleSuffix: row.titleSuffix, place: place, state: state, dot: dot, quiet: quiet,
                               buttons: buttons, question: question, spoken: "\(spokenPlace), \(spoken)")
         }
         switch row.progress {
         case .confirming?:
-            let ask = AgentsRestartQuestion(text: "Restart \"\(title)\"?", detail: AgentsRestartText.confirmDetail)
+            let ask = AgentsRestartQuestion(text: "Restart \"\(title)\(titleEnding)\"?", detail: AgentsRestartText.confirmDetail)
             return line("", spoken: "asking whether to restart it", question: ask)
         case .stopping?:
             return line("Stopping…", spoken: "stopping")

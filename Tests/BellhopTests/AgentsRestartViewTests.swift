@@ -192,6 +192,33 @@ private final class LiveProbe {
             #expect(px.brightest(in: gap) < 60, "row \(row): text ends before the button: \(gap)")
         }
     }
+
+    @Test(arguments: [false, true])
+    func aNarrowRestartRowKeepsTheEndingOnlyForAnIntactTitle(asking: Bool) throws {
+        let prefix = "Check every change in the release notes and confirm the rollout for "
+        func renderRow(title: String, shortened: Bool, suffix: String? = nil) throws -> Shot {
+            let ending = suffix.map { " · \($0)" } ?? ""
+            let question = asking ? AgentsRestartQuestion(text: "Restart \"\(title)\(ending)\"?", detail: "Restart in Terminal.") : nil
+            let line = AgentsRestartLine(id: "restart", title: title, titleIsShortened: shortened, titleSuffix: suffix,
+                                         place: "Claude Code", state: "Idle", dot: nil, quiet: false,
+                                         buttons: [], question: question, spoken: title)
+            let row = AgentsRestartRow(line: line, place: .only, ui: notchUI(), targets: stubTargets)
+                .frame(width: asking ? 435 : 220)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(ImageRenderer(content: row).cgImage))
+        }
+
+        let clippedAlpha = try renderRow(title: prefix + "Alpha…", shortened: true, suffix: "ttys001")
+        let clippedOmega = try renderRow(title: prefix + "Omega…", shortened: true, suffix: "ttys001")
+        let differentTerminal = try renderRow(title: prefix + "Alpha…", shortened: true, suffix: "ttys002")
+        let intactAlpha = try renderRow(title: prefix + "Alpha…", shortened: false)
+        let intactOmega = try renderRow(title: prefix + "Omega…", shortened: false)
+        let headline = CGRect(x: 0, y: 0, width: CGFloat(clippedAlpha.width), height: CGFloat(clippedAlpha.height / 2))
+        #expect(clippedAlpha.matches(headline, clippedOmega, headline))
+        #expect(!clippedAlpha.matches(headline, differentTerminal, headline))
+        #expect(!intactAlpha.matches(headline, intactOmega, headline))
+    }
 }
 
 // MARK: - Targets
