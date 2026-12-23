@@ -162,7 +162,7 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(!afterDrain, "not run after the queue drained")
         // Without a launched child there is no completion to wait for.
         guard launched else { return }
-        #expect(gate.release())
+        try #require(gate.release())
         var status: Int32?
         for await value in statuses { status = value; break }
         #expect(status == 0, "the completion arrives once the child ends")
@@ -227,7 +227,7 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(launched)
         #expect(handle.hasAttachedProcess)
         guard launched else { return }
-        #expect(gate.release())
+        try #require(gate.release())
         var status: Int32?
         for await value in statuses { status = value; break }
         #expect(status == 0)
