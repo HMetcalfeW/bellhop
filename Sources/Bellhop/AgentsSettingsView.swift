@@ -207,7 +207,8 @@ struct AgentsHomePage: View {
     @ViewBuilder
     private var content: some View {
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
-                       action: .openFolder, symbol: "folder", ui: ui, targets: targets)
+                       action: .openFolder, symbol: "folder", checking: model.pageState == .refreshing,
+                       ui: ui, targets: targets)
         AgentsPageStatus(model: model, ui: ui, targets: targets)
         AgentsWriteResult(model: model, route: .home)
         if let home = model.home {
@@ -336,6 +337,7 @@ struct AgentsValueRow: View {
     /// The question is open under this row: the hairline waits for the end of it.
     var asking = false
     var place: RowPlace = .only
+    var checking = false
     let ui: IslandUI
     let targets: AgentsTargets
 
@@ -344,6 +346,7 @@ struct AgentsValueRow: View {
         if let origin { parts.append("from \(origin)") }
         if locked { parts.append("locked by managed settings") }
         if saving { parts.append("saving") }
+        if checking { parts.append(AgentsCheckingText.label) }
         return parts.joined(separator: ", ")
     }
 
@@ -357,13 +360,22 @@ struct AgentsValueRow: View {
         let edge = symbol == nil ? SettingsGrid.marginEdge : SettingsGrid.markEdge
         let row = SettingsRow(place: place, hot: hot, ruleFrom: asking ? nil : edge) {
             if let symbol { AgentsRowMark(symbol: symbol) }
-            Text(label)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.text1)
-                .lineLimit(1)
-                .frame(minWidth: 160, alignment: .leading)
-                .layoutPriority(1)
-                .accessibilityHidden(switchOn != nil)
+            HStack(spacing: SettingsGrid.gap) {
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                    .accessibilityHidden(switchOn != nil)
+                if checking {
+                    Text("Checking…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text2)
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minWidth: 160, alignment: .leading)
+            .layoutPriority(1)
             Spacer(minLength: 12)
             if warning != nil {
                 SettingsDot(color: SettingsTint.dot(.amber)).padding(.trailing, 6)

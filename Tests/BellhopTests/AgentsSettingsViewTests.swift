@@ -349,6 +349,25 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(px.brightest(in: CGRect(x: ear + 552, y: listTop, width: 6, height: 40)) < 20, "nothing past the group's edge")
         #expect(AgentsSettingsModel.demo(.long).folderValue.count <= AgentsSettingsModel.folderLimit)
     }
+
+    @Test func aLongFolderAndItsChevronStayInPlaceWhileChecking() throws {
+        let folder = "~/WWW Working Group/archive/export"
+        #expect(folder.count == AgentsSettingsModel.folderLimit)
+        let ui = notchUI()
+        func draw(checking: Bool) throws -> Shot {
+            try rowShot(AgentsValueRow(label: "Folder", value: folder, chevron: true, action: .openFolder,
+                                       symbol: "folder", checking: checking, ui: ui, targets: stubTargets))
+        }
+        let loaded = try draw(checking: false)
+        let refreshing = try draw(checking: true)
+        let valueAndChevron = CGRect(x: SettingsGrid.markEdge + 160, y: 4, width: 337, height: 24)
+        #expect(loaded.matches(valueAndChevron, refreshing, valueAndChevron))
+        let labelEnd = try #require((44..<90).last { lit(loaded, columns: $0...$0) })
+        #expect(!lit(loaded, columns: 90...200))
+        #expect(lit(refreshing, columns: 90...200), "checking is visible beside Folder")
+        #expect(!lit(refreshing, columns: (labelEnd + 1)...(labelEnd + 5)),
+                "a gap separates the label and the checking text")
+    }
 }
 
 // MARK: - The failure and loading states
@@ -383,6 +402,54 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         // Below the button the first headed group still draws its rows on fillRaised.
         let rows = px.brightness(in: CGRect(x: ear + 12, y: listTop + 120, width: 6, height: 300))
         #expect(rows.filter { $0 > 20 && $0 < 40 }.count > 600, "groups are drawn under the status")
+    }
+
+    @Test func cachedRefreshKeepsReviewDetailSourcesInPlace() throws {
+        let loaded = AgentsSettingsModel.demo(.claudeReview)
+        let snapshot = try #require(loaded.snapshot)
+        let store = HarnessSettingsStore(demo: [.claude: .loading], kept: [.claude: snapshot])
+        let refreshing = AgentsSettingsModel(store: store, home: "/Users/you")
+        try #require(refreshing.pageState == .refreshing)
+        let route = AgentsRoute.list(HarnessRowID("claude.mode"))
+        let before = try render(loaded, route: route)
+        let during = try render(refreshing, route: route)
+        let groups = groupRuns(before)
+        try #require(!groups.isEmpty)
+        #expect(groupRuns(during) == groups)
+        #expect(!during.isEqual(to: before), "the inline checking message is visible")
+    }
+
+    @Test(arguments: [
+        ("codex.sandbox", .string("read-only")),
+        ("codex.profile", .string(":read-only")),
+        ("claude.sandbox", .bool(true)),
+        ("claude.blockWrites", .bool(true)),
+    ] as [(String, HarnessValue)])
+    func cachedRefreshShowsInlineCheckingOnPermissionDetails(settingID: String, value: HarnessValue) throws {
+        let setting = try #require(HarnessCatalog.setting(settingID))
+        let id = HarnessRowID(settingID)
+        let reading = HarnessReading(id: settingID, value: value, origin: .user,
+                                     layers: [HarnessLayerValue(layer: .user, value: value)])
+        let snapshot = HarnessSnapshot(harness: setting.harness, version: "sha256:test", readings: [reading])
+        let fake = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        let model = AgentsSettingsModel(store: store, home: "/Users/you")
+        if setting.harness == .claude { model.pageDidOpen() } else { model.perform(.tab(.codex)) }
+        fake.answer(0, 0, harnessJSON(snapshot))
+        let page = try #require(model.detail(id))
+        #expect(page.reviewScope == nil)
+        #expect(page.metaNote == AgentTopics.readOnlyNote)
+
+        let before = try render(model, route: .list(id))
+        model.perform(.retry)
+        try #require(model.pageState == .refreshing)
+        #expect(model.detail(id) == page)
+        let during = try render(model, route: .list(id))
+        let groups = groupRuns(before)
+        let first = try #require(groups.first)
+        #expect(groupRuns(during) == groups)
+        let details = CGRect(x: ear + 65, y: pageTop, width: 220, height: first.lowerBound - pageTop)
+        #expect(!during.matches(details, before, details), "checking is visible in the detail text")
     }
 
     @Test func aStaleReadHasItsStatusLineWhereAFailedOneDoes() throws {
@@ -540,6 +607,41 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(keys == [.openFolder] + AgentsTopic.homeList.map { .openTopic($0) })
         let probe = try await live(agents, height: Self.tall, until: { $0.frame(.openTopic(.more)) != nil })
         #expect(probe.actions(among: keys) == keys)
+    }
+
+    @Test(arguments: [AgentsRoute.home, .topic(.permissions)])
+    func cachedRefreshKeepsClickTargetsInPlace(route: AgentsRoute) async throws {
+        let snapshot = try #require(AgentsSettingsModel.demo(.claudeReview).snapshot)
+        let output = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
+        var finishRead: ((Int32, String) -> Void)?
+        let store = HarnessSettingsStore(binary: "test-hook") { _, _, completion in finishRead = completion }
+        let agents = AgentsSettingsModel(store: store, home: "/Users/you")
+        let harness = snapshot.harness
+        store.refresh(harness, cwd: snapshot.cwd, force: true)
+        let finishInitialRead = try #require(finishRead)
+        finishInitialRead(0, output)
+        try #require(agents.pageState == .loaded)
+        let keys = agents.keyRows(for: route)
+        try #require(keys.count > 1)
+
+        func frames() async throws -> [CGRect] {
+            let probe = try await live(agents, route: route, height: Self.tall, until: { probe in
+                keys.allSatisfy { probe.frame($0) != nil }
+            })
+            return try keys.map { try #require(probe.frame($0)) }
+        }
+
+        let before = try await frames()
+        finishRead = nil
+        store.refresh(harness, cwd: snapshot.cwd, force: true)
+        try #require(agents.pageState == .refreshing)
+        let during = try await frames()
+        let finishRefresh = try #require(finishRead)
+        finishRefresh(0, output)
+        try #require(agents.pageState == .loaded)
+        let after = try await frames()
+        #expect(during == before)
+        #expect(after == before)
     }
 
     @Test func aRowBelowTheFoldIsNotLaidOutSoItHasNoGeometryButKeysStillReachIt() async throws {
