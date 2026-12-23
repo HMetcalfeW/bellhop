@@ -424,14 +424,15 @@ final class PullRequestWatcher {
         /// The call with checks failed again: the next one leaves them out.
         case secondFailure
         /// That one worked too, so the checks stay out for `withoutChecksInterval`.
-        case withoutChecks(since: Date)
+        case withoutChecks(since: TimeInterval)
     }
 
     private let store: SessionStore
     private let cli: GitHubCLI
     private let now: () -> Date
+    private let uptime: () -> TimeInterval
     /// Per repository, when gh was last started for it. Counts attempts, not successes.
-    private var attempts: [String: Date] = [:]
+    private var attempts: [String: TimeInterval] = [:]
     private var queue: [String] = []
     /// A gh process is running, even one whose answer is no longer wanted.
     private var inFlight = false
@@ -448,7 +449,7 @@ final class PullRequestWatcher {
     static let checksLifetime = interval + SessionStore.housekeepingInterval
         + GitHubCLI.timeout + GitHubCLI.killGrace
     /// Per repository, when the fetch behind the check verdicts in the store started.
-    private var checksStarted: [String: Date] = [:]
+    private var checksStarted: [String: TimeInterval] = [:]
     /// Per repository; absent while nothing is held against its checks.
     private var fallbacks: [String: Fallback] = [:]
 
@@ -478,16 +479,20 @@ final class PullRequestWatcher {
         didSet { if expanded && !oldValue { refresh() } }
     }
 
-    init(store: SessionStore, cli: GitHubCLI = .live(), now: @escaping () -> Date = Date.init) {
+    /// Ages are measured by `uptime`, not the date: setting the Mac's clock must not stretch or cut
+    /// them, and time asleep has to count.
+    init(store: SessionStore, cli: GitHubCLI = .live(), now: @escaping () -> Date = Date.init,
+         uptime: @escaping () -> TimeInterval = { SystemRelayClock().uptime }) {
         self.store = store
         self.cli = cli
         self.now = now
+        self.uptime = uptime
         store.onCheckoutSweep = { [weak self] in self?.refresh() }
     }
 
     func refresh() {
         guard enabled else { return }
-        let time = now()
+        let time = uptime()
         // A verdict ages out even when gh can no longer be run.
         expireChecks(at: time)
         let installed = cli.isInstalled()
@@ -519,7 +524,9 @@ final class PullRequestWatcher {
     private func startNext() {
         guard !inFlight, enabled, !queue.isEmpty else { return }
         let repository = queue.removeFirst()
-        let started = now()
+        let started = uptime()
+        // The list's own start is a date, to compare with the hook's timestamps.
+        let startedDate = now()
         attempts[repository] = started
         inFlight = true
         running = repository
@@ -537,13 +544,14 @@ final class PullRequestWatcher {
             self.inFlight = false
             self.running = nil
             if wanted == self.generation, self.enabled {
-                self.receive(data, for: repository, checked: checked, started: started)
+                self.receive(data, for: repository, checked: checked, started: started, startedDate: startedDate)
             }
             self.startNext()
         }
     }
 
-    private func receive(_ data: Data?, for repository: String, checked: Bool, started: Date) {
+    private func receive(_ data: Data?, for repository: String, checked: Bool, started: TimeInterval,
+                         startedDate: Date) {
         fallbacks[repository] = fallback(after: fallbacks[repository], checked: checked, worked: data != nil)
         if checked, data == nil {
             // The checks may be all gh could not read, so the numbers stay.
@@ -552,10 +560,10 @@ final class PullRequestWatcher {
             return
         }
         // A failed fetch clears the numbers rather than leave a stale one on screen.
-        store.setPullRequestList(data.map { PullRequestList($0, started: started) }, forRepository: repository)
+        store.setPullRequestList(data.map { PullRequestList($0, started: startedDate) }, forRepository: repository)
         if data != nil { loaded.insert(repository) } else { loaded.remove(repository) }
         checksStarted[repository] = data == nil ? nil : started
-        expireChecks(at: now())
+        expireChecks(at: uptime())
     }
 
     private func fallback(after previous: Fallback?, checked: Bool, worked: Bool) -> Fallback? {
@@ -566,12 +574,12 @@ final class PullRequestWatcher {
         // A failure without the checks too says nothing against them.
         switch previous {
         case .firstFailure: return worked ? .retry : nil
-        case .secondFailure: return worked ? .withoutChecks(since: now()) : nil
+        case .secondFailure: return worked ? .withoutChecks(since: uptime()) : nil
         case nil, .retry, .withoutChecks: return previous
         }
     }
 
-    private func expireChecks(at time: Date) {
+    private func expireChecks(at time: TimeInterval) {
         for (repository, started) in checksStarted
         where !Self.isWithin(Self.checksLifetime, of: started, at: time) {
             checksStarted[repository] = nil
@@ -579,10 +587,8 @@ final class PullRequestWatcher {
         }
     }
 
-    /// Whether `time` is less than `limit` after `start`. A `start` still to come does not count:
-    /// the clock went back, and waiting for it to catch up would keep a stale answer on screen.
-    private static func isWithin(_ limit: TimeInterval, of start: Date, at time: Date) -> Bool {
-        let age = time.timeIntervalSince(start)
-        return age >= 0 && age < limit
+    /// Whether `time` is less than `limit` after `start`, both read from `uptime`.
+    private static func isWithin(_ limit: TimeInterval, of start: TimeInterval, at time: TimeInterval) -> Bool {
+        time - start < limit
     }
 }
