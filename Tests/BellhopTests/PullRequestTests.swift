@@ -1110,6 +1110,47 @@ private final class FakeGH {
         #expect(checks() == nil)
     }
 
+    // MARK: A clock that goes back
+
+    @Test(arguments: [(0.0, PullRequest.CheckStatus.success), (-1.0, nil), (-86400.0, nil)])
+    func aVerdictFromAFetchThatStartsAfterNowIsDropped(seconds: Double, verdict: PullRequest.CheckStatus?) {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        watcher.expanded = false
+        clock.now = t0.addingTimeInterval(seconds)
+        store.refreshCheckouts()
+        #expect(checks() == verdict)
+        #expect(number() == 8)
+        #expect(gh.calls.count == 1)
+        clock.now = t0
+        store.refreshCheckouts()
+        #expect(checks() == verdict, "a dropped verdict does not come back with the clock")
+    }
+
+    @Test func anAnswerToAFetchThatStartsAfterNowHasNoVerdict() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        watcher.expanded = true
+        watcher.expanded = false
+        clock.now = t0.addingTimeInterval(-1)
+        gh.answerNext(checkedJSON([passedRun]))
+        #expect(number() == 8)
+        #expect(checks() == nil)
+    }
+
+    @Test func aClockSetBackAllowsTheNextLookAndTheFloorCountsFromThere() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        clock.now = t0.addingTimeInterval(-86400)
+        watcher.refresh()
+        #expect(gh.calls.count == 2)
+        #expect(checks() == nil)
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure)
+        next(watcher, clock, after: PullRequestWatcher.interval - 1)
+        #expect(gh.calls.count == 2)
+        next(watcher, clock, after: 1)
+        #expect(gh.calls.count == 3)
+    }
+
     // MARK: A repository whose checks cannot be listed
 
     private var plainList: Data { ghJSON([(8, "main", false)]) }
@@ -1121,14 +1162,25 @@ private final class FakeGH {
         watcher.refresh()
     }
 
-    /// A loaded watcher whose call with checks then failed and whose call without them worked at `from`.
-    private func plainWatcher() -> (PullRequestWatcher, Clock, from: Date) {
-        let (watcher, clock) = loadedWatcher(passedRun)
+    /// One look whose call with checks fails and the next, whose call without them works.
+    private func failChecks(_ watcher: PullRequestWatcher, _ clock: Clock) {
         next(watcher, clock)
         gh.answerNext(nil)
         next(watcher, clock)
         gh.answerNext(plainList)
+    }
+
+    /// A loaded watcher whose checks then failed twice, so the hour without them started at `from`.
+    private func plainWatcher() -> (PullRequestWatcher, Clock, from: Date) {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        failChecks(watcher, clock)
         return (watcher, clock, clock.now)
+    }
+
+    /// For each call made for `repository`, whether it asked for checks.
+    private func asked(_ repository: URL) -> [Bool] {
+        zip(gh.calls, gh.checked).filter { $0.0 == repository.path }.map(\.1)
     }
 
     @Test func callsThatWorkKeepAskingForChecks() {
@@ -1181,6 +1233,54 @@ private final class FakeGH {
         #expect(checks() == .failure, "a failure without the checks too is not held against them")
     }
 
+    @Test func oneFailureThenRecoveryAsksForTheChecksAgainAndTheVerdictReturns() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        #expect(checks() == nil)
+        next(watcher, clock, after: PullRequestWatcher.interval - 1)
+        #expect(gh.calls.count == 3, "the retry waits for the floor")
+        next(watcher, clock, after: 1)
+        #expect(gh.checked == [true, true, false, true])
+        #expect(number() == 8)
+        #expect(checks() == nil, "no verdict until the retry answers")
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure)
+    }
+
+    @Test func aSecondFailureLeavesTheChecksOutForTheHour() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        failChecks(watcher, clock)
+        #expect(number() == 8)
+        #expect(checks() == nil)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, false, false])
+    }
+
+    @Test func aCallWithChecksThatWorksForgetsTheEarlierFailure() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        gh.answerNext(checkedJSON([passedRun]))
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, true, false, true])
+    }
+
+    @Test func aFailureWithoutChecksAfterTheRetryForgetsBothFailures() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(number() == 8)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, false, true, false, true])
+    }
+
     @Test func aRepositoryThatAnswersOnlyWithoutChecksIsAskedThatWayForAnHour() {
         let (watcher, clock, from) = plainWatcher()
         #expect(PullRequestWatcher.withoutChecksInterval == 3600)
@@ -1207,7 +1307,46 @@ private final class FakeGH {
     func theHourEndsExactlyOnTheHour(seconds: Double, asksForChecks: Bool) {
         let (watcher, clock, _) = plainWatcher()
         next(watcher, clock, after: seconds)
-        #expect(gh.checked == [true, true, false, asksForChecks])
+        #expect(gh.checked == [true, true, false, true, false, asksForChecks])
+    }
+
+    @Test(arguments: [(3599.0, false), (3600.0, true)])
+    func afterTheHourOneFailureStartsTheHourAgain(seconds: Double, asksForChecks: Bool) {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval)
+        gh.answerNext(nil)
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        #expect(checks() == nil)
+        next(watcher, clock, after: seconds)
+        #expect(gh.checked.suffix(3) == [true, false, asksForChecks])
+    }
+
+    @Test func afterTheHourACallWithChecksThatWorksForgetsTheFailures() {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval)
+        gh.answerNext(checkedJSON([passedRun]))
+        #expect(checks() == .success)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        #expect(gh.checked.suffix(3) == [true, false, true])
+    }
+
+    @Test func aClockSetBackEndsTheHourAndTheNextOneCountsFromThere() {
+        let (watcher, clock, from) = plainWatcher()
+        clock.now = from.addingTimeInterval(-86400)
+        watcher.refresh()
+        #expect(gh.checked.last == true)
+        gh.answerNext(nil)
+        next(watcher, clock)
+        #expect(gh.checked.last == false)
+        gh.answerNext(plainList)
+        #expect(checks() == nil)
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval - 1)
+        #expect(gh.checked.last == false)
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        #expect(gh.checked.last == true, "an hour after the new start, long before the old one")
     }
 
     @Test func theNumbersDoNotBlinkWhenTheChecksStillFailAfterTheHour() {
@@ -1237,12 +1376,48 @@ private final class FakeGH {
         let (watcher, _, _) = plainWatcher()
         watcher.enabled = false
         watcher.enabled = true
-        #expect(gh.checked == [true, true, false, true])
+        #expect(gh.checked == [true, true, false, true, false, true])
 
         gh.answerNext(nil)                 // now only "the next call leaves them out"
         watcher.enabled = false
         watcher.enabled = true
-        #expect(gh.checked == [true, true, false, true, true])
+        #expect(gh.checked == [true, true, false, true, false, true, true])
+    }
+
+    @Test func switchingOffAndOnForgetsOneEarlierFailure() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        watcher.enabled = false
+        watcher.enabled = true
+        gh.answerNext(nil)
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, false, true], "that failure was the first again")
+    }
+
+    @Test func eachRepositoryCountsItsOwnFailures() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        start("b", in: main2)
+        watcher.expanded = true
+        gh.answerNext(nil)                             // one: first failure
+        gh.answerNext(checkedJSON([passedRun]))        // two
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        gh.answerNext(nil)                             // two: first failure
+        next(watcher, clock)
+        gh.answerNext(nil)                             // one: second failure
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        gh.answerNext(plainList)                       // one: the hour starts
+        gh.answerNext(checkedJSON([failedRun]))        // two: recovers
+        #expect(checks("a") == nil)
+        #expect(checks("b") == .failure)
+        next(watcher, clock)
+        gh.answerNext(plainList)                       // one, inside its hour
+        #expect(asked(main1) == [true, false, true, false, false])
+        #expect(asked(main2) == [true, true, false, true, true])
     }
 
     @Test func onlyTheRepositoryThatFailedIsAskedWithoutChecks() {

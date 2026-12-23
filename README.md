@@ -534,10 +534,17 @@ once per repository, at most every two minutes, and only while the island is ope
 for a new session appears. A peek does not run it. If that call fails, the numbers on screen stay
 without a verdict and the next look runs
 `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`
-instead; if that fails too the numbers go, and once it succeeds Bellhop keeps using it for an hour
-before asking for checks again. Nothing but the repository's directory is given
-to `gh`: no session title, path list or prompt. Bellhop does not read `gh`'s sign-in or config, and
-a missing, signed-out or offline `gh` simply shows no numbers. Pull requests from forks are ignored.
+instead; if that fails too the numbers go. If it succeeds, the look after that asks for checks once
+more. When checks fail a second time, with no look that got them in between, and the call without
+them succeeds, Bellhop leaves them out for an hour. If checks still fail after that hour, another
+hour starts at once. Nothing but the repository's directory is given to `gh`: no session title,
+path list or prompt. Bellhop does not read `gh`'s sign-in or config. Pull requests from forks are
+ignored.
+
+Without `gh` installed, Bellhop loads no numbers. If `gh` is signed out or offline, numbers already
+loaded stay through the first failed look, without a verdict, and go if the next look fails too;
+during an hour without checks they go at the first failure. If the first look after launch fails,
+none show until a later look succeeds.
 
 To turn it off, switch off **Settings → General → Show pull requests (uses GitHub CLI)**. Bellhop
 then makes no `gh` call and drops every number; turning it back on looks again at once.
@@ -594,8 +601,8 @@ session leaves the question pending. Use the back arrow or **Esc** to leave the 
 ### Find a session
 
 Open the island with **Control-Option-B** and press **Command-F**, or use the magnifying glass
-in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`), or
-harness. For example, type
+in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`),
+a live session’s check result (such as `checks failed`), or harness. For example, type
 `relay codex` to narrow the list to Codex sessions whose title or checkout matches “relay”.
 If a match is in a shortened path, the result highlights the matching text.
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
