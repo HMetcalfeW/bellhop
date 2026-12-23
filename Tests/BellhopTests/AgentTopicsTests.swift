@@ -1125,6 +1125,63 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(model.detail(fresh.id) == freshDetail)
     }
 
+    @Test func claudeRulesCountsRequireAConfirmedRead() throws {
+        var snapshot = snap(.claude, [
+            reading("claude.allow", .list(["Read"])),
+            reading("claude.ask", .list(["Edit", "Write"])),
+            reading("claude.deny", .list(["Bash"])),
+        ])
+        let fake = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        let model = AgentsSettingsModel(store: store, home: "/Users/you")
+        func row() -> AgentTopicRow? { model.topicPage(.permissions)?.rows.first { $0.id.setting == "claude.rules" } }
+
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snapshot))
+        let fresh = try #require(row())
+        #expect(fresh.row.value == "1 allow · 2 ask · 1 deny")
+        #expect(AgentsTopicRowView.spoken(fresh) == "1 allow · 2 ask · 1 deny, Open sessions pick up rule changes at once.")
+
+        model.perform(.retry)
+        fake.answer(1, 6)
+        let failed = try #require(row())
+        #expect(failed.row.value == "Unknown")
+        #expect(AgentsTopicRowView.spoken(failed) == "Unknown, The latest read failed.")
+        #expect(failed.keyAction == nil)
+
+        model.perform(.retry)
+        #expect(model.pageState == .refreshing)
+        #expect(row() == failed)
+        fake.answer(2, 0, harnessJSON(snapshot))
+        #expect(row() == fresh)
+
+        snapshot.files = [HarnessFile(layer: .local, path: "/folder/.claude/settings.local.json", state: "invalid")]
+        model.perform(.retry)
+        fake.answer(3, 0, harnessJSON(snapshot))
+        #expect(model.pageState == .loaded)
+        let invalid = try #require(row())
+        #expect(invalid.row.value == "Unknown")
+        #expect(AgentsTopicRowView.spoken(invalid) == "Unknown, A settings file is invalid.")
+    }
+
+    @Test(arguments: ["invalid", "unreadable"])
+    func anIncompleteReadHidesAPermissionOverrideBadge(localState: String) throws {
+        let folder = "/Users/you/work/site"
+        let project = Data(#"{"sandbox":{"enabled":true},"model":"sonnet"}"#.utf8)
+        let user = Data(#"{"sandbox":{"enabled":false},"model":"opus"}"#.utf8)
+        let readings = ClaudeSettingsProjection.readings(layers: [(.project, project), (.user, user)], fileNames: [:])
+        var snapshot = snap(.claude, readings.readings)
+        snapshot.files = [HarnessFile(layer: .project, path: "\(folder)/.claude/settings.json", state: "ok")]
+        let confirmed = AgentTopics.home(.claude, snapshot, folder: folder)
+        #expect(confirmed.rows.filter(\.projectOverride).map(\.topic) == [.permissions, .model])
+
+        snapshot.files.append(HarnessFile(layer: .local, path: "\(folder)/.claude/settings.local.json", state: localState))
+        let incomplete = AgentTopics.home(.claude, snapshot, folder: folder)
+        #expect(incomplete.rows.filter(\.projectOverride).map(\.topic) == [.model])
+        let permissions = try #require(incomplete.rows.first { $0.topic == .permissions })
+        #expect(!AgentsHomeRowView.spoken(permissions).contains(AgentTopics.projectOverrideTag))
+    }
+
     @Test func homeQualifiesAConflictingPolicyWithoutChangingTheCurrentSandboxWarning() throws {
         let policy = overridden("codex.approval", "never", saved: "on-request")
         var snapshot = snap(.codex, [policy, text("codex.sandbox", "danger-full-access")],

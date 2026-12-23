@@ -377,6 +377,7 @@ enum AgentTopics {
     }
 
     private static func hasProjectOverride(_ topic: AgentsTopic, _ snapshot: HarnessSnapshot) -> Bool {
+        if topic == .permissions, reviewReadIssue(snapshot, stale: false) != nil { return false }
         let groups = topic.group.map { [$0] } ?? AgentsTopic.moreList.compactMap(\.group)
         return snapshot.readings.contains { reading in
             guard reading.origin == .project || reading.origin == .local,
@@ -466,7 +467,7 @@ enum AgentTopics {
         if case .toggle? = row.action { keyAction = row.action }
         let review = reviewStatus(row.id.setting, snapshot, stale: stale)
         let readIssue = reviewReadIssue(snapshot, stale: stale)
-        let permissionReadIssue = HarnessCatalog.setting(row.id.setting)?.group == .permissions ? readIssue : nil
+        let permissionReadIssue = topic(of: row.id) == .permissions ? readIssue : nil
         let conflict = review?.issue == .policyConflict
         let uncertain = review?.issue != nil || readIssue != nil
         let lastKnown = uncertain && !conflict ? lastKnownWarning(row.warning) : nil
