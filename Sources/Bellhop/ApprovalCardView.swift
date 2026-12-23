@@ -205,7 +205,7 @@ struct ApprovalNotificationReview: View {
     let display: ApprovalDisplay
     let sessions: [AgentSession]
     let ui: IslandUI
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     static let showSessions = IslandTarget.approval(.showSessions)
 
@@ -271,7 +271,7 @@ struct ApprovalBlock: View {
     let display: ApprovalDisplay
     let presentation: ApprovalListPresentation
     let jumpOrder: [String]
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     func card(for request: LocalRequest, labels: RowLabels) -> ApprovalCardView {
         ApprovalCardView(request: request, display: display, session: sessions.first { $0.id == request.sessionID },
@@ -353,7 +353,7 @@ struct ApprovalCardView: View {
     let session: AgentSession?
     let labels: RowLabels
     let ui: IslandUI
-    var referenceDate: Date?
+    let referenceDate: Date?
     var hasSessionControls = false
     var jumpHint: Int?
 
@@ -703,7 +703,7 @@ struct ApprovalStubRow: View {
     let userOpened: Bool
     var offersJump = false
     var jumpHint: Int?
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     var elapsed: Elapsed? { ui.approval.since[request.id].map { Elapsed(since: $0, referenceDate: referenceDate) } }
 

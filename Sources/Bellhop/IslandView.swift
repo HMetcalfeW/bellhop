@@ -1282,7 +1282,7 @@ struct PeekView: View {
     let session: AgentSession
     let sessions: [AgentSession]
     let ui: IslandUI
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     var body: some View {
         let s = session
@@ -1374,6 +1374,9 @@ struct RowLabels {
     /// How `started 11:02` is written. Snapshots pin both so a committed render does not depend on the Mac.
     nonisolated(unsafe) static var clockTimeZone = TimeZone.current
     nonisolated(unsafe) static var clockLocale = Locale.current
+    /// How history dates are named. These follow the Mac while the app runs; snapshots pin them.
+    nonisolated(unsafe) static var dayTimeZone = TimeZone.autoupdatingCurrent
+    nonisolated(unsafe) static var dayLocale = Locale.autoupdatingCurrent
 
     init(_ sessions: [AgentSession], timeZone: TimeZone = RowLabels.clockTimeZone, locale: Locale = RowLabels.clockLocale) {
         let resolvedTitles = SessionLabels.titles(sessions)
@@ -1515,7 +1518,7 @@ struct ExpandedView: View {
     var agents = 0
     var now = Date()
     var canRetry = false
-    var referenceDate: Date?
+    let referenceDate: Date?
     var matches: [SessionMatch] = []
     var signals = PinnedSignals.empty
     var brief = ReturnBriefPresentation.empty
@@ -2026,7 +2029,7 @@ struct SessionRow: View {
     var order = 0
     var animateIn = true
     var inPeek = false
-    var referenceDate: Date?
+    let referenceDate: Date?
     var visibleApproval: ApprovalDisplay?
 
     var jumpHint: Int? {
@@ -2282,7 +2285,7 @@ struct ActivityLine: View {
 /// Background shells: one line, at most three items, then "+n".
 struct ChildLine: View {
     let session: AgentSession
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     func childView(for item: RowText.ChildItem) -> ChildItemView {
         ChildItemView(item: item, referenceDate: referenceDate)
@@ -2306,7 +2309,7 @@ struct ChildLine: View {
 
 struct ChildItemView: View {
     let item: RowText.ChildItem
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     var elapsed: Elapsed { Elapsed(since: item.since, size: 10.5, referenceDate: referenceDate) }
 
@@ -2367,7 +2370,7 @@ struct HistoryRow: View {
     let entries: [HistoryEntry]
     let ui: IslandUI
     var order = 0
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     var relativeAge: String { Self.relative(entry.lastActive, now: referenceDate ?? Date()) }
 
@@ -2408,28 +2411,34 @@ struct HistoryRow: View {
         .modifier(Stagger(index: order))
     }
 
-    private static let weekday: DateFormatter = {
+    /// One formatter per format, zone and locale, so redrawing a row builds none. The key holds
+    /// identifiers because an auto-updating zone or locale stays the same value when the Mac changes.
+    private static var dayFormatters: [String: DateFormatter] = [:]
+
+    private static func dayName(_ d: Date, format: String, timeZone: TimeZone, locale: Locale) -> String {
+        let key = "\(format)|\(timeZone.identifier)|\(locale.identifier)"
+        if let cached = dayFormatters[key] { return cached.string(from: d) }
         let f = DateFormatter()
-        f.dateFormat = "EEE"
-        return f
-    }()
-    private static let monthDay: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MMM d"
-        return f
-    }()
+        f.locale = Locale(identifier: locale.identifier)
+        f.timeZone = TimeZone(identifier: timeZone.identifier) ?? timeZone
+        f.dateFormat = format
+        dayFormatters[key] = f
+        return f.string(from: d)
+    }
 
     /// "12m ago", "3h ago", "yesterday", "Mon", then "Nov 30".
-    static func relative(_ d: Date, now: Date = Date()) -> String {
+    static func relative(_ d: Date, now: Date = Date(), timeZone: TimeZone = RowLabels.dayTimeZone,
+                         locale: Locale = RowLabels.dayLocale) -> String {
         let secs = max(0, now.timeIntervalSince(d))
         if secs < 60 { return "just now" }
         if secs < 3600 { return "\(Int(secs / 60))m ago" }
-        let cal = Calendar.current
+        var cal = Calendar.current
+        cal.timeZone = timeZone
+        cal.locale = locale
         if cal.isDate(d, inSameDayAs: now) || secs < 12 * 3600 { return "\(Int(secs / 3600))h ago" }
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: now)).day ?? 0
         if days == 1 { return "yesterday" }
-        if days < 7 { return weekday.string(from: d) }
-        return monthDay.string(from: d)
+        return dayName(d, format: days < 7 ? "EEE" : "MMM d", timeZone: timeZone, locale: locale)
     }
 }
 
@@ -2488,7 +2497,7 @@ struct HistoryToggleRow: View {
 struct Elapsed: View {
     let since: Date
     var size: CGFloat = 11
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     var body: some View {
         if let referenceDate {

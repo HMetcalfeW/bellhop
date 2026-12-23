@@ -66,6 +66,8 @@ enum Snapshot {
             configureIcons(localIcons: localIcons)
             RowLabels.clockTimeZone = TimeZone(identifier: "UTC")!
             RowLabels.clockLocale = Locale(identifier: "en_US")
+            RowLabels.dayTimeZone = RowLabels.clockTimeZone
+            RowLabels.dayLocale = RowLabels.clockLocale
 
             for shot in shots {
                 let ui = IslandUI(appearance: IslandAppearance(shot.appearance))

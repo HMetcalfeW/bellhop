@@ -122,7 +122,7 @@ extension Snapshot {
                     HStack(spacing: 10) {
                         Image(systemName: "wifi")
                         Image(systemName: "battery.75percent")
-                        Text("Fri 11:24")
+                        Text(Snapshot.Backdrop.clockLabel)
                     }
                     .frame(width: extrasWidth, alignment: .trailing)
                     .padding(.trailing, 0)

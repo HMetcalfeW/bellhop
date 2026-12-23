@@ -122,6 +122,84 @@ import Testing
         #expect(UsageLabel.detail(agy, now: clock) == "Stale · 1h ago")
     }
 
+    /// The clock is years before both the fixture date and any real run of this test, so a sample
+    /// stamped from either one lands in its future.
+    @Test func everySampleTimeComesFromThePassedClock() throws {
+        let fixtures = soundTempDir("snapshot-clock")
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        let clock = Date(timeIntervalSince1970: 1_000_000_000)
+        var shots = try Snapshot.fixtures(now: clock, root: fixtures).shots
+        shots.append(Snapshot.approvalStatusItemShot(now: clock, privacy: .details))
+
+        var strays: Set<String> = []
+        var checked = (sessions: 0, history: 0, approvals: 0)
+        func check(_ name: String, _ label: String, _ date: Date) {
+            guard date != .distantPast, !(0...(60 * 86_400)).contains(clock.timeIntervalSince(date)) else { return }
+            strays.insert("\(name): \(label)")
+        }
+        func check(_ name: String, _ store: SessionStore) {
+            for s in store.sessions.values {
+                checked.sessions += 1
+                var times = [("started", s.startedAt), ("updated", s.updatedAt), ("phase", s.phaseSince)]
+                times += [("prompt", s.lastPromptAt), ("questions", s.openQuestions?.since)]
+                    .compactMap { label, date in date.map { (label, $0) } }
+                times += s.questionRequests.map { ("question", $0.at) }
+                times += s.subagents.flatMap { [("agent", $0.startedAt), ("agent seen", $0.lastSeenAt)] }
+                times += s.shells.map { ("shell", $0.startedAt) }
+                for (label, date) in times { check(name, "\(s.id) \(label)", date) }
+            }
+        }
+        for shot in shots {
+            let ui = IslandUI()
+            shot.questions?.prepare(ui, store: shot.store, now: clock)
+            _ = shot.signals?.prepare(ui, sessions: shot.store, now: clock, support: fixtures)
+            check(shot.name, shot.store)
+            for entry in shot.history.entries {
+                checked.history += 1
+                check(shot.name, "\(entry.id) history", entry.lastActive)
+            }
+            for (id, since) in shot.approvalDisplay().since {
+                checked.approvals += 1
+                check(shot.name, "\(id) approval", since)
+            }
+        }
+        check("glance", Snapshot.glanceStore(now: clock))
+        check("appearance", Snapshot.appearanceStore(now: clock))
+        #expect(strays.sorted() == [])
+        #expect(checked.sessions > 0 && checked.history > 0 && checked.approvals > 0)
+    }
+
+    @Test func theMenuBarClockIsWrittenOnce() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/Bellhop")
+        var literals: [String] = []
+        for file in try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)
+        where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            literals += text.matches(of: #/"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{1,2}:\d{2}/#).map { String($0.output) }
+        }
+        #expect(literals == ["\"\(Snapshot.Backdrop.clockLabel)"])
+    }
+
+    @Test(arguments: [
+        ("UTC", "en_US", ["12m ago", "3h ago", "yesterday", "Tue", "Jan 3"]),
+        ("Pacific/Honolulu", "en_US", ["12m ago", "3h ago", "Wed", "Tue", "Jan 3"]),
+        ("Pacific/Auckland", "en_US", ["12m ago", "3h ago", "Thu", "Wed", "Jan 4"]),
+        ("UTC", "fr_FR", ["12m ago", "3h ago", "yesterday", "mar.", "janv. 3"]),
+    ])
+    func historyDatesFollowTheZoneAndLocaleGiven(zone: String, locale: String, expected: [String]) throws {
+        let timeZone = try #require(TimeZone(identifier: zone))
+        let dates = Snapshot.demoHistory(now: Snapshot.fixtureDate).prefix(5).map(\.lastActive)
+        #expect(dates.map {
+            HistoryRow.relative($0, now: Snapshot.fixtureDate, timeZone: timeZone, locale: Locale(identifier: locale))
+        } == expected)
+    }
+
+    @Test func historyDatesFollowTheMacByDefault() {
+        #expect(RowLabels.dayTimeZone == .autoupdatingCurrent)
+        #expect(RowLabels.dayLocale == .autoupdatingCurrent)
+    }
+
     @Test func agentTreeShotsUseTheFixtureClockForElapsedTime() throws {
         let clock = Date(timeIntervalSince1970: 1_800_000_000)
         let store = try Snapshot.demoAgentTreeStore(now: clock)
