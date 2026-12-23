@@ -24,12 +24,12 @@ private func notchUI() -> IslandUI {
     return ui
 }
 
-@MainActor private func render(_ model: AgentsSettingsModel, route: AgentsRoute = .home) throws -> Shot {
+@MainActor private func render(_ model: AgentsSettingsModel, route: AgentsRoute = .home, scrollsToEnd: Bool = false) throws -> Shot {
     let ui = notchUI()
     let view = SettingsIslandFrame(ui: ui, route: .main, pageHeight: pageHeight) {
         VStack(spacing: 0) {
             Color.clear.frame(height: notch.height)
-            AgentsSettingsView(model: model, ui: ui, route: route, targets: stubTargets)
+            AgentsSettingsView(model: model, ui: ui, route: route, targets: stubTargets, scrollsToEnd: scrollsToEnd)
                 .frame(height: pageHeight)
         }
     }
@@ -138,7 +138,7 @@ private final class LiveProbe {
           arguments: [(AgentsDemoState.restartFailedStop, Phase.attention.tintHex),
                       (.restartFailedResume, Phase.error.tintHex)])
     func oneDot(state: AgentsDemoState, hex: String) throws {
-        let px = try shot(state)
+        let px = try render(.demo(state), scrollsToEnd: state.scrollsToEnd)
         let found = dots(in: px)
         try #require(found.count == 1, "\(state): \(found)")
         let dot = found[0]

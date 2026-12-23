@@ -152,8 +152,8 @@ public enum ClaudeSettingsProjection {
 
     // MARK: - Limits
 
-    static let maxStringCharacters = 512
-    static let maxListItems = 500
+    package static let maxStringCharacters = 512
+    package static let maxListItems = 500
 
     /// A string at most 512 characters, with control characters and line separators removed.
     static func clean(_ text: String) -> String {

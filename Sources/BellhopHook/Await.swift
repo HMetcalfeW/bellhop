@@ -56,20 +56,63 @@ enum Await {
 
         guard let fd = connect(to: paths.decisionSocketPath) else { exit(0) }
         guard let peer = verifiedPeer(fd, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath)
-        else { exit(0) }
+        else { fail(.initialPeer, environment: env) }
 
         let (pid, tty) = agentProcess(environment: env)
         guard let line = request(agent: agent, pid: pid, tty: tty, payload: payload),
-              writeAll(fd, line),
-              let reply = readReply(fd),
-              // The owner may have changed while we waited (an exec, a swapped listener): check again.
-              peerStillExpected(peer, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath),
-              let output = output(forReply: reply)
-        else { exit(0) }
+              writeAll(fd, line)
+        else { fail(.requestWrite, environment: env) }
+        guard let reply = readReply(fd) else { fail(.replyRead, environment: env) }
+        // The owner may have changed while we waited (an exec, a swapped listener): check again.
+        if let failure = peerFailure(peer, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath) {
+            fail(failure, environment: env)
+        }
+        guard let output = output(forReply: reply) else { fail(.replyBody, environment: env) }
         print(output)
         fflush(stdout)
         exit(0)
     }
+
+    private enum Failure {
+        case initialPeer, requestWrite, replyRead, peerIdentity, missingHolder, extraHolder, replyBody
+
+        #if DEBUG
+        var code: StaticString {
+            switch self {
+            case .initialPeer: "await-initial-peer\n"
+            case .requestWrite: "await-request-write\n"
+            case .replyRead: "await-reply-read\n"
+            case .peerIdentity: "await-reply-peer-identity\n"
+            case .missingHolder: "await-reply-missing-holder\n"
+            case .extraHolder: "await-reply-extra-holder\n"
+            case .replyBody: "await-reply-body\n"
+            }
+        }
+        #endif
+    }
+
+    private static func fail(_ failure: Failure, environment: [String: String]) -> Never {
+        #if DEBUG
+        if environment["BELLHOP_AWAIT_TEST_TRACE"] == "1",
+           let home = environment["BELLHOP_HOME"], !home.isEmpty,
+           let app = environment["BELLHOP_APP_PATH"], !app.isEmpty {
+            trace(failure.code)
+        }
+        #endif
+        exit(0)
+    }
+
+    #if DEBUG
+    private static func trace(_ code: StaticString) {
+        // The harness supplies a nonblocking pipe so a full pipe cannot delay exit.
+        let fd = STDERR_FILENO
+        let flags = fcntl(fd, F_GETFL)
+        var info = stat()
+        guard flags >= 0, flags & O_NONBLOCK != 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFIFO
+        else { return }
+        code.withUTF8Buffer { _ = Darwin.write(fd, $0.baseAddress, $0.count) }
+    }
+    #endif
 
     // MARK: Pure parts
 
@@ -172,7 +215,7 @@ enum Await {
         var uid: uid_t = 0
         var gid: gid_t = 0
         guard getpeereid(fd, &uid, &gid) == 0, uid == getuid(),
-              let peer = peerToken(fd), peerStillExpected(peer, expected: expected, socketPath: socketPath)
+              let peer = peerToken(fd), peerFailure(peer, expected: expected, socketPath: socketPath) == nil
         else { return nil }
         var pid: pid_t = 0
         var length = socklen_t(MemoryLayout<pid_t>.size)
@@ -183,16 +226,19 @@ enum Await {
     }
 
     /// The checks that need only a token, so they can be repeated after the reply is in.
-    static func peerStillExpected(_ peer: Peer, expected: String, socketPath: String) -> Bool {
-        guard peer.euid == getuid(), peer.pid > 0 else { return false }
+    private static func peerFailure(_ peer: Peer, expected: String, socketPath: String) -> Failure? {
+        guard peer.euid == getuid(), peer.pid > 0 else { return .peerIdentity }
         var token = peer.token
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         // Fails when the pid has been reused or exec'd since the token was taken.
         guard proc_pidpath_audittoken(&token, &buffer, UInt32(buffer.count)) > 0,
               resolved(String(cString: buffer)) == resolved(expected)
-        else { return false }
+        else { return .peerIdentity }
         let holders = listenerHolders(of: socketPath)
-        return holders.contains(peer.pid) && holders.allSatisfy { $0 == peer.pid }
+        // A process the scan could not read can also leave the expected holder unobserved.
+        guard holders.contains(peer.pid) else { return .missingHolder }
+        guard holders.allSatisfy({ $0 == peer.pid }) else { return .extraHolder }
+        return nil
     }
 
     /// Pids of this user's processes that hold a listening Unix socket bound to `path`.
