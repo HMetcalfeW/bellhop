@@ -321,6 +321,11 @@ enum Snapshot {
         let narrow = Shot(name: "20-questions-narrow-excerpt", store: QuestionFocusSnapshot.store(now: now, long: true),
                           history: history, mode: .expanded, questions: .excerpt, referenceDate: now,
                           appearance: AppearancePreferences(palette: .dune))
+        let wide = Shot(name: "20-questions-wide-excerpt", store: QuestionFocusSnapshot.store(now: now, long: true),
+                        history: history, mode: .expanded, questions: .wideExcerpt, referenceDate: now)
+        let recovery = Shot(name: "20-questions-recovery", store: QuestionFocusSnapshot.store(now: now, long: true),
+                            history: history, mode: .expanded, questions: .recovery, referenceDate: now,
+                            appearance: AppearancePreferences(palette: .dune))
         let empty = Shot(name: "20-questions-empty", store: inlineStore(),
                          history: history, mode: .expanded, questions: .empty, referenceDate: now)
         let mixed = QuestionFocusSnapshot.staleStore(now: now)
@@ -328,7 +333,11 @@ enum Snapshot {
                          questions: .possiblyStale, referenceDate: now, placement: placement)
         let finder = Shot(name: "12-session-finder-possibly-stale", store: mixed, history: history, mode: .expanded,
                           finderQuery: "is:question ", referenceDate: now, placement: placement)
-        return standard + [narrow, empty, stale, finder]
+        let ended = Shot(name: "20-questions-ended", store: QuestionFocusSnapshot.store(now: now),
+                         history: history, mode: .expanded, questions: .ended, referenceDate: now)
+        let index = Shot(name: "20-questions-index", store: QuestionFocusSnapshot.store(now: now, long: true),
+                         history: history, mode: .expanded, questions: .index, referenceDate: now)
+        return standard + [narrow, wide, recovery, empty, stale, ended, index, finder]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.

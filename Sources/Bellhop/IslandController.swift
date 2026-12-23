@@ -3635,12 +3635,18 @@ final class IslandController: NSObject {
         cancelCollapse()
         guard beginDestination(.questions, opener: opener) else { return }
         questionReturnGeneration = nil
-        ui.questionSelection.reconcile(queue.ids)
+        ui.questionSelection.begin(in: queue.ids, restoring: restoring)
         if let selection { ui.questionSelection.select(selection, in: queue.ids) }
-        ui.navigationFocus = IslandFocusRequest(focus: .heading)
-        if let selected = ui.questionSelection.selected {
-            ui.scrollRequest = IslandScrollRequest(target: .question(.select(selected)))
+        var focus = IslandFocus.heading
+        if let id = ui.questionSelection.selected {
+            if ui.questionSelection.isReading {
+                focus = queue.ids.contains(id) ? .questionWording(id) : .questionEnded(id)
+            } else if queue.ids.contains(id) {
+                focus = .questionIndexRow(id)
+                ui.scrollRequest = IslandScrollRequest(target: .question(.select(id)))
+            }
         }
+        ui.navigationFocus = IslandFocusRequest(focus: focus)
         syncJumpHints()
         syncArming()
         frameChanged(from: height)
@@ -3649,18 +3655,21 @@ final class IslandController: NSObject {
     private func questionKeyTargets() -> [IslandTarget] {
         guard !externalActionsBlocked() else { return [] }
         let queue = questionQueue
-        var targets: [IslandTarget] = [.navigationBack(.questions)]
-        targets += queue.ids.map { .question(.select($0)) }
-        guard let id = ui.questionSelection.current(in: queue.ids) else { return targets }
-        for delta in [-1, 1] {
-            if let adjacent = queue.neighbour(of: id, by: delta) {
-                targets.append(.question(.step(from: id, to: adjacent)))
+        let reading = ui.questionSelection.isReading
+        let selected = ui.questionSelection.current(in: queue.ids)
+        var targets: [IslandTarget] = [reading ? .question(.showIndex) : .navigationBack(.questions)]
+        if let id = selected {
+            for delta in [-1, 1] {
+                if let adjacent = queue.neighbour(of: id, by: delta) {
+                    targets.append(.question(.step(from: id, to: adjacent)))
+                }
+            }
+            if ui.questionJumpInProgress != id { targets.append(.question(.open(id))) }
+            if ui.questionRecovery?.id == id, ui.questionRecovery?.offersAutomation == true {
+                targets.append(.question(.automationSettings(id)))
             }
         }
-        if ui.questionJumpInProgress != id { targets.append(.question(.open(id))) }
-        if ui.questionRecovery?.id == id, ui.questionRecovery?.offersAutomation == true {
-            targets.append(.question(.automationSettings(id)))
-        }
+        targets += queue.ids.filter { $0 != selected }.map { .question(.select($0)) }
         return targets
     }
 
@@ -3694,11 +3703,17 @@ final class IslandController: NSObject {
     }
 
     private func moveQuestionSelection(by delta: Int) {
+        guard !externalActionsBlocked() else { return }
         let queue = questionQueue
-        guard let id = ui.questionSelection.current(in: queue.ids),
-              let adjacent = queue.neighbour(of: id, by: delta) else { return }
+        guard let id = ui.questionSelection.current(in: queue.ids) else {
+            let rows: [IslandTarget] = queue.ids.map { .question(.select($0)) }
+            if let target = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) {
+                selectWithKeyboard(target)
+            }
+            return
+        }
+        guard let adjacent = queue.neighbour(of: id, by: delta) else { return }
         perform(.question(.step(from: id, to: adjacent)))
-        if !externalActionsBlocked() { selectWithKeyboard(.question(.select(adjacent))) }
     }
 
     private func performQuestionAction(_ action: QuestionFocusAction) {
@@ -3706,15 +3721,18 @@ final class IslandController: NSObject {
         let queue = questionQueue
         let selected = ui.questionSelection.current(in: queue.ids)
         switch action {
+        case .showIndex:
+            guard ui.questionSelection.isReading else { return }
+            showQuestionIndex(selected: selected)
         case .select(let id):
             selectQuestion(id, in: queue)
         case .step(let from, let to):
-            guard selected == from,
-                  queue.neighbour(of: from, by: -1) == to || queue.neighbour(of: from, by: 1) == to else { return }
-            selectQuestion(to, in: queue)
+            let direction = queue.neighbour(of: from, by: -1) == to ? -1 : 1
+            guard selected == from, queue.neighbour(of: from, by: direction) == to else { return }
+            let preserveStep = ui.keyHighlighted && ui.hovered == .question(action)
+            selectQuestion(to, in: queue, continuingStep: preserveStep ? direction : nil)
         case .open(let id):
             guard selected == id, ui.questionJumpInProgress != id else { return }
-            ui.questionSelection.reconcile(queue.ids)
             startQuestionJump(id)
         case .automationSettings(let id):
             guard selected == id, ui.questionRecovery?.id == id, ui.questionRecovery?.offersAutomation == true,
@@ -3723,15 +3741,36 @@ final class IslandController: NSObject {
         }
     }
 
-    private func selectQuestion(_ id: QuestionIndex.Entry.ID, in queue: QuestionFocusQueue) {
-        guard queue.ids.contains(id) else { return }
-        if ui.questionSelection.selected != id {
-            cancelQuestionJump()
-            ui.questionRecovery = nil
-            ui.questionPageScroll = nil
+    private func showQuestionIndex(selected: QuestionIndex.Entry.ID?) {
+        let height = frameSize.height
+        let hadKeyboardFocus = ui.keyHighlighted
+        cancelQuestionJump()
+        ui.questionRecovery = nil
+        clearDestinationFocus()
+        ui.questionSelection.showIndex()
+        if let selected {
+            let target = IslandTarget.question(.select(selected))
+            ui.scrollRequest = IslandScrollRequest(target: target)
+            ui.navigationFocus = IslandFocusRequest(focus: .questionIndexRow(selected))
+            if hadKeyboardFocus { selectWithKeyboard(target) }
+        } else {
+            ui.navigationFocus = IslandFocusRequest(focus: .heading)
         }
+        frameChanged(from: height)
+    }
+
+    private func selectQuestion(_ id: QuestionIndex.Entry.ID, in queue: QuestionFocusQueue, continuingStep: Int? = nil) {
+        guard queue.ids.contains(id), ui.questionSelection.current(in: queue.ids) != id else { return }
+        let height = frameSize.height
+        cancelQuestionJump()
+        ui.questionRecovery = nil
+        clearDestinationFocus()
         ui.questionSelection.select(id, in: queue.ids)
-        ui.scrollRequest = IslandScrollRequest(target: .question(.select(id)))
+        ui.navigationFocus = IslandFocusRequest(focus: .questionWording(id))
+        frameChanged(from: height)
+        if let continuingStep, let next = queue.neighbour(of: id, by: continuingStep) {
+            selectWithKeyboard(.question(.step(from: id, to: next)))
+        }
     }
 
     private func startQuestionJump(_ id: QuestionIndex.Entry.ID) {
@@ -3772,7 +3811,7 @@ final class IslandController: NSObject {
     }
 
     private func questionRouteIsCurrent(_ id: QuestionIndex.Entry.ID) -> Bool {
-        ui.mode == .expanded && ui.destination == .questions && ui.questionSelection.selected == id
+        ui.mode == .expanded && ui.destination == .questions && ui.questionSelection.isReading && ui.questionSelection.selected == id
             && !externalActionsBlocked() && !externalActionsBlocked(id.sessionID) && store.session(forQuestion: id) != nil
     }
 
@@ -3908,9 +3947,9 @@ final class IslandController: NSObject {
             restoreKeyboardSelection(target, from: back)
         } else if let selected {
             let results = keyRows().filter(\.inList)
-            switch selected.focus(available: results, currentSessionContext: store.sessionContext(for:)) {
-            case .target(let target): restoreKeyboardSelection(target, from: selected)
-            case .heading:
+            if case .target(let target) = selected.focus(available: results, currentSessionContext: store.sessionContext(for:)) {
+                restoreKeyboardSelection(target, from: selected)
+            } else {
                 // Begin at the current screen position so a remount under this pointer cannot select a row.
                 lastPointerOnScreen = pointerLocation()
                 ui.finderNeedsSelection = true
