@@ -191,6 +191,38 @@ private extension SessionStore {
         #expect(Set(h.store.sessions.keys) == ["root"])
         #expect(h.store.recorded("root") == [8, 7])
     }
+
+    @Test func aLinkProvenClosedStaysSoOnTheRootItMovesTo() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        h.store.setShowsOpenedPullRequests(true)
+        h.root(at: 0)
+        h.store.ingest(opened([link(7)], at: 1, session: "legacy", agent: "codex"))
+        h.store.setPullRequestList(list([(8, "other")], at: 2), forRepository: "/work/repo")
+        #expect(h.store.opened("legacy") == [])
+        h.store.setPullRequestList(nil, forRepository: "/work/repo")
+        h.worker("legacy", session: "root", at: 3, links: [link(9)], rollout: false)
+        #expect(h.store.recorded("root") == [9, 7])
+        #expect(h.store.opened("root") == [9])
+    }
+
+    @Test func twoSightingsOfOnePullRequestKeepOnlyAProofMadeAfterBoth() throws {
+        func sighting(_ observed: Double, closed: Double? = nil) throws -> OpenedPullRequestLink {
+            var sighting = try #require(OpenedPullRequestLink(link(7), observed: t0 + observed))
+            sighting.closed = closed.map { t0 + $0 }
+            return sighting
+        }
+        var session = AgentSession(id: "a", at: t0)
+        session.noteOpened(try sighting(3))
+        session.noteOpened(try sighting(1, closed: 5))
+        #expect(session.openedLinks == [try sighting(3, closed: 5)])
+        session.noteOpened(try sighting(4))
+        #expect(session.openedLinks == [try sighting(4, closed: 5)])
+        session.noteOpened(try sighting(6))
+        #expect(session.openedLinks == [try sighting(6)])
+        session.noteOpened(try sighting(2, closed: 5))
+        #expect(session.openedLinks == [try sighting(6)])
+    }
 }
 
 @MainActor
@@ -268,11 +300,53 @@ private extension SessionStore {
         #expect(store.opened() == [7])
     }
 
-    @Test func aFailedFetchStopsTheListProvingAnything() {
+    @Test func aDroppedListTakesNoProofWithIt() {
         set(list([(8, "other")], at: 2))
         #expect(store.opened() == [])
-        store.notePullRequestFetchFailed(forRepository: repository)
+        set(nil)
+        #expect(store.opened() == [])
+        #expect(store.recorded() == [7])
+    }
+
+    @Test func onlyAListAskedForAfterTheProofBringsItBack() {
+        set(list([(8, "other")], at: 4))
+        set(nil)
+        let containing = [(number: 7, branch: "feat/x"), (number: 8, branch: "other")]
+        set(list(containing, at: 3))
+        #expect(store.opened() == [])
+        set(list(containing, at: 4))
+        #expect(store.opened() == [])
+        set(list(containing, at: 5))
         #expect(store.opened() == [7])
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func theNewerOfTwoClonesListsDecides(newerHasIt: Bool, newerFirst: Bool) {
+        let without = [(number: 8, branch: "other")], with = [(number: 7, branch: "feat/x")] + without
+        let newer = (path: repository, list: list(newerHasIt ? with : without, at: 3))
+        let older = (path: "/work/second", list: list(newerHasIt ? without : with, at: 2))
+        for clone in newerFirst ? [newer, older] : [older, newer] { set(clone.list, clone.path) }
+        #expect(store.opened() == (newerHasIt ? [7] : []))
+        if !newerHasIt {
+            set(nil)
+            #expect(store.opened() == [], "the older list was asked for before the proof")
+        }
+    }
+
+    @Test func aSightingLaterThanTheProofStartsFresh() {
+        set(list([(8, "other")], at: 2))
+        store.ingest(opened([link(7)], at: 1.5))
+        #expect(store.opened() == [])
+        store.ingest(opened([link(7)], at: 3))
+        #expect(store.opened() == [7])
+    }
+
+    @Test func aProofIsMadeWhetherOrNotNumbersShow() {
+        store.setShowsOpenedPullRequests(false)
+        set(list([(8, "other")], at: 2))
+        set(nil)
+        store.setShowsOpenedPullRequests(true)
+        #expect(store.opened() == [])
     }
 
     @Test func agingVerdictsKeepWhatTheListProved() {
@@ -312,6 +386,10 @@ private extension SessionStore {
         #expect(!flag.changed)
         set(list([(8, "other")], at: 4))
         #expect(flag.changed)
+        flag.changed = false
+        withObservationTracking { _ = store.sessions } onChange: { flag.changed = true }
+        set(list([(8, "other")], at: 5))
+        #expect(!flag.changed)
     }
 
     @Test func theBranchsOwnIsListedOnceAndFirst() {
@@ -343,29 +421,98 @@ private extension SessionStore {
         #expect(store.opened() == [])
     }
 
-    @Test func theWatchersOwnRunsDecideWhatIsClosed() throws {
-        final class GH { var pending: [(Data?) -> Void] = [] }
-        let gh = GH(), clock = Flag(t0 + 2)
-        let store = syncStore()
-        let fixture = GitFixture()
-        let repo = fixture.repo("repo", head: "ref: refs/heads/main\n")
-        store.ingest(opened([link(7)], at: 1, extra: ["cwd": repo.path]))
+}
+
+/// A session that opened #7 in a repository the watcher looks at, with gh's answers given by hand.
+@MainActor
+@Suite struct OpenedPullRequestProofTests {
+    private final class GH {
+        var pending: [(Data?) -> Void] = []
+        var now = t0 + 2
+    }
+
+    private let gh = GH()
+    private let store = syncStore()
+    private let fixture = GitFixture()
+    private let repo: String
+    private let watcher: PullRequestWatcher
+
+    init() {
+        let gh = gh
+        repo = fixture.repo("repo", head: "ref: refs/heads/main\n").path
+        store.ingest(opened([link(7)], at: 1, extra: ["cwd": repo]))
         let cli = GitHubCLI(isInstalled: { true }, list: { _, done in gh.pending.append(done) })
-        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.value })
+        watcher = PullRequestWatcher(store: store, cli: cli, now: { gh.now })
         watcher.refresh()
-        let first = try #require(gh.pending.last)
-        first(ghJSON([(8, "other", false)]))
-        #expect(store.opened() == [])
-        clock.value += 3600
+    }
+
+    /// Answers the run in flight with these open pull requests, #8 being `main`'s; nil fails it.
+    private func answer(_ numbers: [Int]?) throws {
+        let done = try #require(gh.pending.last)
+        gh.pending.removeLast()
+        done(numbers.map { ghJSON($0.map { (number: $0, branch: $0 == 8 ? "main" : "b\($0)", draft: false) }) })
+    }
+
+    /// The next look, an hour on.
+    private func look() {
+        gh.now += 3600
+        watcher.expanded = false
         watcher.expanded = true
-        let second = try #require(gh.pending.last)
-        second(nil)
+    }
+
+    private var branchNumber: Int? { store.sessions["a"]?.pullRequest?.number }
+
+    @Test func aFailedLookAfterAProofKeepsItHiddenAndSoDoesTheOneThatDropsTheList() throws {
+        try answer([8])
+        #expect(store.opened() == [])
+        look()
+        try answer(nil)
+        #expect(branchNumber == 8, "the first failure keeps the list")
+        #expect(store.opened() == [])
+        look()
+        try answer(nil)
+        #expect(branchNumber == nil, "the second drops it")
+        #expect(store.opened() == [])
+    }
+
+    @Test func itStaysHiddenWhenTheLastSessionLeavesTheRepository() throws {
+        try answer([8])
+        store.ingest(envelope("UserPromptSubmit", session: "a", ts: 3, cwd: "/tmp/elsewhere"))
+        look()
+        #expect(branchNumber == nil && gh.pending.isEmpty)
+        #expect(store.opened() == [])
+    }
+
+    @Test func itStaysHiddenThroughTheSwitchOffAndOn() throws {
+        store.ingest(opened([link(9)], at: 1.5, extra: ["cwd": repo]))
+        try answer([8, 9])
+        #expect(store.opened() == [9])
+        watcher.enabled = false
+        #expect(store.opened() == [])
+        watcher.enabled = true
+        #expect(store.opened() == [9])
+    }
+
+    @Test func aLaterListThatContainsItBringsItBack() throws {
+        try answer([8])
+        for _ in 1...2 {
+            look()
+            try answer(nil)
+        }
+        look()
+        try answer([8, 7])
         #expect(store.opened() == [7])
     }
 
-    private final class Flag {
-        var value: Date
-        init(_ value: Date) { self.value = value }
+    @Test func aLinkOpenedAfterTheLastGoodListStaysABareNumberThroughAFailedLook() throws {
+        try answer([8])
+        store.ingest(opened([link(10)], at: 100, extra: ["cwd": repo]))
+        #expect(store.opened() == [10])
+        for _ in 1...2 {
+            look()
+            try answer(nil)
+            #expect(store.sessions["a"]?.openedPullRequests == [pull(10)])
+        }
     }
 }
 

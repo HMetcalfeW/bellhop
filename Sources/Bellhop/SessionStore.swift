@@ -1370,7 +1370,7 @@ final class SessionStore {
             return
         }
         sessionContexts[id] = worker.context
-        row.openedPullRequests = openedPullRequests(for: row)
+        deriveOpenedPullRequests(&row)
         sessions[id] = row
         mergeBriefRequests(worker.briefRequests, for: row)
         if notify, previous?.phase != .attention { onTransition?(row, previous?.phase ?? .idle) }
@@ -1862,28 +1862,46 @@ final class SessionStore {
 
     /// The pull requests the session opened that may still be open, besides its branch's own. One a
     /// repository lists is shown as listed; one the lists say nothing sure about, by its number alone.
-    private func openedPullRequests(for session: AgentSession) -> [PullRequest] {
-        guard showsOpenedPullRequests, !session.openedLinks.isEmpty else { return [] }
+    private func deriveOpenedPullRequests(_ session: inout AgentSession) {
+        guard !session.openedLinks.isEmpty else { return }
         let own = session.pullRequest.flatMap {
             OpenedPullRequestLink($0.url.absoluteString, observed: .distantPast)?.key
         }
         // Two clones can list one repository: the newer answer speaks, and the same one each time.
         let lists = pullRequests.sorted { ($0.value.started, $0.key) > ($1.value.started, $1.key) }
-        return session.openedLinks.compactMap { link in
-            if link.key == own { return nil }
-            if let open = lists.lazy.compactMap({ $0.value.open[link.key] }).first { return open }
-            // A run that started before the link was seen may have asked before the pull request existed.
-            let closed = lists.contains { repository, list in
-                list.isComplete && list.started > link.observed
-                    && pullRequestRepositories[repository]?.contains(link.repository) == true
-            }
-            return closed ? nil : PullRequest(number: link.number, isDraft: false, url: link.url)
+        session.deriveOpenedPullRequests { link in
+            // Worked out even for a link not shown: what a list proves now, a later failure cannot.
+            let pull = openPullRequest(for: &link, in: lists)
+            return showsOpenedPullRequests && link.key != own ? pull : nil
         }
+    }
+
+    /// What `lists`, newest first, leave of `link` to show. A pull request proven closed stays so until
+    /// a run started after the one that proved it lists it, whatever becomes of the lists meanwhile.
+    private func openPullRequest(for link: inout OpenedPullRequestLink,
+                                 in lists: [(key: String, value: PullRequestList)]) -> PullRequest? {
+        // A run that started before the link was seen may have asked before the pull request existed.
+        let deciding = lists.first { repository, list in
+            list.open[link.key] != nil || list.isComplete && list.started > link.observed
+                && pullRequestRepositories[repository]?.contains(link.repository) == true
+        }?.value
+        guard let deciding else {
+            return link.closed == nil ? PullRequest(number: link.number, isDraft: false, url: link.url) : nil
+        }
+        if let open = deciding.open[link.key] {
+            if let proof = link.closed, deciding.started <= proof { return nil }
+            link.closed = nil
+            return open
+        }
+        // The first proof is enough, as runs are made one at a time, and keeping it leaves the row
+        // unchanged when a later run says the same.
+        if link.closed == nil { link.closed = deciding.started }
+        return nil
     }
 
     private func derivePullRequests(_ session: inout AgentSession) {
         session.pullRequest = pullRequest(for: session)
-        session.openedPullRequests = openedPullRequests(for: session)
+        deriveOpenedPullRequests(&session)
     }
 
     private func derivePullRequests() {
@@ -1912,7 +1930,7 @@ final class SessionStore {
         guard time >= (endedSessions[row]?.at ?? .distantPast) else { return }
         if var session = sessions[row] {
             for link in links { session.noteOpened(link) }
-            session.openedPullRequests = openedPullRequests(for: session)
+            deriveOpenedPullRequests(&session)
             if session != sessions[row] { sessions[row] = session }
         }
         // A worker whose root is not known yet may have no row to hold them.
@@ -1923,7 +1941,7 @@ final class SessionStore {
     private func carryOpenedPullRequests(of worker: AgentSession?, to session: inout AgentSession) {
         guard let worker, !worker.openedLinks.isEmpty else { return }
         for link in worker.openedLinks.reversed() { session.noteOpened(link) }
-        session.openedPullRequests = openedPullRequests(for: session)
+        deriveOpenedPullRequests(&session)
     }
 
     /// Stores a repository's open pull requests by head branch, or drops them when `byBranch` is nil,
@@ -1951,13 +1969,6 @@ final class SessionStore {
         guard var list = pullRequests[repository] else { return }
         list.clearChecks()
         setPullRequestList(list, forRepository: repository)
-    }
-
-    /// A run failed and the numbers stay: they lose their verdicts, and their list no longer shows
-    /// that a pull request it lacks was closed.
-    func notePullRequestFetchFailed(forRepository repository: String) {
-        pullRequests[repository]?.markOutdated()
-        clearPullRequestChecks(forRepository: repository)
     }
 
     /// The events that bring a removed session back: the user has used it again.

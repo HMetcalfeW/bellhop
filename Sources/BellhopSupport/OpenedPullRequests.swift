@@ -12,7 +12,8 @@ public enum OpenedPullRequests {
     /// What can follow a subcommand with no space between them.
     private static let verbEnds = Array("<>".utf8)
     /// Shell words that a command follows.
-    private static let leadingWords = ["then", "do", "else", "{", "!"].map { Array($0.utf8) }
+    private static let leadingWords = ["if", "then", "elif", "else", "while", "until", "do", "{", "!"]
+        .map { Array($0.utf8) }
     /// `gh pr create` fails with the link of the pull request the branch already has on the line under
     /// these words, and Codex reports no exit code. A link seen there was not created, wherever else the
     /// output prints it.
@@ -23,21 +24,11 @@ public enum OpenedPullRequests {
               event["hook_event_name"] as? String == "PostToolUse",
               let command = (event["tool_input"] as? [String: Any])?["command"] as? String else { return [] }
         if let output = event["tool_response"] as? String { return printed(output, by: command) }
-        guard let response = event["tool_response"] as? [String: Any] else { return [] }
-        // Claude Code's record of what gh did settles it, even when it says nothing was created; printed
-        // text is read only without one.
-        if let operation = response["gitOperation"] { return recorded(operation) }
-        guard response["interrupted"] as? Bool != true, let output = response["stdout"] as? String else { return [] }
+        // Claude Code's object also holds a `gitOperation` record, which is not read: it can name any
+        // link in the output of a command that merely mentions `gh pr create`, quoted text included.
+        guard let response = event["tool_response"] as? [String: Any], response["interrupted"] as? Bool != true,
+              let output = response["stdout"] as? String else { return [] }
         return printed(output, by: command)
-    }
-
-    private static func recorded(_ operation: Any) -> [String] {
-        guard let request = (operation as? [String: Any])?["pr"] as? [String: Any],
-              request["action"] as? String == "created",
-              let url = request["url"] as? String,
-              let link = GitHubURL.publicPullRequest(url),
-              request["number"] as? Int == link.number else { return [] }
-        return [url]
     }
 
     /// The links that stand alone on a line of `output`, when `command` can have created all of them.
@@ -79,8 +70,8 @@ public enum OpenedPullRequests {
     }
 
     /// How many times `command` runs `gh pr create` or its alias `gh pr new`: at the start or after a
-    /// newline, `;`, `&`, `|`, `(` or `)`, past any `then`, `do`, `else`, `{`, `!` and `NAME=value` words
-    /// and a path to gh. Quoting is not read, which keeps this to one pass that a long command cannot stall.
+    /// newline, `;`, `&`, `|`, `(` or `)`, past any `leadingWords`, `NAME=value` words and a path to gh.
+    /// Quoting is not read, which keeps this to one pass that a long command cannot stall.
     private static func createCommandCount(in command: String) -> Int {
         // A string bridged from the payload's JSON is many times slower to walk byte by byte.
         var command = command

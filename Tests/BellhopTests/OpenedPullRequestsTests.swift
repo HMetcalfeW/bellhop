@@ -7,7 +7,7 @@ import Testing
     private static let other = "https://github.com/example/widgets/pull/43"
     private static let exists = "a pull request for branch \"x\" into branch \"main\" already exists:"
 
-    /// How a Bash call's output arrives: Claude Code's object without a record of its own, or Codex's string.
+    /// How a Bash call's output arrives: Claude Code's object or Codex's string.
     enum Agent: CaseIterable { case claude, codex }
 
     /// Through JSON, so the values have the types the hook reads them as.
@@ -36,9 +36,9 @@ import Testing
         return OpenedPullRequests.links(in: event(command: command, response: response))
     }
 
-    // MARK: Claude Code's record
+    // MARK: Claude Code's object
 
-    @Test func claudesRecordOfACreatedPullRequestGivesItsLink() throws {
+    @Test func claudesPayloadOfACreatedPullRequestGivesItsLink() throws {
         let raw = """
         {"session_id": "s", "hook_event_name": "PostToolUse", "tool_name": "Bash",
          "tool_input": {"command": "gh pr create --fill"},
@@ -51,46 +51,59 @@ import Testing
         #expect(OpenedPullRequests.links(in: payload) == [Self.link])
     }
 
-    @Test func theRecordIsUsedInsteadOfThePrintedText() {
-        let operation: [String: Any] = ["pr": ["number": 42, "url": Self.link, "action": "created"],
-                                        "push": ["branch": "x"]]
-        let response = claudeResponse(Self.other + "\n", gitOperation: operation)
+    private func record(_ action: String, number: Int = 42) -> [String: Any] {
+        ["pr": ["number": number, "url": "https://github.com/example/widgets/pull/\(number)", "action": action]]
+    }
+
+    @Test(arguments: [#"git commit -m "docs: run gh pr create""#, "rg 'gh pr create' Tests"])
+    func aRecordOfACreationTheCommandOnlyMentionsGivesNothing(command: String) {
+        let response = claudeResponse(Self.link + "\n", gitOperation: record("created"))
+        #expect(OpenedPullRequests.links(in: event(command: command, response: response)) == [])
+    }
+
+    @Test func aRecordNamingAnotherPullRequestChangesNothing() {
+        let response = claudeResponse(Self.link + "\n", gitOperation: record("created", number: 41))
         #expect(OpenedPullRequests.links(in: event(response: response)) == [Self.link])
     }
 
-    enum Record: CaseIterable {
-        case edited, commented, merged, pushOnly, otherNumber, noNumber, noURL, issueURL, otherHost, noPullRequest, null
+    @Test func anEditGivesNothing() {
+        let response = claudeResponse(Self.link + "\n", gitOperation: record("edited", number: 42))
+        #expect(OpenedPullRequests.links(in: event(command: "gh pr edit 7 --title t", response: response)) == [])
+    }
 
-        var operation: Any {
-            let url = "https://github.com/example/widgets/pull/42"
-            func request(_ members: [String: Any]) -> [String: Any] { ["pr": members] }
-            return switch self {
-            case .edited: request(["number": 42, "url": url, "action": "edited"])
-            case .commented: request(["number": 42, "url": url, "action": "commented"])
-            case .merged: request(["number": 42, "action": "merged"])
-            case .pushOnly: ["push": ["branch": "x"]]
-            case .otherNumber: request(["number": 41, "url": url, "action": "created"])
-            case .noNumber: request(["url": url, "action": "created"])
-            case .noURL: request(["number": 42, "action": "created"])
-            case .issueURL:
-                request(["number": 42, "url": "https://github.com/example/widgets/issues/42", "action": "created"])
-            case .otherHost:
-                request(["number": 42, "url": "https://example.com/example/widgets/pull/42", "action": "created"])
-            case .noPullRequest: [String: Any]()
-            case .null: NSNull()
-            }
+    @Test func claudesOutputIsNotReadWhenTheCommandWasInterrupted() {
+        #expect(OpenedPullRequests.links(in: event(response: claudeResponse(Self.link))) == [Self.link])
+        for operation: Any? in [nil, record("created")] {
+            let response = claudeResponse(Self.link, interrupted: true, gitOperation: operation)
+            #expect(OpenedPullRequests.links(in: event(response: response)) == [])
         }
     }
 
-    @Test(arguments: Record.allCases)
-    func aRecordThatShowsNoCreationNeverFallsBackToTheText(record: Record) {
-        let response = claudeResponse(Self.link + "\n", gitOperation: record.operation)
-        #expect(OpenedPullRequests.links(in: event(response: response)) == [])
+    // MARK: Real output
+
+    @Test(arguments: Agent.allCases)
+    func theHintLinesUnderTheLinkDoNotCount(agent: Agent) {
+        let output = """
+        \(Self.link)
+            gh event listen --resource \(Self.link) --event com.github.pull_request.state.changed.v1
+            gh event listen --resource \(Self.link) --event com.github.pull_request.review.submitted.v1
+
+        """
+        #expect(links(agent, output: output) == [Self.link])
     }
 
-    @Test func claudesTextIsReadWithoutARecordUnlessTheCommandWasInterrupted() {
-        #expect(OpenedPullRequests.links(in: event(response: claudeResponse(Self.link))) == [Self.link])
-        #expect(OpenedPullRequests.links(in: event(response: claudeResponse(Self.link, interrupted: true))) == [])
+    @Test(arguments: Agent.allCases)
+    func aPushAheadOfTheCreateLeavesOneLink(agent: Agent) {
+        let command = "git push -u origin topic 2>&1 | tail -2; gh pr create --fill"
+        let output = "remote:      https://github.com/example/widgets/pull/new/topic\n"
+            + "branch 'topic' set up to track 'origin/topic'.\n\(Self.link)\n"
+        #expect(links(agent, command: command, output: output) == [Self.link])
+    }
+
+    @Test(arguments: Agent.allCases)
+    func aLinkCapturedAndEchoedCounts(agent: Agent) {
+        let command = #"url=$(gh pr create --fill); echo "$url""#
+        #expect(links(agent, command: command, output: Self.link + "\n") == [Self.link])
     }
 
     // MARK: Which events
@@ -144,6 +157,11 @@ import Testing
         "{ gh pr create; }",
         "! gh pr create",
         "then GH_TOKEN=x ! { /usr/bin/gh pr new",
+        "if gh pr create; then :; fi",
+        "if ! gh pr create; then :; fi",
+        "if x; then :; elif gh pr create; then :; fi",
+        "while gh pr create; do break; done",
+        "until gh pr create; do sleep 1; done",
     ])
     func aCommandThatRunsCreateCounts(command: String) {
         #expect(links(.codex, command: command, output: Self.link + "\n") == [Self.link])
@@ -162,6 +180,11 @@ import Testing
         "gh pr",
         "",
         "then gh pr view",
+        "if gh pr view; then :; fi",
+        "if x; then :; elif gh pr view; then :; fi",
+        "while gh pr view; do break; done",
+        "until gh pr list; do sleep 1; done",
+        "ifgh pr create",
         "do gh pr list",
         "dogh pr create",
         "thence gh pr create",

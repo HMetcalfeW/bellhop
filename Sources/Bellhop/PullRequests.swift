@@ -233,9 +233,6 @@ struct PullRequestList {
         open = open.mapValues(Self.unchecked)
     }
 
-    /// A later run failed: the numbers are no longer the latest word on what is open.
-    mutating func markOutdated() { isComplete = false }
-
     private static func unchecked(_ pull: PullRequest) -> PullRequest {
         var pull = pull
         pull.checkStatus = nil
@@ -253,6 +250,8 @@ struct OpenedPullRequestLink: Equatable {
     let repository: String
     let number: Int
     let observed: Date
+    /// When the run that proved the pull request closed started; nil while nothing has.
+    var closed: Date?
 
     /// The same for one pull request however its link is spelled.
     var key: String { "\(repository)#\(number)" }
@@ -263,6 +262,13 @@ struct OpenedPullRequestLink: Equatable {
         repository = link.repository.lowercased()
         number = link.number
         self.observed = observed
+    }
+
+    /// This sighting and another of the same pull request: the later one, with a proof made after it.
+    func joined(with other: Self) -> Self {
+        var later = other.observed > observed ? other : self
+        later.closed = [closed, other.closed].compactMap { $0 }.max().flatMap { $0 > later.observed ? $0 : nil }
+        return later
     }
 }
 
@@ -542,7 +548,7 @@ final class PullRequestWatcher {
         if checked, data == nil {
             // The checks may be all gh could not read, so the numbers stay.
             checksStarted[repository] = nil
-            store.notePullRequestFetchFailed(forRepository: repository)
+            store.clearPullRequestChecks(forRepository: repository)
             return
         }
         // A failed fetch clears the numbers rather than leave a stale one on screen.

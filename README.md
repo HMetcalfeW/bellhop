@@ -523,25 +523,23 @@ Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Br
 appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
 including when the session is running in a subfolder of a linked worktree.
 
-A row also lists the pull requests its session opened with `gh pr create` (or `gh pr new`). With two
-or more to list, it shows numbers only, such as `#27, #211, #210 +2`: the branch's own first, then
-the newest, three at most and a count of the rest. The check result then covers all of them, those
-counted included: failed if any failed, else pending if any is pending, else passed only if every
-one passed, else nothing. **Open Pull Request** and **Copy PR Link** become submenus with an entry
-for each, naming the repository when they are not all in one.
+A row also lists the pull requests its session opened with `gh pr create` or `gh pr new`. With two
+or more, it shows numbers only, such as `#27, #211, #210 +2`: the branch's own first, then the
+newest. The check result covers all of them: failed if any failed, else pending if any is pending,
+passed only if all passed. **Open Pull Request** and **Copy PR Link** become submenus, naming the
+repositories when they differ.
 
-An opened pull request leaves the row once it is known not to be open: a list of its repository's
-open pull requests, asked for after Bellhop heard of the link, shorter than 100 and readable
-throughout, lacks it. It returns if a later list has it. With nothing that sure (the look failed, no
-session is left in that repository, or no list has named it) it stays as a bare number. This takes
-no extra `gh` call.
+A merged or closed one leaves the row once a list of its repository's open pull requests lacks it
+(a list asked for after Bellhop heard of the link, shorter than 100 and fully readable). It then
+stays off, after a failed look too, unless a later list has it. One that no list has or rules out
+shows as a bare number. This takes no extra `gh` call.
 
-The hook finds these links in the finished command. Where Claude Code records what `gh` did, that
-record decides. Otherwise, as with Codex, which gives no exit code, `gh`'s own output decides: a link
-alone on its line, no more links than the command has `create`s, and never one `gh` says already
-exists. Nothing else of the command or its output is kept. Bellhop holds at most 20 links a session,
-in memory, and they go with the session or when Bellhop quits, except those in the session's latest
-event, which the hook's spool file keeps for the next launch. They are never sent to the phone.
+The hook finds the links in `gh`'s own output, the same way for Claude Code and Codex: a link alone
+on its line, no more links than the command has `create`s, and not one under `gh`'s "already exists"
+message when the output still holds that message. So a command that hides the message can show a
+pull request that already existed. Nothing else of the command or its output is kept. Bellhop holds
+up to 20 links a session in memory, until the session goes or Bellhop quits (the hook's spool file
+keeps those of the latest event for the next launch), and never sends them to the phone.
 
 Where the row has room, the number is followed by **Checks failed**, **Checks pending** or
 **Checks passed**; there is no verdict when GitHub’s answer is missing, unclear or possibly cut
@@ -559,18 +557,17 @@ instead; if that fails too the numbers go. If it succeeds, the look after that a
 more. When checks fail a second time, with no look that got them in between, and the call without
 them succeeds, Bellhop leaves them out for an hour. If checks still fail after that hour, another
 hour starts at once. Nothing but the repository's directory is given to `gh`: no session title,
-path list or prompt. Bellhop does not read `gh`'s sign-in or config. Pull requests from forks are
-ignored.
+path list or prompt. Bellhop does not read `gh`'s sign-in or config. For a branch's own number, pull
+requests from forks are ignored.
 
 Without `gh` installed, Bellhop shows no numbers, opened ones included. If `gh` is signed out or
 offline, branch numbers already loaded stay through the first failed look, without a verdict, and go
 if the next look fails too; during an hour without checks they go at the first failure. If the first
-look after launch fails, no branch shows one until a later look succeeds. Opened pull requests stay
-as bare numbers meanwhile.
+look after launch fails, no branch shows one until a later look succeeds. Opened pull requests not
+known to be closed stay on the row meanwhile.
 
 To turn it off, switch off **Settings → General → Show pull requests (uses GitHub CLI)**. Bellhop
-then makes no `gh` call and drops every number; turning it back on looks again at once and shows the
-opened ones again.
+then makes no `gh` call and drops every number; turning it back on looks again at once.
 
 ### While You Were Away
 
@@ -898,7 +895,7 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
   `Interrupt`, `SubagentStart` and `SubagentStop`. To see subagents after updating, choose **Repair**
   in **Settings → Agent connections** or run `bellhop-hook install`, then restart running sessions.
   The hook adds the agent's pid, tty and terminal identity, strips tool output, and sends the event.
-  Of a finished `gh pr create` it keeps the links of the pull requests opened, and no other output.
+  Of a finished `gh pr create` it keeps the pull request links `gh` printed, and no other output.
 - It also spools the latest event per session, so Bellhop restores state when it
   starts after your agents did. Sessions whose process exits are dropped automatically.
 - **Jump**: Terminal.app and iTerm2 select the exact tab by tty (macOS asks once for

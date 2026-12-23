@@ -393,12 +393,24 @@ struct AgentSession: Identifiable, Equatable {
     var pullRequestSummary: PullRequestSummary? { PullRequestSummary(listedPullRequests) }
 
     mutating func noteOpened(_ link: OpenedPullRequestLink) {
+        var link = link
         if let index = openedLinks.firstIndex(where: { $0.key == link.key }) {
-            guard openedLinks[index].observed < link.observed else { return }
+            let known = openedLinks[index]
+            link = known.joined(with: link)
+            guard known.observed < link.observed else {
+                openedLinks[index] = link
+                return
+            }
             openedLinks.remove(at: index)
         }
         openedLinks.insert(link, at: openedLinks.firstIndex { $0.observed <= link.observed } ?? openedLinks.endIndex)
         if openedLinks.count > OpenedPullRequestLink.limit { openedLinks.removeLast() }
+    }
+
+    /// Sets `openedPullRequests` to what `shown` gives for the links, newest first. `shown` may change
+    /// what a link holds against its pull request.
+    mutating func deriveOpenedPullRequests(_ shown: (inout OpenedPullRequestLink) -> PullRequest?) {
+        openedPullRequests = openedLinks.indices.compactMap { shown(&openedLinks[$0]) }
     }
     var startedAt: Date
     private(set) var lastSessionStartAt = Date.distantPast
