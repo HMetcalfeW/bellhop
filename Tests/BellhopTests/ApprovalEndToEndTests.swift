@@ -334,10 +334,10 @@ private final class Harness {
     }
 
     func runHook(arguments: [String] = ["await"], appPath: String? = ownExecutablePath(), trace: Bool = false,
-                 nonblockingStderr: Bool = true, stdin: Data) throws -> HookRun {
+                 nonblockingStderr: Bool = true, homeOverride: String? = nil, stdin: Data) throws -> HookRun {
         let binary = try #require(HookBinary.url, "bellhop-hook is not built: run `swift build --product bellhop-hook`")
         // An explicit environment: the hook gets only what it reads, never the caller's.
-        var environment = ["BELLHOP_HOME": home, "PATH": "/usr/bin:/bin"]
+        var environment = ["BELLHOP_HOME": homeOverride ?? home, "PATH": "/usr/bin:/bin"]
         if let appPath { environment["BELLHOP_APP_PATH"] = appPath }
         return try HookRun(binary: binary, arguments: arguments, environment: environment, trace: trace,
                            nonblockingStderr: nonblockingStderr, stdin: stdin)
@@ -867,6 +867,22 @@ struct LocalApprovalEndToEndTests {
         }
     }
 
+    @Test func aRequestThatExceedsTheWireLimitIsReportedBeforeSending() async throws {
+        let h = try Harness(approval: [:], local: [.claude])
+        defer { h.close() }
+        try #require(h.path.server.isListening, "the temporary server did not start")
+        // Each field fits the character cap. Together their UTF-8 bytes exceed the request cap.
+        let field = String(repeating: "👨‍👩‍👧‍👦", count: 2_600)
+        try #require(field.count == 2_600 && 2 * field.utf8.count > DecisionWire.hookLineLimit)
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest", "session_id": field, "cwd": field, "tool_name": "Bash"])
+        let run = try h.runHook(trace: true, stdin: payload)
+        let result = await run.result()
+        #expect(result.stdout == "" && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(result.diagnostic == .code(.requestWrite), "\(h.fallbackReport(run))")
+        #expect(h.path.localApprovals.requests().isEmpty && h.answers.decisions.isEmpty)
+    }
+
     @Test func aReplyThatCouldNotBeWrittenIsReportedAsAReadFailure() async throws {
         let h = try Harness(approval: [:], local: [.claude], writeReply: { _, _, _ in 0 })
         defer { h.close() }
@@ -893,6 +909,32 @@ struct LocalApprovalEndToEndTests {
         let result = await run.result()
         #expect(result.stdout == "" && result.status == 0, "\(h.fallbackReport(run))")
         #expect(result.diagnostic == .code(.peerIdentity), "\(h.fallbackReport(run))")
+    }
+
+    @Test func aChangedHomeAliasMakesTheExpectedListenerUnobservable() async throws {
+        let h = try Harness(approval: [:], local: [.claude])
+        defer { h.close() }
+        try #require(h.path.server.isListening, "the temporary server did not start")
+        // Leave room for the socket's fixed suffix in sun_path even under a long test temp path.
+        var template = Array("/tmp/bh-alias.XXXXXX".utf8CString)
+        try #require(mkdtemp(&template) != nil, "could not create a short temporary directory")
+        let directory = String(cString: template)
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let alias = directory + "/home"
+        let emptyHome = directory + "/empty"
+        try FileManager.default.createDirectory(atPath: emptyHome, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: h.home)
+
+        h.ask(.claude)
+        let run = try h.runHook(trace: true, homeOverride: alias, stdin: h.payload(.claude))
+        let card = try await h.card(from: run)
+        // Retarget the lookup while the original listener and its accepted connection stay open.
+        try FileManager.default.removeItem(atPath: alias)
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: emptyHome)
+        try #require(h.path.localApprovals.decide(card.id, .deny), "\(h.fallbackReport(run))")
+        let result = await run.result()
+        #expect(result.stdout == "" && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(result.diagnostic == .code(.missingHolder), "\(h.fallbackReport(run))")
     }
 
     @Test func aFramedReplyWithAnInvalidBodyIsReportedSeparately() async throws {
