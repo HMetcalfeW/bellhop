@@ -253,7 +253,8 @@ final class IslandController: NSObject {
     var general = GeneralControls.live
     /// Opens a URL in the user's browser: only ever `AboutInfo.repositoryURL`, never a URL from data.
     var openExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
-    /// Opens a pull request's page: a URL `PullRequest.parse` validated, which never goes through `openExternal`.
+    /// Opens a pull request's page: a URL `PullRequest.parse` or `OpenedPullRequestLink` validated, which
+    /// never goes through `openExternal`.
     var openPullRequest: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// Puts text on the general pasteboard.
     var copyText: (String) -> Void = {
@@ -5011,6 +5012,12 @@ final class IslandController: NSObject {
         let context: UUID
     }
 
+    /// One pull request of a row, found again by its link when the entry is chosen.
+    private struct PullRequestMenuTarget {
+        let id: String
+        let url: URL
+    }
+
     private func addSessionActions(for session: AgentSession, target: SessionMenuTarget, to menu: NSMenu) {
         func add(_ title: String, _ action: Selector) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -5018,10 +5025,7 @@ final class IslandController: NSObject {
             item.representedObject = session.id
             menu.addItem(item)
         }
-        if let pullRequest = session.pullRequest {
-            add("Open Pull Request #\(pullRequest.number)", #selector(menuOpenPullRequest(_:)))
-            add("Copy PR Link", #selector(menuCopyPullRequestLink(_:)))
-        }
+        addPullRequestActions(for: session, to: menu)
         if let branch = session.branch, !branch.isEmpty { add("Copy Branch Name", #selector(menuCopyBranch(_:))) }
         if availableWorktreePath(for: session) != nil {
             add("Copy Worktree Path", #selector(menuCopyWorktreePath(_:)))
@@ -5041,11 +5045,68 @@ final class IslandController: NSObject {
         menu.addItem(followUp)
     }
 
+    /// One pull request gets two entries of its own; several get a submenu for each action.
+    private func addPullRequestActions(for session: AgentSession, to menu: NSMenu) {
+        let pulls = session.listedPullRequests
+        guard let first = pulls.first else { return }
+        func entry(_ title: String, _ action: Selector, _ represented: Any) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = represented
+            // `makeMenu` tags only its own items, not a submenu's.
+            item.tag = privacyGeneration
+            return item
+        }
+        let open = #selector(menuOpenPullRequest(_:)), copy = #selector(menuCopyPullRequestLink(_:))
+        guard pulls.count > 1 else {
+            // The branch's own is read at the time it is chosen, whatever its number is by then.
+            let represented: Any = session.pullRequest == nil
+                ? PullRequestMenuTarget(id: session.id, url: first.url) : session.id
+            menu.addItem(entry("Open Pull Request #\(first.number)", open, represented))
+            menu.addItem(entry("Copy PR Link", copy, represented))
+            return
+        }
+        let names = Self.repositoryNames(pulls)
+        for (title, action) in [("Open Pull Request", open), ("Copy PR Link", copy)] {
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for (pull, name) in zip(pulls, names) {
+                let label = [name, pull.labelWithChecks].compactMap { $0 }.joined(separator: " ")
+                submenu.addItem(entry(label, action, PullRequestMenuTarget(id: session.id, url: pull.url)))
+            }
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            menu.addItem(item)
+        }
+    }
+
+    /// Each entry's repository, when they are not all of one: its name, with the owner where two
+    /// repositories share it.
+    private static func repositoryNames(_ pulls: [PullRequest]) -> [String?] {
+        let paths = pulls.map { pull -> (repository: String, owner: String, name: String) in
+            let parts = pull.url.pathComponents
+            let owner = parts.count > 2 ? parts[1] : "", name = parts.count > 2 ? parts[2] : ""
+            return ("\(pull.url.host ?? "")/\(owner)/\(name)".lowercased(), owner, name)
+        }
+        guard Set(paths.map(\.repository)).count > 1 else { return pulls.map { _ in nil } }
+        let shared = Dictionary(grouping: Set(paths.map(\.repository))) { ($0 as NSString).lastPathComponent }
+        return paths.map { path in
+            shared[path.name.lowercased(), default: []].count > 1 ? "\(path.owner)/\(path.name)" : path.name
+        }
+    }
+
     /// Reads the session again: a pull request that went away while the menu was open opens nothing.
+    private func pullRequestURL(of item: NSMenuItem) -> URL? {
+        if let id = item.representedObject as? String { return store.sessions[id]?.pullRequest?.url }
+        guard let target = item.representedObject as? PullRequestMenuTarget else { return nil }
+        let wanted = target.url.absoluteString.lowercased()
+        return store.sessions[target.id]?.listedPullRequests
+            .first { $0.url.absoluteString.lowercased() == wanted }?.url
+    }
+
     @objc private func menuOpenPullRequest(_ item: NSMenuItem) {
-        guard detailedMenuActionIsCurrent(item), let id = item.representedObject as? String,
-              let pullRequest = store.sessions[id]?.pullRequest else { return }
-        openPullRequest(pullRequest.url)
+        guard detailedMenuActionIsCurrent(item), let url = pullRequestURL(of: item) else { return }
+        openPullRequest(url)
     }
 
     @objc private func menuCopyBranch(_ item: NSMenuItem) {
@@ -5055,8 +5116,7 @@ final class IslandController: NSObject {
     }
 
     @objc private func menuCopyPullRequestLink(_ item: NSMenuItem) {
-        guard detailedMenuActionIsCurrent(item), let id = item.representedObject as? String,
-              let url = store.sessions[id]?.pullRequest?.url else { return }
+        guard detailedMenuActionIsCurrent(item), let url = pullRequestURL(of: item) else { return }
         copyText(url.absoluteString)
     }
 
