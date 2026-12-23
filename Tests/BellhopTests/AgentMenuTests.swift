@@ -69,6 +69,49 @@ import Testing
         #expect(unbuilt.last?.unavailable == AgentMenu.notBuilt)
     }
 
+    @Test func everyShippedAgentIsListedLiveForPhoneAlerts() {
+        let listings = AgentMenu.listings(.phoneAlerts)
+        #expect(listings.map(\.id) == [.claude, .codex, .agy])
+        #expect(listings.allSatisfy { $0.isAvailable })
+    }
+
+    @Test func antigravityReportsHowATurnEndsButNotThatItWaits() {
+        let moments = AgentMenu.moments(for: .agy)
+        #expect(moments.map(\.moment) == [.attention, .finished, .error])
+        #expect(moments.map(\.unavailable) == ["Antigravity doesn’t report this", nil, nil])
+        #expect(moments.map(\.isAvailable) == [false, true, true])
+    }
+
+    @Test func claudeAndCodexReportEveryMoment() {
+        for descriptor in [AgentDescriptor.claude, .codex] {
+            #expect(AgentMenu.moments(for: descriptor).allSatisfy { $0.isAvailable }, "\(descriptor.id)")
+        }
+    }
+
+    typealias Support = AgentDescriptor.Support
+
+    @Test(arguments: [(Support.native, Support.unsupported("no"), true), (.unsupported("no"), .native, true),
+                      (.emulated("how"), .unsupported("no"), true), (.unsupported("no"), .emulated("how"), true),
+                      (.unsupported("no"), .unsupported("no"), false), (nil, nil, false)])
+    func anApprovalOrAQuestionIsEnoughToReportThatASessionNeedsYou(permission: Support?, question: Support?,
+                                                                   reports: Bool) {
+        var support = AgentDescriptor.claude.support
+        support[.permissionRequest] = permission
+        support[.question] = question
+        let moments = AgentMenu.moments(for: Self.future(support: support))
+        #expect(moments.map(\.isAvailable) == [reports, true, true])
+        #expect(moments.first?.unavailable == (reports ? nil : "Future doesn’t report this"))
+    }
+
+    @Test func theMomentsFollowTheDeclarationAndNotTheAgentsName() {
+        let agy = AgentDescriptor.agy
+        var support = agy.support
+        support[.permissionRequest] = .native
+        let asking = AgentDescriptor(id: agy.id, name: agy.name, shortName: agy.shortName,
+                                     processModel: agy.processModel, approvalTiming: nil, support: support)
+        #expect(AgentMenu.moments(for: asking).allSatisfy { $0.isAvailable })
+    }
+
     @Test func displayUpperCasesOnlyTheFirstLetter() {
         #expect(AgentMenu.display("not offered for Antigravity yet") == "Not offered for Antigravity yet")
         #expect(AgentMenu.display("agy sends no event") == "Agy sends no event")

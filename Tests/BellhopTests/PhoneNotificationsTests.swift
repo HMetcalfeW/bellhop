@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 private enum FakeFailure: Error { case unavailable }
 
@@ -187,6 +188,74 @@ private struct NotificationRig {
         #expect(attempts.first { $0.message == "Codex finished" }?.priority == 3)
         #expect(attempts.allSatisfy { $0.keys == ["topic", "title", "message", "priority"] && $0.title == "Bellhop" })
         #expect(attempts.allSatisfy { $0.destination == rig.service.subscription?.topic && $0.topic == $0.destination })
+    }
+
+    enum AgyGate: String, CaseIterable { case on, defaults, paused, atTheDesk }
+
+    /// Payloads as agy writes them on stdin, through its dialect and the store to the phone.
+    @Test(arguments: AgyGate.allCases, [false, true])
+    func antigravityTurnsThatEndAlertOnlyWhenOnUnpausedAndAway(gate: AgyGate, lockScreenName: Bool) async throws {
+        _ = TestEnv.support
+        var config = NotificationRig.pairing()
+        if gate != .defaults { config.alerts = ["agy": ["finished": true, "error": true]] }
+        config.paused = gate == .paused
+        config.sessionNameOnLockScreen = lockScreenName
+        let rig = try NotificationRig(config)
+        rig.presence.locked = gate != .atTheDesk
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.branchLookup = { _ in nil }
+        let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage(), phoneNotifications: rig.service)
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
+        controller.scheduleClose = { _, _ in }
+        let soundSettings = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sounds.json"),
+                                               legacySound: { false })
+        controller.sounds = SoundPlayer(store: soundSettings, library: SoundLibrary(roots: []),
+                                        output: RecordingOutput())
+        controller.connectStore()
+
+        var ts = 0.0
+        func send(_ conversation: String, _ name: String, _ extra: [String: Any] = [:]) throws {
+            var payload: [String: Any] = [
+                "conversationId": conversation, "hookEventName": name, "modelName": "private-model",
+                "cwd": "/Users/tester/private-project", "workspacePaths": ["/Users/tester/private-project"],
+                "transcriptPath": "/Users/tester/private-transcript.jsonl",
+            ]
+            payload.merge(extra) { _, new in new }
+            let event = try #require(HookDialect.of(.agy)?.event(from: payload))
+            ts += 1
+            store.ingest(["v": 1, "agent": "agy", "event": event, "ts": ts])
+        }
+        let done = "private-done-id", failed = "private-failed-id"
+        for conversation in [done, failed] {
+            try send(conversation, "SessionStart")
+            try send(conversation, "PreInvocation", ["lastUserInput": "Private first prompt"])
+        }
+        try send(done, "PostToolUse", ["toolCall": ["id": "1", "name": "run_command",
+                                                    "args": ["CommandLine": "private-command"]]])
+        let stop: [String: Any] = ["terminationReason": "NO_TOOL_CALL", "fullyIdle": true]
+        try send(done, "Stop", stop)
+        try send(done, "Stop", stop)
+        try send(failed, "Stop", ["terminationReason": "ERROR", "error": "Private failure text"])
+        #expect(store.sessions[done]?.phase == .yourTurn && store.sessions[failed]?.phase == .error)
+
+        // With the obstacle gone, anything queued despite it would be published ahead of the test alert.
+        if gate == .paused { try rig.service.setPaused(false) }
+        rig.presence.locked = true
+        let expected = gate == .on ? 2 : 0
+        try #require(await eventually { rig.transport.attempts.count >= expected })
+        try await rig.service.sendTestAlert()
+        let attempts = rig.transport.attempts
+        #expect(attempts.last?.message == "Bellhop test notification")
+        let alerts = attempts.dropLast()
+        #expect(alerts.count == expected)
+        guard gate == .on else { return }
+        #expect(alerts.compactMap(\.message).sorted() == ["Antigravity finished", "Antigravity hit an error"])
+        #expect(alerts.allSatisfy { $0.keys == ["topic", "title", "message", "priority"] && $0.title == "Bellhop" })
+        #expect(alerts.allSatisfy { $0.priority == 3 && $0.topic == rig.service.subscription?.topic })
     }
 
     @Test func awayThresholdAndPerAgentMomentsGateAlerts() async throws {
@@ -659,7 +728,7 @@ private struct NotificationRig {
         #expect(alerts(approving).isEmpty)
     }
 
-    @Test func antigravityIsKnownButNeverGetsAnAlertOrAnApprovalSwitch() async throws {
+    @Test func antigravityAlertsStartOffAndItNeverGetsAnApprovalSwitchOrAlert() async throws {
         let rig = try ApprovalRig(approval: [:], start: false)
         let before = rig.secrets.data
         #expect(throws: PhoneNotifications.Failure.approvalUnavailable) {

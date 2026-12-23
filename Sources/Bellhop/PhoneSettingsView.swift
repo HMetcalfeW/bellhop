@@ -113,7 +113,7 @@ struct PhoneSettingsPage: View {
                 let place = RowPlace(index, of: rows.count)
                 let title = model.phone.label(listing.id)
                 if let reason = listing.unavailable {
-                    dimmed(title, reason: reason, place: place)
+                    PhoneDimmedRow(title: title, reason: reason, place: place, height: SettingsMetrics.playRowHeight)
                 } else {
                     command(title, action: .moments(listing.id), place: place,
                             value: model.phone.summary(for: listing.id, preferences: preferences), chevron: true,
@@ -121,17 +121,6 @@ struct PhoneSettingsPage: View {
                 }
             }
         }
-    }
-
-    private func dimmed(_ title: String, reason: String, place: RowPlace) -> some View {
-        SettingsRow(height: SettingsMetrics.playRowHeight, place: place) {
-            Text(title).font(.system(size: 13)).foregroundStyle(Theme.text3)
-            Spacer(minLength: 8)
-            Text(reason).font(.system(size: 13)).foregroundStyle(Theme.text3).lineLimit(1).truncationMode(.tail)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(SettingsUnavailable.spoken(reason))
     }
 
     private var externalSignals: some View {
@@ -210,16 +199,53 @@ struct PhoneAlertMomentsPage: View {
         MenuPage {
             if let preferences = model.phone.preferences {
                 VStack(spacing: 0) {
-                    ForEach(Array(SoundMoment.allCases.enumerated()), id: \.element) { index, moment in
-                        PhoneSwitchRow(title: moment.label, accessibilityTitle: "\(model.phone.label(agent)), \(moment.label)",
-                                       on: preferences.alertEnabled(bucket: agent.rawValue, moment: moment),
-                                       action: .toggleMoment(agent, moment), ui: ui,
-                                       place: RowPlace(index, of: SoundMoment.allCases.count), moment: moment)
+                    let rows = model.phone.momentRows(agent)
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, listing in
+                        let moment = listing.moment
+                        let spoken = "\(model.phone.label(agent)), \(moment.label)"
+                        let place = RowPlace(index, of: rows.count)
+                        if let reason = listing.unavailable {
+                            PhoneDimmedRow(title: moment.label, accessibilityTitle: spoken, reason: reason,
+                                           place: place, moment: moment)
+                        } else {
+                            PhoneSwitchRow(title: moment.label, accessibilityTitle: spoken,
+                                           on: preferences.alertEnabled(bucket: agent.rawValue, moment: moment),
+                                           action: .toggleMoment(agent, moment), ui: ui, place: place, moment: moment)
+                        }
                     }
                 }
             }
             if let notice = model.phone.notice { PhoneStatusLine(status: notice) }
         }
+    }
+}
+
+/// A row for something that cannot be switched: its name and why, with no target. A moment keeps its
+/// dot, in grey, so its title lines up with the switch rows and it does not read as a state.
+private struct PhoneDimmedRow: View {
+    let title: String
+    var accessibilityTitle: String?
+    let reason: String
+    let place: RowPlace
+    var height = SettingsMetrics.rowHeight
+    var moment: SoundMoment?
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        SettingsRow(height: height, place: place,
+                    ruleFrom: moment == nil ? SettingsGrid.marginEdge : SettingsGrid.markEdge) {
+            if moment != nil {
+                SettingsDot(color: Theme.text3.color(increased: contrast == .increased))
+                    .frame(width: SettingsGrid.mark).padding(.trailing, SettingsGrid.gap)
+                    .accessibilityHidden(true)
+            }
+            Text(title).font(.system(size: 13)).foregroundStyle(Theme.text3)
+            Spacer(minLength: 8)
+            Text(reason).font(.system(size: 13)).foregroundStyle(Theme.text3).lineLimit(1).truncationMode(.tail)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityTitle ?? title)
+        .accessibilityValue(SettingsUnavailable.spoken(reason))
     }
 }
 
