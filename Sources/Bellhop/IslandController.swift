@@ -423,6 +423,8 @@ final class IslandController: NSObject {
     private var phoneComparisonShownAt: TimeInterval?
     /// The Phone list scrolled to a test alert's result with no click or key, so its rows moved under the pointer.
     private var phoneListMovedAt: TimeInterval?
+    /// A filter or a tab changed which Agent settings rows are under the pointer.
+    private var agentsListMovedAt: TimeInterval?
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -700,6 +702,11 @@ final class IslandController: NSObject {
             guard let self else { return }
             self.phoneListMovedAt = self.now
         }
+        model.onAgentsListMoved = { [weak self] in
+            guard let self else { return }
+            self.agentsListMovedAt = self.now
+        }
+        harnessStore.onChange = { [weak model] in model?.agentsReadDidChange() }
         wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
@@ -1114,8 +1121,13 @@ final class IslandController: NSObject {
             return
         }
         if ui.privacy.masksDetails, clickCount != 1 || (privacyChangedAt.map { timestamp <= $0 } ?? false) { return }
-        // Any click that is not on the field or a strip takes typing focus away from the field.
-        if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
+        if ui.settingsOpen || ui.newTaskOpen {
+            let editingAgentsSearch = settingsModel?.showsAgentsSearch == true && settingsModel?.textFocused == true
+            let searchTarget = editingAgentsSearch ? hit(p) : nil
+            if searchTarget != .settings(.agents(.focusSearch)), searchTarget != .settings(.agents(.clearSearch)) {
+                takeFocusFromField()
+            }
+        }
         // Review takes movement from pointer samples, including when a click arrives without a prior move event.
         if shown != .collapsed, protectedApproval == nil { arming.touched(at: now) }
         triggerTime = timestamp
@@ -1179,6 +1191,9 @@ final class IslandController: NSObject {
         }
         if case .settings(.phone(let action)) = target, action.inList {
             changed = [changed, phoneListMovedAt].compactMap { $0 }.max()
+        }
+        if case .settings(.agents(let action)) = target, action.inList {
+            changed = [changed, agentsListMovedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {
@@ -2772,6 +2787,10 @@ final class IslandController: NSObject {
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
+        if model.showsAgentsSearch, model.textFocused,
+           action == .agents(.focusSearch) || action == .agents(.clearSearch) {
+            ensureKeyForTyping()
+        }
         if model.confirmingRestore != restoreAsking { settingsRouteChangedAt = now }
         if model.confirmingHookOff != asking || model.confirmingApprovalOn != askingApproval { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
@@ -2832,7 +2851,13 @@ final class IslandController: NSObject {
             panel?.makeFirstResponder(nil)
             frameChanged(from: frameSize.height)
         case .openURL(let url): SettingsServices.open(url)
-        case .holdChanged: holdsChanged()
+        case .holdChanged:
+            if ui.permissionReview == nil, let model = settingsModel, model.showsAgentsSearch, model.textFocused,
+               ui.keyHighlighted {
+                ui.keyHighlighted = false
+                ui.hovered = nil
+            }
+            holdsChanged()
         case .refreshHookStatus: refreshHookStatus()
         case .runHook(let agent, let command): runHook(agent, command)
         case .setLocalApproval(let agent, let on): setLocalApproval(agent, on)
@@ -3546,6 +3571,14 @@ final class IslandController: NSObject {
         if ui.settingsOpen, settingsModel?.route == .appearance, keyCode == KeyPolicy.tab, !composing {
             return false
         }
+        if ui.settingsOpen, let model = settingsModel, model.showsAgentsSearch, model.textFocused {
+            guard ui.permissionReview == nil else { return false }
+            switch action ?? KeyPolicy.action(keyCode: keyCode, characters: nil) {
+            case .find: return false
+            case .close, .move, .tab: return composing
+            default: return true
+            }
+        }
         return SettingsServices.keyGoesToField(
             settingsOpen: ui.settingsOpen, textFocused: settingsModel?.textFocused ?? false, keyCode: keyCode)
     }
@@ -4069,7 +4102,20 @@ final class IslandController: NSObject {
             return
         }
         if handleQuestionPageKey(keyCode, modifiers: modifiers) { return }
+        if modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
+           let direction = KeyPolicy.pageDirection(keyCode: keyCode), scrollAgentRules(direction, byPage: true) {
+            return
+        }
         handle(action)
+    }
+
+    private func scrollAgentRules(_ direction: Int, byPage: Bool) -> Bool {
+        guard ui.mode == .expanded, ui.settingsOpen, !ui.privacy.masksDetails,
+              ui.permissionReview == nil, byPage || ui.jumpRecovery == nil,
+              let model = settingsModel, model.route == .agents(.list(AgentTopics.rulesRow)),
+              !model.textFocused, !model.choosingFile else { return false }
+        MainActor.assumeIsolated { model.agents.rulesScroll.move(direction, byPage: byPage) }
+        return true
     }
 
     func handle(_ action: KeyAction) {
@@ -4365,11 +4411,14 @@ final class IslandController: NSObject {
         let appearancePage = model.route == .appearance
         let generalPages = model.route == .general || model.route == .usageAndCosts
         let agentsPage = if case .agents? = model.route { true } else { false }
+        let agentsSearch = model.showsAgentsSearch
         let recovery = isDeletingClip || (clip && model.keyFocus != nil) ? nil : highlightedRecovery
         switch action {
-        case .none, .jumpIndex, .remove, .find, .allow, .deny:
+        case .find:
+            if agentsSearch { performSettings(.agents(.focusSearch)) }
+        case .none, .jumpIndex, .remove, .allow, .deny:
             break
-        case .tab where !clip && !appearancePage && !generalPages:
+        case .tab where !clip && !appearancePage && !generalPages && !agentsSearch:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
@@ -4382,6 +4431,7 @@ final class IslandController: NSObject {
         case .left:
             if clip { adjustFocusedClipControl(model, .decrease) } else { settingsBack(model) }
         case .move(let delta), .tab(let delta):
+            if case .move = action, scrollAgentRules(delta, byPage: false) { return }
             let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
             let current: IslandTarget?
             if clip {
@@ -4390,15 +4440,20 @@ final class IslandController: NSObject {
                 current = model.keyFocus.map(IslandTarget.settings)
             } else if appearancePage, model.textFocused, let stop = model.customFieldFocus {
                 current = .settings(.appearance(.customColor(stop)))
+            } else if agentsSearch, model.textFocused {
+                current = .settings(.agents(.focusSearch))
             } else if let focus = highlightedSettingsRow(model),
                       model.route == .root || appearancePage || generalPages || agentsPage || model.currentSlot != nil {
                 current = .settings(focus)
             } else {
                 current = ui.hovered
             }
-            guard let next = KeyPolicy.next(current: current, order: order, delta: delta) else { return }
+            let leavingAgentsSearch = agentsSearch && model.textFocused
+            let firstResult = leavingAgentsSearch && action == .move(1) && model.agents.filter.isActive
+                ? order.first { if case .settings(.agents(.open)) = $0 { true } else { false } } : nil
+            guard let next = firstResult ?? KeyPolicy.next(current: current, order: order, delta: delta) else { return }
             let leavingColorField = appearancePage && model.textFocused
-            if leavingColorField {
+            if leavingColorField || leavingAgentsSearch {
                 panel?.makeFirstResponder(nil)
                 model.setTextFocused(false)
             }

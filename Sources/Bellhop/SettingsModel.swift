@@ -301,6 +301,7 @@ final class SettingsModel {
     @ObservationIgnored let liveHookAgents: () -> Set<AgentID>
     /// The Phone list scrolled by itself, because a test alert's result arrived.
     @ObservationIgnored var onPhoneListMoved: () -> Void = {}
+    @ObservationIgnored var onAgentsListMoved: () -> Void = {}
 
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
     @ObservationIgnored private var libraryEpochs: [String: Int] = [:]
@@ -1273,12 +1274,55 @@ extension SettingsModel {
     /// entered through `go`, like every other route change.
     private func performAgents(_ action: AgentsAction) {
         guard isShown, case .agents(let page) = route, agents.accepts(action, on: page) else { return }
+        if action == .focusSearch {
+            setAgentsSearchFocused(true)
+            return
+        }
+        let filter = agents.filter
+        let tab = agents.tab
         if let next = agents.perform(action) {
             agentsReturnFocus = keyFocus != nil
             go(.agents(next))
         } else if case .fold(let topic) = action {
             reveal = agents.firstRevealed(topic).map(SettingsAction.agents)
+        } else if agents.filter != filter || agents.tab != tab {
+            agentsListMoved()
+            if action == .clearSearch { setAgentsSearchFocused(true) }
         }
+    }
+
+    var showsAgentsSearch: Bool { isShown && route == .agents(.home) }
+
+    func setAgentsSearchFocused(_ focused: Bool) {
+        guard showsAgentsSearch else { return }
+        if focused {
+            clearKeyFocus()
+            clearAgentsReveal()
+        }
+        setTextFocused(focused)
+    }
+
+    func setAgentsSearchQuery(_ text: String) {
+        guard showsAgentsSearch, agents.filter.query != text else { return }
+        agents.setSearchQuery(text)
+        agentsListMoved()
+    }
+
+    func agentsReadDidChange() {
+        guard showsAgentsSearch, agents.filter.isActive else { return }
+        agentsListMoved()
+    }
+
+    private func agentsListMoved() {
+        let rows = keyRows
+        if let keyFocus, !rows.contains(keyFocus) { clearKeyFocus() }
+        clearAgentsReveal()
+        onAgentsListMoved()
+    }
+
+    private func clearAgentsReveal() {
+        reveal = nil
+        returnedAgentsRow = nil
     }
 
     /// Back within the Agents pages returns to the row that opened the page just left.

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // The Agent settings pages: the route switch, home, Folder, and the rows the pages share. Everything
@@ -53,6 +54,9 @@ struct AgentsSettingsView: View {
     var returned: AgentsAction?
     var scrollsToEnd = false
     var snapshotOffset: CGFloat = 0
+    var searchFocused = false
+    var onSearchFocus: (Bool) -> Void = { _ in }
+    var onSearchQuery: (String) -> Void = { _ in }
 
     /// Every Agents page is as tall as Sounds: none may be shorter than the page that leads to it.
     static let height = SettingsLayout.full
@@ -62,7 +66,8 @@ struct AgentsSettingsView: View {
         switch route {
         case .home:
             AgentsHomePage(model: model, ui: ui, targets: targets, reveal: reveal, scrollsToEnd: scrollsToEnd,
-                           snapshotOffset: snapshotOffset)
+                           snapshotOffset: snapshotOffset, searchFocused: searchFocused,
+                           onSearchFocus: onSearchFocus, onSearchQuery: onSearchQuery)
         case .folder:
             AgentsFolderPage(model: model, ui: ui, targets: targets, reveal: reveal)
         case .topic(let topic):
@@ -82,10 +87,12 @@ struct AgentsListFrame<Content: View>: View {
     var reveal: AgentsAction?
     var scrollsToEnd = false
     var snapshotOffset: CGFloat = 0
+    var rulesScroll: AgentsRulesScroll?
     @ViewBuilder let content: Content
 
     var body: some View {
-        AgentsList(keyRows: keyRows, reveal: reveal, scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset) {
+        AgentsList(keyRows: keyRows, reveal: reveal, scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset,
+                   rulesScroll: rulesScroll) {
             content
         }
             .frame(maxHeight: .infinity, alignment: .top)
@@ -103,6 +110,7 @@ struct AgentsList<Content: View>: View {
     let reveal: AgentsAction?
     let scrollsToEnd: Bool
     let snapshotOffset: CGFloat
+    let rulesScroll: AgentsRulesScroll?
     let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -113,11 +121,13 @@ struct AgentsList<Content: View>: View {
     private enum Anchor: Hashable { case top, end }
 
     init(keyRows: @escaping () -> [AgentsAction], reveal: AgentsAction?, scrollsToEnd: Bool, snapshotOffset: CGFloat,
+         rulesScroll: AgentsRulesScroll? = nil,
          @ViewBuilder content: () -> Content) {
         self.keyRows = keyRows
         self.reveal = reveal
         self.scrollsToEnd = scrollsToEnd
         self.snapshotOffset = snapshotOffset
+        self.rulesScroll = rulesScroll
         self.content = content()
         _buildsEveryRow = State(initialValue: reveal != nil)
     }
@@ -143,6 +153,9 @@ struct AgentsList<Content: View>: View {
                         Color.clear.frame(height: 0).id(Anchor.end)
                     }
                     .padding(.bottom, SettingsMetrics.pageFoot)
+                    .background {
+                        if let rulesScroll { rulesScroll.marker.allowsHitTesting(false).accessibilityHidden(true) }
+                    }
                 }
                 .onChange(of: reveal) { _, row in
                     guard let row else { return }
@@ -179,10 +192,35 @@ struct AgentsList<Content: View>: View {
     }
 }
 
+/// Scroll the mounted viewport from its current position, including after pointer scrolling.
+/// The marker stays outside the lazy rows so it is available throughout the Rules page.
+final class AgentsRulesScroll {
+    @MainActor private weak var view: NSView?
+
+    @MainActor fileprivate var marker: some View { Marker(scroll: self) }
+
+    @MainActor func move(_ direction: Int, byPage: Bool) {
+        guard let view, view.window != nil, let scroll = view.enclosingScrollView else { return }
+        let clip = scroll.contentView
+        let line = SettingsMetrics.rowHeight
+        let distance = byPage ? max(line, clip.bounds.height - line) : line
+        let offset = CGFloat(direction) * distance * (clip.isFlipped ? 1 : -1)
+        let proposed = clip.bounds.offsetBy(dx: 0, dy: offset)
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private struct Marker: NSViewRepresentable {
+        let scroll: AgentsRulesScroll
+
+        func makeNSView(context: Context) -> NSView { NSView() }
+        func updateNSView(_ view: NSView, context: Context) { scroll.view = view }
+    }
+}
+
 // MARK: - Home
 
-/// The segmented control (y 8 to 36), then the list from y 44: the Folder row, the topics of the shown
-/// agent, the sessions to restart and the note on what the read can see.
+/// The agent tabs and filter stay visible above the scrolling topics or matching settings.
 struct AgentsHomePage: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -190,14 +228,22 @@ struct AgentsHomePage: View {
     var reveal: AgentsAction?
     var scrollsToEnd = false
     var snapshotOffset: CGFloat = 0
+    var searchFocused = false
+    var onSearchFocus: (Bool) -> Void = { _ in }
+    var onSearchQuery: (String) -> Void = { _ in }
 
     var body: some View {
         VStack(spacing: 0) {
             AgentsTabs(model: model, ui: ui, targets: targets)
-            AgentsListFrame(keyRows: { model.keyRows(for: .home) }, reveal: reveal, scrollsToEnd: scrollsToEnd,
+            AgentsSearchBar(filter: model.filter, focused: searchFocused, ui: ui, targets: targets,
+                            onFocus: onSearchFocus, onQuery: onSearchQuery)
+                .padding(.top, SettingsMetrics.sectionGap)
+            AgentsListFrame(keyRows: { model.keyRows(for: .home).filter(\.inList) },
+                            reveal: reveal.flatMap { $0.inList ? $0 : nil }, scrollsToEnd: scrollsToEnd,
                             snapshotOffset: snapshotOffset) {
                 content
             }
+            .id(model.filter)
             .padding(.top, SettingsMetrics.sectionGap)
         }
         .padding(.top, SettingsMetrics.pageInset)
@@ -206,21 +252,45 @@ struct AgentsHomePage: View {
 
     @ViewBuilder
     private var content: some View {
+        let home = model.home
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
                        action: .openFolder, symbol: "folder", checking: model.pageState == .refreshing,
                        ui: ui, targets: targets)
         AgentsPageStatus(model: model, ui: ui, targets: targets)
         AgentsWriteResult(model: model, route: .home)
-        if let home = model.home {
-            group(home.rows.filter { $0.sentence != nil })
-            group(home.rows.filter { $0.sentence == nil })
+        if model.filter.isActive {
+            restartSection
+            if home != nil { results }
+        } else {
+            if let home {
+                group(home.rows.filter { $0.sentence != nil })
+                group(home.rows.filter { $0.sentence == nil })
+            }
+            restartSection
         }
-        if model.pageState != .loading {
-            AgentsRestartSection(model: model, ui: ui, targets: targets)
-        }
-        if let home = model.home { SettingsGroupFooter(text: home.note) }
+        if let home { SettingsGroupFooter(text: home.note) }
         // Why each dimmed tab is dimmed, at the end of the list in every state of the page.
         ForEach(model.unavailableNotes, id: \.self) { SettingsGroupFooter(text: $0) }
+    }
+
+    @ViewBuilder
+    private var restartSection: some View {
+        if model.pageState != .loading { AgentsRestartSection(model: model, ui: ui, targets: targets) }
+    }
+
+    @ViewBuilder
+    private var results: some View {
+        let groups = model.searchResults
+        if let note = model.searchNote(isEmpty: groups.isEmpty) {
+            SettingsNote(text: note)
+        }
+        ForEach(groups) { group in
+            SettingsGroupHeader(title: group.topic.title.uppercased()).accessibilityAddTraits(.isHeader)
+            ForEach(Array(group.rows.enumerated()), id: \.element.id) { index, row in
+                AgentsTopicRowView(item: row, harness: model.tab, place: RowPlace(index, of: group.rows.count),
+                                   ui: ui, targets: targets)
+            }
+        }
     }
 
     private var spokenFolder: String {
@@ -234,6 +304,92 @@ struct AgentsHomePage: View {
             }
         }
         .padding(.top, SettingsMetrics.sectionGap)
+    }
+}
+
+private struct AgentsSearchBar: View {
+    let filter: AgentSettingsFilter
+    let focused: Bool
+    let ui: IslandUI
+    let targets: AgentsTargets
+    let onFocus: (Bool) -> Void
+    let onQuery: (String) -> Void
+    @Environment(\.bellhopSnapshot) private var snapshot
+
+    private let placeholder = "Search settings"
+
+    var body: some View {
+        HStack(spacing: SettingsMetrics.sectionGap) {
+            HStack(spacing: SettingsGrid.gap) {
+                Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.text2).frame(width: SettingsGrid.mark).accessibilityHidden(true)
+                if snapshot {
+                    Text(filter.query.isEmpty ? placeholder : filter.query)
+                        .font(.system(size: 12))
+                        .foregroundStyle(filter.query.isEmpty ? Theme.text3 : Theme.text1)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    SearchField(text: Binding(get: { filter.query }, set: onQuery), placeholder: placeholder,
+                                onSubmit: {}, onFocus: onFocus, accessibleName: "Search agent settings",
+                                requestedFocus: focused)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 20)
+                        .nativeRegion(.text)
+                }
+                if !filter.query.isEmpty { clearButton }
+            }
+            .padding(.horizontal, SettingsGrid.pad)
+            .frame(height: SettingsMetrics.fieldHeight)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.fillRaised))
+            // The editor handles VoiceOver. The surrounding padding and magnifier only route clicks.
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: TargetFramesKey.self, value: [
+                        TargetFrame(target: targets.map(.focusSearch), rect: geometry.frame(in: .named(IslandSpace.name)))
+                    ])
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.text3, lineWidth: 1)
+                .opacity(focused || targets.focused == .focusSearch ? 1 : 0).allowsHitTesting(false))
+            configuredButton
+        }
+    }
+
+    private var clearButton: some View {
+        Image(systemName: "xmark.circle.fill")
+            .font(.system(size: 12))
+            .foregroundStyle(targets.isHot(.clearSearch, in: ui) ? Theme.text1 : Theme.text2)
+            .frame(width: 22, height: SettingsMetrics.fieldHeight)
+            .contentShape(Rectangle())
+            .accessibilityLabel("Clear search")
+            .agentsTarget(.clearSearch, targets)
+    }
+
+    private var configuredButton: some View {
+        let hot = targets.isHot(.configuredOnly, in: ui)
+        return HStack(spacing: 6) {
+            Image(systemName: filter.configuredOnly ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 11, weight: .medium))
+                .accessibilityHidden(true)
+            Text("Configured").font(.system(size: 12, weight: .medium))
+        }
+        .foregroundStyle(filter.configuredOnly || hot ? Theme.text1 : Theme.text2)
+        .padding(.horizontal, SettingsGrid.pad)
+        .frame(height: SettingsMetrics.fieldHeight)
+        .background(RoundedRectangle(cornerRadius: 8).fill(
+            filter.configuredOnly ? Theme.fillStrong : Theme.fillRaised))
+        .overlay {
+            if hot {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.text2, lineWidth: 1).allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Configured")
+        .accessibilityValue(filter.configuredOnly ? "On" : "Off")
+        .accessibilityAddTraits(.isToggle)
+        .agentsTarget(.configuredOnly, targets, isToggle: true)
     }
 }
 

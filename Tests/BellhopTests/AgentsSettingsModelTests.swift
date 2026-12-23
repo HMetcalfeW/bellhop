@@ -103,6 +103,36 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(fake.calls.count == count, "the shown tab again reads nothing")
     }
 
+    @Test func filteringUsesTheSelectedHarnessAndFolderWithoutReadingAgain() {
+        let fake = FakeHarnessRunner()
+        let folder = "/Users/you/work/site"
+        let model = liveModel(fake, folders: [folder])
+        let fast = HarnessRowID("claude.fast")
+        func resultIDs() -> [HarnessRowID] { model.searchResults.flatMap { $0.rows.map(\.id) } }
+
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snap(.claude, [reading(fast.setting, .bool(false))])))
+        model.setSearchQuery("fast")
+        model.perform(.configuredOnly)
+        #expect(resultIDs() == [fast])
+        #expect(fake.calls.count == 1)
+
+        model.perform(.pickFolder(folder))
+        #expect(resultIDs().isEmpty, "a pending folder read cannot reuse Your defaults")
+        fake.answer(1, 0, harnessJSON(snap(.claude, cwd: folder)))
+        #expect(resultIDs().isEmpty)
+        model.perform(.tab(.codex))
+        fake.answer(2, 0, harnessJSON(snap(.codex, cwd: folder)))
+        #expect(model.filter == AgentSettingsFilter(query: "fast", configuredOnly: true))
+        #expect(resultIDs().isEmpty)
+        #expect(!model.accepts(.open(fast), on: .home))
+
+        model.perform(.clearSearch)
+        model.perform(.configuredOnly)
+        #expect(!model.filter.isActive)
+        #expect(fake.calls.count == 3)
+    }
+
     @Test func theFolderForcesARefreshAndReturnsToHome() {
         let fake = FakeHarnessRunner()
         let model = liveModel(fake, folders: ["/Users/you/work/site", "/Users/you/notes"])
@@ -430,9 +460,10 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                             home: "/Users/you", fileExists: exists, reveal: reveal)
     }
 
-    private let homeRows: [AgentsAction] = [.openFolder] + AgentsTopic.homeList.map { .openTopic($0) }
+    private let homeRows: [AgentsAction] = [.focusSearch, .configuredOnly, .openFolder]
+        + AgentsTopic.homeList.map { .openTopic($0) }
 
-    @Test func homeKeyRowsAreTheFolderThenTheSixTopics() {
+    @Test func homeKeyRowsAreTheSearchControlsFolderAndTopics() {
         let subject = model(snap(.claude, [reading("claude.model", .string("fable"))]))
         #expect(subject.keyRows(for: .home) == homeRows)
     }
@@ -454,7 +485,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(choices == page.rows.compactMap(\.keyAction) + [.fold(.model)])
         let permissions = subject.keyRows(for: .topic(.permissions))
         #expect(permissions.contains(.open(HarnessRowID("claude.mode"))), "a locked row opens its page")
-        #expect(!permissions.contains(.open(HarnessRowID("claude.rules"))), "the Rules row opens nothing")
+        #expect(permissions.contains(.open(AgentTopics.rulesRow)), "the combined Rules page is reachable")
     }
 
     @Test func theRevealRowClosesMoreSettingsAfterItsFourLinks() {
@@ -469,9 +500,9 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(subject.keyRows(for: .topic(.tools)).contains(.open(HarnessRowID("claude.plugins"))))
     }
 
-    @Test func withNothingCachedOnlyTheFolderRowIsReachable() {
+    @Test func withNothingCachedOnlySearchControlsAndFolderAreReachable() {
         let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .failed(.unparsable)]))
-        #expect(subject.keyRows(for: .home) == [.openFolder])
+        #expect(subject.keyRows(for: .home) == [.focusSearch, .configuredOnly, .openFolder])
         #expect(subject.keyRows(for: .topic(.more)).isEmpty && subject.keyRows(for: .topic(.model)).isEmpty)
         #expect(subject.revealTitle == nil)
     }
@@ -869,7 +900,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let rules = row("claude.rules", in: subject)
         #expect(rules?.label == "Rules")
         #expect(rules?.value == "45 allow · 17 ask · 108 deny")
-        #expect(rules?.action == nil, "the rules row shows the counts only")
+        #expect(rules?.action == .open(AgentTopics.rulesRow))
         #expect(row("claude.allow", in: subject) == nil)
         #expect(row("claude.ask", in: subject) == nil)
         #expect(row("claude.deny", in: subject) == nil)
@@ -1333,7 +1364,10 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                      "settings-agents-loading",
                      "settings-agents-failed",
                      "settings-agents-failed-stale", "settings-agents-invalid", "settings-agents-no-codex",
-                     "settings-agents-folder", "settings-agents-list", "settings-agents-topic",
+                     "settings-agents-folder", "settings-agents-list",
+                     "settings-agents-search", "settings-agents-search-empty", "settings-agents-configured",
+                     "settings-agents-rules", "settings-agents-rules-end", "settings-agents-rules-counts",
+                     "settings-agents-topic",
                      "settings-agents-topic-open", "settings-agents-topic-context", "settings-agents-more",
                      "settings-agents-topic-failed-stale", "settings-agents-detail-info",
                      "settings-agents-detail-unset", "settings-agents-detail-toggle", "settings-agents-detail-mode",
@@ -1371,6 +1405,9 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         (.loading, .home, false), (.failed, .home, false), (.failedStale, .home, false), (.invalid, .home, false),
         (.noCodex, .home, false), (.folder, .folder, false),
         (.list, .list(HarnessRowID("claude.plugins")), false),
+        (.search, .home, false), (.searchEmpty, .home, false), (.configured, .home, false),
+        (.rules, .list(AgentTopics.rulesRow), false), (.rulesEnd, .list(AgentTopics.rulesRow), true),
+        (.rulesCounts, .list(AgentTopics.rulesRow), false),
         (.topic, .topic(.model), false), (.topicOpen, .topic(.model), false), (.topicContext, .topic(.context), false),
         (.more, .topic(.more), false), (.managed, .topic(.tools), false), (.toggleConfirm, .topic(.tools), false),
         (.topicFailedStale, .topic(.tools), false), (.longProfile, .topic(.permissions), false),
@@ -2663,7 +2700,7 @@ private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> Agen
 
     @Test func theTabsAndKeyRowsOfTheLiveTabsDoNotChange() {
         let model = AgentsSettingsModel()
-        #expect(model.keyRows(for: .home) == [.openFolder])
+        #expect(model.keyRows(for: .home) == [.focusSearch, .configuredOnly, .openFolder])
         #expect(AgentsSettingsModel(roster: [.claude, .codex]).keyRows(for: .home) == model.keyRows(for: .home))
     }
 
@@ -2674,7 +2711,7 @@ private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> Agen
         #expect(last.harness == nil)
         #expect(last.listing.unavailable == AgentMenu.notBuilt)
         #expect(model.unavailableNotes == ["Future Agent: \(AgentMenu.notBuilt)"])
-        #expect(model.keyRows(for: .home) == [.openFolder])
+        #expect(model.keyRows(for: .home) == [.focusSearch, .configuredOnly, .openFolder])
     }
 
     @Test func anAgentThatDoesNotOfferSettingsShowsItsReason() {

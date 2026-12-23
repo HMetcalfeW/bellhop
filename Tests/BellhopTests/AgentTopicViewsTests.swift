@@ -136,16 +136,16 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         }
     }
 
-    @Test func theRulesRowAndTheFixedProviderRegisterNoTargetAndTheOtherRowsDo() async throws {
-        for topic in [AgentsTopic.permissions, .provider] {
-            let agents = AgentsSettingsModel.demo(.claude)
-            let rows = try #require(agents.topicPage(topic)).rows
-            let fact = try #require(rows.first { $0.detail == nil }, "\(topic)")
-            let others = rows.compactMap(\.detail)
-            let page = try await live(agents, route: .topic(topic),
-                                      until: { page in others.allSatisfy { page.frame(.open($0)) != nil } })
-            #expect(page.frame(.open(fact.id)) == nil && page.frame(.toggle(fact.id)) == nil, "\(topic)")
-        }
+    @Test func theCombinedRulesRegisterAnOpeningAndTheFixedProviderRegistersNothing() async throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let open = AgentsAction.open(AgentTopics.rulesRow)
+        let permissions = try await live(agents, route: .topic(.permissions), until: { $0.frame(open) != nil })
+        #expect(permissions.frame(open) != nil)
+        #expect(permissions.frame(.toggle(AgentTopics.rulesRow)) == nil)
+
+        let fact = HarnessRowID("claude.provider")
+        let provider = try await live(agents, route: .topic(.provider), until: { $0.frame(.fold(.provider)) != nil })
+        #expect(provider.frame(.open(fact)) == nil && provider.frame(.toggle(fact)) == nil)
     }
 
     @Test func aRowThatOpensAPageEndsInAChevronAndARowThatStatesAFactDoesNot() throws {
@@ -162,7 +162,7 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         #expect(opening > 60 && opening != fact, "\(opening) \(fact)")
     }
 
-    @Test(arguments: [AgentsDemoState.detailInfo, .detailUnset, .detailLong])
+    @Test(arguments: [AgentsDemoState.detailInfo, .detailUnset, .detailLong, .rules, .rulesCounts])
     func aReadOnlyDetailRegistersNoTarget(state: AgentsDemoState) async throws {
         let agents = AgentsSettingsModel.demo(state)
         let route = try #require(state.route)
@@ -170,6 +170,77 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         #expect(agents.detail(id)?.metaNote == "Read-only")
         let page = try await live(agents, route: route)
         #expect(page.targets.isEmpty, "\(page.targets.map(\.target))")
+    }
+
+    @Test func aRuleSpeaksItsActionAndSourceWithItsText() async throws {
+        let page = try await live(.demo(.rules), route: .list(AgentTopics.rulesRow), read: true)
+        #expect(page.spoken().contains { $0.contains("Bash(demo-command-1 *)") && $0.contains("Allow · settings.json") })
+    }
+
+    @Test func aCountOnlyRulesPageSpeaksOneAvailabilityNotice() async throws {
+        let page = try await live(.demo(.rulesCounts), route: .list(AgentTopics.rulesRow), read: true)
+        let spoken = page.spoken()
+        #expect(spoken.filter { $0 == "Only the count is available." }.count == 1)
+        #expect(spoken.contains("ALLOW · 45") && spoken.contains("ASK · 17") && spoken.contains("DENY · 108"))
+    }
+
+    @Test(arguments: ["invalid", "unreadable", "stale", "ok"], [true, false])
+    func filteredSettingsSpeakOneReadWarningAndOnlyReportAConfirmedEmptyResult(state: String,
+                                                                               hasMatch: Bool) async throws {
+        let folder = "/fixture"
+        let user = HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")
+        let isStale = state == "stale"
+        let local = HarnessFile(layer: .local, path: folder + "/.claude/settings.local.json",
+                                state: isStale ? "ok" : state)
+        let mode = HarnessReading(id: "claude.mode", value: .string("default"), origin: .user)
+        let snapshot = HarnessSnapshot(harness: .claude, cwd: folder, files: [local, user], readings: hasMatch ? [mode] : [])
+        let store = isStale ? HarnessSettingsStore(demo: [.claude: .failed(.unreadable)], kept: [.claude: snapshot])
+            : HarnessSettingsStore(demo: [.claude: .loaded(snapshot)])
+        let agents = AgentsSettingsModel(store: store, folders: { [folder] }, home: "/Users/you", fileExists: { _ in true })
+        agents.perform(.pickFolder(folder))
+        agents.perform(.configuredOnly)
+        let spoken = try await live(agents, route: .home, read: true).spoken()
+        let warning: String? = switch state {
+        case "invalid": "A settings file is invalid."
+        case "unreadable": "A settings file couldn’t be read."
+        case "stale": "Couldn't read settings.json."
+        default: nil
+        }
+        if let warning { #expect(spoken.filter { $0.contains(warning) }.count == 1) }
+        #expect(!spoken.contains { $0.contains("The latest read failed.") })
+        #expect(spoken.contains("Default mode") == hasMatch)
+        #expect(spoken.contains("No configured settings") == (warning == nil && !hasMatch))
+    }
+
+    @Test(arguments: ["effective-count", "layer-count", "effective-length", "layer-length", "below", "count-only"])
+    func rulesSpeakABoundsNoticeOnlyAtAProjectedListOrRuleCap(_ source: String) async throws {
+        let maxCount = ClaudeSettingsProjection.maxListItems
+        let maxLength = ClaudeSettingsProjection.maxStringCharacters
+        let longRule = String(repeating: "x", count: maxLength)
+        let value: HarnessValue = switch source {
+        case "effective-count": .list((0..<maxCount).map { "Read(/fixture/\($0))" })
+        case "effective-length": .list([longRule])
+        case "count-only": .count(maxCount)
+        default: .list(["Read"])
+        }
+        let layer: HarnessValue? = switch source {
+        case "layer-count": .list(Array(repeating: "Read", count: maxCount))
+        case "layer-length": .list([longRule])
+        case "below": .list(Array(repeating: String(longRule.dropLast()), count: maxCount - 1))
+        default: nil
+        }
+        let reading = HarnessReading(id: "claude.allow", value: value, origin: .user,
+                                     layers: layer.map { [HarnessLayerValue(layer: .user, value: $0)] } ?? [])
+        let snapshot = HarnessSnapshot(harness: .claude, readings: [reading])
+        let agents = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(snapshot)]), home: "/Users/you")
+        let spoken = try await live(agents, route: .list(AgentTopics.rulesRow), read: true).spoken()
+        let notices = spoken.filter { $0.contains("Rules may be incomplete") }
+        let expectsNotice = source != "below" && source != "count-only"
+        #expect(notices.count == (expectsNotice ? 1 : 0))
+        if expectsNotice {
+            #expect(notices.first?.contains("\(maxCount)") == true)
+            #expect(notices.first?.contains("\(maxLength)") == true)
+        }
     }
 
     @Test func theDisclosureIsOneRowTargetThatShowsTheFoldedRowsAndSaysItsState() async throws {
@@ -269,7 +340,7 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         rig.c.wireSettings()
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.agents)))
-        for _ in 0..<3 { rig.c.handle(.move(1)) }
+        for _ in 0..<5 { rig.c.handle(.move(1)) }
         rig.c.handle(.right)
         rig.c.handle(.close)
         let model = try #require(rig.c.settingsModel)
