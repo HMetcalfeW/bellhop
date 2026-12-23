@@ -363,18 +363,28 @@ private struct ApprovalSwitchRow: View {
     private var name: String { SystemRows.name(agent, in: model.systemState.roster) }
 
     var body: some View {
-        let state = SystemRows.approvalRow(agent: agent, model.systemState)
+        let system = model.systemState
+        let state = SystemRows.approvalRow(agent: agent, system)
+        let answer = SystemRows.approvalAnswer(agent: agent, system, row: state)
         let hot = model.keyFocus == .toggleApproval(agent)
         let row = SettingsRow(height: SettingsLayout.hookRowHeight, place: place, hot: hot,
                               ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).font(.system(size: 13)).foregroundStyle(state.unavailable ? Theme.text3 : Theme.text1).lineLimit(1)
-                HStack(spacing: 6) {
-                    if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
-                    Text(state.status)
-                        .font(.system(size: 11))
-                        .foregroundStyle(state.level == .secondary ? Theme.text2 : SettingsText.tertiary(hot: hot))
-                        .lineLimit(1)
+                if let answer {
+                    Text(answer.destination).font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.text2).lineLimit(1)
+                        .accessibilityHidden(true)
+                }
+                if let status = answer == nil ? state.status : answer?.reason {
+                    HStack(spacing: 6) {
+                        if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
+                        Text(status)
+                            .font(.system(size: answer == nil ? 11 : 10))
+                            .foregroundStyle(state.level == .secondary ? Theme.text2 : SettingsText.tertiary(hot: hot))
+                            .lineLimit(1)
+                    }
+                    .accessibilityHidden(true)
                 }
             }
             Spacer(minLength: 12)
@@ -384,7 +394,14 @@ private struct ApprovalSwitchRow: View {
                     .settingsTarget(.repairApproval(agent))
                     .padding(.trailing, 6)
             }
-            approvalSwitch(state)
+            if let answer {
+                Text(answer.savedLabel).font(.system(size: 10))
+                    .foregroundStyle(SettingsText.tertiary(hot: hot)).lineLimit(1)
+                    .fixedSize()
+                    .padding(.trailing, 6)
+                    .accessibilityHidden(true)
+            }
+            approvalSwitch(state, answer: answer)
         }
         if state.unavailable {
             row.accessibilityElement(children: .ignore)
@@ -397,12 +414,12 @@ private struct ApprovalSwitchRow: View {
 
     /// The switch in a 44 x 32 target, as on the hook rows. A dimmed switch is not a target.
     @ViewBuilder
-    private func approvalSwitch(_ state: HookRowModel) -> some View {
+    private func approvalSwitch(_ state: HookRowModel, answer: ApprovalAnswer?) -> some View {
         let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
             .frame(width: 44, height: 32)
             .contentShape(Rectangle())
             .accessibilityLabel("Allow and Deny in Bellhop for \(name)")
-            .accessibilityValue("\(state.switchOn ? "on" : "off"), \(state.status)")
+            .accessibilityValue(answer?.spoken ?? SettingsUnavailable.spoken(state.status))
             .accessibilityAddTraits(.isToggle)
         Group {
             if state.switchEnabled && !state.unavailable { drawn.settingsTarget(.toggleApproval(agent)) } else { drawn }

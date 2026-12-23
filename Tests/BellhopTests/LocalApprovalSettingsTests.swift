@@ -374,24 +374,43 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(!blocked.switchEnabled, "turning on still waits for the hooks command")
     }
 
-    @Test func aSocketThatCannotBeOpenedIsSaidFirstWhileASwitchIsOn() {
-        var state = SystemSettingsState.approval(on: [.claude])
-        state.approvalUnreachable = true
-        #expect(SystemRows.approvalFooters(state).map(\.text) ==
-                [SystemRows.approvalUnreachableFooter, SystemRows.approvalFooter, SystemRows.approvalAppliesFooter])
-        #expect(SystemRows.approvalUnreachableFooter ==
-                "Bellhop can’t receive requests right now, so they stay in the agent’s own prompt. Turn the switch off and on to try again.")
-        #expect(SystemRows.approvalRow(agent: .claude, state).switchOn, "the saved switch is left as it was")
+    private func answer(_ agent: AgentID, _ state: SystemSettingsState) -> ApprovalAnswer? {
+        SystemRows.approvalAnswer(agent: agent, state, row: row(agent, state))
     }
 
-    @Test func aSocketThatCannotBeOpenedIsNotSaidWhenNoSwitchHereIsOn() {
-        var off = SystemSettingsState.approval()
-        off.approvalUnreachable = true
+    @Test func aSocketFailureChangesWhereToAnswerForEachOptedInAgent() throws {
+        var state = SystemSettingsState.approval(on: [.claude])
+        let available = try #require(answer(.claude, state))
+        #expect(available.savedLabel == "Saved · On")
+        #expect(available.spoken == "Saved on, Answer in Bellhop")
+        let off = try #require(answer(.codex, state))
+        #expect(off.savedLabel == "Saved · Off")
+        #expect(off.spoken == "Saved off, Answer in Terminal")
+        state.approvalUnreachable = true
+        let unavailable = try #require(answer(.claude, state))
+        #expect(unavailable.savedLabel == available.savedLabel)
+        #expect(unavailable.destination == "Answer in Terminal")
+        #expect(unavailable.reason == SystemRows.approvalUnreachableReason)
+        #expect(unavailable.spoken == "Saved on, Answer in Terminal, \(SystemRows.approvalUnreachableReason)")
+        #expect(row(.claude, state).switchOn && row(.claude, state).switchEnabled)
+        #expect(answer(.codex, state) == off)
+        #expect(answer(.agy, state) == nil)
+        state.localApproval.on.insert(.codex)
+        #expect(answer(.codex, state) == unavailable)
+    }
+
+    @Test func aRowKeepsItsOwnReasonWhenTheAgentCannotUseBellhop() throws {
         var needsHooks = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude])
         needsHooks.approvalUnreachable = true
-        for state in [off, needsHooks] {
-            #expect(SystemRows.approvalFooters(state).map(\.text) == [SystemRows.approvalFooter])
-        }
+        let missing = try #require(answer(.claude, needsHooks))
+        #expect(missing.spoken == "Saved on, Answer in Terminal, Needs Claude Code hooks")
+        #expect(!row(.claude, needsHooks).switchEnabled)
+        let untrusted = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
+        #expect(answer(.codex, untrusted)?.spoken == "Saved on, Answer in Terminal, Codex hasn’t trusted the hook yet")
+        #expect(row(.codex, untrusted).offersRepair)
+
+        let starting = SystemSettingsState.approval(on: [.claude], running: [.claude])
+        #expect(answer(.claude, starting)?.spoken == "Saved on, Answer in Terminal, Turning on…")
     }
 
     /// The page's height is built from line counts. This is the same text in the same font at the
@@ -399,10 +418,8 @@ func fakeLocalApproval() -> LocalApprovalControls {
     @Test func everyFooterTakesNoMoreLinesThanTheHeightAllowsFor() {
         let width = 560 - 2 * (SettingsGrid.inset + SettingsGrid.pad)
         let font = NSFont.systemFont(ofSize: 11)
-        var unreachable = SystemSettingsState.approval(on: [.claude, .codex])
-        unreachable.approvalUnreachable = true
-        let all = SystemRows.approvalFooters(unreachable)
-        #expect(all.count == 4)
+        let all = SystemRows.approvalFooters(.approval(on: [.claude, .codex]))
+        #expect(all.count == 3)
         for footer in all {
             let bounds = (footer.text as NSString).boundingRect(
                 with: CGSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin],

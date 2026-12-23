@@ -216,6 +216,20 @@ struct ApprovalFooter: Equatable {
     var lines: Int
 }
 
+/// The saved preference and the best place to answer based on the states the page already knows.
+struct ApprovalAnswer: Equatable {
+    var savedOn: Bool
+    var inBellhop: Bool
+    var reason: String?
+
+    var destination: String { inBellhop ? "Answer in Bellhop" : "Answer in Terminal" }
+    var savedLabel: String { savedOn ? "Saved · On" : "Saved · Off" }
+    var spoken: String {
+        ([savedOn ? "Saved on" : "Saved off", destination] + [reason].compactMap { $0 })
+            .joined(separator: ", ")
+    }
+}
+
 /// The confirm line shown before a switch is turned off.
 struct TurnOffPrompt: Equatable {
     var question: String
@@ -496,22 +510,31 @@ enum SystemRows {
     static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
     static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
-    static let approvalUnreachableFooter = "Bellhop can’t receive requests right now, so they stay in the agent’s own prompt. Turn the switch off and on to try again."
+    static let approvalUnreachableReason = "Bellhop can’t receive requests right now. Turn the switch off and on to try again."
 
-    /// The footer lines under the group, top to bottom: that requests cannot arrive, when a switch
-    /// is on and they cannot, then the standing promise, then what the switches that are on add to it.
+    /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
         // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
         let available = Set(approvalListings(state).filter(\.isAvailable).map(\.id))
         let on = state.localApproval.on.intersection(available)
             .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
-        if !on.isEmpty && state.approvalUnreachable {
-            footers.insert(ApprovalFooter(text: approvalUnreachableFooter, lines: 2), at: 0)
-        }
         if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
         if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
         return footers
+    }
+
+    static func approvalAnswer(agent: AgentID, _ state: SystemSettingsState, row: HookRowModel) -> ApprovalAnswer? {
+        guard !row.unavailable else { return nil }
+        let savedOn = state.localApproval.on.contains(agent)
+        if !row.switchEnabled || state.command(for: agent) != nil || row.dot != nil {
+            return ApprovalAnswer(savedOn: savedOn, inBellhop: false, reason: row.status)
+        }
+        guard savedOn else { return ApprovalAnswer(savedOn: false, inBellhop: false, reason: nil) }
+        if state.approvalUnreachable {
+            return ApprovalAnswer(savedOn: true, inBellhop: false, reason: approvalUnreachableReason)
+        }
+        return ApprovalAnswer(savedOn: true, inBellhop: true, reason: nil)
     }
 
     /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not
