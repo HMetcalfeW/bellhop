@@ -446,7 +446,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             return (row, SystemRows.approvalAnswer(agent: .claude, state, row: row))
         }
         let (switchBefore, answerBefore) = presentation()
-        #expect(answerBefore?.destination == "Answer in Bellhop")
+        #expect(answerBefore?.destination == "Set to answer in Bellhop")
         rig.log.listenFails = true
         rig.coordinator.start()
         let (switchDuring, answerDuring) = presentation()

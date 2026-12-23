@@ -382,7 +382,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         var state = SystemSettingsState.approval(on: [.claude])
         let available = try #require(answer(.claude, state))
         #expect(available.savedLabel == "Saved · On")
-        #expect(available.spoken(switchOn: true, switchEnabled: true) == "Saved on, Answer in Bellhop")
+        #expect(available.spoken(switchOn: true, switchEnabled: true) == "Saved on, Set to answer in Bellhop")
         let off = try #require(answer(.codex, state))
         #expect(off.savedLabel == "Saved · Off")
         #expect(off.spoken(switchOn: false, switchEnabled: true) == "Saved off, Answer in Terminal")
@@ -415,25 +415,45 @@ func fakeLocalApproval() -> LocalApprovalControls {
     }
 
     @Test func savedCodexApprovalUsesHookStatusAfterRelaunch() throws {
-        let cases: [(HookState.Condition, String)] = [
-            (.untrusted, "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
-            (.trustUnknown, "Couldn’t confirm hook trust. Use Repair above."),
-            (.needsReload, "Restart Codex sessions opened before the hooks changed."),
+        let cases: [(HookState.Condition, String, String)] = [
+            (.untrusted, "Answer in Terminal", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
+            (.trustUnknown, "Bellhop availability unknown", "Couldn’t confirm hook trust. Use Repair above."),
+            (.needsReload, "Bellhop for new sessions", "For sessions opened before the hooks changed, use Terminal or restart them."),
         ]
-        for (condition, reason) in cases {
+        for (condition, destination, reason) in cases {
             var state = SystemSettingsState.approval(on: [.claude, .codex])
             state.hooks[.codex] = HookState(condition: condition)
             #expect(state.localApproval.untrusted.isEmpty)
             let codex = try #require(answer(.codex, state))
-            #expect(codex.destination == "Answer in Terminal")
+            #expect(codex.destination == destination)
             #expect(codex.savedLabel == "Saved · On" && codex.reason == reason)
             #expect(row(.codex, state).switchOn && row(.codex, state).switchEnabled)
             #expect(!row(.codex, state).offersRepair, "the lower row does not gain a new control")
             #expect(SystemRows.hookRow(agent: .codex, state).offersRepair == (condition != .needsReload))
-            #expect(answer(.claude, state)?.destination == "Answer in Bellhop")
+            #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop")
             state.hooks[.codex] = HookState(condition: .installed)
-            #expect(answer(.codex, state)?.destination == "Answer in Bellhop")
+            #expect(answer(.codex, state)?.destination == "Set to answer in Bellhop")
         }
+    }
+
+    @Test func listenerFailureTakesPriorityWithoutRemovingRepair() throws {
+        for condition in [HookState.Condition.installed, .untrusted, .trustUnknown, .needsReload] {
+            var state = SystemSettingsState.approval(on: [.codex])
+            state.hooks[.codex] = HookState(condition: condition)
+            let connection = SystemRows.hookRow(agent: .codex, state)
+            let approval = row(.codex, state)
+            state.approvalUnreachable = true
+            let result = try #require(answer(.codex, state))
+            #expect(result.destination == "Answer in Terminal")
+            #expect(result.reason == SystemRows.approvalUnreachableReason)
+            #expect(SystemRows.hookRow(agent: .codex, state) == connection)
+            #expect(row(.codex, state) == approval)
+        }
+
+        var state = SystemSettingsState.approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])
+        state.approvalUnreachable = true
+        #expect(row(.codex, state).offersRepair)
+        #expect(answer(.codex, state)?.reason == SystemRows.approvalUnreachableReason)
     }
 
     @Test func aPartialInstallOrFailedUpdateLeavesAvailabilityUnknown() throws {
@@ -475,6 +495,11 @@ func fakeLocalApproval() -> LocalApprovalControls {
         installing.approvalUnreachable = true
         #expect(answer(.claude, installing)?.reason == SystemRows.approvalUnreachableReason)
         #expect(answer(.claude, installing)?.destination == "Answer in Terminal")
+        var disabled = checking
+        disabled.approvalUnreachable = true
+        #expect(answer(.claude, disabled)?.destination == "Answer in Terminal")
+        #expect(answer(.claude, disabled)?.reason
+                == "Bellhop can’t receive requests. When the switch is available, turn it off and on.")
     }
 
     @Test func reasonTextFitsBesideTheSavedLabelAndControls() throws {
@@ -483,13 +508,17 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let content = Metrics.expandedWidth - 2 * SettingsGrid.marginEdge - 38 - 12 - 6
         var unreachable = SystemSettingsState.approval(on: [.claude])
         unreachable.approvalUnreachable = true
-        var needsReload = SystemSettingsState.approval(on: [.codex])
-        needsReload.hooks[.codex] = HookState(condition: .needsReload)
+        var disabled = SystemSettingsState.approval(base: .checking, on: [.claude])
+        disabled.approvalUnreachable = true
+        var unreachableWithRepair = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
+        unreachableWithRepair.approvalUnreachable = true
         let cases: [(AgentID, SystemSettingsState)] = [
-            (.claude, unreachable),
+            (.claude, unreachable), (.claude, disabled), (.codex, unreachableWithRepair),
             (.codex, .approval(base: .codexUntrusted, on: [.codex])),
             (.codex, .approval(on: [.codex], untrusted: [.codex])),
-            (.codex, needsReload),
+            (.codex, SettingsMenuDemoState.hooksApprovalReload.system),
+            (.codex, SettingsMenuDemoState.hooksApprovalTrustUnknown.system),
+            (.claude, .approval(base: .claudePartial, on: [.claude])),
             (.claude, .approval(base: .failed, on: [.claude])),
         ]
         for (agent, state) in cases {

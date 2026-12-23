@@ -2732,6 +2732,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooksApprovalAsking = "hooks-approval-asking", hooksApprovalOn = "hooks-approval-on",
          hooksApprovalClaude = "hooks-approval-claude", hooksApprovalRunning = "hooks-approval-running",
          hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted",
+         hooksApprovalTrustUnknown = "hooks-approval-trust-unknown", hooksApprovalReload = "hooks-approval-reload",
          hooksOverflow = "hooks-overflow", hooksAntigravityApproval = "hooks-antigravity-approval"
     case general, generalUsageAttention = "general-usage-attention",
          generalMissingGitHubCLI = "general-without-github-cli"
@@ -2759,7 +2760,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
              .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted, .hooksOverflow,
-             .hooksAntigravityApproval: .hooks
+             .hooksApprovalTrustUnknown, .hooksApprovalReload, .hooksAntigravityApproval: .hooks
         case .general, .generalUsageAttention, .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .general
         case .usageOff, .usageClaudeError, .usageChecking, .usageThreeProviders, .usageAgyOff, .usageAgyError,
              .usageProviderDetailsOn, .usageProviderDetailsRevokeFailed: .usageAndCosts
@@ -2786,6 +2787,18 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksApprovalRunning: .approval(on: [.claude], running: [.claude])
         case .hooksApprovalFailed: .approval(failed: [.claude])
         case .hooksApprovalUntrusted: .approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])
+        case .hooksApprovalTrustUnknown:
+            {
+                var s = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude, .codex])
+                s.hooks[.codex] = HookState(condition: .trustUnknown)
+                return s
+            }()
+        case .hooksApprovalReload:
+            {
+                var s = SystemSettingsState.approval(on: [.codex])
+                s.hooks[.codex] = HookState(condition: .needsReload)
+                return s
+            }()
         case .general: Self.usageThreeProviders.system
         case .generalMissingGitHubCLI:
             { var s = SystemSettingsState.healthy; s.githubCLIFound = false; return s }()

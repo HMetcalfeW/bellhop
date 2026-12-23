@@ -515,7 +515,8 @@ enum SystemRows {
     static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
     static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
-    static let approvalUnreachableReason = "Bellhop can’t receive requests right now. Turn the switch off and on to try again."
+    static let approvalUnreachableReason = "Bellhop can’t receive requests. Switch off and on to retry."
+    private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. When the switch is available, turn it off and on."
 
     /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
@@ -540,12 +541,16 @@ enum SystemRows {
         }
 
         let hook = state.hook(agent)
-        let socketFailure = state.approvalUnreachable ? show(reason: approvalUnreachableReason) : nil
+        // If the hook may be usable, restoring the listener comes first. The connection row
+        // still shows its own hook status and Repair action.
+        if state.approvalUnreachable, hook.condition != .notInstalled, hook.condition != .nameTaken {
+            return show(reason: row.switchEnabled && row.switchOn ? approvalUnreachableReason : approvalUnreachableWhileDisabled)
+        }
         if state.localApproval.running.contains(agent) || state.command(for: agent) != nil {
-            return socketFailure ?? show("Checking where to answer", reason: row.status)
+            return show("Checking where to answer", reason: row.status)
         }
         if state.localApproval.syncing.contains(agent) {
-            return socketFailure ?? show("Checking where to answer", reason: "Updating the approval hook…")
+            return show("Checking where to answer", reason: "Updating the approval hook…")
         }
         let agentName = name(agent, in: state.roster)
         switch hook.condition {
@@ -554,28 +559,27 @@ enum SystemRows {
                         ? "\(agentName) hasn’t trusted the approval hook. Choose Repair."
                         : "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.")
         case .trustUnknown:
-            return show(reason: "Couldn’t confirm hook trust. Use Repair above.")
+            return show("Bellhop availability unknown", reason: "Couldn’t confirm hook trust. Use Repair above.")
         case .needsReload:
-            return show(reason: "Restart \(agentName) sessions opened before the hooks changed.")
+            return show("Bellhop for new sessions",
+                        reason: "For sessions opened before the hooks changed, use Terminal or restart them.")
         case .partial:
-            return socketFailure ?? show("Bellhop availability unknown",
-                                         reason: "Some hooks are missing or changed. Use Repair above.")
+            return show("Bellhop availability unknown", reason: "Some hooks are missing or changed. Use Repair above.")
         case .failed(let failure):
             let verb = failure == .read ? "read" : "update"
-            return socketFailure ?? show("Bellhop availability unknown",
-                                         reason: "Couldn’t \(verb) \(agentName)’s hooks. Use Repair above.")
+            return show("Bellhop availability unknown", reason: "Couldn’t \(verb) \(agentName)’s hooks. Use Repair above.")
         case .nameTaken:
             return show(reason: "Another hook is already named bellhop.")
         case .notInstalled:
             return show(reason: row.status)
         case .unknown:
-            return socketFailure ?? show("Checking where to answer")
+            return show("Checking where to answer")
         case .installed:
             if row.offersRepair {
                 return show(reason: "\(agentName) hasn’t trusted the approval hook. Choose Repair.")
             }
             if row.dot != nil { return show(reason: row.status) }
-            return socketFailure ?? show("Answer in Bellhop")
+            return show("Set to answer in Bellhop")
         }
     }
 
