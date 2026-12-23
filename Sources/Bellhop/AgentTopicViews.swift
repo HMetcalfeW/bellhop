@@ -64,12 +64,14 @@ struct AgentsPageStatus: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
     let targets: AgentsTargets
+    var showsChecking = false
 
     var body: some View {
         switch model.pageState {
         case .loading: SettingsNote(text: model.readingText)
         case .failed(let status), .failedStale(let status):
             AgentsStatusBlock(status: status, ui: ui, targets: targets)
+        case .refreshing where showsChecking: SettingsNote(text: "Checking saved settings…")
         case .loaded, .refreshing: EmptyView()
         }
     }
@@ -97,7 +99,13 @@ struct AgentsHomeRowView: View {
 
     /// What VoiceOver reads after the name: the value or the warnings, then what qualifies it.
     static func spoken(_ row: AgentHomeRow) -> String {
-        var parts = row.warnings.compactMap(AgentRows.phrase)
+        let lastKnown = row.lastKnownWarnings.compactMap(AgentRows.phrase)
+        var parts: [String] = []
+        if !lastKnown.isEmpty {
+            parts.append(lastKnown.count == 1 ? "Last known warning" : "Last known warnings")
+            parts += lastKnown
+        }
+        parts += row.warnings.filter { !row.lastKnownWarnings.contains($0) }.compactMap(AgentRows.phrase)
         if !row.value.isEmpty { parts.append(row.value) }
         if row.valueIsFallback { parts.append("No value in visible settings") }
         if row.projectOverride { parts.append(AgentTopics.projectOverrideTag) }
@@ -105,11 +113,18 @@ struct AgentsHomeRowView: View {
         return parts.joined(separator: ", ")
     }
 
+    private var sentence: String? {
+        let warnings = row.lastKnownWarnings.compactMap(AgentRows.phrase)
+        guard !warnings.isEmpty else { return row.sentence }
+        let status = "Last known · \(warnings.joined(separator: ", "))."
+        return [status, row.sentence].compactMap { $0 }.joined(separator: " ")
+    }
+
     var body: some View {
         let action = AgentsAction.openTopic(row.topic)
         let hot = targets.isHot(action, in: ui)
         AgentsBlockRow(place: place, hot: hot, ruleFrom: SettingsGrid.markEdge,
-                       padding: row.sentence == nil ? 5 : 10) {
+                       padding: sentence == nil ? 5 : 10) {
             HStack(spacing: 0) {
                 AgentsRowMark(symbol: Self.symbol(row.topic))
                 VStack(alignment: .leading, spacing: 3) {
@@ -146,7 +161,7 @@ struct AgentsHomeRowView: View {
                                 .truncationMode(.middle)
                         }
                     }
-                    if let sentence = row.sentence {
+                    if let sentence {
                         Text(sentence)
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.text2)
@@ -216,7 +231,7 @@ struct AgentsTopicRowView: View {
         var parts: [String] = []
         if case .toggle? = row.control {} else { parts.append(row.fullValue) }
         if row.valueIsUnset { parts.append("No value in visible settings") }
-        if let phrase = row.warning.flatMap(AgentRows.phrase) { parts.append(phrase) }
+        if let phrase = item.lastKnownWarning ?? row.warning.flatMap(AgentRows.phrase) { parts.append(phrase) }
         if let origin = row.origin { parts.append("from \(origin)") }
         if row.locked { parts.append(AgentTopics.lockedNote) }
         if row.saving { parts.append("saving") }
@@ -289,7 +304,8 @@ struct AgentsTopicRowView: View {
                         .padding(.leading, SettingsGrid.gap)
                 }
             }
-            if let explanation = item.explanation {
+            let explanation = [item.lastKnownWarning, item.explanation].compactMap { $0 }.joined(separator: " ")
+            if !explanation.isEmpty {
                 Text(explanation)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text2)
@@ -406,8 +422,10 @@ struct AgentsTopicPageView: View {
     @ViewBuilder
     private func content(_ page: AgentTopicPage) -> some View {
         AgentsPageText(text: page.meta, top: 0)
+        if let scope = page.reviewScope { AgentsPageText(text: scope, color: Theme.text2, top: 2) }
+        if let visibility = page.reviewVisibility { AgentsPageText(text: visibility, top: 2) }
         if let note = page.metaNote { AgentsPageText(text: note, top: 2) }
-        AgentsPageStatus(model: model, ui: ui, targets: targets)
+        AgentsPageStatus(model: model, ui: ui, targets: targets, showsChecking: page.reviewScope != nil)
         AgentsWriteResult(model: model, route: .topic(topic))
         if !page.rows.isEmpty {
             group(page.rows.map { .setting($0) })
@@ -538,7 +556,9 @@ struct AgentsDetailPageView: View {
         AgentsPageText(text: page.explanation, size: 13, color: Theme.text1, top: 8)
         if let sentence = page.valueSentence { AgentsPageText(text: sentence, size: 13, color: Theme.text1) }
         if let timing = page.timing { AgentsPageText(text: timing, color: Theme.text2, top: 6) }
-        AgentsPageStatus(model: model, ui: ui, targets: targets)
+        if let scope = page.reviewScope { AgentsPageText(text: scope, color: Theme.text2, top: 2) }
+        if let visibility = page.reviewVisibility { AgentsPageText(text: visibility, top: 2) }
+        AgentsPageStatus(model: model, ui: ui, targets: targets, showsChecking: page.reviewScope != nil)
         AgentsWriteResult(model: model, route: .list(id))
         if !page.sources.isEmpty {
             SettingsGroupHeader(title: "WHERE IT COMES FROM").accessibilityAddTraits(.isHeader)

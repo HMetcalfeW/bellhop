@@ -55,6 +55,7 @@ struct AgentHomeRow: Equatable, Identifiable {
     let sentence: String?
     /// Each is drawn with a dot of its own.
     let warnings: [AgentWarning]
+    var lastKnownWarnings: [AgentWarning] = []
     let projectOverride: Bool
     var id: AgentsTopic { topic }
 }
@@ -67,6 +68,7 @@ struct AgentHomePage: Equatable {
 struct AgentTopicRow: Equatable, Identifiable {
     let row: AgentRow
     let explanation: String?
+    var lastKnownWarning: String? = nil
     /// The setting whose page the row opens; nil for a row that states a fact and opens nothing.
     let detail: HarnessRowID?
     let keyAction: AgentsAction?
@@ -84,6 +86,8 @@ struct AgentTopicPage: Equatable {
     let topic: AgentsTopic
     let meta: String
     let metaNote: String?
+    let reviewScope: String?
+    let reviewVisibility: String?
     let rows: [AgentTopicRow]
     /// The rows behind the disclosure.
     let folded: [AgentTopicRow]
@@ -107,6 +111,8 @@ struct AgentDetailPage: Equatable {
     let metaNote: String?
     let explanation: String
     let valueSentence: String?
+    let reviewScope: String?
+    let reviewVisibility: String?
     /// Nil where the choice page's footer says it.
     let timing: String?
     let sources: [AgentSource]
@@ -139,6 +145,7 @@ enum AgentTopics {
     private static let sharedEffortRow = HarnessRowID("claude.effortAll")
     private static let ruleLists: Set<String> = ["claude.allow", "claude.ask", "claude.deny"]
     private static let askRows: Set<String> = ["claude.mode", "codex.approval"]
+    private static let reviewScope = "Current session · Unverified"
 
     /// Rows a topic shows although nothing sets them.
     static let essentialIDs: Set<String> = [
@@ -164,9 +171,9 @@ enum AgentTopics {
             "never": "Codex won’t ask for approval.",
         ],
         "codex.reviewer": [
-            "user": "Approval requests go to you.",
-            "auto_review": "Codex sends approval requests for automatic review.",
-            "guardian_subagent": "Codex sends approval requests for automatic review.",
+            "user": "Requests that Codex sends go to you.",
+            "auto_review": "A separate reviewer can approve or decline requests that Codex sends.",
+            "guardian_subagent": "A separate reviewer can approve or decline requests that Codex sends.",
         ],
         "codex.sandbox": [
             "read-only": "The sandbox prevents commands from changing files.",
@@ -177,11 +184,12 @@ enum AgentTopics {
 
     // MARK: Home
 
-    static func home(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, folder: String?) -> AgentHomePage {
+    static func home(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, folder: String?, stale: Bool = false) -> AgentHomePage {
         let rows = AgentsTopic.homeList.map { topic in
-            let fact = fact(topic, harness, snapshot)
+            let fact = fact(topic, harness, snapshot, stale: stale)
             return AgentHomeRow(topic: topic, title: topic.title, value: fact.value, valueIsFallback: fact.fallback,
                                 sentence: fact.sentence, warnings: fact.warnings,
+                                lastKnownWarnings: fact.lastKnownWarnings,
                                 projectOverride: hasProjectOverride(topic, snapshot))
         }
         return AgentHomePage(rows: rows, note: sourceNote(harness, snapshot, folder: folder))
@@ -192,11 +200,12 @@ enum AgentTopics {
         var fallback = false
         var sentence: String?
         var warnings: [AgentWarning] = []
+        var lastKnownWarnings: [AgentWarning] = []
     }
 
-    private static func fact(_ topic: AgentsTopic, _ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+    private static func fact(_ topic: AgentsTopic, _ harness: AgentHarness, _ snapshot: HarnessSnapshot, stale: Bool) -> Fact {
         switch topic {
-        case .permissions: permissionsFact(harness, snapshot)
+        case .permissions: permissionsFact(harness, snapshot, stale: stale)
         case .model: modelFact(harness, snapshot)
         case .context: harness == .claude ? claudeContextFact(snapshot) : codexContextFact(snapshot)
         case .subagents: subagentsFact(harness, snapshot)
@@ -206,13 +215,24 @@ enum AgentTopics {
         }
     }
 
-    private static func permissionsFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> Fact {
+    private static func permissionsFact(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, stale: Bool) -> Fact {
         let id = harness == .claude ? "claude.mode" : "codex.approval"
         let value = effective(id, snapshot)
         let found = snapshot.readings.filter { $0.instance == nil }
             .compactMap { AgentRows.warning($0, in: snapshot) }
         let warnings = [AgentWarning.promptsOff, .fullAccess].filter(found.contains)
+        let review = reviewStatus(id, snapshot, stale: stale)
+        if let issue = review?.issue, issue != .unfamiliarValue {
+            let incomplete = reviewReadIssue(snapshot, stale: stale) != nil
+            let lastKnown = warnings.filter { incomplete || $0 == .promptsOff }
+            let access = warnings.contains(.fullAccess) && !incomplete ? " Commands run without a sandbox." : ""
+            return Fact(sentence: issue.sentence + access, warnings: warnings, lastKnownWarnings: lastKnown)
+        }
         var sentence = sentenceInEffect(id, value, snapshot) ?? unknownAsk
+        if harness == .claude, value == .string("auto"), reviewValue(.autoModeOff, snapshot) == .unavailable,
+           let reviewSentence = review?.sentence {
+            sentence = reviewSentence
+        }
         if warnings.contains(.fullAccess) {
             if harness == .codex, value == .string("never") {
                 sentence = neverWithoutSandbox
@@ -379,16 +399,18 @@ enum AgentTopics {
 
     /// `folder` is the folder on the page, already shortened; nil is "Your defaults".
     static func page(_ topic: AgentsTopic, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
-                     writable: Bool, saving: HarnessRowID?) -> AgentTopicPage {
+                     writable: Bool, saving: HarnessRowID?, stale: Bool = false) -> AgentTopicPage {
         let rows = topic.group.map {
             groupRows($0, harness, snapshot, writable: writable, saving: saving)
         } ?? []
-        let shown = rows.filter { isShown($0, snapshot) }.map { topicRow($0, snapshot) }
-        let folded = rows.filter { !isShown($0, snapshot) }.map { topicRow($0, snapshot) }
+        let shown = rows.filter { isShown($0, snapshot) }.map { topicRow($0, snapshot, stale: stale) }
+        let folded = rows.filter { !isShown($0, snapshot) }.map { topicRow($0, snapshot, stale: stale) }
         // The hint names the older effort setting, so it holds only while that one is behind the disclosure.
         let hinted = folded.contains { $0.id == sharedEffortRow }
         return AgentTopicPage(topic: topic, meta: meta(harness, folder),
                               metaNote: folder == nil ? nil : ownSettingsNote,
+                              reviewScope: topic == .permissions ? reviewScope : nil,
+                              reviewVisibility: topic == .permissions ? reviewVisibility(snapshot) : nil,
                               rows: shown, folded: folded, foldHint: hinted ? claudeModelFoldHint : nil,
                               links: topic == .more ? links(harness) : [])
     }
@@ -423,20 +445,35 @@ enum AgentTopics {
         return reading.value != nil || !reading.layers.isEmpty
     }
 
-    private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot) -> AgentTopicRow {
+    private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot, stale: Bool) -> AgentTopicRow {
         var row = row
         // A switch flips the user's own value, so a topic draws one only while that is also the value in effect.
         if case .toggle(let on)? = row.control, ownState(row.id, snapshot) != on { row.control = .choice }
         let detail = row.id == rulesRow || row.id == providerRow ? nil : row.id
         var keyAction = detail.map(AgentsAction.open)
         if case .toggle? = row.action { keyAction = row.action }
-        return AgentTopicRow(row: row, explanation: explanation(row.id, snapshot), detail: detail,
-                             keyAction: keyAction)
+        let review = reviewStatus(row.id.setting, snapshot, stale: stale)
+        let warning = row.warning.flatMap(AgentRows.phrase)
+        let lastKnown: String? = warning.flatMap { phrase in
+            if review?.issue != nil || reviewReadIssue(snapshot, stale: stale) != nil {
+                return "Last known · \(phrase)."
+            }
+            return nil
+        }
+        if let review {
+            row = AgentRow(id: row.id, label: review.title, value: review.value, fullValue: review.value,
+                           valueIsUnset: review.isDefault, origin: review.issue == nil ? row.origin : nil,
+                           warning: row.warning, locked: !stale && row.locked, opens: row.opens,
+                           control: row.control, enabled: row.enabled, saving: row.saving)
+        }
+        let text = review?.topicSentence ?? explanation(row.id, snapshot)
+        return AgentTopicRow(row: row, explanation: text, lastKnownWarning: lastKnown, detail: detail, keyAction: keyAction)
     }
 
     private static func explanation(_ id: HarnessRowID, _ snapshot: HarnessSnapshot) -> String? {
         if id == rulesRow { return rulesExplanation }
         if id.setting == "codex.profile", AgentRows.ignoresProfile(snapshot) { return profileIgnored }
+        if id.setting == ReviewSetting.autoModeOff.rawValue { return autoModeExplanation }
         return HarnessCatalog.setting(id.setting)?.explanation
     }
 
@@ -452,7 +489,7 @@ enum AgentTopics {
     /// Nil for an id that has no page: a rule list, another harness's setting, or a member the
     /// snapshot does not hold.
     static func detail(_ id: HarnessRowID, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
-                       writable: Bool, saving: HarnessRowID?,
+                       writable: Bool, saving: HarnessRowID?, stale: Bool = false,
                        catalog: (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) -> AgentDetailPage? {
         guard let setting = catalog(id.setting), setting.harness == harness,
               !ruleLists.contains(setting.id) else { return nil }
@@ -465,20 +502,35 @@ enum AgentTopics {
         let body = body(setting, id, snapshot, writable: writable, saving: saving, catalog: catalog)
         var note = setting.write == nil ? readOnlyNote : AgentRows.offKey(reading).map(offKeyNote)
         if AgentRows.fallsBackToOldKey(reading, in: snapshot) { note = oldKeyNote }
-        if reading?.locked == true { note = lockedNote }
+        if reading?.locked == true, !stale || ReviewSetting(rawValue: setting.id) == nil { note = lockedNote }
         var fixed: String?
         if case .fixed(let text) = setting.read { fixed = text }
-        let header = headerTitle(AgentRows.clean(setting.label))
-        let label = AgentRows.rowLabel(setting, id.instance)
+        let review = reviewStatus(setting.id, snapshot, stale: stale)
+        let header = headerTitle(review?.title ?? AgentRows.clean(setting.label))
+        let label = review?.title ?? AgentRows.rowLabel(setting, id.instance)
+        var sources = fixed == nil ? AgentRows.sources(setting, reading, in: snapshot) : []
+        let valueSentence: String?
+        if let review {
+            sources = reviewSources(sources, review)
+            valueSentence = review.detailSentence
+        } else {
+            valueSentence = fixed ?? sentenceInEffect(setting.id, reading?.value, snapshot)
+        }
         return AgentDetailPage(
             headerTitle: header, heading: label == header ? nil : label,
             meta: meta(harness, folder), metaNote: note,
-            explanation: setting.id == "codex.profile" && AgentRows.ignoresProfile(snapshot)
-                ? profileIgnored : setting.explanation,
-            valueSentence: fixed ?? sentenceInEffect(setting.id, reading?.value, snapshot),
+            explanation: detailExplanation(setting, snapshot),
+            valueSentence: valueSentence,
+            reviewScope: review == nil ? nil : reviewScope,
+            reviewVisibility: review == nil ? nil : reviewVisibility(snapshot),
             timing: timing(setting, body),
-            sources: fixed == nil ? AgentRows.sources(setting, reading, in: snapshot) : [],
-            overrideNote: overrideNote(setting, reading, snapshot), body: body)
+            sources: sources,
+            overrideNote: review?.issue != nil ? nil : overrideNote(setting, reading, snapshot), body: body)
+    }
+
+    private static func detailExplanation(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot) -> String {
+        if setting.id == "codex.profile", AgentRows.ignoresProfile(snapshot) { return profileIgnored }
+        return setting.id == ReviewSetting.autoModeOff.rawValue ? autoModeExplanation : setting.explanation
     }
 
     private static func overrideNote(_ setting: HarnessSetting, _ reading: HarnessReading?,
@@ -511,6 +563,165 @@ enum AgentTopics {
         if case .choices = body { return nil }
         guard setting.write != nil || setting.applies != .unknown else { return nil }
         return AgentRows.appliesText(setting.applies, harness: setting.harness)
+    }
+
+    // MARK: Saved review settings
+
+    private static let autoModeExplanation = "Shows whether these settings disable Auto mode."
+
+    private static func reviewVisibility(_ snapshot: HarnessSnapshot) -> String? {
+        guard snapshot.harness == .claude, snapshot.blind.contains("managed") else { return nil }
+        return AgentsSettingsModel.claudeFooter
+    }
+
+    private enum ReviewSetting: String {
+        case mode = "claude.mode", autoModeOff = "claude.autoModeOff"
+        case approval = "codex.approval", reviewer = "codex.reviewer"
+
+        var title: String {
+            switch self {
+            case .mode: "Default mode"
+            case .autoModeOff: "Auto mode"
+            case .approval: "Approval policy"
+            case .reviewer: "Saved reviewer"
+            }
+        }
+    }
+
+    private enum ReviewIssue: Equatable {
+        case stale, schema, invalidFile, unreadableFile, missingRead, unresolvedValue, unfamiliarValue, policyConflict
+
+        var sentence: String {
+            switch self {
+            case .stale: "The latest read failed."
+            case .schema: "Bellhop can’t read this settings format."
+            case .invalidFile: "A settings file is invalid."
+            case .unreadableFile: "A settings file couldn’t be read."
+            case .missingRead: "Codex hasn’t reported these settings."
+            case .unresolvedValue: "No saved value could be resolved from these sources."
+            case .unfamiliarValue: "Bellhop doesn’t recognize this saved value."
+            case .policyConflict: "The saved value conflicts with managed policy."
+            }
+        }
+    }
+
+    private enum ReviewValue: Equatable {
+        case configured(HarnessValue), providerDefault, unknown(ReviewIssue), unavailable
+    }
+
+    private struct ReviewStatus {
+        let title: String
+        let value: String
+        let state: ReviewValue
+        let sentence: String?
+        let caution: String?
+        var isDefault: Bool { state == .providerDefault }
+        var issue: ReviewIssue? {
+            if case .unknown(let issue) = state { return issue }
+            return nil
+        }
+
+        var topicSentence: String? {
+            let parts = [issue?.sentence, sentence].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " ")
+        }
+
+        var detailSentence: String? {
+            let reason = issue.map { "Saved setting unknown. \($0.sentence)" }
+            let parts = [reason, sentence, caution].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " ")
+        }
+    }
+
+    private static func reviewReadIssue(_ snapshot: HarnessSnapshot, stale: Bool) -> ReviewIssue? {
+        if stale { return .stale }
+        if snapshot.v != 1 { return .schema }
+        if snapshot.files.contains(where: { $0.state == "invalid" }) { return .invalidFile }
+        if snapshot.files.contains(where: { $0.state == "unreadable" }) { return .unreadableFile }
+        return nil
+    }
+
+    private static func reviewValue(_ setting: ReviewSetting, _ snapshot: HarnessSnapshot) -> ReviewValue {
+        let reading = AgentRows.lookup(setting.rawValue, in: snapshot)
+        guard let value = reading?.value else {
+            if snapshot.harness == .codex, snapshot.blind.contains("managed") { return .unknown(.missingRead) }
+            if reading?.locked == true || reading?.layers.contains(where: { !$0.ignored }) == true {
+                return .unknown(.unresolvedValue)
+            }
+            return .providerDefault
+        }
+        if setting == .autoModeOff {
+            return value == .string("disable") ? .unavailable : .unknown(.unfamiliarValue)
+        }
+        guard case .string(let raw) = value, tableSentence(setting.rawValue, value) != nil
+        else { return .unknown(.unfamiliarValue) }
+        if setting == .approval, snapshot.requirements?.allowedApprovalPolicies?.contains(raw) == false {
+            return .unknown(.policyConflict)
+        }
+        return .configured(value)
+    }
+
+    private static func reviewStatus(_ id: String, _ snapshot: HarnessSnapshot, stale: Bool) -> ReviewStatus? {
+        guard let setting = ReviewSetting(rawValue: id), let catalog = HarnessCatalog.setting(id) else { return nil }
+        let readIssue = reviewReadIssue(snapshot, stale: stale)
+        let fresh = readIssue == nil
+        let state = readIssue.map(ReviewValue.unknown) ?? reviewValue(setting, snapshot)
+        let deniesPrompts = fresh && setting == .mode && effective("claude.denyNoPrompt", snapshot) == .bool(true)
+        let value: String
+        var sentence: String?
+        var caution: String?
+        switch state {
+        case .providerDefault: value = "Provider default"
+        case .unknown: value = "Unknown"
+        case .unavailable:
+            value = "Unavailable"
+            sentence = "Disabled in these settings."
+        case .configured(let saved):
+            value = AgentRows.valueText(catalog, saved, in: snapshot)
+            sentence = sentenceInEffect(id, saved, snapshot)
+            if setting == .mode, saved == .string("auto"), !deniesPrompts {
+                if reviewValue(.autoModeOff, snapshot) == .unavailable {
+                    sentence = "Auto mode is disabled in these settings."
+                } else {
+                    sentence = "On supported models, Auto mode can approve or block actions."
+                    caution = "It can let Claude push to the current repository without a prompt. Use Manual if you need to review requests yourself."
+                }
+            }
+            if setting == .approval, saved == .string("granular") {
+                sentence = "Which requests are sent depends on the approval category."
+            }
+        }
+        if deniesPrompts {
+            switch state {
+            case .providerDefault, .unknown: sentence = sentenceInEffect(id, nil, snapshot)
+            case .configured, .unavailable: break
+            }
+        }
+        if fresh, setting == .reviewer, reviewValue(.approval, snapshot) == .configured(.string("never")) {
+            sentence = "The saved approval policy sends no requests."
+        } else if setting == .reviewer, state == .configured(.string("auto_review")) || state == .configured(.string("guardian_subagent")) {
+            caution = "Keep reviewing requests yourself if you need to approve sensitive actions."
+        }
+        return ReviewStatus(title: setting.title, value: value, state: state, sentence: sentence, caution: caution)
+    }
+
+    private static func reviewSources(_ sources: [AgentSource], _ review: ReviewStatus) -> [AgentSource] {
+        if review.issue != nil {
+            return sources.filter { $0.layer != "No value in visible settings" }.map { source in
+                AgentSource(layer: source.layer, value: source.value, note: source.note == "Ignored" ? source.note : "Unconfirmed")
+            }
+        }
+        if review.isDefault {
+            let visible = sources.filter { $0.note == "Ignored" }
+            return visible + [AgentSource(layer: "No value in visible settings", value: review.value, note: nil)]
+        }
+        if sources.count == 1, sources.first?.layer == "No value in visible settings" {
+            return [AgentSource(layer: "Source unknown", value: review.value, note: nil)]
+        }
+        return sources.map { source in
+            guard source.note == "In effect" else { return source }
+            return AgentSource(layer: source.layer, value: review.value, note: "Configured")
+        }
     }
 
     // MARK: Small builders

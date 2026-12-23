@@ -1380,12 +1380,19 @@ final class AgentsSettingsModel {
     /// The folder on the page as the builders draw it; nil is "Your defaults".
     private var shownFolder: String? { folder == nil ? nil : folderValue }
 
-    var home: AgentHomePage? { snapshot.map { AgentTopics.home(tab, $0, folder: shownFolder) } }
+    private var reviewReadIsStale: Bool {
+        if case .failedStale = pageState { return true }
+        return false
+    }
+
+    var home: AgentHomePage? {
+        snapshot.map { AgentTopics.home(tab, $0, folder: shownFolder, stale: reviewReadIsStale) }
+    }
 
     func topicPage(_ topic: AgentsTopic) -> AgentTopicPage? {
         snapshot.map {
             AgentTopics.page(topic, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
-                             saving: saving?.row)
+                             saving: saving?.row, stale: reviewReadIsStale)
         }
     }
 
@@ -1393,7 +1400,7 @@ final class AgentsSettingsModel {
     func detail(_ id: HarnessRowID) -> AgentDetailPage? {
         snapshot.flatMap {
             AgentTopics.detail(id, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
-                               saving: saving?.row, catalog: catalog)
+                               saving: saving?.row, stale: reviewReadIsStale, catalog: catalog)
         }
     }
 
@@ -1883,6 +1890,7 @@ enum AgentsDemoState: String, CaseIterable {
     case managed = "agents-managed", noPrompt = "agents-noprompt", long = "agents-long"
     /// Codex's permissions with a long permission profile name, which the `long` home does not show.
     case longProfile = "agents-long-profile"
+    case claudeReview = "agents-claude-review"
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
     case invalid = "agents-invalid", noCodex = "agents-no-codex"
     case folder = "agents-folder", list = "agents-list"
@@ -1927,7 +1935,7 @@ enum AgentsDemoState: String, CaseIterable {
         case .topicContext: .topic(.context)
         case .more: .topic(.more)
         case .managed, .toggleConfirm, .topicFailedStale: .topic(.tools)
-        case .longProfile: .topic(.permissions)
+        case .longProfile, .claudeReview: .topic(.permissions)
         case .detailInfo: .list(HarnessRowID("codex.sandbox"))
         case .detailUnset: .list(HarnessRowID("claude.sandbox"))
         case .detailToggle: .list(HarnessRowID("claude.fast"))
@@ -1976,6 +1984,11 @@ extension AgentsSettingsModel {
             loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never"))
             tab = .claude
         case .claude, .list, .topic, .topicOpen, .topicContext, .more, .detailUnset, .detailToggle: tab = .claude
+        case .claudeReview:
+            var snapshot = AgentsDemoData.claude(mode: "auto")
+            snapshot.readings.append(AgentsDemoData.reading("claude.autoModeOff", .string("disable")))
+            loads[.claude] = .loaded(snapshot)
+            tab = .claude
         case .detailMode:
             loads[.claude] = .loaded(AgentsDemoData.claude(mode: "default"))
             tab = .claude
@@ -1994,8 +2007,16 @@ extension AgentsSettingsModel {
             folder = AgentsDemoData.folders[1]
         case .managed: loads[.codex] = .loaded(AgentsDemoData.codex(webManaged: true))
         case .noPrompt: loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never", sandbox: "danger-full-access"))
-        case .long, .longProfile:
+        case .long:
             loads[.codex] = .loaded(AgentsDemoData.codexLong())
+            folder = AgentsDemoData.folders[0]
+        case .longProfile:
+            var snapshot = AgentsDemoData.codexLong()
+            if let index = snapshot.readings.firstIndex(where: { $0.id == "codex.reviewer" }) {
+                snapshot.readings[index] = AgentsDemoData.reading(
+                    "codex.reviewer", .string("auto_review"), origin: .managed, locked: true)
+            }
+            loads[.codex] = .loaded(snapshot)
             folder = AgentsDemoData.folders[0]
         case .loading: loads[.codex] = .loading
         case .failed: loads[.codex] = .failed(.noAnswer)

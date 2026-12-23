@@ -62,6 +62,34 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
     }
 
+    @Test func readingReviewStatusAndOpeningItsDetailsOnlyUseTheCurrentProviderSnapshot() throws {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        let mode = HarnessRowID("claude.mode")
+        let reviewer = HarnessRowID("codex.reviewer")
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snap(.claude, [reading(mode.setting, .string("auto"))])))
+        #expect(model.perform(.openTopic(.permissions)) == .topic(.permissions))
+        #expect(model.perform(.open(mode)) == .list(mode))
+        #expect(model.detail(mode)?.body == AgentDetailPage.Body.none)
+        #expect(model.keyRows(for: .list(mode)).isEmpty)
+        #expect(model.detail(reviewer) == nil)
+
+        model.perform(.tab(.codex))
+        fake.answer(1, 0, harnessJSON(snap(.codex, [reading(reviewer.setting, .string("user"))])))
+        let saved = try #require(model.topicPage(.permissions)?.rows.first { $0.id == reviewer })
+        #expect(saved.row.value == "You")
+        #expect(model.perform(.open(reviewer)) == .list(reviewer))
+        #expect(model.detail(mode) == nil)
+        #expect(model.keyRows(for: .list(reviewer)).isEmpty)
+        model.perform(.pick(0))
+        model.perform(.confirm)
+        #expect(model.question == nil)
+        #expect(fake.calls.map(\.args) == [
+            ["harness-config", "read", "claude"], ["harness-config", "read", "codex", "--models"],
+        ])
+    }
+
     @Test func theTabForcesARefreshOfTheNewHarnessWithTheFolder() {
         let fake = FakeHarnessRunner()
         let model = liveModel(fake, folders: ["/Users/you/work/site"])
@@ -282,6 +310,26 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         model.perform(.tab(.codex))
         #expect(model.home != nil)
         guard case .failedStale = model.pageState else { Issue.record("not stale"); return }
+    }
+
+    @Test func anUnsupportedSnapshotDoesNotLookLikeAProviderDefaultOrLiveSession() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        let mode = HarnessRowID("claude.mode")
+        var snapshot = snap(.claude, [reading(mode.setting, .string("auto"))])
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snapshot))
+        #expect(model.topicPage(.permissions)?.rows.first { $0.id == mode }?.row.value == "Auto")
+        model.perform(.retry)
+        #expect(model.pageState == .refreshing)
+        #expect(model.topicPage(.permissions)?.rows.first { $0.id == mode }?.row.value == "Auto")
+        #expect(model.detail(mode)?.sources.first?.note == "Configured")
+        snapshot.v = 2
+        fake.answer(1, 0, harnessJSON(snapshot))
+        #expect(model.topicPage(.permissions)?.rows.first { $0.id == mode }?.row.value == "Unknown")
+        #expect(model.detail(mode)?.valueSentence == "Saved setting unknown. The latest read failed.")
+        #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
+        #expect(model.detail(mode)?.reviewScope == "Current session · Unverified")
     }
 }
 
@@ -1193,7 +1241,8 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     @Test func oneCaseForEveryAgentsSnapshot() {
         let shots = ["settings-root-agents-warning", "settings-agents-claude", "settings-agents-codex",
                      "settings-agents-project", "settings-agents-managed", "settings-agents-noprompt",
-                     "settings-agents-long", "settings-agents-long-profile", "settings-agents-loading",
+                     "settings-agents-long", "settings-agents-long-profile", "settings-agents-claude-review",
+                     "settings-agents-loading",
                      "settings-agents-failed",
                      "settings-agents-failed-stale", "settings-agents-invalid", "settings-agents-no-codex",
                      "settings-agents-folder", "settings-agents-list", "settings-agents-topic",

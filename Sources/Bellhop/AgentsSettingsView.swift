@@ -208,7 +208,7 @@ struct AgentsHomePage: View {
     private var content: some View {
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
                        action: .openFolder, symbol: "folder", ui: ui, targets: targets)
-        AgentsPageStatus(model: model, ui: ui, targets: targets)
+        AgentsPageStatus(model: model, ui: ui, targets: targets, showsChecking: true)
         AgentsWriteResult(model: model, route: .home)
         if let home = model.home {
             group(home.rows.filter { $0.sentence != nil })
