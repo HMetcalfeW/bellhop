@@ -3276,8 +3276,9 @@ final class IslandController: NSObject {
         // The text hints also identify upgrades whose Claude or Codex hook needs replacing.
         let present = agents.contains { hints.contains($0.id) } || exactHookPresent(in: agents, hints: hints)
         if !setupDone, !hasSessions, !present, agents.contains(where: { $0.id == .agy }) {
-            // Claude's and Codex's text hints have already answered "no hook", so their status reads do
-            // not bear on absence and must not decide by which arrives first. Antigravity has no hint.
+            // Claude's and Codex's text hints found no hook or could not read the file (a failed Claude
+            // read then shows on its row with Try Again, so opening helps), and their status reads must
+            // not decide by which arrives first. Antigravity has no hint, so wait for its status.
             switch sharedHooks.states[.agy]?.condition ?? .unknown {
             case .unknown:
                 return

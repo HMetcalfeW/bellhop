@@ -120,21 +120,26 @@ private struct SetupRowView: View {
             .foregroundStyle(Theme.text2)
             .accessibilityHidden(true)
         case .button(let kind, let style, let live):
-            let target = IslandTarget.setup(.connect(row.agent))
-            let hot = live && ui.hovered == target
-            let drawn = Group {
-                switch style {
-                case .primary: SettingsSmallPrimaryButton(label: kind.label, hot: hot)
-                case .group: SettingsGroupButton(label: kind.label, hot: hot)
+            if let access = row.buttonAccess {
+                let target = IslandTarget.setup(.connect(row.agent))
+                let hot = live && ui.hovered == target
+                // One view whether or not the button is live: a second branch would be a new element to
+                // VoiceOver. So is a change of style, unless the element ignores the drawn button.
+                ZStack {
+                    switch style {
+                    case .primary: SettingsSmallPrimaryButton(label: kind.label, hot: hot)
+                    case .group: SettingsGroupButton(label: kind.label, hot: hot)
+                    }
                 }
-            }
-            if live {
-                drawn
-                    .accessibilityLabel(row.controlLabel ?? kind.label)
-                    .islandTarget(target)
-                    .id(target)
-            } else {
-                drawn.opacity(0.4).accessibilityHidden(true)
+                .opacity(live ? 1 : 0.4)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(access.label)
+                .islandTarget(target)
+                // A button that is not live registers no frame, so no click can land on it.
+                .transformPreference(TargetFramesKey.self) { if !live { $0 = [] } }
+                .disabled(!access.enabled)
+                .accessibilityHidden(access.hidden)
+                .id(target)
             }
         }
     }

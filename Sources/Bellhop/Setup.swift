@@ -174,10 +174,30 @@ struct SetupRow: Equatable {
     /// Something to fix. A Codex that only needs a restart is connected, so its amber dot is not one.
     var isProblem: Bool { dot != nil && control != .connected }
 
-    /// What VoiceOver reads for the button: "Connect Claude Code", "Try again, Codex".
+    /// What VoiceOver reads for the button: "Connect Claude Code", "Try again, Codex", "Connecting Codex".
     var controlLabel: String? {
         guard case .button(let kind, _, _) = control else { return nil }
+        if isConnecting { return "Connecting \(name)" }
         return kind == .tryAgain ? "Try again, \(name)" : "\(kind.label) \(name)"
+    }
+
+    var buttonAccess: SetupButtonAccess? {
+        guard case .button(_, _, let live) = control, let label = controlLabel else { return nil }
+        return SetupButtonAccess(label: label, live: live, connecting: isConnecting)
+    }
+}
+
+/// How the row's button meets accessibility. While its command runs it stays in the tree, disabled, so
+/// VoiceOver is not dropped from the button just pressed.
+struct SetupButtonAccess: Equatable {
+    var label: String
+    var enabled: Bool
+    var hidden: Bool
+
+    init(label: String, live: Bool, connecting: Bool) {
+        self.label = label
+        enabled = live
+        hidden = !live && !connecting
     }
 }
 
@@ -419,14 +439,14 @@ struct SetupVoiceOver: Equatable {
 
     mutating func show(_ next: SetupGuide) {
         let connecting = Set(guide.rows.filter(\.isConnecting).map(\.agent))
-        let ended = next.rows.filter { $0.isProblem && connecting.contains($0.agent) }
-        // Starting a command can reword the lead; VoiceOver stays on the button just pressed.
-        let started = next.rows.contains { $0.isConnecting && !connecting.contains($0.agent) }
-        if !ended.isEmpty || (!started && next.accessibleLeadText != guide.accessibleLeadText) {
-            problems = ended
-            moves += 1
-        } else {
+        // Only the end of a connection moves VoiceOver. A status read that settles by itself, or a
+        // command starting, rewords the lead under a user who is on some other control.
+        let ended = next.rows.filter { connecting.contains($0.agent) && ($0.control == .connected || $0.isProblem) }
+        if ended.isEmpty {
             problems = problems.filter(next.rows.contains)
+        } else {
+            problems = ended.filter(\.isProblem)
+            moves += 1
         }
         guide = next
     }

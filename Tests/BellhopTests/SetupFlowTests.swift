@@ -1096,6 +1096,63 @@ private final class Rig {
         #expect(heard.voice.text == "Connected. Start a new claude session to see it here.")
     }
 
+    @Test func theLaunchReadsSettlingLeaveVoiceOverWhereItIs() throws {
+        let rig = Rig()
+        rig.launch()
+        let heard = try Listener(rig)
+        #expect(heard.lead == "Checking agent connections…")
+        #expect(try !heard.moves { $0.answer("status", code: 1, output: Rig.status(0)) })
+        #expect(try !heard.moves { $0.answer("agy-status", code: 1) })
+        #expect(heard.lead == "Connect the agents you use on this Mac.")
+        #expect(heard.voice.text == heard.lead)
+    }
+
+    @Test func aReadFailingAndRecoveringLeavesVoiceOverWhereItIs() throws {
+        let rig = Rig(stored: true)
+        rig.start()
+        let heard = try Listener(rig)
+        let settled = heard.lead
+        #expect(try !heard.moves {
+            $0.c.runSettingsEffect(.refreshHookStatus)
+            $0.answer("agy-status", code: 5)
+        })
+        #expect(heard.lead == "Couldn’t verify agent connections.")
+        #expect(heard.voice.text == heard.lead)
+        #expect(try !heard.moves {
+            $0.c.runSettingsEffect(.refreshHookStatus)
+            $0.answer("agy-status", code: 1)
+        })
+        #expect(heard.lead == settled && heard.voice.text == settled)
+    }
+
+    @Test(arguments: [true, false])
+    func twoConnectionsAreEachAnnouncedInEitherOrder(claudeFirst: Bool) throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.agy) }
+        _ = try heard.moves { $0.connect(.claude) }
+        let connected = "Connected. Start a new claude session to see it here."
+        func endClaude() throws {
+            #expect(try !heard.moves { $0.answer("install") })
+            #expect(try heard.moves { $0.answer("status", output: Rig.status(13)) })
+        }
+        func failAgy() throws {
+            #expect(try heard.moves { $0.answer("agy-install", code: 5) })
+        }
+        if claudeFirst {
+            try endClaude()
+            #expect(heard.voice.text == connected)
+            try failAgy()
+            #expect(heard.voice.text == Self.agyUnreadable + connected)
+        } else {
+            try failAgy()
+            #expect(heard.voice.text == Self.agyUnreadable + "Connect the agents you use on this Mac.")
+            try endClaude()
+            #expect(heard.voice.text == connected)
+        }
+    }
+
     @Test func aReadThatNoCommandAskedForIsNotAnnounced() throws {
         let rig = Rig()
         rig.launch()
