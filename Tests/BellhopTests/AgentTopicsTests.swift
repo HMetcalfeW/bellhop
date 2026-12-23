@@ -164,6 +164,35 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(page.actions.dropFirst().allSatisfy { $0.tools.isEmpty })
     }
 
+    @Test func aProjectionCappedRuleKeepsItsToolOnlyWithAValidStem() throws {
+        let limit = ClaudeSettingsProjection.maxStringCharacters
+        let pattern = String(repeating: "x", count: limit)
+        let valid = "Bash(\(pattern))"
+        let withBidiMark = "Bash(\u{202E}\(pattern))"
+        let invalid = "Bash tools(\(pattern))"
+        let short = String(valid.prefix(limit - 1))
+        let data = try JSONSerialization.data(withJSONObject: ["permissions": [
+            "allow": [valid, withBidiMark, invalid, short],
+        ]])
+        let projected = ClaudeSettingsProjection.readings(layers: [(.user, data)], fileNames: [:])
+        let page = AgentRulesPage(snap(.claude, projected.readings))
+        let allow = try #require(page.actions.first { $0.action == .allow })
+        let source = AgentRows.userFileName(.claude)
+
+        #expect(allow.count == 4)
+        #expect(page.projectionNote?.contains("Rules may be incomplete") == true)
+        #expect(allow.tools == [
+            AgentRulesPage.Tool(name: "Bash", rules: [
+                AgentListItem(text: String(valid.prefix(limit)), trailing: source),
+                AgentListItem(text: short, trailing: source),
+            ]),
+            AgentRulesPage.Tool(name: "Other rules", rules: [
+                AgentListItem(text: String(invalid.prefix(limit)), trailing: source),
+                AgentListItem(text: short, trailing: source),
+            ]),
+        ])
+    }
+
     @Test func theLongRulesFixturePreservesAll170Entries() throws {
         let snapshot = try #require(AgentsSettingsModel.demo(.rules).snapshot)
         let actions = AgentRulesPage(snapshot).actions

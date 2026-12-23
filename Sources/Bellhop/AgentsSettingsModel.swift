@@ -182,7 +182,7 @@ struct AgentRulesPage: Equatable {
         actions = readings.compactMap { action, reading in
             switch reading.value {
             case .list(let rules)?:
-                let grouped = Dictionary(grouping: Self.ruleItems(rules, layers: reading.layers)) { Self.tool($0.text) }
+                let grouped = Self.rulesByTool(rules, layers: reading.layers)
                 let names = grouped.keys.sorted()
                 var tools = names.filter { $0 != Self.otherTools }.compactMap { name in
                     grouped[name].map { Tool(name: name, rules: $0) }
@@ -207,20 +207,24 @@ struct AgentRulesPage: Equatable {
             || rules.contains { $0.count >= ClaudeSettingsProjection.maxStringCharacters }
     }
 
-    private static func ruleItems(_ rules: [String], layers: [HarnessLayerValue]) -> [AgentListItem] {
+    private static func rulesByTool(_ rules: [String], layers: [HarnessLayerValue]) -> [String: [AgentListItem]] {
         var sources: [String: HarnessLayer] = [:]
         for layer in layers where !layer.ignored {
             guard case .list(let items) = layer.value else { continue }
             for item in items where sources[item] == nil { sources[item] = layer.layer }
         }
-        return rules.map { rule in
-            AgentListItem(text: AgentRows.clean(rule), trailing: sources[rule].map { AgentRows.originName($0, .claude) })
+        return rules.reduce(into: [:]) { groups, rule in
+            let text = AgentRows.clean(rule)
+            let origin = sources[rule].map { AgentRows.originName($0, .claude) }
+            let name = tool(text, atProjectionLimit: rule.count == ClaudeSettingsProjection.maxStringCharacters)
+            groups[name, default: []].append(AgentListItem(text: text, trailing: origin))
         }
     }
 
-    private static func tool(_ rule: String) -> String {
+    private static func tool(_ rule: String, atProjectionLimit: Bool) -> String {
         let name: Substring
-        if let open = rule.firstIndex(of: "("), rule.hasSuffix(")") {
+        // The projection may have cut off the closing parenthesis.
+        if let open = rule.firstIndex(of: "("), rule.hasSuffix(")") || atProjectionLimit {
             name = rule[..<open]
         } else {
             name = rule[...]
