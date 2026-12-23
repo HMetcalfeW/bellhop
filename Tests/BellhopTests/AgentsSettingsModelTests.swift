@@ -14,8 +14,8 @@ private func reading(_ id: String, _ value: HarnessValue?, instance: String? = n
 }
 
 private func snap(_ harness: AgentHarness, _ readings: [HarnessReading] = [], models: [HarnessModel] = [],
-                  files: [HarnessFile]? = nil) -> HarnessSnapshot {
-    HarnessSnapshot(harness: harness, version: "sha256:t",
+                  files: [HarnessFile]? = nil, cwd: String? = nil) -> HarnessSnapshot {
+    HarnessSnapshot(harness: harness, version: "sha256:t", cwd: cwd,
                     files: files ?? [HarnessFile(layer: .user, path: "/Users/you/.\(harness.rawValue)/"
                         + (harness == .claude ? "settings.json" : "config.toml"), state: "ok")],
                     readings: readings, models: models)
@@ -133,9 +133,10 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func openingSettingsResetsTheFolderAndReadsBothHarnessesWithoutModelsOnceInFiveMinutes() {
         let fake = FakeHarnessRunner(), clock = StoreClock()
-        let model = liveModel(fake, clock: clock, folders: ["/Users/you/work/site"])
-        model.perform(.pickFolder("/Users/you/work/site"))
-        fake.answer(0, 0, harnessJSON(snap(.claude)))
+        let folder = "/Users/you/work/site"
+        let model = liveModel(fake, clock: clock, folders: [folder])
+        model.perform(.pickFolder(folder))
+        fake.answer(0, 0, harnessJSON(snap(.claude, cwd: folder)))
         let before = fake.calls.count
         model.settingsDidOpen()
         #expect(model.folder == nil, "the choice is not kept")
@@ -150,9 +151,10 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
     @Test func aSnapshotReadForAFolderIsNeverDrawnUnderYourDefaults() {
         let fake = FakeHarnessRunner()
-        let model = liveModel(fake, folders: ["/Users/you/work/site"])
-        model.perform(.pickFolder("/Users/you/work/site"))
-        let inFolder = snap(.claude, [reading("claude.model", .string("sonnet"))])
+        let folder = "/Users/you/work/site"
+        let model = liveModel(fake, folders: [folder])
+        model.perform(.pickFolder(folder))
+        let inFolder = snap(.claude, [reading("claude.model", .string("sonnet"))], cwd: folder)
         fake.answer(0, 0, harnessJSON(inFolder))
         #expect(model.snapshot == inFolder, "the folder's own page shows it")
         model.settingsDidOpen()
@@ -163,30 +165,31 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let defaults = snap(.claude, [reading("claude.model", .string("fable"))])
         fake.answer(1, 0, harnessJSON(defaults))
         #expect(model.snapshot == defaults)
-        model.perform(.pickFolder("/Users/you/work/site"))
+        model.perform(.pickFolder(folder))
         #expect(model.snapshot == inFolder, "kept for its folder through the read that follows")
         #expect(model.pageState == .refreshing)
     }
 
     @Test func aFolderSnapshotNeitherCausesNorHidesTheRootWarning() {
         let fake = FakeHarnessRunner()
-        let model = liveModel(fake, folders: ["/Users/you/work/site"])
-        func approval(_ policy: String) -> String {
-            harnessJSON(snap(.codex, [reading("codex.approval", .string(policy))]))
+        let folder = "/Users/you/work/site"
+        let model = liveModel(fake, folders: [folder])
+        func approval(_ policy: String, cwd: String? = nil) -> String {
+            harnessJSON(snap(.codex, [reading("codex.approval", .string(policy))], cwd: cwd))
         }
         model.perform(.tab(.codex))                              // 0: Your defaults
         fake.answer(0, 0, approval("on-request"))
         #expect(model.rootValue == "" && !model.rootWarns)
-        model.perform(.pickFolder("/Users/you/work/site"))       // 1: the folder
-        fake.answer(1, 0, approval("never"))
+        model.perform(.pickFolder(folder))                     // 1: the folder
+        fake.answer(1, 0, approval("never", cwd: folder))
         #expect(model.snapshot?.readings.first?.value == .string("never"), "the folder's page shows its own value")
         #expect(model.rootValue == "" && !model.rootWarns, "a project file does not light the root row")
 
         model.perform(.pickFolder(nil))                          // 2: Your defaults again
         fake.answer(2, 0, approval("never"))
         #expect(model.rootValue == "Prompts off in Codex")
-        model.perform(.pickFolder("/Users/you/work/site"))       // 3: the folder, reading fine
-        fake.answer(3, 0, approval("on-request"))
+        model.perform(.pickFolder(folder))                     // 3: the folder, reading fine
+        fake.answer(3, 0, approval("on-request", cwd: folder))
         #expect(model.rootValue == "Prompts off in Codex", "a folder that reads fine does not clear it")
         #expect(model.rootWarns)
     }
@@ -356,8 +359,8 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let mode = HarnessRowID("claude.mode")
         let reviewer = HarnessRowID("codex.reviewer")
         let defaults = harnessJSON(snap(.claude, [reading(mode.setting, .string("default"))]))
-        let project = harnessJSON(snap(.claude, [reading(mode.setting, .string("auto"))]))
-        let codex = harnessJSON(snap(.codex, [reading(reviewer.setting, .string("user"))]))
+        let project = harnessJSON(snap(.claude, [reading(mode.setting, .string("auto"))], cwd: folder))
+        let codex = harnessJSON(snap(.codex, [reading(reviewer.setting, .string("user"))], cwd: folder))
 
         model.pageDidOpen()
         fake.answer(0, 0, defaults)
@@ -366,7 +369,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         model.perform(.tab(.codex))
         fake.answer(2, 0, codex)
         model.perform(.tab(.claude))
-        fake.answer(3, 6)
+        fake.answer(3, 0, defaults)
         #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
 
         model.perform(.retry)
@@ -1672,15 +1675,18 @@ private func projectOverride(_ id: String, in snapshot: HarnessSnapshot) -> Agen
     }
 
     @Test func confirmSendsExactlyTheRequestTheQuestionHeld() throws {
-        let (model, fake) = loaded(claudeHome, folders: ["/Users/you/work/site"])
-        model.perform(.pickFolder("/Users/you/work/site"))
-        fake.answer(1, 0, harnessJSON(claudeHome))
+        let folder = "/Users/you/work/site"
+        let (model, fake) = loaded(claudeHome, folders: [folder])
+        model.perform(.pickFolder(folder))
+        var project = claudeHome
+        project.cwd = folder
+        fake.answer(1, 0, harnessJSON(project))
         model.perform(.open(openModel))
         model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
         model.perform(.confirm)
         let sent = try #require(sentRequest(fake))
         #expect(sent == HarnessWriteRequest(harness: .claude, id: "claude.model", op: "set", value: .string("opus"),
-                                            version: "sha256:t", cwd: "/Users/you/work/site"))
+                                            version: "sha256:t", cwd: folder))
         #expect(model.question == nil)
         #expect(model.saving?.row == openModel)
         #expect(model.saving?.option != nil)

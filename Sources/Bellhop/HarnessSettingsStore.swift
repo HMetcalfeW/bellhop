@@ -14,7 +14,7 @@ typealias AgentHarness = BellhopSupport.Harness
 final class HarnessSettingsStore {
     typealias Runner = (_ executable: String, _ args: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
 
-    /// Exits 3, 4, 5 and 6 of the read contract; any other exit, and output that does not decode.
+    /// Exits 3, 4, 5 and 6 of the read contract; any other exit or invalid reply.
     enum Failure: Equatable { case unparsable, noProgram, noAnswer, unreadable, other }
     enum Load: Equatable { case idle, loading, loaded(HarnessSnapshot), failed(Failure) }
 
@@ -175,7 +175,7 @@ final class HarnessSettingsStore {
     private func finish(_ harness: AgentHarness, cwd: String?, token: Int, code: Int32, output: String) {
         guard token == generation[harness] else { return }
         let key = Kept(harness: harness, cwd: cwd)
-        if code == 0, let snapshot = Self.decode(output, expecting: harness) {
+        if code == 0, let snapshot = Self.decode(output, expecting: harness), snapshot.cwd == cwd {
             // One folder per harness besides the defaults, so a long session cannot pile up megabytes.
             if cwd != nil { kept = kept.filter { $0.key.harness != harness || $0.key.cwd == nil } }
             kept[key] = snapshot
@@ -189,7 +189,7 @@ final class HarnessSettingsStore {
         onChange?()
     }
 
-    /// Exit 0 with output that does not decode is `.other` as well.
+    /// Exit 0 with an invalid reply is `.other` as well.
     private static func failure(forExit code: Int32) -> Failure {
         switch code {
         case 3: .unparsable
