@@ -515,12 +515,12 @@ enum SystemRows {
     static let approvalHeader = "Allow and Deny in Bellhop"
     static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
     static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
-    static let approvalCodexRestartFooter = "Restart Codex where needed in VS Code or Terminal."
+    static let approvalCodexRestartFooter = "Restart Codex in VS Code or Terminal if it was open when you turned this on."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
     static let approvalUnreachableReason = "Bellhop can’t receive requests. Switch off and on to retry."
     private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. When the switch is available, turn it off and on."
     private static let configuredApprovalAnswer = "Set to answer in Bellhop for new sessions"
-    private static let configuredCodexApprovalAnswer = "Answer in Bellhop where hooks have loaded"
+    private static let configuredCodexApprovalAnswer = "Answer in Bellhop if the approval hook has loaded"
 
     /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
@@ -531,7 +531,7 @@ enum SystemRows {
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
         if on.contains(.codex) {
             let restart = on.contains(.claude)
-                ? "Restart open Claude sessions. \(approvalCodexRestartFooter)"
+                ? "Restart any Claude sessions and Codex hosts open when you turned this on."
                 : approvalCodexRestartFooter
             footers.append(ApprovalFooter(text: restart, lines: 1))
             footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2))

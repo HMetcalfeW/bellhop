@@ -346,11 +346,12 @@ func fakeLocalApproval() -> LocalApprovalControls {
         var state = SystemSettingsState.approval(on: [.codex])
         state.hooks[.codex] = HookState(condition: condition)
         #expect(SystemRows.approvalFooters(state).map(\.text) == [
-            SystemRows.approvalFooter, "Restart Codex where needed in VS Code or Terminal.", SystemRows.approvalCodexFooter,
+            SystemRows.approvalFooter, "Restart Codex in VS Code or Terminal if it was open when you turned this on.",
+            SystemRows.approvalCodexFooter,
         ])
         state.localApproval.on.insert(.claude)
         #expect(SystemRows.approvalFooters(state).map(\.text) == [
-            SystemRows.approvalFooter, "Restart open Claude sessions. Restart Codex where needed in VS Code or Terminal.",
+            SystemRows.approvalFooter, "Restart any Claude sessions and Codex hosts open when you turned this on.",
             SystemRows.approvalCodexFooter,
         ])
     }
@@ -438,7 +439,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let cases: [(HookState.Condition, String, String)] = [
             (.untrusted, "Answer in Terminal", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
             (.trustUnknown, "Bellhop availability unknown", "Couldn’t confirm hook trust. Use Repair above."),
-            (.needsReload, "Answer in Bellhop where hooks have loaded", "Use Codex’s prompt where it still needs a restart."),
+            (.needsReload, "Answer in Bellhop if the approval hook has loaded", "Use Codex’s prompt where it still needs a restart."),
         ]
         for (condition, destination, reason) in cases {
             var state = SystemSettingsState.approval(on: [.claude, .codex])
@@ -454,7 +455,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
             #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop for new sessions")
             state.hooks[.codex] = HookState(condition: .installed)
             let installed = try #require(answer(.codex, state))
-            #expect(installed.destination == "Answer in Bellhop where hooks have loaded" && installed.reason == nil)
+            #expect(installed.destination == "Answer in Bellhop if the approval hook has loaded" && installed.reason == nil)
         }
     }
 

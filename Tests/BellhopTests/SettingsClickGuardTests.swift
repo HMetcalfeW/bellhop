@@ -1036,9 +1036,9 @@ import Testing
         let row = r.row(.codex)
         #expect(r.saved(.codex) && row.switchOn && !row.offersRepair)
         let answer = try #require(SystemRows.approvalAnswer(agent: .codex, r.model.systemState, row: row))
-        #expect(answer.destination == "Answer in Bellhop where hooks have loaded" && answer.reason == nil)
+        #expect(answer.destination == "Answer in Bellhop if the approval hook has loaded" && answer.reason == nil)
         #expect(answer.spoken(switchOn: row.switchOn, switchEnabled: row.switchEnabled) ==
-                "Saved on, Answer in Bellhop where hooks have loaded")
+                "Saved on, Answer in Bellhop if the approval hook has loaded")
         #expect(SystemRows.approvalFooters(r.model.systemState).map(\.text) == [
             SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter,
         ])
