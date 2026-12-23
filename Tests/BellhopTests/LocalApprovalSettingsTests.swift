@@ -437,7 +437,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
 
     @Test func savedCodexApprovalUsesHookStatusAfterRelaunch() throws {
         let cases: [(HookState.Condition, String, String)] = [
-            (.untrusted, "Answer in Terminal", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
+            (.untrusted, "Bellhop availability unknown", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
             (.trustUnknown, "Bellhop availability unknown", "Couldn’t confirm hook trust. Use Repair above."),
             (.needsReload, "Answer in Bellhop if the approval hook has loaded", "Use Codex’s prompt where it still needs a restart."),
         ]
@@ -457,6 +457,47 @@ func fakeLocalApproval() -> LocalApprovalControls {
             let installed = try #require(answer(.codex, state))
             #expect(installed.destination == "Answer in Bellhop if the approval hook has loaded" && installed.reason == nil)
         }
+    }
+
+    @Test(arguments: [
+        (Int32(2), "Codex hooks: 10/10 events installed, untrusted; run bellhop-hook codex-install",
+         "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
+        (Int32(1), "Codex hooks: 9/10 events installed", "Needs Codex hooks"),
+    ])
+    func aCodexStatusThatCoversEveryHookDoesNotSendASavedApprovalToTheTerminal(
+        exitCode: Int32, output: String, reason: String) throws {
+        var state = SystemSettingsState.approval(on: [.codex])
+        state.hooks[.codex] = HookState.codex(exitCode: exitCode, output: output)
+        let on = try #require(answer(.codex, state))
+        let onSwitch = row(.codex, state)
+        #expect(on.destination == "Bellhop availability unknown")
+        #expect(on.reason == reason && on.savedLabel == "Saved · On" && on.level == .secondary)
+        let spoken = on.spoken(switchOn: onSwitch.switchOn, switchEnabled: onSwitch.switchEnabled)
+        #expect(spoken.contains("Bellhop availability unknown, \(reason)"))
+        #expect(!spoken.contains("Answer in Terminal"))
+
+        state.localApproval.on = []
+        let off = try #require(answer(.codex, state))
+        #expect(off.destination == "Answer in Terminal" && off.savedLabel == "Saved · Off")
+        let offSwitch = row(.codex, state)
+        #expect(off.spoken(switchOn: offSwitch.switchOn, switchEnabled: offSwitch.switchEnabled)
+                .contains("Answer in Terminal"))
+
+        state.localApproval.on = [.codex]
+        state.hooks[.codex] = HookState.codex(exitCode: 0, output: "Codex hooks: 10/10 events installed, trusted")
+        let trusted = try #require(answer(.codex, state))
+        #expect(trusted.destination == "Answer in Bellhop if the approval hook has loaded" && trusted.reason == nil)
+    }
+
+    @Test func aDownListenerOrAnotherAgentsMissingHooksStillAnswerInTheTerminal() throws {
+        var codex = SystemSettingsState.approval(on: [.codex])
+        codex.hooks[.codex] = HookState.codex(exitCode: 1, output: "Codex hooks: 9/10 events installed")
+        codex.approvalUnreachable = true
+        let unreachable = try #require(answer(.codex, codex))
+        #expect(unreachable.destination == "Answer in Terminal" && unreachable.reason == "Needs Codex hooks")
+
+        let claude = try #require(answer(.claude, .approval(base: .nothingInstalled, on: [.claude])))
+        #expect(claude.destination == "Answer in Terminal" && claude.reason == "Needs Claude Code hooks")
     }
 
     @Test func listenerFailureTakesPriorityWithoutRemovingRepair() throws {
@@ -570,6 +611,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
             (.claude, unreachable), (.claude, disabled), (.codex, unreachableWithRepair),
             (.claude, waiting), (.claude, failedRead),
             (.codex, .approval(base: .codexUntrusted, on: [.codex])),
+            (.codex, .approval(base: .nothingInstalled, on: [.codex])),
             (.codex, .approval(on: [.codex], untrusted: [.codex])),
             (.codex, SettingsMenuDemoState.hooksApprovalReload.system),
             (.codex, SettingsMenuDemoState.hooksApprovalTrustUnknown.system),
