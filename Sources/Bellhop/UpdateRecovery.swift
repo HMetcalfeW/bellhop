@@ -440,7 +440,12 @@ private struct RecoveryDirectory {
             && disk.st_dev == identity.st_dev && disk.st_ino == identity.st_ino
     }
 
-    func close() { _ = Darwin.close(fd) }
+    func close() {
+        // A subprocess started by any thread shares this descriptor until it execs, so closing alone
+        // can leave the directory locked and refuse the next transaction.
+        _ = flock(fd, LOCK_UN)
+        _ = Darwin.close(fd)
+    }
 
     var writableLocalVolume: Bool {
         var volume = statfs()
