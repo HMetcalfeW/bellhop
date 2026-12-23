@@ -290,13 +290,10 @@ import Testing
     @Test func cancellationFinishesOnlyItsOwnRequest() async throws {
         let home = try fixture()
         defer { try? FileManager.default.removeItem(at: home) }
-        // Lets the hook end if the test fails before cancelling it.
-        let release = home.appendingPathComponent("release").path
-        defer { FileManager.default.createFile(atPath: release, contents: nil) }
         let hook = try script("hook", in: home, """
         trap ': > "$HOME/stopped"; exit 0' TERM
         : > "$HOME/ready"
-        \(fixtureWait(release: "\"$HOME/release\""))
+        \(fixtureWait())
         """)
         let ready = home.appendingPathComponent("ready").path
         let stopped = home.appendingPathComponent("stopped").path
