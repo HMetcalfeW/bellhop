@@ -61,6 +61,7 @@ private final class FakeWork {
     var duration = 30.0
     var exportError: Error?
     var waveformFails = false
+    var beforeWaveform: ((URL) async -> Void)?
     var inspected: [URL] = []
     var exports: [(source: URL, spec: ClipSpec, dest: URL)] = []
     var lengths: [String: TimeInterval] = [:]
@@ -77,7 +78,8 @@ private final class FakeWork {
                 try Data("clip".utf8).write(to: dest)
                 return spec.length
             },
-            waveform: { [self] _ in
+            waveform: { [self] url in
+                await beforeWaveform?(url)
                 if waveformFails { throw ClipError.unreadable }
                 return Waveform(duration: duration, peaks: [Float](repeating: 0.5, count: Int(duration) * Waveform.rate))
             },
@@ -227,14 +229,16 @@ private final class Rig {
         #expect(rig.effects.list.isEmpty)
     }
 
-    @Test func openAfterACloseReturnsToTheKeptRoute() {
+    @Test func openingAfterACloseClearsPickerNavigationAndFocus() {
         let rig = Rig()
         rig.openPicker()
+        rig.model.setQuery("glass")
         rig.model.islandClosed()
-        #expect(rig.model.route == .picker(codexFinished))
         #expect(!rig.model.isShown)
         rig.model.perform(.open)
-        #expect(rig.model.route == .picker(codexFinished))
+        #expect(rig.model.route == .root && rig.model.isShown)
+        #expect(rig.model.query.isEmpty && rig.model.keyFocus == nil && rig.model.reveal == nil)
+        #expect(rig.model.direction.forward && !rig.model.shrinking)
         #expect(rig.effects.list.suffix(2) == [.setOpen(true), .refreshHookStatus])
     }
 
@@ -1770,14 +1774,158 @@ private final class Rig {
         #expect(FileManager.default.fileExists(atPath: try #require(rig.model.draft).source.path))
     }
 
-    @Test func theDraftSurvivesTheIslandClosing() async throws {
-        let rig = try await editor()
-        rig.model.dragWindow(.began, 0.5)
-        rig.model.dragWindow(.ended, 0.5)
-        let before = try #require(rig.model.draft)
-        rig.model.islandClosed()
-        #expect(rig.model.route == .clip(codexFinished))
-        #expect(rig.model.draft == before)
+    @Test(arguments: [SettingsAction.open, .openHooks])
+    func aDraftCanBeResumedFromItsSoundSlot(reopen: SettingsAction) async throws {
+        let rig = Rig()
+        rig.openPicker()
+        let model = rig.model
+        model.perform(.tab(.search))
+        model.setQuery("x")
+        model.perform(.submitSearch)
+        await rig.settle()
+        model.perform(.searchResult(1001))
+        await rig.settle()
+        model.adjustClip(.length, .decrease)
+        let before = try #require(model.draft)
+        #expect(before.disposable && FileManager.default.fileExists(atPath: before.source.path))
+
+        model.islandClosed()
+        model.perform(reopen)
+        #expect(model.route == (reopen == .open ? .root : .hooks))
+        if reopen == .openHooks { model.perform(.back) }
+        model.perform(.saveDraft)
+        model.perform(.playDraft)
+        model.dragWindow(.began, 0.5)
+        model.dragWindow(.ended, 0.5)
+        #expect(model.draft == nil && !model.holdsOpen)
+        #expect(rig.work.exports.isEmpty && rig.player.previews.isEmpty)
+
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(claudeAttention))
+        #expect(model.route == .picker(claudeAttention))
+        model.perform(.back)
+        model.perform(.editSlot(codexFinished))
+        #expect(model.route == .clip(codexFinished) && model.draft == before)
+        #expect(model.keyFocus == .clipControl(.start))
+        #expect(FileManager.default.fileExists(atPath: before.source.path))
+
+        model.perform(.back)
+        #expect(model.route == .picker(codexFinished) && model.draft == nil)
+        #expect(!FileManager.default.fileExists(atPath: before.source.path))
+    }
+
+    @Test func openingConnectionsFromTheClipEditorKeepsTheDraft() async throws {
+        let rig = Rig()
+        rig.openPicker()
+        let model = rig.model
+        model.perform(.tab(.search))
+        model.setQuery("x")
+        model.perform(.submitSearch)
+        await rig.settle()
+        model.perform(.searchResult(1001))
+        await rig.settle()
+        model.adjustClip(.length, .decrease)
+        let before = try #require(model.draft)
+        #expect(before.disposable && model.route == .clip(codexFinished) && model.isShown)
+        model.perform(.playDraft)
+        rig.player.calls.removeAll()
+
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.isShown)
+        #expect(rig.player.calls == [.stop])
+        #expect(FileManager.default.fileExists(atPath: before.source.path))
+        model.perform(.back)
+        model.perform(.openPage(.sounds))
+        #expect(model.row(for: codexFinished).draftLabel == "Unsaved clip")
+        model.perform(.editSlot(codexFinished))
+        #expect(model.route == .clip(codexFinished) && model.draft == before)
+
+        model.perform(.back)
+        #expect(!FileManager.default.fileExists(atPath: before.source.path))
+    }
+
+    @Test func anotherSlotKeepsItsOwnUnsavedClipAndDownload() async throws {
+        let rig = Rig()
+        let model = rig.model
+        let assigned = model.row(for: codexFinished)
+
+        func downloadClip(_ result: Int) async throws -> ClipDraft {
+            model.perform(.tab(.search))
+            model.setQuery("x")
+            model.perform(.submitSearch)
+            await rig.settle()
+            model.perform(.searchResult(result))
+            await rig.settle()
+            return try #require(model.draft)
+        }
+
+        rig.openPicker()
+        let first = try await downloadClip(1001)
+        model.islandClosed()
+        model.perform(.open)
+        model.perform(.openPage(.sounds))
+        let row = model.row(for: codexFinished)
+        #expect(row.sound == assigned.sound && row.detail == assigned.detail)
+        #expect(row.draftLabel == "Unsaved clip")
+        #expect(row.accessibilityLabel == "\(assigned.accessibilityLabel), Unsaved clip")
+        #expect(model.row(for: claudeAttention).draftLabel == nil)
+        model.perform(.editSlot(claudeAttention))
+        #expect(model.route == .picker(claudeAttention))
+        let second = try await downloadClip(1003)
+        #expect(second.slot == claudeAttention && first.disposable && second.disposable && second.source != first.source)
+        #expect(FileManager.default.fileExists(atPath: first.source.path))
+        #expect(FileManager.default.fileExists(atPath: second.source.path))
+
+        model.perform(.saveDraft)
+        #expect(!FileManager.default.fileExists(atPath: second.source.path))
+        #expect(model.row(for: claudeAttention).draftLabel == nil)
+        model.perform(.editSlot(codexFinished))
+        #expect(model.draft == first)
+        #expect(model.row(for: codexFinished).sound == assigned.sound)
+
+        model.perform(.back)
+        #expect(!FileManager.default.fileExists(atPath: first.source.path))
+        #expect(model.row(for: codexFinished).draftLabel == nil)
+    }
+
+    @Test func aLateWaveformCompletesForItsSuspendedSlot() async throws {
+        let rig = Rig()
+        let model = rig.model
+        let first = rig.dir.appendingPathComponent("first.wav")
+        let second = rig.dir.appendingPathComponent("second.wav")
+        let (started, didStart) = AsyncStream<URL>.makeStream()
+        let (release, mayFinish) = AsyncStream<Void>.makeStream()
+        defer { mayFinish.finish() }
+        rig.work.beforeWaveform = { source in
+            didStart.yield(source)
+            if source == first {
+                var iterator = release.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        }
+
+        rig.openPicker()
+        model.perform(.chooseFile)
+        model.fileChosen(first)
+        var waveforms = started.makeAsyncIterator()
+        let startedFirst = await waveforms.next()
+        #expect(startedFirst == first && model.draft?.loadingWaveform == true)
+        model.islandClosed()
+        model.perform(.open)
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(claudeAttention))
+        model.perform(.chooseFile)
+        model.fileChosen(second)
+        let startedSecond = await waveforms.next()
+        #expect(startedSecond == second && model.route == .clip(claudeAttention))
+
+        mayFinish.finish()
+        await rig.settle()
+        #expect(model.draft?.source == second && model.draft?.waveform != nil)
+        model.perform(.back)
+        model.perform(.back)
+        model.perform(.editSlot(codexFinished))
+        #expect(model.draft?.source == first && model.draft?.waveform != nil && model.draft?.loadingWaveform == false)
     }
 
     @Test func fractionsDescribeTheWindowAndStrips() async throws {
@@ -1997,6 +2145,7 @@ private final class Rig {
         model.islandClosed()
         model.dragVolume(.ended, 0)
         model.perform(.open)
+        model.perform(.openPage(.sounds))
         model.dragVolume(.ended, 0)
         #expect(!model.holdsOpen && model.displayVolumePercent == 35)
         #expect(rig.store.settings.volume == 0.35)
@@ -2782,7 +2931,7 @@ private final class Rig {
         }
     }
 
-    @Test func theRootRowOpensTheOneWarnedAgentAndReopeningKeepsTheTab() {
+    @Test func theRootRowOpensTheWarnedAgentAfterReopeningAtTheMenu() {
         let warned = snapshot(.codex, [held("codex.approval", .string("never"))])
         let (model, fake) = rig(codex: warned)
         model.perform(.openPage(.agents))
@@ -2790,9 +2939,9 @@ private final class Rig {
         model.agents.perform(.tab(.claude))
         model.islandClosed()
         model.perform(.open)
-        #expect(model.route == .agents(.home) && model.agents.tab == .claude, "a kept page keeps its tab")
-        model.perform(.back)
+        #expect(model.route == .root && model.agents.tab == .claude, "opening the menu does not select an agent")
         model.perform(.openPage(.agents))
+        #expect(model.route == .agents(.home))
         #expect(model.agents.tab == .codex)
         #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
     }

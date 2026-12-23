@@ -785,9 +785,10 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
         model.islandClosed()
         model.perform(.open)
-        #expect(model.route == .general)
+        #expect(model.route == .root)
         #expect(!model.restoresUsageDisclosure)
 
+        model.perform(.openPage(.general))
         model.perform(.openUsageAndCosts)
         model.perform(.back)
         #expect(model.restoresUsageDisclosure)

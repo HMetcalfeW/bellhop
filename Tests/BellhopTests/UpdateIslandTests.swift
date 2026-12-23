@@ -413,9 +413,14 @@ private final class UpdateRig {
         #expect(rig.settings.confirmingRestore == nil)
         rig.controller.perform(.settings(.confirmRestore(second)))
 
-        rig.openAbout()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.settings.route == .root && rig.settings.confirmingRestore == nil)
+        rig.controller.perform(.settings(.openPage(.about)))
         rig.controller.perform(.settings(request))
         let third = try #require(rig.settings.confirmingRestore)
+        rig.controller.perform(.settings(.confirmRestore(second)))
+        #expect(rig.settings.confirmingRestore == third && fake.restored.isEmpty)
         let replacement = UpdateModel(engine: FakeUpdateEngine(), recovery: UpdateRecovery(
             previous: { target }, save: { _ in false }, restore: { target, _ in await fake.wait(target) }))
         replacement.refreshRecovery()
