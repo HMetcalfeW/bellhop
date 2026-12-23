@@ -152,8 +152,12 @@ final class SessionStore {
     @ObservationIgnored var onCheckoutSweep: (() -> Void)?
     @ObservationIgnored private var headCache = Git.HeadCache()
     @ObservationIgnored private var checkoutSweeping = false
-    /// Open pull requests by head branch, per repository (`Git.Checkout.repository`).
-    @ObservationIgnored private var pullRequests: [String: [String: PullRequest]] = [:]
+    /// Open pull requests, per repository (`Git.Checkout.repository`).
+    @ObservationIgnored private var pullRequests: [String: PullRequestList] = [:]
+    /// Per repository, the `owner/repo` names its last list with any link used: an empty list names none.
+    @ObservationIgnored private var pullRequestRepositories: [String: Set<String>] = [:]
+    /// The pull request switch is on and gh is installed; the watcher says so.
+    @ObservationIgnored private var showsOpenedPullRequests = false
     @ObservationIgnored private var branchRequests: [String: UUID] = [:]
     /// Identifies a live row even when its session ID is reused.
     @ObservationIgnored private var sessionContexts: [String: UUID] = [:]
@@ -785,6 +789,7 @@ final class SessionStore {
         }
         codexWorkerCutoffs[id] = nil
         updateCodexSubagents(&host, among: roots, at: provisional.latestActivity)
+        carryOpenedPullRequests(of: row ?? provisional.detachedSession, to: &host)
         sessions[root] = host
         mergeBriefRequests(requestEvents, for: host)
         codexProvisionalWorkers[id] = nil
@@ -820,6 +825,9 @@ final class SessionStore {
         let ts = time ?? Self.envelopeTime(envelope, fallback: receipt?.at ?? Date())
         let workerRun = replay ? CodexWorkerRun.snapshot(in: envelope) : nil
         let provider = envelope["agent"] as? String ?? "claude"
+        // A pull request was opened whether or not the event still says anything about the session's
+        // state, so its link is kept however this returns, late and worker events included.
+        defer { noteOpenedPullRequests(ev, from: id, agent: provider, inferred: inferred, at: ts) }
         let mainThreadPath = mainThread ? CodexRollout.transcriptPath(in: ev) : nil
         if let mainThreadPath, sessions[id]?.isCodexMainThread(mainThreadPath) == false {
             sessions[id]?.noteCodexMainThread(mainThreadPath)
@@ -955,7 +963,7 @@ final class SessionStore {
         if s.cwd != oldCwd {
             s.branch = nil
             s.checkout = nil
-            s.pullRequest = nil
+            derivePullRequests(&s)
         }
         let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
         let refreshTitleAndDetails = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
@@ -1281,6 +1289,10 @@ final class SessionStore {
         if let root { adoptLegacyCodexWorker(childID, under: root, after: boundary) }
         // A legacy hook may have surfaced this worker as a session before its first child event.
         if sessions[childID]?.agent == "codex", meta != nil || explicitID == childID {
+            if let root, var host = sessions[root] {
+                carryOpenedPullRequests(of: sessions[childID], to: &host)
+                sessions[root] = host
+            }
             removeSession(childID, deleteSpool: false)
         }
         let accepted = codexSubagents.record(name, id: childID, sessionID: id, event: ev,
@@ -1358,6 +1370,7 @@ final class SessionStore {
             return
         }
         sessionContexts[id] = worker.context
+        deriveOpenedPullRequests(&row)
         sessions[id] = row
         mergeBriefRequests(worker.briefRequests, for: row)
         if notify, previous?.phase != .attention { onTransition?(row, previous?.phase ?? .idle) }
@@ -1614,10 +1627,11 @@ final class SessionStore {
                 } else if branchLookup == nil, current.checkout == nil {
                     current.branch = current.recordedBranch
                 }
-                current.pullRequest = self.pullRequest(for: current)
+                self.derivePullRequests(&current)
                 if current.branch != self.sessions[id]?.branch || current.checkout != self.sessions[id]?.checkout ||
                     current.recordedBranch != self.sessions[id]?.recordedBranch ||
                     current.pullRequest != self.sessions[id]?.pullRequest ||
+                    current.openedPullRequests != self.sessions[id]?.openedPullRequests ||
                     current.foundTitle != self.sessions[id]?.foundTitle ||
                     current.generatedTitle != self.sessions[id]?.generatedTitle ||
                     current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator ||
@@ -1831,7 +1845,7 @@ final class SessionStore {
             current.checkout = found[session.cwd]
             current.branch = Self.branch(checkout: current.checkout, seam: lookedUp != nil,
                                          lookedUp: lookedUp?[session.cwd] ?? nil, recorded: current.recordedBranch)
-            current.pullRequest = pullRequest(for: current)
+            derivePullRequests(&current)
             if current != session {
                 if current.checkout?.path != session.checkout?.path { bumpRoutingRevision(for: id) }
                 sessions[id] = current
@@ -1843,29 +1857,118 @@ final class SessionStore {
     /// A detached session, one with no checkout and one showing only a recorded branch have none.
     private func pullRequest(for session: AgentSession) -> PullRequest? {
         guard let checkout = session.checkout, let branch = checkout.branch else { return nil }
-        return pullRequests[checkout.repository]?[branch]
+        return pullRequests[checkout.repository]?.byBranch[branch]
     }
 
-    /// Stores a repository's open pull requests by head branch, or drops them when `byBranch` is nil
-    /// (gh failed, the switch went off, or no session is left there), and re-derives every session's.
-    func setPullRequests(_ byBranch: [String: PullRequest]?, forRepository repository: String) {
-        pullRequests[repository] = byBranch
+    /// The pull requests the session opened that may still be open, besides its branch's own. One a
+    /// repository lists is shown as listed; one the lists say nothing sure about, by its number alone.
+    private func deriveOpenedPullRequests(_ session: inout AgentSession) {
+        guard !session.openedLinks.isEmpty else { return }
+        let own = session.pullRequest.flatMap {
+            OpenedPullRequestLink($0.url.absoluteString, observed: .distantPast)?.key
+        }
+        // Two clones can list one repository: the newer answer speaks, and the same one each time.
+        let lists = pullRequests.sorted { ($0.value.started, $0.key) > ($1.value.started, $1.key) }
+        session.deriveOpenedPullRequests { link in
+            // Worked out even for a link not shown: what a list proves now, a later failure cannot.
+            let pull = openPullRequest(for: &link, in: lists)
+            return showsOpenedPullRequests && link.key != own ? pull : nil
+        }
+    }
+
+    /// What `lists`, newest first, leave of `link` to show. A pull request proven closed stays so until
+    /// a run started after the one that proved it lists it, whatever becomes of the lists meanwhile.
+    private func openPullRequest(for link: inout OpenedPullRequestLink,
+                                 in lists: [(key: String, value: PullRequestList)]) -> PullRequest? {
+        // A run that started before the link was seen may have asked before the pull request existed.
+        let deciding = lists.first { repository, list in
+            list.open[link.key] != nil || list.isComplete && list.started > link.observed
+                && pullRequestRepositories[repository]?.contains(link.repository) == true
+        }?.value
+        guard let deciding else {
+            return link.closed == nil ? PullRequest(number: link.number, isDraft: false, url: link.url) : nil
+        }
+        if let open = deciding.open[link.key] {
+            if let proof = link.closed, deciding.started <= proof { return nil }
+            link.closed = nil
+            return open
+        }
+        // The first proof is enough, as runs are made one at a time, and keeping it leaves the row
+        // unchanged when a later run says the same.
+        if link.closed == nil { link.closed = deciding.started }
+        return nil
+    }
+
+    private func derivePullRequests(_ session: inout AgentSession) {
+        session.pullRequest = pullRequest(for: session)
+        deriveOpenedPullRequests(&session)
+    }
+
+    private func derivePullRequests() {
         for (id, session) in sessions {
             var current = session
-            current.pullRequest = pullRequest(for: current)
+            derivePullRequests(&current)
             if current != session { sessions[id] = current }
         }
     }
 
+    /// Keeps the links the hook reported on the row the event belongs to, a Codex worker's on its root.
+    private func noteOpenedPullRequests(_ event: [String: Any], from id: String, agent: String,
+                                        inferred: CodexRollout.SubagentMeta?, at time: Date) {
+        guard let reported = event[HookDialect.openedPullRequestsKey] as? [String] else { return }
+        let links = reported.compactMap { OpenedPullRequestLink($0, observed: time) }
+        guard !links.isEmpty else { return }
+        var row = id
+        if agent == "codex" {
+            let child = AgentSession.agentID(event) ?? inferred?.id ?? id
+            row = codexSubagents.root(for: child, among: codexRoots)
+                ?? inferred.flatMap { codexRoot(for: $0, among: codexRoots) }
+                ?? (child == id ? nil : codexSubagents.root(for: id, among: codexRoots))
+                ?? child
+        }
+        // An event from before the session ended is not the next one's.
+        guard time >= (endedSessions[row]?.at ?? .distantPast) else { return }
+        if var session = sessions[row] {
+            for link in links { session.noteOpened(link) }
+            deriveOpenedPullRequests(&session)
+            if session != sessions[row] { sessions[row] = session }
+        }
+        // A worker whose root is not known yet may have no row to hold them.
+        for link in links { codexProvisionalWorkers[row]?.detachedSession?.noteOpened(link) }
+    }
+
+    /// A row that turns out to be another's worker leaves its links there.
+    private func carryOpenedPullRequests(of worker: AgentSession?, to session: inout AgentSession) {
+        guard let worker, !worker.openedLinks.isEmpty else { return }
+        for link in worker.openedLinks.reversed() { session.noteOpened(link) }
+        deriveOpenedPullRequests(&session)
+    }
+
+    /// Stores a repository's open pull requests by head branch, or drops them when `byBranch` is nil,
+    /// with nothing known about what else is open.
+    func setPullRequests(_ byBranch: [String: PullRequest]?, forRepository repository: String) {
+        setPullRequestList(byBranch.map { PullRequestList(byBranch: $0) }, forRepository: repository)
+    }
+
+    /// Stores a repository's list, or drops it when `list` is nil (gh failed, the switch went off, or
+    /// no session is left there), and re-derives every session's pull requests.
+    func setPullRequestList(_ list: PullRequestList?, forRepository repository: String) {
+        pullRequests[repository] = list
+        if let list, !list.repositories.isEmpty { pullRequestRepositories[repository] = list.repositories }
+        derivePullRequests()
+    }
+
+    func setShowsOpenedPullRequests(_ shows: Bool) {
+        guard shows != showsOpenedPullRequests else { return }
+        showsOpenedPullRequests = shows
+        derivePullRequests()
+    }
+
     /// Drops a repository's check verdicts and keeps its pull request numbers.
     func clearPullRequestChecks(forRepository repository: String) {
-        guard let pulls = pullRequests[repository] else { return }
-        let numbers = pulls.mapValues { pull in
-            var pull = pull
-            pull.checkStatus = nil
-            return pull
-        }
-        setPullRequests(numbers, forRepository: repository)
+        guard var list = pullRequests[repository] else { return }
+        list.clearChecks()
+        setPullRequestList(list, forRepository: repository)
     }
 
     /// The events that bring a removed session back: the user has used it again.

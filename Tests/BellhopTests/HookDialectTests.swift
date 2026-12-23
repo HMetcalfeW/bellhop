@@ -702,4 +702,58 @@ import Testing
         #expect(HookDialect.agy.event(from: later) == nil)
         #expect(HookDialect.agy.reply(to: later) == "{}")
     }
+
+    // MARK: Opened pull requests
+
+    private let opened = HookDialect.openedPullRequestsKey
+    private let openedLink = "https://github.com/example/widgets/pull/42"
+
+    private func created(command: String = "gh pr create --fill", response: Any? = nil) -> [String: Any] {
+        ["hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": ["command": command],
+         "tool_response": response ?? openedLink + "\n"]
+    }
+
+    @Test func aCreatedPullRequestReachesTheEventAsItsLinkAlone() {
+        let event = claude(created(response: "Creating pull request for topic into main\n\(openedLink)\n"))
+        #expect(event[opened] as? [String] == [openedLink])
+        #expect(event["tool_response"] == nil)
+        #expect(Set(event.keys) == ["hook_event_name", "tool_name", "tool_input", opened])
+    }
+
+    @Test func theLinkIsWorkedOutBeforeTheCommandIsClipped() {
+        let command = "printf '%s' " + String(repeating: "x", count: 4000) + " && gh pr create --fill"
+        let event = claude(created(command: command))
+        #expect(text((event["tool_input"] as? [String: Any])?["command"]).count == 1501)
+        #expect(event[opened] as? [String] == [openedLink])
+    }
+
+    @Test func anEventThatOpenedNothingHasNoKey() {
+        #expect(claude(created(command: "gh pr view"))[opened] == nil)
+        #expect(claude(created(response: "no link"))[opened] == nil)
+    }
+
+    @Test(arguments: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop", "SessionEnd"])
+    func aPayloadCannotBringItsOwnLinks(name: String) {
+        let spoofed = "https://github.com/evil/repo/pull/1"
+        for value in [[spoofed] as Any, spoofed as Any] {
+            let event = claude(["hook_event_name": name, "tool_name": "Bash",
+                                "tool_input": ["command": "ls"], "tool_response": spoofed, opened: value])
+            #expect(event[opened] == nil)
+            #expect(event["hook_event_name"] as? String == name)
+        }
+    }
+
+    @Test func thePayloadsOwnLinksGiveWayToTheOnesTheHookFound() {
+        var payload = created()
+        payload[opened] = ["https://github.com/evil/repo/pull/1"]
+        #expect(claude(payload)[opened] as? [String] == [openedLink])
+    }
+
+    @Test func antigravityNeverCarriesLinks() throws {
+        let call: [String: Any] = ["name": "run_command", "args": ["CommandLine": "gh pr create"]]
+        let payload = agyPayload("PostToolUse", ["toolCall": call, "tool_response": openedLink, opened: [openedLink]])
+        let event = try #require(HookDialect.agy.event(from: payload))
+        #expect(event["tool_name"] as? String == "Bash")
+        #expect(event[opened] == nil)
+    }
 }

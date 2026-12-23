@@ -56,6 +56,14 @@ public enum GitHubURL: Sendable {
         return url
     }
 
+    /// A link `publicPullOrIssue` accepts that names a pull request, with its `owner/repo` and number.
+    public static func publicPullRequest(_ raw: String) -> (url: URL, repository: String, number: Int)? {
+        guard let url = publicPullOrIssue(raw) else { return nil }
+        let segments = raw.dropFirst(prefixBytes.count).split(separator: "/")
+        guard segments.count == 4, segments[2] == "pull", let number = Int(segments[3]) else { return nil }
+        return (url, "\(segments[0])/\(segments[1])", number)
+    }
+
     /// Returns a validated `URL` for `https://<host>[:<port>]/<owner>/<repo>/pull/<number>`,
     /// supporting GitHub Enterprise hosts and optional explicit ports in `1...65535` while rejecting
     /// control characters, whitespace, backslashes, userinfo, queries, fragments, and non-exact paths.

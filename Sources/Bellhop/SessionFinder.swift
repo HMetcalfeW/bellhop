@@ -30,8 +30,8 @@ struct SessionMatch: Identifiable {
     let cwd: String
     let checkout: Git.Checkout?
     let branch: String?
-    /// The open pull request of a live session's branch. History results carry none.
-    let pullRequest: PullRequest?
+    /// A live session's pull requests, its branch's own first. History results carry none.
+    let pullRequests: [PullRequest]
     let openQuestions: OpenQuestions?
     let markedForFollowUp: Bool
     private let sessionID: String
@@ -44,7 +44,7 @@ struct SessionMatch: Identifiable {
     private var sessionHint: String?
 
     private init(target: IslandTarget, sessionID: String, title: String, fullTitle: String?, harness: String, cwd: String,
-                 checkout: Git.Checkout?, branch: String?, pullRequest: PullRequest? = nil,
+                 checkout: Git.Checkout?, branch: String?, pullRequests: [PullRequest] = [],
                  openQuestions: OpenQuestions? = nil, markedForFollowUp: Bool = false) {
         self.target = target
         self.sessionID = sessionID
@@ -54,12 +54,14 @@ struct SessionMatch: Identifiable {
         self.cwd = cwd.isEmpty ? "" : (cwd as NSString).standardizingPath
         self.checkout = checkout
         self.branch = branch ?? checkout?.branch
-        self.pullRequest = pullRequest
+        self.pullRequests = pullRequests
         self.openQuestions = openQuestions
         self.markedForFollowUp = markedForFollowUp
-        searchable = [title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch,
-                      pullRequest.map { "#\($0.number)" }, pullRequest?.checkStatus?.label, Self.shortCommit(checkout),
-                      openQuestions?.preview]
+        let numbers: [String?] = pullRequests.map { "#\($0.number)" }
+        let others: [String?] = [PullRequestSummary(pullRequests)?.checkStatus?.label, Self.shortCommit(checkout),
+                                 openQuestions?.preview]
+        searchable = ([title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch]
+            + numbers + others)
             .compactMap { $0.map(Self.fold) }
     }
 
@@ -90,9 +92,10 @@ struct SessionMatch: Identifiable {
 
     /// A check verdict the line cannot hold whole is left out; search still matches it.
     var context: String {
-        let whole = context(pullLabel: pullRequest?.labelWithChecks)
-        guard pullRequest?.checkStatus != nil, RowMeasure.meta(whole) > contextWidth else { return whole }
-        return context(pullLabel: pullRequest?.label)
+        let summary = PullRequestSummary(pullRequests)
+        let whole = context(pullLabel: summary?.labelWithChecks)
+        guard summary?.checkStatus != nil, RowMeasure.meta(whole) > contextWidth else { return whole }
+        return context(pullLabel: summary?.label)
     }
 
     private func context(pullLabel: String?) -> String {
@@ -122,7 +125,8 @@ struct SessionMatch: Identifiable {
                 .compactMap { $0.map(AgentSession.clean) }.first { !$0.isEmpty }
             return SessionMatch(target: .jump(session.id), sessionID: session.id, title: session.displayTitle ?? "New session",
                                 fullTitle: title, harness: session.harnessLabel, cwd: session.cwd,
-                                checkout: session.checkout, branch: session.branch, pullRequest: session.pullRequest,
+                                checkout: session.checkout, branch: session.branch,
+                                pullRequests: session.listedPullRequests,
                                 openQuestions: questions, markedForFollowUp: session.markedForFollowUp)
         }
         if !questionsOnly && !followUpsOnly {
@@ -156,11 +160,15 @@ struct SessionMatch: Identifiable {
             text.range(of: String(word), options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         }
         let shown = context
-        let verdict = pullRequest?.checkStatus?.label
+        let summary = PullRequestSummary(pullRequests)
+        let verdict = summary?.checkStatus?.label
         // Nothing measures an excerpt and the line behind it together, so that line has no verdict.
-        let unchecked = context(pullLabel: pullRequest?.label)
+        let unchecked = context(pullLabel: summary?.label)
+        // The numbers the line only counts.
+        let counted = pullRequests.dropFirst(PullRequestSummary.numberLimit).map { "#\($0.number)" }
+        let uncounted = counted.isEmpty ? nil : counted.joined(separator: ", ")
         for word in words where !Self.fold(title).contains(word) && !Self.fold(shown).contains(word) {
-            for source in [cwd, checkout?.path, checkout?.repository, fullTitle, verdict].compactMap({ $0 }) {
+            for source in [cwd, checkout?.path, checkout?.repository, fullTitle, verdict, uncounted].compactMap({ $0 }) {
                 if let found = range(in: source, matching: word) {
                     return Excerpt(source, range: found, context: unchecked)
                 }
