@@ -111,6 +111,7 @@ struct QuestionFocusSelection {
     }
 
     mutating func begin(in ids: [ID], restoring: Bool) {
+        if restoring, showingIndex { return }
         if selected == nil || (!restoring && !ids.contains(where: { $0 == selected })) { selected = ids.first }
         showingIndex = false
     }
@@ -148,7 +149,7 @@ struct QuestionFocusLayout {
     static func height(_ ui: IslandUI, hasQuestions: Bool) -> CGFloat {
         let preferred: CGFloat
         if ui.questionSelection.isReading {
-            preferred = width(ui) < narrowWidth ? 458 : 352
+            preferred = width(ui) < narrowWidth ? 458 : 434
         } else {
             preferred = hasQuestions ? 218 : 80
         }
@@ -156,7 +157,7 @@ struct QuestionFocusLayout {
     }
 
     static func readerHeight(_ height: CGFloat, ui: IslandUI) -> CGFloat {
-        let preferred: CGFloat = width(ui) < narrowWidth ? 332 : 226
+        let preferred: CGFloat = width(ui) < narrowWidth ? 332 : 308
         return min(preferred, max(0, height - min(126, height * 0.25)))
     }
 }

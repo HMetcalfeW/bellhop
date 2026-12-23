@@ -90,18 +90,10 @@ import Testing
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        for _ in 0..<240 {
-            host.layoutSubtreeIfNeeded()
-            if accessibilityLabels(in: host).contains("Open Session") { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        await layout(host)
         try #require(accessibilityLabels(in: host).contains("Open Session"))
         store.ingest(agentEnvelope("PostToolUse", session: "first", ts: 3, extra: question))
-        for _ in 0..<240 {
-            host.layoutSubtreeIfNeeded()
-            if controller.ui.navigationFocus?.focus == .questionEnded(selected) { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        await layout(host)
         #expect(controller.ui.navigationFocus?.focus == .questionEnded(selected))
         #expect(accessibilityLabels(in: host).contains("This request ended."))
 
@@ -133,6 +125,61 @@ import Testing
         #expect(controller.ui.destination == .questions)
         #expect(controller.ui.questionSelection.selected == selected)
         #expect(controller.ui.navigationFocus?.focus == .questionEnded(selected))
+    }
+
+    @Test(arguments: [false, true])
+    func reopeningAfterAWaitingJumpRestoresTheIndex(selectedEnded: Bool) async throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("SessionStart", session: "waiting", ts: 0))
+        store.ingest(agentEnvelope("PermissionRequest", session: "waiting", ts: 1, extra: ["tool_name": "Bash"]))
+        let first = ask("first", ["Keep the local profile?"])
+        store.ingest(agentEnvelope("PreToolUse", session: "first", ts: 2, extra: first))
+        store.ingest(agentEnvelope("PreToolUse", session: "second", ts: 3,
+                                   extra: ask("second", ["Keep the shared profile?"])))
+        controller.perform(.findQuestions)
+        let selected = try #require(controller.ui.questionSelection.selected)
+        controller.perform(.question(.showIndex))
+        var jumped: [String] = []
+        controller.runJump = { session, done in jumped.append(session.id); done(.tabUnavailable) }
+        controller.jumpToNextWaitingSession()
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(jumped == ["waiting"])
+        try #require(controller.ui.destination == .glance)
+        controller.set(.collapsed)
+        if selectedEnded { store.ingest(agentEnvelope("PostToolUse", session: selected.sessionID, ts: 4, extra: first)) }
+        controller.set(.expanded, opener: .hotKey)
+
+        #expect(controller.ui.destination == .questions)
+        #expect(controller.ui.questionSelection.showingIndex)
+        #expect(controller.ui.questionSelection.selected == selected)
+        #expect(controller.ui.navigationFocus?.focus == (selectedEnded ? .heading : .questionIndexRow(selected)))
+        #expect(controller.ui.scrollRequest?.target == (selectedEnded ? nil : .question(.select(selected))))
+        #expect(!controller.keyRows().contains(.question(.open(selected))))
+    }
+
+    @Test func repeatedKeyboardStepsKeepTheSameDirectionUntilTheEnd() throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1,
+                                   extra: ask("source", ["First?", "Second?", "Third?"])))
+        controller.runExternalStrictJump = { _, _, _, _ in Issue.record("Stepping opened the session") }
+        let ids = store.questionIndex.entries.map(\.id)
+        try #require(ids.count == 3)
+        controller.perform(.findQuestions)
+        controller.handle(.tab(1))
+        controller.handle(.tab(1))
+        #expect(controller.ui.hovered == .question(.step(from: ids[0], to: ids[1])))
+        controller.handle(.activate)
+        #expect(controller.ui.questionSelection.selected == ids[1])
+        #expect(controller.ui.keyHighlighted)
+        #expect(controller.ui.hovered == .question(.step(from: ids[1], to: ids[2])))
+        controller.handle(.activate)
+        #expect(controller.ui.questionSelection.selected == ids[2])
+        #expect(!controller.ui.keyHighlighted)
+        controller.handle(.activate)
+        #expect(controller.ui.questionSelection.selected == ids[2])
+        #expect(controller.ui.questionJumpInProgress == nil)
     }
 
     @Test func questionsThatArriveAfterReturnAreNewWithoutExtendingTheBriefing() {
@@ -604,17 +651,16 @@ import Testing
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        host.layoutSubtreeIfNeeded()
+        await layout(host)
         let first = IslandTarget.question(.open(ids[0]))
         let second = IslandTarget.question(.open(ids[1]))
-        try await mainActorWait { frames.contains { $0.target == first } }
         let initial = try #require(frames.first { $0.target == first })
         let indexRow = try #require(frames.first { $0.target == .question(.select(ids[1])) })
         #expect(indexRow.rect.minY >= initial.rect.maxY)
         #expect(initial.scrollRegion == nil)
 
         controller.handle(.right)
-        try await mainActorWait { frames.contains { $0.target == second } }
+        await layout(host)
         let current = try #require(frames.first { $0.target == second })
         #expect(abs(current.rect.minX - initial.rect.minX) < 0.5)
         #expect(abs(current.rect.minY - initial.rect.minY) < 0.5)
@@ -728,6 +774,41 @@ import Testing
         #expect(lastLineHasInk)
     }
 
+    @Test func theWideReaderFitsTheFullExcerptWithRecoveryVisible() async throws {
+        _ = TestEnv.support
+        let now = at(1_800_000_000)
+        let store = QuestionFocusSnapshot.store(now: now, long: true)
+        let ui = IslandUI()
+        QuestionFocusSnapshot.wideExcerpt.prepare(ui, store: store, now: now)
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: [])
+        let entry = try #require(queue.entries.first { $0.id == ui.questionSelection.selected })
+        #expect(entry.isClipped && entry.originalDisplayText?.hasSuffix("…") == true)
+        ui.questionRecovery = QuestionFocusRecovery(id: entry.id, issue: .appUnavailable)
+        let width = QuestionFocusLayout.width(ui)
+        #expect(width == Metrics.expandedWidth)
+        let view = QuestionFocusView(ui: ui, queue: queue, store: store, now: now)
+            .frame(width: width)
+            .coordinateSpace(name: IslandSpace.name)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 560),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        await layout(host)
+
+        var pending: [NSView] = [host]
+        var scrollViews: [NSScrollView] = []
+        while let view = pending.popLast() {
+            if let scroll = view as? NSScrollView { scrollViews.append(scroll) }
+            pending.append(contentsOf: view.subviews)
+        }
+        try #require(scrollViews.count == 2)
+        let reader = try #require(scrollViews.max { $0.contentSize.height < $1.contentSize.height })
+        let wording = try #require(reader.documentView)
+        #expect(wording.frame.height > 100)
+        #expect(wording.frame.height <= reader.contentSize.height + 0.5)
+    }
+
     @Test(arguments: [410.0, 540.0])
     func theQuestionListAndReaderExposePossiblyStaleStatusAtBothWidths(width: Double) async throws {
         _ = TestEnv.support
@@ -770,15 +851,18 @@ import Testing
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        var labels: [String] = []
-        for _ in 0..<240 {
-            host.layoutSubtreeIfNeeded()
-            labels = accessibilityLabels(in: host)
-            if labels.contains(where: { $0.contains(text) }) { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        await layout(host)
+        let labels = accessibilityLabels(in: host)
         try #require(labels.contains { $0.contains(text) }, "Accessibility tree did not contain \(text): \(labels)")
         return labels
+    }
+
+    private func layout(_ host: NSView) async {
+        host.layoutSubtreeIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        host.layoutSubtreeIfNeeded()
     }
 
     private func accessibilityLabels(in view: NSView) -> [String] {

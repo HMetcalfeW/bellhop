@@ -3637,9 +3637,15 @@ final class IslandController: NSObject {
         questionReturnGeneration = nil
         ui.questionSelection.begin(in: queue.ids, restoring: restoring)
         if let selection { ui.questionSelection.select(selection, in: queue.ids) }
-        let focus = ui.questionSelection.selected.map { id in
-            queue.ids.contains(id) ? IslandFocus.questionWording(id) : .questionEnded(id)
-        } ?? .heading
+        var focus = IslandFocus.heading
+        if let id = ui.questionSelection.selected {
+            if ui.questionSelection.isReading {
+                focus = queue.ids.contains(id) ? .questionWording(id) : .questionEnded(id)
+            } else if queue.ids.contains(id) {
+                focus = .questionIndexRow(id)
+                ui.scrollRequest = IslandScrollRequest(target: .question(.select(id)))
+            }
+        }
         ui.navigationFocus = IslandFocusRequest(focus: focus)
         syncJumpHints()
         syncArming()
@@ -3721,9 +3727,10 @@ final class IslandController: NSObject {
         case .select(let id):
             selectQuestion(id, in: queue)
         case .step(let from, let to):
-            guard selected == from,
-                  queue.neighbour(of: from, by: -1) == to || queue.neighbour(of: from, by: 1) == to else { return }
-            selectQuestion(to, in: queue)
+            let direction = queue.neighbour(of: from, by: -1) == to ? -1 : 1
+            guard selected == from, queue.neighbour(of: from, by: direction) == to else { return }
+            let preserveStep = ui.keyHighlighted && ui.hovered == .question(action)
+            selectQuestion(to, in: queue, continuingStep: preserveStep ? direction : nil)
         case .open(let id):
             guard selected == id, ui.questionJumpInProgress != id else { return }
             startQuestionJump(id)
@@ -3752,7 +3759,7 @@ final class IslandController: NSObject {
         frameChanged(from: height)
     }
 
-    private func selectQuestion(_ id: QuestionIndex.Entry.ID, in queue: QuestionFocusQueue) {
+    private func selectQuestion(_ id: QuestionIndex.Entry.ID, in queue: QuestionFocusQueue, continuingStep: Int? = nil) {
         guard queue.ids.contains(id), ui.questionSelection.current(in: queue.ids) != id else { return }
         let height = frameSize.height
         cancelQuestionJump()
@@ -3761,6 +3768,9 @@ final class IslandController: NSObject {
         ui.questionSelection.select(id, in: queue.ids)
         ui.navigationFocus = IslandFocusRequest(focus: .questionWording(id))
         frameChanged(from: height)
+        if let continuingStep, let next = queue.neighbour(of: id, by: continuingStep) {
+            selectWithKeyboard(.question(.step(from: id, to: next)))
+        }
     }
 
     private func startQuestionJump(_ id: QuestionIndex.Entry.ID) {
