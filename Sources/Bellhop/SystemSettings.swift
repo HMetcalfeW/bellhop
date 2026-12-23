@@ -595,8 +595,9 @@ enum SystemRows {
             return show(reason: "Another hook is already named bellhop.", level: .secondary)
         case .notInstalled:
             // Codex gives this status for any missing event hook, and the approval hook is a separate
-            // entry that may still run. With the listener down, no request can arrive.
-            if agent == .codex, !state.approvalUnreachable {
+            // entry that may still run, unless hooks.json names no hook at all. With the listener down,
+            // no request can arrive.
+            if agent == .codex, !state.approvalUnreachable, !hook.absentFromFile {
                 return show("Bellhop availability unknown", reason: row.status, level: .secondary)
             }
             return show(reason: row.status, level: .secondary)
