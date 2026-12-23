@@ -1879,6 +1879,33 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.ui.permissionReview = nil
         press(Int(kVK_PageUp), repeatKey: true)
         #expect(remaining() > 1)
+
+        var automationOpens = 0
+        rig.controller.openAutomationSettings = { _ in automationOpens += 1; return true }
+        rig.ui.jumpRecovery = JumpRecovery(sessionID: "fixture", issue: .automationDenied)
+        let beforeRecoveryKeys = remaining()
+        press(KeyPolicy.down)
+        try #require(rig.ui.keyHighlighted && rig.ui.hovered == .automationSettings)
+        #expect(abs(remaining() - beforeRecoveryKeys) < 1)
+        press(Int(kVK_PageDown), modifiers: .command)
+        #expect(abs(remaining() - beforeRecoveryKeys) < 1)
+        press(Int(kVK_PageDown))
+        let recoveryPageDown = remaining()
+        #expect(recoveryPageDown < beforeRecoveryKeys)
+        #expect(rig.ui.keyHighlighted && rig.ui.hovered == .automationSettings)
+        press(Int(kVK_PageUp))
+        let recoveryPageUp = remaining()
+        #expect(recoveryPageUp > recoveryPageDown)
+        #expect(rig.ui.keyHighlighted && rig.ui.hovered == .automationSettings)
+        press(KeyPolicy.down)
+        #expect(rig.ui.keyHighlighted && rig.ui.hovered == .dismissJumpRecovery)
+        press(KeyPolicy.up)
+        #expect(rig.ui.keyHighlighted && rig.ui.hovered == .automationSettings)
+        #expect(abs(remaining() - recoveryPageUp) < 1)
+        #expect(automationOpens == 0 && rig.ui.jumpRecovery?.issue == .automationDenied)
+        #expect(rig.model.keyFocus == nil && rig.model.route == .agents(.list(rules)))
+        rig.ui.jumpRecovery = nil
+
         press(KeyPolicy.escape)
         #expect(rig.model.route == .agents(.topic(.permissions)))
         press(KeyPolicy.escape)

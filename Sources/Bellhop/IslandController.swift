@@ -4110,7 +4110,7 @@ final class IslandController: NSObject {
 
     private func scrollAgentRules(_ direction: Int, byPage: Bool) -> Bool {
         guard ui.mode == .expanded, ui.settingsOpen, !ui.privacy.masksDetails,
-              ui.permissionReview == nil, ui.jumpRecovery == nil,
+              ui.permissionReview == nil, byPage || ui.jumpRecovery == nil,
               let model = settingsModel, model.route == .agents(.list(AgentTopics.rulesRow)),
               !model.textFocused, !model.choosingFile else { return false }
         MainActor.assumeIsolated { model.agents.rulesScroll.move(direction, byPage: byPage) }
