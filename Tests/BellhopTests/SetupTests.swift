@@ -56,11 +56,22 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(refreshed.rows != three.rows && refreshed.accessibleLeadText == three.accessibleLeadText)
     }
 
-    @Test func theSpokenLeadKeepsItsWordingForZeroOrOneConnection() {
+    @Test func theSpokenLeadKeepsItsWordingWithoutConnections() {
         let idle = guide(inputs())
-        let one = guide(inputs(agy: .installed))
         #expect(idle.accessibleLeadText == idle.leadText)
-        #expect(one.accessibleLeadText == one.leadText)
+    }
+
+    @Test(arguments: [
+        (full, HookState.notInstalled, HookState.notInstalled, "Start a new claude session to see it here."),
+        (none, .notInstalled, .installed, "Start a new agy session to see it here."),
+        (none, .installed, .notInstalled, "Start a new Codex session to see it here."),
+        (none, .needsReload, .notInstalled, "Restart Codex to see its sessions here."),
+    ])
+    func theSpokenLeadAnnouncesTheFirstConnection(claude: HookState, codex: HookState,
+                                                 agy: HookState, instruction: String) {
+        let one = guide(inputs(claude: claude, codex: codex, agy: agy))
+        #expect(one.leadText == instruction)
+        #expect(one.accessibleLeadText == "Connected. \(instruction)")
     }
 
     @Test func theConnectedLeadsDrawClaudeInTheMonoFace() {

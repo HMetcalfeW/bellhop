@@ -121,7 +121,8 @@ switch in **Agent connections** install the same hooks.
 
 - **Antigravity CLI says another hook is named `bellhop`.** Identify the owner of the existing hook
   in `~/.gemini/config/hooks.json`. Rename the hook only with its owner's agreement, then reopen the
-  island and click **Connect**.
+  island and click **Connect**. If you no longer see the guide, turn Antigravity CLI back on in
+  **Settings → Agent connections**.
 - **The agent runs somewhere else.** Bellhop shows sessions that run on this Mac, because the hooks
   run where the agent runs. Sessions over SSH, in a dev container or in a cloud environment never
   appear. For the Claude Code or Codex extension in VS Code or Cursor, reload the window

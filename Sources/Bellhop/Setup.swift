@@ -241,7 +241,11 @@ struct SetupGuide: Equatable {
     var leadText: String { lead.map(\.text).joined() }
 
     var accessibleLeadText: String {
-        connectedCount > 1 ? "\(connectedCount) agents connected. \(leadText)" : leadText
+        switch connectedCount {
+        case 0: return leadText
+        case 1: return "Connected. \(leadText)"
+        default: return "\(connectedCount) agents connected. \(leadText)"
+        }
     }
 
     /// The live buttons, top to bottom: the keyboard's order.
