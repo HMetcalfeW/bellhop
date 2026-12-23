@@ -697,6 +697,20 @@ private func passedRuns(_ count: Int) -> [String] {
 
 // MARK: - Watcher
 
+/// The watcher's two clocks. Time going by moves both; setting the Mac's date moves `now` alone.
+final class WatcherClock {
+    /// The time gone by since the start.
+    var elapsed: TimeInterval = 0
+    /// How far the date has been set from where it would be.
+    var dateSetBy: TimeInterval = 0
+    private let start: Date
+
+    init(from start: Date = t0) { self.start = start }
+
+    var now: Date { start.addingTimeInterval(elapsed + dateSetBy) }
+    var uptime: TimeInterval { 5000 + elapsed }
+}
+
 /// A gh that records its calls and is answered by hand.
 private final class FakeGH {
     var installed = true
@@ -747,10 +761,8 @@ private final class FakeGH {
         main2 = f.repo("two")
     }
 
-    private final class Clock { var now = t0 }
-
-    private func makeWatcher(_ clock: Clock = Clock()) -> (PullRequestWatcher, Clock) {
-        (PullRequestWatcher(store: store, cli: gh.cli, now: { clock.now }), clock)
+    private func makeWatcher(_ clock: WatcherClock = WatcherClock()) -> (PullRequestWatcher, WatcherClock) {
+        (PullRequestWatcher(store: store, cli: gh.cli, now: { clock.now }, uptime: { clock.uptime }), clock)
     }
 
     private func start(_ id: String, in cwd: URL) {
@@ -799,7 +811,7 @@ private final class FakeGH {
         store.refreshCheckouts()
         watcher.refresh()
         #expect(gh.calls.count == 1)
-        clock.now = clock.now.addingTimeInterval(500)
+        clock.elapsed += 500
         watcher.refresh()
         #expect(gh.calls.count == 1)      // collapsed and nothing new: nothing runs, however old
     }
@@ -819,10 +831,10 @@ private final class FakeGH {
         start("a", in: main1)
         watcher.expanded = true
         gh.answerNext(ghJSON([]))
-        clock.now = clock.now.addingTimeInterval(119)
+        clock.elapsed += 119
         watcher.refresh()
         #expect(gh.calls.count == 1)
-        clock.now = clock.now.addingTimeInterval(1)
+        clock.elapsed += 1
         watcher.refresh()
         #expect(gh.calls.count == 2)
         gh.answerNext(ghJSON([]))
@@ -837,16 +849,16 @@ private final class FakeGH {
         watcher.expanded = true
         gh.answerNext(ghJSON([(8, "main", false)]))
         #expect(store.sessions["a"]?.pullRequest?.number == 8)
-        clock.now = clock.now.addingTimeInterval(121)
+        clock.elapsed += 121
         watcher.refresh()
         #expect(gh.calls.count == 2)
         gh.answerNext(nil)
         #expect(store.sessions["a"]?.pullRequest?.number == 8)
-        clock.now = clock.now.addingTimeInterval(10)
+        clock.elapsed += 10
         watcher.refresh()
         watcher.refresh()
         #expect(gh.calls.count == 2, "the call without checks waits for the floor too")
-        clock.now = clock.now.addingTimeInterval(111)
+        clock.elapsed += 111
         watcher.refresh()
         #expect(gh.calls.count == 3)
     }
@@ -883,7 +895,7 @@ private final class FakeGH {
         #expect(store.sessions["a"]?.pullRequest?.number == 1)
         #expect(store.sessions["b"]?.pullRequest?.number == 2)
 
-        clock.now = clock.now.addingTimeInterval(130)
+        clock.elapsed += 130
         watcher.refresh()                  // one in flight, the other queued
         #expect(gh.calls.count == 3)
         watcher.enabled = false
@@ -1002,11 +1014,11 @@ private final class FakeGH {
 
     private func number(_ id: String = "a") -> Int? { store.sessions[id]?.pullRequest?.number }
 
-    private var bound: Date { t0.addingTimeInterval(PullRequestWatcher.checksLifetime) }
-    private var due: Date { t0.addingTimeInterval(PullRequestWatcher.interval) }
+    private var bound: TimeInterval { PullRequestWatcher.checksLifetime }
+    private var due: TimeInterval { PullRequestWatcher.interval }
 
-    /// An answered fetch at `t0` with the island open.
-    private func loadedWatcher(_ first: String) -> (PullRequestWatcher, Clock) {
+    /// An answered fetch at the start with the island open.
+    private func loadedWatcher(_ first: String) -> (PullRequestWatcher, WatcherClock) {
         let (watcher, clock) = makeWatcher()
         start("a", in: main1)
         watcher.expanded = true
@@ -1022,7 +1034,7 @@ private final class FakeGH {
 
     @Test func aVerdictStaysWhileItsReplacementIsOnTheWayAndTheAnswerReplacesIt() {
         let (watcher, clock) = loadedWatcher(passedRun)
-        clock.now = due
+        clock.elapsed = due
         store.refreshCheckouts()          // the housekeeping sweep, with the island open
         #expect(gh.calls.count == 2)
         #expect(checks() == .success, "no blink while gh is asked again")
@@ -1033,7 +1045,7 @@ private final class FakeGH {
 
     @Test func aFailedReplacementClearsTheVerdictAndKeepsTheNumber() {
         let (watcher, clock) = loadedWatcher(passedRun)
-        clock.now = due
+        clock.elapsed = due
         watcher.refresh()
         #expect(checks() == .success)
         gh.answerNext(nil)
@@ -1043,12 +1055,12 @@ private final class FakeGH {
 
     @Test func aReplacementThatNeverAnswersDoesNotKeepTheVerdictPastTheBound() {
         let (watcher, clock) = loadedWatcher(passedRun)
-        clock.now = due
+        clock.elapsed = due
         watcher.refresh()
-        clock.now = bound.addingTimeInterval(-1)
+        clock.elapsed = bound - 1
         store.refreshCheckouts()
         #expect(checks() == .success)
-        clock.now = bound
+        clock.elapsed = bound
         store.refreshCheckouts()
         #expect(checks() == nil)
         #expect(number() == 8)
@@ -1059,10 +1071,10 @@ private final class FakeGH {
     @Test func inAClosedIslandOrAPeekTheSweepExpiresTheVerdictAtTheBound() {
         let (watcher, clock) = loadedWatcher(passedRun)
         watcher.expanded = false
-        clock.now = bound.addingTimeInterval(-1)
+        clock.elapsed = bound - 1
         store.refreshCheckouts()
         #expect(checks() == .success)
-        clock.now = bound
+        clock.elapsed = bound
         store.refreshCheckouts()
         #expect(checks() == nil)
         #expect(number() == 8)
@@ -1075,10 +1087,10 @@ private final class FakeGH {
     @Test func aVerdictExpiresEvenWhenGhCanNoLongerBeRun() {
         let (watcher, clock) = loadedWatcher(failedRun)
         gh.installed = false
-        clock.now = bound.addingTimeInterval(-1)
+        clock.elapsed = bound - 1
         store.refreshCheckouts()
         #expect(checks() == .failure)
-        clock.now = bound
+        clock.elapsed = bound
         store.refreshCheckouts()
         #expect(checks() == nil)
         #expect(gh.calls.count == 1)
@@ -1090,7 +1102,7 @@ private final class FakeGH {
         start("a", in: main1)
         watcher.expanded = true
         watcher.expanded = false
-        clock.now = bound
+        clock.elapsed = bound
         gh.answerNext(checkedJSON([passedRun]))
         #expect(number() == 8)
         #expect(checks() == nil)
@@ -1099,56 +1111,64 @@ private final class FakeGH {
     @Test func aNewAnswerReplacesTheVerdict() {
         let (watcher, clock) = loadedWatcher(runningRun)
         #expect(checks() == .pending)
-        clock.now = due
+        clock.elapsed = due
         watcher.refresh()
         gh.answerNext(checkedJSON([passedRun]))
         #expect(checks() == .success)
-        clock.now = clock.now.addingTimeInterval(PullRequestWatcher.interval)
+        clock.elapsed += PullRequestWatcher.interval
         watcher.refresh()
         gh.answerNext(checkedJSON([checkRun("COMPLETED", "SKIPPED")]))
         #expect(number() == 8)
         #expect(checks() == nil)
     }
 
-    // MARK: A clock that goes back
+    // MARK: Setting the Mac's clock
 
-    @Test(arguments: [(0.0, PullRequest.CheckStatus.success), (-1.0, nil), (-86400.0, nil)])
-    func aVerdictFromAFetchThatStartsAfterNowIsDropped(seconds: Double, verdict: PullRequest.CheckStatus?) {
+    /// Set a minute into an age: back by less than that, back by more, and forward.
+    private static let dateSteps: [TimeInterval] = [-30, -86400, 86400]
+
+    @Test(arguments: dateSteps)
+    func aDateChangeLeavesAVerdictItsWholeLifetimeAndNoMore(step: TimeInterval) {
         let (watcher, clock) = loadedWatcher(passedRun)
         watcher.expanded = false
-        clock.now = t0.addingTimeInterval(seconds)
+        clock.elapsed = 60
+        clock.dateSetBy = step
         store.refreshCheckouts()
-        #expect(checks() == verdict)
+        #expect(checks() == .success)
+        clock.elapsed = bound - 1
+        store.refreshCheckouts()
+        #expect(checks() == .success)
+        clock.elapsed = bound
+        store.refreshCheckouts()
+        #expect(checks() == nil)
         #expect(number() == 8)
         #expect(gh.calls.count == 1)
-        clock.now = t0
-        store.refreshCheckouts()
-        #expect(checks() == verdict, "a dropped verdict does not come back with the clock")
     }
 
-    @Test func anAnswerToAFetchThatStartsAfterNowHasNoVerdict() {
-        let (watcher, clock) = makeWatcher()
-        start("a", in: main1)
-        watcher.expanded = true
-        watcher.expanded = false
-        clock.now = t0.addingTimeInterval(-1)
-        gh.answerNext(checkedJSON([passedRun]))
-        #expect(number() == 8)
-        #expect(checks() == nil)
-    }
-
-    @Test func aClockSetBackAllowsTheNextLookAndTheFloorCountsFromThere() {
+    @Test(arguments: dateSteps)
+    func aDateChangeLeavesTheFloorBetweenLooksAsItWas(step: TimeInterval) {
         let (watcher, clock) = loadedWatcher(passedRun)
-        clock.now = t0.addingTimeInterval(-86400)
+        clock.elapsed = 60
+        clock.dateSetBy = step
+        watcher.refresh()
+        #expect(gh.calls.count == 1)
+        clock.elapsed = due - 1
+        watcher.refresh()
+        #expect(gh.calls.count == 1)
+        clock.elapsed = due
         watcher.refresh()
         #expect(gh.calls.count == 2)
-        #expect(checks() == nil)
-        gh.answerNext(checkedJSON([failedRun]))
-        #expect(checks() == .failure)
-        next(watcher, clock, after: PullRequestWatcher.interval - 1)
-        #expect(gh.calls.count == 2)
-        next(watcher, clock, after: 1)
-        #expect(gh.calls.count == 3)
+    }
+
+    @Test(arguments: dateSteps, [(3599.0, false), (3600.0, true)])
+    func aDateChangeLeavesTheHourWithoutChecksAsLongAsItWas(step: TimeInterval, look: (Double, Bool)) {
+        let (watcher, clock, from) = plainWatcher()
+        clock.elapsed = from + 60
+        clock.dateSetBy = step
+        watcher.refresh()
+        clock.elapsed = from + look.0
+        watcher.refresh()
+        #expect(gh.checked == [true, true, false, true, false, look.1])
     }
 
     // MARK: A repository whose checks cannot be listed
@@ -1156,14 +1176,14 @@ private final class FakeGH {
     private var plainList: Data { ghJSON([(8, "main", false)]) }
 
     /// Moves the clock and lets the watcher make whatever call is due.
-    private func next(_ watcher: PullRequestWatcher, _ clock: Clock,
+    private func next(_ watcher: PullRequestWatcher, _ clock: WatcherClock,
                       after seconds: TimeInterval = PullRequestWatcher.interval) {
-        clock.now = clock.now.addingTimeInterval(seconds)
+        clock.elapsed += seconds
         watcher.refresh()
     }
 
     /// One look whose call with checks fails and the next, whose call without them works.
-    private func failChecks(_ watcher: PullRequestWatcher, _ clock: Clock) {
+    private func failChecks(_ watcher: PullRequestWatcher, _ clock: WatcherClock) {
         next(watcher, clock)
         gh.answerNext(nil)
         next(watcher, clock)
@@ -1171,11 +1191,11 @@ private final class FakeGH {
     }
 
     /// A loaded watcher whose checks then failed twice, so the hour without them started at `from`.
-    private func plainWatcher() -> (PullRequestWatcher, Clock, from: Date) {
+    private func plainWatcher() -> (PullRequestWatcher, WatcherClock, from: TimeInterval) {
         let (watcher, clock) = loadedWatcher(passedRun)
         failChecks(watcher, clock)
         failChecks(watcher, clock)
-        return (watcher, clock, clock.now)
+        return (watcher, clock, clock.elapsed)
     }
 
     /// For each call made for `repository`, whether it asked for checks.
@@ -1285,13 +1305,13 @@ private final class FakeGH {
         let (watcher, clock, from) = plainWatcher()
         #expect(PullRequestWatcher.withoutChecksInterval == 3600)
         // Stops far enough short of the hour for the floor to allow a call a second before it ends.
-        while clock.now.addingTimeInterval(2 * PullRequestWatcher.interval) < from.addingTimeInterval(3599) {
+        while clock.elapsed + 2 * PullRequestWatcher.interval < from + 3599 {
             next(watcher, clock)
             #expect(gh.checked.last == false)
             gh.answerNext(plainList)
             #expect(number() == 8)
         }
-        clock.now = from.addingTimeInterval(3599)
+        clock.elapsed = from + 3599
         watcher.refresh()
         #expect(gh.checked.last == false, "a later success does not restart the hour")
         gh.answerNext(plainList)
@@ -1330,23 +1350,6 @@ private final class FakeGH {
         failChecks(watcher, clock)
         next(watcher, clock)
         #expect(gh.checked.suffix(3) == [true, false, true])
-    }
-
-    @Test func aClockSetBackEndsTheHourAndTheNextOneCountsFromThere() {
-        let (watcher, clock, from) = plainWatcher()
-        clock.now = from.addingTimeInterval(-86400)
-        watcher.refresh()
-        #expect(gh.checked.last == true)
-        gh.answerNext(nil)
-        next(watcher, clock)
-        #expect(gh.checked.last == false)
-        gh.answerNext(plainList)
-        #expect(checks() == nil)
-        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval - 1)
-        #expect(gh.checked.last == false)
-        gh.answerNext(plainList)
-        next(watcher, clock)
-        #expect(gh.checked.last == true, "an hour after the new start, long before the old one")
     }
 
     @Test func theNumbersDoNotBlinkWhenTheChecksStillFailAfterTheHour() {
@@ -1448,7 +1451,7 @@ private final class FakeGH {
         f.write("ref: refs/heads/main\n", "one/.git/HEAD")
         store.refreshCheckouts()
         #expect(checks() == .failure)
-        clock.now = bound
+        clock.elapsed = bound
         f.write("ref: refs/heads/other\n", "one/.git/HEAD")
         store.refreshCheckouts()
         f.write("ref: refs/heads/main\n", "one/.git/HEAD")
@@ -1463,7 +1466,7 @@ private final class FakeGH {
         start("a", in: main1)
         watcher.expanded = true
         gh.answerNext(checkedJSON([passedRun]))
-        clock.now = t0.addingTimeInterval(PullRequestWatcher.interval)
+        clock.elapsed = PullRequestWatcher.interval
         watcher.refresh()
         #expect(gh.calls.count == 2)
         watcher.enabled = false
@@ -1534,10 +1537,10 @@ private final class FakeGH {
 
     @Test func turningOffWhileRunningKillsAGhThatIgnoresSigterm() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
-        let clock = ClockBox(t0)
+        let clock = WatcherClock()
         let path = try fakeGH()
         let cli = GitHubCLI.live(locate: { path }, timeout: 3600, killGrace: 0.3)
-        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.value })
+        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.now }, uptime: { clock.uptime })
         defer { cli.cancel() }
         watcher.expanded = true
         try #require(await waitUntil { readyPID != nil })
@@ -1553,12 +1556,12 @@ private final class FakeGH {
 
     @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
-        let clock = ClockBox(t0)
+        let clock = WatcherClock()
         let path = try fakeGH()
         var expiry: DispatchWorkItem?
         let schedule = Run.Schedule { _, work in expiry = work }
         let cli = GitHubCLI.live(locate: { path }, killGrace: 0.3, schedule: schedule)
-        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.value })
+        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.now }, uptime: { clock.uptime })
         defer { cli.cancel() }
         watcher.expanded = true
         let timeout = try #require(expiry)
@@ -1571,12 +1574,7 @@ private final class FakeGH {
         try #require(await waitUntil { processIsGone(pid) })
         #expect(store.sessions["a"]?.pullRequest == nil)
 
-        clock.value = clock.value.addingTimeInterval(121)
+        clock.elapsed += 121
         #expect(await refreshUntilPullRequest(watcher))
     }
-}
-
-private final class ClockBox {
-    var value: Date
-    init(_ value: Date) { self.value = value }
 }

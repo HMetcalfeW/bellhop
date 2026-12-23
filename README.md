@@ -557,12 +557,12 @@ once per repository, at most every two minutes, and only while the island is ope
 for a new session appears. A peek does not run it. If that call fails, the numbers on screen stay
 without a verdict and the next look runs
 `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`
-instead; if that fails too the numbers go. If it succeeds, the look after that asks for checks once
-more. When checks fail a second time, with no look that got them in between, and the call without
-them succeeds, Bellhop leaves them out for an hour. If checks still fail after that hour, another
-hour starts at once. Nothing but the repository's directory is given to `gh`: no session title,
-path list or prompt. Bellhop does not read `gh`'s sign-in or config. For a branch's own number, pull
-requests from forks are ignored.
+instead; if that fails too the numbers go, and the count of failures starts again. If it succeeds,
+the look after that asks for checks once more. When checks fail a second time, with no look that got
+them in between, and the call without them succeeds, Bellhop leaves them out for an hour. If checks
+still fail after that hour, another hour starts at once. Nothing but the repository's directory is
+given to `gh`: no session title, path list or prompt. Bellhop does not read `gh`'s sign-in or config.
+For a branch's own number, pull requests from forks are ignored.
 
 Without `gh` installed, Bellhop shows no numbers, opened ones included. If `gh` is signed out or
 offline, branch numbers already loaded stay through the first failed look, without a verdict, and go
