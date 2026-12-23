@@ -428,7 +428,7 @@ private extension SessionStore {
 @Suite struct OpenedPullRequestProofTests {
     private final class GH {
         var pending: [(Data?) -> Void] = []
-        var now = t0 + 2
+        let clock = WatcherClock(from: t0 + 2)
     }
 
     private let gh = GH()
@@ -442,7 +442,7 @@ private extension SessionStore {
         repo = fixture.repo("repo", head: "ref: refs/heads/main\n").path
         store.ingest(opened([link(7)], at: 1, extra: ["cwd": repo]))
         let cli = GitHubCLI(isInstalled: { true }, list: { _, done in gh.pending.append(done) })
-        watcher = PullRequestWatcher(store: store, cli: cli, now: { gh.now })
+        watcher = PullRequestWatcher(store: store, cli: cli, now: { gh.clock.now }, uptime: { gh.clock.uptime })
         watcher.refresh()
     }
 
@@ -455,7 +455,7 @@ private extension SessionStore {
 
     /// The next look, an hour on.
     private func look() {
-        gh.now += 3600
+        gh.clock.elapsed += 3600
         watcher.expanded = false
         watcher.expanded = true
     }
