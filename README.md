@@ -432,8 +432,9 @@ returns the same way.
   card stays until the command ends or 300 seconds pass, because Claude Code sends nothing in
   between. A click then sends an answer Claude Code ignores, and a Deny does not stop the command
   that is already running. **Answer in Terminal** removes the card without an answer.
-- Codex only runs a hook it trusts. Until it does, the row reads "Codex hasn't trusted the hook
-  yet" with a **Repair** button, which runs the change again; nothing waits in the island meanwhile.
+- Codex only runs a hook it trusts. When Bellhop can't confirm that trust after adding the hook, the
+  row reads "Approval hook trust is unconfirmed" with a **Repair** button, which runs the change again.
+  Until then, a request waits in the island only if Codex does trust the hook.
 - A session that started before you turned the switch on, or whose hook entry you removed by hand,
   shows no card even though the switch reads On. The terminal still asks, so nothing is lost.
   Turning the switch off and on again puts the hook back.
@@ -617,11 +618,14 @@ alerts for these signals, turn on **External signals** in [Phone settings](#phon
 
 ### Read open questions
 
-Click **Questions** under **Needs you** to open the reader. Select a question to see who asked,
-how long it has been waiting, and the original wording Bellhop can show. The reader labels
-excerpts and unavailable wording. Use the previous and next arrows to move between questions.
-Choose **Open Session** to read the full question and answer in its source session. Opening the
-session leaves the question pending. Use the back arrow or **Esc** to leave the reader.
+Click **Questions** under **Needs you** to open the reader. It starts on the question you last
+viewed, or on the first one if that has ended. It shows who asked, how long the question has been
+waiting, and the original wording Bellhop can show, and it labels excerpts and unavailable wording.
+Use the previous and next arrows to move between questions. Choose **Open Session** to read the full
+question and answer in its source session. Opening the session leaves the question pending. If a
+question ends while you have it open, the reader says that the request ended and **Open Session** is
+disabled. The back arrow in the reader shows the list of open questions; use it again to leave
+**Questions**. **Esc** leaves at once.
 
 ### Find a session
 

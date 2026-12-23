@@ -42,6 +42,9 @@ struct HookState: Equatable {
     var outdated = false
     /// Why the last command failed, when its output said. The guide's footer reads it.
     var connectFailure: ConnectFailure?
+    /// The agent's hooks file is missing, or was read and names no Bellhop hook, so an agent that starts
+    /// now has no approval hook either. A status command's "not installed" does not prove that.
+    var absentFromFile = false
 
     /// Whether Bellhop's entries are in the agent's file; nil while unknown.
     var entriesPresent: Bool? {

@@ -8,6 +8,7 @@ enum QuestionFocusSnapshot {
     case possiblyStale
     case ended
     case index
+    case possiblyStaleIndex
     case empty
 
     @MainActor func prepare(_ ui: IslandUI, store: SessionStore, now: Date) {
@@ -15,7 +16,7 @@ enum QuestionFocusSnapshot {
         store.clock = { now.addingTimeInterval(-47 * 60) }
         ui.returnBrief.willSleep(store: store, external: external)
         store.clock = { now }
-        if self != .possiblyStale && self != .empty {
+        if self != .possiblyStale && self != .possiblyStaleIndex && self != .empty {
             Self.ask(in: store, session: "sounds", fields: [
                 ["question": "When a task finishes while you’re working in another app, should Bellhop play a sound or only show the alert?"],
                 ["question": "Should quiet hours silence sounds until morning?"]
@@ -42,14 +43,16 @@ enum QuestionFocusSnapshot {
                 Self.send("PostToolUse", to: store, session: selected.sessionID, at: now,
                           fields: ["tool_name": "AskUserQuestion", "tool_use_id": "\(selected.sessionID)-question"])
             }
-        case .index:
+        case .index, .possiblyStaleIndex:
             ui.questionSelection.showIndex()
         case .standard, .empty:
             break
         }
     }
 
-    static func staleStore(now: Date) -> SessionStore {
+    static let longTitle = "Review the CLI release notes and the migration guide for shared terminal profile"
+
+    static func staleStore(now: Date, title: String = "Review the CLI release notes") -> SessionStore {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.clock = { now }
         let root = "release"
@@ -57,7 +60,7 @@ enum QuestionFocusSnapshot {
         let detached = "docs-reviewer"
         let age = AgentSession.subagentExpiry
         send("SessionStart", to: store, session: root, at: now.addingTimeInterval(-age - 900),
-             fields: ["session_title": "Review the CLI release notes"], agent: "codex")
+             fields: ["session_title": title], agent: "codex")
         send("PreToolUse", to: store, session: root, at: now.addingTimeInterval(-age - 780), fields: [
             "tool_name": "AskUserQuestion", "tool_use_id": "release-question",
             "tool_input": ["questions": [["question": "Which changes should lead the release notes?"]]]
