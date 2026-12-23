@@ -30,7 +30,8 @@ struct SetupGuideView: View {
         }
         .foregroundStyle(Theme.text1)
         .lineLimit(1)
-        .modifier(MovesVoiceOverOnChange(value: guide.leadText))
+        .accessibilityLabel(guide.accessibleLeadText)
+        .modifier(MovesVoiceOverOnChange(value: guide.accessibleLeadText))
         .padding(.horizontal, SettingsGrid.pad)
         .frame(maxWidth: .infinity, minHeight: SetupLayout.lead, maxHeight: SetupLayout.lead, alignment: .leading)
     }

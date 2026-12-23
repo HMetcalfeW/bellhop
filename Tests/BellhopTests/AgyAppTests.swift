@@ -107,21 +107,24 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.agy == .installed, "the root Hooks row has its value with no Settings visit")
     }
 
-    /// The first-run guide the controller shows while no Claude or Codex hook is present, with the
-    /// Antigravity state it holds after each answer to `agy-status`.
-    @Test func installedAntigravityDoesNotConnectTheGuide() throws {
+    @Test func theOrdinaryEmptyLineReturnsWhileAnAntigravityHookIsPresent() throws {
         let rig = try launchedRig()
         rig.answer("agy-status", code: 1)
-        #expect(rig.agy == .notInstalled)
-        let baseline = try #require(rig.c.ui.setup, "no Claude or Codex hook, so the guide is up")
-        #expect(baseline.state == .notConnected)
+        #expect(rig.c.ui.setup?.state == .notConnected)
+        #expect(rig.c.ui.setup?.leadText == "No agent is connected. Connect one to see its sessions here.")
 
-        for (code, expected) in [(Int32(0), HookState.installed), (2, .partial), (5, .readFailed)] {
+        for (code, expected) in [(Int32(0), HookState.installed), (2, .partial)] {
             rig.c.runSettingsEffect(.refreshHookStatus)
             rig.answer("agy-status", code: code)
             #expect(rig.agy == expected)
-            #expect(rig.c.ui.setup == baseline, "Antigravity \(expected) must not connect or change the guide")
+            #expect(rig.c.ui.setup == nil)
         }
+
+        rig.c.runSettingsEffect(.refreshHookStatus)
+        rig.answer("agy-status", code: 5)
+        #expect(rig.c.ui.setup?.state == .failed)
+        #expect(rig.c.ui.setup?.leadText == "Couldn’t verify agent connections.")
+        #expect(rig.c.ui.setup?.link.action == .openTroubleshooting)
     }
 
     @Test func launchingStartsNoInstallOrRemoval() throws {
@@ -317,24 +320,24 @@ private final class LaunchStatusItem: StatusItemPresenting {
     }
 }
 
-// MARK: - Nothing else changes for the first-run guide, the sounds or the island
+// MARK: - Guide, sounds and the island
 
 @Suite struct AgyGuideAndIslandTests {
-    @Test func theGuideOffersClaudeAndCodexInEveryDemoAndNeverAntigravity() {
-        #expect(SetupGuide.guided == [.claude, .codex])
+    @Test func everyDemoIncludesAntigravityInRegistryOrder() {
         for demo in SetupDemo.allCases {
             let guide = SetupGuide(demo.inputs)
-            #expect(guide.rows.map(\.agent) == [.claude, .codex], "\(demo)")
-            #expect(guide.height == SetupLayout.height(rows: 2 + (guide.login == nil ? 0 : 1)), "\(demo)")
+            #expect(guide.rows.map(\.agent) == [.claude, .codex, .agy], "\(demo)")
+            #expect(guide.height == (guide.login == nil ? 196 : 244), "\(demo)")
         }
     }
 
-    @Test func anAntigravityCommandDoesNotMakeTheGuideConnecting() {
+    @Test func anAntigravityCommandMakesOnlyItsRowBusy() {
         var inputs = SetupDemo.notConnected.inputs
         inputs.running = [.agy: .installing]
-        #expect(SetupGuide(inputs).state == .notConnected)
-        inputs.running = [.agy: .installing, .claude: .installing]
-        #expect(SetupGuide(inputs).state == .connecting)
+        let guide = SetupGuide(inputs)
+        #expect(guide.state == .connecting)
+        #expect(guide.liveTargets == [.setup(.connect(.claude)), .setup(.connect(.codex))])
+        #expect(guide.rows.last?.status == "Connecting…")
     }
 
     @Test func anAntigravityRowIsNamedAndDrawnLikeAnyHarness() {
