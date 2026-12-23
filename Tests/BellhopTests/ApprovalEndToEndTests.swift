@@ -682,6 +682,33 @@ struct ApprovalEndToEndTests {
 /// waiting hook prints and what the store is told.
 @Suite(.serialized) @MainActor
 struct LocalApprovalEndToEndTests {
+    // MARK: A socket that cannot be opened
+
+    @Test func aSocketThatCannotBeOpenedLeavesThePromptAloneUntilALaterChangeOpensIt() async throws {
+        let h = try Harness(approval: [:])
+        defer { h.close() }
+        let folder = (h.socket as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(
+            atPath: (folder as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        // A file where the socket's folder belongs, so the real server cannot bind.
+        try Data().write(to: URL(fileURLWithPath: folder))
+        h.ask(.claude)
+        h.controls.set(true, .claude)
+        #expect(!h.path.server.isListening && h.path.coordinator.socketStatus.failed)
+        #expect(h.rig.log.reasons(.relayError) == ["listen_failed"])
+        let unheard = try h.runHook(stdin: h.payload(.claude))
+        await h.expectNoDecision(unheard, .claude)
+
+        try FileManager.default.removeItem(atPath: folder)
+        h.controls.set(false, .claude)
+        h.controls.set(true, .claude)
+        #expect(h.path.server.isListening && !h.path.coordinator.socketStatus.failed)
+        let run = try h.runHook(stdin: h.payload(.claude))
+        let card = try await h.card(from: run)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        #expect(await run.result().stdout == denyOutput, "\(h.fallbackReport(run))")
+    }
+
     // MARK: An answer
 
     @Test(arguments: LocalAgent.allCases)

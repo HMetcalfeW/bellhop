@@ -34,7 +34,8 @@ struct ApprovalPath {
 /// Builds the server and the coordinator from their edges and starts the coordinator. The socket
 /// listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
 /// agent, or Allow and Deny on for an agent), so a default install never listens. A failed `start()`
-/// is logged and leaves approval unavailable; the hook then falls back to the normal prompt.
+/// is logged and recorded in `socketStatus`, and leaves approval unavailable; the hook then falls
+/// back to the normal prompt.
 /// `limits` is for tests of the flow, which give the hook more than the product's 2 s to write its
 /// request on a loaded machine. The four local seams default to "off, nothing known", which is
 /// the phone-only behaviour.
@@ -48,7 +49,8 @@ func makeApprovalPath(
     local: @escaping (String) -> Bool = { _ in false },
     sessionKnown: @escaping (String, String) -> Bool = { _, _ in false },
     onLocalChange: @escaping ([LocalRequest]) -> Void = { _ in },
-    onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in }
+    onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in },
+    socketStatus: ApprovalSocketStatus = ApprovalSocketStatus()
 ) -> ApprovalPath {
     // The handler needs the coordinator and the coordinator needs the server. Both references
     // are weak so that `ApprovalPath` is the only owner.
@@ -64,14 +66,20 @@ func makeApprovalPath(
         notifications: notifications, presence: presence, clock: clock, sleep: sleep, randomBytes: randomBytes,
         title: title, audit: audit,
         setListening: { [weak server] listen in
-            guard let server else { return }
-            if !listen { return server.stop() }
+            guard let server else { return false }
+            guard listen else {
+                server.stop()
+                return true
+            }
             do {
                 try server.start()
+                return true
             } catch {
                 NSLog("Bellhop: could not listen on \(socketPath): \(error)")
+                return false
             }
         },
+        socketStatus: socketStatus,
         local: local, sessionKnown: sessionKnown, onLocalChange: onLocalChange, onLocalDecision: onLocalDecision)
     link.coordinator = coordinator
     coordinator.start()
@@ -103,7 +111,8 @@ final class ApprovalWiring {
         sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
         limits: DecisionServer.Limits = DecisionServer.Limits(),
-        audit: @escaping (RelayAuditEntry) -> Void
+        audit: @escaping (RelayAuditEntry) -> Void,
+        socketStatus: ApprovalSocketStatus = ApprovalSocketStatus()
     ) {
         self.store = store
         let link = self.link
@@ -129,7 +138,8 @@ final class ApprovalWiring {
                     store?.answeredLocally(request)
                     link.decided?(request, decision)
                 }
-            })
+            },
+            socketStatus: socketStatus)
         self.path = path
         localApproval = controls.notifying(path.coordinator)
         // A row that goes (Remove session, /clear, the session ending) takes its requests with it.
@@ -306,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                     audit: { audit.log($0) })
         let approval = ApprovalWiring(
             store: store, controls: .live, notifications: phoneNotifications, presence: SystemPresence(),
-            clock: clock, socketPath: DecisionServer.socketPath, audit: { audit.log($0) })
+            clock: clock, socketPath: DecisionServer.socketPath, audit: { audit.log($0) }, socketStatus: .app)
         self.approval = approval
 
         let island = IslandController(store: store, history: history, externalStore: externalStore,

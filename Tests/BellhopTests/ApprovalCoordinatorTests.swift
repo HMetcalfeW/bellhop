@@ -1668,6 +1668,62 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
         #expect(rig.log.events(.localOn).isEmpty && rig.log.events(.localOff).isEmpty)
     }
 
+    // MARK: a socket that cannot be opened
+
+    @Test func aStartThatFailsIsNotListeningAndTheNextChangeTriesAgain() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), start: false, localOn: ["claude"])
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        #expect(rig.log.listening == [true] && rig.coordinator.socketStatus.failed)
+        rig.coordinator.localSettingChanged()
+        #expect(rig.log.listening == [true, true], "a failed start is not taken for listening")
+        #expect(rig.log.reasons(.relayError) == ["listen_failed"], "once per change of state")
+        rig.log.listenFails = false
+        rig.coordinator.localSettingChanged()
+        #expect(rig.log.listening == [true, true, true] && !rig.coordinator.socketStatus.failed)
+        rig.coordinator.localSettingChanged()
+        #expect(rig.log.listening == [true, true, true], "a real start is not repeated")
+        #expect(rig.log.reasons(.relayError) == ["listen_failed"])
+    }
+
+    @Test func aStartThatWorksFirstTimeReportsNoFailure() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        #expect(rig.log.listening == [true] && !rig.coordinator.socketStatus.failed)
+        #expect(rig.log.events(.relayError).isEmpty)
+    }
+
+    @Test func turningApprovalOffAfterAFailedStartStopsAndForgetsTheFailure() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), start: false, localOn: ["claude"])
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        rig.setLocal("claude", false)
+        #expect(rig.log.listening == [true, false] && !rig.coordinator.socketStatus.failed)
+        rig.coordinator.localSettingChanged()
+        #expect(rig.log.listening == [true, false], "nothing is left to stop or start")
+        rig.setLocal("claude", true)
+        #expect(rig.log.listening == [true, false, true] && rig.coordinator.socketStatus.failed)
+        #expect(rig.log.reasons(.relayError) == ["listen_failed", "listen_failed"], "a new failure is recorded")
+    }
+
+    @Test func approvalThatIsOffNeverStartsAndReportsNoFailure() async throws {
+        let rig = try ApprovalRig(approval: [:], start: false)
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        rig.coordinator.localSettingChanged()
+        #expect(rig.log.listening.isEmpty && !rig.coordinator.socketStatus.failed)
+        #expect(rig.log.events(.relayError).isEmpty)
+    }
+
+    @Test func aPairingChangeAlsoTriesAgainAfterAFailedStart() async throws {
+        let rig = try ApprovalRig(start: false)
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        #expect(rig.log.listening == [true] && rig.coordinator.socketStatus.failed)
+        rig.log.listenFails = false
+        try rig.notifications.setApprovalEnabled(true, bucket: "codex")
+        #expect(rig.log.listening == [true, true] && !rig.coordinator.socketStatus.failed)
+    }
+
     @Test func theSwitchChangesAreAuditedOncePerChangeAndPerAgent() async throws {
         let rig = try ApprovalRig(config: manualConfig())
         rig.setLocal("claude", true)
