@@ -568,6 +568,30 @@ enum AgentRows {
         }
     }
 
+    /// What turning an attribution text off does to the other one, where `includeCoAuthoredBy: false` alone
+    /// keeps that one off: Claude Code ignores the key once a file sets either text. The text goes in the
+    /// user's file, so the user's own key stops counting in other folders too.
+    static func otherTextNote(_ id: String, turnOn: Bool, in snapshot: HarnessSnapshot) -> String? {
+        let texts = ["claude.commitTrailer", "claude.prLine"]
+        guard !turnOn, texts.contains(id), let other = texts.first(where: { $0 != id }),
+              let label = HarnessCatalog.setting(other)?.label else { return nil }
+        // Any further layer, such as `attribution: false` in another file, would still hold it off here.
+        let here = lookup(other, in: snapshot)?.layers.map(\.detail) == ["includeCoAuthoredBy"]
+        // The user's file sets no text and no `attribution: false`, so its old key is what decides elsewhere.
+        let elsewhere = userValue(lookup("claude.coAuthored", in: snapshot)) == .bool(false) && texts.allSatisfy {
+            let reading = lookup($0, in: snapshot)
+            return userValue(reading) == nil || offKey(reading) == "includeCoAuthoredBy"
+        }
+        let scope: String
+        switch (here, elsewhere) {
+        case (true, false): scope = "in this folder"
+        case (true, true): scope = "in this folder and others"
+        case (false, true): scope = "in other folders"
+        case (false, false): return nil
+        }
+        return "Also turns on \(label) \(scope)."
+    }
+
     /// A setting's row as the user's own file alone gives it, whatever another layer puts in effect.
     static func ownRow(_ setting: HarnessSetting, _ id: HarnessRowID, in snapshot: HarnessSnapshot, writable: Bool,
                        saving: HarnessRowID?) -> AgentRow {
@@ -1795,7 +1819,8 @@ final class AgentsSettingsModel {
         }
         let agent = AgentRows.agentName(tab)
         let label = AgentRows.rowLabel(setting, id.instance)
-        let note = AgentRows.consequence(setting, to: operation.value, switchOn: turnOn, current: current)
+        let note = AgentRows.otherTextNote(id.setting, turnOn: turnOn, in: snapshot)
+            ?? AgentRows.consequence(setting, to: operation.value, switchOn: turnOn, current: current)
         question = AgentsQuestion(
             row: id, option: nil,
             text: "Turn \(turnOn ? "on" : "off") \(label) for \(agent)?",
