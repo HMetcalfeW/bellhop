@@ -243,6 +243,32 @@ import Testing
         #expect(revoked.matches(amount, disabledDetails, amount))
     }
 
+    @MainActor @Test func theCostLabelTakesItsRoomFromTheVerdictAndFromNothingElse() throws {
+        var session = AgentSession(id: "cost-room", at: at(1))
+        session.cwd = "/work/site"
+        session.pullRequest = PullRequest(number: 27, isDraft: true,
+                                          url: try #require(URL(string: "https://github.com/o/r/pull/27")),
+                                          checkStatus: .failure)
+        func readout(branchLength: Int) throws -> SessionReadout {
+            session.branch = String(repeating: "b", count: branchLength)
+            return try #require(SessionReadout.make([session], now: at(2), home: "/").first)
+        }
+        func line(_ row: SessionReadout, cost: String?) -> String {
+            SessionDetailsView.contextLine(row, cost: cost) ?? ""
+        }
+        let cost = "Est. $0.84"
+        // A line that fits its row only while no cost shares it.
+        let tight = try #require((1...90).lazy.compactMap { try? readout(branchLength: $0) }.first {
+            line($0, cost: nil).hasSuffix("Checks failed") && !line($0, cost: cost).contains("Checks")
+        })
+        #expect(line(tight, cost: cost) + " · Checks failed" == line(tight, cost: nil), "only the verdict goes")
+        #expect(line(tight, cost: nil) == RowText.sessionContext(tight))
+
+        let short = try readout(branchLength: 4)
+        #expect(line(short, cost: cost).hasSuffix("#27 draft · Checks failed"))
+        #expect(line(short, cost: cost) == line(short, cost: nil))
+    }
+
     @MainActor @Test(arguments: [
         (0.006, "Estimated Claude session cost. Less than one cent in USD."),
         (1.0, "Estimated Claude session cost. $1.00 in USD."),

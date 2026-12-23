@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Bellhop
@@ -167,6 +168,134 @@ import Testing
         let ready = try #require(SessionMatch.find("", live: [livePullRequest(draft: false)], history: []).first)
         #expect(ready.context.contains(" · feat/x #27 · "))
         #expect(!ready.context.contains("draft"))
+    }
+
+    @Test(arguments: PullRequest.CheckStatus.allCases)
+    func theContextSaysTheVerdictAndSearchFindsIt(status: PullRequest.CheckStatus) throws {
+        var live = livePullRequest(draft: false)
+        live.pullRequest?.checkStatus = status
+        let match = try #require(SessionMatch.find(status.label.lowercased(), live: [live], history: []).first)
+        #expect(match.target == .jump("pr"))
+        #expect(match.context.contains(" · feat/x #27 · \(status.label) · "))
+        for other in PullRequest.CheckStatus.allCases where other != status {
+            #expect(SessionMatch.find(other.label, live: [live], history: []).isEmpty)
+        }
+    }
+
+    @Test func aPullRequestWithNoVerdictIsNotFoundByOne() throws {
+        for status in PullRequest.CheckStatus.allCases {
+            #expect(SessionMatch.find(status.label, live: [livePullRequest()], history: []).isEmpty)
+        }
+        let match = try #require(SessionMatch.find("", live: [livePullRequest()], history: []).first)
+        #expect(!match.context.contains("Checks"))
+    }
+
+    @Test func aContextTooLongForTheVerdictLeavesItOutAndShowsItWhenSearched() throws {
+        var live = livePullRequest(draft: false)
+        let branch = "feat/a-branch-name-that-leaves-no-room-for-a-verdict-on-this-line"
+        live.checkout = Git.Checkout(path: "/work/wt/finder", repository: "/work/repo", head: .branch(branch))
+        live.branch = branch
+        live.pullRequest?.checkStatus = .failure
+        let unsearched = try #require(SessionMatch.find("", live: [live], history: []).first)
+        #expect(unsearched.context.contains(" · \(branch) #27 · "))
+        #expect(!unsearched.context.contains("Checks"))
+        let searched = try #require(SessionMatch.find("failed", live: [live], history: []).first)
+        #expect(searched.matchedContext?.match == "failed")
+        #expect(searched.matchedContext?.prefix.hasSuffix("Checks ") == true)
+    }
+
+    private func checkedSession(branch: String, marked: Bool = false, cwd: String = "/work/wt/finder",
+                                status: PullRequest.CheckStatus = .failure) -> AgentSession {
+        var live = livePullRequest(draft: false)
+        live.cwd = cwd
+        live.checkout = Git.Checkout(path: cwd, repository: "/work/repo", head: .branch(branch))
+        live.branch = branch
+        live.pullRequest?.checkStatus = status
+        live.markedForFollowUp = marked
+        return live
+    }
+
+    private func line(_ branch: String, verdict: String? = " · Checks failed", folder: String = "finder") -> String {
+        "\(folder) · repo · \(branch) #27\(verdict ?? "") · Claude Code"
+    }
+
+    /// The room a result's line has: the panel less the list's and row's padding, the gaps beside
+    /// "Jump" and, on a marked row, the bookmark.
+    private func room(marked: Bool) -> CGFloat {
+        Metrics.expandedWidth - 40 - 24 - RowMeasure.meta("Jump") - (marked ? 18 : 0)
+    }
+
+    /// A branch whose line measures exactly `target`.
+    private func branch(measuring target: CGFloat, _ measure: (String) -> CGFloat) throws -> String {
+        var stem = "feat/"
+        while measure(stem) < target - 40 { stem += "m" }
+        for wide in 0...5 {
+            for narrow in 0...12 {
+                for dots in 0...6 {
+                    let candidate = stem + String(repeating: "m", count: wide) + String(repeating: "i", count: narrow)
+                        + String(repeating: ".", count: dots)
+                    if measure(candidate) == target { return candidate }
+                }
+            }
+        }
+        return try #require(nil as String?, "no branch measures \(target)")
+    }
+
+    @Test(arguments: [false, true])
+    func theVerdictStaysAtExactlyTheRoomOfTheLineAndGoesOnePointPast(marked: Bool) throws {
+        let whole = room(marked: marked)
+        for (width, fits) in [(whole, true), (whole + 1, false)] {
+            let name = try branch(measuring: width) { RowMeasure.meta(line($0)) }
+            let match = try #require(SessionMatch.find("", live: [checkedSession(branch: name, marked: marked)],
+                                                       history: []).first)
+            #expect(match.context == line(name, verdict: fits ? " · Checks failed" : nil),
+                    "\(width) of \(whole), marked: \(marked)")
+        }
+    }
+
+    private func drawn(_ text: String, semibold match: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        return RowMeasure.meta(text) + RowMeasure.width(match, font) - RowMeasure.meta(match)
+    }
+
+    @Test(arguments: [false, true])
+    func aHighlightedLineIsMeasuredWithItsSemiboldMatch(marked: Bool) throws {
+        let whole = room(marked: marked)
+        for (width, fits) in [(whole, true), (whole + 1, false)] {
+            let name = try branch(measuring: width) { drawn(line($0), semibold: "Claude") }
+            #expect(RowMeasure.meta(line(name)) <= whole, "it fits when nothing is highlighted")
+            let match = try #require(SessionMatch.find("claude", live: [checkedSession(branch: name, marked: marked)],
+                                                       history: []).first)
+            #expect(match.matchedContext?.match == "Claude")
+            #expect(match.matchedContext?.text == line(name, verdict: fits ? " · Checks failed" : nil),
+                    "\(width) of \(whole), marked: \(marked)")
+            #expect(match.context == line(name), "without the highlight the line keeps its verdict")
+        }
+    }
+
+    @Test(arguments: PullRequest.CheckStatus.allCases)
+    func aVerdictThatFitsOnlyUnhighlightedIsStillShownWhenSearched(status: PullRequest.CheckStatus) throws {
+        let verdict = " · \(status.label)"
+        let name = try branch(measuring: room(marked: false)) { RowMeasure.meta(line($0, verdict: verdict)) }
+        let live = checkedSession(branch: name, status: status)
+        #expect(SessionMatch.find("", live: [live], history: []).first?.context == line(name, verdict: verdict))
+        for query in [status.label.lowercased(), "checks"] {
+            let match = try #require(SessionMatch.find(query, live: [live], history: []).first)
+            let excerpt = try #require(match.matchedContext)
+            #expect(excerpt.match == "Checks")
+            #expect(excerpt.text == "\(status.label) · \(line(name, verdict: nil))")
+        }
+    }
+
+    @Test func anExcerptInFrontOfTheLineLeavesTheVerdictOffIt() throws {
+        let live = checkedSession(branch: "feat/x", cwd: "/work/Café-lab/finder")
+        let plain = try #require(SessionMatch.find("", live: [live], history: []).first)
+        #expect(plain.context == line("feat/x"), "the line alone has room for the verdict")
+        let searched = try #require(SessionMatch.find("cafe-lab", live: [live], history: []).first)
+        let excerpt = try #require(searched.matchedContext)
+        #expect(excerpt.match == "Café-lab")
+        #expect(excerpt.text.hasSuffix(" · \(line("feat/x", verdict: nil))"))
+        #expect(!excerpt.text.contains("Checks"))
     }
 
     @Test func aDetachedSessionIsFoundByItsShortCommitAndReadsDetached() throws {

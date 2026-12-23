@@ -19,6 +19,8 @@ enum Snapshot {
         var hover: IslandTarget? = nil
         var historyOpen = false
         var freezeBeforeQuestion = false
+        /// Sessions drawn with their details open.
+        var openDetails: [String] = []
         var showsJumpHints = false
         var recovery: JumpIssue? = nil
         var recentRecovery = false
@@ -75,6 +77,7 @@ enum Snapshot {
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
+            let checks = demoPullRequestChecksStore()
             let sameFolder = demoSameFolderStore()
             let antigravity = demoAntigravityStore()
             let smart = demoSmartStore()
@@ -121,6 +124,11 @@ enum Snapshot {
                      recovery: .codexTerminalClosed, settings: .clip),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
+                Shot(name: "15-expanded-pr-checks", store: checks, history: noHistory, mode: .expanded,
+                     openDetails: ["g1", "g2", "g3", "g4"]),
+                Shot(name: "15-peek-pr-checks", store: checks, history: noHistory, mode: .peek, peek: "g3"),
+                Shot(name: "12-session-finder-pr-checks", store: checks, history: noHistory, mode: .expanded,
+                     finderQuery: "checks"),
             ] + SetupDemo.allCases.map {
                 Shot(name: $0.fileName, store: empty, history: $0.hasHistory ? history : noHistory, mode: .expanded,
                      hover: $0.hover, setup: $0)
@@ -223,6 +231,11 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
+                for id in shot.openDetails {
+                    if let session = shot.store.sessions[id] {
+                        ui.sessionDetails[id] = SessionDetailLayout(session: session, now: Date())
+                    }
+                }
                 ui.setup = shot.setup.map { SetupGuide($0.inputs) }
                 if let tree = shot.tree { ui.agentTree = tree }
                 if let query = shot.finderQuery {
@@ -1350,21 +1363,22 @@ enum Snapshot {
     /// Four sessions: Claude in `codex-picker-resume`, Codex in `install-main`, Claude in the main
     /// checkout, and Claude in `finder-keys` on a branch too long for its row. Pull requests are
     /// injected by branch; there is no watcher and no gh.
-    static func demoGitContextStore() -> SessionStore {
+    static func demoGitContextStore(root: URL = demoRoot, installHead: String? = nil, mainBranch: String = "main",
+                                    mainTitle: String = "Tidy the release notes") -> SessionStore {
         let fm = FileManager.default
-        let main = demoRoot.appendingPathComponent("Projects/bellhop", isDirectory: true)
-        let trees = demoRoot.appendingPathComponent("bellhop-worktrees", isDirectory: true)
+        let main = root.appendingPathComponent("Projects/bellhop", isDirectory: true)
+        let trees = root.appendingPathComponent("bellhop-worktrees", isDirectory: true)
         let commit = "7d7d3fe0123456789abcdef0123456789abcdef0"
         let worktrees: [(name: String, head: String)] = [
             ("codex-picker-resume", "ref: refs/heads/feat/codex-picker-resume"),
-            ("install-main", commit),
+            ("install-main", installHead.map { "ref: refs/heads/\($0)" } ?? commit),
             ("finder-keys", "ref: refs/heads/feat/session-finder-keyboard-reach-and-usage-strip"),
         ]
         func write(_ text: String, to url: URL) {
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? text.write(to: url, atomically: true, encoding: .utf8)
         }
-        write("ref: refs/heads/main\n", to: main.appendingPathComponent(".git/HEAD"))
+        write("ref: refs/heads/\(mainBranch)\n", to: main.appendingPathComponent(".git/HEAD"))
         for (name, head) in worktrees {
             let gitDir = main.appendingPathComponent(".git/worktrees/\(name)", isDirectory: true)
             write(head + "\n", to: gitDir.appendingPathComponent("HEAD"))
@@ -1398,7 +1412,7 @@ enum Snapshot {
         start("g2", title: "Reinstall the hooks on main", model: "gpt-6.2-sol", cwd: install, agent: "codex")
         send("g2", ["hook_event_name": "Stop", "last_assistant_message": "Reinstalled. The hooks match main."],
              ago: 120, cwd: install, agent: "codex")
-        start("g3", title: "Tidy the release notes", model: "claude-opus-5-5", cwd: main.path)
+        start("g3", title: mainTitle, model: "claude-opus-5-5", cwd: main.path)
         send("g3", ["hook_event_name": "Stop", "last_assistant_message": "Done. The notes are in order."],
              ago: 200, cwd: main.path)
         start("g4", title: "Reach every finder result from the keyboard", model: "claude-sonnet-5-5", cwd: finder)
@@ -1416,6 +1430,28 @@ enum Snapshot {
             byBranch["feat/session-finder-keyboard-reach-and-usage-strip"] = pull(131, draft: false)
             store.setPullRequests(byBranch, forRepository: repository)
         }
+        return store
+    }
+
+    /// The git context sessions, each on a branch with an open pull request: failed, pending and
+    /// passed checks, and one whose branch leaves the verdict no room. A root of its own keeps its
+    /// branches apart from the other fixture's.
+    static func demoPullRequestChecksStore() -> SessionStore {
+        let store = demoGitContextStore(root: demoRoot.appendingPathComponent("pr-verdicts", isDirectory: true),
+                                        installHead: "fix/hook-reinstall", mainBranch: "docs/notes",
+                                        mainTitle: longTitle)
+        guard let repository = store.sessions["g1"]?.checkout?.repository else { return store }
+        var byBranch: [String: PullRequest] = [:]
+        let pulls: [(session: String, number: Int, draft: Bool, checks: PullRequest.CheckStatus)] = [
+            ("g1", 27, true, .failure), ("g2", 88, false, .pending), ("g3", 9, false, .success),
+            ("g4", 131, false, .pending),
+        ]
+        for pull in pulls {
+            guard let branch = store.sessions[pull.session]?.checkout?.branch,
+                  let url = URL(string: "https://github.com/example/bellhop/pull/\(pull.number)") else { continue }
+            byBranch[branch] = PullRequest(number: pull.number, isDraft: pull.draft, url: url, checkStatus: pull.checks)
+        }
+        store.setPullRequests(byBranch, forRepository: repository)
         return store
     }
 

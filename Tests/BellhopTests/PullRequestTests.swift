@@ -186,6 +186,238 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     }
 }
 
+private let early = "2027-01-05T09:00:00Z"
+private let late = "2027-01-05T09:30:00Z"
+/// gh's zero time, which a queued run can carry.
+private let zeroTime = "0001-01-01T00:00:00Z"
+
+/// One `statusCheckRollup` entry for an Actions or app check, as `gh` prints it. Entries with one
+/// workflow and name are runs of one check.
+private func checkRun(_ status: String, _ conclusion: String = "", name: String = "test",
+                      workflow: String = "CI", started: String? = early) -> String {
+    #"{"__typename":"CheckRun","completedAt":"2027-01-05T10:00:00Z","conclusion":"\#(conclusion)","#
+        + #""detailsUrl":"https://github.com/o/r/actions/runs/1/job/2","name":"\#(name)","#
+        + (started.map { #""startedAt":"\#($0)","# } ?? "")
+        + #""status":"\#(status)","workflowName":"\#(workflow)"}"#
+}
+
+/// The same for a commit status.
+private func statusContext(_ state: String, context: String = "local-gate", started: String = early) -> String {
+    #"{"__typename":"StatusContext","context":"\#(context)","startedAt":"\#(started)","#
+        + #""state":"\#(state)","targetUrl":""}"#
+}
+
+private func rollup(_ checks: [String]) -> String { #","statusCheckRollup":[\#(checks.joined(separator: ","))]"# }
+
+private let passedRun = checkRun("COMPLETED", "SUCCESS")
+private let failedRun = checkRun("COMPLETED", "FAILURE", name: "lint")
+private let runningRun = checkRun("IN_PROGRESS", name: "build")
+
+/// `count` different checks that passed.
+private func passedRuns(_ count: Int) -> [String] {
+    (0..<count).map { checkRun("COMPLETED", "SUCCESS", name: "job \($0)") }
+}
+
+@Suite struct PullRequestCheckTests {
+    private func pull(_ checks: [String]) throws -> PullRequest {
+        try #require(PullRequest.parse(ghJSON([(1, "b", false)], extra: rollup(checks)))["b"])
+    }
+
+    private func verdict(_ checks: [String]) throws -> PullRequest.CheckStatus? { try pull(checks).checkStatus }
+
+    @Test func successfulRunsAndStatusesPassTogether() throws {
+        #expect(try verdict([passedRun, statusContext("SUCCESS")]) == .success)
+        #expect(try verdict([passedRun]) == .success)
+        #expect(try verdict([statusContext("SUCCESS")]) == .success)
+    }
+
+    @Test(arguments: ["FAILURE", "ACTION_REQUIRED", "CANCELLED", "STARTUP_FAILURE", "TIMED_OUT"])
+    func aCheckRunThatDidNotSucceedFails(conclusion: String) throws {
+        #expect(try verdict([passedRun, checkRun("COMPLETED", conclusion, name: "other")]) == .failure)
+    }
+
+    @Test(arguments: ["FAILURE", "ERROR"])
+    func aFailingCommitStatusFails(state: String) throws {
+        #expect(try verdict([passedRun, statusContext(state)]) == .failure)
+    }
+
+    @Test(arguments: ["QUEUED", "IN_PROGRESS", "PENDING", "REQUESTED", "WAITING"])
+    func anUnfinishedCheckRunIsPending(status: String) throws {
+        #expect(try verdict([passedRun, checkRun(status, name: "other")]) == .pending)
+    }
+
+    @Test(arguments: ["PENDING", "EXPECTED"])
+    func anUnfinishedCommitStatusIsPending(state: String) throws {
+        #expect(try verdict([passedRun, statusContext(state)]) == .pending)
+    }
+
+    @Test func aFailureBeatsPendingAndAnythingUnreadable() throws {
+        #expect(try verdict([runningRun, failedRun, passedRun]) == .failure)
+        #expect(try verdict([statusContext("PENDING"), statusContext("ERROR", context: "other")]) == .failure)
+        #expect(try verdict([#"{"__typename":"Mystery"}"#, failedRun]) == .failure)
+        #expect(try verdict(["7", failedRun]) == .failure)
+    }
+
+    @Test func skippedAndNeutralChecksAreNeitherPassNorFail() throws {
+        let skipped = checkRun("COMPLETED", "SKIPPED", name: "skipped")
+        let neutral = checkRun("COMPLETED", "NEUTRAL", name: "neutral")
+        #expect(try verdict([skipped, skipped]) == nil)
+        #expect(try verdict([neutral, skipped]) == nil)
+        #expect(try verdict([neutral, skipped, passedRun]) == .success)
+        #expect(try verdict([skipped, runningRun]) == .pending)
+        #expect(try verdict([skipped, failedRun]) == .failure)
+    }
+
+    @Test(arguments: [
+        #"{"__typename":"Mystery","state":"SUCCESS"}"#,
+        #"{"state":"SUCCESS"}"#,
+        #"{"__typename":"CheckRun"}"#,
+        #"{"__typename":"CheckRun","status":"COMPLETED","conclusion":""}"#,
+        #"{"__typename":"CheckRun","status":"COMPLETED","conclusion":"STALE"}"#,
+        #"{"__typename":"CheckRun","status":"ASLEEP","conclusion":"SUCCESS"}"#,
+        #"{"__typename":"StatusContext"}"#,
+        #"{"__typename":"StatusContext","state":"MAYBE"}"#,
+        #""SUCCESS""#, "7", "null", "[]", "{}",
+    ])
+    func anEntryThatCannotBeReadWithholdsPassedButNotPending(entry: String) throws {
+        #expect(try verdict([entry]) == nil)
+        #expect(try verdict([passedRun, entry]) == nil)
+        #expect(try verdict([runningRun, entry]) == .pending)
+    }
+
+    @Test(arguments: ["", #","statusCheckRollup":null"#, #","statusCheckRollup":[]"#,
+                      #","statusCheckRollup":{}"#, #","statusCheckRollup":"SUCCESS""#, #","statusCheckRollup":1"#])
+    func aMissingEmptyOrMalformedRollupKeepsThePullRequestAndSaysNothing(extra: String) throws {
+        let pull = try #require(PullRequest.parse(ghJSON([(1, "b", true)], extra: extra))["b"])
+        #expect(pull.checkStatus == nil)
+        #expect(pull.labelWithChecks == "#1 draft")
+    }
+
+    @Test func aListThatMayBeCutOffSaysNothing() throws {
+        #expect(try verdict(passedRuns(99)) == .success)
+        #expect(try verdict(passedRuns(100)) == nil)
+        #expect(try verdict(passedRuns(99) + [runningRun]) == nil)
+        #expect(try verdict(passedRuns(98) + [runningRun]) == .pending)
+        #expect(try verdict(passedRuns(99) + [failedRun]) == nil)
+        #expect(try verdict(passedRuns(98) + [failedRun]) == .failure)
+        #expect(try verdict(Array(repeating: passedRun, count: 100)) == nil,
+                "the limit counts gh's entries, not the checks they group into")
+    }
+
+    // MARK: Runs of one check
+
+    /// The verdict, which must not depend on the order gh lists the runs in.
+    private func bothOrders(_ first: String, _ second: String) throws -> PullRequest.CheckStatus? {
+        let forward = try verdict([first, second])
+        #expect(try verdict([second, first]) == forward, "gh's order changed the verdict")
+        return forward
+    }
+
+    @Test(arguments: ["CANCELLED", "SKIPPED", "NEUTRAL"])
+    func aNewerPassReplacesARunThatWasNoRealFailure(conclusion: String) throws {
+        let older = checkRun("COMPLETED", conclusion, started: early)
+        let newer = checkRun("COMPLETED", "SUCCESS", started: late)
+        #expect(try bothOrders(older, newer) == .success)
+    }
+
+    @Test(arguments: ["FAILURE", "CANCELLED", "TIMED_OUT"])
+    func aNewerFailureReplacesAPass(conclusion: String) throws {
+        let older = checkRun("COMPLETED", "SUCCESS", started: early)
+        let newer = checkRun("COMPLETED", conclusion, started: late)
+        #expect(try bothOrders(older, newer) == .failure)
+    }
+
+    @Test(arguments: ["FAILURE", "ACTION_REQUIRED", "STARTUP_FAILURE", "TIMED_OUT"])
+    func aRealFailureBehindANewerRunThatDidNotFailIsUndecided(conclusion: String) throws {
+        let older = checkRun("COMPLETED", conclusion, started: early)
+        for newer in ["SUCCESS", "SKIPPED"] {
+            #expect(try bothOrders(older, checkRun("COMPLETED", newer, started: late)) == nil)
+        }
+        #expect(try bothOrders(older, checkRun("COMPLETED", "CANCELLED", started: late)) == .failure,
+                "the newest is itself a failure")
+    }
+
+    @Test func anUndecidedCheckYieldsToAnotherCheckThatFailedOrIsUnfinished() throws {
+        let undecided = [checkRun("COMPLETED", "FAILURE", started: early),
+                         checkRun("COMPLETED", "SUCCESS", started: late)]
+        #expect(try verdict(undecided + [checkRun("COMPLETED", "SUCCESS", name: "docs")]) == nil)
+        #expect(try verdict(undecided + [runningRun]) == .pending)
+        #expect(try verdict(undecided + [failedRun]) == .failure)
+    }
+
+    @Test(arguments: ["QUEUED", "IN_PROGRESS", "PENDING", "REQUESTED", "WAITING"])
+    func anUnfinishedRunMakesItsCheckPendingWhateverTheDates(status: String) throws {
+        for started in [zeroTime, early, late, nil] {
+            let unfinished = checkRun(status, started: started)
+            for conclusion in ["SUCCESS", "FAILURE", "CANCELLED"] {
+                let finished = checkRun("COMPLETED", conclusion, started: late)
+                #expect(try bothOrders(unfinished, finished) == .pending)
+            }
+        }
+    }
+
+    @Test(arguments: [nil, "", "yesterday", "0001-01-01T00:00:00Z", "2027-01-05T09:30:00Z"])
+    func runsThatDisagreeNeedDistinctReadableDates(started: String?) throws {
+        let passed = checkRun("COMPLETED", "SUCCESS", started: late)
+        for conclusion in ["CANCELLED", "FAILURE", "SKIPPED"] {
+            #expect(try bothOrders(passed, checkRun("COMPLETED", conclusion, started: started)) == nil)
+        }
+    }
+
+    @Test(arguments: [nil, "", "yesterday", "0001-01-01T00:00:00Z", "2027-01-05T09:30:00Z"])
+    func runsThatAgreeNeedNoDates(started: String?) throws {
+        let passed = checkRun("COMPLETED", "SUCCESS", started: late)
+        #expect(try bothOrders(passed, checkRun("COMPLETED", "SUCCESS", started: started)) == .success)
+        let cancelled = checkRun("COMPLETED", "CANCELLED", started: late)
+        #expect(try bothOrders(cancelled, checkRun("COMPLETED", "FAILURE", started: started)) == .failure)
+    }
+
+    @Test func equalDatesBehindAUniqueNewestRunDoNotMatter() throws {
+        let older = [checkRun("COMPLETED", "CANCELLED"), checkRun("COMPLETED", "SKIPPED")]
+        let newest = checkRun("COMPLETED", "SUCCESS", started: late)
+        #expect(try verdict(older + [newest]) == .success)
+        #expect(try verdict([newest] + older.reversed()) == .success)
+    }
+
+    @Test func aCommitStatusIsGroupedByItsContext() throws {
+        let older = statusContext("FAILURE", started: early)
+        #expect(try bothOrders(older, statusContext("SUCCESS", started: late)) == nil)
+        #expect(try bothOrders(statusContext("SUCCESS", started: early), statusContext("FAILURE", started: late))
+                == .failure)
+        #expect(try bothOrders(older, statusContext("PENDING", started: zeroTime)) == .pending)
+        #expect(try bothOrders(older, statusContext("SUCCESS", context: "other", started: late)) == .failure)
+    }
+
+    @Test func runsThatDifferInNameOrWorkflowOrKindAreSeparateChecks() throws {
+        let cancelled = checkRun("COMPLETED", "CANCELLED", started: early)
+        for other in [checkRun("COMPLETED", "SUCCESS", name: "other", started: late),
+                      checkRun("COMPLETED", "SUCCESS", workflow: "Nightly", started: late),
+                      statusContext("SUCCESS", context: "test", started: late),
+                      checkRun("COMPLETED", "SUCCESS", name: "", started: late)] {
+            #expect(try bothOrders(cancelled, other) == .failure)
+        }
+        let unnamed = checkRun("COMPLETED", "CANCELLED", name: "", started: early)
+        #expect(try bothOrders(unnamed, checkRun("COMPLETED", "SUCCESS", name: "", started: late)) == .failure,
+                "runs gh does not name are never taken for one check")
+    }
+
+    @Test func aRunInAnUnknownStateLeavesItsCheckUndecided() throws {
+        let unknown = checkRun("ASLEEP", started: early)
+        #expect(try bothOrders(unknown, checkRun("COMPLETED", "SUCCESS", started: late)) == nil)
+        let stale = checkRun("COMPLETED", "STALE", started: early)
+        #expect(try bothOrders(stale, checkRun("COMPLETED", "SUCCESS", started: late)) == .success,
+                "a finished run is replaced whatever it concluded")
+        #expect(try bothOrders(checkRun("COMPLETED", "STALE", started: late), passedRun) == nil)
+    }
+
+    @Test func theLabelAddsTheVerdictAfterTheNumber() throws {
+        #expect(try pull([failedRun]).labelWithChecks == "#1 · Checks failed")
+        #expect(try pull([runningRun]).labelWithChecks == "#1 · Checks pending")
+        #expect(try pull([passedRun]).labelWithChecks == "#1 · Checks passed")
+        #expect(try pull([passedRun]).label == "#1", "the menu's label carries no verdict")
+    }
+}
+
 @Suite struct GitHubCLILocateTests {
     private let brew = "/opt/homebrew/bin/gh"
     private let local = "/usr/local/bin/gh"
@@ -240,7 +472,11 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 
     @Test func theArgumentsAreExactlyTheConstantListFromThePlan() {
         #expect(GitHubCLI.arguments == ["pr", "list", "--state", "open", "--json",
-                                        "number,headRefName,isDraft,url,isCrossRepository", "--limit", "100"])
+                                        "number,headRefName,isDraft,url,isCrossRepository,statusCheckRollup",
+                                        "--limit", "100"])
+        #expect(GitHubCLI.argumentsWithoutChecks == ["pr", "list", "--state", "open", "--json",
+                                                     "number,headRefName,isDraft,url,isCrossRepository",
+                                                     "--limit", "100"])
         #expect(GitHubCLI.timeout == 10)
     }
 }
@@ -282,6 +518,17 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         #expect(keys.subtracting(["HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"]).isEmpty)
         let childPath = env.first { $0.hasPrefix("PATH=") } ?? ""
         #expect(childPath.hasPrefix("PATH=\(f.base.path)/bin:"))
+    }
+
+    @Test func theCallWithoutChecksDiffersOnlyInItsFields() async throws {
+        let f = GitFixture()
+        let script = try gh(f, #"printf '%s\n' "$@""#)
+        let cli = GitHubCLI.live(locate: { script })
+        let plain = try #require(cli.listWithoutChecks)
+        let printed: Data? = await awaitEvent { done in plain(f.base.path, done) }
+        let output = String(decoding: try #require(printed), as: UTF8.self)
+        #expect(output.split(separator: "\n").map(String.init) == GitHubCLI.argumentsWithoutChecks)
+        #expect(!output.contains("statusCheckRollup"))
     }
 
     @Test func standardOutputComesBackAndStandardErrorIsDiscarded() async throws {
@@ -454,16 +701,22 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 private final class FakeGH {
     var installed = true
     var calls: [String] = []
+    /// For each call in `calls`, whether it asked for checks.
+    var checked: [Bool] = []
     var cancels = 0
     var pending: [(directory: String, done: (Data?) -> Void)] = []
 
     var cli: GitHubCLI {
         GitHubCLI(isInstalled: { self.installed },
-                  list: { directory, done in
-                      self.calls.append(directory)
-                      self.pending.append((directory, done))
-                  },
+                  list: { self.record($0, checked: true, done: $1) },
+                  listWithoutChecks: { self.record($0, checked: false, done: $1) },
                   cancel: { self.cancels += 1 })
+    }
+
+    private func record(_ directory: String, checked: Bool, done: @escaping (Data?) -> Void) {
+        calls.append(directory)
+        self.checked.append(checked)
+        pending.append((directory, done))
     }
 
     func answer(_ index: Int = 0, _ data: Data?) {
@@ -471,7 +724,11 @@ private final class FakeGH {
     }
 
     /// Answers the oldest unanswered call.
-    func answerNext(_ data: Data?) {
+    func answerNext(_ data: Data?, sourceLocation: SourceLocation = #_sourceLocation) {
+        guard !pending.isEmpty else {
+            Issue.record("no call is waiting for an answer", sourceLocation: sourceLocation)
+            return
+        }
         pending.removeFirst().done(data)
     }
 }
@@ -574,7 +831,7 @@ private final class FakeGH {
         #expect(gh.calls.count == 2)
     }
 
-    @Test func aFailedFetchClearsTheNumbersAndIsNotRetriedInsideTheFloor() {
+    @Test func aFailedFetchKeepsTheNumbersAndIsNotRetriedInsideTheFloor() {
         let (watcher, clock) = makeWatcher()
         start("a", in: main1)
         watcher.expanded = true
@@ -584,11 +841,11 @@ private final class FakeGH {
         watcher.refresh()
         #expect(gh.calls.count == 2)
         gh.answerNext(nil)
-        #expect(store.sessions["a"]?.pullRequest == nil)
+        #expect(store.sessions["a"]?.pullRequest?.number == 8)
         clock.now = clock.now.addingTimeInterval(10)
         watcher.refresh()
         watcher.refresh()
-        #expect(gh.calls.count == 2)
+        #expect(gh.calls.count == 2, "the call without checks waits for the floor too")
         clock.now = clock.now.addingTimeInterval(111)
         watcher.refresh()
         #expect(gh.calls.count == 3)
@@ -733,6 +990,487 @@ private final class FakeGH {
         store.refreshCheckouts()
         #expect(gh.calls == [main1.path])
         _ = watcher
+    }
+
+    private func checkedJSON(_ checks: [String], number: Int = 8, branch: String = "main") -> Data {
+        ghJSON([(number, branch, false)], extra: rollup(checks))
+    }
+
+    private func checks(_ id: String = "a") -> PullRequest.CheckStatus? {
+        store.sessions[id]?.pullRequest?.checkStatus
+    }
+
+    private func number(_ id: String = "a") -> Int? { store.sessions[id]?.pullRequest?.number }
+
+    private var bound: Date { t0.addingTimeInterval(PullRequestWatcher.checksLifetime) }
+    private var due: Date { t0.addingTimeInterval(PullRequestWatcher.interval) }
+
+    /// An answered fetch at `t0` with the island open.
+    private func loadedWatcher(_ first: String) -> (PullRequestWatcher, Clock) {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        watcher.expanded = true
+        gh.answerNext(checkedJSON([first]))
+        return (watcher, clock)
+    }
+
+    @Test func theLifetimeOutlastsAReplacementThatGhNeverAnswers() {
+        #expect(PullRequestWatcher.checksLifetime >= PullRequestWatcher.interval
+            + SessionStore.housekeepingInterval + GitHubCLI.timeout + GitHubCLI.killGrace)
+        #expect(PullRequestWatcher.checksLifetime < 150, "the README's bound, with a sweep to spare")
+    }
+
+    @Test func aVerdictStaysWhileItsReplacementIsOnTheWayAndTheAnswerReplacesIt() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        clock.now = due
+        store.refreshCheckouts()          // the housekeeping sweep, with the island open
+        #expect(gh.calls.count == 2)
+        #expect(checks() == .success, "no blink while gh is asked again")
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure)
+        _ = watcher
+    }
+
+    @Test func aFailedReplacementClearsTheVerdictAndKeepsTheNumber() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        clock.now = due
+        watcher.refresh()
+        #expect(checks() == .success)
+        gh.answerNext(nil)
+        #expect(checks() == nil)
+        #expect(number() == 8)
+    }
+
+    @Test func aReplacementThatNeverAnswersDoesNotKeepTheVerdictPastTheBound() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        clock.now = due
+        watcher.refresh()
+        clock.now = bound.addingTimeInterval(-1)
+        store.refreshCheckouts()
+        #expect(checks() == .success)
+        clock.now = bound
+        store.refreshCheckouts()
+        #expect(checks() == nil)
+        #expect(number() == 8)
+        #expect(gh.calls.count == 2, "still waiting on the second call")
+    }
+
+    /// A closed island and a peek both leave `expanded` false, so only the sweep reaches the watcher.
+    @Test func inAClosedIslandOrAPeekTheSweepExpiresTheVerdictAtTheBound() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        watcher.expanded = false
+        clock.now = bound.addingTimeInterval(-1)
+        store.refreshCheckouts()
+        #expect(checks() == .success)
+        clock.now = bound
+        store.refreshCheckouts()
+        #expect(checks() == nil)
+        #expect(number() == 8)
+        start("b", in: f.dir("one/sub"))
+        store.refreshCheckouts()
+        #expect(number("b") == 8)
+        #expect(checks("b") == nil, "a later row does not bring the old verdict back")
+    }
+
+    @Test func aVerdictExpiresEvenWhenGhCanNoLongerBeRun() {
+        let (watcher, clock) = loadedWatcher(failedRun)
+        gh.installed = false
+        clock.now = bound.addingTimeInterval(-1)
+        store.refreshCheckouts()
+        #expect(checks() == .failure)
+        clock.now = bound
+        store.refreshCheckouts()
+        #expect(checks() == nil)
+        #expect(gh.calls.count == 1)
+        _ = watcher
+    }
+
+    @Test func anAnswerAlreadyPastTheBoundHasNoVerdict() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        watcher.expanded = true
+        watcher.expanded = false
+        clock.now = bound
+        gh.answerNext(checkedJSON([passedRun]))
+        #expect(number() == 8)
+        #expect(checks() == nil)
+    }
+
+    @Test func aNewAnswerReplacesTheVerdict() {
+        let (watcher, clock) = loadedWatcher(runningRun)
+        #expect(checks() == .pending)
+        clock.now = due
+        watcher.refresh()
+        gh.answerNext(checkedJSON([passedRun]))
+        #expect(checks() == .success)
+        clock.now = clock.now.addingTimeInterval(PullRequestWatcher.interval)
+        watcher.refresh()
+        gh.answerNext(checkedJSON([checkRun("COMPLETED", "SKIPPED")]))
+        #expect(number() == 8)
+        #expect(checks() == nil)
+    }
+
+    // MARK: A clock that goes back
+
+    @Test(arguments: [(0.0, PullRequest.CheckStatus.success), (-1.0, nil), (-86400.0, nil)])
+    func aVerdictFromAFetchThatStartsAfterNowIsDropped(seconds: Double, verdict: PullRequest.CheckStatus?) {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        watcher.expanded = false
+        clock.now = t0.addingTimeInterval(seconds)
+        store.refreshCheckouts()
+        #expect(checks() == verdict)
+        #expect(number() == 8)
+        #expect(gh.calls.count == 1)
+        clock.now = t0
+        store.refreshCheckouts()
+        #expect(checks() == verdict, "a dropped verdict does not come back with the clock")
+    }
+
+    @Test func anAnswerToAFetchThatStartsAfterNowHasNoVerdict() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        watcher.expanded = true
+        watcher.expanded = false
+        clock.now = t0.addingTimeInterval(-1)
+        gh.answerNext(checkedJSON([passedRun]))
+        #expect(number() == 8)
+        #expect(checks() == nil)
+    }
+
+    @Test func aClockSetBackAllowsTheNextLookAndTheFloorCountsFromThere() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        clock.now = t0.addingTimeInterval(-86400)
+        watcher.refresh()
+        #expect(gh.calls.count == 2)
+        #expect(checks() == nil)
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure)
+        next(watcher, clock, after: PullRequestWatcher.interval - 1)
+        #expect(gh.calls.count == 2)
+        next(watcher, clock, after: 1)
+        #expect(gh.calls.count == 3)
+    }
+
+    // MARK: A repository whose checks cannot be listed
+
+    private var plainList: Data { ghJSON([(8, "main", false)]) }
+
+    /// Moves the clock and lets the watcher make whatever call is due.
+    private func next(_ watcher: PullRequestWatcher, _ clock: Clock,
+                      after seconds: TimeInterval = PullRequestWatcher.interval) {
+        clock.now = clock.now.addingTimeInterval(seconds)
+        watcher.refresh()
+    }
+
+    /// One look whose call with checks fails and the next, whose call without them works.
+    private func failChecks(_ watcher: PullRequestWatcher, _ clock: Clock) {
+        next(watcher, clock)
+        gh.answerNext(nil)
+        next(watcher, clock)
+        gh.answerNext(plainList)
+    }
+
+    /// A loaded watcher whose checks then failed twice, so the hour without them started at `from`.
+    private func plainWatcher() -> (PullRequestWatcher, Clock, from: Date) {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        failChecks(watcher, clock)
+        return (watcher, clock, clock.now)
+    }
+
+    /// For each call made for `repository`, whether it asked for checks.
+    private func asked(_ repository: URL) -> [Bool] {
+        zip(gh.calls, gh.checked).filter { $0.0 == repository.path }.map(\.1)
+    }
+
+    @Test func callsThatWorkKeepAskingForChecks() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        for _ in 1...3 {
+            next(watcher, clock)
+            gh.answerNext(checkedJSON([passedRun]))
+        }
+        #expect(gh.checked == [true, true, true, true])
+        #expect(checks() == .success)
+    }
+
+    @Test func aFailedCallWithChecksIsFollowedByOneWithoutThem() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(number() == 8)
+        #expect(checks() == nil)
+        #expect(gh.calls.count == 2, "no extra call")
+        next(watcher, clock, after: PullRequestWatcher.interval - 1)
+        #expect(gh.calls.count == 2)
+        next(watcher, clock, after: 1)
+        #expect(gh.checked == [true, true, false])
+        #expect(number() == 8, "the number stays while gh is asked again")
+        gh.answerNext(ghJSON([(9, "main", false)]))
+        #expect(number() == 9)
+        #expect(checks() == nil)
+    }
+
+    @Test func aRowStartedAfterAFailedCallWithChecksSeesTheKeptNumber() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        start("b", in: f.dir("one/sub"))
+        watcher.refresh()
+        #expect(number("b") == 8)
+        #expect(checks("b") == nil)
+    }
+
+    @Test func aFailedCallWithoutChecksClearsTheNumbersAndAsksForChecksAgain() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true])
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure, "a failure without the checks too is not held against them")
+    }
+
+    @Test func oneFailureThenRecoveryAsksForTheChecksAgainAndTheVerdictReturns() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        #expect(checks() == nil)
+        next(watcher, clock, after: PullRequestWatcher.interval - 1)
+        #expect(gh.calls.count == 3, "the retry waits for the floor")
+        next(watcher, clock, after: 1)
+        #expect(gh.checked == [true, true, false, true])
+        #expect(number() == 8)
+        #expect(checks() == nil, "no verdict until the retry answers")
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure)
+    }
+
+    @Test func aSecondFailureLeavesTheChecksOutForTheHour() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        failChecks(watcher, clock)
+        #expect(number() == 8)
+        #expect(checks() == nil)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, false, false])
+    }
+
+    @Test func aCallWithChecksThatWorksForgetsTheEarlierFailure() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        gh.answerNext(checkedJSON([passedRun]))
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, true, false, true])
+    }
+
+    @Test func aFailureWithoutChecksAfterTheRetryForgetsBothFailures() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(number() == 8)
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, false, true, false, true])
+    }
+
+    @Test func aRepositoryThatAnswersOnlyWithoutChecksIsAskedThatWayForAnHour() {
+        let (watcher, clock, from) = plainWatcher()
+        #expect(PullRequestWatcher.withoutChecksInterval == 3600)
+        // Stops far enough short of the hour for the floor to allow a call a second before it ends.
+        while clock.now.addingTimeInterval(2 * PullRequestWatcher.interval) < from.addingTimeInterval(3599) {
+            next(watcher, clock)
+            #expect(gh.checked.last == false)
+            gh.answerNext(plainList)
+            #expect(number() == 8)
+        }
+        clock.now = from.addingTimeInterval(3599)
+        watcher.refresh()
+        #expect(gh.checked.last == false, "a later success does not restart the hour")
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        #expect(gh.checked.last == true)
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(checks() == .failure)
+        next(watcher, clock)
+        #expect(gh.checked.last == true)
+    }
+
+    @Test(arguments: [(3599.0, false), (3600.0, true)])
+    func theHourEndsExactlyOnTheHour(seconds: Double, asksForChecks: Bool) {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock, after: seconds)
+        #expect(gh.checked == [true, true, false, true, false, asksForChecks])
+    }
+
+    @Test(arguments: [(3599.0, false), (3600.0, true)])
+    func afterTheHourOneFailureStartsTheHourAgain(seconds: Double, asksForChecks: Bool) {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval)
+        gh.answerNext(nil)
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        #expect(checks() == nil)
+        next(watcher, clock, after: seconds)
+        #expect(gh.checked.suffix(3) == [true, false, asksForChecks])
+    }
+
+    @Test func afterTheHourACallWithChecksThatWorksForgetsTheFailures() {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval)
+        gh.answerNext(checkedJSON([passedRun]))
+        #expect(checks() == .success)
+        failChecks(watcher, clock)
+        next(watcher, clock)
+        #expect(gh.checked.suffix(3) == [true, false, true])
+    }
+
+    @Test func aClockSetBackEndsTheHourAndTheNextOneCountsFromThere() {
+        let (watcher, clock, from) = plainWatcher()
+        clock.now = from.addingTimeInterval(-86400)
+        watcher.refresh()
+        #expect(gh.checked.last == true)
+        gh.answerNext(nil)
+        next(watcher, clock)
+        #expect(gh.checked.last == false)
+        gh.answerNext(plainList)
+        #expect(checks() == nil)
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval - 1)
+        #expect(gh.checked.last == false)
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        #expect(gh.checked.last == true, "an hour after the new start, long before the old one")
+    }
+
+    @Test func theNumbersDoNotBlinkWhenTheChecksStillFailAfterTheHour() {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock, after: PullRequestWatcher.withoutChecksInterval)
+        #expect(gh.checked.last == true)
+        #expect(number() == 8)
+        gh.answerNext(nil)
+        #expect(number() == 8)
+        next(watcher, clock)
+        #expect(gh.checked.last == false)
+        #expect(number() == 8)
+    }
+
+    @Test func aFailureInsideTheHourClearsTheNumbersAndStaysWithoutChecks() {
+        let (watcher, clock, _) = plainWatcher()
+        next(watcher, clock)
+        gh.answerNext(nil)
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        next(watcher, clock)
+        #expect(gh.checked.last == false)
+        gh.answerNext(plainList)
+        #expect(number() == 8)
+    }
+
+    @Test func switchingOffAndOnForgetsThatARepositoryFailedWithChecks() {
+        let (watcher, _, _) = plainWatcher()
+        watcher.enabled = false
+        watcher.enabled = true
+        #expect(gh.checked == [true, true, false, true, false, true])
+
+        gh.answerNext(nil)                 // now only "the next call leaves them out"
+        watcher.enabled = false
+        watcher.enabled = true
+        #expect(gh.checked == [true, true, false, true, false, true, true])
+    }
+
+    @Test func switchingOffAndOnForgetsOneEarlierFailure() {
+        let (watcher, clock) = loadedWatcher(passedRun)
+        failChecks(watcher, clock)
+        watcher.enabled = false
+        watcher.enabled = true
+        gh.answerNext(nil)
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        #expect(gh.checked == [true, true, false, true, false, true], "that failure was the first again")
+    }
+
+    @Test func eachRepositoryCountsItsOwnFailures() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        start("b", in: main2)
+        watcher.expanded = true
+        gh.answerNext(nil)                             // one: first failure
+        gh.answerNext(checkedJSON([passedRun]))        // two
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        gh.answerNext(nil)                             // two: first failure
+        next(watcher, clock)
+        gh.answerNext(nil)                             // one: second failure
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        gh.answerNext(plainList)                       // one: the hour starts
+        gh.answerNext(checkedJSON([failedRun]))        // two: recovers
+        #expect(checks("a") == nil)
+        #expect(checks("b") == .failure)
+        next(watcher, clock)
+        gh.answerNext(plainList)                       // one, inside its hour
+        #expect(asked(main1) == [true, false, true, false, false])
+        #expect(asked(main2) == [true, true, false, true, true])
+    }
+
+    @Test func onlyTheRepositoryThatFailedIsAskedWithoutChecks() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        start("b", in: main2)
+        watcher.expanded = true
+        gh.answerNext(nil)
+        gh.answerNext(plainList)
+        next(watcher, clock)
+        gh.answerNext(plainList)
+        gh.answerNext(plainList)
+        #expect(gh.calls == [main1.path, main2.path, main1.path, main2.path])
+        #expect(gh.checked == [true, true, false, true])
+    }
+
+    @Test func aBranchChangeShowsOnlyTheNewBranchsVerdict() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        watcher.expanded = true
+        gh.answerNext(ghJSON([(8, "main", false)], extra: rollup([failedRun])))
+        watcher.expanded = false
+        #expect(checks() == .failure)
+        f.write("ref: refs/heads/other\n", "one/.git/HEAD")
+        store.refreshCheckouts()
+        #expect(store.sessions["a"]?.branch == "other")
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        f.write("ref: refs/heads/main\n", "one/.git/HEAD")
+        store.refreshCheckouts()
+        #expect(checks() == .failure)
+        clock.now = bound
+        f.write("ref: refs/heads/other\n", "one/.git/HEAD")
+        store.refreshCheckouts()
+        f.write("ref: refs/heads/main\n", "one/.git/HEAD")
+        store.refreshCheckouts()
+        watcher.refresh()
+        #expect(number() == 8)
+        #expect(checks() == nil, "switching back does not revive an expired verdict")
+    }
+
+    @Test func switchingOffDuringARequestKeepsItsVerdictOut() {
+        let (watcher, clock) = makeWatcher()
+        start("a", in: main1)
+        watcher.expanded = true
+        gh.answerNext(checkedJSON([passedRun]))
+        clock.now = t0.addingTimeInterval(PullRequestWatcher.interval)
+        watcher.refresh()
+        #expect(gh.calls.count == 2)
+        watcher.enabled = false
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        gh.answerNext(checkedJSON([failedRun]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        #expect(gh.calls.count == 2)
     }
 
     @Test func aRowWithNoCheckoutCausesNoCall() {
