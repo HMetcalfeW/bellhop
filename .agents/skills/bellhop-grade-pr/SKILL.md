@@ -110,11 +110,23 @@ the brief:
 - `bellhop-hook` never prints and always exits 0. Hook installers stay reversible.
 - UI follows the Design section of AGENTS.md; new shots have committed PNGs in `docs/screens`.
 
-Post it: `gh pr comment "$n" --body-file <review.md>`. First line: `Review (<session>) of <short
-head>: MERGE | MERGE AFTER FIXES | DO NOT MERGE`. Comments show under the account owner's name, so
-also put the comment URL in the item's Next step: `ws next <id> "<verdict>: <comment URL>"`. Only the
-claim's holder can change the Next step or the state, so if the author has not handed the item to
-you (`ws handover`, step 8), record it with `ws log <id> "<verdict>: <comment URL>"` instead.
+Post it with `gh pr comment "$n" --body-file <review.md>`. Use `Review (<session>) of <short head> — <status>`
+as the first line. Use **Changes requested** for open high or medium findings, related lows per
+step 6, or failed checks that need code changes. These required fixes take precedence over pending
+checks. Use **Checks pending** when grading requirements are outstanding and no required fixes
+remain. Use **Review complete** once all grading requirements pass on that head and no required
+fixes remain.
+Name any required fixes or pending prerequisites in the comment.
+Comments show under the account owner's name, so also put the comment URL in the item's Next step
+with `ws next <id> "<status>: <comment URL>"`. Only the claim's holder can change the Next step or the
+state, so if the author has not handed the item to you (`ws handover`, step 8), record it with
+`ws log <id> "<status>: <comment URL>"` instead.
+
+When pending checks finish on the same head, edit only a review your own session posted. Use the
+recorded review's comment ID to verify its session, head and current text first. Never select the
+account's last comment. If another session posted it, or the edit cannot be verified, post an update
+linking to the recorded review and record the new URL in the workstream. For a verified edit, update
+the workstream entry with the new status. For a new head, start at step 1 and grade that revision.
 
 ## 6. Fixes
 
