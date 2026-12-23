@@ -1550,7 +1550,8 @@ struct ExpandedView: View {
                 SessionFinderView(ui: ui, results: matches, now: now)
             } else {
                 ForEach(ui.visibleNotices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
-                ApprovalBlock(ui: ui, sessions: sessions, display: approvalDisplay, presentation: approval, jumpOrder: jumpOrder)
+                ApprovalBlock(ui: ui, sessions: sessions, display: approvalDisplay, presentation: approval,
+                              jumpOrder: jumpOrder, referenceDate: referenceDate)
                 if ui.destination == .signals {
                     PinnedSignalsView(signals: signals, ui: ui, now: now, height: height)
                 } else if !brief.isEmpty {
@@ -1636,7 +1637,7 @@ struct ExpandedView: View {
                             .id(IslandTarget.historyToggle)
                     }
                     ForEach(Array(recent.rows.enumerated()), id: \.element.id) { i, h in
-                        HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i + 1)
+                        HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i + 1, referenceDate: referenceDate)
                             .id(IslandTarget.resume(h.id))
                     }
                     if recent.more {
@@ -2087,7 +2088,7 @@ struct SessionRow: View {
                     ActionLine(attention: a, approvalReference: approvalReference)
                         .frame(height: 16).padding(.top, compact ? 1 : 6)
                 } else if !inPeek, Metrics.hasChildren(s) {
-                    ChildLine(session: s).frame(height: 16).padding(.top, compact ? 1 : 4)
+                    ChildLine(session: s, referenceDate: referenceDate).frame(height: 16).padding(.top, compact ? 1 : 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -2281,12 +2282,17 @@ struct ActivityLine: View {
 /// Background shells: one line, at most three items, then "+n".
 struct ChildLine: View {
     let session: AgentSession
+    var referenceDate: Date?
+
+    func childView(for item: RowText.ChildItem) -> ChildItemView {
+        ChildItemView(item: item, referenceDate: referenceDate)
+    }
 
     var body: some View {
         let kids = RowText.children(session, includeRunningAgents: false)
         HStack(spacing: 14) {
             ForEach(kids.items) { item in
-                ChildItemView(item: item)
+                childView(for: item)
                     .transition(.opacity)
             }
             if kids.overflow > 0 {
@@ -2300,6 +2306,9 @@ struct ChildLine: View {
 
 struct ChildItemView: View {
     let item: RowText.ChildItem
+    var referenceDate: Date?
+
+    var elapsed: Elapsed { Elapsed(since: item.since, size: 10.5, referenceDate: referenceDate) }
 
     var body: some View {
         let agent = item.kind == .agent
@@ -2312,7 +2321,7 @@ struct ChildItemView: View {
                 .foregroundStyle(Theme.text2)
                 .lineLimit(1)
                 .truncationMode(agent ? .tail : .middle)
-            Elapsed(since: item.since, size: 10.5).fixedSize()
+            elapsed.fixedSize()
         }
         .layoutPriority(agent ? 1 : 0)
     }
@@ -2358,10 +2367,13 @@ struct HistoryRow: View {
     let entries: [HistoryEntry]
     let ui: IslandUI
     var order = 0
+    var referenceDate: Date?
+
+    var relativeAge: String { Self.relative(entry.lastActive, now: referenceDate ?? Date()) }
 
     var body: some View {
         let hot = ui.hovered == .resume(entry.id)
-        let relative = Self.relative(entry.lastActive)
+        let relative = relativeAge
         let meta = RowText.historyMetaText(
             title: entry.title, full: RowText.historyMeta(entry, in: entries, relative: relative),
             short: RowText.historyMetaShort(entry, relative: relative), width: Metrics.historyColumn,

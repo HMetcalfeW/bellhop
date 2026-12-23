@@ -17,25 +17,28 @@ extension Snapshot {
         case settings(SettingsModel)
     }
 
-    @MainActor static func writeStatusItemShots(_ out: URL, full: SessionStore, recent: HistoryStore) {
+    @MainActor static func writeStatusItemShots(_ out: URL, full: SessionStore, recent: HistoryStore, now: Date) {
         func url(_ name: String) -> URL { out.appendingPathComponent("\(name).png") }
-        writeStatusItemShot(url("16-status-item-idle"), content: StatusItemContent.make([], now: Date()), panel: .none)
-        writeStatusItemShot(url("16-status-item-needs-you"), content: StatusItemContent.make(full.ordered, now: Date()), panel: .none)
-        writeStatusItemShot(url("16-status-item-panel"), content: StatusItemContent.make(full.ordered, now: Date()),
-                            panel: .island(store: full, history: recent, mode: .expanded, peek: nil))
+        let idle = StatusItemContent.make([], now: now)
+        let active = StatusItemContent.make(full.ordered, now: now)
+        let pendingUpdate = StatusItemContent.make(full.ordered, now: now, pendingUpdate: updateOffer)
+        writeStatusItemShot(url("16-status-item-idle"), content: idle, panel: .none, now: now)
+        writeStatusItemShot(url("16-status-item-needs-you"), content: active, panel: .none, now: now)
+        writeStatusItemShot(url("16-status-item-panel"), content: active,
+                            panel: .island(store: full, history: recent, mode: .expanded, peek: nil), now: now)
         writeStatusItemShot(url("16-status-item-update-idle"),
-                            content: StatusItemContent.make([], now: Date(), pendingUpdate: updateOffer), panel: .none)
+                            content: StatusItemContent.make([], now: now, pendingUpdate: updateOffer), panel: .none, now: now)
         writeStatusItemShot(url("16-status-item-notice"),
-                            content: StatusItemContent.make(full.ordered, now: Date(), pendingUpdate: updateOffer),
+                            content: pendingUpdate,
                             panel: .island(store: full, history: recent, mode: .expanded, peek: nil,
-                                           notices: [updateNotice(.available(updateOffer))]))
-        writeStatusItemShot(url("16-status-item-peek"), content: StatusItemContent.make(full.ordered, now: Date()),
-                            panel: .island(store: full, history: recent, mode: .peek, peek: "d2"))
-        writeStatusItemShot(url("16-status-item-settings"), content: StatusItemContent.make(full.ordered, now: Date()),
-                            panel: .settings(SettingsModel.demo(SettingsDemoState.main)))
+                                           notices: [updateNotice(.available(updateOffer))]), now: now)
+        writeStatusItemShot(url("16-status-item-peek"), content: active,
+                            panel: .island(store: full, history: recent, mode: .peek, peek: "d2"), now: now)
+        writeStatusItemShot(url("16-status-item-settings"), content: active,
+                            panel: .settings(SettingsModel.demo(SettingsDemoState.main)), now: now)
     }
 
-    @MainActor private static func writeStatusItemShot(_ url: URL, content: StatusItemContent, panel: StatusPanel) {
+    @MainActor private static func writeStatusItemShot(_ url: URL, content: StatusItemContent, panel: StatusPanel, now: Date) {
         let w = statusCanvasWidth, bar = plainMenuBar
         let ui = IslandUI()
         ui.notch = CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight)
@@ -50,7 +53,7 @@ extension Snapshot {
             for notice in notices { ui.notices.raise(notice) }
             ui.peekGeneration = 1
             let sessions = store.ordered
-            body = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, Metrics.historyShown(history, sessions))
+            body = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, Metrics.historyShown(history, sessions), now: now)
         case .settings(let model):
             ui.mode = .expanded
             body = SettingsView.bodySize(notch: ui.notch, pageHeight: model.pageHeight)
@@ -76,7 +79,7 @@ extension Snapshot {
             case .none:
                 EmptyView()
             case .island(let store, let history, _, _, _):
-                IslandView(store: store, history: history, ui: ui)
+                IslandView(store: store, history: history, ui: ui, referenceDate: now)
                     .frame(width: panelSize.width, height: h - bar, alignment: .top)
                     .offset(x: placed?.minX ?? 0, y: bar)
             case .settings(let model):

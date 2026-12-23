@@ -3,6 +3,125 @@ import Testing
 @testable import Bellhop
 
 @Suite @MainActor struct SnapshotClockTests {
+    @Test(arguments: [0.0, 75.0])
+    func navigationFixturesUseTheSameClockForEventsAndDisplay(offset: TimeInterval) throws {
+        let fixtures = soundTempDir("snapshot-clock")
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        let clock = Snapshot.fixtureDate.addingTimeInterval(offset)
+        let (shots, full, recent) = try Snapshot.fixtures(now: clock, root: fixtures)
+        #expect(shots.allSatisfy { $0.referenceDate == clock })
+
+        for (name, id, updatedAgo) in [("11-peek-long-title", "l1", 20.0), ("17-peek-smart-long-title", "m4", 15.0)] {
+            let shot = try #require(shots.first { $0.name == name })
+            #expect(shot.peek == id)
+            let view = shot.island(ui: IslandUI())
+            let now = try #require(view.referenceDate)
+            let session = try #require(view.store.sessions[id])
+            #expect(session.displayTitle == Snapshot.longTitle)
+            #expect(now.timeIntervalSince(session.startedAt) == 9 * 60)
+            #expect(Elapsed.format(now.timeIntervalSince(session.updatedAt)) == "\(Int(updatedAgo))s")
+        }
+
+        let sameFolder = try #require(shots.first { $0.name == "11-peek-same-folder-long-title" })
+        let peers = sameFolder.store.ordered
+        #expect(peers.count == 4)
+        let ages: [(id: String, seconds: TimeInterval, label: String)] = [
+            ("f1", 12_120, "3h22"), ("f2", 9_840, "2h44"),
+            ("f3", 8_640, "2h24"), ("f4", 8_610, "2h23"),
+        ]
+        for (id, seconds, label) in ages {
+            let session = try #require(sameFolder.store.sessions[id])
+            #expect(sameFolder.referenceDate.timeIntervalSince(session.startedAt) == seconds)
+            #expect(Elapsed.format(sameFolder.referenceDate.timeIntervalSince(session.phaseSince)) == label)
+        }
+        let tags = RowLabels(peers, timeZone: TimeZone(secondsFromGMT: 0)!, locale: Locale(identifier: "en_GB")).tags
+        let firstStart = offset == 0 ? "08:02" : "08:03"
+        let secondStart = offset == 0 ? "08:40" : "08:41"
+        #expect(tags["f1"] == "started \(firstStart)")
+        #expect(tags["f2"] == "started \(secondStart)")
+        #expect(tags["f3"]?.hasPrefix("id ") == true)
+        #expect(tags["f4"]?.hasPrefix("id ") == true)
+
+        let liveRecovery = try #require(shots.first { $0.name == "11-jump-recovery-closed" })
+        let recentRecovery = try #require(shots.first { $0.name == "12-recent-recovery" })
+        #expect(liveRecovery.recovery == .codexTerminalClosed && !liveRecovery.recentRecovery)
+        #expect(recentRecovery.recovery == .codexCommandMissing && recentRecovery.recentRecovery)
+        #expect(liveRecovery.store === full && recentRecovery.history === recent)
+        let entries = recentRecovery.history.entries
+        let historyUI = IslandUI()
+        let historyView = recentRecovery.island(ui: historyUI)
+        #expect(historyView.referenceDate == clock)
+        #expect(entries.prefix(2).map {
+            HistoryRow(entry: $0, entries: entries, ui: historyUI, referenceDate: historyView.referenceDate).relativeAge
+        } == ["12m ago", "3h ago"])
+        let live = try #require(liveRecovery.store.sessions["d1"])
+        #expect(clock.timeIntervalSince(live.startedAt) == 20 * 60)
+        let child = try #require(RowText.children(live, includeRunningAgents: false).items.first { $0.id == "s:sh1" })
+        let childElapsed = ChildLine(session: live, referenceDate: liveRecovery.referenceDate).childView(for: child).elapsed
+        let childClock = try #require(childElapsed.referenceDate)
+        #expect(childClock == clock)
+        #expect(Elapsed.format(childClock.timeIntervalSince(childElapsed.since)) == "40s")
+        #expect(!StatusItemContent.make(full.ordered, now: clock).isIdle)
+    }
+
+    @Test(arguments: [0.0, 75.0])
+    func approvalAndAppearanceFixturesKeepTheirRelativeTimes(offset: TimeInterval) throws {
+        let fixtures = soundTempDir("snapshot-clock")
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        let clock = Snapshot.fixtureDate.addingTimeInterval(offset)
+        let catalog = try Snapshot.fixtures(now: clock, root: fixtures).shots
+        let realNotch = try #require(catalog.first { $0.name == "17-approval-real-notch" })
+        #expect(realNotch.approval?.notch == ApprovalDemo.realNotch.notch)
+        let statusItem = Snapshot.approvalStatusItemShot(now: clock, privacy: .details)
+        for shot in [realNotch, statusItem] {
+            let view = shot.island(ui: IslandUI())
+            let now = try #require(view.referenceDate)
+            let approval = shot.approvalDisplay()
+            let requestedAt = try #require(approval.since["r0"])
+            let session = try #require(view.store.sessions["p1"])
+            #expect(now == clock)
+            #expect(approval.armed && approval.waiting == ["p1"])
+            #expect(requestedAt == session.updatedAt)
+            #expect(Elapsed.format(now.timeIntervalSince(requestedAt)) == "12s")
+            #expect(now.timeIntervalSince(session.startedAt) == 15 * 60)
+        }
+
+        let queue = try #require(catalog.first { $0.name == ApprovalDemo.queue.fileName })
+        let ui = IslandUI()
+        ui.mode = queue.mode
+        ui.approval = queue.approvalDisplay()
+        let sessions = queue.store.ordered
+        let presentation = ApprovalListPresentation(ui, sessions: sessions)
+        let block = ApprovalBlock(ui: ui, sessions: sessions, display: ui.approval, presentation: presentation,
+                                  jumpOrder: sessions.map(\.id), referenceDate: queue.island(ui: ui).referenceDate)
+        let labels = RowLabels(sessions)
+        let open = try #require(ui.approval.open)
+        let stub = try #require(presentation.stubs.first { $0.id == "r2" })
+        let cardElapsed = try #require(block.card(for: open, labels: labels).elapsed)
+        let stubElapsed = try #require(block.stubRow(for: stub, labels: labels).elapsed)
+        for (elapsed, expected) in [(cardElapsed, "40s"), (stubElapsed, "31s")] {
+            let now = try #require(elapsed.referenceDate)
+            #expect(now == clock)
+            #expect(Elapsed.format(now.timeIntervalSince(elapsed.since)) == expected)
+        }
+
+        let appearance = Snapshot.appearanceStore(now: clock)
+        #expect(appearance.ordered.filter { $0.id.hasPrefix("surface-") }.count == 10)
+        let firstSurface = try #require(appearance.sessions["surface-0"])
+        let approval = ApprovalDemo.realNotch.display(sessions: appearance.ordered, at: clock)
+        #expect(clock.timeIntervalSince(firstSurface.startedAt) == 30)
+        #expect(approval.since["r0"] == appearance.sessions["p1"]?.updatedAt)
+
+        let usage = Snapshot.demoUsage(.staleAgy, now: clock, nearLimit: true, support: fixtures)
+        let claude = usage.summary(for: .claude, now: clock)
+        let window = try #require(claude.windows.first)
+        #expect(claude.status == .fresh)
+        #expect(UsageLabel.window(window, now: clock).full == "5h 8% left · resets in 2h 25m")
+        let agy = usage.summary(for: .agy, now: clock)
+        #expect(agy.status == .stale)
+        #expect(UsageLabel.detail(agy, now: clock) == "Stale · 1h ago")
+    }
+
     @Test func agentTreeShotsUseTheFixtureClockForElapsedTime() throws {
         let clock = Date(timeIntervalSince1970: 1_800_000_000)
         let store = try Snapshot.demoAgentTreeStore(now: clock)
@@ -139,9 +258,11 @@ import Testing
         #expect(shots.map(\.name) == ["13-new-task", "13-new-task-recovery", "13-new-task-claude-off"] + pickerShots)
         #expect(shots.map(\.recovery) == [nil, .tabUnavailable] + Array(repeating: nil, count: 1 + pickerShots.count))
         #expect(shots.dropFirst(3).map(\.newTaskState) == NewTaskDemo.allCases.filter { $0 != .codexDefault })
-        let clock = Date(timeIntervalSince1970: 1_800_000_000)
-        for shot in shots {
-            #expect(shot.island(ui: IslandUI()).referenceDate == clock)
-        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)!
+        formatter.dateFormat = "EEE HH:mm"
+        #expect(formatter.string(from: Snapshot.fixtureDate) == Snapshot.Backdrop.clockLabel)
+        #expect(shots.allSatisfy { $0.island(ui: IslandUI()).referenceDate == Snapshot.fixtureDate })
     }
 }
