@@ -1,3 +1,4 @@
+import BellhopSupport
 import SwiftUI
 
 struct AgentTreeDisclosure: Equatable {
@@ -26,6 +27,7 @@ struct AgentTreeLayout {
     static let detailHeight: CGFloat = 22
     private static let indentPerLevel: CGFloat = 14
     private static let indentBudget: CGFloat = 196
+
     struct Row: Identifiable {
         let node: SubagentNode
         let sessionID: String
@@ -35,6 +37,7 @@ struct AgentTreeLayout {
         let isOpen: Bool
         let isWaiting: Bool
         let isPossiblyStale: Bool
+        var detailIdentity: String? = nil
 
         var id: String { node.id }
         var parentID: String? { parent?.id }
@@ -66,11 +69,9 @@ struct AgentTreeLayout {
             let agent = node.agent
             let activity = agent.tool.map { [$0.name, $0.summary].filter { !$0.isEmpty }.joined(separator: " · ") }
             let role = Subagent.meaningful(agent.type)
-            let roleOnly = harness == "codex" && AgentTreeLayout.workerTitle(agent) == nil && role != nil
-            let identity = roleOnly ? "Thread \(AgentTreeLayout.identitySuffix(agent))" : nil
             var shown = Set([fullName])
             let text = [agent.modelLabel, effortText, Subagent.meaningful(agent.nickname),
-                        role, identity, activity]
+                        role, detailIdentity, activity]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty && shown.insert($0).inserted }.joined(separator: " · ")
             return text.isEmpty ? "No activity details" : text
@@ -110,12 +111,14 @@ struct AgentTreeLayout {
         var running = session
         running.subagents = agents
         let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? []) : []
+        let fitted: [Row]
         if let frozenHeight {
             let held = frozen?.treeRows[session.id] ?? []
-            rows = Self.rows(visible.filter { held.contains($0.id) }, fitting: frozenHeight - Self.summaryHeight)
+            fitted = Self.rows(visible.filter { held.contains($0.id) }, fitting: frozenHeight - Self.summaryHeight)
         } else {
-            rows = visible
+            fitted = visible
         }
+        rows = session.agent == "codex" ? Self.withThreadDetails(fitted) : fitted
         let deepest = rows.lazy.map(\.depth).max() ?? 0
         indentationStep = min(Self.indentPerLevel, Self.indentBudget / CGFloat(max(deepest, 1)))
     }
@@ -141,15 +144,56 @@ struct AgentTreeLayout {
         if let label = workerTitle(agent) ?? Subagent.meaningful(agent.type) {
             return label
         }
-        return harness == "codex" ? "Subagent \(identitySuffix(agent))" : "subagent"
+        if harness == "codex" {
+            return identitySuffix(agent, threadID: threadID(agent)).map { "Subagent \($0)" } ?? "Subagent"
+        }
+        return "subagent"
     }
 
     private static func workerTitle(_ agent: Subagent) -> String? {
         Subagent.meaningful(agent.taskName) ?? Subagent.meaningful(agent.description) ?? Subagent.meaningful(agent.nickname)
     }
 
-    private static func identitySuffix(_ agent: Subagent) -> String {
-        agent.displayIDSuffix ?? String(agent.id.suffix(6))
+    private static func threadID(_ agent: Subagent) -> String? {
+        if let id = CodexRollout.rolloutThreadID(agent.id) { return id.lowercased() }
+        guard !agent.id.isEmpty, !agent.id.contains("/"), !agent.id.contains("\\") else { return nil }
+        return String(agent.id.suffix(80))
+    }
+
+    private static func identitySuffix(_ agent: Subagent, threadID: String?) -> String? {
+        guard let threadID else { return nil }
+        if let suffix = agent.displayIDSuffix, !suffix.isEmpty, threadID.hasSuffix(suffix) { return suffix }
+        return String(threadID.suffix(6))
+    }
+
+    private static func withThreadDetails(_ visible: [Row]) -> [Row] {
+        let nameCounts = Dictionary(visible.map { ($0.name, 1) }, uniquingKeysWith: +)
+        let disambiguating = visible.indices.filter { index in
+            let agent = visible[index].node.agent
+            let roleOnly = workerTitle(agent) == nil && Subagent.meaningful(agent.type) != nil
+            return roleOnly || nameCounts[visible[index].name, default: 0] > 1
+        }
+        guard !disambiguating.isEmpty else { return visible }
+        let ids = visible.map { threadID($0.node.agent) }
+        var suffixes = visible.indices.map { index in
+            identitySuffix(visible[index].node.agent, threadID: ids[index]) ?? "row \(index + 1)"
+        }
+        while true {
+            let collisions = Dictionary(grouping: visible.indices, by: { suffixes[$0] }).values.filter { $0.count > 1 }
+            guard !collisions.isEmpty else { break }
+            for index in collisions.joined() {
+                let suffix = suffixes[index]
+                if let id = ids[index], id.hasSuffix(suffix), suffix.count < id.count {
+                    suffixes[index] = String(id.suffix(suffix.count + 1))
+                } else {
+                    // Missing or shared canonical IDs still need safe, distinct details.
+                    suffixes[index] = "\(suffix) · row \(index + 1)"
+                }
+            }
+        }
+        var rows = visible
+        for index in disambiguating { rows[index].detailIdentity = "Thread \(suffixes[index])" }
+        return rows
     }
 
     var summary: IslandTarget { .agentTree(sessionID) }

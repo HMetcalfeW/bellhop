@@ -619,6 +619,49 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(row.detailText == "\(model) · Explore")
     }
 
+    @Test func duplicateVisibleCodexNamesGetDistinctDetails() throws {
+        var first = agent("worker-1000001")
+        var second = agent("worker-2000002")
+        let visibleTitle = String(repeating: "Review ", count: 12)
+        first.taskName = visibleTitle + "parser"
+        second.taskName = visibleTitle + "fixtures"
+        var unique = agent("worker-3000003")
+        unique.taskName = "Verify replay"
+        var hidden = agent("worker-4000004")
+        hidden.taskName = unique.taskName
+        hidden.holds = false
+
+        let shown = rows([first, second, unique, hidden], harness: "codex", details: first.id)
+        let firstRow = try #require(shown.first { $0.id == first.id })
+        let secondRow = try #require(shown.first { $0.id == second.id })
+        let uniqueRow = try #require(shown.first { $0.id == unique.id })
+        #expect(firstRow.name == secondRow.name)
+        #expect(firstRow.detailText == "Explore · Thread 000001")
+        #expect(secondRow.detailText == "Explore · Thread 000002")
+        #expect(uniqueRow.detailText == "Explore")
+        #expect(firstRow.accessibilityValue(at: at(1)).contains("Thread 000001"))
+        #expect(!secondRow.accessibilityValue(at: at(1)).contains("Thread"))
+    }
+
+    @Test func rolloutPathIdentitiesUseDistinctCanonicalThreadSuffixes() throws {
+        let first = "/private/rollout-00000000-0000-0000-0000-000001000000.jsonl"
+        let second = "/private/rollout-00000000-0000-0000-0000-000002000000.jsonl"
+        let unknown = "/private/rollout-incomplete.jsonl"
+        let agents = [first, second, unknown].map { Subagent(id: $0, type: "worker", description: nil) }
+        let shown = rows(agents, harness: "codex", details: first)
+        let firstRow = try #require(shown.first { $0.id == first })
+        let secondRow = try #require(shown.first { $0.id == second })
+        let unknownRow = try #require(shown.first { $0.id == unknown })
+        #expect(firstRow.detailText == "Thread 1000000")
+        #expect(secondRow.detailText == "Thread 2000000")
+        #expect(unknownRow.detailText.hasPrefix("Thread row "))
+        #expect(shown.allSatisfy { row in
+            [row.fullName, row.detailText, row.accessibilityValue(at: at(1))].allSatisfy {
+                !$0.contains("/private") && !$0.contains(".jsonl")
+            }
+        })
+    }
+
     @Test func theDetailOnlyIncludesKnownMetadata() throws {
         let modelOnly = try #require(rows([agent("a", model: "claude-haiku-5-5")]).first)
         #expect(modelOnly.detailText == "Haiku 5.5 · Explore")

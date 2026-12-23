@@ -26,7 +26,7 @@ import Testing
             let session = try #require(view.store.sessions["tree"])
             parentTimes.append(Elapsed.format(now.timeIntervalSince(session.phaseSince)))
         }
-        #expect(Array(parentTimes.prefix(5)) == ["4m", "4m", "4m", "15s", "15s"])
+        #expect(parentTimes == ["4m", "4m", "4m", "15s", "15s", "4m"])
 
         let iris = try #require(shots.first { $0.name == "15-codex-agents-iris" })
         #expect(iris.mode == .expanded)
@@ -54,10 +54,15 @@ import Testing
 
         let stale = try #require(shots.first { $0.name == "15-codex-agents-possibly-stale" })
         let staleSession = try #require(stale.store.sessions["tree"])
+        let freshness = SessionReadout.freshness(at: staleSession.updatedAt, now: clock)
+        #expect(RowText.sessionAge(freshness) == "31m")
+        #expect(staleSession.possiblyStaleApproval && staleSession.attentionFrom == "ux")
         let staleTree = AgentTreeLayout(session: staleSession, disclosure: try #require(stale.tree))
         #expect(staleTree.summaryText == "1 waiting · 5 working · Possibly stale")
         let staleWorker = try #require(staleTree.rows.first { $0.id == "ux" })
         #expect(staleWorker.name == "interface-accessibility-and-keyboard-navigation-review")
+        let staleWorkerStarted = try #require(staleWorker.startedAt)
+        #expect(Elapsed.format(clock.timeIntervalSince(staleWorkerStarted)) == "30m")
         #expect(staleWorker.stateText == "Waiting · Possibly stale")
         #expect(staleWorker.isOpen)
     }
