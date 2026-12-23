@@ -466,28 +466,29 @@ enum AgentTopics {
         var keyAction = detail.map(AgentsAction.open)
         if case .toggle? = row.action { keyAction = row.action }
         let review = reviewStatus(row.id.setting, snapshot, stale: stale)
-        let readIssue = reviewReadIssue(snapshot, stale: stale)
-        let permissionReadIssue = topic(of: row.id) == .permissions ? readIssue : nil
-        let conflict = review?.issue == .policyConflict
-        let uncertain = review?.issue != nil || readIssue != nil
-        let lastKnown = uncertain && !conflict ? lastKnownWarning(row.warning) : nil
-        let savedWarning = conflict ? row.warning.flatMap(AgentRows.phrase).map { "Saved · \($0)." } : nil
+        let permissionReadIssue = topic(of: row.id) == .permissions ? reviewReadIssue(snapshot, stale: stale) : nil
+        let issue = review?.issue ?? permissionReadIssue
+        let warning = qualifiedWarning(row.warning, issue: issue)
+        let conflict = issue == .policyConflict
         if review != nil || permissionReadIssue != nil {
             let value = review?.value ?? "Unknown"
-            let origin = review?.issue == nil && permissionReadIssue == nil ? row.origin : nil
+            let origin = issue == nil ? row.origin : nil
+            let dot = issue == nil || warning != nil ? row.warning : nil
             row = AgentRow(id: row.id, label: review?.title ?? row.label, value: value, fullValue: value,
                            valueIsUnset: review?.isDefault == true, origin: origin,
-                           warning: row.warning, locked: row.locked, opens: row.opens,
+                           warning: dot, locked: row.locked, opens: row.opens,
                            control: row.control, enabled: row.enabled, saving: row.saving)
         }
         let text = review?.topicSentence ?? permissionReadIssue?.sentence ?? explanation(row.id, snapshot)
         let showsLock = permissionReadIssue == nil
-        return AgentTopicRow(row: row, explanation: text, lastKnownWarning: lastKnown, savedWarning: savedWarning,
-                             showsLock: showsLock, detail: detail, keyAction: keyAction)
+        return AgentTopicRow(row: row, explanation: text, lastKnownWarning: conflict ? nil : warning,
+                             savedWarning: conflict ? warning : nil, showsLock: showsLock, detail: detail,
+                             keyAction: keyAction)
     }
 
-    private static func lastKnownWarning(_ warning: AgentWarning?) -> String? {
-        warning.flatMap(AgentRows.phrase).map { "Last known · \($0)." }
+    private static func qualifiedWarning(_ warning: AgentWarning?, issue: ReviewIssue?) -> String? {
+        guard let issue, let phrase = warning.flatMap(AgentRows.phrase) else { return nil }
+        return "\(issue == .policyConflict ? "Saved" : "Last known") · \(phrase)."
     }
 
     private static func explanation(_ id: HarnessRowID, _ snapshot: HarnessSnapshot) -> String? {
@@ -527,6 +528,8 @@ enum AgentTopics {
         var fixed: String?
         if case .fixed(let text) = setting.read { fixed = text }
         let review = reviewStatus(setting.id, snapshot, stale: stale)
+        let issue = review?.issue ?? permissionReadIssue
+        let warning = qualifiedWarning(reading.flatMap { AgentRows.warning($0, in: snapshot) }, issue: issue)
         let header = headerTitle(review?.title ?? AgentRows.clean(setting.label))
         let label = review?.title ?? AgentRows.rowLabel(setting, id.instance)
         let settingSources = fixed == nil ? AgentRows.settingSources(setting, reading, in: snapshot) : []
@@ -534,18 +537,16 @@ enum AgentTopics {
         let valueSentence: String?
         if let review {
             sources = reviewSources(settingSources, review, id: setting.id)
-            valueSentence = review.detailSentence
+            valueSentence = review.detailSentence(warning: warning)
         } else if let permissionReadIssue {
             sources = settingSources.filter { $0.status != .unset }.map {
                 AgentSource(layer: $0.layer, value: $0.value, note: "Unconfirmed")
             }
-            let warning = lastKnownWarning(reading.flatMap { AgentRows.warning($0, in: snapshot) })
             valueSentence = warning.map { "\($0) \(permissionReadIssue.sentence)" } ?? permissionReadIssue.sentence
         } else {
             sources = settingSources.map(\.display)
             valueSentence = fixed ?? sentenceInEffect(setting.id, reading?.value, snapshot)
         }
-        let unconfirmed = permissionReadIssue != nil || review?.issue != nil
         return AgentDetailPage(
             headerTitle: header, heading: label == header ? nil : label, group: setting.group,
             meta: meta(harness, folder), metaNote: note,
@@ -555,7 +556,7 @@ enum AgentTopics {
             reviewVisibility: review == nil ? nil : reviewVisibility(snapshot),
             timing: timing(setting, body),
             sources: sources,
-            overrideNote: unconfirmed ? nil : overrideNote(setting, reading, snapshot), body: body)
+            overrideNote: issue == nil ? overrideNote(setting, reading, snapshot) : nil, body: body)
     }
 
     private static func detailExplanation(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot, confirmed: Bool) -> String {
@@ -668,9 +669,12 @@ enum AgentTopics {
             return parts.isEmpty ? nil : parts.joined(separator: " ")
         }
 
-        var detailSentence: String? {
-            let reason = issue.map { "Saved setting unknown. \($0.sentence)" }
-            let parts = [reason, sentence, disclosure, caution].compactMap { $0 }
+        func detailSentence(warning: String?) -> String? {
+            let reason = issue.map {
+                let uncertainty = $0 == .policyConflict ? "Effective setting unknown." : "Saved setting unknown."
+                return "\(uncertainty) \($0.sentence)"
+            }
+            let parts = [warning, reason, sentence, disclosure, caution].compactMap { $0 }
             return parts.isEmpty ? nil : parts.joined(separator: " ")
         }
     }

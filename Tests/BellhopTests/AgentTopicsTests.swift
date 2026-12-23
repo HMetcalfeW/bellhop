@@ -1026,6 +1026,68 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(details.sources.first?.note == "Unconfirmed")
     }
 
+    @Test func anUnconfirmedPermissionRowHidesACautionWithoutAWarningLabel() throws {
+        let hidden = reading("claude.warningHidden", .bool(true))
+        var snapshot = snap(.claude, [hidden])
+        let fresh = try #require(reviewRow(hidden.id, in: snapshot))
+        #expect(fresh.row.warning == .caution)
+
+        for stale in [true, false] {
+            if !stale {
+                snapshot.files = [HarnessFile(layer: .project, path: "/folder/.claude/settings.json", state: "invalid")]
+            }
+            let row = try #require(reviewRow(hidden.id, in: snapshot, stale: stale))
+            #expect(row.row.value == "Unknown")
+            #expect(row.row.warning == nil)
+            #expect(row.lastKnownWarning == nil)
+            #expect(AgentsTopicRowView.spoken(row) == (stale ? "Unknown, The latest read failed."
+                : "Unknown, A settings file is invalid."))
+        }
+    }
+
+    @Test(arguments: [AgentHarness.codex, .claude])
+    func reviewDetailsQualifyRetainedWarningsUntilTheRetrySucceeds(_ harness: AgentHarness) throws {
+        let isCodex = harness == .codex
+        let id = HarnessRowID(isCodex ? "codex.approval" : "claude.mode")
+        let mode = text(id.setting, isCodex ? "never" : "bypassPermissions")
+        let snapshot = snap(harness, [mode], blind: isCodex ? ["requirements"] : ["managed"])
+        let fake = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        let model = AgentsSettingsModel(store: store, home: "/Users/you")
+        if isCodex { model.perform(.tab(.codex)) } else { model.pageDidOpen() }
+        fake.answer(0, 0, harnessJSON(snapshot))
+        let fresh = try #require(model.detail(id))
+        #expect(fresh.valueSentence == (isCodex ? "Codex won’t ask for approval."
+            : "Claude skips permission prompts and can act without your approval."))
+        #expect(fresh.sources.map(\.note) == ["Configured"])
+        #expect(fresh.reviewVisibility != nil)
+
+        model.perform(.retry)
+        fake.answer(1, 6)
+        let failed = try #require(model.detail(id))
+        let row = try #require(model.topicPage(.permissions)?.rows.first { $0.id == id })
+        #expect(row.lastKnownWarning == "Last known · Prompts off.")
+        #expect(failed.valueSentence == "Last known · Prompts off. Saved setting unknown. The latest read failed.")
+        #expect(failed.sources.map(\.note) == ["Unconfirmed"])
+        #expect(failed.reviewScope == "Current session · Unverified")
+        #expect(failed.reviewVisibility == fresh.reviewVisibility)
+
+        model.perform(.retry)
+        #expect(model.detail(id) == failed)
+        fake.answer(2, 0, harnessJSON(snapshot))
+        #expect(model.detail(id) == fresh)
+
+        var invalid = snapshot
+        invalid.files = [HarnessFile(layer: .project, path: "/folder/settings", state: "invalid")]
+        model.perform(.retry)
+        fake.answer(3, 0, harnessJSON(invalid))
+        let incomplete = try #require(model.detail(id))
+        #expect(incomplete.valueSentence == "Last known · Prompts off. Saved setting unknown. A settings file is invalid.")
+        #expect(incomplete.sources == failed.sources)
+        #expect(incomplete.reviewScope == failed.reviewScope)
+        #expect(incomplete.reviewVisibility == failed.reviewVisibility)
+    }
+
     @Test(arguments: ["codex.sandbox", "codex.profile"])
     func aRetainedFullAccessDetailQualifiesTheWarningAndSources(_ id: String) throws {
         let setting = HarnessRowID(id)
@@ -1197,6 +1259,13 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(approval.lastKnownWarning == nil)
         #expect(approval.savedWarning == "Saved · Prompts off.")
         #expect(AgentsTopicRowView.spoken(approval).contains("Saved · Prompts off."))
+        let approvalDetail = try #require(AgentTopics.detail(approval.id, harness: .codex, snapshot: snapshot,
+                                                             folder: nil, writable: false, saving: nil))
+        #expect(approvalDetail.valueSentence == "Saved · Prompts off. Effective setting unknown. "
+            + "The saved value conflicts with managed policy.")
+        #expect(approvalDetail.sources.map(\.note) == ["Unconfirmed", "Unconfirmed"])
+        #expect(approvalDetail.overrideNote == nil)
+        #expect(approvalDetail.reviewScope == "Current session · Unverified")
         #expect(reviewRow("codex.sandbox", in: snapshot)?.lastKnownWarning == nil)
         #expect(reviewRow("codex.sandbox", in: snapshot)?.savedWarning == nil)
 
@@ -1214,6 +1283,9 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         let staleApproval = try #require(reviewRow(policy.id, in: snapshot, stale: true))
         #expect(staleApproval.savedWarning == nil)
         #expect(staleApproval.lastKnownWarning == "Last known · Prompts off.")
+        let staleDetail = try #require(AgentTopics.detail(staleApproval.id, harness: .codex, snapshot: snapshot,
+                                                           folder: nil, writable: false, saving: nil, stale: true))
+        #expect(staleDetail.valueSentence == "Last known · Prompts off. Saved setting unknown. The latest read failed.")
     }
 
     @Test func aFailedFolderRefreshHidesUnconfirmedOverrideBadgesUntilAMatchingReadSucceeds() throws {
