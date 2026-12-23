@@ -1754,9 +1754,10 @@ check "harness-config/codex: a profile list that never ends: no profiles" hjq "d
 rm -f "$HS/profiles.mode"; hsmode requirements error
 runhc read codex --models
 check "harness-config/codex: configRequirements/read failing: exit 0 and no requirements" hjq "$rc==0 and 'requirements' not in d and len(d['profiles'])==3"
+check "harness-config/codex: configRequirements/read failing: the read says it is blind to them" hjq "d['blind']==['requirements']"
 rm -f "$HS/requirements.mode"; printf '{"requirements": null}' > "$HS/requirements.json"
 runhc read codex
-check "harness-config/codex: requirements null: no requirements" hjq "$rc==0 and 'requirements' not in d"
+check "harness-config/codex: requirements null: no requirements, and not blind to them" hjq "$rc==0 and 'requirements' not in d and d['blind']==[]"
 hsfixtures
 
 # A number Foundation cannot hold. In config/read it fails the read at once (exit 5), not after the time
@@ -1954,6 +1955,26 @@ runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"opus
 wres "harness-config/write claude: a higher layer still wins: written, and reported as overridden" 0 "d['status']=='overridden' and d['overriddenBy']=='local' and d['effective']=={'string':'haiku'} and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
 check "harness-config/write claude: overridden: the user's file did change" bash -c "grep -q '\"model\": \"opus\"' '$HCSET'"
 rm -f "$HP/.claude/settings.local.json"
+
+# Where the strictest value wins, a project's file overrides a saved value only when it is the stricter one.
+cp "$HCSET" "$T/hw-cap.json"
+printf '{"maxEffortLevel":"high","effortLevel":"medium"}\n' > "$HP/.claude/settings.json"
+runhc write "$(mkreq claude claude.effortCap set "$(cver "$HCSET")" '{"string":"low"}' '' "$HP")"
+wres "harness-config/write claude: a cap under the project's cap is in effect" 0 "d=={'v':1,'status':'ok','file':'settings.json','version':'$(cver "$HCSET")'}"
+runhc write "$(mkreq claude claude.effortCap set "$(cver "$HCSET")" '{"string":"low"}' '' "$HP")"
+wres "harness-config/write claude: a cap already saved under the project's cap is in effect" 0 "d['status']=='ok' and 'overriddenBy' not in d"
+runhc write "$(mkreq claude claude.effortCap set "$(cver "$HCSET")" '{"string":"high"}' '' "$HP")"
+wres "harness-config/write claude: a cap equal to the project's cap is not overridden" 0 "d['status']=='ok' and 'overriddenBy' not in d"
+runhc write "$(mkreq claude claude.effortCap set "$(cver "$HCSET")" '{"string":"xhigh"}' '' "$HP")"
+wres "harness-config/write claude: a cap over the project's cap is overridden" 0 "d['status']=='overridden' and d['overriddenBy']=='project' and d['effective']=={'string':'high'}"
+runhc write "$(mkreq claude claude.effortCap unset "$(cver "$HCSET")" '' '' "$HP")"
+wres "harness-config/write claude: no cap of one's own leaves the project's" 0 "d['status']=='overridden' and d['overriddenBy']=='project' and d['effective']=={'string':'high'}"
+runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"low"}' claude-opus-4 "$HP")"
+wres "harness-config/write claude: a project's shared effort overrides a model's" 0 "d['status']=='overridden' and d['overriddenBy']=='project' and d['effective']=={'string':'medium'}"
+rm -f "$HP/.claude/settings.json"
+runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"xhigh"}' claude-opus-4 "$HP")"
+wres "harness-config/write claude: with no project file a model's effort is the user's" 0 "d['status']=='ok'"
+check "harness-config/write claude: the file is what it was before the cap writes" cmp -s "$T/hw-cap.json" "$HCSET"
 
 # A project's modelSettings member is not the user's: the user's file never gets it.
 printf '{"modelSettings":{"proj-only-model":{"effortLevel":"low"}}}\n' > "$HP/.claude/settings.json"
@@ -2330,6 +2351,7 @@ cp "$HS/config-read.json" "$HS/config-read.keep.json"
 python3 -I - "$HS/config-read.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
+d["config"]["model"] = "project-model"
 d["layers"][0]["config"]["model"] = "project-model"
 json.dump(d, open(sys.argv[1], "w"))
 PY

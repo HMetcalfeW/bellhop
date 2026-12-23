@@ -471,7 +471,7 @@ import Testing
                 "only Turn Off carries the question's clock")
     }
 
-    @Test func reopeningSettingsOntoARememberedPageRestartsThePageChangeGuard() {
+    @Test func reopeningTheSettingsMenuRestartsThePageChangeGuard() {
         let rig = Rig()
         let clock = Box<TimeInterval>(1000)
         rig.c.uptime = { clock.value }
@@ -483,10 +483,10 @@ import Testing
         rig.c.set(.collapsed)
         rig.c.set(.expanded, opener: .click)
         clock.value += 1
-        rig.c.perform(.settings(.open))  // the kept page comes back with the route unchanged
-        #expect(rig.c.settingsModel?.route == .about)
+        rig.c.perform(.settings(.open))
+        #expect(rig.c.settingsModel?.route == .root)
         clock.value += 0.1
-        #expect(rig.c.settingsChangeSince(clock.value, for: quit)! < Motion.rowClickGuard)
+        #expect(rig.c.settingsChangeSince(clock.value, for: .settings(.openPage(.about)))! < Motion.rowClickGuard)
     }
 
     @Test func reopeningSettingsDuringAHeldCodexRunKeepsTheRowAndStartsNothingNew() {
@@ -498,7 +498,8 @@ import Testing
         #expect(rig.codexRuns.value == ["codex-install"])
         rig.c.set(.collapsed)
         rig.c.set(.expanded, opener: .click)
-        rig.c.perform(.settings(.open))  // reopening reads the statuses again
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.hooks)))
         #expect(rig.c.settingsModel?.system.running[.codex] == .installing)
         rig.c.perform(.settings(.toggleHook(.codex)))
         rig.c.perform(.settings(.repairHook(.codex)))
@@ -641,6 +642,13 @@ import Testing
             }
         }
 
+        /// Fast mode's switch: under the Model page's disclosure, scrolled into view.
+        func showFast() async throws {
+            perform(.openTopic(.model))
+            perform(.fold(.model))
+            _ = try await scroll(to: .toggle(HarnessRowID("claude.fast")))
+        }
+
         /// For a test of a key, which needs no layout: the controller performs the action a click on the row
         /// would.
         func perform(_ action: AgentsAction) { rig.c.perform(.settings(.agents(action))) }
@@ -717,6 +725,7 @@ import Testing
 
     @Test func aClickOnAChoiceThenItsConfirmButtonReachesTheStoresWrite() async throws {
         let s = try await setup()
+        try await s.click(.openTopic(.model))
         try await s.click(.open(modelRow))
         #expect(s.rig.c.settingsModel?.route == .agents(.list(modelRow)))
         try await s.click(.pick(opus(s.agents)))
@@ -731,6 +740,7 @@ import Testing
 
     @Test func aClickOnASwitchAsksUnderItsRowAndTheConfirmButtonWrites() async throws {
         let s = try await setup()
+        try await s.showFast()
         try await s.click(.toggle(fast))
         #expect(s.agents.question?.row == fast)
         #expect(s.writes().isEmpty)
@@ -766,6 +776,7 @@ import Testing
     @Test func aClickConfirmsWebSearchToLiveAndReturnAndSpaceDoNot() async throws {
         let s = try await setupCodex(web: "cached", server: false)
         let web = HarnessRowID("codex.web")
+        s.perform(.openTopic(.tools))
         s.perform(.open(web))
         let live = webIndex(s, "live")
         try await s.click(.pick(live))
@@ -784,6 +795,8 @@ import Testing
     @Test func aClickConfirmsTurningAServerOnAndReturnAndSpaceDoNot() async throws {
         let s = try await setupCodex(web: "cached", server: false)
         let server = HarnessRowID("codex.mcp", "github")
+        s.perform(.openTopic(.tools))
+        s.clock.value += Motion.rowClickGuard + 0.05  // a new page restarts the click guard
         #expect(try await s.scroll(to: .toggle(server)), "the MCP row scrolls into view")
         try s.guardedClick(.toggle(server))
         #expect(s.agents.question?.pointerOnly == true)
@@ -809,6 +822,7 @@ import Testing
     @Test func anAccessibilityPressOnConfirmWritesALooseningChange() async throws {
         let s = try await setupCodex(web: "cached", server: false)
         let web = HarnessRowID("codex.web")
+        s.perform(.openTopic(.tools))
         s.perform(.open(web))
         let live = webIndex(s, "live")
         try await s.click(.pick(live))
@@ -823,6 +837,7 @@ import Testing
     @Test func spaceConfirmsMovingWebSearchAwayFromLive() async throws {
         let s = try await setupCodex(web: "live", server: false)
         let web = HarnessRowID("codex.web")
+        s.perform(.openTopic(.tools))
         s.perform(.open(web))
         let cached = webIndex(s, "cached")
         try await s.click(.pick(cached))
@@ -836,6 +851,7 @@ import Testing
     @Test func returnConfirmsTurningAServerOff() async throws {
         let s = try await setupCodex(web: "cached", server: true)
         let server = HarnessRowID("codex.mcp", "github")
+        s.perform(.openTopic(.tools))
         s.perform(.toggle(server))
         #expect(s.agents.question?.pointerOnly == false)
         s.rig.c.settingsModel?.highlight(.agents(.toggle(server)))
@@ -846,6 +862,7 @@ import Testing
 
     @Test func aSecondClickOnTheSwitchClosesTheQuestionAndWritesNothing() async throws {
         let s = try await setup()
+        try await s.showFast()
         try await s.click(.toggle(fast))
         try await s.click(.toggle(fast))
         #expect(s.agents.question == nil)
@@ -854,6 +871,7 @@ import Testing
 
     @Test func aQuestionOpeningStartsTheGuardForTheConfirmButtonOnly() async throws {
         let s = try await setup()
+        try await s.showFast()
         try await s.click(.toggle(fast))
         let confirm = IslandTarget.settings(.agents(.confirm)), quit = IslandTarget.settings(.quit)
         #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! < Motion.rowClickGuard)
@@ -864,6 +882,7 @@ import Testing
 
     @Test func aQuestionThatClosesRestartsTheGuardAndAStepThatLeavesItAloneDoesNot() async throws {
         let s = try await setup()
+        try await s.showFast()
         try await s.click(.toggle(fast))
         s.clock.value += 5
         let confirm = IslandTarget.settings(.agents(.confirm))

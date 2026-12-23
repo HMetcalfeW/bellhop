@@ -92,16 +92,20 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list == [.setOpen(true), .refreshHookStatus])
     }
 
-    @Test func openingOntoAKeptPageAsksAgainButEnteringHooksAsksForNothing() {
+    @Test(arguments: RootRowKind.allCases)
+    func theGearReopensAtTheRootAndRefreshesOnce(from page: RootRowKind) {
         let log = EffectLog()
         let model = opened(log)
-        model.perform(.openPage(.hooks))
-        #expect(log.list == [.setOpen(true), .refreshHookStatus], "entering Hooks asks for nothing")
-        model.islandClosed()
-        #expect(model.route == .hooks && !model.isShown, "the place is kept")
+        let row = SettingsAction.openPage(page)
+        model.perform(row)
         model.perform(.open)
-        #expect(model.route == .hooks)
-        #expect(log.list.filter { $0 == .refreshHookStatus }.count == 2, "reopening onto Hooks reads again")
+        #expect(model.route == page.route)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus])
+        model.islandClosed()
+        #expect(!model.isShown)
+        model.perform(.open)
+        #expect(model.route == .root && model.keyFocus == nil)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus, .setOpen(true), .refreshHookStatus])
     }
 
     @Test(arguments: RootRowKind.allCases)
@@ -157,6 +161,18 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .hooks && model.pageTitle == "Connections")
         #expect(model.keyFocus == nil && model.confirmingHookOff == nil)
         #expect(log.list == [.setOpen(true), .refreshHookStatus])
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
+    @Test func theExplicitConnectionsRouteOpensFromClosedSettings() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.about))
+        model.islandClosed()
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.isShown)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus, .setOpen(true), .refreshHookStatus])
         model.perform(.back)
         #expect(model.route == .root)
     }
@@ -969,7 +985,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let state = SystemSettingsState(hooks: [.claude: .counted(9, of: 13), .codex: .installed, .agy: .notInstalled])
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent defaults",
+        #expect(rows.map(\.title) == ["Appearance", "Sounds", "Phone", "Agent connections", "Agent settings",
                                     "Smart Titles", "General", "Usage & Costs", "About"])
         #expect(rows[2].value == "Set up")
         #expect(rows[3].value == "Claude Code needs repair" && rows[3].dot == .amber, "before opening Connections")
@@ -1086,19 +1102,23 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(EffectLog())
         model.perform(.openPage(.agents))
         #expect(model.route == .agents(.home))
-        #expect(model.pageTitle == "Agents")
+        #expect(model.pageTitle == "Agent settings")
         model.perform(.back)
         #expect(model.route == .root)
         #expect(model.pageTitle == "Settings")
     }
 
-    @Test func backWalksFromAListAndFromFolderToHomeAndHomeToTheRoot() {
+    @Test func backWalksFromADetailAndFromFolderToHomeAndHomeToTheRoot() {
         let model = opened(EffectLog(), agents: .demo(.claude))
         model.perform(.openPage(.agents))
+        model.perform(.agents(.openTopic(.tools)))
+        #expect(model.route == .agents(.topic(.tools)) && model.pageTitle == "Tools & plugins")
         model.perform(.agents(.open(plugins)))
         #expect(model.route == .agents(.list(plugins)))
         #expect(model.pageTitle == "Plugins", "a list is titled with its row's label")
         #expect(model.direction.forward)
+        model.perform(.back)
+        #expect(model.route == .agents(.topic(.tools)) && !model.direction.forward)
         model.perform(.back)
         #expect(model.route == .agents(.home) && !model.direction.forward)
         model.perform(.agents(.openFolder))
@@ -1159,7 +1179,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!reads(runner).prefix(2).contains { $0.contains("--models") }, "the root's read never does")
     }
 
-    @Test func tryAgainReadsAgainAndReopeningOntoAKeptAgentsPageReadsLikeANewPage() {
+    @Test func tryAgainReadsAgainAndReopeningShowsTheRootWithDefaultAgentScope() {
         let (runner, agents) = fake(folders: ["/Users/you/work/site"])
         let model = opened(EffectLog(), agents: agents)
         model.perform(.openPage(.agents))
@@ -1172,32 +1192,29 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.islandClosed()
         let closed = reads(runner).count
         model.perform(.open)
-        #expect(model.route == .agents(.home) && agents.folder == nil, "the folder is Your defaults again")
-        #expect(reads(runner).count > closed)
-        #expect(reads(runner).last == ["harness-config", "read", "claude"], "read for the defaults, forced")
+        #expect(model.route == .root && agents.folder == nil)
+        #expect(Array(reads(runner)[closed...]) == [["harness-config", "read", "claude"]],
+                "only Claude needs a refresh after a project-scoped read")
+        model.perform(.openPage(.agents))
+        #expect(reads(runner).count == closed + 2)
+        #expect(reads(runner).last == ["harness-config", "read", "claude"])
     }
 
-    @Test func reopeningOntoTheAgentsPageStartsOneReadOfTheShownHarnessNotTwo() {
-        let (runner, agents) = fake(folders: ["/Users/you/work/site"])
+    @Test func reopeningFromTheCodexAgentsPageDoesNotAskForModelsUntilReentering() {
+        let (runner, agents) = fake()
         let model = opened(EffectLog(), agents: agents)
         model.perform(.openPage(.agents))
-        model.perform(.agents(.openFolder))
-        model.perform(.agents(.pickFolder("/Users/you/work/site")))
+        model.perform(.agents(.tab(.codex)))
         model.islandClosed()
         let closed = reads(runner).count
         model.perform(.open)
-        #expect(model.route == .agents(.home))
-        #expect(reads(runner)[closed...].map { $0 } == [["harness-config", "read", "claude"]],
-                "the forced read of the page, and no quiet read of the same harness before it")
-        // The other harness still reads quietly (here: reused, since it was read a moment ago).
-        model.perform(.agents(.tab(.codex)))
-        model.islandClosed()
-        let again = reads(runner).count
-        model.perform(.open)
-        #expect(reads(runner)[again...].map { $0 } == [["harness-config", "read", "codex", "--models"]])
+        #expect(model.route == .root)
+        #expect(reads(runner).count == closed)
+        model.perform(.openPage(.agents))
+        #expect(Array(reads(runner)[closed...]) == [["harness-config", "read", "codex", "--models"]])
     }
 
-    @Test func reopeningOntoAgentsStillReadsTheOtherHarnessQuietlyWhenItIsStale() {
+    @Test func reopeningFromAgentsReadsBothHarnessesQuietlyWhenStale() {
         let runner = FakeHarnessRunner(), clock = StoreClock()
         let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner, now: { clock.date })
         let model = opened(EffectLog(), agents: AgentsSettingsModel(store: store, home: "/Users/you"))
@@ -1206,9 +1223,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         clock.advance(HarnessSettingsStore.refreshInterval)
         let closed = reads(runner).count
         model.perform(.open)
-        #expect(reads(runner)[closed...].map { $0 }
-                == [["harness-config", "read", "codex"], ["harness-config", "read", "claude"]],
-                "Codex quietly, then the page's own forced read of Claude")
+        #expect(model.route == .root)
+        #expect(Array(reads(runner)[closed...])
+                == [["harness-config", "read", "claude"], ["harness-config", "read", "codex"]])
     }
 
     @Test func reopeningOntoTheRootOrAnotherPageDoesNotForceAnAgentsRead() {
@@ -1221,7 +1238,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.hooks))
         model.islandClosed()
         model.perform(.open)
-        #expect(reads(runner).count == first, "nor does a kept Hooks page")
+        #expect(reads(runner).count == first, "reopening from Hooks also reuses a recent result")
     }
 
     @Test func goingBackWithinAgentsIsNotEnteringThePage() {
@@ -1249,10 +1266,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.agents))
         let rows = model.keyRows
         #expect(rows == model.agents.keyRows(for: .home).map(SettingsAction.agents))
-        #expect(rows.first == .agents(.openFolder) && rows.last == .agents(.reveal(.claude)))
-        #expect(rows.contains(.agents(.open(plugins))))
+        #expect(rows == [.agents(.openFolder)] + AgentsTopic.homeList.map { .agents(.openTopic($0)) })
         for row in rows { #expect(row.isRow, "\(row)") }
         #expect(!rows.contains(.agents(.tab(.codex))) && !rows.contains(.agents(.retry)), "pointer-only controls")
+        model.perform(.agents(.openTopic(.tools)))
+        #expect(model.keyRows == model.agents.keyRows(for: .topic(.tools)).map(SettingsAction.agents))
+        #expect(model.keyRows.contains(.agents(.open(plugins))))
+        for row in model.keyRows { #expect(row.isRow, "\(row)") }
+        model.perform(.back)
         model.perform(.agents(.openFolder))
         #expect(model.keyRows == [SettingsAction.agents(.pickFolder(nil))] + model.agents.folderChoices.map { SettingsAction.agents(.pickFolder($0)) })
     }
@@ -1262,6 +1283,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             (.tab(.claude), false, false, false), (.openFolder, true, true, true), (.pickFolder(nil), true, true, false),
             (.pickFolder("/a"), true, true, false), (.open(plugins), true, true, true),
             (.retry, true, false, false), (.reveal(.codex), true, true, false),
+            (.openTopic(.model), true, true, true), (.fold(.model), true, true, false),
         ]
         for (action, inList, isRow, chevron) in table {
             let wrapped = SettingsAction.agents(action)
@@ -1273,13 +1295,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func everyAgentsRouteIsTheFullHeightAndDeeperThanTheRoot() {
-        for route in [AgentsRoute.home, .folder, .list(plugins)] {
+        for route in [AgentsRoute.home, .folder, .topic(.tools), .topic(.git), .list(plugins)] {
             #expect(SettingsLayout.height(for: .agents(route)) == SettingsLayout.full)
             #expect(AgentsSettingsView.height == SettingsLayout.full)
             #expect(SettingsRoute.agents(route).depth > SettingsRoute.root.depth)
         }
         #expect(SettingsRoute.agents(.home).depth == 2)
-        #expect(SettingsRoute.agents(.folder).depth == 3 && SettingsRoute.agents(.list(plugins)).depth == 3)
+        #expect(SettingsRoute.agents(.folder).depth == 3 && SettingsRoute.agents(.topic(.more)).depth == 3)
+        #expect(SettingsRoute.agents(.topic(.git)).depth == 4 && SettingsRoute.agents(.list(plugins)).depth == 5)
         let model = opened(EffectLog())
         model.perform(.openPage(.agents))
         #expect(model.pageHeight == 488 && !model.shrinking, "the root grows into Agents")
@@ -1293,9 +1316,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.highlight(.openPage(.agents))
         #expect(model.agentsReveal == nil, "a root row is not an Agents row")
         model.perform(.openPage(.agents))
+        model.perform(.agents(.openTopic(.more)))
         model.highlight(.agents(.reveal(.claude)))
         #expect(model.agentsReveal == .reveal(.claude) && model.keyFocus == .agents(.reveal(.claude)))
-        model.perform(.agents(.openFolder))
+        model.perform(.agents(.openTopic(.git)))
         #expect(model.agentsReveal == nil, "a page change clears it")
     }
 
@@ -1308,6 +1332,20 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                                                       agentsValue: opened(EffectLog()).agents.rootValue)
             .first { $0.kind == .agents })
         #expect(quiet.value == "Models & permissions" && quiet.dot == nil)
+    }
+
+    @Test func everyAgentsTitleFitsTheHeaderBoxAndALongerLabelIsNotUsed() {
+        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        let labels = HarnessCatalog.all.map { AgentRows.clean($0.label) }
+        let titles = ["Agent settings", "Folder"] + AgentsTopic.allCases.map(\.title)
+            + labels.map(AgentTopics.headerTitle)
+        for title in titles {
+            #expect(width(title) <= SettingsHeader.titleWidth, "\(title) is \(width(title)) pt")
+        }
+        let long = labels.filter { $0.count > AgentTopics.headerLimit }
+        #expect(long.contains { width($0) > SettingsHeader.titleWidth }, "some labels would be cut off")
+        #expect(long.allSatisfy { AgentTopics.headerTitle($0) == "Setting" })
     }
 
     @Test func aSnapshotScrollIsSetOnlyByTheDemo() {
@@ -1698,6 +1736,31 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.opened.value == [AboutInfo.repositoryURL])
         rig.controller.perform(.settings(.quit))
         #expect(rig.quits.value == 1)
+    }
+
+    @Test func rightOnAnAgentsPageOpensWhatTheRowPromisesAndAsksNothing() {
+        let rig = Rig()
+        let snapshot = HarnessSnapshot(
+            harness: AgentHarness.claude, version: "sha256:t",
+            files: [HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")],
+            readings: [])
+        rig.controller.harnessStore = HarnessSettingsStore(demo: [.claude: .loaded(snapshot)])
+        rig.controller.wireSettings()
+        rig.gear()
+        rig.light(.openPage(.agents))
+        rig.press(.right)
+        rig.light(.agents(.openTopic(.model)))
+        rig.press(.right)
+        #expect(rig.model.route == .agents(.topic(.model)))
+        rig.light(.agents(.fold(.model)))
+        rig.press(.right)
+        #expect(rig.model.agents.isExpanded(.model), "Right opens a closed disclosure")
+        rig.press(.right)
+        #expect(rig.model.agents.isExpanded(.model), "and does not close it again")
+        rig.light(.agents(.toggle(HarnessRowID("claude.fast"))))
+        rig.press(.right)
+        #expect(rig.model.route == .agents(.list(HarnessRowID("claude.fast"))))
+        #expect(rig.model.agents.question == nil && rig.model.agents.saving == nil)
     }
 
     @Test func theRightClickMenuStillHasQuitAndOpensConnections() {
@@ -2262,7 +2325,7 @@ enum ExpectedSettingsRootTiles {
         #expect(px.isColour(ear + 22, notch.height + ExpectedSettingsRootTiles.sounds, "FF2D55", tolerance: 3), "Sounds is pink")
         #expect(px.isColour(ear + 22, notch.height + ExpectedSettingsRootTiles.phone, "40C8E0", tolerance: 3), "Phone is teal")
         #expect(px.isColour(ear + 22, connectionsCenterY, "5E5CE6", tolerance: 3), "Agent connections is indigo")
-        #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent defaults is brown")
+        #expect(px.isColour(ear + 22, defaultsCenterY, "A2845E", tolerance: 3), "Agent settings is brown")
         #expect(px.isColour(ear + 22, notch.height + ExpectedSettingsRootTiles.smartTitles, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
@@ -2302,7 +2365,7 @@ enum ExpectedSettingsRootTiles {
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
-        #expect(abs(ys.min()! - defaultsCenterY) < 6, "on the Agent defaults row")
+        #expect(abs(ys.min()! - defaultsCenterY) < 6, "on the Agent settings row")
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 

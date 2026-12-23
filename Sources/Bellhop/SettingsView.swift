@@ -58,7 +58,9 @@ extension SlotRow {
 
     /// The same words with the section named as the page that draws it names it: `roster` is the agents it lists.
     func label(in roster: [AgentDescriptor]) -> String {
-        ([SoundAgent.label(slot.bucket, in: roster), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
+        [SoundAgent.label(slot.bucket, in: roster), moment, sound, detail, draftLabel ?? ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
     }
 }
 
@@ -231,9 +233,17 @@ private struct SettingsContent: View {
         case .about: SettingsAboutPage(model: model, ui: ui)
         case .agents(let page):
             AgentsSettingsView(model: model.agents, ui: ui, route: page, targets: AgentsTargets { .settings(.agents($0)) },
-                               reveal: model.agentsReveal, scrollsToEnd: model.agentsScroll.toEnd,
+                               reveal: model.agentsReveal, keyFocus: model.agentsKeyFocus,
+                               returned: model.returnedAgentsRow, scrollsToEnd: model.agentsScroll.toEnd,
                                snapshotOffset: model.agentsScroll.offset)
         }
+    }
+}
+
+private extension SettingsModel {
+    var agentsKeyFocus: AgentsAction? {
+        guard case .agents(let action)? = keyFocus else { return nil }
+        return action
     }
 }
 
@@ -243,6 +253,7 @@ private extension AgentsRoute {
         switch self {
         case .home: "home"
         case .folder: "folder"
+        case .topic(let topic): "topic-\(topic.rawValue)"
         case .list: "list"
         }
     }
@@ -315,8 +326,8 @@ struct SettingsHeader: View {
         .frame(height: ui.notch.height)
     }
 
-    /// A title ends by x 172 and truncates at its tail.
-    static let titleWidth: CGFloat = 116
+    /// A title ends by x 174, short of the widest notch, and truncates at its tail.
+    static let titleWidth: CGFloat = 118
 }
 
 /// "● Codex · Finished" at the far side of the camera, in the picker and the editor. It is 160 pt
@@ -743,8 +754,8 @@ private struct VolumeRow: View {
 }
 
 /// One moment of one agent: its dot, the moment, the sound with where it came from, a chevron. The
-/// mark column is the play target; the rest of the row opens the picker. Highlighted, the dot
-/// gives way to a play disc.
+/// mark column is the play target; the rest of the row opens the picker or resumes its draft.
+/// Highlighted, the dot gives way to a play disc.
 private struct SlotRowView: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -769,6 +780,13 @@ private struct SlotRowView: View {
                       metaStyle: row.missing ? Theme.text1 : SettingsText.tertiary(hot: hot))
                 .padding(.leading, SettingsGrid.gap)
             Spacer(minLength: 8)
+            if let draftLabel = row.draftLabel {
+                Text(draftLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .fixedSize()
+                    .padding(.trailing, SettingsGrid.gap)
+            }
             SettingsChevron()
         }
         .contentShape(Rectangle())

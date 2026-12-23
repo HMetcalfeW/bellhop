@@ -15,7 +15,7 @@ enum Opener: String {
     case reopen
 }
 
-final class IslandPanel: NSPanel {
+class IslandPanel: NSPanel {
     private var priorPhoneSharing: NSWindow.SharingType?
     private var restorePhoneSharing: DispatchWorkItem?
 
@@ -584,7 +584,7 @@ final class IslandController: NSObject {
 
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
     /// tests call this alone to get a real panel.
-    func buildWindow() {
+    func buildWindow(using suppliedPanel: IslandPanel? = nil) {
         // Before the host exists, so the first report cannot be lost.
         ui.onFrame = { [weak self] size, mode in
             // Not inside the SwiftUI update that produced it.
@@ -619,7 +619,7 @@ final class IslandController: NSObject {
                 self.voiceOverMoved(onCard: onCard, byUser: byUser)
             }
         }
-        panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
+        panel = suppliedPanel ?? IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
         panel.ignoresMouseEvents = true
         // The settings model is built on the first gear press, not at launch.
@@ -658,18 +658,30 @@ final class IslandController: NSObject {
     func actionForCurrentPresentation() -> (IslandTarget) -> Void {
         let generation = privacyGeneration
         return { [weak self] target in
+            // A departing branch can still draw after its interactive state is gone.
             guard let self, self.privacyGeneration == generation,
+                  self.ui.mode != .collapsed || target == .open,
                   !target.isSignalTarget || self.isVisibleSignalTarget(target) else { return }
+            if case .settings(let action) = target, action != .open, action != .openHooks {
+                guard self.ui.mode == .expanded, self.ui.settingsOpen,
+                      let settings = self.settingsModel, settings.isShown else { return }
+                switch action {
+                case .toggleEnabled, .editSlot, .playSlot:
+                    guard settings.route == .main else { return }
+                default: break
+                }
+            }
             self.perform(target)
         }
     }
 
     /// Creates the settings model and routes every `.settings` target to it. The first gear press
     /// calls this; tests call it after replacing the sound store, library and player.
-    func wireSettings(phonePairing: PhonePairing? = nil, clips: ClipWork = .live) {
+    func wireSettings(phonePairing: PhonePairing? = nil, clips: ClipWork = .live,
+                      search: MusicPreviewSearch = MusicPreviewSearch(), previewsDir: URL = SettingsServices.previewsDirectory) {
         let model = SettingsModel(
-            store: soundStore, tones: soundLibrary, player: sounds, search: MusicPreviewSearch(),
-            libraries: SettingsServices.libraries(), clips: clips, previewsDir: SettingsServices.previewsDirectory,
+            store: soundStore, tones: soundLibrary, player: sounds, search: search,
+            libraries: SettingsServices.libraries(), clips: clips, previewsDir: previewsDir,
             phone: PhoneSettingsModel(pairing: phonePairing, onComparison: { [weak self] in
                 guard let self else { return }
                 self.phoneComparisonShownAt = self.now
@@ -1694,8 +1706,9 @@ final class IslandController: NSObject {
     private func updateKeyFocus(mode: IslandMode, previous: IslandMode, opener: Opener, wasPassive: Bool) {
         guard let panel else { return }
         if mode == .collapsed {
-            guard panel.keyAllowed || panel.isKeyWindow else { return }
             panel.keyAllowed = false
+            // A panel that already lost key can keep rendering the retreat in place.
+            guard panel.isKeyWindow else { return }
             // Ordering out and back in gives key to the active app's window again. With the menu bar
             // item the panel stays up for the close animation; `hideWork` takes it down after.
             panel.orderOut(nil)
@@ -4350,6 +4363,7 @@ final class IslandController: NSObject {
         let clip = model.isEditingClip
         let appearancePage = model.route == .appearance
         let generalPages = model.route == .general || model.route == .usageAndCosts
+        let agentsPage = if case .agents? = model.route { true } else { false }
         let recovery = isDeletingClip || (clip && model.keyFocus != nil) ? nil : highlightedRecovery
         switch action {
         case .none, .jumpIndex, .remove, .find, .allow, .deny:
@@ -4376,7 +4390,7 @@ final class IslandController: NSObject {
             } else if appearancePage, model.textFocused, let stop = model.customFieldFocus {
                 current = .settings(.appearance(.customColor(stop)))
             } else if let focus = highlightedSettingsRow(model),
-                      model.route == .root || appearancePage || generalPages || model.currentSlot != nil {
+                      model.route == .root || appearancePage || generalPages || agentsPage || model.currentSlot != nil {
                 current = .settings(focus)
             } else {
                 current = ui.hovered
@@ -4407,7 +4421,7 @@ final class IslandController: NSObject {
             else if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
         case .right:
             if clip { adjustFocusedClipControl(model, .increase) }
-            else if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
+            else if let row = highlightedSettingsRow(model), let next = model.rightAction(of: row) { performSettings(next) }
         }
     }
 

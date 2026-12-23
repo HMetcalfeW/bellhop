@@ -61,6 +61,7 @@ private final class FakeWork {
     var duration = 30.0
     var exportError: Error?
     var waveformFails = false
+    var beforeWaveform: ((URL) async -> Void)?
     var inspected: [URL] = []
     var exports: [(source: URL, spec: ClipSpec, dest: URL)] = []
     var lengths: [String: TimeInterval] = [:]
@@ -77,7 +78,8 @@ private final class FakeWork {
                 try Data("clip".utf8).write(to: dest)
                 return spec.length
             },
-            waveform: { [self] _ in
+            waveform: { [self] url in
+                await beforeWaveform?(url)
                 if waveformFails { throw ClipError.unreadable }
                 return Waveform(duration: duration, peaks: [Float](repeating: 0.5, count: Int(duration) * Waveform.rate))
             },
@@ -227,14 +229,16 @@ private final class Rig {
         #expect(rig.effects.list.isEmpty)
     }
 
-    @Test func openAfterACloseReturnsToTheKeptRoute() {
+    @Test func openingAfterACloseClearsPickerNavigationAndFocus() {
         let rig = Rig()
         rig.openPicker()
+        rig.model.setQuery("glass")
         rig.model.islandClosed()
-        #expect(rig.model.route == .picker(codexFinished))
         #expect(!rig.model.isShown)
         rig.model.perform(.open)
-        #expect(rig.model.route == .picker(codexFinished))
+        #expect(rig.model.route == .root && rig.model.isShown)
+        #expect(rig.model.query.isEmpty && rig.model.keyFocus == nil && rig.model.reveal == nil)
+        #expect(rig.model.direction.forward && !rig.model.shrinking)
         #expect(rig.effects.list.suffix(2) == [.setOpen(true), .refreshHookStatus])
     }
 
@@ -1770,14 +1774,158 @@ private final class Rig {
         #expect(FileManager.default.fileExists(atPath: try #require(rig.model.draft).source.path))
     }
 
-    @Test func theDraftSurvivesTheIslandClosing() async throws {
-        let rig = try await editor()
-        rig.model.dragWindow(.began, 0.5)
-        rig.model.dragWindow(.ended, 0.5)
-        let before = try #require(rig.model.draft)
-        rig.model.islandClosed()
-        #expect(rig.model.route == .clip(codexFinished))
-        #expect(rig.model.draft == before)
+    @Test(arguments: [SettingsAction.open, .openHooks])
+    func aDraftCanBeResumedFromItsSoundSlot(reopen: SettingsAction) async throws {
+        let rig = Rig()
+        rig.openPicker()
+        let model = rig.model
+        model.perform(.tab(.search))
+        model.setQuery("x")
+        model.perform(.submitSearch)
+        await rig.settle()
+        model.perform(.searchResult(1001))
+        await rig.settle()
+        model.adjustClip(.length, .decrease)
+        let before = try #require(model.draft)
+        #expect(before.disposable && FileManager.default.fileExists(atPath: before.source.path))
+
+        model.islandClosed()
+        model.perform(reopen)
+        #expect(model.route == (reopen == .open ? .root : .hooks))
+        if reopen == .openHooks { model.perform(.back) }
+        model.perform(.saveDraft)
+        model.perform(.playDraft)
+        model.dragWindow(.began, 0.5)
+        model.dragWindow(.ended, 0.5)
+        #expect(model.draft == nil && !model.holdsOpen)
+        #expect(rig.work.exports.isEmpty && rig.player.previews.isEmpty)
+
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(claudeAttention))
+        #expect(model.route == .picker(claudeAttention))
+        model.perform(.back)
+        model.perform(.editSlot(codexFinished))
+        #expect(model.route == .clip(codexFinished) && model.draft == before)
+        #expect(model.keyFocus == .clipControl(.start))
+        #expect(FileManager.default.fileExists(atPath: before.source.path))
+
+        model.perform(.back)
+        #expect(model.route == .picker(codexFinished) && model.draft == nil)
+        #expect(!FileManager.default.fileExists(atPath: before.source.path))
+    }
+
+    @Test func openingConnectionsFromTheClipEditorKeepsTheDraft() async throws {
+        let rig = Rig()
+        rig.openPicker()
+        let model = rig.model
+        model.perform(.tab(.search))
+        model.setQuery("x")
+        model.perform(.submitSearch)
+        await rig.settle()
+        model.perform(.searchResult(1001))
+        await rig.settle()
+        model.adjustClip(.length, .decrease)
+        let before = try #require(model.draft)
+        #expect(before.disposable && model.route == .clip(codexFinished) && model.isShown)
+        model.perform(.playDraft)
+        rig.player.calls.removeAll()
+
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.isShown)
+        #expect(rig.player.calls == [.stop])
+        #expect(FileManager.default.fileExists(atPath: before.source.path))
+        model.perform(.back)
+        model.perform(.openPage(.sounds))
+        #expect(model.row(for: codexFinished).draftLabel == "Unsaved clip")
+        model.perform(.editSlot(codexFinished))
+        #expect(model.route == .clip(codexFinished) && model.draft == before)
+
+        model.perform(.back)
+        #expect(!FileManager.default.fileExists(atPath: before.source.path))
+    }
+
+    @Test func anotherSlotKeepsItsOwnUnsavedClipAndDownload() async throws {
+        let rig = Rig()
+        let model = rig.model
+        let assigned = model.row(for: codexFinished)
+
+        func downloadClip(_ result: Int) async throws -> ClipDraft {
+            model.perform(.tab(.search))
+            model.setQuery("x")
+            model.perform(.submitSearch)
+            await rig.settle()
+            model.perform(.searchResult(result))
+            await rig.settle()
+            return try #require(model.draft)
+        }
+
+        rig.openPicker()
+        let first = try await downloadClip(1001)
+        model.islandClosed()
+        model.perform(.open)
+        model.perform(.openPage(.sounds))
+        let row = model.row(for: codexFinished)
+        #expect(row.sound == assigned.sound && row.detail == assigned.detail)
+        #expect(row.draftLabel == "Unsaved clip")
+        #expect(row.accessibilityLabel == "\(assigned.accessibilityLabel), Unsaved clip")
+        #expect(model.row(for: claudeAttention).draftLabel == nil)
+        model.perform(.editSlot(claudeAttention))
+        #expect(model.route == .picker(claudeAttention))
+        let second = try await downloadClip(1003)
+        #expect(second.slot == claudeAttention && first.disposable && second.disposable && second.source != first.source)
+        #expect(FileManager.default.fileExists(atPath: first.source.path))
+        #expect(FileManager.default.fileExists(atPath: second.source.path))
+
+        model.perform(.saveDraft)
+        #expect(!FileManager.default.fileExists(atPath: second.source.path))
+        #expect(model.row(for: claudeAttention).draftLabel == nil)
+        model.perform(.editSlot(codexFinished))
+        #expect(model.draft == first)
+        #expect(model.row(for: codexFinished).sound == assigned.sound)
+
+        model.perform(.back)
+        #expect(!FileManager.default.fileExists(atPath: first.source.path))
+        #expect(model.row(for: codexFinished).draftLabel == nil)
+    }
+
+    @Test func aLateWaveformCompletesForItsSuspendedSlot() async throws {
+        let rig = Rig()
+        let model = rig.model
+        let first = rig.dir.appendingPathComponent("first.wav")
+        let second = rig.dir.appendingPathComponent("second.wav")
+        let (started, didStart) = AsyncStream<URL>.makeStream()
+        let (release, mayFinish) = AsyncStream<Void>.makeStream()
+        defer { mayFinish.finish() }
+        rig.work.beforeWaveform = { source in
+            didStart.yield(source)
+            if source == first {
+                var iterator = release.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        }
+
+        rig.openPicker()
+        model.perform(.chooseFile)
+        model.fileChosen(first)
+        var waveforms = started.makeAsyncIterator()
+        let startedFirst = await waveforms.next()
+        #expect(startedFirst == first && model.draft?.loadingWaveform == true)
+        model.islandClosed()
+        model.perform(.open)
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(claudeAttention))
+        model.perform(.chooseFile)
+        model.fileChosen(second)
+        let startedSecond = await waveforms.next()
+        #expect(startedSecond == second && model.route == .clip(claudeAttention))
+
+        mayFinish.finish()
+        await rig.settle()
+        #expect(model.draft?.source == second && model.draft?.waveform != nil)
+        model.perform(.back)
+        model.perform(.back)
+        model.perform(.editSlot(codexFinished))
+        #expect(model.draft?.source == first && model.draft?.waveform != nil && model.draft?.loadingWaveform == false)
     }
 
     @Test func fractionsDescribeTheWindowAndStrips() async throws {
@@ -1997,6 +2145,7 @@ private final class Rig {
         model.islandClosed()
         model.dragVolume(.ended, 0)
         model.perform(.open)
+        model.perform(.openPage(.sounds))
         model.dragVolume(.ended, 0)
         #expect(!model.holdsOpen && model.displayVolumePercent == 35)
         #expect(rig.store.settings.volume == 0.35)
@@ -2385,12 +2534,14 @@ private final class Rig {
 
     @Test func aChoiceRowOpensItsPageThroughTheSettingsModel() {
         let (model, _) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         #expect(model.route == .agents(.list(modelRow)))
     }
 
     @Test func aPickAsksAndAConfirmWritesOnceThroughTheStore() throws {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         model.perform(.agents(.pick(opus(model))))
         #expect(model.agents.question != nil)
@@ -2404,8 +2555,9 @@ private final class Rig {
         #expect(writes(fake).count == 1, "the question is gone and a write is running")
     }
 
-    @Test func aSwitchClickAsksOnHomeAndAConfirmWrites() throws {
+    @Test func aSwitchClickAsksOnItsTopicAndAConfirmWrites() throws {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.toggle(fast)))
         #expect(model.agents.question?.row == fast)
         model.perform(.agents(.confirm))
@@ -2434,6 +2586,7 @@ private final class Rig {
         model.perform(.agents(.toggle(fast)))
         #expect(model.agents.question == nil, "the Folder page draws neither")
         model.perform(.back)
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         model.perform(.agents(.pick(opus(model))))
         model.perform(.back)  // Back closes the question and the page
@@ -2453,6 +2606,7 @@ private final class Rig {
 
     @Test func returnOnTheAskedChoiceConfirmsAndOnAnotherChoiceDoesNot() {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         let index = opus(model)
         #expect(model.activation(of: .agents(.pick(index))) == .agents(.pick(index)), "nothing asked yet")
@@ -2465,6 +2619,7 @@ private final class Rig {
 
     @Test func escapeAndLeftCloseTheQuestionBeforeTheyGoBack() {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         model.perform(.agents(.pick(opus(model))))
         #expect(model.keyBack() == nil, "the question closed")
@@ -2475,6 +2630,7 @@ private final class Rig {
 
     @Test func movingTheHighlightClosesAQuestionThatBelongsToAnotherRow() {
         let (model, _) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.open(modelRow)))
         let index = opus(model)
         model.perform(.agents(.pick(index)))
@@ -2486,11 +2642,318 @@ private final class Rig {
 
     @Test func closingTheIslandClosesAnOpenQuestion() {
         let (model, fake) = rig()
+        model.perform(.agents(.openTopic(.model)))
         model.perform(.agents(.toggle(fast)))
         #expect(model.agents.question != nil)
         model.islandClosed()
         #expect(model.agents.question == nil)
         model.perform(.agents(.confirm))
         #expect(writes(fake).isEmpty)
+    }
+}
+
+// MARK: - Agent settings routing
+
+/// Which action each page takes, where Back and the keys lead, and what the disclosure keeps.
+@MainActor @Suite struct AgentsSettingsViaSettingsModelRoutingTests {
+    private let modelRow = HarnessRowID("claude.model")
+    private let fast = HarnessRowID("claude.fast")
+    private let web = HarnessRowID("codex.web")
+    private let server = HarnessRowID("codex.mcp", "linear")
+
+    private func snapshot(_ harness: AgentHarness, _ readings: [HarnessReading]) -> HarnessSnapshot {
+        HarnessSnapshot(harness: harness, version: "sha256:t",
+                        files: [HarnessFile(layer: .user, path: "/Users/you/.\(harness.rawValue)/"
+                            + (harness == .claude ? "settings.json" : "config.toml"), state: "ok")],
+                        readings: readings)
+    }
+
+    private func held(_ id: String, _ value: HarnessValue, instance: String? = nil) -> HarnessReading {
+        var reading = HarnessReading(id: id, instance: instance, value: value, origin: .user,
+                                     layers: [HarnessLayerValue(layer: .user, value: value)])
+        if instance != nil { reading.inUserFile = true }
+        return reading
+    }
+
+    private var claude: HarnessSnapshot { snapshot(.claude, [held("claude.model", .string("fable"))]) }
+    private var codex: HarnessSnapshot {
+        snapshot(.codex, [held("codex.web", .string("cached")), held("codex.mcp", .bool(false), instance: "linear")])
+    }
+
+    /// The settings menu at its root over a store whose reads are answered here.
+    private func rig(claude first: HarnessSnapshot? = nil,
+                     codex second: HarnessSnapshot? = nil) -> (SettingsModel, FakeHarnessRunner) {
+        let fake = FakeHarnessRunner()
+        let agents = AgentsSettingsModel(
+            store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner),
+            folders: { ["/Users/you/work/site"] }, home: "/Users/you")
+        let model = SettingsModel.demo(route: .root, agents: agents)
+        agents.settingsDidOpen()
+        fake.answer(0, 0, harnessJSON(first ?? claude))
+        fake.answer(1, 0, harnessJSON(second ?? codex))
+        return (model, fake)
+    }
+
+    /// Opens the page from the root row and answers its forced read.
+    private func enter(_ model: SettingsModel, _ fake: FakeHarnessRunner) {
+        model.perform(.openPage(.agents))
+        let shown = model.agents.tab == .claude ? claude : codex
+        fake.answer(fake.calls.count - 1, 0, harnessJSON(shown))
+    }
+
+    private func show(_ harness: AgentHarness, _ model: SettingsModel, _ fake: FakeHarnessRunner) {
+        model.perform(.agents(.tab(harness)))
+        fake.answer(fake.calls.count - 1, 0, harnessJSON(harness == .claude ? claude : codex))
+    }
+
+    private func writes(_ fake: FakeHarnessRunner) -> [[String]] {
+        fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" }
+    }
+
+    private func option(_ value: HarnessValue, of id: HarnessRowID, _ model: SettingsModel) -> Int {
+        guard let shown = model.agents.snapshot, let setting = HarnessCatalog.setting(id.setting),
+              let index = HarnessCatalog.options(for: setting, instance: id.instance, in: shown)
+                .firstIndex(where: { $0.value == value }) else { return -1 }
+        return index
+    }
+
+    private var everyAction: [AgentsAction] {
+        [.tab(.codex), .openFolder, .pickFolder(nil), .retry, .reveal(.claude), .pick(0), .confirm, .cancel,
+         .open(modelRow), .open(fast), .open(HarnessRowID("claude.hooks")), .open(HarnessRowID("claude.rules")),
+         .toggle(fast), .restart("a"), .confirmRestart, .cancelRestart, .resumeAgain("a"), .dismissRestart("a")]
+            + AgentsTopic.allCases.flatMap { [.openTopic($0), .fold($0)] }
+    }
+
+    @Test func eachPageAcceptsExactlyTheActionsItDraws() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        let agents = model.agents
+        let restarts: [AgentsAction] = [.restart("a"), .confirmRestart, .cancelRestart, .resumeAgain("a"),
+                                        .dismissRestart("a")]
+        func check(_ route: AgentsRoute, _ expected: [AgentsAction], sourceLocation: SourceLocation = #_sourceLocation) {
+            for action in everyAction {
+                #expect(agents.accepts(action, on: route) == expected.contains(action), "\(action) on \(route)",
+                        sourceLocation: sourceLocation)
+            }
+        }
+        check(.home, [.tab(.codex), .openFolder, .retry] + restarts + AgentsTopic.homeList.map { .openTopic($0) })
+        check(.folder, [.pickFolder(nil)])
+        check(.topic(.model), [.open(modelRow), .open(fast), .toggle(fast), .fold(.model), .retry])
+        check(.topic(.tools), [.open(HarnessRowID("claude.hooks")), .retry]
+              + (agents.topicPage(.tools)?.folded.isEmpty == false ? [.fold(.tools)] : []))
+        check(.topic(.more), [.reveal(.claude), .retry] + AgentsTopic.moreList.map { .openTopic($0) })
+        model.perform(.agents(.openTopic(.model)))
+        model.perform(.agents(.open(modelRow)))
+        check(.list(modelRow), [.pick(0), .confirm, .cancel, .retry])
+        check(.list(fast), [.toggle(fast), .retry])
+    }
+
+    @Test func aSwitchQuestionIsAnsweredOnlyOnAPageThatDrawsItsRow() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        model.perform(.agents(.toggle(fast)))
+        let agents = model.agents
+        for action in [AgentsAction.confirm, .cancel] {
+            #expect(agents.accepts(action, on: .topic(.model)))
+            #expect(agents.accepts(action, on: .list(fast)))
+            for route in [AgentsRoute.home, .folder, .topic(.tools), .topic(.more), .list(modelRow)] {
+                #expect(!agents.accepts(action, on: route), "\(action) on \(route)")
+            }
+        }
+    }
+
+    @Test func aFoldedRowIsNoTargetUntilTheDisclosureShowsIt() throws {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        let hidden = try #require(model.agents.topicPage(.model)?.folded.first?.id)
+        model.perform(.agents(.open(hidden)))
+        #expect(model.route == .agents(.topic(.model)))
+        model.perform(.agents(.fold(.model)))
+        #expect(model.agentsReveal == .open(hidden), "the first row it shows is scrolled into view")
+        model.perform(.agents(.open(hidden)))
+        #expect(model.route == .agents(.list(hidden)))
+        model.perform(.back)
+        #expect(model.route == .agents(.topic(.model)) && model.agents.isExpanded(.model),
+                "the disclosure stays open through a setting's page")
+        #expect(model.agentsReveal == .open(hidden) && model.keyRows.contains(.agents(.open(hidden))))
+    }
+
+    @Test func theDisclosureClosesAgainAndItsQuestionGoesWithIt() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        let closed = model.keyRows
+        model.perform(.agents(.toggle(fast)))
+        model.perform(.agents(.fold(.model)))
+        #expect(model.agents.question == nil)
+        #expect(model.keyRows.count > closed.count)
+        model.perform(.agents(.fold(.model)))
+        #expect(model.keyRows == closed && !model.agents.isExpanded(.model))
+        #expect(model.agentsReveal == nil)
+    }
+
+    @Test func backOutOfATopicATabAFolderAndReopeningCloseTheDisclosure() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        func open() {
+            model.perform(.agents(.openTopic(.model)))
+            #expect(!model.agents.isExpanded(.model))
+            model.perform(.agents(.fold(.model)))
+            #expect(model.agents.isExpanded(.model))
+        }
+        open()
+        model.perform(.back)
+        #expect(!model.agents.isExpanded(.model), "Back out of the topic")
+        open()
+        model.agents.perform(.tab(.codex))
+        #expect(!model.agents.isExpanded(.model), "a tab")
+        model.agents.perform(.tab(.claude))
+        fake.answer(fake.calls.count - 1, 0, harnessJSON(claude))
+        model.agents.perform(.fold(.model))
+        model.agents.perform(.pickFolder("/Users/you/work/site"))
+        #expect(!model.agents.isExpanded(.model), "a folder")
+        model.agents.perform(.fold(.model))
+        model.islandClosed()
+        model.perform(.open)
+        #expect(!model.agents.isExpanded(.model), "settings opened again")
+    }
+
+    @Test func backReturnsToTheRowThatOpenedThePageWithKeyFocusOnlyForTheKeyboard() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openFolder))
+        model.perform(.back)
+        #expect(model.agentsReveal == .openFolder && model.returnedAgentsRow == .openFolder)
+        #expect(model.keyFocus == nil, "the pointer was in use")
+        model.perform(.agents(.openTopic(.more)))
+        #expect(model.returnedAgentsRow == nil, "only the return lands there")
+        model.perform(.agents(.openTopic(.git)))
+        model.perform(.back)
+        #expect(model.route == .agents(.topic(.more)) && model.agentsReveal == .openTopic(.git))
+        #expect(model.keyFocus == nil)
+        model.perform(.back)
+        #expect(model.route == .agents(.home) && model.agentsReveal == .openTopic(.more))
+
+        // Opened with the keyboard: the focus comes back, although the new page had none.
+        model.highlight(.agents(.openTopic(.model)))
+        model.perform(.agents(.openTopic(.model)))
+        #expect(model.keyFocus == nil)
+        model.highlight(.agents(.toggle(fast)))
+        model.perform(model.rightAction(of: .agents(.toggle(fast))) ?? .back)
+        model.perform(.back)
+        #expect(model.keyFocus == .agents(.toggle(fast)) && model.agentsReveal == .toggle(fast))
+        model.perform(.back)
+        #expect(model.keyFocus == .agents(.openTopic(.model)))
+        model.perform(.back)
+        #expect(model.route == .root && model.returnedAgentsRow == nil)
+    }
+
+    @Test func returnAndSpaceOnATopicSwitchAsk() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        let row = SettingsAction.agents(.toggle(fast))
+        model.highlight(row)
+        #expect(model.activation(of: row) == row && model.spaceAction(of: row) == row)
+        model.perform(model.activation(of: row))
+        #expect(model.agents.question?.row == fast)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func noKeyConfirmsALooseningSwitchFromATopicOrItsPage(onDetail: Bool) throws {
+        let (model, fake) = rig()
+        enter(model, fake)
+        show(.codex, model, fake)
+        model.perform(.agents(.openTopic(.tools)))
+        if onDetail { model.perform(.agents(.open(server))) }
+        let row = SettingsAction.agents(.toggle(server))
+        model.highlight(row)
+        model.perform(model.activation(of: row))
+        #expect(try #require(model.agents.question).pointerOnly)
+        for _ in 0..<2 {
+            model.perform(model.activation(of: row))
+            model.perform(model.spaceAction(of: row))
+        }
+        #expect(writes(fake).isEmpty && model.agents.saving == nil)
+        #expect(model.agents.question?.row == server, "still asking")
+        model.perform(.agents(.confirm))
+        #expect(writes(fake).count == 1, "a click or an accessibility press confirms it")
+    }
+
+    @Test func noKeyConfirmsALooseningChoice() throws {
+        let (model, fake) = rig()
+        enter(model, fake)
+        show(.codex, model, fake)
+        model.perform(.agents(.openTopic(.tools)))
+        model.perform(.agents(.open(web)))
+        let row = SettingsAction.agents(.pick(option(.string("live"), of: web, model)))
+        model.highlight(row)
+        model.perform(model.activation(of: row))
+        #expect(try #require(model.agents.question).pointerOnly)
+        model.perform(model.activation(of: row))
+        model.perform(model.spaceAction(of: row))
+        #expect(writes(fake).isEmpty && model.agents.saving == nil)
+    }
+
+    @Test func rightOpensOnlyWhatARowPromises() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        model.perform(.agents(.openTopic(.model)))
+        #expect(model.rightAction(of: .agents(.toggle(fast))) == .agents(.open(fast)))
+        #expect(model.rightAction(of: .agents(.open(modelRow))) == .agents(.open(modelRow)))
+        #expect(model.rightAction(of: .agents(.fold(.model))) == .agents(.fold(.model)))
+        #expect(model.rightAction(of: .agents(.reveal(.claude))) == nil)
+        model.perform(.agents(.fold(.model)))
+        #expect(model.rightAction(of: .agents(.fold(.model))) == nil, "Right does not close it")
+        model.perform(.agents(.open(fast)))
+        #expect(model.rightAction(of: .agents(.toggle(fast))) == nil, "a setting's own switch opens nothing")
+        #expect(model.keyRows == [.agents(.toggle(fast))])
+    }
+
+    @Test func aWriteConfirmedOnATopicOrASettingPageReachesTheStoreOnceAndStaysThere() {
+        for onDetail in [false, true] {
+            let (model, fake) = rig()
+            enter(model, fake)
+            model.perform(.agents(.openTopic(.model)))
+            if onDetail { model.perform(.agents(.open(fast))) }
+            let page = model.route
+            model.perform(.agents(.toggle(fast)))
+            model.perform(.agents(.confirm))
+            model.perform(.agents(.confirm))
+            #expect(writes(fake).count == 1)
+            fake.answer(fake.calls.count - 1, 0, #"{"status":"ok","file":"settings.json","version":"sha256:two"}"#)
+            #expect(model.agents.writeStatus != nil && model.route == page, "\(page)")
+            model.perform(.back)
+            #expect(model.agents.writeStatus == nil)
+        }
+    }
+
+    @Test func theRootRowOpensTheWarnedAgentAfterReopeningAtTheMenu() {
+        let warned = snapshot(.codex, [held("codex.approval", .string("never"))])
+        let (model, fake) = rig(codex: warned)
+        model.perform(.openPage(.agents))
+        #expect(model.agents.tab == .codex)
+        model.agents.perform(.tab(.claude))
+        model.islandClosed()
+        model.perform(.open)
+        #expect(model.route == .root && model.agents.tab == .claude, "opening the menu does not select an agent")
+        model.perform(.openPage(.agents))
+        #expect(model.route == .agents(.home))
+        #expect(model.agents.tab == .codex)
+        #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
+    }
+
+    @Test func withNoWarningTheLastTabIsKeptAndANamedAgentWins() {
+        let (model, fake) = rig()
+        enter(model, fake)
+        show(.codex, model, fake)
+        model.perform(.back)
+        model.perform(.openPage(.agents))
+        #expect(model.agents.tab == .codex)
+        model.agents.enter(showing: .claude)
+        #expect(model.agents.tab == .claude)
     }
 }

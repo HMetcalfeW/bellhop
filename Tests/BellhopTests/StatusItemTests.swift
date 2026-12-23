@@ -23,6 +23,18 @@ private final class FakeStatusItem: StatusItemPresenting {
     /// An item near the right end of the plain laptop's menu bar.
     private let itemFrame = CGRect(x: 1300, y: 876, width: 40, height: 24)
 
+    private final class HeadlessPanel: IslandPanel {
+        var reportedKey = false
+        var ordering: [Ordering] = []
+        override var isKeyWindow: Bool { reportedKey }
+        override func makeKey() {}
+        override func orderFrontRegardless() { ordering.append(.front) }
+        override func orderOut(_ sender: Any?) {
+            ordering.append(.out)
+            reportedKey = false
+        }
+    }
+
     @MainActor private final class Rig {
         let c: IslandController
         var items: [FakeStatusItem] = []
@@ -31,7 +43,7 @@ private final class FakeStatusItem: StatusItemPresenting {
         var hides: [DispatchWorkItem] = []
         var panel: IslandPanel { c.islandPanel! }
 
-        init(displays: [DisplayInfo], anchor: CGRect? = nil) {
+        init(displays: [DisplayInfo], anchor: CGRect? = nil, panel: IslandPanel? = nil) {
             _ = TestEnv.support
             self.displays = displays
             self.anchor = anchor
@@ -54,7 +66,7 @@ private final class FakeStatusItem: StatusItemPresenting {
                 self.items.append(item)
                 return item
             }
-            c.buildWindow()
+            c.buildWindow(using: panel)
             c.islandPanel?.ordersFront = false
             c.showsStatusItem = true
             c.screensChanged()
@@ -333,6 +345,23 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(hide != nil)
         hide?.perform()
         #expect(rig.panel.lastOrdering == .out)
+    }
+
+    @Test(arguments: [false, true])
+    func closingTheNotchOnlyCyclesPanelOrderingToHandBackKey(stillKey: Bool) throws {
+        let panel = HeadlessPanel(frame: CGRect(x: 0, y: 0, width: 200, height: 32))
+        let rig = Rig(displays: [notched], panel: panel)
+        rig.c.set(.expanded, opener: .click)
+        panel.reportedKey = stillKey
+        if stillKey { rig.c.panelBecameKey() } else { rig.c.panelResignedKey() }
+        try #require(panel.keyAllowed && panel.ordering.isEmpty)
+
+        rig.c.set(.collapsed)
+        #expect(rig.c.ui.mode == .collapsed && !panel.keyAllowed && !panel.isKeyWindow)
+        #expect(panel.ordering == (stillKey ? [.out, .front] : []))
+
+        rig.c.hotKeyPressed()
+        #expect(rig.c.ui.mode == .expanded && panel.keyAllowed)
     }
 
     @Test func escapeAlsoKeepsThePanelUpUntilTheHide() {

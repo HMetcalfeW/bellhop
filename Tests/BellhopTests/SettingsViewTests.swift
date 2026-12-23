@@ -838,17 +838,24 @@ struct Shot: Sendable, CustomStringConvertible {
         bytes = data
     }
 
+    /// Whether two renders' channel values are the same drawing. The system renderer changes how it rounds
+    /// anti-aliased edges once, some renders into the process, so renders of one view can differ by 1.
+    private nonisolated static func same(_ a: Int, _ b: Int) -> Bool { abs(a - b) <= 1 }
+
     /// Whether `rect` of this shot is the same pixels as `other` of another shot, the two the same size.
     nonisolated func matches(_ rect: CGRect, _ shot: Shot, _ other: CGRect) -> Bool {
         for dy in 0..<Int(rect.height) { for dx in 0..<Int(rect.width) {
             let a = at(rect.minX + CGFloat(dx), rect.minY + CGFloat(dy)), b = shot.at(other.minX + CGFloat(dx), other.minY + CGFloat(dy))
-            if a != b { return false }
+            if !(Self.same(a.r, b.r) && Self.same(a.g, b.g) && Self.same(a.b, b.b)) { return false }
         } }
         return true
     }
 
     /// Whether every pixel matches another render's.
-    nonisolated func isEqual(to other: Shot) -> Bool { width == other.width && height == other.height && bytes == other.bytes }
+    nonisolated func isEqual(to other: Shot) -> Bool {
+        guard width == other.width, height == other.height else { return false }
+        return bytes == other.bytes || zip(bytes, other.bytes).allSatisfy { Self.same(Int($0), Int($1)) }
+    }
 
     /// The pixel at a point (top-left origin, in points).
     nonisolated func at(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int) {

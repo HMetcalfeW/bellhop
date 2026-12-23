@@ -261,6 +261,64 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.mode == .expanded, "nothing in settings closes the island")
     }
 
+    @Test func staleSoundsAccessibilityActionsLeaveTheResumedDownloadIntact() async throws {
+        let rig = Rig(wired: false)
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        let downloadedBytes = Data([1, 2, 3, 4])
+        let fetch = FakeFetch { request in
+            request.url?.host == "itunes.apple.com" ? (Data(PreviewFixtures.threeSongs.utf8), 200) : (downloadedBytes, 200)
+        }
+        let clips = ClipWork(inspect: { _ in .success(8) },
+                             export: { _, _, _ in throw ClipError.writeFailed },
+                             waveform: { _ in Waveform(duration: 8, peaks: [0.5]) }, length: { _ in 8 })
+        let directory = soundTempDir("sounds-accessibility")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        rig.controller.wireSettings(clips: clips, search: MusicPreviewSearch(fetch: fetch.fetch), previewsDir: directory)
+        rig.model.store.update { $0.set(.builtin("system/Glass"), bucket: slot.bucket, moment: slot.moment) }
+
+        let action = rig.controller.actionForCurrentPresentation()
+        let edit = IslandTarget.settings(.editSlot(slot))
+        let play = IslandTarget.settings(.playSlot(slot))
+        action(.settings(.open))
+        action(.settings(.openPage(.sounds)))
+        action(play)
+        try #require(rig.output.plays.count == 1)
+        action(edit)
+        try #require(rig.model.route == .picker(slot))
+        action(.settings(.tab(.search)))
+        rig.model.setQuery("come together")
+        action(.settings(.submitSearch))
+        await rig.model.settled()
+        action(.settings(.searchResult(1001)))
+        await rig.model.settled()
+        rig.model.adjustClip(.length, .decrease)
+        let draft = try #require(rig.model.draft)
+        try #require(draft.disposable && rig.model.route == .clip(slot))
+
+        func reopenMenu() {
+            rig.controller.set(.collapsed)
+            action(.open)
+            action(.settings(.open))
+        }
+
+        reopenMenu()
+        try #require(rig.model.route == .root)
+        action(play)
+        action(edit)
+        #expect(rig.output.plays.count == 1)
+        #expect(rig.model.route == .root)
+
+        reopenMenu()
+        action(.settings(.openPage(.sounds)))
+        action(edit)
+        try #require(rig.model.route == .clip(slot) && rig.model.draft == draft)
+        action(edit)
+        action(play)
+        #expect(rig.output.plays.count == 1)
+        #expect(rig.model.route == .clip(slot) && rig.model.draft == draft)
+        #expect(try Data(contentsOf: draft.source) == downloadedBytes)
+    }
+
     @Test func aGearClickRoutedByTheTableOpensSettings() throws {
         let rig = Rig()
         let gear = CGRect(x: 300, y: 4, width: 28, height: 28)
@@ -319,7 +377,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.model.route == .picker(slot))
     }
 
-    @Test func closingTheIslandClosesSettingsKeepsTheRouteAndTheGearComesBack() {
+    @Test func closingTheIslandClearsSettingsFocusAndTheGearOpensTheMenu() {
         let rig = Rig()
         let slot = SoundSlot(bucket: "codex", moment: .finished)
         rig.controller.perform(.settings(.open))
@@ -328,13 +386,13 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.set(.collapsed)
         #expect(!rig.ui.settingsOpen)
         #expect(!rig.model.textFocused, "islandClosed dropped the focus")
-        #expect(rig.model.route == .picker(slot), "the place is kept")
 
         rig.controller.set(.expanded, opener: .click)
         #expect(!rig.ui.settingsOpen, "reopening shows the list until the gear is pressed")
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsOpen)
-        #expect(rig.model.route == .picker(slot))
+        #expect(rig.model.route == .root)
+        #expect(rig.model.keyFocus == nil)
     }
 
     @Test func aHoverOpenedIslandOpensSettingsToo() {
@@ -668,12 +726,27 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.handle(.close)
         #expect(rig.model.route == .agents(.home), "Esc goes back one level")
         rig.ui.hovered = nil
-        rig.controller.handle(.move(1))
         rig.controller.handle(.activate)
-        #expect(rig.model.route == .agents(.folder), "Return performs the highlighted row")
+        #expect(rig.model.route == .agents(.folder), "Return performs the row Back returned to")
         rig.controller.handle(.left)
         rig.controller.handle(.left)
         #expect(rig.model.route == .root, "Left goes back, home to the root")
+    }
+
+    @Test func downAfterAKeyboardBackGoesToTheRowAfterTheOneThatOpenedThePage() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        for _ in 0..<3 { rig.controller.handle(.move(1)) }
+        #expect(rig.ui.hovered == .settings(.agents(.openTopic(.model))))
+        rig.controller.handle(.right)
+        #expect(rig.model.route == .agents(.topic(.model)))
+        rig.controller.handle(.close)
+        #expect(rig.model.route == .agents(.home))
+        #expect(rig.model.keyFocus == .agents(.openTopic(.model)), "Return would act on the opener")
+        rig.ui.hovered = nil  // the rows moved: nothing is under the pointer
+        rig.controller.handle(.move(1))
+        #expect(rig.ui.hovered == .settings(.agents(.openTopic(.context))))
     }
 
     @Test func thePointerNeverSetsTheRevealAndRightDoesNothingOnARowWithoutAChevron() {
@@ -683,10 +756,11 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.perform(.settings(.agents(.openFolder)))
         #expect(rig.model.route == .agents(.folder) && rig.model.reveal == nil, "a click is not a key")
         rig.controller.perform(.settings(.back))
+        rig.controller.perform(.settings(.agents(.openTopic(.more))))
         rig.ui.hovered = .settings(.agents(.reveal(.claude)))
         rig.model.highlight(.agents(.reveal(.claude)))
         rig.controller.handle(.right)
-        #expect(rig.model.route == .agents(.home), "the reveal row has no chevron")
+        #expect(rig.model.route == .agents(.topic(.more)), "the reveal row has no chevron")
     }
 
     @Test func revealOpensFinderOnTheSnapshotsUserFileAndOnlyWhenItExists() throws {
@@ -698,32 +772,145 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let rig = Rig(harness: claudeStore(userFile: file.path))
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.perform(.settings(.agents(.openTopic(.more))))
         rig.controller.perform(.settings(.agents(.reveal(.claude))))
         #expect(rig.revealed.value == [file])
 
         let missing = Rig(harness: claudeStore(userFile: dir.appendingPathComponent("gone/settings.json").path))
         missing.controller.perform(.settings(.open))
         missing.controller.perform(.settings(.openPage(.agents)))
+        missing.controller.perform(.settings(.agents(.openTopic(.more))))
         missing.controller.perform(.settings(.agents(.reveal(.claude))))
         #expect(missing.revealed.value.isEmpty, "a path that does not exist is never shown")
 
         let other = Rig(harness: claudeStore(userFile: dir.appendingPathComponent("notes.txt").path))
         other.controller.perform(.settings(.open))
         other.controller.perform(.settings(.openPage(.agents)))
+        other.controller.perform(.settings(.agents(.openTopic(.more))))
         other.controller.perform(.settings(.agents(.reveal(.claude))))
         #expect(other.revealed.value.isEmpty, "only settings.json and config.toml")
     }
 
-    @Test func closingTheIslandKeepsTheAgentsRouteAndTheGearComesBackToIt() {
+    /// The Codex topic that lists one switch per MCP server, on a store whose reads the test answers.
+    @MainActor private struct ServersPage {
+        let rig: Rig
+        let runner: FakeHarnessRunner
+        let topic: AgentsTopic
+
+        var agents: AgentsSettingsModel { rig.model.agents }
+        var rows: [AgentsAction] { agents.keyRows(for: .topic(topic)) }
+        var focus: SettingsAction? { rig.model.keyFocus }
+
+        init(_ servers: [String]) throws {
+            let runner = FakeHarnessRunner()
+            rig = Rig(harness: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner))
+            self.runner = runner
+            topic = try #require(AgentTopics.topic(of: Self.server("linear")))
+            rig.controller.perform(.settings(.open))
+            rig.controller.perform(.settings(.openPage(.agents)))
+            rig.controller.perform(.settings(.agents(.tab(.codex))))
+            answer(servers)
+            rig.controller.perform(.settings(.agents(.openTopic(topic))))
+            try #require(rig.model.route == .agents(.topic(topic)))
+        }
+
+        static func server(_ name: String) -> HarnessRowID { HarnessRowID("codex.mcp", name) }
+
+        /// A read the person did not ask for, as one finishing behind another page's write starts it.
+        func refresh() { agents.store.refresh(.codex, cwd: nil, force: true, models: true) }
+
+        /// Answers the newest Codex read.
+        func answer(_ servers: [String]) {
+            let readings = servers.map {
+                HarnessReading(id: "codex.mcp", instance: $0, value: .bool(true), origin: .user,
+                               layers: [HarnessLayerValue(layer: .user, value: .bool(true))], inUserFile: true)
+            }
+            let snapshot = HarnessSnapshot(harness: .codex, version: "sha256:t", readings: readings)
+            let read = runner.calls.lastIndex { $0.args.prefix(3) == ["harness-config", "read", "codex"] }
+            runner.answer(read ?? -1, 0, harnessJSON(snapshot))
+        }
+
+        func arrow(to action: AgentsAction) throws {
+            for _ in 0..<rows.count where focus != .agents(action) { rig.controller.handle(.move(1)) }
+            try #require(focus == .agents(action), "the arrows did not reach \(action)")
+        }
+
+        var writes: Int { runner.calls.filter { $0.args.count > 1 && $0.args[1] == "write" }.count }
+    }
+
+    @Test func aHighlightSetWhileThePageReadsStaysOnItsSwitchRowWhenTheReadEnds() throws {
+        let page = try ServersPage(["alpha", "linear", "zed"])
+        let linear = ServersPage.server("linear")
+        page.refresh()
+        #expect(page.agents.pageState == .refreshing)
+        try page.arrow(to: .open(linear))
+
+        page.answer(["alpha", "linear", "zed"])
+        #expect(page.focus == .agents(.toggle(linear)))
+        page.rig.controller.handle(.activate)
+        #expect(page.agents.question?.row == linear, "Return asks, as on any switch row")
+        #expect(page.rig.model.route == .agents(.topic(page.topic)))
+        #expect(page.writes == 0)
+    }
+
+    @Test func aHighlightOnASwitchStaysOnItsRowWhenTheReadStarts() throws {
+        let page = try ServersPage(["alpha", "linear", "zed"])
+        let linear = ServersPage.server("linear")
+        try page.arrow(to: .toggle(linear))
+
+        page.refresh()
+        #expect(page.focus == .agents(.open(linear)))
+        page.rig.controller.handle(.activate)
+        #expect(page.rig.model.route == .agents(.list(linear)), "the row's key action while the page reads")
+        #expect(page.agents.question == nil && page.writes == 0)
+    }
+
+    @Test(arguments: [(false, 1), (false, -1), (true, 1), (true, -1)])
+    func theArrowsGoOnFromTheRowWhoseKeyActionChanged(readEnds: Bool, delta: Int) throws {
+        let page = try ServersPage(["alpha", "linear", "zed"])
+        let linear = ServersPage.server("linear")
+        if readEnds {
+            page.refresh()
+            try page.arrow(to: .open(linear))
+            page.answer(["alpha", "linear", "zed"])
+        } else {
+            try page.arrow(to: .toggle(linear))
+            page.refresh()
+        }
+        let rows = page.rows
+        let from = try #require(rows.firstIndex(of: readEnds ? .toggle(linear) : .open(linear)))
+        try #require(rows.indices.contains(from + delta))
+
+        page.rig.controller.handle(.move(delta))
+        #expect(page.focus == .agents(rows[from + delta]))
+    }
+
+    @Test func aHighlightedRowThatLeftThePageIsNotReplacedByAnother() throws {
+        let page = try ServersPage(["alpha", "linear", "zed"])
+        let linear = ServersPage.server("linear")
+        try page.arrow(to: .toggle(linear))
+        page.refresh()
+
+        page.answer(["alpha", "zed"])
+        #expect(page.focus == .agents(.toggle(linear)))
+        #expect(!page.rows.contains(.toggle(linear)) && !page.rows.contains(.open(linear)))
+        page.rig.controller.handle(.activate)
+        #expect(page.agents.question == nil && page.writes == 0)
+        #expect(page.rig.model.route == .agents(.topic(page.topic)))
+    }
+
+    @Test func theGearReopensAtTheMenuFromTheAgentsFolderPicker() {
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
         rig.controller.perform(.settings(.agents(.openFolder)))
         rig.controller.set(.collapsed)
-        #expect(rig.model.route == .agents(.folder) && !rig.model.isShown)
+        #expect(!rig.model.isShown)
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
-        #expect(rig.model.route == .agents(.folder) && rig.ui.settingsOpen)
+        #expect(rig.model.route == .root && rig.ui.settingsOpen)
+        rig.controller.perform(.settings(.openPage(.agents)))
+        #expect(rig.model.route == .agents(.home))
     }
 }
 
@@ -762,7 +949,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(store.load(.claude) == .failed(.other))
         let agents = AgentsSettingsModel(store: store)
         #expect(agents.pageState == .failed(AgentRows.failureStatus(.other, .claude)))
-        #expect(agents.groups.isEmpty)
+        #expect(agents.home == nil)
     }
 
     @Test func aHookThatDoesNotKnowTheSubcommandIsAFailedReadToo() async throws {

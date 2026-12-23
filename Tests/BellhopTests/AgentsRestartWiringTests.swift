@@ -89,6 +89,7 @@ import Testing
     /// Writes the Claude model through the page, as the owner would, and answers it with `status`. Leaves
     /// the page where it is (the choice page); `home()` goes back.
     private func write(_ s: Setup, status: String = "ok", version: String = "sha256:next") throws {
+        s.perform(.openTopic(.model))
         s.perform(.open(modelRow))
         let setting = try #require(HarnessCatalog.setting("claude.model"))
         let snapshot = try #require(s.agents.snapshot)
@@ -103,6 +104,8 @@ import Testing
     }
 
     private func home(_ s: Setup) async throws {
+        // Back from the setting's page to its topic, then to the home.
+        s.rig.c.perform(.settings(.back))
         s.rig.c.perform(.settings(.back))
         try await s.rig.settle { s.rig.c.settingsModel?.route == .agents(.home) }
     }
@@ -122,7 +125,7 @@ import Testing
         #expect(s.agents.restartLines.isEmpty, "nothing was written yet")
         try write(s)
         #expect(s.restart.tracker.changes.count == 1, "didWrite ran once for the one result")
-        #expect(s.agents.restartNotice == "1 open session may still use the old Model. Restart it from the Agents page.")
+        #expect(s.agents.restartNotice == "1 open session may still use the old Model. Restart it from Agent settings.")
         try await home(s)
         #expect(s.agents.restartLines.map(\.id) == ["c1"])
         #expect(s.agents.restartLines.first?.state == "Idle")
@@ -293,8 +296,12 @@ import Testing
         s.perform(.tab(.claude))
         s.rig.c.perform(.settings(.back))
         #expect(s.restart.progress(for: "c1") == .stopping)
+        s.rig.c.perform(.settings(.openPage(.agents)))
+        #expect(s.rig.c.settingsModel?.route == .agents(.home))
         s.rig.c.set(.collapsed)
         s.rig.c.set(.expanded, opener: .click)
+        s.rig.c.perform(.settings(.open))
+        #expect(s.rig.c.ui.settingsOpen && s.rig.c.settingsModel?.route == .root)
         #expect(s.restart.progress(for: "c1") == .stopping, "the island closing is not the restart ending")
         s.fakes.stops[0].done(.didNotExit)
         s.rig.c.perform(.settings(.openPage(.agents)))

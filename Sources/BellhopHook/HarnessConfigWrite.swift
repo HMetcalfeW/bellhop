@@ -132,14 +132,17 @@ enum HarnessConfigWrite {
         }
 
         let name = load.userTarget.lastPathComponent
+        // Where the strictest value wins, whether another file decides depends on the value just saved.
+        let saved = load.layers.map { $0.layer == .user ? (layer: $0.layer, data: after) : $0 }
+        let winner = beaten(request, in: ClaudeSettingsProjection.readings(layers: saved, fileNames: [:]).readings)
         if after == document {
             return finished(Outcome("ok"), file: name, version: load.snapshot.version,
-                            beaten: beaten(request, in: load.snapshot))
+                            beaten: winner)
         }
         switch commit(to: load.userTarget, before: before, after: after, harness: .claude, edit: edit) {
         case .written:
             return finished(Outcome("ok"), file: name, version: ClaudeSettingsProjection.version(of: after),
-                            beaten: beaten(request, in: load.snapshot))
+                            beaten: winner)
         case .conflict: return Outcome("conflict")
         case .forbidden: return Outcome("refused", reason: .forbidden)
         case .backupFailed: return Outcome("backupFailed", note: "could not keep or back up the settings file")
@@ -154,12 +157,11 @@ enum HarnessConfigWrite {
         return user.contains { $0.id == request.id && $0.instance == member }
     }
 
-    /// The layer and value that still win over the user's file for this row, when one does: the
-    /// highest layer that sets it, unless that is the user's own file.
-    private static func beaten(_ request: HarnessWriteRequest, in snapshot: HarnessSnapshot) -> (HarnessLayer, HarnessValue)? {
-        let reading = snapshot.readings.first { $0.id == request.id && $0.instance == request.instance }
-        guard let top = reading?.layers.first(where: { !$0.ignored }), top.layer != .user else { return nil }
-        return (top.layer, top.value)
+    /// The layer and value in effect for this row, when they are not the user's own.
+    private static func beaten(_ request: HarnessWriteRequest, in readings: [HarnessReading]) -> (HarnessLayer, HarnessValue)? {
+        let reading = readings.first { $0.id == request.id && $0.instance == request.instance }
+        guard let layer = reading?.origin, layer != .user, let value = reading?.value else { return nil }
+        return (layer, value)
     }
 
     private static func finished(_ outcome: Outcome, file: String, version: String,
@@ -380,7 +382,7 @@ enum HarnessConfigWrite {
         guard let wire = codexEdit(edit, row: row) else { return failed("the change cannot be sent") }
         do {
             let reply = try rpc.writeConfig(edits: [wire], expectedVersion: request.version, reload: row.applies == .reload)
-            return codexResult(reply, beaten: beaten(request, in: snapshot))
+            return codexResult(reply, beaten: beaten(request, in: snapshot.readings))
         } catch {
             return codexFailure(error)
         }

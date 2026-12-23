@@ -1572,22 +1572,11 @@ extension Snapshot {
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
     }
 
-    /// How far down a shot's Agents list is drawn: a snapshot cannot scroll. `.end` is drawn from its end.
-    private static func agentsOffset(_ shot: AgentsDemoState) -> CGFloat {
-        switch shot {
-        case .noPrompt: 250      // Permissions, under the model and context groups
-        case .longProfile: 250   // the long permission profile name, in the same group
-        case .managed: 640       // Web search, under TOOLS
-        case .toggleConfirm: 640 // the MCP server row, under Web search
-        default: 0
-        }
-    }
-
     /// An Agents shot: the page, or the root for the one that shows its warning.
     @MainActor private static func agentsModel(_ shot: AgentsDemoState) -> SettingsModel {
         let model = SettingsModel.demo(
             route: shot.route.map(SettingsRoute.agents) ?? .root, agents: AgentsSettingsModel.demo(shot),
-            agentsScroll: AgentsSnapshotScroll(toEnd: shot.scrollsToEnd, offset: agentsOffset(shot)))
+            agentsScroll: AgentsSnapshotScroll(toEnd: shot.scrollsToEnd, offset: 0))
         model.updateSystem { $0 = .healthy }
         return model
     }
