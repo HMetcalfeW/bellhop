@@ -530,16 +530,18 @@ passed only if all passed. **Open Pull Request** and **Copy PR Link** become sub
 repositories when they differ.
 
 A merged or closed one leaves the row once a list of its repository's open pull requests lacks it
-(a list asked for after Bellhop heard of the link, shorter than 100 and fully readable). It then
-stays off, after a failed look too, unless a later list has it. One that no list has or rules out
-shows as a bare number. This takes no extra `gh` call.
+(a list asked for after Bellhop heard of the link, shorter than 100 and fully readable; an empty one
+counts only once an earlier list has named the repository). It then stays off, after a failed look
+too, unless a later list has it. One that no list has or rules out shows as a bare number. This takes
+no extra `gh` call.
 
 The hook finds the links in `gh`'s own output, the same way for Claude Code and Codex: a link alone
 on its line, no more links than the command has `create`s, and not one under `gh`'s "already exists"
-message when the output still holds that message. So a command that hides the message can show a
-pull request that already existed. Nothing else of the command or its output is kept. Bellhop holds
-up to 20 links a session in memory, until the session goes or Bellhop quits (the hook's spool file
-keeps those of the latest event for the next launch), and never sends them to the phone.
+message when the output still holds that message. So a pull request that already existed can show up
+when a command hides the message, or edits or prints one while its text has a line that starts with
+`gh pr create`. The rest of the output is not kept. Bellhop holds up to 20 links a session in memory,
+until the session goes or Bellhop quits (the hook's spool file keeps those of the latest event for the
+next launch), and never sends them to the phone.
 
 Where the row has room, the number is followed by **Checks failed**, **Checks pending** or
 **Checks passed**; there is no verdict when GitHub’s answer is missing, unclear or possibly cut
