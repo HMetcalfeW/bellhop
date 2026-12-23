@@ -1066,22 +1066,29 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     }
 
     @Test(arguments: [
-        ("codex.sandbox", "danger-full-access", false, true),
-        ("codex.sandbox", "read-only", false, false),
-        ("codex.profile", ":danger-full-access", false, true),
-        ("codex.profile", ":danger-full-access", true, false),
-    ])
-    func accessTopicRowsStayUnconfirmedUntilTheRetryFinishes(id: String, raw: String, ignored: Bool, warns: Bool) throws {
-        let access = reading(id, .string(raw), origin: .managed, locked: true)
-        let snapshot = snap(.codex, ignored ? [access, text("codex.sandbox", "read-only")] : [access])
+        ("codex.sandbox", .string("danger-full-access"), false, true),
+        ("codex.sandbox", .string("read-only"), false, false),
+        ("codex.profile", .string(":danger-full-access"), false, true),
+        ("codex.profile", .string(":danger-full-access"), true, false),
+        ("codex.sandboxNetwork", .bool(true), false, false),
+        ("claude.sandbox", .bool(true), false, false),
+        ("claude.blockWrites", .bool(true), false, false),
+    ] as [(String, HarnessValue, Bool, Bool)])
+    func permissionsStayUnconfirmedUntilTheRetryFinishes(id: String, value: HarnessValue, ignored: Bool, warns: Bool) throws {
+        let setting = try #require(HarnessCatalog.setting(id))
+        var readings = [reading(id, value, origin: .managed, locked: true)]
+        if ignored { readings.append(text("codex.sandbox", "read-only")) }
+        if id == "codex.sandboxNetwork" { readings.append(text("codex.sandbox", "workspace-write")) }
+        let snapshot = snap(setting.harness, readings)
         let fake = FakeHarnessRunner()
         let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
         let model = AgentsSettingsModel(store: store, home: "/Users/you")
         func row() -> AgentTopicRow? { model.topicPage(.permissions)?.rows.first { $0.id.setting == id } }
 
-        model.perform(.tab(.codex))
+        if setting.harness == .claude { model.pageDidOpen() } else { model.perform(.tab(.codex)) }
         fake.answer(0, 0, harnessJSON(snapshot))
         let fresh = try #require(row())
+        let freshDetail = try #require(model.detail(fresh.id))
         let spoken = AgentsTopicRowView.spoken(fresh)
         #expect(fresh.row.value != "Unknown")
         #expect(fresh.lastKnownWarning == nil)
@@ -1105,12 +1112,17 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(failureSpeech.contains("The latest read failed."))
         #expect(failureSpeech.contains("Last known · Full access.") == warns)
         #expect(!failureSpeech.contains("Managed") && !failureSpeech.contains(AgentTopics.profileIgnored))
+        let failedDetail = try #require(model.detail(failed.id))
+        #expect(failedDetail.metaNote == AgentTopics.readOnlyNote)
+        #expect(failedDetail.sources.map(\.note) == ["Unconfirmed"])
 
         model.perform(.retry)
         #expect(model.pageState == .refreshing)
         #expect(row() == failed)
+        #expect(model.detail(failed.id) == failedDetail)
         fake.answer(2, 0, harnessJSON(snapshot))
         #expect(row() == fresh)
+        #expect(model.detail(fresh.id) == freshDetail)
     }
 
     @Test func homeQualifiesAConflictingPolicyWithoutChangingTheCurrentSandboxWarning() throws {

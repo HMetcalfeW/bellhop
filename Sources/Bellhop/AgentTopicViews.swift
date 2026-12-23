@@ -583,10 +583,11 @@ struct AgentsDetailPageView: View {
             AgentsPageText(text: heading, size: 13, weight: .semibold, color: Theme.text1, top: 0)
                 .accessibilityAddTraits(.isHeader)
         }
-        AgentsPageText(text: page.meta, top: page.heading == nil ? 0 : 4)
+        let checkingInMetadata = checking && page.reviewScope == nil && page.group == .permissions
+        AgentsPageText(text: page.meta, top: page.heading == nil ? 0 : 4,
+                       checking: checkingInMetadata && page.metaNote == nil)
         if let note = page.metaNote {
-            AgentsPageText(text: note, top: 2, checking: checking && page.reviewScope == nil
-                           && AgentTopics.codexAccessSettings.contains(id.setting))
+            AgentsPageText(text: note, top: 2, checking: checkingInMetadata)
         }
         AgentsPageText(text: page.explanation, size: 13, color: Theme.text1, top: 8)
         if let sentence = page.valueSentence { AgentsPageText(text: sentence, size: 13, color: Theme.text1) }

@@ -110,6 +110,7 @@ struct AgentDetailPage: Equatable {
 
     let headerTitle: String
     let heading: String?
+    let group: HarnessGroup
     let meta: String
     let metaNote: String?
     let explanation: String
@@ -132,7 +133,6 @@ enum AgentTopics {
     static let neverWithoutSandbox = "Codex won’t ask for approval. Its commands run without a sandbox."
     static let rulesExplanation = "Open sessions pick up rule changes at once."
     static let profileIgnored = "Codex ignores the permission profile wherever Sandbox is set."
-    static let codexAccessSettings: Set<String> = ["codex.sandbox", "codex.profile"]
     static let claudeModelFoldHint = "Model availability and the older effort setting."
     static let readOnlyNote = "Read-only"
     static let lockedNote = "Locked by managed settings."
@@ -466,21 +466,21 @@ enum AgentTopics {
         if case .toggle? = row.action { keyAction = row.action }
         let review = reviewStatus(row.id.setting, snapshot, stale: stale)
         let readIssue = reviewReadIssue(snapshot, stale: stale)
-        let accessIssue = codexAccessSettings.contains(row.id.setting) ? readIssue : nil
+        let permissionReadIssue = HarnessCatalog.setting(row.id.setting)?.group == .permissions ? readIssue : nil
         let conflict = review?.issue == .policyConflict
         let uncertain = review?.issue != nil || readIssue != nil
         let lastKnown = uncertain && !conflict ? lastKnownWarning(row.warning) : nil
         let savedWarning = conflict ? row.warning.flatMap(AgentRows.phrase).map { "Saved · \($0)." } : nil
-        if review != nil || accessIssue != nil {
+        if review != nil || permissionReadIssue != nil {
             let value = review?.value ?? "Unknown"
-            let origin = review?.issue == nil && accessIssue == nil ? row.origin : nil
+            let origin = review?.issue == nil && permissionReadIssue == nil ? row.origin : nil
             row = AgentRow(id: row.id, label: review?.title ?? row.label, value: value, fullValue: value,
                            valueIsUnset: review?.isDefault == true, origin: origin,
                            warning: row.warning, locked: row.locked, opens: row.opens,
                            control: row.control, enabled: row.enabled, saving: row.saving)
         }
-        let text = review?.topicSentence ?? accessIssue?.sentence ?? explanation(row.id, snapshot)
-        let showsLock = readIssue == nil || (review == nil && accessIssue == nil)
+        let text = review?.topicSentence ?? permissionReadIssue?.sentence ?? explanation(row.id, snapshot)
+        let showsLock = permissionReadIssue == nil
         return AgentTopicRow(row: row, explanation: text, lastKnownWarning: lastKnown, savedWarning: savedWarning,
                              showsLock: showsLock, detail: detail, keyAction: keyAction)
     }
@@ -546,7 +546,7 @@ enum AgentTopics {
         }
         let unconfirmed = permissionReadIssue != nil || review?.issue != nil
         return AgentDetailPage(
-            headerTitle: header, heading: label == header ? nil : label,
+            headerTitle: header, heading: label == header ? nil : label, group: setting.group,
             meta: meta(harness, folder), metaNote: note,
             explanation: detailExplanation(setting, snapshot, confirmed: permissionReadIssue == nil),
             valueSentence: valueSentence,

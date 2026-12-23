@@ -419,16 +419,22 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(!during.isEqual(to: before), "the inline checking message is visible")
     }
 
-    @Test(arguments: [("codex.sandbox", "read-only"), ("codex.profile", ":read-only")])
-    func cachedRefreshShowsInlineCheckingOnCodexAccessDetails(setting: String, raw: String) throws {
-        let id = HarnessRowID(setting)
-        let reading = HarnessReading(id: setting, value: .string(raw), origin: .user,
-                                     layers: [HarnessLayerValue(layer: .user, value: .string(raw))])
-        let snapshot = HarnessSnapshot(harness: .codex, version: "sha256:test", readings: [reading])
+    @Test(arguments: [
+        ("codex.sandbox", .string("read-only")),
+        ("codex.profile", .string(":read-only")),
+        ("claude.sandbox", .bool(true)),
+        ("claude.blockWrites", .bool(true)),
+    ] as [(String, HarnessValue)])
+    func cachedRefreshShowsInlineCheckingOnPermissionDetails(settingID: String, value: HarnessValue) throws {
+        let setting = try #require(HarnessCatalog.setting(settingID))
+        let id = HarnessRowID(settingID)
+        let reading = HarnessReading(id: settingID, value: value, origin: .user,
+                                     layers: [HarnessLayerValue(layer: .user, value: value)])
+        let snapshot = HarnessSnapshot(harness: setting.harness, version: "sha256:test", readings: [reading])
         let fake = FakeHarnessRunner()
         let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
         let model = AgentsSettingsModel(store: store, home: "/Users/you")
-        model.perform(.tab(.codex))
+        if setting.harness == .claude { model.pageDidOpen() } else { model.perform(.tab(.codex)) }
         fake.answer(0, 0, harnessJSON(snapshot))
         let page = try #require(model.detail(id))
         #expect(page.reviewScope == nil)
