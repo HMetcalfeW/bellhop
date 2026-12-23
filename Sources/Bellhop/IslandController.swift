@@ -3275,18 +3275,18 @@ final class IslandController: NSObject {
         let hasSessions = !store.sessions.isEmpty
         // The text hints also identify upgrades whose Claude or Codex hook needs replacing.
         let present = agents.contains { hints.contains($0.id) } || exactHookPresent(in: agents, hints: hints)
-        if !setupDone, !hasSessions, !present {
-            // Antigravity has no text hint, so wait for its status. Use Claude's result if it has
-            // arrived. A later Claude result updates its row after the launch decision is settled.
-            if agents.contains(where: { $0.id == .agy }),
-               (sharedHooks.states[.agy]?.condition ?? .unknown) == .unknown { return }
-            if agents.contains(where: { agent in
-                if case .failed? = sharedHooks.states[agent.id]?.condition { return true }
-                return false
-            }) {
-                // A read failure cannot settle absence. Leave the guide available for troubleshooting.
+        if !setupDone, !hasSessions, !present, agents.contains(where: { $0.id == .agy }) {
+            // Claude's and Codex's text hints have already answered "no hook", so their status reads do
+            // not bear on absence and must not decide by which arrives first. Antigravity has no hint.
+            switch sharedHooks.states[.agy]?.condition ?? .unknown {
+            case .unknown:
+                return
+            case .failed:
+                // Absence is in doubt: store nothing, and leave the guide available for troubleshooting.
                 setupLaunch = nil
                 return
+            default:
+                break
             }
         }
         setupLaunch = nil

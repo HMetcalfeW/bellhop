@@ -30,8 +30,7 @@ struct SetupGuideView: View {
         }
         .foregroundStyle(Theme.text1)
         .lineLimit(1)
-        .accessibilityLabel(guide.accessibleLeadText)
-        .modifier(MovesVoiceOverOnChange(value: guide.accessibleLeadText))
+        .modifier(MovesVoiceOverOnChange(guide: guide))
         .padding(.horizontal, SettingsGrid.pad)
         .frame(maxWidth: .infinity, minHeight: SetupLayout.lead, maxHeight: SetupLayout.lead, alignment: .leading)
     }
@@ -177,20 +176,27 @@ private struct SetupLoginRowView: View {
     }
 }
 
-/// When the lead changes after a command, VoiceOver moves to it. Live only: ImageRenderer drops a view
-/// that asks for accessibility focus.
+/// Labels the lead and, when `SetupVoiceOver` says so after a command, moves VoiceOver to it. The focus
+/// is live only: ImageRenderer drops a view that asks for accessibility focus.
 private struct MovesVoiceOverOnChange: ViewModifier {
-    let value: String
+    let guide: SetupGuide
     @Environment(\.bellhopSnapshot) private var snapshot
     @AccessibilityFocusState private var focused: Bool
+    @State private var voice: SetupVoiceOver?
 
     func body(content: Content) -> some View {
         if snapshot {
-            content
+            content.accessibilityLabel(guide.accessibleLeadText)
         } else {
             content
+                .accessibilityLabel(voice?.text ?? guide.accessibleLeadText)
                 .accessibilityFocused($focused)
-                .onChange(of: value) {
+                .onChange(of: guide) { old, new in
+                    var next = voice ?? SetupVoiceOver(old)
+                    let moves = next.moves
+                    next.show(new)
+                    voice = next
+                    guard next.moves != moves else { return }
                     focused = false
                     DispatchQueue.main.async { focused = true }
                 }

@@ -167,6 +167,13 @@ struct SetupRow: Equatable {
         if case .button(_, _, true) = control { .connect(agent) } else { nil }
     }
 
+    var isConnecting: Bool {
+        if case .button(_, _, false) = control { true } else { false }
+    }
+
+    /// Something to fix. A Codex that only needs a restart is connected, so its amber dot is not one.
+    var isProblem: Bool { dot != nil && control != .connected }
+
     /// What VoiceOver reads for the button: "Connect Claude Code", "Try again, Codex".
     var controlLabel: String? {
         guard case .button(let kind, _, _) = control else { return nil }
@@ -391,6 +398,38 @@ struct SetupGuide: Equatable {
         }
     }
 
+}
+
+// MARK: - VoiceOver
+
+/// What VoiceOver hears on the lead, and when it is taken there. Built from one guide to the next,
+/// since only the change says which row a command has just ended on.
+struct SetupVoiceOver: Equatable {
+    private(set) var guide: SetupGuide
+    /// The rows a command has just ended on in a problem, for as long as they read the same.
+    private var problems: [SetupRow] = []
+    /// Goes up each time VoiceOver should move to the lead.
+    private(set) var moves = 0
+
+    init(_ guide: SetupGuide) { self.guide = guide }
+
+    var text: String {
+        problems.map { "\($0.name): \($0.status). " }.joined() + guide.accessibleLeadText
+    }
+
+    mutating func show(_ next: SetupGuide) {
+        let connecting = Set(guide.rows.filter(\.isConnecting).map(\.agent))
+        let ended = next.rows.filter { $0.isProblem && connecting.contains($0.agent) }
+        // Starting a command can reword the lead; VoiceOver stays on the button just pressed.
+        let started = next.rows.contains { $0.isConnecting && !connecting.contains($0.agent) }
+        if !ended.isEmpty || (!started && next.accessibleLeadText != guide.accessibleLeadText) {
+            problems = ended
+            moves += 1
+        } else {
+            problems = problems.filter(next.rows.contains)
+        }
+        guide = next
+    }
 }
 
 // MARK: - When the guide shows

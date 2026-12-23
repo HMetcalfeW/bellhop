@@ -62,6 +62,46 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test(arguments: [
+        (HookState.Condition.partial, true),
+        (.untrusted, true),
+        (.trustUnknown, true),
+        (.failed(.read), true),
+        (.failed(.update), true),
+        (.nameTaken, true),
+        (.installed, false),
+        (.needsReload, false),
+        (.notInstalled, false),
+        (.unknown, false),
+    ])
+    func onlyARowWithSomethingToFixIsAProblem(condition: HookState.Condition, problem: Bool) throws {
+        let row = try #require(guide(inputs(codex: HookState(condition: condition))).rows.first { $0.agent == .codex })
+        #expect(row.isProblem == problem)
+        #expect(!row.isConnecting)
+    }
+
+    @Test func voiceOverNamesTheRowACommandEndedOnAndForgetsItWhenTheRowChanges() {
+        var connecting = inputs()
+        connecting.running = [.agy: .installing]
+        var voice = SetupVoiceOver(guide(connecting))
+        let failed = guide(inputs(agy: .nameTaken))
+        voice.show(failed)
+        #expect(voice.moves == 1)
+        #expect(voice.text == "Antigravity CLI: Another hook is already named bellhop. \(failed.accessibleLeadText)")
+        voice.show(failed)
+        #expect(voice.moves == 1, "the same guide again")
+        let cleared = guide(inputs(agy: .notInstalled))
+        voice.show(cleared)
+        #expect(voice.moves == 1 && voice.text == cleared.accessibleLeadText)
+    }
+
+    @Test func voiceOverDoesNotNameARowNoCommandWasRunningOn() {
+        var voice = SetupVoiceOver(guide(inputs()))
+        let failed = guide(inputs(agy: .nameTaken))
+        voice.show(failed)
+        #expect(voice.moves == 0 && voice.text == failed.accessibleLeadText)
+    }
+
+    @Test(arguments: [
         (full, HookState.notInstalled, HookState.notInstalled, "Start a new claude session to see it here."),
         (none, .notInstalled, .installed, "Start a new agy session to see it here."),
         (none, .installed, .notInstalled, "Start a new Codex session to see it here."),
