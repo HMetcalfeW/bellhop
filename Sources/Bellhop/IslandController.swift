@@ -463,7 +463,11 @@ final class IslandController: NSObject {
     private(set) var login = SetupLogin()
     /// False until `startSetup()`: a controller that never showed does no first-run work.
     private var setupStarted = false
+    private var setupLaunch: (stored: Bool?, mayOpen: Bool)?
+    private var setupInstalls: Set<AgentID> = []
     private var foundAgents: Set<AgentID> = []
+
+    private var setupAgents: [AgentDescriptor] { SetupGuide.roster { hookDrivers[$0] != nil } }
 
     init(store: SessionStore, history: HistoryStore, externalStore: ExternalNoticeStore = ExternalNoticeStore(),
          codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage(),
@@ -825,7 +829,11 @@ final class IslandController: NSObject {
             self.transition(session, from: old)
         }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
-        store.onReceipt = { [weak self] in self?.rebuildSetup() }
+        store.onReceipt = { [weak self] in
+            guard let self else { return }
+            if !self.store.liveHookAgents.isEmpty { self.setupLaunch?.mayOpen = false }
+            self.rebuildSetup()
+        }
         externalStore.onAlert = { [weak self] event in
             self?.externalAlert(event)
         }
@@ -1597,6 +1605,7 @@ final class IslandController: NSObject {
     }
 
     private func apply(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
+        if opener != .launch { setupLaunch?.mayOpen = false }
         var openingAfterRestore = false
         if ui.privacy.masksDetails {
             let explicitOpen = mode == .expanded && (opener == .click || opener == .hotKey)
@@ -3038,6 +3047,7 @@ final class IslandController: NSObject {
     /// Changes the login item and says what happened: a failure is in `login.error` for the guide's row,
     /// not only in the log. The General page's switch moves to what the system holds afterwards.
     private func setLogin(_ on: Bool) {
+        if !on, !setupStore.loginOffered() { setupStore.markLoginOffered() }
         var failure: String?
         do {
             try general.setLogin(on)
@@ -3088,6 +3098,11 @@ final class IslandController: NSObject {
         guard let driver = hookDrivers[agent] else { return }
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
+        if command == .installing, setupStarted {
+            // An explicit install cannot count as evidence of a preexisting setup.
+            setupLaunch = nil
+            if !setupDone, setupStore.load() == nil { setupStore.save(false) }
+        }
         if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
         let revision = store.hookReceiptRevision(for: agent)
@@ -3237,7 +3252,11 @@ final class IslandController: NSObject {
             for (agent, hook) in now.states where before.states[agent] != hook { $0.hooks[agent] = hook }
             if now.running != before.running { $0.running = now.running }
         }
+        updateSetupLaunch()
         rebuildSetup()
+        for agent in before.running.keys where before.running[agent] == .installing && now.running[agent] == nil {
+            offerLoginAfterSetupInstall(agent)
+        }
         for agent in LocalApprovalSetting.agents where now.running[agent] == nil
             && (before.running[agent] != nil || approvalAwaitingHooks.contains(agent)) {
             syncApprovalAfterHooks(agent)
@@ -3246,65 +3265,86 @@ final class IslandController: NSObject {
 
     // MARK: First run
 
-    /// Decides `setupDone`, finds the agents, and opens the island by itself when nothing is set up.
-    /// `show()` calls it last; a controller that never shows does no first-run work.
+    /// Uses the status reads already started by `show()`, including answers delivered immediately.
     func startSetup() {
-        let presence = hookPresence()
-        let hasSessions = !store.sessions.isEmpty
+        guard !setupStarted else { return }
         let stored = setupStore.load()
-        setupDone = SetupPolicy.doneAtFirstLaunch(stored: stored, hookPresent: presence.any, hasSessions: hasSessions)
-        if stored == nil { setupStore.save(setupDone) }
+        setupDone = stored ?? false
+        setupLaunch = (stored, ui.mode == .collapsed)
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
         setupStarted = true
-        // `show()` has already asked for both statuses: they decide, over the text check, whether a hook
-        // entry is Bellhop's current command. Nothing is read again here.
+        updateSetupLaunch()
         rebuildSetup()
-        if SetupPolicy.opensAtLaunch(done: setupDone, hookPresent: presence.any, hasSessions: hasSessions) {
-            set(.expanded, opener: .launch)
-        }
     }
 
-    /// Rebuilds `ui.setup` from the shared state: the guide while an empty list needs it, else nil.
-    private func rebuildSetup() {
-        guard setupStarted else { return }
-        // A detached worker can confirm hooks before the first session arrives and gets its peek.
-        if !setupDone, !store.liveSessionHookAgents.isEmpty { finishSetup() }
-        let presence = hookPresence()
-        guard SetupPolicy.showsGuide(done: setupDone, hookPresent: exactPresence(presence).any) else {
-            if ui.setup != nil { ui.setup = nil }
-            return
-        }
-        let guide = SetupGuide(setupInputs(presence))
-        // Open at Login is on by default, once: the first time the guide shows an agent connected.
-        if guide.login != nil, !setupStore.loginOffered() {
-            setupStore.markLoginOffered()
-            if !login.on {
-                setLogin(true)
+    private func updateSetupLaunch() {
+        guard let launch = setupLaunch else { return }
+        let agents = setupAgents
+        let hints = hookPresence()
+        let hasSessions = !store.sessions.isEmpty
+        // The text hints also identify upgrades whose Claude or Codex hook needs replacing.
+        let present = agents.contains { hints.contains($0.id) } || exactHookPresent(in: agents, hints: hints)
+        if !setupDone, !hasSessions, !present {
+            // Antigravity has no text hint, so wait for its status. Use Claude's result if it has
+            // arrived. A later Claude result updates its row after the launch decision is settled.
+            if agents.contains(where: { $0.id == .agy }),
+               (sharedHooks.states[.agy]?.condition ?? .unknown) == .unknown { return }
+            if agents.contains(where: { agent in
+                if case .failed? = sharedHooks.states[agent.id]?.condition { return true }
+                return false
+            }) {
+                // A read failure cannot settle absence. Leave the guide available for troubleshooting.
+                setupLaunch = nil
                 return
             }
         }
+        setupLaunch = nil
+        if launch.stored == nil {
+            setupDone = SetupPolicy.doneAtFirstLaunch(stored: nil, hookPresent: present, hasSessions: hasSessions)
+            setupStore.save(setupDone)
+        }
+        guard launch.mayOpen, ui.mode == .collapsed,
+              SetupPolicy.opensAtLaunch(done: setupDone, hookPresent: present, hasSessions: hasSessions) else { return }
+        rebuildSetup()
+        set(.expanded, opener: .launch)
+    }
+
+    /// Rebuilds the guide from the shared state, including hook removals and new receipts.
+    private func rebuildSetup() {
+        guard setupStarted else { return }
+        if !setupDone, !store.liveSessionHookAgents.isEmpty { finishSetup() }
+        let hints = hookPresence()
+        let agents = setupAgents
+        if ui.setupAgents != agents { ui.setupAgents = agents }
+        guard SetupPolicy.showsGuide(done: setupDone, hookPresent: exactHookPresent(in: agents, hints: hints)) else {
+            if ui.setup != nil { ui.setup = nil }
+            return
+        }
+        let guide = SetupGuide(setupInputs(hints, agents: agents))
         if ui.setup != guide { ui.setup = guide }
     }
 
-    /// The free text check, corrected by the exact status once an answer is in. A hook entry that is
-    /// not Bellhop's current command (a moved app, an old uninstall) reads as present in the text and
-    /// absent in the status; the status wins.
-    private func exactPresence(_ text: HookPresence) -> HookPresence {
-        var present = text
-        func exact(_ agent: AgentID, _ text: Bool) -> Bool {
-            switch sharedHooks.states[agent]?.condition ?? .unknown {
-            case .notInstalled: false
-            case .unknown, .failed, .nameTaken: text
-            case .installed, .partial, .untrusted, .needsReload, .trustUnknown: true
+    /// The exact answer wins over a text hint, which can describe an old command.
+    private func exactHookPresent(in agents: [AgentDescriptor], hints: HookPresence) -> Bool {
+        agents.contains { agent in
+            let hook = sharedHooks.states[agent.id] ?? HookState()
+            switch hook.condition {
+            case .unknown, .failed: return hook.entriesPresent == true || hints.contains(agent.id)
+            default: return hook.entriesPresent == true
             }
         }
-        present.claude = exact(.claude, text.claude)
-        present.codex = exact(.codex, text.codex)
-        return present
     }
 
-    private func setupInputs(_ presence: HookPresence) -> SetupInputs {
+    private func offerLoginAfterSetupInstall(_ agent: AgentID) {
+        guard setupInstalls.remove(agent) != nil, let hook = sharedHooks.states[agent],
+              SetupInputs.connected(hook, for: agent), visibleSetup?.login != nil,
+              !setupStore.loginOffered() else { return }
+        setupStore.markLoginOffered()
+        if !login.on { setLogin(true) }
+    }
+
+    private func setupInputs(_ presence: HookPresence, agents: [AgentDescriptor]) -> SetupInputs {
         var hooks = sharedHooks.states
         // Before the first answer, a file with no mention of the hook is plainly "nothing installed".
         if (hooks[.claude] ?? HookState()).condition == .unknown, !presence.claude {
@@ -3313,7 +3353,7 @@ final class IslandController: NSObject {
         if (hooks[.codex] ?? HookState()).condition == .unknown, !presence.codex {
             hooks[.codex] = HookState(condition: .notInstalled)
         }
-        return SetupInputs(hooks: hooks, running: sharedHooks.running, found: foundAgents,
+        return SetupInputs(agents: agents, hooks: hooks, running: sharedHooks.running, found: foundAgents,
                            setupDone: setupDone, codexPath: codexHooksPath(),
                            received: store.liveHookAgents, login: login)
     }
@@ -3323,11 +3363,11 @@ final class IslandController: NSObject {
     private func refreshSetupOnOpen(readStatus: Bool = true) {
         guard setupStarted else { return }
         rebuildSetup()
-        guard ui.setup != nil else { return }
+        guard ui.setup != nil, store.ordered.isEmpty, returnBriefPresentation.isEmpty else { return }
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
         if readStatus {
-            for agent in SetupGuide.guided where sharedHooks.running[agent] == nil {
+            for agent in setupAgents.map(\.id) where sharedHooks.running[agent] == nil {
                 hookDrivers[agent]?.refresh(force: false)
             }
         }
@@ -3335,6 +3375,7 @@ final class IslandController: NSObject {
     }
 
     private func finishSetup() {
+        setupLaunch = nil
         guard !setupDone else { return }
         setupDone = true
         setupStore.save(true)
@@ -3350,16 +3391,27 @@ final class IslandController: NSObject {
         if peeks { presentPeek(session, at: now) }
     }
 
+    private var visibleSetup: SetupGuide? {
+        guard listViewShowing, store.ordered.isEmpty, returnBriefPresentation.isEmpty,
+              !ui.briefInspectionShowing else { return nil }
+        return ui.setup
+    }
+
     private func performSetup(_ action: SetupAction) {
+        guard let guide = visibleSetup else { return }
         switch action {
         case .connect(let agent):
-            guard ui.setup != nil else { return }
+            guard guide.rows.contains(where: { $0.action == action }), hookDrivers[agent] != nil,
+                  sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
+            setupInstalls.insert(agent)
             runHook(agent, .installing)
         case .toggleLogin:
-            guard ui.setup?.login != nil else { return }
+            guard guide.login != nil else { return }
             setLogin(!login.on)
-        case .openDetails: openExternal(SetupLinks.details)
-        case .openTroubleshooting: openExternal(SetupLinks.troubleshooting)
+        case .openDetails:
+            if guide.link.action == action { openExternal(SetupLinks.details) }
+        case .openTroubleshooting:
+            if guide.link.action == action { openExternal(SetupLinks.troubleshooting) }
         }
     }
 
@@ -4955,6 +5007,7 @@ final class IslandController: NSObject {
     }
 
     private func present(_ menu: NSMenu, using show: (NSMenu) -> Void) {
+        setupLaunch?.mayOpen = false
         let generation = privacyGeneration
         presentedMenu = menu
         show(menu)
@@ -5248,15 +5301,7 @@ final class IslandController: NSObject {
 
     @objc private func menuLogin(_ item: NSMenuItem) {
         guard detailedMenuActionIsCurrent(item) else { return }
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            NSLog("Bellhop: login item: \(error)")
-        }
+        setLogin(!general.loginEnabled())
     }
 
     @objc private func menuQuit(_ item: NSMenuItem) {

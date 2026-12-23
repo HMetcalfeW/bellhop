@@ -196,6 +196,7 @@ final class IslandUI {
     var cameraHousing: CGSize { hasNotch ? notch : .zero }
     /// The first-run guide the empty list shows, or nil for the ordinary empty line. The controller is its only writer.
     var setup: SetupGuide?
+    var setupAgents = SetupGuide.roster()
     /// The window is hidden: every animation stops.
     var occluded = false {
         didSet { if occluded != oldValue { onOcclusionChanged?() } }
@@ -1918,8 +1919,7 @@ struct SectionHeader: View {
     }
 }
 
-/// The empty list: the first-run guide while an agent is not connected, otherwise the line that keeps
-/// Hooks setup available for either harness.
+/// The first-run guide or the ordinary empty list with a link to Agent connections.
 struct EmptyLine: View {
     let ui: IslandUI
     var historyAvailable = false
@@ -1971,7 +1971,7 @@ struct EmptyLine: View {
                     .accessibilityHidden(true)
                 Text("Set Up Hooks")
                     .fontWeight(.medium)
-                Text("Claude Code and Codex")
+                Text(ui.setupAgents.map(\.name).formatted(.list(type: .and).locale(Locale(identifier: "en_US"))))
                     .foregroundStyle(Theme.text3)
                 Spacer(minLength: 0)
                 SettingsChevron()
