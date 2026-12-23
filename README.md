@@ -616,13 +616,14 @@ alerts for these signals, turn on **External signals** in [Phone settings](#phon
 
 ### Read open questions
 
-Click **Questions** under **Needs you** to open the reader. It starts on the question you last viewed,
-or on the first one if that has ended. It shows who asked, how long the question has been waiting,
-and the original wording Bellhop can show, and it labels excerpts and unavailable wording. Use the previous and next arrows to move between questions.
-Choose **Open Session** to read the full question and answer in its source session. Opening the
-session leaves the question pending. If a question ends while you have it open, the reader says
-that the request ended and **Open Session** is disabled. The back arrow in the reader shows the
-list of open questions; use it again to leave **Questions**. **Esc** leaves at once.
+Click **Questions** under **Needs you** to open the reader. It starts on the question you last
+viewed, or on the first one if that has ended. It shows who asked, how long the question has been
+waiting, and the original wording Bellhop can show, and it labels excerpts and unavailable wording.
+Use the previous and next arrows to move between questions. Choose **Open Session** to read the full
+question and answer in its source session. Opening the session leaves the question pending. If a
+question ends while you have it open, the reader says that the request ended and **Open Session** is
+disabled. The back arrow in the reader shows the list of open questions; use it again to leave
+**Questions**. **Esc** leaves at once.
 
 ### Find a session
 
