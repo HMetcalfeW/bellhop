@@ -175,7 +175,8 @@ enum IslandTarget: Hashable {
              .externalNotice, .openSignals, .signalsDisclosure, .returnBriefSession, .returnBriefSignal,
              .returnBriefQuestion, .returnBriefAllQuestions, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
-        case .question: true
+        case .question(let action):
+            if case .select = action { true } else { false }
         case .settings(let action): action.inList
         }
     }
@@ -186,7 +187,7 @@ enum IslandTarget: Hashable {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
             .sessions
         case .question:
-            .questions
+            inList ? .questions : nil
         case .externalNotice, .returnBriefSession, .returnBriefSignal, .returnBriefQuestion, .returnBriefAllQuestions:
             .externalSignals
         case .usageCostDetails:

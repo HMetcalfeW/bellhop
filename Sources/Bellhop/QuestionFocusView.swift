@@ -52,6 +52,7 @@ private struct QuestionFocusScrollViewport: NSViewRepresentable {
 enum QuestionFocusAction: Hashable {
     typealias ID = QuestionIndex.Entry.ID
 
+    case showIndex
     case select(ID)
     case step(from: ID, to: ID)
     case open(ID)
@@ -78,6 +79,18 @@ struct QuestionFocusQueue {
         return newIDs.contains(entry.id) ? "New" : "Waiting"
     }
 
+    func position(of id: ID) -> String? {
+        var start = 1
+        for entry in entries {
+            let end = start + entry.count - 1
+            if entry.id == id {
+                return start == end ? "\(start) of \(count)" : "\(start)–\(end) of \(count)"
+            }
+            start = end + 1
+        }
+        return nil
+    }
+
     func neighbour(of id: ID, by delta: Int) -> ID? {
         guard let offset = entries.firstIndex(where: { $0.id == id }), entries.indices.contains(offset + delta) else { return nil }
         return entries[offset + delta].id
@@ -88,27 +101,28 @@ struct QuestionFocusSelection {
     typealias ID = QuestionIndex.Entry.ID
 
     private(set) var selected: ID?
-    private var order: [ID] = []
+    private(set) var showingIndex = false
+
+    var isReading: Bool { selected != nil && !showingIndex }
 
     func current(in ids: [ID]) -> ID? {
-        guard let selected else { return ids.first }
-        let live = Set(ids)
-        if live.contains(selected) { return selected }
-        if let offset = order.firstIndex(of: selected), let next = order.dropFirst(offset + 1).first(where: live.contains) {
-            return next
-        }
-        return ids.first
+        guard isReading, let selected, ids.contains(selected) else { return nil }
+        return selected
     }
 
-    mutating func reconcile(_ ids: [ID]) {
-        selected = current(in: ids)
-        order = ids
+    mutating func begin(in ids: [ID], restoring: Bool) {
+        if selected == nil || (!restoring && !ids.contains(where: { $0 == selected })) { selected = ids.first }
+        showingIndex = false
+    }
+
+    mutating func showIndex() {
+        showingIndex = true
     }
 
     mutating func select(_ id: ID, in ids: [ID]) {
         guard ids.contains(id) else { return }
         selected = id
-        order = ids
+        showingIndex = false
     }
 }
 
@@ -125,15 +139,25 @@ struct QuestionFocusRecovery {
 }
 
 struct QuestionFocusLayout {
-    static let twoColumnWidth: CGFloat = 470
+    static let narrowWidth: CGFloat = 470
 
     static func width(_ ui: IslandUI) -> CGFloat {
         min(Metrics.expandedWidth, ui.availableQuestionWidth)
     }
 
     static func height(_ ui: IslandUI, hasQuestions: Bool) -> CGFloat {
-        let preferred: CGFloat = hasQuestions ? (width(ui) < twoColumnWidth ? 508 : 292) : 80
+        let preferred: CGFloat
+        if ui.questionSelection.isReading {
+            preferred = width(ui) < narrowWidth ? 446 : 352
+        } else {
+            preferred = hasQuestions ? 218 : 80
+        }
         return Metrics.detailHeight(preferred, ui)
+    }
+
+    static func readerHeight(_ height: CGFloat, ui: IslandUI) -> CGFloat {
+        let preferred: CGFloat = width(ui) < narrowWidth ? 320 : 226
+        return min(preferred, max(0, height - min(126, height * 0.25)))
     }
 }
 
@@ -141,26 +165,24 @@ struct QuestionFocusHeader: View {
     let ui: IslandUI
 
     var body: some View {
-        if QuestionFocusLayout.width(ui) >= QuestionFocusLayout.twoColumnWidth {
-            IslandDestinationHeader(title: "Questions", destination: .questions, ui: ui)
-        } else {
-            let target = IslandTarget.navigationBack(.questions)
-            HStack(spacing: 0) {
-                HeaderDisc(symbol: "chevron.left", hot: ui.hovered == target, target: target, label: "Back", weight: .semibold)
-                    .padding(.leading, 14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(width: ui.notch.width).accessibilityHidden(true)
-                Text("Questions")
-                    .font(Theme.islandDestinationTitle)
-                    .foregroundStyle(Theme.text1)
-                    .lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                    .modifier(IslandAccessibilityFocus(destination: .heading))
-                    .padding(.trailing, 14)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-            .frame(height: ui.notch.height)
+        let isReading = ui.questionSelection.isReading
+        let target: IslandTarget = isReading ? .question(.showIndex) : .navigationBack(.questions)
+        let label = isReading ? "Back to open questions" : "Back"
+        HStack(spacing: 0) {
+            HeaderDisc(symbol: "chevron.left", hot: ui.hovered == target, target: target, label: label, weight: .semibold)
+                .padding(.leading, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Color.clear.frame(width: ui.notch.width).accessibilityHidden(true)
+            Text("Questions")
+                .font(Theme.islandDestinationTitle)
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+                .modifier(IslandAccessibilityFocus(destination: .heading))
+                .padding(.trailing, 14)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
+        .frame(height: ui.notch.height)
     }
 }
 
@@ -171,165 +193,211 @@ struct QuestionFocusView: View {
     let now: Date
     @Environment(\.bellhopSnapshot) private var snapshot
 
-    private var selected: QuestionIndex.Entry? {
-        let id = ui.questionSelection.current(in: queue.ids)
-        return queue.entries.first { $0.id == id }
-    }
-
     var body: some View {
         let height = QuestionFocusLayout.height(ui, hasQuestions: !queue.entries.isEmpty)
-        Group {
-            if let selected {
-                if QuestionFocusLayout.width(ui) >= QuestionFocusLayout.twoColumnWidth {
-                    HStack(alignment: .top, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            countHeading
-                                .padding(.leading, 8)
-                            IslandList(ui: ui, height: nil, scrollRegion: .questions) { rows(selected: selected.id) }
-                        }
-                        .frame(width: 184)
-                        detail(selected, scrollWording: true)
-                    }
-                    .padding(.horizontal, 14)
+        let readerHeight = QuestionFocusLayout.readerHeight(height, ui: ui)
+        VStack(alignment: .leading, spacing: 0) {
+            if ui.questionSelection.isReading, let id = ui.questionSelection.selected {
+                reader(id)
+                    .frame(height: max(0, readerHeight - 8))
                     .padding(.top, 8)
-                    .frame(height: height, alignment: .top)
-                } else {
-                    IslandList(ui: ui, height: height, scrollRegion: .questions) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            countHeading
-                                .padding(.leading, 8)
-                            rows(selected: selected.id)
-                            detail(selected, scrollWording: false)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 8)
-                        .background { scrollViewport }
-                    }
+                let others = queue.entries.filter { $0.id != id }
+                if !others.isEmpty {
+                    index(others, title: "Other Questions", height: height - readerHeight)
                 }
+            } else if !queue.entries.isEmpty {
+                index(queue.entries, title: countHeading, height: height)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    countHeading
+                    heading(countHeading)
                     Text("Questions from live sessions will appear here.")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.text2)
                 }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: height, alignment: .top)
+                .padding(8)
+                .padding(.top, 10)
             }
         }
-        .onChange(of: queue.ids, initial: true) { _, ids in
-            guard ui.destination == .questions else { return }
-            let previous = ui.questionSelection.selected
-            ui.questionSelection.reconcile(ids)
-            if previous != ui.questionSelection.selected {
-                ui.questionPageScroll = nil
-                if let selected = ui.questionSelection.selected {
-                    ui.scrollRequest = IslandScrollRequest(target: .question(.select(selected)))
-                }
-            }
-        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: height, alignment: .top)
     }
 
-    private var countHeading: some View {
-        Text(queue.count == 0 ? "No open questions" : "\(queue.count) open \(queue.count == 1 ? "question" : "questions")")
+    private var countHeading: String {
+        if queue.count == 0 { return "No open questions" }
+        return "\(queue.count) open \(queue.count == 1 ? "question" : "questions")"
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Theme.text2)
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func rows(selected: QuestionIndex.Entry.ID) -> some View {
-        VStack(spacing: 4) {
-            ForEach(queue.entries) { entry in
-                let target = IslandTarget.question(.select(entry.id))
-                let isSelected = selected == entry.id
-                HStack(spacing: 8) {
-                    Image(systemName: "circle")
-                        .font(.system(size: 8, weight: .medium))
-                        .foregroundStyle(Theme.decisionBell)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.text ?? (entry.count == 1 ? "Question in session" : "\(entry.count) questions in session"))
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                            .foregroundStyle(Theme.text1)
-                        Text("\(queue.label(for: entry)) · \(age(entry))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.text2)
-                    }
-                    Spacer(minLength: 0)
+    private func index(_ entries: [QuestionIndex.Entry], title: String, height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(title)
+                .padding(.leading, 8)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+            IslandList(ui: ui, height: max(0, height - 27), scrollRegion: .questions) {
+                VStack(spacing: 0) {
+                    ForEach(entries) { entry in indexRow(entry) }
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 43)
-                .background(HoverFill(hot: isSelected || ui.hovered == target, radius: 8))
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .islandTarget(target)
-                .id(target)
+                .background {
+                    if !ui.questionSelection.isReading { scrollViewport }
+                }
             }
         }
+        .frame(height: max(0, height), alignment: .top)
+        .clipped()
     }
 
-    private func detail(_ entry: QuestionIndex.Entry, scrollWording: Bool) -> some View {
+    private func indexRow(_ entry: QuestionIndex.Entry) -> some View {
+        let target = IslandTarget.question(.select(entry.id))
+        let session = sessions[entry.sessionID]
+        return HStack(spacing: 8) {
+            Image(systemName: "circle")
+                .font(.system(size: 8, weight: .medium))
+                .foregroundStyle(Theme.decisionBell)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.originalDisplayText ?? (entry.count == 1 ? "Question in session" : "\(entry.count) questions in session"))
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(2)
+                    .foregroundStyle(Theme.text1)
+                Text("\(session?.displayTitle ?? "New session") · \(queue.label(for: entry))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(age(entry))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(Theme.text2)
+                .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 47)
+        .background(HoverFill(hot: ui.hovered == target, radius: 8))
+        .accessibilityAddTraits(ui.questionSelection.selected == entry.id ? .isSelected : [])
+        .islandTarget(target)
+        .modifier(IslandAccessibilityFocus(destination: .questionIndexRow(entry.id)))
+        .id(target)
+    }
+
+    private func reader(_ id: QuestionIndex.Entry.ID) -> some View {
+        let entry = queue.entries.first { $0.id == id }
+        let recovery = entry.flatMap { item in ui.questionRecovery.flatMap { $0.id == item.id ? $0 : nil } }
+        return VStack(alignment: .leading, spacing: 8) {
+            if let entry { readerHeader(entry) }
+            readerContent(entry, recovery: recovery)
+                .id(id)
+            if entry?.isClipped == true {
+                Text("Open the session to read the full question.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider().overlay(Theme.hairline)
+            readerActions(entry, recovery: recovery)
+                .frame(height: 28, alignment: .leading)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.fillRaised, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.hairline).allowsHitTesting(false))
+    }
+
+    private func readerHeader(_ entry: QuestionIndex.Entry) -> some View {
         let session = sessions[entry.sessionID]
         let source = asker(entry, in: session)
         let sourceAndStatus = entry.possiblyStale
             ? "\(RowText.possiblyStale) · \(age(entry))\n\(source)"
             : "\(source) · \(age(entry)) waiting"
-        let openTarget = IslandTarget.question(.open(entry.id))
-        let recovery = ui.questionRecovery.flatMap { $0.id == entry.id ? $0 : nil }
-        let waiting = ui.questionJumpInProgress == entry.id
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 6) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(session?.displayTitle ?? "New session")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.text1)
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                    Text(sourceAndStatus)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.text2)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 0)
-                step(entry, by: -1, label: "Previous question", symbol: "chevron.left")
-                step(entry, by: 1, label: "Next question", symbol: "chevron.right")
-            }
-            if scrollWording && snapshot {
-                // ImageRenderer needs a static viewport at the top of the same wording.
-                wording(entry)
-                    .frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-                    .clipped()
-            } else if scrollWording {
-                ScrollView(.vertical) { wording(entry).background { scrollViewport } }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .id(entry.id)
-            } else {
-                wording(entry)
-            }
-            Divider().overlay(Theme.hairline)
-            if let recovery {
-                Text(recovery.message)
+        return HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(session?.displayTitle ?? "New session")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(2)
+                    .accessibilityAddTraits(.isHeader)
+                Text(sourceAndStatus)
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.text2)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
             }
-            if waiting {
+            Spacer(minLength: 0)
+            HStack(spacing: 4) {
+                step(entry, by: -1, label: "Previous question", symbol: "chevron.left")
+                if let position = queue.position(of: entry.id) {
+                    Text(position)
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(Theme.text2)
+                        .fixedSize()
+                }
+                step(entry, by: 1, label: "Next question", symbol: "chevron.right")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func readerContent(_ entry: QuestionIndex.Entry?, recovery: QuestionFocusRecovery?) -> some View {
+        let content = VStack(alignment: .leading, spacing: 8) {
+            if let entry {
+                wording(entry)
+                    .accessibilityElement(children: .combine)
+                    .modifier(IslandAccessibilityFocus(destination: .questionWording(entry.id)))
+                if let recovery {
+                    Text(recovery.message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("This request ended.")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+
+        if snapshot {
+            // ImageRenderer draws the same wording at the top of a static viewport.
+            content.frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading).clipped()
+        } else {
+            ScrollView(.vertical) { content.background { scrollViewport } }
+                .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    @ViewBuilder
+    private func readerActions(_ entry: QuestionIndex.Entry?, recovery: QuestionFocusRecovery?) -> some View {
+        if let entry {
+            if ui.questionJumpInProgress == entry.id {
                 Text("Opening session…")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Theme.text2)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 6)
             } else {
-                action(recovery == nil ? "Open Session" : "Retry Opening Session", symbol: "arrow.up.right", target: openTarget)
+                HStack(spacing: 8) {
+                    action(recovery == nil ? "Open Session" : "Retry Opening Session", symbol: "arrow.up.right",
+                           target: .question(.open(entry.id)))
+                    if recovery?.offersAutomation == true {
+                        action("Automation Settings", symbol: "gear", target: .question(.automationSettings(entry.id)))
+                    }
+                }
             }
-            if recovery?.offersAutomation == true {
-                action("Automation Settings", symbol: "gear", target: .question(.automationSettings(entry.id)))
-            }
+        } else {
+            Button("Open Session") {}
+                .buttonStyle(.plain)
+                .disabled(true)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.text3)
+                .padding(.horizontal, 6)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.fillRaised, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.hairline))
     }
 
     @ViewBuilder private var scrollViewport: some View {
@@ -342,20 +410,16 @@ struct QuestionFocusView: View {
 
     private func wording(_ entry: QuestionIndex.Entry) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let text = entry.text {
+            if let text = entry.originalDisplayText {
                 Text(entry.isClipped ? "Original question excerpt" : "Original question")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Theme.text2)
                 Text(text)
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: QuestionFocusLayout.width(ui) < QuestionFocusLayout.narrowWidth ? 16 : 17,
+                                  weight: .medium))
                     .foregroundStyle(Theme.text1)
                     .textSelection(.disabled)
                     .fixedSize(horizontal: false, vertical: true)
-                if entry.isClipped {
-                    Text("Open the session to read the full question.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.text2)
-                }
             } else {
                 Text(entry.count == 1 ? "Question wording unavailable" : "Wording unavailable for \(entry.count) questions")
                     .font(.system(size: 15, weight: .medium))

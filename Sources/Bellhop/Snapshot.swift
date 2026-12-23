@@ -328,7 +328,11 @@ enum Snapshot {
                          questions: .possiblyStale, referenceDate: now, placement: placement)
         let finder = Shot(name: "12-session-finder-possibly-stale", store: mixed, history: history, mode: .expanded,
                           finderQuery: "is:question ", referenceDate: now, placement: placement)
-        return standard + [narrow, empty, stale, finder]
+        let ended = Shot(name: "20-questions-ended", store: QuestionFocusSnapshot.store(now: now),
+                         history: history, mode: .expanded, questions: .ended, referenceDate: now)
+        let index = Shot(name: "20-questions-index", store: QuestionFocusSnapshot.store(now: now),
+                         history: history, mode: .expanded, questions: .index, referenceDate: now)
+        return standard + [narrow, empty, stale, ended, index, finder]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.

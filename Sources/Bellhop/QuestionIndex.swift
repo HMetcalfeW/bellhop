@@ -51,6 +51,10 @@ struct QuestionIndex {
         let wording: Wording?
         var text: String? { wording?.text }
         var isClipped: Bool { wording?.isClipped == true }
+        var originalDisplayText: String? {
+            guard let text else { return nil }
+            return isClipped && !text.hasSuffix("…") ? text + "…" : text
+        }
         let count: Int
         let possiblyStale: Bool
     }

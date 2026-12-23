@@ -36,9 +36,10 @@ import Testing
         #expect(controller.ui.questionSelection.selected == queue.ids[0])
 
         store.ingest(agentEnvelope("PostToolUse", session: "sounds", ts: 11, extra: batch))
-        #expect(controller.keyRows() == [.navigationBack(.questions), .question(.select(queue.ids[2])), .question(.open(queue.ids[2]))])
+        #expect(controller.ui.questionSelection.selected == queue.ids[0])
+        #expect(controller.keyRows() == [.question(.showIndex), .question(.select(queue.ids[2]))])
         store.ingest(agentEnvelope("SubagentStop", session: "release", ts: 12, extra: ["agent_id": "reviewer"]))
-        #expect(controller.keyRows() == [.navigationBack(.questions)])
+        #expect(controller.keyRows() == [.question(.showIndex)])
         controller.handle(.close)
         #expect(controller.ui.destination == .glance)
         #expect(controller.ui.navigationFocus?.focus == .heading)
@@ -95,9 +96,9 @@ import Testing
         #expect(jumped.isEmpty)
         let openTarget = IslandTarget.question(.open(second))
         let rows = controller.keyRows()
-        let activeIndex = try #require(rows.firstIndex(of: .question(.select(second))))
         let openIndex = try #require(rows.firstIndex(of: openTarget))
-        controller.handle(.tab(openIndex - activeIndex))
+        controller.handle(.tab(1))
+        controller.handle(.tab(openIndex))
         #expect(controller.ui.hovered == openTarget)
         controller.handle(.activate)
 
@@ -202,7 +203,49 @@ import Testing
         controller.perform(.question(.select(original)))
         #expect(attempts == 1)
         #expect(controller.ui.destination == .questions)
+        #expect(controller.ui.questionSelection.selected == original)
+        #expect(controller.keyRows() == [.question(.showIndex), .question(.select(replacement))])
+
+        controller.perform(.question(.open(replacement)))
+        #expect(attempts == 1)
+        controller.perform(.question(.select(replacement)))
         #expect(controller.keyRows().contains(.question(.open(replacement))))
+        controller.perform(.question(.open(replacement)))
+        #expect(attempts == 2)
+    }
+
+    @Test func backToIndexRestoresTheExactQuestionAndRequiresASelectionToReopenIt() throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1,
+                                   extra: ask("request", ["Keep the local profile?", "Keep the shared profile?"])))
+        let ids = store.questionIndex.entries.map(\.id)
+        try #require(ids.count == 2)
+        let first = IslandTarget.question(.select(ids[0]))
+        let second = IslandTarget.question(.select(ids[1]))
+        controller.perform(.findQuestions)
+        controller.handle(.right)
+        #expect(controller.ui.questionSelection.selected == ids[1])
+        #expect(controller.ui.navigationFocus?.focus == .questionWording(ids[1]))
+
+        controller.handle(.tab(1))
+        #expect(controller.ui.hovered == .question(.showIndex))
+        controller.handle(.activate)
+        #expect(controller.ui.questionSelection.showingIndex)
+        #expect(controller.ui.navigationFocus?.focus == .questionIndexRow(ids[1]))
+        #expect(controller.ui.hovered == second)
+        #expect(controller.keyRows() == [.navigationBack(.questions), first, second])
+
+        controller.runExternalStrictJump = { _, _, _, _ in Issue.record("Index tried to open the session") }
+        controller.perform(.question(.open(ids[1])))
+        controller.handle(.move(-1))
+        #expect(controller.ui.hovered == first)
+        #expect(controller.ui.questionSelection.selected == ids[1])
+        controller.handle(.activate)
+        #expect(controller.ui.questionSelection.current(in: ids) == ids[0])
+        #expect(controller.ui.navigationFocus?.focus == .questionWording(ids[0]))
+        #expect(!controller.ui.keyHighlighted)
+        controller.handle(.activate)
     }
 
     @Test func anApprovalInterruptsTheReaderAndCancelsTheStrictJump() throws {
@@ -405,8 +448,11 @@ import Testing
         let excerpt = try #require(queue.entries.first)
         let aggregate = try #require(queue.entries.last)
         #expect(excerpt.isClipped && excerpt.text?.count == 320)
-        #expect(aggregate.count == 2 && aggregate.text == nil)
+        #expect(excerpt.originalDisplayText == excerpt.text.map { $0 + "…" })
+        #expect(aggregate.count == 2 && aggregate.originalDisplayText == nil)
         #expect(queue.count == 3)
+        #expect(queue.position(of: excerpt.id) == "1 of 3")
+        #expect(queue.position(of: aggregate.id) == "2–3 of 3")
 
         controller.ui.availableQuestionWidth = 405
         controller.ui.availableSettingsHeight = 270
@@ -434,9 +480,9 @@ import Testing
         let image = try #require(renderer.cgImage)
         let pixels = NSBitmapImageRep(cgImage: image)
         try #require(pixels.pixelsWide >= 500 && pixels.pixelsHigh >= 240)
-        // The center of the detail card excludes its title, controls, border and bottom divider.
-        let wordingHasInk = stride(from: 230, to: 510, by: 2).contains { x in
-            stride(from: 78, to: 212, by: 2).contains { y in
+        // Sample the reading area beneath the owner.
+        let wordingHasInk = stride(from: 28, to: 175, by: 2).contains { x in
+            stride(from: 78, to: 140, by: 2).contains { y in
                 guard let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
                 return color.redComponent > 0.55
             }
@@ -444,16 +490,98 @@ import Testing
         #expect(wordingHasInk)
     }
 
-    @Test func theNarrowSnapshotSelectsAnExcerptCapturedFromAStructuredQuestion() throws {
+    @Test(arguments: [410.0, 560.0], [270.0, 480.0])
+    func theActionStaysAnchoredWhenTheWordingChanges(width: Double, availableHeight: Double) async throws {
+        let controller = makeController()
+        let store = controller.store
+        let texts = ["Keep the local profile?", String(repeating: "Keep the shared profile? ", count: 18)]
+        store.ingest(agentEnvelope("PreToolUse", session: "source", ts: 1, extra: ask("request", texts)))
+        let ids = store.questionIndex.entries.map(\.id)
+        try #require(ids.count == 2)
+        controller.ui.availableQuestionWidth = width
+        controller.ui.availableSettingsHeight = availableHeight
+        controller.perform(.findQuestions)
+
+        var frames: [TargetFrame] = []
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: [])
+        let view = QuestionFocusView(ui: controller.ui, queue: queue, sessions: store.sessions, now: Date())
+            .frame(width: width)
+            .environment(\.bellhopSnapshot, true)
+            .coordinateSpace(name: IslandSpace.name)
+            .onPreferenceChange(TargetFramesKey.self) { frames = $0 }
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let first = IslandTarget.question(.open(ids[0]))
+        let second = IslandTarget.question(.open(ids[1]))
+        try await mainActorWait { frames.contains { $0.target == first } }
+        let initial = try #require(frames.first { $0.target == first })
+        let indexRow = try #require(frames.first { $0.target == .question(.select(ids[1])) })
+        #expect(indexRow.rect.minY >= initial.rect.maxY)
+        #expect(initial.scrollRegion == nil)
+
+        controller.handle(.right)
+        try await mainActorWait { frames.contains { $0.target == second } }
+        let current = try #require(frames.first { $0.target == second })
+        #expect(abs(current.rect.minX - initial.rect.minX) < 0.5)
+        #expect(abs(current.rect.minY - initial.rect.minY) < 0.5)
+        #expect(abs(current.rect.width - initial.rect.width) < 0.5)
+        #expect(abs(current.rect.height - initial.rect.height) < 0.5)
+        #expect(!frames.contains { $0.target == first })
+    }
+
+    @Test func theEndedReaderClearsTheOldWordingAndKeepsTheOtherQuestion() async throws {
+        _ = TestEnv.support
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = QuestionFocusSnapshot.store(now: now)
+        let ui = IslandUI()
+        QuestionFocusSnapshot.ended.prepare(ui, store: store, now: now)
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: [])
+        #expect(ui.questionSelection.isReading)
+        #expect(ui.questionSelection.current(in: queue.ids) == nil)
+        #expect(queue.count == 1)
+        let view = QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
+            .environment(\.bellhopSnapshot, true)
+        let labels = try await spokenLabels(in: view, width: Metrics.expandedWidth, afterMounting: "This request ended.")
+        #expect(labels.contains { $0.contains("Which release note") })
+        #expect(!labels.contains { $0.contains("Should quiet hours") || $0.contains("When a task finishes") })
+    }
+
+    @Test func theNarrowSnapshotShowsTheEndOfTheExcerpt() throws {
         _ = TestEnv.support
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let store = QuestionFocusSnapshot.store(now: now, long: true)
         let ui = IslandUI()
         QuestionFocusSnapshot.excerpt.prepare(ui, store: store, now: now)
         let entry = try #require(store.questionIndex.entries.first { $0.id == ui.questionSelection.selected })
-        #expect(QuestionFocusLayout.width(ui) < QuestionFocusLayout.twoColumnWidth)
+        #expect(QuestionFocusLayout.width(ui) < QuestionFocusLayout.narrowWidth)
         #expect(entry.isClipped)
         #expect(entry.text?.contains("The old profile still works") == true)
+        #expect(entry.originalDisplayText?.hasSuffix("…") == true)
+        let whole = try #require(store.questionIndex.entries.first { !$0.isClipped })
+        #expect(whole.originalDisplayText == whole.text)
+        #expect(whole.originalDisplayText?.hasSuffix("…") == false)
+
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: [])
+        let view = QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
+            .frame(width: QuestionFocusLayout.width(ui))
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        let pixels = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+        // Check the last line of the excerpt above the warning.
+        let lastLineHasInk = (27..<86).contains { x in
+            (222..<228).contains { y in
+                guard let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return color.redComponent > 0.55
+            }
+        }
+        #expect(lastLineHasInk)
     }
 
     @Test(arguments: [410.0, 540.0])
@@ -468,7 +596,8 @@ import Testing
         let view = QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
             .environment(\.bellhopSnapshot, true)
         let labels = try await spokenLabels(in: view, width: width, afterMounting: "Open Session")
-        #expect(labels.contains { $0.contains("Should the migration note") && $0.contains("Possibly stale") }, "\(labels)")
+        #expect(labels.contains { $0.contains("Should the migration note") }, "\(labels)")
+        #expect(labels.contains { $0.contains("Other Questions") }, "\(labels)")
         #expect(labels.contains { $0.hasPrefix("Possibly stale · 40m") && $0.contains("Codex · Subagent") }, "\(labels)")
         #expect(labels.contains { $0.contains("Which changes should lead") && $0.contains("Waiting") }, "\(labels)")
     }
