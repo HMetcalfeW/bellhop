@@ -614,6 +614,7 @@ enum AgentTopics {
         let value: String
         let state: ReviewValue
         let sentence: String?
+        let disclosure: String?
         let caution: String?
         var isDefault: Bool { state == .providerDefault }
         var issue: ReviewIssue? {
@@ -628,7 +629,7 @@ enum AgentTopics {
 
         var detailSentence: String? {
             let reason = issue.map { "Saved setting unknown. \($0.sentence)" }
-            let parts = [reason, sentence, caution].compactMap { $0 }
+            let parts = [reason, sentence, disclosure, caution].compactMap { $0 }
             return parts.isEmpty ? nil : parts.joined(separator: " ")
         }
     }
@@ -697,12 +698,18 @@ enum AgentTopics {
             case .configured, .unavailable: break
             }
         }
+        let autoReview = setting == .reviewer &&
+            (state == .configured(.string("auto_review")) || state == .configured(.string("guardian_subagent")))
+        var disclosure: String?
         if fresh, setting == .reviewer, reviewValue(.approval, snapshot) == .configured(.string("never")) {
             sentence = "The saved approval policy sends no requests."
-        } else if setting == .reviewer, state == .configured(.string("auto_review")) || state == .configured(.string("guardian_subagent")) {
+            if autoReview { disclosure = "If Codex sent a request, the reviewer would see it and recent context." }
+        } else if autoReview {
+            disclosure = "Codex includes recent context with each request."
             caution = "Keep reviewing requests yourself if you need to approve sensitive actions."
         }
-        return ReviewStatus(title: setting.title, value: value, state: state, sentence: sentence, caution: caution)
+        return ReviewStatus(title: setting.title, value: value, state: state, sentence: sentence,
+                            disclosure: disclosure, caution: caution)
     }
 
     private static func reviewSources(_ sources: [AgentSource], _ review: ReviewStatus) -> [AgentSource] {

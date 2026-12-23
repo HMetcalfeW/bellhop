@@ -701,6 +701,7 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
             == "Codex won’t ask for approval.")
         #expect(detail("codex.reviewer", nil, [text("codex.reviewer", "guardian_subagent")])?.valueSentence
             == "A separate reviewer can approve or decline requests that Codex sends. "
+                + "Codex includes recent context with each request. "
                 + "Keep reviewing requests yourself if you need to approve sensitive actions.")
         #expect(detail("codex.reviewer", nil, [text("codex.reviewer", "user")])?.valueSentence
             == "Requests that Codex sends go to you.")
@@ -831,6 +832,18 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(reviewRow("codex.approval", in: custom)?.row.value == "Custom")
         #expect(reviewRow("codex.approval", in: custom)?.explanation
             == "Which requests are sent depends on the approval category.")
+    }
+
+    @Test(arguments: ["auto_review", "guardian_subagent"])
+    func theReviewerDetailsSayWhatTheReviewerSees(_ alias: String) {
+        let reviewer = text("codex.reviewer", alias)
+        let disclosure = "Codex includes recent context with each request."
+        let caution = "Keep reviewing requests yourself if you need to approve sensitive actions."
+        let onRequest = detail(reviewer.id, nil, [reviewer, text("codex.approval", "on-request")])
+        let never = detail(reviewer.id, nil, [reviewer, text("codex.approval", "never")])
+        #expect(onRequest?.valueSentence?.contains(disclosure + " " + caution) == true)
+        #expect(never?.valueSentence == "The saved approval policy sends no requests. "
+            + "If Codex sent a request, the reviewer would see it and recent context.")
     }
 
     @Test func claudeModeRemainsSavedWhenAnExplicitDisableMakesItUnavailable() throws {

@@ -312,7 +312,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         guard case .failedStale = model.pageState else { Issue.record("not stale"); return }
     }
 
-    @Test func anUnsupportedSnapshotDoesNotLookLikeAProviderDefaultOrLiveSession() {
+    @Test func anUnsupportedReplyLeavesReviewUnknownUntilTheRetrySucceeds() {
         let fake = FakeHarnessRunner()
         let model = liveModel(fake)
         let mode = HarnessRowID("claude.mode")
@@ -330,6 +330,60 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(model.detail(mode)?.valueSentence == "Saved setting unknown. The latest read failed.")
         #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
         #expect(model.detail(mode)?.reviewScope == "Current session · Unverified")
+
+        model.perform(.retry)
+        #expect(model.pageState == .refreshing)
+        let item = model.topicPage(.permissions)?.rows.first { $0.id == mode }
+        #expect(model.home?.rows.first?.sentence == "The latest read failed.")
+        #expect(item?.row.value == "Unknown")
+        #expect(item.map(AgentsTopicRowView.spoken)?.contains("The latest read failed.") == true)
+        #expect(model.detail(mode)?.valueSentence == "Saved setting unknown. The latest read failed.")
+        #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
+        #expect(model.keyRows(for: .list(HarnessRowID("claude.model"))).isEmpty)
+
+        snapshot.v = 1
+        fake.answer(2, 0, harnessJSON(snapshot))
+        #expect(model.pageState == .loaded)
+        #expect(model.home?.rows.first?.value == "Auto")
+        #expect(model.topicPage(.permissions)?.rows.first { $0.id == mode }?.row.value == "Auto")
+        #expect(model.detail(mode)?.sources.first?.note == "Configured")
+    }
+
+    @Test func anUnconfirmedReadStaysWithItsHarnessAndExactFolder() {
+        let fake = FakeHarnessRunner()
+        let folder = "/Users/you/work/site"
+        let model = liveModel(fake, folders: [folder])
+        let mode = HarnessRowID("claude.mode")
+        let reviewer = HarnessRowID("codex.reviewer")
+        let defaults = harnessJSON(snap(.claude, [reading(mode.setting, .string("default"))]))
+        let project = harnessJSON(snap(.claude, [reading(mode.setting, .string("auto"))]))
+        let codex = harnessJSON(snap(.codex, [reading(reviewer.setting, .string("user"))]))
+
+        model.pageDidOpen()
+        fake.answer(0, 0, defaults)
+        model.perform(.pickFolder(folder))
+        fake.answer(1, 0, project)
+        model.perform(.tab(.codex))
+        fake.answer(2, 0, codex)
+        model.perform(.tab(.claude))
+        fake.answer(3, 6)
+        #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
+
+        model.perform(.retry)
+        model.perform(.pickFolder(nil))
+        #expect(model.detail(mode)?.sources.first?.note == "Configured")
+        fake.answer(4, 0, project) // Superseded by the read of the defaults.
+        fake.answer(5, 0, defaults)
+
+        model.perform(.pickFolder(folder))
+        #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
+        model.perform(.tab(.codex))
+        #expect(model.detail(reviewer)?.sources.first?.note == "Configured")
+        model.perform(.tab(.claude))
+        fake.answer(6, 0, project) // Superseded by the current folder retry.
+        #expect(model.detail(mode)?.sources.first?.note == "Unconfirmed")
+        fake.answer(8, 0, project)
+        #expect(model.detail(mode)?.sources.first?.note == "Configured")
     }
 }
 

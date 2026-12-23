@@ -1381,8 +1381,7 @@ final class AgentsSettingsModel {
     private var shownFolder: String? { folder == nil ? nil : folderValue }
 
     private var reviewReadIsStale: Bool {
-        if case .failedStale = pageState { return true }
-        return false
+        store.isSnapshotStale(tab, cwd: folder)
     }
 
     var home: AgentHomePage? {
