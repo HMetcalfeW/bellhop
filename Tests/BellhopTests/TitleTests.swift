@@ -45,6 +45,14 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(titled(found: shorter).displayTitle == shorter)
     }
 
+    @Test func projectedTitleDistinguishesSourcePunctuationFromAnAddedEllipsis() {
+        let title = String(repeating: "a", count: 79)
+        #expect(titled(title: title + "…").projectedTitle == SessionTitle(text: title + "…", isShortened: false))
+        #expect(titled(title: title + "bc").projectedTitle == SessionTitle(text: title + "…", isShortened: true))
+        #expect(titled(first: "Please check this…").projectedTitle?.isShortened == false)
+        #expect(titled(first: String(repeating: "word ", count: 18)).projectedTitle?.isShortened == true)
+    }
+
     @Test func longTitlesEndAtANearbyWordBoundary() {
         let heading = "Refactor the Codex hook installer to preserve user hooks and back up config in"
         let long = heading + " the web app"

@@ -1749,22 +1749,31 @@ extension AgentSession {
 
 // MARK: - Titles
 
+struct SessionTitle: Equatable {
+    let text: String
+    let isShortened: Bool
+}
+
 extension AgentSession {
     static let titleLimit = 80
 
     /// session_title -> found title -> smart title -> Codex's generated title -> headline of the first prompt -> nil.
     /// The folder never leads; the view renders `nil` as "New session".
-    var displayTitle: String? {
+    var displayTitle: String? { projectedTitle?.text }
+
+    var projectedTitle: SessionTitle? {
         for candidate in [title, foundTitle, smartTitle, generatedTitle] {
             guard let candidate else { continue }
             let title = Self.clean(candidate)
-            if !title.isEmpty { return Self.shortenTitle(title) }
+            if !title.isEmpty {
+                let shortened = title.count > Self.titleLimit
+                return SessionTitle(text: shortened ? Self.shortenTitle(title) : title, isShortened: shortened)
+            }
         }
-        return Headline.make(firstPrompt)
+        return Headline.project(firstPrompt)
     }
 
     private static func shortenTitle(_ title: String) -> String {
-        guard title.count > titleLimit else { return title }
         let cutoff = title.index(title.startIndex, offsetBy: titleLimit - 1)
         var head = title[..<cutoff]
         // Prefer a whole word when it costs no more than a quarter of the title budget.
@@ -1802,13 +1811,16 @@ enum Headline {
     static let limit = 60
     private static let openers = ["please", "can you", "could you"]
 
-    static func make(_ prompt: String?) -> String? {
+    static func make(_ prompt: String?) -> String? { project(prompt)?.text }
+
+    static func project(_ prompt: String?) -> SessionTitle? {
         guard let prompt else { return nil }
         var text = prompt.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         while let rest = stripOpener(text) { text = rest }
         guard let first = text.first else { return nil }
         text = first.uppercased() + text.dropFirst()
-        return cut(text)
+        let shortened = text.count > limit
+        return SessionTitle(text: shortened ? cut(text) : text, isShortened: shortened)
     }
 
     /// Drops one leading opener when it is a whole word, with a trailing comma or space.
@@ -1824,7 +1836,6 @@ enum Headline {
 
     /// At most `limit` characters including the ellipsis, cut at a word boundary.
     private static func cut(_ text: String) -> String {
-        guard text.count > limit else { return text }
         var head = String(text.prefix(limit - 1))
         let splitsWord = text[text.index(text.startIndex, offsetBy: limit - 1)] != " "
         if splitsWord, let space = head.lastIndex(of: " ") { head = String(head[..<space]) }
@@ -1859,9 +1870,9 @@ enum SessionLabels {
                 for s in group { result[s.id] = s.displayTitle }
                 continue
             }
-            let ttyCounts = Dictionary(grouping: group.compactMap { tty($0) }, by: { $0 }).mapValues(\.count)
+            let suffixes = titleSuffixes(group.map { ($0.id, $0.tty) })
             for s in group {
-                let suffix = tty(s).flatMap { ttyCounts[$0] == 1 ? $0 : nil } ?? idSuffix(s, in: group)
+                guard let suffix = suffixes[s.id] else { continue }
                 result[s.id] = "\(s.displayTitle ?? placeholder) · \(suffix)"
             }
         }
@@ -1961,16 +1972,19 @@ enum SessionLabels {
         return counts.values.filter { $0 == top.value }.count == 1 ? top.key : nil
     }
 
-    private static func tty(_ s: AgentSession) -> String? {
-        guard let t = s.tty, !t.isEmpty, !t.allSatisfy({ $0 == "?" }) else { return nil }
-        return t
-    }
-
-    /// First four characters of the id, longer only when siblings share that prefix.
-    private static func idSuffix(_ s: AgentSession, in group: [AgentSession]) -> String {
-        var n = 4
-        let others = group.filter { $0.id != s.id }
-        while n < s.id.count, others.contains(where: { $0.id.prefix(n) == s.id.prefix(n) }) { n += 1 }
-        return String(s.id.prefix(n))
+    /// A unique terminal, else four characters of the id, extended only when peers share that prefix.
+    static func titleSuffixes(_ group: [(id: String, tty: String?)]) -> [String: String] {
+        let terminals = group.compactMap(\.tty).filter { !$0.isEmpty && !$0.allSatisfy { $0 == "?" } }
+        let ttyCounts = Dictionary(grouping: terminals, by: { $0 }).mapValues(\.count)
+        return group.reduce(into: [:]) { result, row in
+            if let tty = row.tty, ttyCounts[tty] == 1 {
+                result[row.id] = tty
+                return
+            }
+            let others = group.filter { $0.id != row.id }
+            var n = 4
+            while n < row.id.count, others.contains(where: { $0.id.prefix(n) == row.id.prefix(n) }) { n += 1 }
+            result[row.id] = String(row.id.prefix(n))
+        }
     }
 }

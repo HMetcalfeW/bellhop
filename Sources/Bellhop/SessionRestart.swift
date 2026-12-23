@@ -193,7 +193,10 @@ struct SessionRestartRow: Identifiable, Equatable {
     /// "Claude Code", "Codex CLI": the first words of the row's second line.
     var harnessLabel: String
     var cwd: String
-    var title: String?
+    var projectedTitle: SessionTitle?
+    var title: String? { projectedTitle?.text }
+    var tty: String?
+    var titleSuffix: String?
     /// The settings the session predates ("Model"), each once.
     var labels: [String]
     /// The session's phase, for "Idle" or "Your turn"; the captured one when it has left the store.
@@ -237,7 +240,9 @@ final class SessionRestartModel {
         var entry: HistoryEntry
         var harness: AgentHarness
         var harnessLabel: String
-        var title: String?
+        var projectedTitle: SessionTitle?
+        var tty: String?
+        var titleSuffix: String?
         var labels: [String]
         var phase: Phase
         var startedAt: Date
@@ -246,11 +251,12 @@ final class SessionRestartModel {
             guard let harness = RestartRules.harness(of: s.agent) else { return nil }
             self.harness = harness
             harnessLabel = s.harnessLabel
-            title = s.displayTitle
+            projectedTitle = s.projectedTitle
+            tty = SessionRestartModel.titleTerminal(s.tty)
             self.labels = labels
             phase = s.phase
             startedAt = s.startedAt
-            entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.tuiCwd, title: s.displayTitle ?? "",
+            entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.tuiCwd, title: projectedTitle?.text ?? "",
                                  lastActive: s.updatedAt, origin: s.origin, originator: s.originator,
                                  model: s.model, branch: s.branch, checkout: s.checkout)
         }
@@ -334,8 +340,13 @@ final class SessionRestartModel {
             let labels = tracker.labels(for: s, context: contextFor(s.id))
             let attempt = attempts[s.id]
             guard !labels.isEmpty || attempt?.progress.keepsRowAfterEnd == true else { continue }
+            let projectedTitle = s.projectedTitle
+            let tty = Self.titleTerminal(s.tty)
+            let held = attempt?.held
             rows.append(SessionRestartRow(
-                id: s.id, harness: kind, harnessLabel: s.harnessLabel, cwd: s.tuiCwd, title: s.displayTitle,
+                id: s.id, harness: kind, harnessLabel: s.harnessLabel, cwd: s.tuiCwd,
+                projectedTitle: projectedTitle, tty: tty,
+                titleSuffix: held?.projectedTitle == projectedTitle && held?.tty == tty ? held?.titleSuffix : nil,
                 labels: labels.isEmpty ? attempt?.held.labels ?? [] : labels, phase: s.phase, isOpen: true,
                 verdict: verdict(of: s), progress: attempt?.progress))
         }
@@ -344,16 +355,47 @@ final class SessionRestartModel {
             guard harness == nil || attempt.held.harness == harness else { continue }
             rows.append(SessionRestartRow(
                 id: id, harness: attempt.held.harness, harnessLabel: attempt.held.harnessLabel,
-                cwd: attempt.held.entry.cwd, title: attempt.held.title, labels: attempt.held.labels,
+                cwd: attempt.held.entry.cwd, projectedTitle: attempt.held.projectedTitle,
+                tty: attempt.held.tty, titleSuffix: attempt.held.titleSuffix, labels: attempt.held.labels,
                 phase: attempt.held.phase, isOpen: false, verdict: .unavailable(.unverifiable),
                 progress: attempt.progress))
         }
         let started = Dictionary(uniqueKeysWithValues: open.map { ($0.id, $0.startedAt) })
-        return rows.sorted {
+        rows.sort {
             let a = started[$0.id] ?? attempts[$0.id]?.held.startedAt ?? .distantPast
             let b = started[$1.id] ?? attempts[$1.id]?.held.startedAt ?? .distantPast
             return a == b ? $0.id < $1.id : a < b
         }
+        Self.distinguishShortenedTitles(in: &rows)
+        return rows
+    }
+
+    private static func distinguishShortenedTitles(in rows: inout [SessionRestartRow]) {
+        // Width can hide the distinguishing words even when the projected titles differ.
+        let groups = Dictionary(grouping: rows.indices) { rows[$0].harness }
+        for indices in groups.values where indices.count > 1 {
+            let shortened = indices.filter { rows[$0].projectedTitle?.isShortened == true }
+            guard !shortened.isEmpty else { continue }
+            let suffixes = SessionLabels.titleSuffixes(indices.map { (rows[$0].id, rows[$0].tty) })
+            var used = Set(indices.compactMap { rows[$0].titleSuffix })
+            var number = 1
+            for index in shortened where rows[index].titleSuffix == nil {
+                let id = rows[index].id
+                if let suffix = suffixes[id], suffix.count <= 12,
+                   (rows[index].tty == suffix || UUID(uuidString: id) != nil),
+                   used.insert(suffix).inserted {
+                    rows[index].titleSuffix = suffix
+                    continue
+                }
+                while !used.insert("Session \(number)").inserted { number += 1 }
+                rows[index].titleSuffix = "Session \(number)"
+            }
+        }
+    }
+
+    private static func titleTerminal(_ tty: String?) -> String? {
+        guard let name = tty.flatMap(SessionStop.ttyName), name.count <= 12 else { return nil }
+        return name
     }
 
     /// The line of the choice page: how many open sessions still run on the old settings, counting
@@ -394,7 +436,8 @@ final class SessionRestartModel {
         guard runningID == nil, let s = sessions().first(where: { $0.id == id }),
               attempts[id]?.progress.keepsRowAfterEnd != true,
               verdict(of: s) == .ready,
-              let held = Held(s, labels: tracker.labels(for: s, context: contextFor(id))) else { return }
+              var held = Held(s, labels: tracker.labels(for: s, context: contextFor(id))) else { return }
+        held.titleSuffix = rows(for: held.harness).first { $0.id == id }?.titleSuffix
         // One question is open at a time.
         attempts = attempts.filter { $0.value.progress != .confirming }
         attempts[id] = Attempt(held: held, progress: .confirming)
@@ -588,7 +631,11 @@ extension SessionRestartModel {
         case .codex:
             return [demoCodex("demo-codex", "Rename the config keys", "infra"),
                     demoCodex("demo-editor", "Triage the inbox", "notes", originator: "codex_vscode")]
-        case .confirming, .stopping, .failedStop:
+        case .confirming:
+            let heading = "Rework the quarterly reconciliation export so that every ledger line keeps "
+            return [demoClaude("demo-idle", heading + "VAT before we publish it", "web-app"),
+                    demoClaude("demo-busy", heading + "tax before we publish it", "web-app", phase: .working)]
+        case .stopping, .failedStop:
             return [demoClaude("demo-idle", "Fix login redirect", "web-app"),
                     demoClaude("demo-busy", "Refactor the parser", "cli", phase: .working)]
         case .done, .failedResume:
