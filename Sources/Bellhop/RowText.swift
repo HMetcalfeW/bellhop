@@ -102,10 +102,21 @@ enum RowText {
         return [readout.project ?? readout.agent, safeTag].compactMap { $0 }.joined(separator: metaSeparator)
     }
 
-    static func sessionContext(_ readout: SessionReadout, includesPullRequest: Bool = true) -> String? {
-        let parts = [readout.agent, readout.branch, readout.model, includesPullRequest ? readout.pullRequest : nil]
-            .compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: metaSeparator)
+    /// The width a session's details give their context line, which shares its row with a spacer.
+    static let detailColumn = SessionRowLayout.width - 2 * SessionRowLayout.listInset - (Metrics.textInset - 10) - 16
+        - SessionDetailLayout.lineGap
+
+    /// A check verdict the line cannot hold whole is left out; the pull request number stays.
+    static func sessionContext(_ readout: SessionReadout, includesPullRequest: Bool = true,
+                               width: CGFloat = detailColumn,
+                               measure: (String) -> CGFloat = RowMeasure.meta) -> String? {
+        func line(_ pullRequest: String?) -> String? {
+            let parts = [readout.agent, readout.branch, readout.model, pullRequest].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: metaSeparator)
+        }
+        guard includesPullRequest, let pullRequest = readout.pullRequest else { return line(nil) }
+        if let whole = line(pullRequest), measure(whole) <= width { return whole }
+        return line(pullRequest.components(separatedBy: metaSeparator).first)
     }
 
     static func sessionEvent(_ event: SessionReadout.Event) -> String {
@@ -425,6 +436,24 @@ enum RowText {
         return pieces.isEmpty ? nil : pieces.joined(separator: " ")
     }
 
+    /// The line is chosen for `pullRequest`. `checkedPullRequest`, the same label with its check
+    /// verdict, takes its place only where that line has room, so a verdict never costs the title,
+    /// branch, folder or model a character and never moves the meta to another line.
+    static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
+                         pullRequest: String? = nil, checkedPullRequest: String? = nil, keepsFolder: Bool = false,
+                         compactFolder: String? = nil, width: CGFloat, measureTitle: (String) -> CGFloat,
+                         measureMeta: (String) -> CGFloat) -> MetaPlan {
+        let plan = uncheckedPlan(title: title, harness: harness, model: model, folder: folder, branch: branch,
+                                 pullRequest: pullRequest, keepsFolder: keepsFolder, compactFolder: compactFolder,
+                                 width: width, measureTitle: measureTitle, measureMeta: measureMeta)
+        guard let pullRequest, let checkedPullRequest, plan.fullBranch == nil,
+              let last = plan.parts.last, last.hasSuffix(pullRequest) else { return plan }
+        var longer = plan
+        longer.parts[longer.parts.count - 1] = String(last.dropLast(pullRequest.count)) + checkedPullRequest
+        let taken = plan.placement == .inline ? measureTitle(title) + metaGap : 0
+        return taken + measureMeta(longer.text) <= width ? longer : plan
+    }
+
     /// The title always wins its line. With no branch and no pull request: the full meta goes beside
     /// it when both fit; else the branch goes, then the folder; if `harness · model` still does not
     /// fit beside the title, the meta moves to its own line under it (again dropping branch, then
@@ -436,10 +465,11 @@ enum RowText {
     /// harness, the folder, the pull request label and a detached label are never dropped or cut.
     /// `width` is the text column; the measures give the drawn width of a string in the title's and
     /// the meta's fonts.
-    static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
-                         pullRequest: String? = nil, keepsFolder: Bool = false, compactFolder: String? = nil,
-                         width: CGFloat, measureTitle: (String) -> CGFloat,
-                         measureMeta: (String) -> CGFloat) -> MetaPlan {
+    private static func uncheckedPlan(title: String, harness: String, model: String?, folder: String?,
+                                      branch: String?, pullRequest: String?, keepsFolder: Bool,
+                                      compactFolder: String?, width: CGFloat,
+                                      measureTitle: (String) -> CGFloat,
+                                      measureMeta: (String) -> CGFloat) -> MetaPlan {
         guard branchPart(branch: branch, pullRequest: pullRequest) != nil else {
             return plainPlan(title: title, harness: harness, model: model, folder: folder,
                              keepsFolder: keepsFolder, compactFolder: compactFolder, width: width,

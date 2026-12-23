@@ -522,13 +522,29 @@ Open a live session’s details to see the open pull request for its branch, suc
 Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
 appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
 including when the session is running in a subfolder of a linked worktree.
+Where the row has room, the number is followed by **Checks failed**, **Checks pending** or
+**Checks passed**; there is no verdict when GitHub’s answer is missing, unclear or possibly cut
+short. A verdict covers only the checks GitHub lists for the pull request at that moment. It stays
+while the next look is on its way, and one that no newer answer has replaced is dropped within two
+and a half minutes.
 
 The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
-Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`,
+Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository,statusCheckRollup --limit 100`,
 once per repository, at most every two minutes, and only while the island is open or when a row
-for a new session appears. A peek does not run it. Nothing but the repository's directory is given
-to `gh`: no session title, path list or prompt. Bellhop does not read `gh`'s sign-in or config, and
-a missing, signed-out or offline `gh` simply shows no numbers. Pull requests from forks are ignored.
+for a new session appears. A peek does not run it. If that call fails, the numbers on screen stay
+without a verdict and the next look runs
+`gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`
+instead; if that fails too the numbers go. If it succeeds, the look after that asks for checks once
+more. When checks fail a second time, with no look that got them in between, and the call without
+them succeeds, Bellhop leaves them out for an hour. If checks still fail after that hour, another
+hour starts at once. Nothing but the repository's directory is given to `gh`: no session title,
+path list or prompt. Bellhop does not read `gh`'s sign-in or config. Pull requests from forks are
+ignored.
+
+Without `gh` installed, Bellhop loads no numbers. If `gh` is signed out or offline, numbers already
+loaded stay through the first failed look, without a verdict, and go if the next look fails too;
+during an hour without checks they go at the first failure. If the first look after launch fails,
+none show until a later look succeeds.
 
 To turn it off, switch off **Settings → General → Show pull requests (uses GitHub CLI)**. Bellhop
 then makes no `gh` call and drops every number; turning it back on looks again at once.
@@ -585,8 +601,8 @@ session leaves the question pending. Use the back arrow or **Esc** to leave the 
 ### Find a session
 
 Open the island with **Control-Option-B** and press **Command-F**, or use the magnifying glass
-in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`), or
-harness. For example, type
+in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`),
+a live session’s check result (such as `checks failed`), or harness. For example, type
 `relay codex` to narrow the list to Codex sessions whose title or checkout matches “relay”.
 If a match is in a shortened path, the result highlights the matching text.
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent

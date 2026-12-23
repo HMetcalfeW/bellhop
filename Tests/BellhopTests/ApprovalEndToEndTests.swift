@@ -169,6 +169,7 @@ private final class Harness {
     let socket: String
     /// The app's own wiring, built by the factory the app uses.
     let wiring: ApprovalWiring
+    let socketStatus = ApprovalSocketStatus()
     let path: ApprovalPath
     let admissions = Admissions()
     /// What the app's own wiring is given: the store the session rows live in, and the saved switch.
@@ -213,7 +214,7 @@ private final class Harness {
         wiring = ApprovalWiring(
             store: store, controls: saved, notifications: rig.notifications, presence: rig.presence,
             clock: scheduler, socketPath: socket, sleep: { try await scheduler.sleep($0) }, limits: limits,
-            audit: { log.audit.append($0) })
+            audit: { log.audit.append($0) }, socketStatus: socketStatus)
         wiring.observe(changed: { answers.lists.append($0) }, decided: { answers.decisions.append(($0, $1)) })
         path = wiring.path
         controls = wiring.localApproval
@@ -224,7 +225,8 @@ private final class Harness {
     private var helper: Process?
 
     /// A process, other than this one, listening on the socket path: `python3 -I` as
-    /// `scripts/test-hook.sh` does. It keeps listening until `close()`.
+    /// `scripts/test-hook.sh` does. It keeps listening until `close()`, or until this process is gone:
+    /// a run that is killed never gets to `close()`, and the failed `os.kill` then ends the script.
     func startHolder() async throws {
         let directory = (socket as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
@@ -235,11 +237,13 @@ private final class Harness {
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(sys.argv[1]); s.listen(16)
             open(sys.argv[2], "w").close()
-            while True: time.sleep(1)
+            while True:
+                os.kill(int(sys.argv[3]), 0)
+                time.sleep(0.1)
             """.utf8).write(to: URL(fileURLWithPath: script))
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-I", script, socket, ready]
+        process.arguments = ["-I", script, socket, ready, "\(getpid())"]
         process.environment = ["PATH": "/usr/bin:/bin"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -325,9 +329,9 @@ private final class Harness {
         return try #require(rig.details().last)
     }
 
-    /// A `tail -f` of a file in the run's directory, started through `Run.detached` the way the app starts
-    /// children. It runs until `end()` or `terminate()`; its arguments name that directory, so the run's
-    /// cleanup finds it if the test is killed.
+    /// A shell started through `Run.detached` the way the app starts children. While this process lives it
+    /// runs until `end()` or `terminate()`; its arguments name a file in the run's directory, so the run's
+    /// cleanup finds it too.
     @MainActor
     final class Child {
         private(set) var exited = false
@@ -341,7 +345,7 @@ private final class Harness {
         }
 
         func start() {
-            Run.detached("/usr/bin/tail", ["-f", file], handle: handle) { [self] _, _ in
+            Run.detached("/bin/sh", ["-c", fixtureWait(), file], handle: handle) { [self] _, _ in
                 exited = true
                 waiting?.resume()
                 waiting = nil
@@ -682,6 +686,35 @@ struct ApprovalEndToEndTests {
 /// waiting hook prints and what the store is told.
 @Suite(.serialized) @MainActor
 struct LocalApprovalEndToEndTests {
+    // MARK: A socket that cannot be opened
+
+    @Test func aSocketThatCannotBeOpenedLeavesThePromptAloneUntilALaterChangeOpensIt() async throws {
+        let h = try Harness(approval: [:])
+        defer { h.close() }
+        let folder = (h.socket as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(
+            atPath: (folder as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        // A file where the socket's folder belongs, so the real server cannot bind.
+        try Data().write(to: URL(fileURLWithPath: folder))
+        h.ask(.claude)
+        h.controls.set(true, .claude)
+        #expect(!h.path.server.isListening && h.socketStatus.failed)
+        #expect(h.path.coordinator.socketStatus === h.socketStatus, "the wiring hands on the instance it was given")
+        #expect(!ApprovalSocketStatus.app.failed, "and writes no other")
+        #expect(h.rig.log.reasons(.relayError) == ["listen_failed"])
+        let unheard = try h.runHook(stdin: h.payload(.claude))
+        await h.expectNoDecision(unheard, .claude)
+
+        try FileManager.default.removeItem(atPath: folder)
+        h.controls.set(false, .claude)
+        h.controls.set(true, .claude)
+        #expect(h.path.server.isListening && !h.path.coordinator.socketStatus.failed)
+        let run = try h.runHook(stdin: h.payload(.claude))
+        let card = try await h.card(from: run)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        #expect(await run.result().stdout == denyOutput, "\(h.fallbackReport(run))")
+    }
+
     // MARK: An answer
 
     @Test(arguments: LocalAgent.allCases)

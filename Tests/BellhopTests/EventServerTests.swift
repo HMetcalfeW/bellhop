@@ -1136,7 +1136,8 @@ private final class DeliveryReplay {
         wiring = ApprovalWiring(
             store: store, controls: controls, notifications: phone, presence: presence, clock: clock,
             socketPath: directory + "/d.sock", sleep: { try await clock.sleep($0) },
-            randomBytes: { Data(repeating: 1, count: $0) }, limits: limits, audit: { _ in })
+            randomBytes: { Data(repeating: 1, count: $0) }, limits: limits, audit: { _ in },
+            socketStatus: ApprovalSocketStatus())
         wiring.observe(changed: { [weak self] requests in
             guard let self, !requests.isEmpty else { return }
             self.offers += 1

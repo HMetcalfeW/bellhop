@@ -2,6 +2,7 @@ import Testing
 @testable import Bellhop
 @testable import BellhopSupport
 import Foundation
+import SwiftUI
 
 private func reading(_ id: String, _ value: HarnessValue?, instance: String? = nil, origin: HarnessLayer = .user,
                      layers: [HarnessLayerValue]? = nil, locked: Bool = false,
@@ -1455,46 +1456,226 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(page.metaNote == nil)
     }
 
-    /// Every switch offered does what it says to its own text and nothing to the other one.
-    @Test func everyOfferedAttributionSwitchFlipsItsOwnTextAlone() throws {
+    @MainActor private func asked(_ id: String, _ readings: [HarnessReading]) -> AgentsQuestion? {
+        let fake = FakeHarnessRunner()
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner),
+                                        home: "/Users/you")
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snap(.claude, readings)))
+        model.perform(.toggle(HarnessRowID(id)))
+        return model.question
+    }
+
+    /// Every switch offered flips the user's own text, and its question says where the other one turns on: the
+    /// folder on the page, a folder with no settings files, or both.
+    @Test @MainActor func everyOfferedAttributionSwitchSaysWhetherTheOtherTextTurnsOn() async throws {
         let paths = ["claude.commitTrailer": ["attribution", "commit"], "claude.prLine": ["attribution", "pr"]]
-        func state(_ id: String, _ readings: [HarnessReading]) throws -> Bool {
+        let labels = ["claude.commitTrailer": "Add Claude to commits", "claude.prLine": "Add Claude to pull requests"]
+        func state(_ id: String, _ value: HarnessValue?) throws -> Bool {
             let setting = try #require(HarnessCatalog.setting(id))
-            return try #require(AgentRows.switchState(setting, readings.first { $0.id == id }?.value) as Bool?)
+            return try #require(AgentRows.switchState(setting, value) as Bool?)
         }
-        var withheld: [String] = []
+        func effective(_ id: String, _ readings: [HarnessReading]) throws -> Bool {
+            try state(id, readings.first { $0.id == id }?.value)
+        }
+        var users: [String] = []
         for commit in [nil, "", "x"] as [String?] {
             for pr in [nil, "", "x"] as [String?] {
                 for old in [nil, true, false] as [Bool?] {
                     let texts = [commit.map { #""commit":"\#($0)""# }, pr.map { #""pr":"\#($0)""# }].compactMap { $0 }
                     let members = [texts.isEmpty ? nil : "\"attribution\":{\(texts.joined(separator: ","))}",
                                    old.map { "\"includeCoAuthoredBy\":\($0)" }].compactMap { $0 }
-                    let document = "{\(members.joined(separator: ","))}"
-                    let before = files(user: document)
+                    users.append("{\(members.joined(separator: ","))}")
+                }
+            }
+        }
+        let folderFiles: [String?] = [
+            nil, Self.oldOff, #"{"includeCoAuthoredBy":true}"#, #"{"attribution":false}"#, Self.commitOff,
+            #"{"attribution":{"pr":"x"}}"#,
+        ]
+        var withheld: [String] = []
+        var named: Set<String> = []
+        for user in users {
+            // Lets the other main-actor tests in between the files.
+            await Task.yield()
+            for project in folderFiles {
+                for local in folderFiles {
+                    let before = files(user: user, project: project, local: local)
+                    let userOnly = project == nil && local == nil
                     for (id, other) in [("claude.commitTrailer", "claude.prLine"),
                                         ("claude.prLine", "claude.commitTrailer")] {
+                        let context: Comment = "\(id), user \(user), project \(project ?? "-"), local \(local ?? "-")"
                         let (row, page) = try attribution(id, before)
-                        guard case .toggle(let on)? = row.row.control else {
-                            #expect(page.body == .none, "\(id) in \(document)")
-                            withheld.append("\(id) \(document)")
+                        guard case .toggle(let own) = page.body, case .toggle(let on)? = own.control else {
+                            #expect(page.body == .none, context)
+                            #expect(asked(id, before) == nil, context)
+                            if userOnly { withheld.append("\(id) \(user)") }
                             continue
                         }
-                        #expect(try state(id, before) == on, "\(id) in \(document)")
+                        let question = try #require(asked(id, before), context)
                         let path = try #require(paths[id])
-                        let edited = try JSONTextEdit.apply(on ? .set(json: "\"\"") : .remove, at: path,
-                                                            to: Data(document.utf8))
-                        let after = files(user: String(decoding: edited, as: UTF8.self))
-                        #expect(try state(id, after) == !on, "\(id) in \(document)")
-                        #expect(try state(other, after) == state(other, before), "\(other) after \(id) in \(document)")
+                        let edit: JSONTextEdit.Change = question.request.op == "unset" ? .remove : .set(json: "\"\"")
+                        #expect(question.request.value == (question.request.op == "unset" ? nil : .string("")), context)
+                        let edited = try JSONTextEdit.apply(edit, at: path, to: Data(user.utf8))
+                        let after = files(user: String(decoding: edited, as: UTF8.self), project: project, local: local)
+                        #expect(try state(id, AgentRows.userValue(after.first { $0.id == id })) == !on, context)
+
+                        let was = try effective(other, before), isNow = try effective(other, after)
+                        let bare = try effective(other, files(user: user))
+                        let bareNow = try effective(other, files(user: String(decoding: edited, as: UTF8.self)))
+                        let scope: String? = switch (!was && isNow, !bare && bareNow) {
+                        case (true, false): "in this folder"
+                        case (true, true): "in this folder and others"
+                        case (false, true): "in other folders"
+                        case (false, false): nil
+                        }
+                        #expect(question.detail.contains("Also turns") == (scope != nil), context)
+                        if let scope {
+                            let sentence = "Also turns on \(try #require(labels[other])) \(scope). "
+                            #expect(question.detail.hasPrefix(sentence), context)
+                            named.insert("\(id) \(scope)")
+                        }
+                        if was != isNow { #expect(!was && isNow, context) }
+                        // Only turning a switch on can hand a folder back to the old key.
+                        if bare && !bareNow { #expect(question.confirm == "Turn On", context) }
+                        if userOnly {
+                            #expect(row.row.control == .toggle(on: on), context)
+                            #expect(try effective(id, before) == on, context)
+                            #expect(try effective(id, after) == !on, context)
+                            #expect(was == isNow, context)
+                        }
                     }
                 }
             }
         }
+        #expect(named == Set(["claude.commitTrailer", "claude.prLine"].flatMap { id in
+            ["in this folder", "in this folder and others", "in other folders"].map { "\(id) \($0)" }
+        }))
         #expect(withheld == [
             #"claude.commitTrailer {"includeCoAuthoredBy":false}"#, #"claude.prLine {"includeCoAuthoredBy":false}"#,
             #"claude.prLine {"attribution":{"pr":""},"includeCoAuthoredBy":false}"#,
             #"claude.commitTrailer {"attribution":{"commit":""},"includeCoAuthoredBy":false}"#,
         ])
+    }
+
+    @Test(arguments: [
+        ("claude.commitTrailer", "Add Claude to pull requests"), ("claude.prLine", "Add Claude to commits"),
+    ], [
+        ("{}", #"{"includeCoAuthoredBy":false}"#, nil, "in this folder"),
+        ("{}", nil, #"{"includeCoAuthoredBy":false}"#, "in this folder"),
+        ("{}", #"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":false}"#, "in this folder"),
+        (#"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":false}"#, nil, "in this folder"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":false}"#, nil, "in this folder and others"),
+        (#"{"includeCoAuthoredBy":false}"#, nil, #"{"includeCoAuthoredBy":false}"#, "in this folder and others"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":true}"#, nil, "in other folders"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"attribution":{"commit":""}}"#, nil, "in other folders"),
+        (#"{"includeCoAuthoredBy":false}"#, nil, #"{"attribution":{"pr":"x"}}"#, "in other folders"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"attribution":false,"includeCoAuthoredBy":true}"#, nil,
+         "in other folders"),
+    ] as [(String, String?, String?, String)])
+    @MainActor func turningOffATextSaysTheOtherTurnsOnWhereOnlyTheOldKeyHeldIt(
+        asking: (id: String, other: String),
+        folder: (user: String, project: String?, local: String?, scope: String)) throws {
+        let question = try #require(asked(asking.id, files(user: folder.user, project: folder.project,
+                                                           local: folder.local)))
+        #expect(question.confirm == "Turn Off")
+        #expect(question.detail == "Also turns on \(asking.other) \(folder.scope). "
+                + "Claude Code doesn’t specify when this takes effect.")
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"], [
+        ("{}", nil, nil),
+        ("{}", #"{"includeCoAuthoredBy":true}"#, nil),
+        ("{}", #"{"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":true}"#),
+        ("{}", #"{"includeCoAuthoredBy":false}"#, #"{"attribution":{"commit":""}}"#),
+        ("{}", #"{"includeCoAuthoredBy":false}"#, #"{"attribution":{"pr":"x"}}"#),
+        ("{}", #"{"attribution":false,"includeCoAuthoredBy":false}"#, nil),
+        ("{}", #"{"attribution":false}"#, #"{"includeCoAuthoredBy":false}"#),
+        ("{}", #"{"includeCoAuthoredBy":false}"#, #"{"attribution":false}"#),
+        (#"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":true}"#, nil),
+        (#"{"attribution":{"commit":"x"},"includeCoAuthoredBy":false}"#, nil, nil),
+        (#"{"attribution":{"commit":"x"},"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":true}"#, nil),
+    ] as [(String, String?, String?)])
+    @MainActor func theQuestionIsSilentAboutTheOtherTextWhereItDoesNotTurnOn(
+        id: String, folder: (user: String, project: String?, local: String?)) throws {
+        let question = try #require(asked(id, files(user: folder.user, project: folder.project, local: folder.local)))
+        #expect(question.confirm == "Turn Off")
+        #expect(question.detail.replacingOccurrences(of: "Replaces your custom text. ", with: "")
+                == "Claude Code doesn’t specify when this takes effect.")
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"],
+          [#"{"attribution":false}"#, #"{"attribution":false,"includeCoAuthoredBy":false}"#])
+    @MainActor func theUsersOwnAttributionFalseOffersNoSwitchAndNoSentence(id: String, user: String) {
+        for project in [nil, Self.oldOff, #"{"includeCoAuthoredBy":true}"#, Self.commitOff] as [String?] {
+            let readings = files(user: user, project: project)
+            #expect(asked(id, readings) == nil, "\(project ?? "-")")
+            #expect(AgentRows.otherTextNote(id, turnOn: false, in: snap(.claude, readings)) == nil,
+                    "\(project ?? "-")")
+        }
+    }
+
+    @Test(arguments: [("claude.commitTrailer", "claude.prLine"), ("claude.prLine", "claude.commitTrailer")])
+    @MainActor func onlyTurningATextOffNamesTheOtherOne(id: String, other: String) throws {
+        let readings = files(project: Self.oldOff)
+        let held = snap(.claude, readings)
+        #expect(AgentRows.otherTextNote(id, turnOn: false, in: held) != nil)
+        #expect(AgentRows.otherTextNote(id, turnOn: true, in: held) == nil)
+        #expect(AgentRows.otherTextNote("claude.fast", turnOn: false, in: held) == nil)
+
+        let elsewhere = snap(.claude, files(user: Self.oldOff, project: #"{"includeCoAuthoredBy":true}"#))
+        #expect(AgentRows.otherTextNote(id, turnOn: false, in: elsewhere)?.hasSuffix(" in other folders.") == true)
+        #expect(AgentRows.otherTextNote(id, turnOn: true, in: elsewhere) == nil)
+        #expect(AgentRows.otherTextNote("claude.fast", turnOn: false, in: elsewhere) == nil)
+
+        let question = try #require(asked(id, files(user: #"{"attribution":{"commit":"","pr":""}}"#,
+                                                    project: Self.oldOff)))
+        #expect(question.confirm == "Turn On")
+        #expect(!question.detail.contains("Also turns"))
+    }
+
+    /// The list reads Off from the folder and draws no switch. The setting's own page draws the user's
+    /// value, which is on, so the question there turns off what its switch shows.
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
+    @MainActor func theQuestionTurnsOffTheSwitchThatIsDrawnOn(id: String) throws {
+        let readings = files(project: Self.oldOff)
+        let (row, page) = try attribution(id, readings)
+        #expect(row.row.value == "Off" && row.row.control == .choice)
+        #expect(row.keyAction == .open(HarnessRowID(id)))
+        guard case .toggle(let own) = page.body else { Issue.record("no switch"); return }
+        #expect(own.control == .toggle(on: true))
+        #expect(page.overrideNote == "This project sets it to Off. Changing your default won’t change it here.")
+        let question = try #require(asked(id, readings))
+        #expect(question.text == "Turn off \(own.label) for Claude Code?")
+    }
+
+    /// The row draws its detail on a limited number of lines and cuts off the rest, so the longest sentence
+    /// is drawn whole only if its last character changes the picture.
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
+    @MainActor func theQuestionsLongerDetailFitsItsTwoLines(id: String) throws {
+        let question = try #require(asked(id, files(user: Self.oldOff, project: Self.oldOff)))
+        #expect(question.detail.contains(" in this folder and others. "))
+        func drawn(_ detail: String) throws -> Shot {
+            let shown = AgentsQuestion(row: question.row, option: question.option, text: question.text,
+                                       detail: detail, confirm: question.confirm, request: question.request,
+                                       pointerOnly: question.pointerOnly)
+            let view = AgentsQuestionView(question: shown, place: .middle, ui: IslandUI(),
+                                          targets: AgentsTargets(map: { .jump("agents:\($0)") }))
+                .padding(.horizontal, SettingsGrid.inset)
+                .frame(width: Metrics.expandedWidth)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            return Shot(try #require(renderer.cgImage), scale: 2)
+        }
+        func drawsItsEnd(_ detail: String) throws -> Bool {
+            let shot = try drawn(detail)
+            #expect(shot.isEqual(to: try drawn(detail)), "one detail draws one way")
+            return !shot.isEqual(to: try drawn(detail.dropLast() + "!"))
+        }
+        #expect(try drawsItsEnd(question.detail))
+        #expect(try !drawsItsEnd([question.detail, question.detail, question.detail].joined(separator: " ")))
     }
 
     // MARK: Effort

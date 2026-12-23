@@ -383,14 +383,6 @@ private final class Scratch {
     }
 
     func file(_ name: String) -> URL { url.appendingPathComponent(name) }
-
-    /// A named pipe that nothing ever opens for writing. A process that reads it blocks until it is
-    /// killed, so only a kill can end it; a sleep would end by itself.
-    func blockingPipe(_ name: String = "gate") throws -> URL {
-        let pipe = file(name)
-        try #require(mkfifo(pipe.path, 0o600) == 0, "mkfifo failed with errno \(errno)")
-        return pipe
-    }
 }
 
 struct SmartCommandContractTests {
@@ -674,10 +666,9 @@ struct SmartCommandProcessTests {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let backgroundFile = scratch.file("bgpid")
-        let gate = try scratch.blockingPipe()
-        // The background reader is a second process that outlives a kill of the script alone, and
-        // ends only when the group is killed.
-        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nread _ < '\(gate.path)'\n")
+        // The background loop is a second process that outlives a kill of the script alone, and, while
+        // this process lives, ends only when the group is killed.
+        let file = try scratch.script("#!/bin/sh\n\(fixtureWait()) &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\n\(fixtureWait())\n")
         let deadline = DeadlineBox()
         let classifier = classifier(for: file, deadline: deadline)
         let task = Task { await classifier.classify(titleRequest) }
@@ -692,8 +683,7 @@ struct SmartCommandProcessTests {
     @Test func aScriptThatLeavesABackgroundProcessBehindHasItKilledWhenItExits() async throws {
         let scratch = try Scratch()
         let backgroundFile = scratch.file("bgpid")
-        let gate = try scratch.blockingPipe()
-        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
+        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\n\(fixtureWait()) &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
         #expect(try await run(file) == .success("ok"))
         let background = try pid(in: backgroundFile)
         try await waitUntilGone(background)
@@ -702,7 +692,7 @@ struct SmartCommandProcessTests {
     @Test func cancellingTheCallerStopsAScriptThatIgnoresTermAfterTheGrace() async throws {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
-        let file = try scratch.script("#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile.path)'\nwhile :; do sleep 1; done\n")
+        let file = try scratch.script("#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile.path)'\n\(fixtureWait())\n")
         let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
                                            runner: runner(killGrace: 0.3), parentEnvironment: [:])
         let task = Task { await classifier.classify(titleRequest) }
@@ -787,8 +777,7 @@ struct SmartCommandProcessTests {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let backgroundFile = scratch.file("bgpid")
-        let gate = try scratch.blockingPipe()
-        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nread _ < '\(gate.path)'\n")
+        let file = try scratch.script("#!/bin/sh\n\(fixtureWait()) &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\n\(fixtureWait())\n")
         let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
                                            runner: runner(killGrace: 0.3), parentEnvironment: [:])
         let task = Task { await classifier.classify(titleRequest) }
@@ -803,8 +792,7 @@ struct SmartCommandProcessTests {
     @Test func anOverflowStopsTheWholeGroupNotJustTheScript() async throws {
         let scratch = try Scratch()
         let backgroundFile = scratch.file("bgpid")
-        let gate = try scratch.blockingPipe()
-        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        let file = try scratch.script("#!/bin/sh\n\(fixtureWait()) &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
         #expect(try await run(file) == .failure(.tooMuchOutput))
         let background = try pid(in: backgroundFile)
         try await waitUntilGone(background)

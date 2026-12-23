@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SessionRowLayout {
@@ -63,6 +64,8 @@ struct SessionRowLayout {
 struct SessionDetailLayout: Equatable {
     static let rowHeight: CGFloat = 17
     static let padding: CGFloat = 12
+    /// Between the context line, its spacer and the cost label.
+    static let lineGap: CGFloat = 10
 
     let detailCapacity: Int
     let eventCapacity: Int
@@ -106,11 +109,13 @@ struct SessionDetailsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                let context = RowText.sessionContext(readout) ?? "No session context reported"
+            HStack(spacing: SessionDetailLayout.lineGap) {
+                let estimate = session.flatMap { usage?.estimatedCost(for: $0) }
+                let context = Self.contextLine(readout, cost: estimate?.amount.rowLabel)
+                    ?? "No session context reported"
                 Text(context).lineLimit(1).truncationMode(.middle).help(context)
                 Spacer(minLength: 0)
-                if let session, let estimate = usage?.estimatedCost(for: session) {
+                if let estimate {
                     let age = Elapsed.format(now.timeIntervalSince(estimate.seenAt))
                     Text(estimate.amount.rowLabel)
                         .monospacedDigit()
@@ -160,6 +165,15 @@ struct SessionDetailsView: View {
                 .help(line.text)
         }
         .frame(height: SessionDetailLayout.rowHeight)
+    }
+
+    /// The font the cost label is drawn in: the details' 11 pt with monospaced digits.
+    private static let costFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+
+    /// The context line, fitted to what the cost label leaves of its row.
+    static func contextLine(_ readout: SessionReadout, cost: String?) -> String? {
+        let taken = cost.map { RowMeasure.width($0, costFont) + SessionDetailLayout.lineGap } ?? 0
+        return RowText.sessionContext(readout, width: RowText.detailColumn - taken)
     }
 
     static func costAccessibilityLabel(_ amount: SessionCostAmount) -> String {

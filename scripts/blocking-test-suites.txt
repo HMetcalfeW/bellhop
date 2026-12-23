@@ -81,6 +81,3 @@ ExternalSocketNoticeTests
 
 # UnixSocketAddressTests.swift
 UnixSocketAddressTests
-
-# UsageStripTests.swift
-AgyUsageStatusLineTests

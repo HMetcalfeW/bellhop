@@ -1603,18 +1603,29 @@ check "harness-config/claude: blank project and local files: exit 0" test $rc -e
 check "harness-config/claude: blank project and local files are ok and set nothing; the user's value stands" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','ok'),('project','ok'),('user','ok')] and R[('claude.model',None)]['origin']=='user' and [l['layer'] for l in R[('claude.model',None)]['layers']]==['user']"
 rm -f "$HP/.claude/settings.local.json" "$HP/.claude/settings.json"
 
-# A folder with far more entries than the cap, a few of them agent files: the walk stops at the cap, so it
-# lists fewer than all 500 of them. (How many it finds depends on the order the file system returns.)
+# A folder with four times the cap in entries, one name in four an agent file. The two kinds alternate under
+# one prefix, so a listing by name or by creation cannot put one kind first. A walk that stops at the cap finds
+# about a quarter of it. A walk with no cap, or a cap on the matching names alone, finds more than the 500 a
+# list keeps, so it lists exactly 500.
 rm -rf "$HCH/.claude/agents"; mkdir -p "$HCH/.claude/agents"
 python3 -I - "$HCH/.claude/agents" <<'PY'
 import os, sys
 d = sys.argv[1]
-for i in range(20000):
-    open(os.path.join(d, "a%05d.md" % i if i % 40 == 0 else "f%05d.txt" % i), "w").close()
+for i in range(4000):
+    open(os.path.join(d, "e%05d.%s" % (i, "md" if i % 4 == 0 else "txt")), "w").close()
 PY
-check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' -name '*.md' | wc -l | tr -d ' ')" = 500 -a "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l | tr -d ' ')" = 20000
+check "harness-config/claude: the agents fixture holds 1000 .md files among 4000" test "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' -name '*.md' | wc -l | tr -d ' ')" = 1000 -a "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l | tr -d ' ')" = 4000
 runhc read claude
-check "harness-config/claude: a folder of 20000 entries is cut at the cap, not walked to its end (fewer than the 500 agent files listed)" hjq "len(R[('claude.agentFiles',None)]['value']['list'])<500"
+check "harness-config/claude: a folder of 4000 entries: exit 0" test $rc -eq 0
+capname="harness-config/claude: a folder of 4000 entries is cut at the cap, not walked to its end (some agent files listed, fewer than 500)"
+listed="len(R[('claude.agentFiles',None)]['value']['list'])"
+# The assertion's message, or the error for a missing reading or output, says which way it failed.
+if why="$(hjq "0<$listed<500, '%d names listed' % $listed" 2>&1)"; then ok "$capname"
+else
+  bad "$capname"
+  echo "       exit $rc; ${why##*$'\n'}"
+  sed 's/^/       stderr: /' "$T/hc.err"
+fi
 rm -rf "$HCH/.claude/agents"
 
 # A project file that is broken, a FIFO or too large costs only its own layer.

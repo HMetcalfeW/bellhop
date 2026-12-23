@@ -433,6 +433,35 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         return (model, log)
     }
 
+    @MainActor @Test func theSentenceFollowsTheSocketAndThePageGrowsForItsTwoLines() throws {
+        let rig = try ApprovalRig(config: RelayConfig(secret: RelayVectors.secret), start: false, localOn: ["claude"])
+        let (model, _) = hooksPage(.approval(on: [.claude]))
+        #expect(model.approvalSocket === ApprovalSocketStatus.app, "a page reads what the app's wiring writes")
+        model.approvalSocket = rig.coordinator.socketStatus
+        let listening = model.pageHeight
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        #expect(SystemRows.approvalFooters(model.systemState).first?.text == SystemRows.approvalUnreachableFooter)
+        #expect(model.pageHeight == listening + SettingsLayout.footerGap + 2 * SettingsLayout.footerLineHeight)
+        #expect(model.pageHeight <= SettingsLayout.full)
+        rig.log.listenFails = false
+        rig.coordinator.localSettingChanged()
+        #expect(!SystemRows.approvalFooters(model.systemState).map(\.text).contains(SystemRows.approvalUnreachableFooter))
+        #expect(model.pageHeight == listening)
+    }
+
+    @MainActor @Test func aFailedStartForThePhoneAloneAddsNothingToThePage() throws {
+        let rig = try ApprovalRig(start: false)
+        let (model, _) = hooksPage()
+        model.approvalSocket = rig.coordinator.socketStatus
+        let before = model.pageHeight
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        #expect(rig.coordinator.socketStatus.failed)
+        #expect(SystemRows.approvalFooters(model.systemState).map(\.text) == [SystemRows.approvalFooter])
+        #expect(model.pageHeight == before)
+    }
+
     @Test func theGroupStartsOffForBothAgentsAndSavesNothing() {
         let (model, log) = hooksPage()
         for agent in LocalApprovalSetting.agents {

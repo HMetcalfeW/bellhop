@@ -58,6 +58,8 @@ struct SystemSettingsState: Equatable {
     var claudeUsageError: String?
     /// The Allow and Deny switches under the hook rows.
     var localApproval = LocalApprovalState()
+    /// The socket approval requests arrive on is wanted and could not be opened.
+    var approvalUnreachable = false
     /// The same three for Antigravity CLI's `~/.gemini/antigravity-cli/settings.json`.
     var agyUsage: TaskUsage.ClaudeStatus?
     var agyUsageBusy = false
@@ -494,15 +496,19 @@ enum SystemRows {
     static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
     static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
+    static let approvalUnreachableFooter = "Bellhop can’t receive requests right now, so they stay in the agent’s own prompt. Turn the switch off and on to try again."
 
-    /// The footer lines under the group, top to bottom: the standing promise, then what the
-    /// switches that are on add to it.
+    /// The footer lines under the group, top to bottom: that requests cannot arrive, when a switch
+    /// is on and they cannot, then the standing promise, then what the switches that are on add to it.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
         // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
         let available = Set(approvalListings(state).filter(\.isAvailable).map(\.id))
         let on = state.localApproval.on.intersection(available)
             .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
+        if !on.isEmpty && state.approvalUnreachable {
+            footers.insert(ApprovalFooter(text: approvalUnreachableFooter, lines: 2), at: 0)
+        }
         if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
         if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
         return footers

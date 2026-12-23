@@ -3,12 +3,31 @@ import Foundation
 
 /// An open pull request for a branch of the repository itself.
 struct PullRequest: Equatable {
+    enum CheckStatus: CaseIterable {
+        case failure, pending, success
+
+        var label: String {
+            switch self {
+            case .failure: "Checks failed"
+            case .pending: "Checks pending"
+            case .success: "Checks passed"
+            }
+        }
+    }
+
     let number: Int
     let isDraft: Bool
     let url: URL
+    /// Nil when gh's answer does not settle it, or once the answer is too old to say.
+    var checkStatus: CheckStatus? = nil
 
     /// "#27", or "#27 draft".
     var label: String { isDraft ? "#\(number) draft" : "#\(number)" }
+
+    /// "#27 draft · Checks failed", or `label` alone when there is no verdict.
+    var labelWithChecks: String {
+        [label, checkStatus?.label].compactMap { $0 }.joined(separator: RowText.metaSeparator)
+    }
 
     /// gh's JSON, by head branch: same-repository pull requests only (a fork's `main` must not put
     /// its number on every row sitting on `main`). An element that is malformed is skipped by
@@ -38,7 +57,117 @@ struct PullRequest: Equatable {
             draft = parsed
         }
         guard let text = element["url"] as? String, let url = validated(text, number: number) else { return nil }
-        return PullRequest(number: number, isDraft: draft, url: url)
+        return PullRequest(number: number, isDraft: draft, url: url,
+                           checkStatus: checkStatus(element["statusCheckRollup"]))
+    }
+
+    private enum CheckResult {
+        case failure, cancelled, pending, success, neutral
+        /// Finished, with a conclusion Bellhop does not know.
+        case unknown
+        /// Of a kind or in a state Bellhop does not know, so it may not have finished.
+        case unreadable
+
+        /// A cancelled run reads as a failure when nothing replaces it.
+        var settled: CheckResult { self == .cancelled ? .failure : self }
+    }
+
+    /// One entry of the rollup: a single run of a check.
+    private struct CheckEntry {
+        /// What its runs share; nil when gh names nothing to group it by.
+        let check: [String]?
+        let result: CheckResult
+        /// Nil when missing, unreadable or gh's zero time.
+        let started: Date?
+    }
+
+    /// gh lists at most this many checks of a pull request and does not say whether there are more.
+    private static let checkLimit = 100
+
+    /// A list that may be cut off gives no verdict: the runs it leaves out may have failed, or have
+    /// replaced a failure it shows. In a whole one a failure stands, then a run that has not finished,
+    /// and "passed" needs every check understood, since one that cannot be read may have failed.
+    private static func checkStatus(_ rollup: Any?) -> CheckStatus? {
+        guard let list = rollup as? [Any], !list.isEmpty, list.count < checkLimit else { return nil }
+        var runs: [[String]: [CheckEntry]] = [:]
+        var results = Set<CheckResult>()
+        for entry in list.map(checkEntry) {
+            if let check = entry.check {
+                runs[check, default: []].append(entry)
+            } else {
+                results.insert(result(of: [entry]))
+            }
+        }
+        results.formUnion(runs.values.map(result(of:)))
+        if results.contains(.failure) { return .failure }
+        if results.contains(.pending) { return .pending }
+        guard !results.contains(.unknown) else { return nil }
+        return results.contains(.success) ? .success : nil
+    }
+
+    /// gh lists every run of a check, superseded ones included, and does not say which run replaced
+    /// which. An unfinished run makes the check pending whatever its date; otherwise the newest run
+    /// decides. An older failure behind a newer run that did not fail may have been re-run, or may be
+    /// a separate run that still stands, so the check is left undecided.
+    private static func result(of runs: [CheckEntry]) -> CheckResult {
+        if runs.contains(where: { $0.result == .pending }) { return .pending }
+        guard !runs.contains(where: { $0.result == .unreadable }) else { return .unknown }
+        let all = Set(runs.map(\.result.settled))
+        if all.count == 1, let only = all.first { return only }
+        let dates = runs.compactMap(\.started)
+        guard dates.count == runs.count, let latest = dates.max() else { return .unknown }
+        let newest = Set(runs.filter { $0.started == latest }.map(\.result.settled))
+        guard newest.count == 1, let decided = newest.first else { return .unknown }
+        if decided != .failure, runs.contains(where: { $0.result == .failure }) { return .unknown }
+        return decided
+    }
+
+    /// GitHub's two kinds of check: an Actions or app check run, and a commit status.
+    private static func checkEntry(_ value: Any) -> CheckEntry {
+        guard let check = value as? [String: Any] else {
+            return CheckEntry(check: nil, result: .unreadable, started: nil)
+        }
+        func text(_ key: String) -> String? {
+            (check[key] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let started = text("startedAt").flatMap { try? Date($0, strategy: .iso8601) }
+            .flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        switch text("__typename") {
+        case "CheckRun":
+            return CheckEntry(check: text("name").map { ["CheckRun", text("workflowName") ?? "", $0] },
+                              result: checkRunResult(check), started: started)
+        case "StatusContext":
+            return CheckEntry(check: text("context").map { ["StatusContext", $0] },
+                              result: statusResult(check), started: started)
+        default:
+            return CheckEntry(check: nil, result: .unreadable, started: started)
+        }
+    }
+
+    private static func statusResult(_ status: [String: Any]) -> CheckResult {
+        switch status["state"] as? String {
+        case "FAILURE", "ERROR": return .failure
+        case "PENDING", "EXPECTED": return .pending
+        case "SUCCESS": return .success
+        default: return .unreadable
+        }
+    }
+
+    private static func checkRunResult(_ check: [String: Any]) -> CheckResult {
+        switch check["status"] as? String {
+        case "QUEUED", "IN_PROGRESS", "PENDING", "REQUESTED", "WAITING":
+            return .pending
+        case "COMPLETED":
+            switch check["conclusion"] as? String {
+            case "FAILURE", "ACTION_REQUIRED", "STARTUP_FAILURE", "TIMED_OUT": return .failure
+            case "CANCELLED": return .cancelled
+            case "SUCCESS": return .success
+            case "NEUTRAL", "SKIPPED": return .neutral
+            default: return .unknown
+            }
+        default:
+            return .unreadable
+        }
     }
 
     /// `https://<host>[:<port>]/<owner>/<repo>/pull/<number>`: enterprise-compatible HTTPS PR URL.
@@ -67,13 +196,20 @@ struct GitHubCLI {
     /// Lists `directory`'s open pull requests; `completion` runs on the main queue with gh's
     /// standard output, or nil when gh is missing, exits non-zero or runs out of time.
     var list: (_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void
-    /// Ends the gh process that `list` started, if it is still running: SIGTERM, then SIGKILL. Its
-    /// completion still arrives, with nil.
+    /// `list` without asking for checks, which some tokens cannot read and a server can time out
+    /// on. Nil: `list` serves for both.
+    var listWithoutChecks: ((_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void)? = nil
+    /// Ends the gh process that `list` or `listWithoutChecks` started, if it is still running:
+    /// SIGTERM, then SIGKILL. Its completion still arrives, with nil.
     var cancel: () -> Void = {}
 
     /// Constant: nothing about a session is ever given to gh. The only input is the directory it runs in.
-    static let arguments = ["pr", "list", "--state", "open",
-                            "--json", "number,headRefName,isDraft,url,isCrossRepository", "--limit", "100"]
+    static let arguments = listing(fields + ",statusCheckRollup")
+    static let argumentsWithoutChecks = listing(fields)
+    private static let fields = "number,headRefName,isDraft,url,isCrossRepository"
+    private static func listing(_ fields: String) -> [String] {
+        ["pr", "list", "--state", "open", "--json", fields, "--limit", "100"]
+    }
     static let timeout: TimeInterval = 10
     /// How long gh gets to exit after SIGTERM before it is killed.
     static let killGrace: TimeInterval = 2
@@ -110,24 +246,26 @@ struct GitHubCLI {
                      killGrace: TimeInterval = GitHubCLI.killGrace,
                      schedule: Run.Schedule? = nil) -> GitHubCLI {
         let current = CurrentRun()
+        func run(_ arguments: [String], in directory: String, completion: @escaping (Data?) -> Void) {
+            guard let gh = locate() else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let handle = Run.Handle()
+            current.set(handle)
+            Run.detached(gh, arguments, queue: .main,
+                         environment: environment(gh: gh, home: home),
+                         directory: URL(fileURLWithPath: directory, isDirectory: true),
+                         timeout: timeout, killGrace: killGrace, handle: handle,
+                         discardStderr: true, schedule: schedule) { status, output in
+                completion(status == 0 ? Data(output.utf8) : nil)
+            }
+        }
         return GitHubCLI(
             isInstalled: { locate() != nil },
-            list: { directory, completion in
-                guard let gh = locate() else {
-                    DispatchQueue.main.async { completion(nil) }
-                    return
-                }
-                let home = FileManager.default.homeDirectoryForCurrentUser.path
-                let handle = Run.Handle()
-                current.set(handle)
-                Run.detached(gh, arguments, queue: .main,
-                             environment: environment(gh: gh, home: home),
-                             directory: URL(fileURLWithPath: directory, isDirectory: true),
-                             timeout: timeout, killGrace: killGrace, handle: handle,
-                             discardStderr: true, schedule: schedule) { status, output in
-                    completion(status == 0 ? Data(output.utf8) : nil)
-                }
-            },
+            list: { run(arguments, in: $0, completion: $1) },
+            listWithoutChecks: { run(argumentsWithoutChecks, in: $0, completion: $1) },
             cancel: { current.handle?.terminate() })
     }
 
@@ -155,6 +293,21 @@ struct GitHubCLI {
 /// is expanded or a repository has a row that was not there on the last look.
 final class PullRequestWatcher {
     static let interval: TimeInterval = 120
+    /// How long the checks stay out of a repository's calls once they have gone wrong twice.
+    static let withoutChecksInterval: TimeInterval = 3600
+
+    /// How a repository whose call with checks failed is asked, until such a call works. One
+    /// failure is not held against the checks, since a moment without a network looks the same.
+    private enum Fallback {
+        /// The call with checks failed: the next one leaves them out.
+        case firstFailure
+        /// That one worked: the next asks for the checks once more.
+        case retry
+        /// The call with checks failed again: the next one leaves them out.
+        case secondFailure
+        /// That one worked too, so the checks stay out for `withoutChecksInterval`.
+        case withoutChecks(since: Date)
+    }
 
     private let store: SessionStore
     private let cli: GitHubCLI
@@ -171,6 +324,15 @@ final class PullRequestWatcher {
     private var seen: Set<String> = []
     /// Repositories whose list this watcher put in the store.
     private var loaded: Set<String> = []
+    /// How long after its fetch started a check verdict may show: the refresh interval, then long
+    /// enough for the sweep to start the next fetch and for gh to answer or be killed, so that a
+    /// verdict being replaced does not blink out.
+    static let checksLifetime = interval + SessionStore.housekeepingInterval
+        + GitHubCLI.timeout + GitHubCLI.killGrace
+    /// Per repository, when the fetch behind the check verdicts in the store started.
+    private var checksStarted: [String: Date] = [:]
+    /// Per repository; absent while nothing is held against its checks.
+    private var fallbacks: [String: Fallback] = [:]
 
     /// The General switch. Off: nothing runs, no number is shown. On: the floor is forgotten.
     var enabled = true {
@@ -186,6 +348,8 @@ final class PullRequestWatcher {
                 cli.cancel()
                 for repository in loaded { store.setPullRequests(nil, forRepository: repository) }
                 loaded = []
+                checksStarted = [:]
+                fallbacks = [:]
             }
         }
     }
@@ -203,7 +367,11 @@ final class PullRequestWatcher {
     }
 
     func refresh() {
-        guard enabled, cli.isInstalled() else { return }
+        guard enabled else { return }
+        let time = now()
+        // A verdict ages out even when gh can no longer be run.
+        expireChecks(at: time)
+        guard cli.isInstalled() else { return }
         let sessions = store.sessions.values.filter { $0.checkout != nil }
         let live = Set(sessions.compactMap { $0.checkout?.repository })
         let ids = Set(sessions.map(\.id))
@@ -213,14 +381,14 @@ final class PullRequestWatcher {
         for repository in loaded.subtracting(live) {
             store.setPullRequests(nil, forRepository: repository)
             loaded.remove(repository)
+            checksStarted[repository] = nil
         }
-        let time = now()
-        attempts = attempts.filter { live.contains($0.key) || time.timeIntervalSince($0.value) < Self.interval }
+        attempts = attempts.filter { live.contains($0.key) || Self.isWithin(Self.interval, of: $0.value, at: time) }
         queue.removeAll { !live.contains($0) }
 
         let due = live.filter { repository in
             guard repository != running, !queue.contains(repository) else { return false }
-            if let last = attempts[repository], time.timeIntervalSince(last) < Self.interval { return false }
+            if let last = attempts[repository], Self.isWithin(Self.interval, of: last, at: time) { return false }
             return expanded || fresh.contains(repository)
         }
         queue.append(contentsOf: due.sorted())
@@ -230,20 +398,70 @@ final class PullRequestWatcher {
     private func startNext() {
         guard !inFlight, enabled, !queue.isEmpty else { return }
         let repository = queue.removeFirst()
-        attempts[repository] = now()
+        let started = now()
+        attempts[repository] = started
         inFlight = true
         running = repository
         let wanted = generation
-        cli.list(repository) { [weak self] data in
+        let checked: Bool
+        switch fallbacks[repository] {
+        case nil, .retry: checked = true
+        case .firstFailure, .secondFailure: checked = false
+        case .withoutChecks(let since):
+            checked = !Self.isWithin(Self.withoutChecksInterval, of: since, at: started)
+        }
+        let list = checked ? cli.list : cli.listWithoutChecks ?? cli.list
+        list(repository) { [weak self] data in
             guard let self else { return }
             self.inFlight = false
             self.running = nil
             if wanted == self.generation, self.enabled {
-                // A failed fetch clears the numbers rather than leave a stale one on screen.
-                self.store.setPullRequests(data.map(PullRequest.parse), forRepository: repository)
-                if data != nil { self.loaded.insert(repository) } else { self.loaded.remove(repository) }
+                self.receive(data, for: repository, checked: checked, started: started)
             }
             self.startNext()
         }
+    }
+
+    private func receive(_ data: Data?, for repository: String, checked: Bool, started: Date) {
+        fallbacks[repository] = fallback(after: fallbacks[repository], checked: checked, worked: data != nil)
+        if checked, data == nil {
+            // The checks may be all gh could not read, so the numbers stay.
+            checksStarted[repository] = nil
+            store.clearPullRequestChecks(forRepository: repository)
+            return
+        }
+        // A failed fetch clears the numbers rather than leave a stale one on screen.
+        store.setPullRequests(data.map(PullRequest.parse), forRepository: repository)
+        if data != nil { loaded.insert(repository) } else { loaded.remove(repository) }
+        checksStarted[repository] = data == nil ? nil : started
+        expireChecks(at: now())
+    }
+
+    private func fallback(after previous: Fallback?, checked: Bool, worked: Bool) -> Fallback? {
+        if checked {
+            if worked { return nil }
+            return previous == nil ? .firstFailure : .secondFailure
+        }
+        // A failure without the checks too says nothing against them.
+        switch previous {
+        case .firstFailure: return worked ? .retry : nil
+        case .secondFailure: return worked ? .withoutChecks(since: now()) : nil
+        case nil, .retry, .withoutChecks: return previous
+        }
+    }
+
+    private func expireChecks(at time: Date) {
+        for (repository, started) in checksStarted
+        where !Self.isWithin(Self.checksLifetime, of: started, at: time) {
+            checksStarted[repository] = nil
+            store.clearPullRequestChecks(forRepository: repository)
+        }
+    }
+
+    /// Whether `time` is less than `limit` after `start`. A `start` still to come does not count:
+    /// the clock went back, and waiting for it to catch up would keep a stale answer on screen.
+    private static func isWithin(_ limit: TimeInterval, of start: Date, at time: Date) -> Bool {
+        let age = time.timeIntervalSince(start)
+        return age >= 0 && age < limit
     }
 }

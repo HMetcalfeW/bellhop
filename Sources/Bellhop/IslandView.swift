@@ -1385,10 +1385,11 @@ struct RowLabels {
 
     /// What a row draws after its branch, in the pull request's place: the pull request, then the tag.
     /// The pull request label is never cut, so the tag survives a long branch.
-    func trailing(_ id: String) -> String? {
+    func trailing(_ id: String, includesChecks: Bool = false) -> String? {
         let m = metas[id]
-        guard let tag = tags[id] else { return m?.pullRequest }
-        if let pr = m?.pullRequest { return "\(pr) · \(tag)" }
+        let pull = includesChecks ? m?.pullRequest : m?.pullRequestNumber
+        guard let tag = tags[id] else { return pull }
+        if let pull { return "\(pull) · \(tag)" }
         return m?.branch != nil ? "· \(tag)" : tag
     }
 
@@ -1496,6 +1497,8 @@ enum RowMeasure {
         return RowText.metaPlan(
             title: labels.titles[s.id] ?? "New session", harness: s.harnessLabel, model: s.modelLabel,
             folder: m?.folder, branch: m?.branch, pullRequest: labels.trailing(s.id),
+            // Only the peek draws this line as wide as it is fitted; the approval card's header is narrower.
+            checkedPullRequest: peek ? labels.trailing(s.id, includesChecks: true) : nil,
             keepsFolder: m?.distinguishesFolder == true, compactFolder: m?.compactFolder,
             width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
             measureTitle: title, measureMeta: meta)
