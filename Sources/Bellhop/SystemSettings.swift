@@ -578,7 +578,9 @@ enum SystemRows {
         let agentName = name(agent, in: state.roster)
         switch hook.condition {
         case .untrusted:
-            return show(reason: "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.", level: .secondary)
+            // One untrusted hook of any kind gives this status, so the approval hook may still run.
+            return show("Bellhop availability unknown",
+                        reason: "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.", level: .secondary)
         case .trustUnknown:
             return show("Bellhop availability unknown", reason: "Couldn’t confirm hook trust. Use Repair above.", level: .secondary)
         case .needsReload:
@@ -592,6 +594,12 @@ enum SystemRows {
         case .nameTaken:
             return show(reason: "Another hook is already named bellhop.", level: .secondary)
         case .notInstalled:
+            // Codex gives this status for any missing event hook, and the approval hook is a separate
+            // entry that may still run, unless hooks.json names no hook at all. With the listener down,
+            // no request can arrive.
+            if agent == .codex, !state.approvalUnreachable, !hook.absentFromFile {
+                return show("Bellhop availability unknown", reason: row.status, level: .secondary)
+            }
             return show(reason: row.status, level: .secondary)
         case .unknown:
             return show("Checking where to answer")

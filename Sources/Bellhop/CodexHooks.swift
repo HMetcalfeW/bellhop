@@ -118,6 +118,17 @@ final class CodexHooks: HookDriving {
         return text.contains("bellhop-hook")
     }
 
+    /// Stronger than `!mentionsHook`, because a file that cannot be read proves nothing.
+    static func provablyLacksHook(at url: URL) -> Bool {
+        do {
+            return try !String(contentsOf: url, encoding: .utf8).contains("bellhop-hook")
+        } catch CocoaError.fileReadNoSuchFile {
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Re-checks the hooks. Does nothing while an install or uninstall runs, and reuses the last
     /// status check when it is under `refreshInterval` old unless `force`, or unless the file
     /// pre-check now disagrees with the state: the file had no hooks last time (so the state is
@@ -126,10 +137,18 @@ final class CodexHooks: HookDriving {
     /// always runs.
     func refresh(force: Bool = false) {
         guard operations == 0 else { return }
-        guard Self.mentionsHook(at: hooksURL()) else {
+        let file = hooksURL()
+        guard Self.mentionsHook(at: file) else {
             mentionedAtLastCheck = false
-            publish(HookState(condition: .notInstalled), ifCurrent: begin())
+            publish(HookState(condition: .notInstalled, absentFromFile: Self.provablyLacksHook(at: file)),
+                    ifCurrent: begin())
             return
+        }
+        // The status answer can take a while, and the proof stopped holding as soon as the file changed.
+        if state.absentFromFile {
+            var unproven = state
+            unproven.absentFromFile = false
+            publish(unproven, ifCurrent: generation)
         }
         let appeared = mentionedAtLastCheck == false
         mentionedAtLastCheck = true

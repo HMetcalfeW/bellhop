@@ -338,7 +338,10 @@ enum Snapshot {
                          history: history, mode: .expanded, questions: .ended, referenceDate: now)
         let index = Shot(name: "20-questions-index", store: QuestionFocusSnapshot.store(now: now, long: true),
                          history: history, mode: .expanded, questions: .index, referenceDate: now)
-        return standard + [narrow, wide, recovery, empty, stale, ended, index, finder]
+        let longTitle = Shot(name: "20-questions-long-title",
+                             store: QuestionFocusSnapshot.staleStore(now: now, title: QuestionFocusSnapshot.longTitle),
+                             history: history, mode: .expanded, questions: .possiblyStaleIndex, referenceDate: now)
+        return standard + [narrow, wide, recovery, empty, stale, ended, index, longTitle, finder]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
