@@ -10,11 +10,14 @@ struct SessionRowLayout {
     static let disclosureGap: CGFloat = 4
     static let trailing: CGFloat = 6
     static let maxProjectWidth: CGFloat = 176
-    static let ageWidth: CGFloat = 32
+    private static let minimumAgeWidth: CGFloat = 32
+    static let ageFontSize: CGFloat = 11
     static let statusGap: CGFloat = 8
     static let spacing: CGFloat = 2
     static let hoverActionsWidth: CGFloat = 68
     static let width = Metrics.expandedWidth - 2 * listInset
+
+    private static let ageFont = NSFont.monospacedDigitSystemFont(ofSize: ageFontSize, weight: .regular)
 
     struct Fit: Equatable {
         let titleLines: Int
@@ -28,7 +31,10 @@ struct SessionRowLayout {
     let titleWidth: CGFloat
     let caption: String
     let showsCaption: Bool
+    let age: String?
+    let ageWidth: CGFloat
 
+    /// A rendered row passes its readout here so the status text and its measured width use the same age.
     init(_ session: AgentSession, readout: SessionReadout? = nil, detail: AppearancePreferences.Detail,
          section: String? = nil, frozen: FrozenOrder? = nil, promotesQuestion: Bool = false,
          width: CGFloat = Self.width, showsDisclosure: Bool = true) {
@@ -36,8 +42,10 @@ struct SessionRowLayout {
         let readout = readout ?? SessionReadout.make([session], now: session.updatedAt, home: NSHomeDirectory())[0]
         caption = promotesQuestion ? "Question" : RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApproval)
         showsCaption = RowText.showsGlanceStatus(caption, section: section ?? frozen?.sections[session.id])
+        age = detail == .brief ? nil : RowText.sessionAge(readout.freshness)
+        ageWidth = detail == .brief ? 0 : max(Self.minimumAgeWidth, age.map { RowMeasure.width($0, Self.ageFont) } ?? 0)
         let captionWidth = showsCaption ? RowMeasure.meta(caption) + 8 : 0
-        let statusWidth = captionWidth + (detail == .brief ? 0 : Self.ageWidth + (showsCaption ? Self.statusGap : 0))
+        let statusWidth = captionWidth + ageWidth + (showsCaption && ageWidth > 0 ? Self.statusGap : 0)
         let held = frozen?.detail == detail ? frozen?.sessionFits[session.id] : nil
         let trailingWidth = showsDisclosure ? Self.disclosureWidth + Self.disclosureGap + Self.trailing : 0
         let textWidth = width - Self.leading - Metrics.markColumn - Self.contentGap - trailingWidth
@@ -344,7 +352,7 @@ struct SessionListRow: View {
     private var status: some View {
         let accent = markPhase == .attention || markPhase == .error ? tones : nil
         let tone = tones.map { AnyShapeStyle(Color(hex: $0.label)) } ?? AnyShapeStyle(Theme.glanceMetadata)
-        let age = layout.showsAge ? RowText.sessionAge(readout.freshness) : nil
+        let age = layout.age
         let ageDescription = age.map { "Updated \($0) ago" } ?? ""
         return HStack(alignment: .firstTextBaseline, spacing: SessionRowLayout.statusGap) {
             if layout.showsCaption {
@@ -358,8 +366,11 @@ struct SessionListRow: View {
                     }
             }
             if layout.showsAge {
-                Text(age ?? "").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.glanceMetadata)
-                    .frame(width: SessionRowLayout.ageWidth, alignment: .trailing)
+                Text(age ?? "")
+                    .font(.system(size: SessionRowLayout.ageFontSize).monospacedDigit())
+                    .foregroundStyle(Theme.glanceMetadata)
+                    .lineLimit(1)
+                    .frame(width: layout.ageWidth, alignment: .trailing)
             }
         }
         .fixedSize(horizontal: true, vertical: false)

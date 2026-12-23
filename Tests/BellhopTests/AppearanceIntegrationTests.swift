@@ -41,7 +41,9 @@ import Testing
         let dotColumns = 40..<75
         let statusEnd = frame.width - Metrics.ear(.expanded) - SessionRowLayout.listInset
             - SessionRowLayout.disclosureWidth - SessionRowLayout.disclosureGap - SessionRowLayout.trailing
-        let labelEnd = statusEnd - SessionRowLayout.ageWidth - SessionRowLayout.statusGap
+        let rows = GlanceRows(sessions, detail: appearance.preferences.detail, frozen: ui.frozen, now: now)
+        let layout = try #require(rows.layouts[finished.id])
+        let labelEnd = statusEnd - layout.ageWidth - SessionRowLayout.statusGap
         let labelStart = labelEnd - RowMeasure.meta("Your turn") - 8
         let labelColumns = Int(labelStart)..<Int(labelEnd)
         let glacier = try capture()
