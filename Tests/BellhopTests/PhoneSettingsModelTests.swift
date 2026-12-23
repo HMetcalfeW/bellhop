@@ -161,6 +161,11 @@ import Testing
         rig.act(.confirmPairing)
         #expect(rig.secret.data == nil)
         #expect(rig.effects.last == .protectPhonePairing(false))
+        rig.model.perform(.open)
+        #expect(rig.model.route == .root)
+        rig.model.perform(.openPage(.phone))
+        #expect(rig.model.route == .phone && rig.phone.setupState == .idle)
+        #expect(rig.model.keyRows == [.phone(.setup)])
     }
 
     @Test func failedSaveKeepsTheSameManualSubscriptionForARetryAndDetailsDoNotRotateIt() async throws {
@@ -217,7 +222,6 @@ import Testing
         rig.act(.cancelPairing)
         rig.model.islandClosed()
         rig.model.perform(.open)
-        rig.model.perform(.back)
         rig.model.perform(.openPage(.phone))
         #expect(rig.phone.deliveryStatus?.text.contains("after restart") == true)
         if replaced {
@@ -529,6 +533,7 @@ import Testing
         case .islandClosed:
             rig.model.islandClosed()
             rig.model.perform(.open)
+            rig.model.perform(.openPage(.phone))
         case .backToRoot:
             rig.model.perform(.back)
             rig.model.perform(.openPage(.phone))

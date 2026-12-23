@@ -164,6 +164,7 @@ import Testing
         #expect(model.appearancePreview.light.rawValue == 10)
         model.islandClosed()
         model.perform(.open)
+        model.perform(.openPage(.appearance))
         model.dragAppearanceLight(.ended, 0)
         #expect(model.appearancePreview.light == .reference && !model.holdsOpen)
     }
