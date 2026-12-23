@@ -3276,6 +3276,8 @@ final class IslandController: NSObject {
         // The text hints also identify upgrades whose Claude or Codex hook needs replacing.
         let present = agents.contains { hints.contains($0.id) } || exactHookPresent(in: agents, hints: hints)
         if !setupDone, !hasSessions, !present {
+            // Antigravity has no text hint, so wait for its status. Use Claude's result if it has
+            // arrived. A later Claude result updates its row after the launch decision is settled.
             if agents.contains(where: { $0.id == .agy }),
                (sharedHooks.states[.agy]?.condition ?? .unknown) == .unknown { return }
             if agents.contains(where: { agent in

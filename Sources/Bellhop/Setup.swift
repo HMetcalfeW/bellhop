@@ -204,6 +204,7 @@ struct SetupGuide: Equatable {
     var state: SetupState
     /// Open at Login, under the agents once one is connected.
     var login: SetupLoginRow?
+    private let connectedCount: Int
 
     static let welcome = "Welcome to Bellhop"
 
@@ -217,6 +218,7 @@ struct SetupGuide: Equatable {
         let connected = inputs.agents.filter {
             inputs.running[$0.id] == nil && SetupInputs.connected(inputs.hook($0.id), for: $0.id)
         }
+        connectedCount = connected.count
         header = inputs.setupDone ? nil : Self.welcome
         lead = Self.lead(inputs, connected: connected)
         rows = inputs.agents.map { Self.row($0, inputs) }
@@ -237,6 +239,10 @@ struct SetupGuide: Equatable {
     var height: CGFloat { SetupLayout.height(rows: rows.count + (login == nil ? 0 : 1)) }
 
     var leadText: String { lead.map(\.text).joined() }
+
+    var accessibleLeadText: String {
+        connectedCount > 1 ? "\(connectedCount) agents connected. \(leadText)" : leadText
+    }
 
     /// The live buttons, top to bottom: the keyboard's order.
     var liveTargets: [IslandTarget] {
@@ -456,8 +462,8 @@ enum SetupLinks {
 struct SetupStore {
     var load: () -> Bool?
     var save: (Bool) -> Void
-    /// Whether Open at Login has been offered once: it is switched on the first time an agent is
-    /// connected, and never again, so turning it off sticks.
+    /// Whether a connection confirmed in the visible guide has already offered Open at Login.
+    /// The offer happens once, so turning it off sticks.
     var loginOffered: () -> Bool = { false }
     var markLoginOffered: () -> Void = {}
 }

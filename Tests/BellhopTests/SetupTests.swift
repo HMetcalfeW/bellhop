@@ -41,6 +41,28 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(lead(inputs(claude: claude, codex: codex)) == expected)
     }
 
+    @Test(arguments: [
+        (HookState.installed, "Start a new session to see it here."),
+        (.needsReload, "Start a new session, or restart Codex."),
+    ])
+    func theSpokenLeadAnnouncesAnAdditionalConnection(codex: HookState, instruction: String) {
+        let two = guide(inputs(claude: full, codex: codex))
+        let three = guide(inputs(claude: full, codex: codex, agy: .installed))
+        let refreshed = guide(inputs(claude: full, codex: codex, agy: .installed, received: [.agy]))
+
+        #expect(two.leadText == instruction && three.leadText == instruction)
+        #expect(two.accessibleLeadText == "2 agents connected. \(instruction)")
+        #expect(three.accessibleLeadText == "3 agents connected. \(instruction)")
+        #expect(refreshed.rows != three.rows && refreshed.accessibleLeadText == three.accessibleLeadText)
+    }
+
+    @Test func theSpokenLeadKeepsItsWordingForZeroOrOneConnection() {
+        let idle = guide(inputs())
+        let one = guide(inputs(agy: .installed))
+        #expect(idle.accessibleLeadText == idle.leadText)
+        #expect(one.accessibleLeadText == one.leadText)
+    }
+
     @Test func theConnectedLeadsDrawClaudeInTheMonoFace() {
         let pieces = guide(inputs(claude: full)).lead
         #expect(pieces.filter(\.mono).map(\.text) == ["claude"])

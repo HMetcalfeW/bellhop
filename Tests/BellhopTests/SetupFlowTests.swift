@@ -312,6 +312,26 @@ private final class Rig {
         #expect(rig.saves.value == [false] && rig.count("agy-status") == 1)
     }
 
+    @Test(arguments: [false, true])
+    func aLateClaudeReadFailureUpdatesTheGuideWithoutReopening(dismissed: Bool) {
+        let rig = Rig()
+        rig.launch()
+        rig.answer("agy-status", code: 1)
+        #expect(rig.ui.mode == .expanded && rig.saves.value == [false])
+        let agy = rig.row(.agy)
+        let codex = rig.row(.codex)
+        if dismissed { rig.c.set(.collapsed) }
+
+        rig.answer("status", code: 1)
+        #expect(rig.row(.claude)?.status == "Couldn’t read ~/.claude/settings.json")
+        #expect(rig.row(.claude)?.control == .button(.tryAgain, .primary, live: true))
+        #expect(rig.guide?.link.action == .openTroubleshooting)
+        #expect(rig.row(.agy) == agy && rig.row(.codex) == codex)
+        #expect(rig.ui.mode == (dismissed ? .collapsed : .expanded) && rig.panel.keyRequests == 0)
+        #expect(rig.saves.value == [false] && rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
+        #expect(rig.runs.value == ["status", "agy-status"] && rig.codexRuns.value.isEmpty)
+    }
+
     @Test func anInconclusiveAntigravityReadOffersTroubleshootingWithoutOpening() {
         let rig = Rig(agyAtStart: 5)
         rig.start()
