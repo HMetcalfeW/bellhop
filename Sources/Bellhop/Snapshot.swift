@@ -375,32 +375,78 @@ enum Snapshot {
         try? png.write(to: url)
     }
 
-    /// Deuteranopia, Machado et al. 2009 (severity 1), applied in linear RGB (Core Image's working space).
-    static func deuteranopia(_ img: CGImage) -> CGImage? {
+    // Deuteranopia, Machado et al. 2009 (severity 1), applied in linear RGB.
+    private static let deuteranopiaRed = SIMD3(0.367322, 0.860646, -0.227968)
+    private static let deuteranopiaGreen = SIMD3(0.280085, 0.672501, 0.047413)
+    private static let deuteranopiaBlue = SIMD3(-0.011820, 0.042940, 0.968881)
+
+    static func coreImageDeuteranopia(_ img: CGImage) -> CGImage? {
+        func vector(_ row: SIMD3<Double>) -> CIVector {
+            CIVector(x: CGFloat(row.x), y: CGFloat(row.y), z: CGFloat(row.z), w: 0)
+        }
         let ci = CIImage(cgImage: img)
         guard let f = CIFilter(name: "CIColorMatrix") else { return nil }
         f.setValue(ci, forKey: kCIInputImageKey)
-        f.setValue(CIVector(x: 0.367322, y: 0.860646, z: -0.227968, w: 0), forKey: "inputRVector")
-        f.setValue(CIVector(x: 0.280085, y: 0.672501, z: 0.047413, w: 0), forKey: "inputGVector")
-        f.setValue(CIVector(x: -0.011820, y: 0.042940, z: 0.968881, w: 0), forKey: "inputBVector")
+        f.setValue(vector(deuteranopiaRed), forKey: "inputRVector")
+        f.setValue(vector(deuteranopiaGreen), forKey: "inputGVector")
+        f.setValue(vector(deuteranopiaBlue), forKey: "inputBVector")
         guard let outImg = f.outputImage else { return nil }
         return CIContext().createCGImage(outImg, from: ci.extent)
     }
 
-    @MainActor static func writeLegend(_ out: URL) {
+    private static let legendScale: CGFloat = 2
+
+    @MainActor static func canvasDeuteranopia(_ img: CGImage) -> CGImage? {
+        var matrix = ColorMatrix()
+        (matrix.r1, matrix.r2, matrix.r3) = (Float(deuteranopiaRed.x), Float(deuteranopiaRed.y), Float(deuteranopiaRed.z))
+        (matrix.g1, matrix.g2, matrix.g3) = (Float(deuteranopiaGreen.x), Float(deuteranopiaGreen.y), Float(deuteranopiaGreen.z))
+        (matrix.b1, matrix.b2, matrix.b3) = (Float(deuteranopiaBlue.x), Float(deuteranopiaBlue.y), Float(deuteranopiaBlue.z))
+        let scale = legendScale
+        let size = CGSize(width: CGFloat(img.width) / scale, height: CGFloat(img.height) / scale)
+        // Extended linear preserves the signed matrix output until conversion to the final PNG's colour space.
+        let canvas = Canvas(colorMode: .extendedLinear) { context, size in
+            var context = context
+            context.addFilter(.colorMatrix(matrix))
+            context.draw(Image(decorative: img, scale: scale), in: CGRect(origin: .zero, size: size))
+        }
+        .frame(width: size.width, height: size.height)
+        .environment(\.displayScale, scale)
+        let renderer = ImageRenderer(content: canvas)
+        renderer.scale = scale
+        renderer.colorMode = .extendedLinear
+        return renderer.cgImage
+    }
+
+    @MainActor static func writeLegend(
+        _ out: URL,
+        primary: (CGImage) -> CGImage? = coreImageDeuteranopia,
+        fallback: @MainActor (CGImage) -> CGImage? = canvasDeuteranopia
+    ) {
+        let name = "9-state-legend.png"
         let legend = StateLegend().environment(\.bellhopSnapshot, true)
-        guard let normal = render(legend), let deut = deuteranopia(normal) else { return }
+        guard let normal = render(legend, scale: legendScale) else {
+            NSLog("Bellhop: could not render the normal panel of \(name). Any existing file is unchanged.")
+            return
+        }
+        let native = primary(normal)
+        guard let simulated = native ?? fallback(normal) else {
+            NSLog("Bellhop: Core Image and SwiftUI could not render the simulated panel of \(name). Any existing file is unchanged.")
+            return
+        }
+        if native == nil {
+            NSLog("Bellhop: Core Image failed for \(name). Using the SwiftUI simulation.")
+        }
         let label = { (text: String) in
             Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3)
         }
         let both = VStack(alignment: .leading, spacing: 0) {
             label("Normal vision").padding([.leading, .top], 20)
-            Image(decorative: normal, scale: 2)
+            Image(decorative: normal, scale: legendScale)
             label("Deuteranopia (simulated, Machado 2009)").padding(.leading, 20)
-            Image(decorative: deut, scale: 2)
+            Image(decorative: simulated, scale: legendScale)
         }
         .background(Color.black)
-        write(both, out.appendingPathComponent("9-state-legend.png"))
+        write(both, out.appendingPathComponent(name))
     }
 
     // MARK: Demo data
