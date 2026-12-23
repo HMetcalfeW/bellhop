@@ -111,8 +111,8 @@ the brief:
 - UI follows the Design section of AGENTS.md; new shots have committed PNGs in `docs/screens`.
 
 Post it with `gh pr comment "$n" --body-file <review.md>`. Use `Review (<session>) of <short head> — <status>`
-as the first line. Use **Changes requested** whenever a required fix remains, including a failed
-check that needs a code change. Changes requested takes precedence over pending checks. Use
+as the first line. Use **Changes requested** for open high findings, related lows per step 6, or
+failed checks that need code changes. These required fixes take precedence over pending checks. Use
 **Checks pending** when grading requirements are outstanding and no required fixes remain. Use
 **Review complete** once all grading requirements pass on that head and no required fixes remain.
 Name any required fixes or pending prerequisites in the comment.
@@ -121,8 +121,11 @@ with `ws next <id> "<status>: <comment URL>"`. Only the claim's holder can chang
 state, so if the author has not handed the item to you (`ws handover`, step 8), record it with
 `ws log <id> "<status>: <comment URL>"` instead.
 
-When pending checks finish on the same head, refresh the review comment and the workstream entry.
-For a new head, start at step 1 and grade that revision.
+When pending checks finish on the same head, use the recorded review's comment ID to verify its
+session, head and current text before editing it. Never select the account's last comment. If the
+edit cannot be verified, post an update linking to the recorded review and record the new URL in
+the workstream. For a verified edit, update the workstream entry with the new status. For a new
+head, start at step 1 and grade that revision.
 
 ## 6. Fixes
 
