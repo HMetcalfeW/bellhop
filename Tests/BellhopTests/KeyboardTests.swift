@@ -457,7 +457,11 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func digitsPerformTheNthLiveRowAndBeyondTheCountIsIgnored() async {
         let rig = Rig()
-        for id in ["a", "b"] { rig.store.ingest(envelope("SessionStart", session: id)) }
+        let heading = String(repeating: "Review the build logs ", count: 5)
+        for id in ["a", "b"] {
+            rig.store.ingest(envelope("SessionStart", session: id, cwd: "/work/shared",
+                                      extra: ["session_title": heading + id]))
+        }
         rig.layout([.jump("a"), .jump("b")])
         rig.controller.key(keyCode: 18, characters: "5")
         #expect(rig.controller.ui.mode == .expanded)
