@@ -2850,7 +2850,13 @@ final class IslandController: NSObject {
             panel?.makeFirstResponder(nil)
             frameChanged(from: frameSize.height)
         case .openURL(let url): SettingsServices.open(url)
-        case .holdChanged: holdsChanged()
+        case .holdChanged:
+            if ui.permissionReview == nil, let model = settingsModel, model.showsAgentsSearch, model.textFocused,
+               ui.keyHighlighted {
+                ui.keyHighlighted = false
+                ui.hovered = nil
+            }
+            holdsChanged()
         case .refreshHookStatus: refreshHookStatus()
         case .runHook(let agent, let command): runHook(agent, command)
         case .setLocalApproval(let agent, let on): setLocalApproval(agent, on)
