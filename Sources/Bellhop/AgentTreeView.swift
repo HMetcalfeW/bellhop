@@ -118,9 +118,10 @@ struct AgentTreeLayout {
         } else {
             fitted = visible
         }
-        rows = Self.withIdentityDetails(fitted, isCodex: session.agent == "codex")
-        let deepest = rows.lazy.map(\.depth).max() ?? 0
-        indentationStep = min(Self.indentPerLevel, Self.indentBudget / CGFloat(max(deepest, 1)))
+        let deepest = fitted.lazy.map(\.depth).max() ?? 0
+        let step = min(Self.indentPerLevel, Self.indentBudget / CGFloat(max(deepest, 1)))
+        indentationStep = step
+        rows = Self.withIdentityDetails(fitted, isCodex: session.agent == "codex", indentation: step * CGFloat(deepest))
     }
 
     /// The leading rows whose lines, details included, fit in `room`.
@@ -170,9 +171,16 @@ struct AgentTreeLayout {
         return String(threadID.suffix(6))
     }
 
-    private static func withIdentityDetails(_ visible: [Row], isCodex: Bool) -> [Row] {
-        // Name labels can clip before the model's character limit when a row includes state and age.
-        let prefixes = visible.map { $0.name.prefix(36) }
+    private static func withIdentityDetails(_ visible: [Row], isCodex: Bool, indentation: CGFloat) -> [Row] {
+        // Compare a common prefix across the outline. Indentation and long state labels leave
+        // less room for names, and full-width or broad glyphs can clip well before Latin text.
+        let names = visible.map { $0.name.prefix(36) }
+        let stale = visible.contains(where: \.isPossiblyStale)
+        let broad = names.contains { name in
+            name.contains { $0.asciiValue == nil || $0 == "W" || $0 == "M" }
+        }
+        let limit = max(10, (stale ? 30 : 36) - Int(indentation / 8))
+        let prefixes = names.map { $0.prefix(broad ? max(8, limit * 2 / 3) : limit) }
         let nameCounts = Dictionary(prefixes.map { ($0, 1) }, uniquingKeysWith: +)
         let ids = visible.map { isCodex ? threadID($0.node.agent) : nil }
         let disambiguating = visible.indices.filter { index in
@@ -199,6 +207,7 @@ struct AgentTreeLayout {
         }
         var rows = visible
         for index in disambiguating {
+            // The number describes the current outline position. Targets and disclosure use the worker ID.
             rows[index].detailIdentity = suffixes[index].map { "Thread \($0)" } ?? "Row \(index + 1)"
         }
         return rows

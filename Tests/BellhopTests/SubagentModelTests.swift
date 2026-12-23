@@ -655,6 +655,61 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(!secondRow.accessibilityValue(at: at(1)).contains(secondRow.detailText))
     }
 
+    @Test func wideJapaneseNamesThatClipGetDistinctDetails() throws {
+        let shared = String(repeating: "応答画面の表示確認", count: 3) + "の詳細"
+        let first = Subagent(id: "first", type: "Explore", description: shared + "入力")
+        let second = Subagent(id: "second", type: "Explore", description: shared + "結果")
+        let shown = rows([first, second], details: second.id)
+        #expect(Set(shown.map(\.detailText)) == ["Explore · Row 1", "Explore · Row 2"])
+        let selected = try #require(shown.first { $0.isOpen })
+        #expect(selected.fullName == second.description)
+        #expect(selected.accessibilityValue(at: at(1)).contains("Row 2"))
+    }
+
+    @Test func nestedStaleWorkersWithWideSharedPrefixesUseTheirThreadSuffixes() throws {
+        let shared = String(repeating: "W", count: 25)
+        let first = Subagent(id: "019aaa00-0000-0000-0000-000001000001", type: "worker",
+                             description: shared + " parser", parentID: "child")
+        let second = Subagent(id: "019aaa00-0000-0000-0000-000002000002", type: "worker",
+                              description: shared + " replay", parentID: "child")
+        let parent = Subagent(id: "parent", type: "worker", description: "Parent task")
+        let child = Subagent(id: "child", type: "worker", description: "Child task", parentID: parent.id)
+        var session = AgentSession(id: "s", at: at(0))
+        session.agent = "codex"
+        let requests = [first, second].map { worker in
+            CodexSubagents.Request(id: worker.id, time: at(0), attention: .init(kind: .permission, title: "Allow Bash?"),
+                                   briefIdentity: UUID(), possiblyStale: true)
+        }
+        session.replaceCodexSubagents([parent, child, first, second], requests: requests, questions: [],
+                                      possiblyStaleWorkerIDs: [first.id, second.id], at: at(0))
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        let shown = AgentTreeLayout(session: session, disclosure: disclosure).rows.filter { $0.depth == 2 }
+        #expect(shown.allSatisfy { $0.stateText == "Waiting · Possibly stale" })
+        #expect(Set(shown.map(\.detailText)) == ["worker · Thread 000001", "worker · Thread 000002"])
+    }
+
+    @Test func anOpenWorkerKeepsItsTargetWhenItsRowNumberChanges() throws {
+        let first = Subagent(id: "first", type: "Explore", description: nil)
+        let second = Subagent(id: "second", type: "Explore", description: nil)
+        let incoming = Subagent(id: "new", type: "Explore", description: nil)
+        var session = AgentSession(id: "s", at: at(0))
+        session.agent = "claude"
+        session.subagents = [first, second]
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        disclosure.toggleDetail(first.id, in: session.id)
+        let before = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        let originallyOpen = try #require(before.first { $0.isOpen })
+        #expect(originallyOpen.detailText == "Row 1")
+
+        session.subagents.insert(incoming, at: 0)
+        let after = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        #expect(after.filter(\.isOpen).map(\.target) == [originallyOpen.target])
+        #expect(after.first { $0.isOpen }?.detailText == "Row 2")
+        #expect(after.first?.isOpen == false)
+    }
+
     @Test func anUnknownCodexIdentityUsesTheGenericLabelAndRowNumber() throws {
         let worker = Subagent(id: "opaque-worker", type: "default", description: nil, displayIDSuffix: "worker")
         let row = try #require(rows([worker], harness: "codex", details: worker.id).first)
