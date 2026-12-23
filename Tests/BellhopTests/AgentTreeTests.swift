@@ -477,6 +477,56 @@ import Testing
         #expect(rows.allSatisfy { $0.detailText == "No activity details" })
     }
 
+    @Test func codexWorkersWithTheSameRoleAreDistinguishedInTheirDetails() {
+        var session = AgentSession(id: "tree", at: Self.referenceDate)
+        session.agent = "codex"
+        session.subagents = [
+            Subagent(id: "first-a123456", type: "explorer", description: nil, displayIDSuffix: "a123456"),
+            Subagent(id: "second-b123456", type: "explorer", description: nil, displayIDSuffix: "b123456"),
+        ]
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        for agent in session.subagents { disclosure.toggleDetail(agent.id, in: session.id) }
+        let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        #expect(rows.map(\.name) == ["explorer", "explorer"])
+        #expect(Set(rows.map(\.detailText)) == ["Thread a123456", "Thread b123456"])
+        #expect(Set(rows.map { $0.accessibilityValue(at: Self.referenceDate) }) == [
+            "Working, Level 1, details expanded, Thread a123456",
+            "Working, Level 1, details expanded, Thread b123456",
+        ])
+    }
+
+    @Test func codexNamesAndParentReferencesAreBoundedWhileHoverKeepsTheTitle() throws {
+        var session = AgentSession(id: "tree", at: Self.referenceDate)
+        session.agent = "codex"
+        let title = String(repeating: "Investigate the replay timing. ", count: 9).trimmingCharacters(in: .whitespaces)
+        session.subagents = [
+            Subagent(id: "parent", type: "explorer", description: nil, taskName: title),
+            Subagent(id: "child", type: "reviewer", description: "Review replay", parentID: "parent"),
+        ]
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        let parent = try #require(rows.first { $0.id == "parent" })
+        let child = try #require(rows.first { $0.id == "child" })
+        #expect(parent.name == String(title.prefix(80)))
+        #expect(parent.fullName == title)
+        #expect(child.accessibilityLocation == "Level 2, parent \(parent.name), details collapsed")
+    }
+
+    @Test func groupStalenessOnlyIncludesWorkersTheTreeShows() {
+        var session = AgentSession(id: "tree", at: Self.referenceDate)
+        session.agent = "codex"
+        let agents = [
+            Subagent(id: "running", type: "explorer", description: "Review replay"),
+            Subagent(id: "passive", type: "explorer", description: "Check status", holds: false),
+        ]
+        session.replaceCodexSubagents(agents, requests: [], questions: [],
+                                      possiblyStaleWorkerIDs: ["passive", "unrelated"], at: Self.referenceDate)
+        let layout = AgentTreeLayout(session: session, disclosure: .init())
+        #expect(layout.summaryText == "1 agent working")
+    }
+
     @Test func snapshotsPropagateAgentFixtureFailuresBeforeWritingShots() {
         enum FixtureError: Error { case unavailable }
         let output = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -670,6 +720,10 @@ import Testing
         let c = rig.controller
         let target = IslandTarget.jump("tree")
         if !inPeek {
+            try await rig.waitForUpdate { rig.frame(.agentTree("tree")) != nil }
+            let hosted = try #require(rig.window?.contentView)
+            let collapsed = try accessibilityButton("Show agent rows", in: hosted)
+            #expect(collapsed.value == "Collapsed, 1 agent waiting · Possibly stale")
             c.ui.hovered = target
             c.perform(.agentTree("tree"))
         }
@@ -688,8 +742,10 @@ import Testing
             #expect(spoken.contains(where: { $0.contains("Postgres") && $0.contains("SQLite") }))
         }
         if !inPeek {
-            let rows = AgentTreeLayout(session: rootSession, disclosure: c.ui.agentTree).rows
-            let worker = try #require(rows.first)
+            let expanded = try accessibilityButton("Hide agent rows", in: hosted)
+            #expect(expanded.value == "Expanded, 1 agent waiting · Possibly stale")
+            let tree = AgentTreeLayout(session: rootSession, disclosure: c.ui.agentTree)
+            let worker = try #require(tree.rows.first)
             #expect(worker.stateText == "Waiting · Possibly stale")
             #expect(worker.accessibilityValue(at: now).hasPrefix("Waiting, Possibly stale, "))
         }

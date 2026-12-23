@@ -39,6 +39,7 @@ struct AgentTreeLayout {
         var id: String { node.id }
         var parentID: String? { parent?.id }
         var name: String { AgentTreeLayout.label(node.agent, harness: harness) }
+        var fullName: String { AgentTreeLayout.fullLabel(node.agent, harness: harness) }
         var state: String { isWaiting ? "Waiting" : "Working" }
         var stateText: String { isPossiblyStale ? "\(state) · \(RowText.possiblyStale)" : state }
         var phase: Phase { isWaiting ? .attention : .working }
@@ -64,9 +65,12 @@ struct AgentTreeLayout {
         var detailText: String {
             let agent = node.agent
             let activity = agent.tool.map { [$0.name, $0.summary].filter { !$0.isEmpty }.joined(separator: " · ") }
-            var shown = Set([name])
+            let role = Subagent.meaningful(agent.type)
+            let roleOnly = harness == "codex" && AgentTreeLayout.workerTitle(agent) == nil && role != nil
+            let identity = roleOnly ? "Thread \(AgentTreeLayout.identitySuffix(agent))" : nil
+            var shown = Set([fullName])
             let text = [agent.modelLabel, effortText, Subagent.meaningful(agent.nickname),
-                        Subagent.meaningful(agent.type), activity]
+                        role, identity, activity]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty && shown.insert($0).inserted }.joined(separator: " · ")
             return text.isEmpty ? "No activity details" : text
@@ -89,13 +93,16 @@ struct AgentTreeLayout {
         let waiting = session.waitingSubagentIDs
         let waitingCount = agents.count { waiting.contains($0.id) }
         let workingCount = agents.count - waitingCount
+        let countText: String
         if waitingCount == 0 {
-            summaryText = "\(RowText.agentCount(workingCount)) working"
+            countText = "\(RowText.agentCount(workingCount)) working"
         } else if workingCount == 0 {
-            summaryText = "\(RowText.agentCount(waitingCount)) waiting"
+            countText = "\(RowText.agentCount(waitingCount)) waiting"
         } else {
-            summaryText = "\(waitingCount) waiting · \(workingCount) working"
+            countText = "\(waitingCount) waiting · \(workingCount) working"
         }
+        let hasPossiblyStaleWorker = agents.contains { session.possiblyStaleWorkerIDs.contains($0.id) }
+        summaryText = hasPossiblyStaleWorker ? "\(countText) · \(RowText.possiblyStale)" : countText
         frozenHeight = frozen?.treeHeights[session.id]
         shows = !agents.isEmpty && (frozenHeight ?? Self.summaryHeight) >= Self.summaryHeight
         let details = disclosure.openSessions[session.id]
@@ -126,11 +133,23 @@ struct AgentTreeLayout {
     }
 
     static func label(_ agent: Subagent, harness: String) -> String {
-        if let label = Subagent.meaningful(agent.taskName) ?? Subagent.meaningful(agent.description)
-            ?? Subagent.meaningful(agent.nickname) ?? Subagent.meaningful(agent.type) {
+        let label = fullLabel(agent, harness: harness)
+        return harness == "codex" ? String(label.prefix(80)) : label
+    }
+
+    private static func fullLabel(_ agent: Subagent, harness: String) -> String {
+        if let label = workerTitle(agent) ?? Subagent.meaningful(agent.type) {
             return label
         }
-        return harness == "codex" ? "Subagent \(agent.displayIDSuffix ?? String(agent.id.suffix(6)))" : "subagent"
+        return harness == "codex" ? "Subagent \(identitySuffix(agent))" : "subagent"
+    }
+
+    private static func workerTitle(_ agent: Subagent) -> String? {
+        Subagent.meaningful(agent.taskName) ?? Subagent.meaningful(agent.description) ?? Subagent.meaningful(agent.nickname)
+    }
+
+    private static func identitySuffix(_ agent: Subagent) -> String {
+        agent.displayIDSuffix ?? String(agent.id.suffix(6))
     }
 
     var summary: IslandTarget { .agentTree(sessionID) }
@@ -289,7 +308,7 @@ struct AgentTreeView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
-                .help(row.name)
+                .help(row.fullName)
             Spacer(minLength: 4)
             Text(row.stateText)
                 .font(.system(size: 11))

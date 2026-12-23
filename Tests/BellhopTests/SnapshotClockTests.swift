@@ -6,15 +6,17 @@ import Testing
     @Test func agentTreeShotsUseTheFixtureClockForElapsedTime() throws {
         let clock = Date(timeIntervalSince1970: 1_800_000_000)
         let store = try Snapshot.demoAgentTreeStore(now: clock)
-        let waitingStore = try Snapshot.demoAgentTreeStore(now: clock, awaitingApproval: true)
+        let waitingStore = try Snapshot.demoAgentTreeStore(now: clock, wait: .live)
+        let staleWaitingStore = try Snapshot.demoAgentTreeStore(now: clock, wait: .possiblyStale)
         let history = HistoryStore(preview: [])
-        let shots = Snapshot.agentTreeShots(store: store, waitingStore: waitingStore,
+        let shots = Snapshot.agentTreeShots(store: store, waitingStore: waitingStore, staleWaitingStore: staleWaitingStore,
                                            history: history, referenceDate: clock)
         #expect(shots.map(\.name) == [
             "15-codex-agents", "15-codex-agents-expanded", "15-codex-agents-iris", "15-codex-agents-waiting",
+            "15-codex-agents-waiting-closed", "15-codex-agents-possibly-stale",
         ])
-        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true, true, true])
-        #expect(shots.map { $0.appearance.palette } == [.classic, .classic, .iris, .classic])
+        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true, true, true, false, true])
+        #expect(shots.map { $0.appearance.palette } == [.classic, .classic, .iris, .classic, .classic, .classic])
 
         var parentTimes: [String] = []
         for shot in shots {
@@ -24,7 +26,7 @@ import Testing
             let session = try #require(view.store.sessions["tree"])
             parentTimes.append(Elapsed.format(now.timeIntervalSince(session.phaseSince)))
         }
-        #expect(parentTimes == ["4m", "4m", "4m", "15s"])
+        #expect(Array(parentTimes.prefix(5)) == ["4m", "4m", "4m", "15s", "15s"])
 
         let iris = try #require(shots.first { $0.name == "15-codex-agents-iris" })
         #expect(iris.mode == .expanded)
@@ -37,12 +39,27 @@ import Testing
         let ux = try #require(irisTree.rows.first { $0.id == "ux" })
         #expect(ux.detailText.contains("gpt-6.2-sol"))
 
-        let waiting = try #require(shots.last)
+        let waiting = try #require(shots.first { $0.name == "15-codex-agents-waiting" })
         let session = try #require(waiting.store.sessions["tree"])
         let tree = AgentTreeLayout(session: session, disclosure: try #require(waiting.tree))
         #expect(tree.summaryText == "1 waiting · 5 working")
         #expect(tree.rows.filter { $0.state == "Waiting" }.map(\.id) == ["tests"])
         #expect(RowText.activity(session).text == "test-coverage asks: Allow Bash?")
+
+        let closed = try #require(shots.first { $0.name == "15-codex-agents-waiting-closed" })
+        let closedSession = try #require(closed.store.sessions["tree"])
+        let closedTree = AgentTreeLayout(session: closedSession, disclosure: .init())
+        #expect(closedTree.summaryText == "1 waiting · 5 working")
+        #expect(closedTree.rows.isEmpty)
+
+        let stale = try #require(shots.first { $0.name == "15-codex-agents-possibly-stale" })
+        let staleSession = try #require(stale.store.sessions["tree"])
+        let staleTree = AgentTreeLayout(session: staleSession, disclosure: try #require(stale.tree))
+        #expect(staleTree.summaryText == "1 waiting · 5 working · Possibly stale")
+        let staleWorker = try #require(staleTree.rows.first { $0.id == "ux" })
+        #expect(staleWorker.name == "interface-accessibility-and-keyboard-navigation-review")
+        #expect(staleWorker.stateText == "Waiting · Possibly stale")
+        #expect(staleWorker.isOpen)
     }
 
     @Test func signalShotsProjectOnlyTheIntendedRows() throws {
