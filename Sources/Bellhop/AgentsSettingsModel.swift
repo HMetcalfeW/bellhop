@@ -564,6 +564,17 @@ enum AgentRows {
         }
     }
 
+    /// What turning an attribution text off does to the other one, where `includeCoAuthoredBy: false` alone
+    /// keeps that one off: Claude Code ignores the key once a file sets either text.
+    static func otherTextNote(_ id: String, turnOn: Bool, in snapshot: HarnessSnapshot) -> String? {
+        let texts = ["claude.commitTrailer", "claude.prLine"]
+        guard !turnOn, texts.contains(id), let other = texts.first(where: { $0 != id }),
+              // Any further layer, such as `attribution: false` in another file, would still hold it off.
+              lookup(other, in: snapshot)?.layers.map(\.detail) == ["includeCoAuthoredBy"],
+              let label = HarnessCatalog.setting(other)?.label else { return nil }
+        return "Also turns on \(label) in this folder."
+    }
+
     /// A setting's row as the user's own file alone gives it, whatever another layer puts in effect.
     static func ownRow(_ setting: HarnessSetting, _ id: HarnessRowID, in snapshot: HarnessSnapshot, writable: Bool,
                        saving: HarnessRowID?) -> AgentRow {
@@ -1792,7 +1803,8 @@ final class AgentsSettingsModel {
         }
         let agent = AgentRows.agentName(tab)
         let label = AgentRows.rowLabel(setting, id.instance)
-        let note = AgentRows.consequence(setting, to: operation.value, switchOn: turnOn, current: current)
+        let note = AgentRows.otherTextNote(id.setting, turnOn: turnOn, in: snapshot)
+            ?? AgentRows.consequence(setting, to: operation.value, switchOn: turnOn, current: current)
         question = AgentsQuestion(
             row: id, option: nil,
             text: "Turn \(turnOn ? "on" : "off") \(label) for \(agent)?",
