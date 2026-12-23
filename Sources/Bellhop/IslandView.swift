@@ -746,6 +746,35 @@ struct NotchShape: Shape {
 
 // MARK: - Root
 
+/// A foreground keeps its own measured size while the surrounding silhouette animates.
+struct IslandContentFrame: ViewModifier {
+    let size: CGSize
+
+    func body(content: Content) -> some View {
+        content.frame(width: size.width, height: size.height, alignment: .top)
+    }
+}
+
+struct IslandInteractionFrames: ViewModifier {
+    let ui: IslandUI
+    @Environment(\.islandPresentationIsCurrent) private var presentationIsCurrent
+
+    func body(content: Content) -> some View {
+        content
+            .onPreferenceChange(TargetFramesKey.self) { targets in
+                if presentationIsCurrent() {
+                    ui.targets = ui.mode == .collapsed ? targets.filter { $0.target == .open } : targets
+                }
+            }
+            .onPreferenceChange(ScrollRegionsKey.self) {
+                if presentationIsCurrent() { ui.scrollRegions = ui.mode == .collapsed ? [:] : $0 }
+            }
+            .onPreferenceChange(NativeRegionsKey.self) {
+                if presentationIsCurrent() { ui.nativeRegions = ui.mode == .collapsed ? [] : $0 }
+            }
+    }
+}
+
 struct IslandView: View {
     let store: SessionStore
     let history: HistoryStore
@@ -781,6 +810,10 @@ struct IslandView: View {
         return IslandPrivacyView(mode: mode, summary: summary, camera: ui.cameraHousing, notchHeight: ui.notch.height,
                                  privacy: ui.privacy, restoreHighlighted: ui.hovered == .restoreIslandDetails)
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing, preferences: ui.appearance.preferences))
+            .transaction { transaction in
+                Motion.suppressIslandAnimation(&transaction, mode: mode, snapshot: snapshot,
+                                               reduceMotion: reduceMotion, occluded: ui.occluded)
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .ignoresSafeArea()
             .coordinateSpace(name: IslandSpace.name)
@@ -804,29 +837,35 @@ struct IslandView: View {
         let rows = showsRows ? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now) : nil
         let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
         let frame = CGSize(width: size.width + 2 * Metrics.ear(mode), height: size.height)
-        // The island closes as it shrinks: Back from a tall settings page.
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
-        let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
+        let resize = mode == .collapsed || shrinking ? Motion.sizeSettle : Motion.open
         // Hover is acknowledged by drawing the shape wider; layout and the hit rect stay put.
         // The collapsed island is also drawn a hair wider than the hardware, so no seam of menu bar
         // shows between it and the notch's edge.
         let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
-        return content(mode, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
+        // The surface owns the animated dimensions. Its content uses the measured size of its
+        // own branch, so the surface can clip the retreat without re-laying out departing rows.
+        return Color.clear
+            .overlay(alignment: .top) {
+                surfaceContent(mode, size: size, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
+            }
             .modifier(IslandSurface(size: size, mode: mode, housing: ui.cameraHousing,
                                     preferences: ui.surfaceAppearance, bleed: grow))
             .modifier(IslandShareAccessibility(available: mode == .expanded && !snapshot))
-            .animation(spring, value: mode)
-            .animation(spring, value: size)
+            .animation(mode == .collapsed ? Motion.close : Motion.open, value: mode)
+            .animation(resize, value: size)
+            .transaction { transaction in
+                Motion.suppressIslandAnimation(&transaction, mode: mode, snapshot: snapshot,
+                                               reduceMotion: reduceMotion, occluded: ui.occluded)
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .ignoresSafeArea()
             .coordinateSpace(name: IslandSpace.name)
             .environment(\.bellhopAnimate, animate)
             .environment(\.islandFocusRequest, ui.navigationFocus)
             .background { if !snapshot { OcclusionReader(ui: ui) } }
-            .onPreferenceChange(TargetFramesKey.self) { if presentationIsCurrent() { ui.targets = $0 } }
-            .onPreferenceChange(ScrollRegionsKey.self) { if presentationIsCurrent() { ui.scrollRegions = $0 } }
-            .onPreferenceChange(NativeRegionsKey.self) { if presentationIsCurrent() { ui.nativeRegions = $0 } }
+            .modifier(IslandInteractionFrames(ui: ui))
             .onChange(of: IslandReport(size: frame, mode: mode), initial: true) {
                 if presentationIsCurrent() { ui.onFrame?(frame, mode) }
             }
@@ -842,22 +881,47 @@ struct IslandView: View {
     }
 
     @ViewBuilder
-    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date,
-                         signals: PinnedSignals, brief: ReturnBriefPresentation, rows: GlanceRows?) -> some View {
-        switch mode {
-        case .collapsed:
+    private func surfaceContent(_ mode: IslandMode, size: CGSize, _ sessions: [AgentSession], _ hist: [HistoryEntry],
+                                now: Date, signals: PinnedSignals, brief: ReturnBriefPresentation, rows: GlanceRows?) -> some View {
+        if mode == .collapsed {
             CollapsedView(sessions: sessions, ui: ui, now: now, signalCount: signals.indicatorCount)
                 .opacity(ui.hovering ? Motion.hoverAckOpacityTo : Motion.hoverAckOpacityFrom)
                 .islandTarget(.open)
-                .transition(.opacity.animation(Motion.contentIn))
+                .modifier(IslandContentFrame(size: size))
+                .transition(.asymmetric(insertion: .opacity.animation(Motion.closeCompact),
+                                        removal: .opacity.animation(Motion.contentIn)))
+        } else {
+            let removal: AnyTransition = ui.permissionReview == nil ? .opacity.animation(Motion.closeContent) : .identity
+            openContent(mode, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
+                .modifier(IslandContentFrame(size: size))
+                .transition(.asymmetric(insertion: openReveal(mode), removal: removal))
+        }
+    }
+
+    private func openReveal(_ mode: IslandMode) -> AnyTransition {
+        if mode == .peek { return .reveal }
+        if ui.permissionReview != nil { return .identity }
+        switch ui.destination {
+        case .glance, .finder, .signals: return ui.returningFromPermissionReview ? .identity : destinationTransition
+        case .settings: return destinationTransition
+        case .newTask, .usage, .questions: return .reveal
+        }
+    }
+
+    @ViewBuilder
+    private func openContent(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], now: Date,
+                             signals: PinnedSignals, brief: ReturnBriefPresentation, rows: GlanceRows?) -> some View {
+        let reveal = openReveal(mode)
+        switch mode {
+        case .collapsed: EmptyView()
         case .peek:
             if let s = sessions.first(where: { $0.id == ui.peekID }) {
                 PeekView(session: s, sessions: sessions, ui: ui, referenceDate: referenceDate)
-                    .transition(.reveal)
+                    .transition(reveal)
             } else if case .external = ui.peekSubject {
                 Color.clear
                     .islandTarget(.open)
-                    .transition(.reveal)
+                    .transition(reveal)
             }
         case .expanded where ui.permissionReview != nil:
             if let request = ui.permissionReview {
@@ -874,7 +938,7 @@ struct IslandView: View {
                         NewTaskView(ui: ui, model: model, usage: usage, now: now)
                         editorRecovery(canRetry: canRetry)
                     }
-                    .transition(.reveal)
+                    .transition(reveal)
                 }
             case .settings:
                 VStack(spacing: 0) {
@@ -882,7 +946,7 @@ struct IslandView: View {
                         .environment(\.settingsModel, ui.settingsModel)
                     editorRecovery(canRetry: canRetry)
                 }
-                .transition(destinationTransition)
+                .transition(reveal)
             case .usage:
                 if let usage = ui.taskUsage, let page = ui.usagePage {
                     VStack(spacing: 0) {
@@ -894,7 +958,7 @@ struct IslandView: View {
                         editorRecovery(canRetry: canRetry)
                         Color.clear.frame(height: Metrics.footer)
                     }
-                    .transition(.reveal)
+                    .transition(reveal)
                 }
             case .questions:
                 let index = store.questionIndex
@@ -904,13 +968,13 @@ struct IslandView: View {
                     QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
                     Color.clear.frame(height: Metrics.footer)
                 }
-                .transition(.reveal)
+                .transition(reveal)
             case .glance, .finder, .signals:
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [],
                              signals: signals, brief: brief, measuredRows: rows)
-                    .transition(ui.returningFromPermissionReview ? .identity : destinationTransition)
+                    .transition(reveal)
             }
         }
     }

@@ -94,6 +94,7 @@ struct SlotRow: Equatable {
     let sound: String       // "Glass"
     let detail: String      // what follows the sound: "Miles Davis · Apple Music preview", "" for a tone
     let missing: Bool
+    var draftLabel: String? = nil
 }
 
 struct ToneSection: Identifiable, Equatable {
@@ -141,6 +142,7 @@ struct SearchState: Equatable {
 struct ClipDraft: Equatable {
     static let viewportSpan: TimeInterval = 30
 
+    let id = UUID()
     var slot: SoundSlot
     var source: URL
     var duration: TimeInterval
@@ -221,7 +223,17 @@ final class SettingsModel {
     // Per-surface state
     private(set) var libraryStates: [String: LibraryState] = [:]
     private(set) var search = SearchState()
-    private(set) var draft: ClipDraft?
+    private var clipDrafts: [SoundSlot: ClipDraft] = [:]
+    private(set) var draft: ClipDraft? {
+        get {
+            guard case .clip(let slot) = route else { return nil }
+            return clipDrafts[slot]
+        }
+        set {
+            guard case .clip(let slot) = route else { return }
+            clipDrafts[slot] = newValue
+        }
+    }
     private(set) var clipDeletion: SavedClipDeletion?
     private(set) var clipDeletionFailure: ClipDeletionFailure?
     private(set) var volumeDraft: Double?           // the volume while its strip is being dragged
@@ -291,7 +303,6 @@ final class SettingsModel {
     @ObservationIgnored var onPhoneListMoved: () -> Void = {}
 
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
-    @ObservationIgnored private var draftToken = 0
     @ObservationIgnored private var libraryEpochs: [String: Int] = [:]
     @ObservationIgnored private var libraryEpoch = 0
     @ObservationIgnored private var searchEpoch = 0
@@ -412,7 +423,9 @@ final class SettingsModel {
     }
 
     func row(for slot: SoundSlot) -> SlotRow {
-        SettingsRows.row(slot, settings: store.settings, tones: tones, clipsDir: store.clipsDir)
+        var row = SettingsRows.row(slot, settings: store.settings, tones: tones, clipsDir: store.clipsDir)
+        if clipDrafts[slot] != nil { row.draftLabel = "Unsaved clip" }
+        return row
     }
 
     func libraryState(_ id: String) -> LibraryState { libraryStates[id] ?? LibraryState() }
@@ -524,25 +537,22 @@ final class SettingsModel {
     private func navigate(_ a: SettingsAction) {
         switch a {
         case .open, .openHooks:
+            let destination: SettingsRoute = a == .openHooks ? .hooks : .root
             if isShown {
                 if a == .openHooks, route != .hooks { go(.hooks) }
                 return
             }
+            go(destination)
             isShown = true
-            if a == .openHooks { go(.hooks) } else if route == nil { go(.root) }
             effect(.setOpen(true))
             effect(.refreshHookStatus)
-            // Settings are visible again: the root row reads fresh, and a kept Agents page reads like a new one.
-            if case .agents = route {
-                // The page reads the shown harness forced; its quiet read here would be a second process.
-                agents.settingsDidOpen(pageIsOpen: true)
-                agents.pageDidOpen()
-            } else {
-                agents.settingsDidOpen()
-            }
+            agents.settingsDidOpen()
         case .back:
             switch route {
-            case .clip(let slot): go(.picker(slot))
+            case .clip(let slot):
+                guard isShown else { return }
+                go(.picker(slot))
+                discardDraft(for: slot)
             case .phonePairing, .phoneSubscription, .phoneAlerts: go(.phone)
             case .smartModel, .smartSent: go(.smart)
             case .phone:
@@ -579,7 +589,12 @@ final class SettingsModel {
             if route == .main { notice = nil }
         case .editSlot(let slot):
             guard route != .picker(slot) else { return }
-            go(.picker(slot))
+            if isShown, route == .main, let draft = clipDrafts[slot] {
+                go(.clip(slot))
+                highlight(draft.error == nil ? .clipControl(.start) : .back)
+            } else {
+                go(.picker(slot))
+            }
         case .playSlot(let slot):
             if route == .main, let result = player.checkSound(slot) {
                 notice = SettingsStatus(text: result.message(for: slot.moment), isError: result.failed)
@@ -855,8 +870,8 @@ final class SettingsModel {
     }
 
     func dragWindow(_ p: DragPhase, _ f: CGFloat) {
+        guard var d = editableClipDraft else { return }
         trackHold(p)
-        guard var d = draft, d.error == nil else { return }
         let t = d.viewportStart + min(max(Double(f), 0), 1) * d.viewSpan
         if p == .began {
             let inside = t >= d.spec.start && t <= d.spec.start + d.spec.length
@@ -869,16 +884,16 @@ final class SettingsModel {
     }
 
     func dragOverview(_ p: DragPhase, _ f: CGFloat) {
+        guard var d = editableClipDraft else { return }
         trackHold(p)
-        guard var d = draft, d.error == nil else { return }
         let centre = min(max(Double(f), 0), 1) * d.duration
         d.viewportStart = Self.clampViewport(centre - d.viewSpan / 2, d)
         draft = d
     }
 
     func dragLength(_ p: DragPhase, _ f: CGFloat) {
+        guard var d = editableClipDraft else { return }
         trackHold(p)
-        guard var d = draft, d.error == nil else { return }
         let raw = ClipSpec.minLength + min(max(Double(f), 0), 1) * (ClipSpec.maxLength - ClipSpec.minLength)
         d.spec.length = Self.step(raw, 0.1)
         d.spec = Self.keepFade(d.spec.clamped(to: d.duration))
@@ -888,8 +903,8 @@ final class SettingsModel {
     }
 
     func dragFade(_ p: DragPhase, _ f: CGFloat) {
+        guard var d = editableClipDraft else { return }
         trackHold(p)
-        guard var d = draft, d.error == nil else { return }
         let raw = SettingsMetrics.minFade + min(max(Double(f), 0), 1) * (ClipSpec.maxFade - SettingsMetrics.minFade)
         d.spec.fade = Self.step(raw, 0.01)
         d.spec = Self.keepFade(d.spec.clamped(to: d.duration))
@@ -898,7 +913,7 @@ final class SettingsModel {
     }
 
     func adjustClip(_ control: ClipAdjustment, _ direction: ClipAdjustmentDirection, large: Bool = false) {
-        guard case .clip = route, var d = draft, d.error == nil, d.duration > 0 else { return }
+        guard var d = editableClipDraft else { return }
         let previous = d.spec
         let step = (large ? control.largeStep : control.step) * Double(direction.rawValue)
         switch control {
@@ -923,37 +938,36 @@ final class SettingsModel {
         if restoringKeyFocus { keyFocus = row }
     }
 
-    /// Every route change goes through here: it drops what belonged to the old page.
+    /// Every route change goes through here to reset transient page state.
     private func go(_ r: SettingsRoute?) {
         let before = pageHeight
         let oldSlot = currentSlot
         let returning = oldSlot.map { route == .clip($0) && r == .picker($0) } ?? false
         let editing = oldSlot.map { route == .picker($0) && r == .clip($0) } ?? false
-        if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
+        if isShown {
+            if case .picker = route { stopPickerAudio() } else { player.stopPreview() }
+            smart.commitDrafts()
+            smart.discardDrafts()
+        }
         if editing {
             pickerReturnFocus = keyFocus
         } else if !returning {
             resetPickerState()
             fileChooserSlot = nil
         }
-        if case .clip = route {
-            if case .clip = r {} else { discardDraft() }
-        }
-        smart.commitDrafts()
-        smart.discardDrafts()
         let wasPrivate = route?.showsPrivatePhoneDetails == true
         let isPrivate = r?.showsPrivatePhoneDetails == true
         if isPrivate && !wasPrivate { effect(.protectPhonePairing(true)) }
         if wasPrivate && !isPrivate { MainActor.assumeIsolated { phone.clearPairing() } }
         if r == .root || r == nil { phone.clearPageFeedback() }
-        direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
+        direction.forward = !isShown || (r?.depth ?? 0) >= (route?.depth ?? 0)
         restoresUsageDisclosure = route == .usageAndCosts && r == .general
         returnedRootRow = nil
         returnedAgentsRow = nil
         route = r
         if r == .smart { smart.pageOpened() }
         if r == .smartModel { smart.controls.loadModels() }
-        shrinking = pageHeight < before
+        shrinking = isShown && pageHeight < before
         if wasPrivate && !isPrivate { effect(.protectPhonePairing(false)) }
         opToken &+= 1
         notice = nil
@@ -1926,6 +1940,11 @@ extension SettingsModel {
 // MARK: - Clip editor
 
 extension SettingsModel {
+    private var editableClipDraft: ClipDraft? {
+        guard isShown, isEditingClip, let draft, draft.error == nil, draft.duration > 0 else { return nil }
+        return draft
+    }
+
     /// A file from disk (the chooser, or a tone's "Clip…"): inspect, then open the editor. A file
     /// that cannot be clipped opens the editor with its message and only Back.
     private func openFile(_ slot: SoundSlot, url: URL, origin: ClipOrigin, title: String, saveName: String) {
@@ -1949,42 +1968,40 @@ extension SettingsModel {
 
     private func showDraft(_ slot: SoundSlot, source: URL, duration: TimeInterval, origin: ClipOrigin,
                            title: String, saveName: String, disposable: Bool) {
-        discardDraft()
         let canEdit = duration.isFinite && duration > 0
         let spec = Self.keepFade(ClipSpec(start: 0, length: ClipSpec.defaultLength, fade: ClipSpec.defaultFade)
             .clamped(to: canEdit ? duration : 0))
-        presentDraft(ClipDraft(slot: slot, source: source, duration: duration, origin: origin, title: title,
-                               saveName: saveName, spec: spec, loadingWaveform: canEdit,
-                               error: canEdit ? nil : .tooShort, disposable: disposable))
+        let draft = ClipDraft(slot: slot, source: source, duration: duration, origin: origin, title: title,
+                              saveName: saveName, spec: spec, loadingWaveform: canEdit,
+                              error: canEdit ? nil : .tooShort, disposable: disposable)
+        presentDraft(draft)
         guard canEdit else { return }
-        draftToken &+= 1
-        let token = draftToken
+        let id = draft.id
         spawn { [self] in
             let wave = try? await clips.waveform(source)
-            guard draftToken == token, var d = draft else { return }
+            guard var d = clipDrafts[slot], d.id == id else { return }
             d.waveform = wave
             d.loadingWaveform = false
-            draft = d
+            clipDrafts[slot] = d
         }
     }
 
     private func presentDraft(_ d: ClipDraft) {
         go(.clip(d.slot))
+        discardDraft(for: d.slot)
         draft = d
         effect(.clipOpened)
         highlight(d.error == nil ? .clipControl(.start) : .back)
     }
 
     /// Forgets the draft and deletes a downloaded preview it was holding.
-    private func discardDraft() {
-        guard let d = draft else { return }
+    private func discardDraft(for slot: SoundSlot) {
+        guard let d = clipDrafts.removeValue(forKey: slot) else { return }
         if d.disposable { try? FileManager.default.removeItem(at: d.source) }
-        draft = nil
-        draftToken &+= 1
     }
 
     private func playDraft() {
-        guard let d = draft, d.error == nil, d.duration > 0 else { return }
+        guard let d = editableClipDraft else { return }
         let unavailable = SettingsStatus(text: "Couldn’t play this clip.", isError: true)
         if !player.preview(file: d.source, spec: d.spec, as: d.slot.moment) {
             notice = unavailable
@@ -1994,7 +2011,7 @@ extension SettingsModel {
     }
 
     private func saveDraft() {
-        guard let d = draft, d.error == nil, d.duration > 0 else { return }
+        guard let d = editableClipDraft else { return }
         let id = makeID()
         let file = "\(id).m4a"
         let dest = store.clipsDir.appendingPathComponent(file)
@@ -2016,6 +2033,7 @@ extension SettingsModel {
             return
         }
         go(.main)
+        discardDraft(for: d.slot)
     }
 
     static func step(_ value: Double, _ size: Double) -> Double {
