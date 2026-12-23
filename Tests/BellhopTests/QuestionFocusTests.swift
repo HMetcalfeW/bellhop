@@ -827,6 +827,50 @@ import Testing
         #expect(labels.contains { $0.contains("Which changes should lead") && $0.contains("Waiting") }, "\(labels)")
     }
 
+    @Test(arguments: [QuestionFocusSnapshot.longTitle, "Release notes"])
+    func aQuestionRowDrawsItsStaleStatusWholeAndSpeaksTheSameLine(title: String) async throws {
+        _ = TestEnv.support
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = QuestionFocusSnapshot.staleStore(now: now, title: title)
+        try #require(store.sessions["release"]?.displayTitle == title)
+        let ui = IslandUI()
+        QuestionFocusSnapshot.possiblyStaleIndex.prepare(ui, store: store, now: now)
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: [])
+        try #require(queue.entries.contains { $0.possiblyStale })
+        let view = QuestionFocusView(ui: ui, queue: queue, store: store, now: now)
+            .environment(\.bellhopSnapshot, true)
+        let image = try rendered(view.frame(width: Metrics.expandedWidth))
+
+        if title == QuestionFocusSnapshot.longTitle {
+            try #require(title.count == AgentSession.titleLimit)
+            #expect(try !draws(title, in: image), "The title should truncate")
+            #expect(try draws(" · Possibly stale", in: image))
+        } else {
+            #expect(try draws("\(title) · Possibly stale", in: image))
+        }
+        let labels = try await spokenLabels(in: view, width: Metrics.expandedWidth, afterMounting: "Possibly stale")
+        #expect(labels.contains { $0.contains("\(title) · Possibly stale") }, "\(labels)")
+    }
+
+    @Test func aClippedQuestionRowKeepsItsStatusAndExcerptBesideALongTitle() throws {
+        let controller = makeController()
+        let store = controller.store
+        store.ingest(agentEnvelope("SessionStart", session: "long", ts: 1,
+                                   extra: ["session_title": QuestionFocusSnapshot.longTitle]))
+        let text = String(repeating: "Keep the previous cache? ", count: 18)
+        store.ingest(agentEnvelope("PreToolUse", session: "long", ts: 2, extra: ask("long", [text])))
+        controller.perform(.findQuestions)
+        controller.perform(.question(.showIndex))
+        let queue = QuestionFocusQueue(index: store.questionIndex, newIDs: Set(store.questionIndex.entries.map(\.id)))
+        try #require(queue.entries.map(\.isClipped) == [true])
+        let view = QuestionFocusView(ui: controller.ui, queue: queue, store: store, now: at(3))
+            .environment(\.bellhopSnapshot, true)
+        let image = try rendered(view.frame(width: Metrics.expandedWidth))
+
+        #expect(try draws(" · New", in: image))
+        #expect(try draws("· Excerpt", in: image))
+    }
+
     @Test func theFinderSpeaksTheWarningForThePreviewAndForAdditionalQuestions() async throws {
         _ = TestEnv.support
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -841,6 +885,53 @@ import Testing
         #expect(labels.contains { $0.contains("Which example") && $0.contains("Possibly stale") })
         #expect(labels.contains { $0.contains("Which changes should lead") && $0.contains("Waiting") &&
             $0.contains("1 more question, 1 possibly stale") })
+    }
+
+    private struct Bitmap {
+        let width: Int
+        let height: Int
+        let luma: [UInt8]
+    }
+
+    private func rendered(_ view: some View) throws -> Bitmap {
+        let renderer = ImageRenderer(content: view.background(Color.black).environment(\.colorScheme, .dark))
+        renderer.scale = 2
+        let image = try #require(renderer.cgImage)
+        var luma = [UInt8](repeating: 0, count: image.width * image.height)
+        try luma.withUnsafeMutableBytes { bytes in
+            let context = try #require(CGContext(data: bytes.baseAddress, width: image.width, height: image.height,
+                                                 bitsPerComponent: 8, bytesPerRow: image.width,
+                                                 space: CGColorSpaceCreateDeviceGray(),
+                                                 bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        return Bitmap(width: image.width, height: image.height, luma: luma)
+    }
+
+    /// Looks for every glyph pixel of a row's secondary line, so a clipped or elided string is not a match.
+    private func draws(_ text: String, in image: Bitmap) throws -> Bool {
+        let line = try rendered(Text(text).font(.system(size: 11)).foregroundStyle(Theme.text2).fixedSize())
+        let ink = line.luma.indices.filter { line.luma[$0] > 24 }.map { (x: $0 % line.width, y: $0 / line.width) }
+        let left = try #require(ink.map(\.x).min())
+        let right = try #require(ink.map(\.x).max())
+        let top = try #require(ink.map(\.y).min())
+        let bottom = try #require(ink.map(\.y).max())
+        let columns = right - left + 1
+        let rows = bottom - top + 1
+        guard columns <= image.width, rows <= image.height else { return false }
+        // Glyph pixels first, so most positions fail on the first few comparisons.
+        let glyphs = ink.map { (x: $0.x - left, y: $0.y - top) }
+        let box = (0..<rows).flatMap { y in (0..<columns).map { (x: $0, y: y) } }
+        let offsets = glyphs + box
+        return (0...(image.height - rows)).contains { originY in
+            (0...(image.width - columns)).contains { originX in
+                offsets.allSatisfy { offset in
+                    let expected = Int(line.luma[(top + offset.y) * line.width + left + offset.x])
+                    let actual = Int(image.luma[(originY + offset.y) * image.width + originX + offset.x])
+                    return abs(expected - actual) <= 32
+                }
+            }
+        }
     }
 
     private func spokenLabels(in view: some View, width: CGFloat, afterMounting text: String) async throws -> [String] {
