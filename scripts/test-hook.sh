@@ -364,6 +364,36 @@ for case in "invalid JSON" "empty stdin" "JSON array"; do
 done
 out="$("$HOOK" codex <<<'{"session_id":"cx-nolisten","hook_event_name":"Stop"}' 2>&1)"; rc=$?
 check "codex argv, no listener: exit 0 and silent" test $rc -eq 0 -a -z "$out"
+
+echo "== opened pull requests"
+# The links of the pull requests a command opened are the only part of its output that leaves the
+# hook. The spool file is the envelope the hook sends.
+PR_LINK=https://github.com/example/widgets/pull/42
+# opened ID: the links on the spooled event, then whether it still has the tool output.
+opened() { python3 -I -c "import json,sys;e=json.load(open(sys.argv[1]))['event'];print(e.get('opened_pull_requests'), 'tool_response' in e)" "$SPOOL/$1.json"; }
+# claude_pr ID STDOUT [GIT_OPERATION_MEMBER]: a finished `gh pr create` in Claude Code's shape.
+claude_pr() {
+  printf '{"session_id":"%s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"gh pr create --fill"},"tool_response":{"stdout":"%s","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false%s}}' \
+    "$1" "$2" "${3:-}" | "$HOOK"
+}
+# codex_pr ID OUTPUT: the same in Codex's shape, where the response is the output itself.
+codex_pr() {
+  printf '{"session_id":"%s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"git push -u origin topic && gh pr create --fill"},"tool_response":"%s"}' \
+    "$1" "$2" | "$HOOK" codex
+}
+claude_pr pr-record "$PR_LINK" ",\"gitOperation\":{\"pr\":{\"number\":42,\"url\":\"$PR_LINK\",\"action\":\"created\"}}"
+check "claude record of a created pull request: its link, no tool output" test "$(opened pr-record)" = "['$PR_LINK'] False"
+claude_pr pr-text "Creating pull request\\n$PR_LINK"
+check "claude printed link without a record: its link, no other output" test "$(opened pr-text)" = "['$PR_LINK'] False"
+check "claude printed link: the rest of the output is gone" bash -c "! grep -q 'Creating pull request' '$SPOOL/pr-text.json'"
+claude_pr pr-edited "$PR_LINK" ",\"gitOperation\":{\"pr\":{\"number\":42,\"url\":\"$PR_LINK\",\"action\":\"edited\"}}"
+check "claude record of an edit: no link" test "$(opened pr-edited)" = "None False"
+codex_pr pr-codex "remote: https://github.com/example/widgets/pull/new/topic\\n$PR_LINK\\n"
+check "codex created pull request: its link, no tool output" test "$(opened pr-codex)" = "['$PR_LINK'] False"
+codex_pr pr-exists "a pull request for branch \\\"topic\\\" into branch \\\"main\\\" already exists:\\n$PR_LINK\\n"
+check "codex pull request that already exists: no link" test "$(opened pr-exists)" = "None False"
+"$HOOK" <<<"{\"session_id\":\"pr-spoof\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"tool_response\":\"$PR_LINK\",\"opened_pull_requests\":[\"$PR_LINK\"]}"
+check "links the payload brought itself are dropped" test "$(opened pr-spoof)" = "None False"
 rm -rf "${SPOOL:?}"
 
 echo "== agy hook mode"

@@ -192,6 +192,11 @@ public enum HookDialect: Equatable, Sendable {
 
     static func trimmed(_ event: [String: Any]) -> [String: Any] {
         var event = event
+        // Only this hook says which pull requests a command opened, and it must read the command and
+        // its output before either is cut.
+        event.removeValue(forKey: openedPullRequestsKey)
+        let opened = OpenedPullRequests.links(in: event)
+        if !opened.isEmpty { event[openedPullRequestsKey] = opened }
         // Tool output can be megabytes; Bellhop doesn't need it.
         event.removeValue(forKey: "tool_response")
         event.removeValue(forKey: wholeQuestionEllipsesKey)
@@ -215,6 +220,10 @@ public enum HookDialect: Equatable, Sendable {
     /// Set to true on the event when the full final message held a secret and the hook cut it; absent
     /// otherwise. It carries a verdict only, never any text.
     public static let hadSecretKey = "last_assistant_message_had_secret"
+
+    /// The links of the pull requests a finished command opened, one to five strings; absent when there
+    /// are none. It carries links only, never other text of the command's output.
+    public static let openedPullRequestsKey = "opened_pull_requests"
 
     /// The most UTF-16 units of a final message the hook scans, the unit the pattern engine works in. The hook
     /// has three seconds before its alarm ends it without sending anything. Scanning stops at the first

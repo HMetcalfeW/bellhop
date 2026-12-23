@@ -522,6 +522,27 @@ Open a live session’s details to see the open pull request for its branch, suc
 Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
 appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
 including when the session is running in a subfolder of a linked worktree.
+
+A row also lists the pull requests its session opened with `gh pr create` (or `gh pr new`). With two
+or more to list, it shows numbers only, such as `#27, #211, #210 +2`: the branch's own first, then
+the newest, three at most and a count of the rest. The check result then covers all of them, those
+counted included: failed if any failed, else pending if any is pending, else passed only if every
+one passed, else nothing. **Open Pull Request** and **Copy PR Link** become submenus with an entry
+for each, naming the repository when they are not all in one.
+
+An opened pull request leaves the row once it is known not to be open: a list of its repository's
+open pull requests, asked for after Bellhop heard of the link, shorter than 100 and readable
+throughout, lacks it. It returns if a later list has it. With nothing that sure (the look failed, no
+session is left in that repository, or no list has named it) it stays as a bare number. This takes
+no extra `gh` call.
+
+The hook finds these links in the finished command. Where Claude Code records what `gh` did, that
+record decides. Otherwise, as with Codex, which gives no exit code, `gh`'s own output decides: a link
+alone on its line, no more links than the command has `create`s, and never one `gh` says already
+exists. Nothing else of the command or its output is kept. Bellhop holds at most 20 links a session,
+in memory, and they go with the session or when Bellhop quits, except those in the session's latest
+event, which the hook's spool file keeps for the next launch. They are never sent to the phone.
+
 Where the row has room, the number is followed by **Checks failed**, **Checks pending** or
 **Checks passed**; there is no verdict when GitHub’s answer is missing, unclear or possibly cut
 short. A verdict covers only the checks GitHub lists for the pull request at that moment. It stays
@@ -541,13 +562,15 @@ hour starts at once. Nothing but the repository's directory is given to `gh`: no
 path list or prompt. Bellhop does not read `gh`'s sign-in or config. Pull requests from forks are
 ignored.
 
-Without `gh` installed, Bellhop loads no numbers. If `gh` is signed out or offline, numbers already
-loaded stay through the first failed look, without a verdict, and go if the next look fails too;
-during an hour without checks they go at the first failure. If the first look after launch fails,
-none show until a later look succeeds.
+Without `gh` installed, Bellhop shows no numbers, opened ones included. If `gh` is signed out or
+offline, branch numbers already loaded stay through the first failed look, without a verdict, and go
+if the next look fails too; during an hour without checks they go at the first failure. If the first
+look after launch fails, no branch shows one until a later look succeeds. Opened pull requests stay
+as bare numbers meanwhile.
 
 To turn it off, switch off **Settings → General → Show pull requests (uses GitHub CLI)**. Bellhop
-then makes no `gh` call and drops every number; turning it back on looks again at once.
+then makes no `gh` call and drops every number; turning it back on looks again at once and shows the
+opened ones again.
 
 ### While You Were Away
 
@@ -601,7 +624,7 @@ session leaves the question pending. Use the back arrow or **Esc** to leave the 
 ### Find a session
 
 Open the island with **Control-Option-B** and press **Command-F**, or use the magnifying glass
-in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`),
+in the header. Search by session title, project, worktree, branch, the number of any pull request the row lists (`#27` or `27`),
 a live session’s check result (such as `checks failed`), or harness. For example, type
 `relay codex` to narrow the list to Codex sessions whose title or checkout matches “relay”.
 If a match is in a shortened path, the result highlights the matching text.
@@ -875,6 +898,7 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
   `Interrupt`, `SubagentStart` and `SubagentStop`. To see subagents after updating, choose **Repair**
   in **Settings → Agent connections** or run `bellhop-hook install`, then restart running sessions.
   The hook adds the agent's pid, tty and terminal identity, strips tool output, and sends the event.
+  Of a finished `gh pr create` it keeps the links of the pull requests opened, and no other output.
 - It also spools the latest event per session, so Bellhop restores state when it
   starts after your agents did. Sessions whose process exits are dropped automatically.
 - **Jump**: Terminal.app and iTerm2 select the exact tab by tty (macOS asks once for

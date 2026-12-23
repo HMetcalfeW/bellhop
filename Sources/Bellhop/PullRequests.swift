@@ -34,31 +34,27 @@ struct PullRequest: Equatable {
     /// itself, and anything that is not a JSON array is an empty list. Two pull requests from one
     /// branch: the higher number.
     static func parse(_ data: Data) -> [String: PullRequest] {
-        guard let list = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return [:] }
-        var byBranch: [String: PullRequest] = [:]
-        for case let element as [String: Any] in list {
-            guard let branch = element["headRefName"] as? String, !branch.isEmpty,
-                  let pull = pullRequest(from: element)
-            else { continue }
-            if let existing = byBranch[branch], existing.number >= pull.number { continue }
-            byBranch[branch] = pull
-        }
-        return byBranch
+        PullRequestList(data, started: .distantPast).byBranch
     }
 
-    private static func pullRequest(from element: [String: Any]) -> PullRequest? {
-        guard let number = integer(element["number"]), number > 0 else { return nil }
+    /// An element's pull request by its number and link alone, whatever branch it is on. A draft mark
+    /// that cannot be read is left off.
+    fileprivate static func listed(_ element: [String: Any]) -> PullRequest? {
+        guard let number = integer(element["number"]), number > 0,
+              let text = element["url"] as? String, let url = validated(text, number: number) else { return nil }
+        return PullRequest(number: number, isDraft: element["isDraft"].flatMap(bool) ?? false, url: url,
+                           checkStatus: checkStatus(element["statusCheckRollup"]))
+    }
+
+    /// The branch `element`'s pull request may be shown for: nil for a fork's, and when a mark that
+    /// would tell cannot be read.
+    fileprivate static func ownBranch(_ element: [String: Any]) -> String? {
+        guard let branch = element["headRefName"] as? String, !branch.isEmpty else { return nil }
         if let cross = element["isCrossRepository"], !(cross is NSNull) {
             guard let cross = bool(cross), !cross else { return nil }
         }
-        var draft = false
-        if let value = element["isDraft"], !(value is NSNull) {
-            guard let parsed = bool(value) else { return nil }
-            draft = parsed
-        }
-        guard let text = element["url"] as? String, let url = validated(text, number: number) else { return nil }
-        return PullRequest(number: number, isDraft: draft, url: url,
-                           checkStatus: checkStatus(element["statusCheckRollup"]))
+        if let draft = element["isDraft"], !(draft is NSNull), bool(draft) == nil { return nil }
+        return branch
     }
 
     private enum CheckResult {
@@ -189,6 +185,120 @@ struct PullRequest: Equatable {
     }
 }
 
+/// One repository's open pull requests, as one gh run listed them.
+struct PullRequestList {
+    /// What a session on a branch shows for it.
+    private(set) var byBranch: [String: PullRequest] = [:]
+    /// Every github.com pull request listed, forks and a branch's other pull requests included, by
+    /// `OpenedPullRequestLink.key`.
+    private(set) var open: [String: PullRequest] = [:]
+    /// The `owner/repo` names in those links, lowercased.
+    private(set) var repositories: Set<String> = []
+    /// Shorter than gh's limit and readable throughout, so a pull request it lacks is not open.
+    private(set) var isComplete = false
+    let started: Date
+
+    /// Numbers for branches with nothing known about the rest of the repository.
+    init(byBranch: [String: PullRequest]) {
+        started = .distantPast
+        self.byBranch = byBranch
+        byBranch.values.forEach { add($0) }
+    }
+
+    init(_ data: Data, started: Date) {
+        self.started = started
+        guard let list = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return }
+        var unread = false
+        for element in list {
+            guard let element = element as? [String: Any], let pull = PullRequest.listed(element) else {
+                unread = true
+                continue
+            }
+            add(pull)
+            guard let branch = PullRequest.ownBranch(element) else { continue }
+            if let existing = byBranch[branch], existing.number >= pull.number { continue }
+            byBranch[branch] = pull
+        }
+        isComplete = !unread && list.count < GitHubCLI.listLimit
+    }
+
+    private mutating func add(_ pull: PullRequest) {
+        guard let link = OpenedPullRequestLink(pull.url.absoluteString, observed: .distantPast) else { return }
+        open[link.key] = pull
+        repositories.insert(link.repository)
+    }
+
+    mutating func clearChecks() {
+        byBranch = byBranch.mapValues(Self.unchecked)
+        open = open.mapValues(Self.unchecked)
+    }
+
+    /// A later run failed: the numbers are no longer the latest word on what is open.
+    mutating func markOutdated() { isComplete = false }
+
+    private static func unchecked(_ pull: PullRequest) -> PullRequest {
+        var pull = pull
+        pull.checkStatus = nil
+        return pull
+    }
+}
+
+/// A link the hook reported for a `gh pr create` that a session ran.
+struct OpenedPullRequestLink: Equatable {
+    /// The most links a session keeps.
+    static let limit = 20
+
+    let url: URL
+    /// `owner/repo`, lowercased: GitHub reads neither by case.
+    let repository: String
+    let number: Int
+    let observed: Date
+
+    /// The same for one pull request however its link is spelled.
+    var key: String { "\(repository)#\(number)" }
+
+    init?(_ raw: String, observed: Date) {
+        guard let link = GitHubURL.publicPullRequest(raw) else { return nil }
+        url = link.url
+        repository = link.repository.lowercased()
+        number = link.number
+        self.observed = observed
+    }
+}
+
+/// What a row says of the pull requests it lists: a single one as it is, several by number.
+struct PullRequestSummary: Equatable {
+    static let numberLimit = 3
+
+    /// "#27 draft" alone; "#27, #211, #210 +2" for several.
+    let label: String
+    /// For several: failed if any failed, else pending if any is, else passed only if all passed.
+    let checkStatus: PullRequest.CheckStatus?
+
+    var labelWithChecks: String {
+        [label, checkStatus?.label].compactMap { $0 }.joined(separator: RowText.metaSeparator)
+    }
+
+    init?(_ pulls: [PullRequest]) {
+        guard let first = pulls.first else { return nil }
+        guard pulls.count > 1 else {
+            label = first.label
+            checkStatus = first.checkStatus
+            return
+        }
+        let numbers = pulls.prefix(Self.numberLimit).map { "#\($0.number)" }.joined(separator: ", ")
+        label = pulls.count > Self.numberLimit ? "\(numbers) +\(pulls.count - Self.numberLimit)" : numbers
+        let verdicts = pulls.map(\.checkStatus)
+        if verdicts.contains(.failure) {
+            checkStatus = .failure
+        } else if verdicts.contains(.pending) {
+            checkStatus = .pending
+        } else {
+            checkStatus = verdicts.allSatisfy { $0 == .success } ? .success : nil
+        }
+    }
+}
+
 /// The GitHub CLI as Bellhop uses it. Tests replace both closures. Bellhop never reads gh's
 /// configuration or tokens: gh finds its own sign-in through `HOME`.
 struct GitHubCLI {
@@ -208,8 +318,10 @@ struct GitHubCLI {
     static let argumentsWithoutChecks = listing(fields)
     private static let fields = "number,headRefName,isDraft,url,isCrossRepository"
     private static func listing(_ fields: String) -> [String] {
-        ["pr", "list", "--state", "open", "--json", fields, "--limit", "100"]
+        ["pr", "list", "--state", "open", "--json", fields, "--limit", String(listLimit)]
     }
+    /// The most pull requests one run lists.
+    static let listLimit = 100
     static let timeout: TimeInterval = 10
     /// How long gh gets to exit after SIGTERM before it is killed.
     static let killGrace: TimeInterval = 2
@@ -342,6 +454,7 @@ final class PullRequestWatcher {
                 attempts = [:]
                 refresh()
             } else {
+                store.setShowsOpenedPullRequests(false)
                 queue = []
                 running = nil
                 generation += 1
@@ -371,7 +484,9 @@ final class PullRequestWatcher {
         let time = now()
         // A verdict ages out even when gh can no longer be run.
         expireChecks(at: time)
-        guard cli.isInstalled() else { return }
+        let installed = cli.isInstalled()
+        store.setShowsOpenedPullRequests(installed)
+        guard installed else { return }
         let sessions = store.sessions.values.filter { $0.checkout != nil }
         let live = Set(sessions.compactMap { $0.checkout?.repository })
         let ids = Set(sessions.map(\.id))
@@ -427,11 +542,11 @@ final class PullRequestWatcher {
         if checked, data == nil {
             // The checks may be all gh could not read, so the numbers stay.
             checksStarted[repository] = nil
-            store.clearPullRequestChecks(forRepository: repository)
+            store.notePullRequestFetchFailed(forRepository: repository)
             return
         }
         // A failed fetch clears the numbers rather than leave a stale one on screen.
-        store.setPullRequests(data.map(PullRequest.parse), forRepository: repository)
+        store.setPullRequestList(data.map { PullRequestList($0, started: started) }, forRepository: repository)
         if data != nil { loaded.insert(repository) } else { loaded.remove(repository) }
         checksStarted[repository] = data == nil ? nil : started
         expireChecks(at: now())

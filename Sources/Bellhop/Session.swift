@@ -384,6 +384,22 @@ struct AgentSession: Identifiable, Equatable {
     var recordedBranch: String?
     /// The open pull request for `checkout`'s branch, derived by the store.
     var pullRequest: PullRequest?
+    /// Links of the pull requests this session opened, newest first. In memory only.
+    private(set) var openedLinks: [OpenedPullRequestLink] = []
+    /// Those of `openedLinks` to show besides `pullRequest`, derived by the store.
+    var openedPullRequests: [PullRequest] = []
+    /// The branch's own first, then those opened, newest first.
+    var listedPullRequests: [PullRequest] { (pullRequest.map { [$0] } ?? []) + openedPullRequests }
+    var pullRequestSummary: PullRequestSummary? { PullRequestSummary(listedPullRequests) }
+
+    mutating func noteOpened(_ link: OpenedPullRequestLink) {
+        if let index = openedLinks.firstIndex(where: { $0.key == link.key }) {
+            guard openedLinks[index].observed < link.observed else { return }
+            openedLinks.remove(at: index)
+        }
+        openedLinks.insert(link, at: openedLinks.firstIndex { $0.observed <= link.observed } ?? openedLinks.endIndex)
+        if openedLinks.count > OpenedPullRequestLink.limit { openedLinks.removeLast() }
+    }
     var startedAt: Date
     private(set) var lastSessionStartAt = Date.distantPast
     var updatedAt: Date
@@ -1853,7 +1869,7 @@ enum SessionLabels {
         var distinguishesFolder = false
         /// A shorter `folder` for a row too narrow to draw it whole; unique among the rows.
         var compactFolder: String?
-        /// `#27` or `#27 draft`, then `· Checks failed` or another verdict when there is one.
+        /// `#27`, `#27 draft` or `#27, #211 +2`, then `· Checks failed` or another verdict when there is one.
         var pullRequest: String?
         /// `pullRequest` without the verdict, which a line too narrow for both keeps.
         var pullRequestNumber: String?
@@ -1896,11 +1912,12 @@ enum SessionLabels {
         for (s, path) in zip(sessions, paths) {
             let suffix = suffixes[path]
             let linked = isLinked(s) && !path.isEmpty
+            let pulls = s.pullRequestSummary
             result[s.id] = Meta(folder: suffix?.full ?? (path == common && !linked ? nil : folders[path]),
                                 branch: branchLabel(s), agent: mixedAgents ? s.agent : nil,
                                 distinguishesFolder: suffix != nil || linked, compactFolder: suffix?.compact,
-                                pullRequest: s.pullRequest?.labelWithChecks,
-                                pullRequestNumber: s.pullRequest?.label)
+                                pullRequest: pulls?.labelWithChecks,
+                                pullRequestNumber: pulls?.label)
         }
         return result
     }
