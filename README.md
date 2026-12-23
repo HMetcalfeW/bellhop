@@ -4,7 +4,7 @@
 <h1 align="center">Bellhop</h1>
 
 <p align="center">
-  <strong>Follow Claude Code and Codex from your MacBook&nbsp;notch.</strong><br>
+  <strong>Follow Claude Code, Codex and Antigravity CLI from your MacBook&nbsp;notch.</strong><br>
   See which session needs an answer, then click it to jump to its terminal or editor.
 </p>
 
@@ -46,17 +46,20 @@ Requires macOS 14 or later.
 
    Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
    pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself and lists the agents it found on your Mac.
+   opens by itself and guides you through connecting Claude Code and Codex.
 
 3. Click **Connect** beside each agent you use.
 
 4. Start a new `claude` session in a terminal. It appears in the island. For Codex, restart Codex
    (reload the VS Code window, or quit and reopen the terminal session).
 
-Each connected agent shows **Waiting for the first event…** until Bellhop receives a live event from
-it. **Settings → Hooks** shows the same receipt: **Awaiting first event**, then **Receiving events**.
-Bellhop calls an agent connected only when its hooks are in the file and, for Codex, Codex has trusted
-them. If Bellhop cannot confirm that, the row says so and offers **Try Again**.
+The setup guide shows **Waiting for the first event…** until Bellhop receives a live event.
+**Settings → Agent connections** asks you to start or restart the agent to send its first event,
+then shows **Receiving events**. Codex also has to trust the installed hooks. If the guide cannot
+confirm the connection, it says why and offers **Try Again**.
+
+For Antigravity CLI, click the gear in the island, choose **Agent connections**, turn on
+**Antigravity CLI**, and start a new `agy` session. See [Antigravity CLI](#antigravity-cli) for its limits.
 
 Bellhop switches **Open at Login** on the first time you connect an agent, so it is there after a
 restart. The guide shows the switch under the agents; turn it off there or in **Settings → General**,
@@ -97,8 +100,8 @@ nothing else.
 
 Each entry runs `bellhop-hook`, a small program inside the app, which passes the event to Bellhop
 on this Mac ([How it works](#how-it-works)). To undo it, switch the agent off in
-**Settings → Hooks**. "Connect" in the island and the switches on the Hooks page do the same
-thing.
+**Settings → Agent connections** and confirm. The setup guide’s **Connect** button and the
+switch in **Agent connections** install the same hooks.
 
 ## Nothing showing?
 
@@ -106,9 +109,8 @@ thing.
   Quit it and start it again.
 - **Restart Codex.** Reload the VS Code window (*Developer: Reload Window*), or quit and reopen the
   terminal session. Bellhop says "Restart Codex" for as long as an old Codex process is running.
-- **Check the connection.** Click the gear, then **Hooks**. Each agent has a switch and a line
-  under its name that says whether the hooks are whole, need repair or failed, with a **Repair**
-  button when they do.
+- **Check the connection.** Click the gear, then **Agent connections**. The line under each
+  agent shows its status. Use **Repair** or **Update** if offered, then follow the restart instructions.
 - **Connect failed.** The island says why. "Couldn't update `~/.claude/settings.json`" most often
   means the file is not valid JSON, in which case Bellhop leaves it untouched, or that it is not
   writable. Fix the file and click **Try Again**. To see the full error, run the command yourself
@@ -135,9 +137,9 @@ thing.
   ```
 
 - **You moved the app.** The hooks hold the app's full path. Switch the agent off and on again in
-  **Settings → Hooks** (or click **Repair**) after moving `Bellhop.app`.
-- **Subagents do not show after an update.** Reinstall the hooks (**Repair**, the right-click menu,
-  or `bellhop-hook install`) and restart running sessions.
+  **Settings → Agent connections** (or click **Repair**) after moving `Bellhop.app`.
+- **Subagents do not show after an update.** Choose **Repair** in **Settings → Agent connections**
+  or run `bellhop-hook install`, then restart running sessions.
 
 ### Permissions macOS may ask for
 
@@ -164,6 +166,7 @@ use the feature that needs it.
 Press **Control-Option-B** to open the island.
 
 - Click the agent count under a session to see its [subagent tree](docs/screens/15-codex-agents-expanded.png).
+- Click **Questions** under **Needs you** to [read open questions](#read-open-questions).
 - Press **Command-F** to [find a session](#find-a-session) by branch or pull request.
 - Click **+** to open [New task](#start-a-task) and launch Claude or Codex in a folder you choose.
 
@@ -246,16 +249,14 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
 - **Sounds** shows the current volume or mute state and opens the sound grid below.
 - **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
 - **Agent settings** shows and changes how [Claude Code and Codex are set up](#agent-settings).
-- **Agent connections** shows the hook switches. Turning one on installs its hooks;
-  turning one off asks first, in the page, and says what stops working. A line under the name says
-  whether the hooks are whole, need repair or failed, with a Repair button when they do. A
-  connected agent shows **Awaiting first event** until Bellhop gets a live event from it, then
-  **Receiving events**. A second group, **Allow and Deny in Bellhop**, has one switch for each of
-  them (see [Allow and Deny in the notch](#allow-and-deny-in-the-notch)).
-- **Smart Titles** (off until you turn it on) has a model write session titles and one-line summaries
-  of long questions and of an agent's last message, with your own Claude API key or a program you
-  choose. It sends only prompts, questions and last messages, never tool output or files, and
-  skips anything that looks like a secret. See [docs/smart-titles.md](docs/smart-titles.md).
+- **Agent connections** installs, repairs and removes the hooks for Claude Code, Codex and
+  Antigravity CLI. Turning a switch off asks for confirmation. **Allow and Deny in Bellhop**
+  has switches for Claude Code and Codex. See [Allow and Deny in the notch](#allow-and-deny-in-the-notch).
+- **Smart Titles** is off by default. **Claude API** (with your own API key) and **Custom Command**
+  (a program you choose) can name untitled Codex sessions and write one-line summaries of eligible
+  finished turns. **On-Device** writes Codex titles only. It needs macOS 26 or later and a ready
+  Apple Intelligence model, and runs entirely on this Mac. Open **Data & Privacy** to see what
+  each source receives. [Smart Titles setup and limits](docs/smart-titles.md)
 - **General** has Open at Login, Open on hover, Keep history open (the history list starts open
   each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
   installed and stops every `gh` call when you turn it off. [Show external signals](#doorman-signals)
@@ -269,8 +270,21 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
 
-Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
-hover, Open at Login, Quit. The gear in the open header opens the settings menu instead.
+Right-click (or Control-click) the island for **Agent connections…**, **Play Sounds**,
+**Open on Hover**, **Open at Login** and **Quit Bellhop**.
+
+### Share counts only
+
+For a presentation or screen share, right-click the island and choose **Share Counts Only**.
+On a display without a notch, the same option is in the context menu of Bellhop’s menu bar icon.
+With the island open and focused, you can also press
+**Command-Shift-P**. Bellhop shows the number of pending sessions and hides work details,
+including questions, approval requests and signals. This setting applies to Bellhop’s own display
+and stays on when you quit or relaunch it.
+
+To bring back details, open the counts-only island and click **Restore Details**, or choose it
+from the context menu. The island closes. Press **Control-Option-B** or click the notch to reopen
+it. On a display without a notch, click Bellhop’s menu bar icon to reopen it.
 
 ### Agent settings
 
@@ -361,7 +375,7 @@ permission requests show in the island with the whole request, and you answer th
 of in the terminal. Claude Code and Codex only; shell commands are included (they are never sent to
 the phone, but you are at the Mac).
 
-**Turn it on.** Open **Settings → Hooks**. The group **Allow and Deny in Bellhop** has a switch
+**Turn it on.** Open **Settings → Agent connections**. The group **Allow and Deny in Bellhop** has a switch
 for each agent, and it needs that agent's hooks to be on first. Click the switch, then **Turn On**
 in the question that opens (**Cancel** or a second click closes it and changes nothing). Only a click
 or a VoiceOver press confirms **Turn On**; Return and Space on the switch open and close the question
@@ -423,18 +437,27 @@ returns the same way.
 
 ### Sounds
 
-Open **Settings → Sounds**. A grid sets the
-sound for every agent (Claude Code, Codex, other) and moment, with a Play button on each row, a
-Play Sounds switch, and one volume strip:
+Open **Settings → Sounds** to choose each agent’s alert sounds, set the volume and toggle
+**Play sounds**. These are the defaults.
 
-| moment    | Claude Code | Codex   | other     |
-|-----------|-------------|---------|-----------|
-| needs you | Glass       | Ping    | Submarine |
-| finished  | Tink        | Pop     | Bottle    |
-| error     | Basso       | Sosumi  | Funk      |
+| moment    | Claude Code | Codex  | Antigravity CLI | Other agents |
+|-----------|-------------|--------|-----------------|--------------|
+| needs you | Glass       | Ping   | Submarine       | Submarine    |
+| finished  | Tink        | Pop    | Bottle          | Bottle       |
+| error     | Basso       | Sosumi | Funk            | Funk         |
 
 Finished plays quieter than needs you and errors. Sounds are capped at 3 seconds with a short fade,
 so a long file never rings on. An upgrade from the old chime switch keeps its on or off choice.
+
+To check an assigned alert, hover over its row and click the play icon at the left, or select
+the row with the arrow keys and press **Space**. A manual check uses that alert’s effective
+volume, even with **Play sounds** off. It can play the default if the assigned file is missing.
+The status line shows the effective volume and result. **Sent to audio output** means Bellhop
+submitted playback to macOS. Listen on your selected output to confirm you can hear it.
+
+**Last silent alert** in **Sounds** gives the reason Bellhop recorded for a silent notification,
+such as **Play sounds** being off, no assignment, zero volume, missing media, a skipped repeat,
+a higher-priority alert or a playback failure.
 
 Each slot takes a sound from one of these sources:
 
@@ -515,9 +538,9 @@ then makes no `gh` call and drops every number; turning it back on looks again a
 In v0.3.0, the next time you open the island after returning from five minutes of inactivity, a
 locked screen or a sleeping display, **While You Were Away** shows requests that arrived during
 the absence and still need you, plus turns that finished or failed. With external signals enabled, it also
-shows newly arrived Doorman signals that are still active. A signal appears once across the brief
-and the pinned list. Dismiss the brief to clear the recap. Active signals stay pinned until you
-dismiss them or they clear. [See a return brief with pinned signals in Dune](docs/screens/19-signals-return-brief-dune.png).
+shows newly arrived Doorman signals that are still active. Select a signal in the brief to open its
+details in **Pinned Signals**. Dismiss the brief to clear the recap. Active signals stay pinned until
+you dismiss them or they clear. [See a return brief with pinned signals in Dune](docs/screens/19-signals-return-brief-dune.png).
 
 ### Doorman signals
 
@@ -538,11 +561,26 @@ CGO_ENABLED=0 go build -o doorman ./cmd/doorman
 ```
 
 The sweep runs in the foreground. Use `./doorman sweep install` to keep it running in the
-background. Expand a pinned signal and select **Open** to jump to its matching session or open
-the pull request. Selecting a signal in **While You Were Away** opens its destination directly.
+background.
+
+Click the pin in the island header to open **Pinned Signals**. The list shows up to three active
+signals at first. Use **Show _n_ more** for the rest. Each row shows its source, reason and age.
+The collapsed island counts marked signals, such as a failed check or a PR ready to merge,
+separately from session alerts. Click a row to see its details and destination. **Open** tries the
+matching worktree session and can fall back to GitHub. A signal with only a GitHub destination
+shows **Open on GitHub**. **Dismiss** clears that signal.
+
 Turning off **Show external signals** stops the listener and clears the cards. To receive phone
 alerts for these signals, turn on **External signals** in [Phone settings](#phone-alerts) as well. See the
 [Doorman setup and commands](https://github.com/HMetcalfeW/doorman#build).
+
+### Read open questions
+
+Click **Questions** under **Needs you** to open the reader. Select a question to see who asked,
+how long it has been waiting, and the original wording Bellhop can show. The reader labels
+excerpts and unavailable wording. Use the previous and next arrows to move between questions.
+Choose **Open Session** to read the full question and answer in its source session. Opening the
+session leaves the question pending. Use the back arrow or **Esc** to leave the reader.
 
 ### Find a session
 
@@ -554,10 +592,10 @@ If a match is in a shortened path, the result highlights the matching text.
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
 one. **Esc** returns to the session list.
 
-Click **Questions** under **Needs you**, or type `is:question` in search, to find live Claude
-sessions with unanswered questions. Add a project name to narrow the results. Each row shows
-the first question, how long it has been waiting and how many more are pending. Jump to the
-session to answer there. Bellhop counts structured questions only and keeps them in memory.
+Type `is:question` in **Find sessions** to filter the results to live sessions with structured
+unanswered questions. Add a project name to narrow the results. Each session has one result
+with a question preview, its age and the count of any further questions. Use the
+[question reader](#read-open-questions) to browse individual questions.
 
 Right-click a live session in the island and choose **Mark for Follow-up**. To find your marks,
 choose **Show Follow-ups** from the island’s context menu or type `is:follow-up` in search.
@@ -660,7 +698,7 @@ For a source build, update your checkout and run `scripts/build.sh install`, or 
 `scripts/install-main.sh` to install from `origin/main`.
 
 Your settings and connections stay in place when you update. If an update adds hook events,
-**Settings → Hooks** shows **Repair**. Click it and restart running sessions.
+use **Repair** in **Settings → Agent connections** and restart running sessions.
 
 ### Restore the previous version
 
@@ -680,7 +718,7 @@ If Bellhop won't open or the restore option is missing, quit Bellhop and find th
 you want in [GitHub Releases](https://github.com/HMetcalfeW/bellhop/releases). Download its
 ZIP and matching `.sha256` file. Compare the ZIP's SHA-256 checksum with the published one
 before [replacing the app in the same folder](#from-a-release). Keep macOS security checks
-enabled. Open Bellhop and check **Settings → Hooks**.
+enabled. Open Bellhop and check **Settings → Agent connections**.
 
 ### Feedback and issues
 
@@ -694,7 +732,7 @@ details from screenshots. For security concerns, use the
 ## Uninstalling
 
 Before uninstalling, turn off Open at Login (**Settings → General**) and the enabled hooks in
-**Settings → Hooks** (or the island's right-click menu in the first release). Running
+**Settings → Agent connections** (or the island's right-click menu in the first release). Running
 `bellhop-hook uninstall-all` removes the hooks too, along with Bellhop's usage status lines for Claude and
 Antigravity. Then quit the app:
 
@@ -718,10 +756,9 @@ For an existing `~/Applications/Bellhop.app`, use:
 brew install --cask --appdir="$HOME/Applications" hmetcalfew/bellhop/bellhop
 ```
 
-If the path must change, turn off the old hooks before moving the old app. Use the Hooks
-page in Bellhop Settings, or the island's right-click menu in the first release. Open the
-new app and enable the desired Claude Code and Codex hooks. Check both hook statuses and
-follow any restart or reload instructions shown by the app.
+If the path must change, turn off the old hooks before moving the old app. Use
+**Settings → Agent connections**, or the island's right-click menu in the first release. Open
+the new app, turn on the hooks you use and follow the restart or reload instructions.
 
 ### From a release
 
@@ -730,9 +767,9 @@ Bellhop, then move `Bellhop.app` to your existing install location (usually
 `~/Applications/Bellhop.app`) and replace the old copy. For a new install, place it in
 `~/Applications`.
 
-Replacing the app in place keeps your settings. Open Bellhop and check the Claude Code
-and Codex hook status in **Settings → Hooks**. If your previous
-copy used a local signature, macOS may ask for Automation permission again on the first terminal jump.
+Replacing the app in place keeps your settings. Open Bellhop and check your hooks in
+**Settings → Agent connections**. If your previous copy used a local signature, macOS may ask for
+Automation permission again on the first terminal jump.
 
 ### From source
 
@@ -746,7 +783,7 @@ scripts/build.sh install                                   # builds, copies to ~
 The hook installer backs up `settings.json` first and only touches its own entries.
 `bellhop-hook uninstall` removes them and `bellhop-hook status` checks them. You can also
 connect from the island itself (**Connect** in the empty island or the switches in
-**Settings → Hooks**).
+**Settings → Agent connections**).
 Claude Code sessions that were already running need a restart to pick up the hooks.
 To work on Bellhop itself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -758,7 +795,7 @@ Automation permission. A one-time local signing identity prevents that; see
 
 ## Command line
 
-Everything the island's Connect button and the Hooks switches do is a `bellhop-hook` command.
+The island’s **Connect** button and the switches in **Agent connections** run `bellhop-hook` commands.
 The program is inside the app: `/Applications/Bellhop.app/Contents/MacOS/bellhop-hook` for a
 Homebrew install, `~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook` for a source or ZIP
 install. The examples below use the source path.
@@ -786,8 +823,8 @@ reload the VS Code window (*Developer: Reload Window*) for the extension's Codex
 reopen a terminal session. `codex-status` exits 3 until you do. Exit 1 also covers a partial
 install, and exit 4 means Codex could not be asked (no `codex` found, or it did not answer);
 `BELLHOP_CODEX=/path/to/codex` in the command's environment points the command at a binary
-(the app does not read it; see *Nothing showing?* for the link that works for both). The right-click menu shows the same
-status and can install or remove the hooks.
+(the app does not read it; see [Nothing showing?](#nothing-showing) for the link that works for both).
+**Settings → Agent connections** shows the hook status and can install or remove the hooks.
 
 ### Antigravity CLI
 
@@ -802,11 +839,10 @@ each of Claude's `settings.json`, Codex's `hooks.json` and this file, a config t
 is left alone, and the command fails on it only when the text mentions `bellhop-hook` (our hook may be
 stuck in it), so a hand-edited file cannot make `brew uninstall` fail.
 
-Antigravity shows a command only once it has finished (the hook skips `PreToolUse`, which could let a
-command bypass agy's own approval prompt), so a row shows "Thinking" while a tool runs and shows no
-approval-wait state. Antigravity sends a `Stop` with `fullyIdle` false while a subagent or background
-command is still running; the row stays working until the final `Stop`. Subagents get no row of their
-own: their events are dropped.
+Bellhop shows Antigravity commands after they finish. The session stays working until Antigravity
+reports that background commands and subagents are idle. The row shows the parent session only.
+Answer approval prompts and questions in `agy`. Bellhop has no Antigravity approval or question
+alerts, phone alerts, launch or resume actions, or Agent settings controls.
 
 ## How it works
 
@@ -820,10 +856,9 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
   stdout) is registered for 13 Claude Code
   events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
   `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`, `StopFailure`,
-  `Interrupt`, `SubagentStart` and `SubagentStop`. The last two are new: **reinstall the
-  hooks** (menu, or `bellhop-hook install`) after updating, and restart running sessions,
-  or subagents will not show. It adds the agent's pid, tty and terminal identity, strips tool
-  output, and sends it.
+  `Interrupt`, `SubagentStart` and `SubagentStop`. To see subagents after updating, choose **Repair**
+  in **Settings → Agent connections** or run `bellhop-hook install`, then restart running sessions.
+  The hook adds the agent's pid, tty and terminal identity, strips tool output, and sends the event.
 - It also spools the latest event per session, so Bellhop restores state when it
   starts after your agents did. Sessions whose process exits are dropped automatically.
 - **Jump**: Terminal.app and iTerm2 select the exact tab by tty (macOS asks once for
@@ -835,7 +870,7 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
 - After you approve a permission prompt, the session stays "needs you" until that
   tool finishes; Claude Code sends no event at the moment of approval.
 - Without the [local signing identity](CONTRIBUTING.md#stable-code-signing), macOS may re-ask for Automation permission after a rebuild.
-- Claude Code and Codex report today. Other agents can join by sending the same
+- Claude Code, Codex and Antigravity CLI report today. Other agents can join by sending the same
   envelope to the socket (see `Sources/BellhopHook/main.swift`). The top-level
   `schema` field is reserved, and envelopes carrying a `schema` key are ignored on
   `bellhop.sock`.
