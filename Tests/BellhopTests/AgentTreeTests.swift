@@ -460,19 +460,22 @@ import Testing
     @Test func unnamedCodexWorkersKeepDistinctLabelsAndTargets() {
         var session = AgentSession(id: "tree", at: Self.referenceDate)
         session.agent = "codex"
+        let first = "019aaa00-0000-0000-0000-00000a123456"
+        let second = "019aaa00-0000-0000-0000-00000b123456"
+        let third = "019aaa00-0000-0000-0000-000000abcdef"
         session.subagents = [
-            Subagent(id: "first-a123456", type: "default", description: nil, displayIDSuffix: "a123456"),
-            Subagent(id: "second-b123456", type: "default", description: nil, displayIDSuffix: "b123456"),
-            Subagent(id: "third-abcdef", type: "default", description: nil),
+            Subagent(id: first, type: "default", description: nil, displayIDSuffix: "a123456"),
+            Subagent(id: second, type: "default", description: nil, displayIDSuffix: "b123456"),
+            Subagent(id: third, type: "default", description: nil),
         ]
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession(session.id)
         let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
         #expect(Set(rows.map(\.name)) == ["Subagent a123456", "Subagent b123456", "Subagent abcdef"])
         #expect(Set(rows.map(\.target)) == [
-            .agentNode(session: "tree", agent: "first-a123456"),
-            .agentNode(session: "tree", agent: "second-b123456"),
-            .agentNode(session: "tree", agent: "third-abcdef"),
+            .agentNode(session: "tree", agent: first),
+            .agentNode(session: "tree", agent: second),
+            .agentNode(session: "tree", agent: third),
         ])
         #expect(rows.allSatisfy { $0.detailText == "No activity details" })
     }
@@ -481,8 +484,8 @@ import Testing
         var session = AgentSession(id: "tree", at: Self.referenceDate)
         session.agent = "codex"
         session.subagents = [
-            Subagent(id: "first-a123456", type: "explorer", description: nil, displayIDSuffix: "a123456"),
-            Subagent(id: "second-b123456", type: "explorer", description: nil, displayIDSuffix: "b123456"),
+            Subagent(id: "019aaa00-0000-0000-0000-00000a123456", type: "explorer", description: nil, displayIDSuffix: "a123456"),
+            Subagent(id: "019aaa00-0000-0000-0000-00000b123456", type: "explorer", description: nil, displayIDSuffix: "b123456"),
         ]
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession(session.id)
@@ -522,7 +525,7 @@ import Testing
             Subagent(id: "passive", type: "explorer", description: "Check status", holds: false),
         ]
         session.replaceCodexSubagents(agents, requests: [], questions: [],
-                                      possiblyStaleWorkerIDs: ["passive", "unrelated"], at: Self.referenceDate)
+                                      possiblyStaleWorkerIDs: ["running", "passive", "unrelated"], at: Self.referenceDate)
         let layout = AgentTreeLayout(session: session, disclosure: .init())
         #expect(layout.summaryText == "1 agent working")
     }
@@ -723,7 +726,7 @@ import Testing
             try await rig.waitForUpdate { rig.frame(.agentTree("tree")) != nil }
             let hosted = try #require(rig.window?.contentView)
             let collapsed = try accessibilityButton("Show agent rows", in: hosted)
-            #expect(collapsed.value == "Collapsed, 1 agent waiting · Possibly stale")
+            #expect(collapsed.value == "Collapsed, 1 agent waiting (1 possibly stale)")
             c.ui.hovered = target
             c.perform(.agentTree("tree"))
         }
@@ -743,7 +746,7 @@ import Testing
         }
         if !inPeek {
             let expanded = try accessibilityButton("Hide agent rows", in: hosted)
-            #expect(expanded.value == "Expanded, 1 agent waiting · Possibly stale")
+            #expect(expanded.value == "Expanded, 1 agent waiting (1 possibly stale)")
             let tree = AgentTreeLayout(session: rootSession, disclosure: c.ui.agentTree)
             let worker = try #require(tree.rows.first)
             #expect(worker.stateText == "Waiting · Possibly stale")

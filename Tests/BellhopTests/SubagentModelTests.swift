@@ -576,7 +576,7 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
 
     @Test(arguments: ["codex", "claude"])
     func unavailableTitleFallsBackToKnownWorkerName(harness: String) throws {
-        var worker = agent("019aaa111222")
+        var worker = agent("019aaa00-0000-0000-0000-000000111222")
         worker.taskName = "default"
         worker.description = "  "
         worker.nickname = "Viewer"
@@ -620,9 +620,9 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
     }
 
     @Test func duplicateVisibleCodexNamesGetDistinctDetails() throws {
-        var first = agent("worker-1000001")
-        var second = agent("worker-2000002")
-        let visibleTitle = String(repeating: "Review ", count: 12)
+        var first = agent("019aaa00-0000-0000-0000-000001000001")
+        var second = agent("019aaa00-0000-0000-0000-000002000002")
+        let visibleTitle = String(repeating: "Review ", count: 6)
         first.taskName = visibleTitle + "parser"
         second.taskName = visibleTitle + "fixtures"
         var unique = agent("worker-3000003")
@@ -635,12 +635,32 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         let firstRow = try #require(shown.first { $0.id == first.id })
         let secondRow = try #require(shown.first { $0.id == second.id })
         let uniqueRow = try #require(shown.first { $0.id == unique.id })
-        #expect(firstRow.name == secondRow.name)
+        #expect(firstRow.name != secondRow.name)
         #expect(firstRow.detailText == "Explore · Thread 000001")
         #expect(secondRow.detailText == "Explore · Thread 000002")
         #expect(uniqueRow.detailText == "Explore")
         #expect(firstRow.accessibilityValue(at: at(1)).contains("Thread 000001"))
         #expect(!secondRow.accessibilityValue(at: at(1)).contains("Thread"))
+    }
+
+    @Test func duplicateClaudeNamesGetDistinctDetailsWithoutShowingOpaqueIDs() throws {
+        let first = Subagent(id: "private-first-id", type: "Explore", description: nil)
+        let second = Subagent(id: "private-second-id", type: "Explore", description: nil)
+        let shown = rows([first, second], harness: "claude", details: first.id)
+        let firstRow = try #require(shown.first { $0.id == first.id })
+        let secondRow = try #require(shown.first { $0.id == second.id })
+        #expect(firstRow.name == secondRow.name)
+        #expect(Set(shown.map(\.detailText)) == ["Row 1", "Row 2"])
+        #expect(firstRow.accessibilityValue(at: at(1)).contains(firstRow.detailText))
+        #expect(!secondRow.accessibilityValue(at: at(1)).contains(secondRow.detailText))
+    }
+
+    @Test func anUnknownCodexIdentityUsesTheGenericLabelAndRowNumber() throws {
+        let worker = Subagent(id: "opaque-worker", type: "default", description: nil, displayIDSuffix: "worker")
+        let row = try #require(rows([worker], harness: "codex", details: worker.id).first)
+        #expect(row.fullName == "Subagent")
+        #expect(row.detailText == "Row 1")
+        #expect(row.accessibilityValue(at: at(1)) == "Working, Level 1, details expanded, Row 1")
     }
 
     @Test func rolloutPathIdentitiesUseDistinctCanonicalThreadSuffixes() throws {
@@ -654,12 +674,19 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         let unknownRow = try #require(shown.first { $0.id == unknown })
         #expect(firstRow.detailText == "Thread 1000000")
         #expect(secondRow.detailText == "Thread 2000000")
-        #expect(unknownRow.detailText.hasPrefix("Thread row "))
+        #expect(unknownRow.detailText.hasPrefix("Row "))
         #expect(shown.allSatisfy { row in
             [row.fullName, row.detailText, row.accessibilityValue(at: at(1))].allSatisfy {
                 !$0.contains("/private") && !$0.contains(".jsonl")
             }
         })
+    }
+
+    @Test func aSharedShortThreadSuffixFallsBackToDistinctRowNumbers() {
+        let first = Subagent(id: "019aaa01-0000-0000-0000-000001000001", type: "worker", description: nil)
+        let second = Subagent(id: "019aaa02-0000-0000-0000-000001000001", type: "worker", description: nil)
+        let shown = rows([first, second], harness: "codex")
+        #expect(Set(shown.map(\.detailText)) == ["Row 1", "Row 2"])
     }
 
     @Test func theDetailOnlyIncludesKnownMetadata() throws {

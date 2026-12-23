@@ -91,19 +91,19 @@ struct AgentTreeLayout {
     init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil) {
         sessionID = session.id
         let agents = session.subagents.filter(\.holds)
-        let waiting = session.waitingSubagentIDs
-        let waitingCount = agents.count { waiting.contains($0.id) }
+        let waitingIDs = session.waitingSubagentIDs
+        let waiting = agents.filter { waitingIDs.contains($0.id) }
+        let waitingCount = waiting.count
         let workingCount = agents.count - waitingCount
-        let countText: String
+        let staleCount = waiting.count { session.possiblyStaleWorkerIDs.contains($0.id) }
+        let stale = staleCount > 0 ? " (\(staleCount) possibly stale)" : ""
         if waitingCount == 0 {
-            countText = "\(RowText.agentCount(workingCount)) working"
+            summaryText = "\(RowText.agentCount(workingCount)) working"
         } else if workingCount == 0 {
-            countText = "\(RowText.agentCount(waitingCount)) waiting"
+            summaryText = "\(RowText.agentCount(waitingCount)) waiting\(stale)"
         } else {
-            countText = "\(waitingCount) waiting · \(workingCount) working"
+            summaryText = "\(waitingCount) waiting\(stale) · \(workingCount) working"
         }
-        let hasPossiblyStaleWorker = agents.contains { session.possiblyStaleWorkerIDs.contains($0.id) }
-        summaryText = hasPossiblyStaleWorker ? "\(countText) · \(RowText.possiblyStale)" : countText
         frozenHeight = frozen?.treeHeights[session.id]
         shows = !agents.isEmpty && (frozenHeight ?? Self.summaryHeight) >= Self.summaryHeight
         let details = disclosure.openSessions[session.id]
@@ -118,7 +118,7 @@ struct AgentTreeLayout {
         } else {
             fitted = visible
         }
-        rows = session.agent == "codex" ? Self.withThreadDetails(fitted) : fitted
+        rows = Self.withIdentityDetails(fitted, isCodex: session.agent == "codex")
         let deepest = rows.lazy.map(\.depth).max() ?? 0
         indentationStep = min(Self.indentPerLevel, Self.indentBudget / CGFloat(max(deepest, 1)))
     }
@@ -155,44 +155,52 @@ struct AgentTreeLayout {
     }
 
     private static func threadID(_ agent: Subagent) -> String? {
-        if let id = CodexRollout.rolloutThreadID(agent.id) { return id.lowercased() }
-        guard !agent.id.isEmpty, !agent.id.contains("/"), !agent.id.contains("\\") else { return nil }
-        return String(agent.id.suffix(80))
+        let candidate = CodexRollout.rolloutThreadID(agent.id) ?? agent.id
+        return UUID(uuidString: candidate)?.uuidString.lowercased()
     }
+
+    private static let maximumSuffixLength = 12
 
     private static func identitySuffix(_ agent: Subagent, threadID: String?) -> String? {
         guard let threadID else { return nil }
-        if let suffix = agent.displayIDSuffix, !suffix.isEmpty, threadID.hasSuffix(suffix) { return suffix }
+        if let suffix = agent.displayIDSuffix?.lowercased(),
+           (6...maximumSuffixLength).contains(suffix.count), threadID.hasSuffix(suffix) {
+            return suffix
+        }
         return String(threadID.suffix(6))
     }
 
-    private static func withThreadDetails(_ visible: [Row]) -> [Row] {
-        let nameCounts = Dictionary(visible.map { ($0.name, 1) }, uniquingKeysWith: +)
+    private static func withIdentityDetails(_ visible: [Row], isCodex: Bool) -> [Row] {
+        // Name labels can clip before the model's character limit when a row includes state and age.
+        let prefixes = visible.map { $0.name.prefix(36) }
+        let nameCounts = Dictionary(prefixes.map { ($0, 1) }, uniquingKeysWith: +)
+        let ids = visible.map { isCodex ? threadID($0.node.agent) : nil }
         let disambiguating = visible.indices.filter { index in
             let agent = visible[index].node.agent
-            let roleOnly = workerTitle(agent) == nil && Subagent.meaningful(agent.type) != nil
-            return roleOnly || nameCounts[visible[index].name, default: 0] > 1
+            let needsCodexIdentity = isCodex && workerTitle(agent) == nil
+                && (Subagent.meaningful(agent.type) != nil || ids[index] == nil)
+            return needsCodexIdentity || nameCounts[prefixes[index], default: 0] > 1
         }
         guard !disambiguating.isEmpty else { return visible }
-        let ids = visible.map { threadID($0.node.agent) }
         var suffixes = visible.indices.map { index in
-            identitySuffix(visible[index].node.agent, threadID: ids[index]) ?? "row \(index + 1)"
+            identitySuffix(visible[index].node.agent, threadID: ids[index])
         }
         while true {
-            let collisions = Dictionary(grouping: visible.indices, by: { suffixes[$0] }).values.filter { $0.count > 1 }
+            let groups = Dictionary(grouping: disambiguating, by: { suffixes[$0] })
+            let collisions = groups.filter { $0.key != nil && $0.value.count > 1 }.values
             guard !collisions.isEmpty else { break }
             for index in collisions.joined() {
-                let suffix = suffixes[index]
-                if let id = ids[index], id.hasSuffix(suffix), suffix.count < id.count {
+                if let id = ids[index], let suffix = suffixes[index], suffix.count < maximumSuffixLength {
                     suffixes[index] = String(id.suffix(suffix.count + 1))
                 } else {
-                    // Missing or shared canonical IDs still need safe, distinct details.
-                    suffixes[index] = "\(suffix) · row \(index + 1)"
+                    suffixes[index] = nil
                 }
             }
         }
         var rows = visible
-        for index in disambiguating { rows[index].detailIdentity = "Thread \(suffixes[index])" }
+        for index in disambiguating {
+            rows[index].detailIdentity = suffixes[index].map { "Thread \($0)" } ?? "Row \(index + 1)"
+        }
         return rows
     }
 

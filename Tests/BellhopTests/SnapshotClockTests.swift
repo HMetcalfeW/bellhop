@@ -58,7 +58,7 @@ import Testing
         #expect(RowText.sessionAge(freshness) == "31m")
         #expect(staleSession.possiblyStaleApproval && staleSession.attentionFrom == "ux")
         let staleTree = AgentTreeLayout(session: staleSession, disclosure: try #require(stale.tree))
-        #expect(staleTree.summaryText == "1 waiting · 5 working · Possibly stale")
+        #expect(staleTree.summaryText == "1 waiting (1 possibly stale) · 5 working")
         let staleWorker = try #require(staleTree.rows.first { $0.id == "ux" })
         #expect(staleWorker.name == "interface-accessibility-and-keyboard-navigation-review")
         let staleWorkerStarted = try #require(staleWorker.startedAt)
