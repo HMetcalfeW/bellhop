@@ -716,6 +716,7 @@ private struct AgentsRulesList: View {
     }
 
     var body: some View {
+        if let note = page.projectionNote { SettingsGroupFooter(text: note) }
         if page.actions.isEmpty {
             SettingsGroupFooter(text: "No permission rules in visible settings.")
         }

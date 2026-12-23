@@ -169,10 +169,17 @@ struct AgentRulesPage: Equatable {
 
     private static let otherTools = "Other rules"
     let actions: [Action]
+    let projectionNote: String?
 
     init(_ snapshot: HarnessSnapshot) {
-        actions = AgentRuleAction.allCases.compactMap { action in
-            guard let reading = AgentRows.lookup(action.setting, in: snapshot) else { return nil }
+        let readings = AgentRuleAction.allCases.compactMap { action in
+            AgentRows.lookup(action.setting, in: snapshot).map { (action, $0) }
+        }
+        let reachedLimit = readings.contains { _, reading in
+            Self.reachesProjectionLimit(reading.value) || reading.layers.contains { Self.reachesProjectionLimit($0.value) }
+        }
+        projectionNote = reachedLimit ? Self.projectionLimitNote : nil
+        actions = readings.compactMap { action, reading in
             switch reading.value {
             case .list(let rules)?:
                 let grouped = Dictionary(grouping: Self.ruleItems(rules, layers: reading.layers)) { Self.tool($0.text) }
@@ -188,6 +195,16 @@ struct AgentRulesPage: Equatable {
                 return nil
             }
         }
+    }
+
+    private static let projectionLimitNote = "Rules may be incomplete. Bellhop shows up to "
+        + "\(ClaudeSettingsProjection.maxListItems) rules per action and "
+        + "\(ClaudeSettingsProjection.maxStringCharacters) characters per rule."
+
+    private static func reachesProjectionLimit(_ value: HarnessValue?) -> Bool {
+        guard case .list(let rules)? = value else { return false }
+        return rules.count >= ClaudeSettingsProjection.maxListItems
+            || rules.contains { $0.count >= ClaudeSettingsProjection.maxStringCharacters }
     }
 
     private static func ruleItems(_ rules: [String], layers: [HarnessLayerValue]) -> [AgentListItem] {
@@ -1521,6 +1538,15 @@ final class AgentsSettingsModel {
     var searchResults: [AgentSearchGroup] {
         guard filter.isActive, let snapshot else { return [] }
         return AgentTopics.search(filter, in: snapshot, stale: reviewReadIsStale)
+    }
+
+    func searchNote(isEmpty: Bool) -> String? {
+        guard let snapshot else { return nil }
+        // A failed refresh already shows its status and retry above the results.
+        if case .failedStale = pageState { return nil }
+        if let issue = AgentTopics.searchReadNote(snapshot, stale: reviewReadIsStale) { return issue }
+        guard isEmpty else { return nil }
+        return filter.terms.isEmpty ? "No configured settings" : "No matching settings"
     }
 
     func setSearchQuery(_ text: String) {

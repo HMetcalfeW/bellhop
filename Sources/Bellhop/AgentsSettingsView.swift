@@ -281,8 +281,8 @@ struct AgentsHomePage: View {
     @ViewBuilder
     private var results: some View {
         let groups = model.searchResults
-        if groups.isEmpty {
-            SettingsNote(text: model.filter.terms.isEmpty ? "No configured settings" : "No matching settings")
+        if let note = model.searchNote(isEmpty: groups.isEmpty) {
+            SettingsNote(text: note)
         }
         ForEach(groups) { group in
             SettingsGroupHeader(title: group.topic.title.uppercased()).accessibilityAddTraits(.isHeader)

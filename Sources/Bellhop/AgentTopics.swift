@@ -424,6 +424,10 @@ enum AgentTopics {
 
     // MARK: Topic
 
+    static func searchReadNote(_ snapshot: HarnessSnapshot, stale: Bool) -> String? {
+        reviewReadIssue(snapshot, stale: stale)?.sentence
+    }
+
     static func search(_ filter: AgentSettingsFilter, in snapshot: HarnessSnapshot, stale: Bool) -> [AgentSearchGroup] {
         let terms = filter.terms.map(String.init)
         let groups = AgentRows.groups(snapshot.harness, snapshot, writable: false)
@@ -436,7 +440,7 @@ enum AgentTopics {
             for var row in groupRows(group, snapshot.harness, listed: listed) {
                 guard !filter.configuredOnly || isConfigured(row.id, in: snapshot) else { continue }
                 row.control = nil
-                let item = topicRow(row, snapshot, stale: stale)
+                let item = topicRow(row, snapshot, stale: stale, showsReadIssue: false)
                 let text = searchText(item)
                 if terms.allSatisfy(text.localizedStandardContains) {
                     direct.append(item)
@@ -452,7 +456,12 @@ enum AgentTopics {
 
     private static func isConfigured(_ id: HarnessRowID, in snapshot: HarnessSnapshot) -> Bool {
         let ids = id == rulesRow ? AgentRuleAction.allCases.map(\.setting) : [id.setting]
-        return ids.contains { AgentRows.isConfigured(AgentRows.lookup($0, id.instance, in: snapshot)) }
+        return ids.contains { setting in
+            let reading = AgentRows.lookup(setting, id.instance, in: snapshot)
+            // The hook count excludes Bellhop’s own entries.
+            if setting == "claude.hooks", reading?.value == .count(0) { return false }
+            return AgentRows.isConfigured(reading)
+        }
     }
 
     private static func searchText(_ item: AgentTopicRow) -> String {
@@ -515,7 +524,8 @@ enum AgentTopics {
         return AgentRows.isConfigured(AgentRows.lookup(row.id.setting, in: snapshot))
     }
 
-    private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot, stale: Bool) -> AgentTopicRow {
+    private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot, stale: Bool,
+                                 showsReadIssue: Bool = true) -> AgentTopicRow {
         var row = row
         // A switch flips the user's own value, so a topic draws one only while that is also the value in effect.
         if case .toggle(let on)? = row.control, ownState(row.id, snapshot) != on { row.control = .choice }
@@ -536,7 +546,8 @@ enum AgentTopics {
                            warning: dot, locked: row.locked, opens: row.opens,
                            control: row.control, enabled: row.enabled, saving: row.saving)
         }
-        let text = review?.topicSentence ?? permissionReadIssue?.sentence ?? explanation(row.id, snapshot)
+        let status = showsReadIssue || permissionReadIssue == nil ? review?.topicSentence ?? permissionReadIssue?.sentence : nil
+        let text = status ?? explanation(row.id, snapshot)
         let showsLock = permissionReadIssue == nil
         return AgentTopicRow(row: row, explanation: text, lastKnownWarning: conflict ? nil : warning,
                              savedWarning: conflict ? warning : nil, showsLock: showsLock, detail: detail,

@@ -108,6 +108,21 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(matches == [HarnessRowID("claude.effort", "claude-fable-5-2")])
     }
 
+    @Test func configuredIgnoresBellhopsOwnHooksAndKeepsOtherHooks() {
+        let hooks = HarnessRowID("claude.hooks")
+        let ours = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/fixture/bellhop-hook claude stop"}]}]}}"#
+        let other = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"fixture-hook"}]}]}}"#
+        func rows(_ json: String, configuredOnly: Bool) -> [AgentTopicRow] {
+            let projected = ClaudeSettingsProjection.readings(layers: [(.user, Data(json.utf8))], fileNames: [:])
+            let filter = AgentSettingsFilter(query: "hooks", configuredOnly: configuredOnly)
+            return AgentTopics.search(filter, in: snap(.claude, projected.readings), stale: false).flatMap(\.rows)
+        }
+
+        #expect(!rows(ours, configuredOnly: true).contains { $0.id == hooks })
+        #expect(rows(ours, configuredOnly: false).first { $0.id == hooks }?.row.value == "None")
+        #expect(rows(other, configuredOnly: true).contains { $0.id == hooks })
+    }
+
     @Test func directMatchesTakePriorityWithoutLosingTopicAndMixedQueries() {
         let source = snap(.claude, [reading("claude.effort", .string("high"), instance: "claude-fable-5-2")])
         func rows(_ query: String) -> [HarnessRowID] {
