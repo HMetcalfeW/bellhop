@@ -1282,7 +1282,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
 
     /// Every switch offered flips the user's own text, and its question says where the other one turns on: the
     /// folder on the page, a folder with no settings files, or both.
-    @Test @MainActor func everyOfferedAttributionSwitchSaysWhetherTheOtherTextTurnsOn() throws {
+    @Test @MainActor func everyOfferedAttributionSwitchSaysWhetherTheOtherTextTurnsOn() async throws {
         let paths = ["claude.commitTrailer": ["attribution", "commit"], "claude.prLine": ["attribution", "pr"]]
         let labels = ["claude.commitTrailer": "Add Claude to commits", "claude.prLine": "Add Claude to pull requests"]
         func state(_ id: String, _ value: HarnessValue?) throws -> Bool {
@@ -1310,6 +1310,8 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         var withheld: [String] = []
         var named: Set<String> = []
         for user in users {
+            // Lets the other main-actor tests in between the files.
+            await Task.yield()
             for project in folderFiles {
                 for local in folderFiles {
                     let before = files(user: user, project: project, local: local)
