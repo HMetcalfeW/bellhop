@@ -886,7 +886,7 @@ enum Snapshot {
         disclosure.toggleSession("tree")
         disclosure.toggleDetail("review", in: "tree")
         disclosure.toggleDetail("tests", in: "tree")
-        // The rows whose model the collapsed line cuts or drops show it whole in their detail.
+        // Exercise a long model ID and a long task name with their details open.
         var longModels = disclosure
         longModels.toggleDetail("fixtures", in: "tree")
         longModels.toggleDetail("ux", in: "tree")

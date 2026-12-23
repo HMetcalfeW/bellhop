@@ -131,9 +131,12 @@ import Testing
             fields["tool_use_id"] = tool
             store.ingest(["agent": harness, "ts": now.timeIntervalSince1970 + offset, "event": fields])
         }
-        func expectRows(waiting: Set<String>) throws {
+        func expectRows(waiting: Set<String>, summary: String) throws {
             let session = try #require(store.sessions[rootID])
-            let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
+            let tree = AgentTreeLayout(session: session, disclosure: disclosure)
+            let rows = tree.rows
+            #expect(tree.summaryText == summary)
+            #expect(AgentTreeLayout(session: session, disclosure: .init()).summaryText == summary)
             #expect(Set(rows.map(\.id)) == ["first", "second", "working"])
             for row in rows {
                 let state = waiting.contains(row.id) ? "Waiting" : "Working"
@@ -151,12 +154,20 @@ import Testing
         send("PermissionRequest", 5, agent: "second", tool: "Write")
         send("PermissionRequest", 6, tool: "Bash")
         #expect(store.sessions[rootID]?.attention?.title == "Allow Bash?")
-        try expectRows(waiting: ["first", "second"])
+        try expectRows(waiting: ["first", "second"], summary: "2 waiting · 1 working")
 
         send("PostToolUse", 7, agent: "second", tool: "Write")
-        try expectRows(waiting: ["first"])
+        try expectRows(waiting: ["first"], summary: "1 waiting · 2 working")
         send("PostToolUseFailure", 8, agent: "first", tool: "Read")
-        try expectRows(waiting: [])
+        try expectRows(waiting: [], summary: "3 agents working")
+
+        send("PermissionRequest", 9, agent: "first", tool: "Read")
+        send("PermissionRequest", 10, agent: "second", tool: "Write")
+        send("PermissionRequest", 11, agent: "working", tool: "Grep")
+        try expectRows(waiting: ["first", "second", "working"], summary: "3 agents waiting")
+        var single = try #require(store.sessions[rootID])
+        single.subagents.removeAll { $0.id != "first" }
+        #expect(AgentTreeLayout(session: single, disclosure: .init()).summaryText == "1 agent waiting")
     }
 
     @Test func expiryRemovesTheWaitingRowWithoutChangingItsActiveSibling() throws {
@@ -206,7 +217,7 @@ import Testing
         #expect(noticeFrame.maxY <= jumpFrame.minY)
         #expect(c.hit(CGPoint(x: noticeFrame.midX, y: noticeFrame.midY)) == notice)
         #expect(summaryFrame.minY >= jumpFrame.maxY)
-        #expect(summaryFrame.height == AgentTreeLayout.summaryHeight)
+        #expect(abs(summaryFrame.height - AgentTreeLayout.summaryHeight) < 0.01)
         #expect(c.hit(CGPoint(x: jumpFrame.midX, y: jumpFrame.midY)) == .jump("tree"))
         #expect(rig.frame(review) == nil)
 
@@ -273,8 +284,7 @@ import Testing
         #expect(row.state == "Working")
         #expect(row.isOpen == false)
         #expect(row.startedAt == Self.referenceDate.addingTimeInterval(-236))
-        #expect(row.accessibilityValue(at: Self.referenceDate) == "Working, gpt-6.2-sol, 3m, Level 2, parent parser-review, details collapsed")
-        #expect(row.modelText == "gpt-6.2-sol")
+        #expect(row.accessibilityValue(at: Self.referenceDate) == "Working, 3m, Level 2, parent parser-review, details collapsed")
         #expect(row.effortText == nil)
         #expect(row.accessibilityLocation == "Level 2, parent parser-review, details collapsed")
         c.handle(.space)
@@ -434,6 +444,7 @@ import Testing
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession(session.id)
         let tree = AgentTreeLayout(session: session, disclosure: disclosure)
+        #expect(tree.summaryText == "1 agent working")
         #expect(tree.rows.map(\.name) == ["Review the patch"])
         let row = try #require(tree.rows.first)
         #expect(row.startedAt == nil)
@@ -446,7 +457,7 @@ import Testing
         #expect(AgentTreeLayout(session: session, disclosure: disclosure).targets.isEmpty)
     }
 
-    @Test func codexDetailsUseTheSameDistinctIDSuffixesAsTheirLabels() {
+    @Test func unnamedCodexWorkersKeepDistinctLabelsAndTargets() {
         var session = AgentSession(id: "tree", at: Self.referenceDate)
         session.agent = "codex"
         session.subagents = [
@@ -458,7 +469,12 @@ import Testing
         disclosure.toggleSession(session.id)
         let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
         #expect(Set(rows.map(\.name)) == ["Subagent a123456", "Subagent b123456", "Subagent abcdef"])
-        #expect(Set(rows.map(\.detailText)) == ["Thread a123456", "Thread b123456", "Thread abcdef"])
+        #expect(Set(rows.map(\.target)) == [
+            .agentNode(session: "tree", agent: "first-a123456"),
+            .agentNode(session: "tree", agent: "second-b123456"),
+            .agentNode(session: "tree", agent: "third-abcdef"),
+        ])
+        #expect(rows.allSatisfy { $0.detailText == "No activity details" })
     }
 
     @Test func snapshotsPropagateAgentFixtureFailuresBeforeWritingShots() {
@@ -614,28 +630,28 @@ import Testing
             completion(nil)
         }
         try await rig.waitForUpdate { rig.frame(root) != nil }
-        let summary = try accessibilityButton("Show 6 agents", in: hosted)
-        #expect(summary.value == "Collapsed")
+        let summary = try accessibilityButton("Show agent rows", in: hosted)
+        #expect(summary.value == "Collapsed, 6 agents working")
         #expect(!accessibilityElements(in: hosted).contains { $0.label == "test-coverage" })
         try #require(summary.press())
         try await rig.waitForUpdate { rig.frame(coverage) != nil && rig.frame(fixtures) != nil }
-        let expanded = try accessibilityButton("Hide 6 agents", in: hosted)
-        #expect(expanded.value == "Expanded")
+        let expanded = try accessibilityButton("Hide agent rows", in: hosted)
+        #expect(expanded.value == "Expanded, 6 agents working")
         let child = try accessibilityButton("test-coverage", in: hosted)
-        #expect(child.value == "Working, gpt-6.2-sol, 3m, Level 2, parent parser-review, details collapsed")
+        #expect(child.value == "Working, 3m, Level 2, parent parser-review, details collapsed")
         let nestedY = try #require(rig.frame(fixtures)?.minY)
         try #require(child.press())
         try await rig.waitForUpdate { rig.frame(fixtures).map { $0.minY > nestedY } ?? false }
         let opened = try accessibilityButton("test-coverage", in: hosted)
-        #expect(opened.value == "Working, gpt-6.2-sol, 3m, Level 2, parent parser-review, details expanded")
+        #expect(opened.value == "Working, 3m, Level 2, parent parser-review, details expanded, gpt-6.2-sol · Read · ParserTests.swift")
         #expect(rig.controller.ui.agentTree.openSessions["tree"] == ["tests"])
         #expect(rig.controller.ui.mode == .expanded)
 
-        let hide = try accessibilityButton("Hide 6 agents", in: hosted)
+        let hide = try accessibilityButton("Hide agent rows", in: hosted)
         try #require(hide.press())
         try await rig.waitForUpdate { rig.frame(coverage) == nil }
-        let collapsed = try accessibilityButton("Show 6 agents", in: hosted)
-        #expect(collapsed.value == "Collapsed")
+        let collapsed = try accessibilityButton("Show agent rows", in: hosted)
+        #expect(collapsed.value == "Collapsed, 6 agents working")
         #expect(!accessibilityElements(in: hosted).contains { $0.label == "test-coverage" })
         #expect(rig.controller.ui.agentTree.openSessions.isEmpty)
         #expect(jumps.isEmpty)

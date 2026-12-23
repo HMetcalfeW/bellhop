@@ -33,13 +33,14 @@ import Testing
         #expect(Set(irisTree.rows.filter(\.isOpen).map(\.id)) == ["review", "tests", "fixtures", "ux"])
         let fixtures = try #require(irisTree.rows.first { $0.id == "fixtures" })
         #expect(fixtures.detailText.contains("gpt-6.2-sol-experimental-preview-2026"))
-        #expect(fixtures.modelText?.hasSuffix("…") == true)
+        #expect(fixtures.name == "parser-fixtures")
         let ux = try #require(irisTree.rows.first { $0.id == "ux" })
         #expect(ux.detailText.contains("gpt-6.2-sol"))
 
         let waiting = try #require(shots.last)
         let session = try #require(waiting.store.sessions["tree"])
         let tree = AgentTreeLayout(session: session, disclosure: try #require(waiting.tree))
+        #expect(tree.summaryText == "1 waiting · 5 working")
         #expect(tree.rows.filter { $0.state == "Waiting" }.map(\.id) == ["tests"])
         #expect(RowText.activity(session).text == "test-coverage asks: Allow Bash?")
     }

@@ -26,9 +26,6 @@ struct AgentTreeLayout {
     static let detailHeight: CGFloat = 22
     private static let indentPerLevel: CGFloat = 14
     private static let indentBudget: CGFloat = 196
-    /// Room for real model ids, and a bound against an absurd one.
-    static let modelLimit = 32
-
     struct Row: Identifiable {
         let node: SubagentNode
         let sessionID: String
@@ -55,37 +52,29 @@ struct AgentTreeLayout {
             return "\(level), parent \(AgentTreeLayout.label(parent, harness: harness)), \(details)"
         }
 
-        /// The model's display name, whole. An id longer than `modelLimit` is cut from the end, so what
-        /// shows is always the start of the name.
-        var modelText: String? {
-            guard let label = node.agent.modelLabel else { return nil }
-            guard label.count > AgentTreeLayout.modelLimit else { return label }
-            return String(label.prefix(AgentTreeLayout.modelLimit - 1)) + "…"
-        }
-
         var effortText: String? { node.agent.effort.map { "\($0) effort" } }
 
         func accessibilityValue(at date: Date) -> String {
             let elapsed = startedAt.map { Elapsed.format(date.timeIntervalSince($0)) }
             let stale = isPossiblyStale ? RowText.possiblyStale : nil
-            return [state, stale, node.agent.modelLabel, elapsed, accessibilityLocation].compactMap { $0 }
+            return [state, stale, elapsed, accessibilityLocation, isOpen ? detailText : nil].compactMap { $0 }
                 .joined(separator: ", ")
         }
 
         var detailText: String {
             let agent = node.agent
             let activity = agent.tool.map { [$0.name, $0.summary].filter { !$0.isEmpty }.joined(separator: " · ") }
-            let role = agent.type.isEmpty || agent.type == "default" ? nil : agent.type
-            let identity = harness == "codex" ? "Thread \(agent.displayIDSuffix ?? String(agent.id.suffix(6)))" : nil
-            let text = [agent.nickname, identity, role, agent.modelLabel, effortText, activity, agent.description]
+            var shown = Set([name])
+            let text = [agent.modelLabel, effortText, Subagent.meaningful(agent.nickname),
+                        Subagent.meaningful(agent.type), activity]
                 .compactMap { $0 }
-                .filter { !$0.isEmpty && $0 != name }.joined(separator: " · ")
+                .filter { !$0.isEmpty && shown.insert($0).inserted }.joined(separator: " · ")
             return text.isEmpty ? "No activity details" : text
         }
     }
 
-    let session: AgentSession
-    let agents: [Subagent]
+    private let sessionID: String
+    let summaryText: String
     /// Whether the summary line is drawn: there are agents, and a frozen tree has room for it.
     let shows: Bool
     let isOpen: Bool
@@ -95,8 +84,18 @@ struct AgentTreeLayout {
     private let indentationStep: CGFloat
 
     init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil) {
-        self.session = session
-        agents = session.subagents.filter(\.holds)
+        sessionID = session.id
+        let agents = session.subagents.filter(\.holds)
+        let waiting = session.waitingSubagentIDs
+        let waitingCount = agents.count { waiting.contains($0.id) }
+        let workingCount = agents.count - waitingCount
+        if waitingCount == 0 {
+            summaryText = "\(RowText.agentCount(workingCount)) working"
+        } else if workingCount == 0 {
+            summaryText = "\(RowText.agentCount(waitingCount)) waiting"
+        } else {
+            summaryText = "\(waitingCount) waiting · \(workingCount) working"
+        }
         frozenHeight = frozen?.treeHeights[session.id]
         shows = !agents.isEmpty && (frozenHeight ?? Self.summaryHeight) >= Self.summaryHeight
         let details = disclosure.openSessions[session.id]
@@ -127,10 +126,14 @@ struct AgentTreeLayout {
     }
 
     static func label(_ agent: Subagent, harness: String) -> String {
-        harness == "codex" ? agent.displayLabel : RowText.agentLabel(agent)
+        if let label = Subagent.meaningful(agent.taskName) ?? Subagent.meaningful(agent.description)
+            ?? Subagent.meaningful(agent.nickname) ?? Subagent.meaningful(agent.type) {
+            return label
+        }
+        return harness == "codex" ? "Subagent \(agent.displayIDSuffix ?? String(agent.id.suffix(6)))" : "subagent"
     }
 
-    var summary: IslandTarget { .agentTree(session.id) }
+    var summary: IslandTarget { .agentTree(sessionID) }
 
     var targets: [IslandTarget] {
         shows ? [summary] + rows.map(\.target) : []
@@ -241,18 +244,9 @@ struct AgentTreeView: View {
     }
 
     private func summary(_ tree: AgentTreeLayout) -> some View {
-        let count = RowText.agentCount(tree.agents.count)
-        let names = tree.agents.prefix(2).map { AgentTreeLayout.label($0, harness: tree.session.agent) }.joined(separator: ", ")
-        return HStack(spacing: 7) {
+        HStack(spacing: 7) {
             disclosure(tree.isOpen)
-            Text(count).font(.system(size: 11, weight: .medium)).fixedSize()
-            if !tree.isOpen {
-                Text("·").accessibilityHidden(true)
-                Text(names).lineLimit(1)
-                if tree.agents.count > 2 {
-                    Text("+\(tree.agents.count - 2)").fixedSize()
-                }
-            }
+            Text(tree.summaryText).font(.system(size: 11, weight: .medium)).lineLimit(1)
             Spacer(minLength: 0)
         }
         .foregroundStyle(Theme.glanceMetadata)
@@ -262,8 +256,8 @@ struct AgentTreeView: View {
         .padding(.trailing, 10)
         .background(HoverFill(hot: ui.hovered == tree.summary))
         .islandTarget(tree.summary)
-        .accessibilityLabel(tree.isOpen ? "Hide \(count)" : "Show \(count)")
-        .accessibilityValue(tree.isOpen ? "Expanded" : "Collapsed")
+        .accessibilityLabel(tree.isOpen ? "Hide agent rows" : "Show agent rows")
+        .accessibilityValue("\(tree.isOpen ? "Expanded" : "Collapsed"), \(tree.summaryText)")
     }
 
     @ViewBuilder
@@ -280,23 +274,6 @@ struct AgentTreeView: View {
     }
 
     private func nodeRow(_ row: AgentTreeLayout.Row, indent: CGFloat, now: Date) -> some View {
-        // The model is dropped whole, never truncated, when the name needs the width: the first
-        // variant that fits is drawn, and the last variant truncates the name.
-        ViewThatFits(in: .horizontal) {
-            if row.modelText != nil { nodeContent(row, now: now, showsModel: true) }
-            nodeContent(row, now: now, showsModel: false)
-        }
-        .frame(height: AgentTreeLayout.rowHeight)
-        .padding(.leading, indent)
-        .padding(.trailing, 10)
-        .background(HoverFill(hot: ui.hovered == row.target))
-        .islandTarget(row.target)
-        .accessibilityLabel(row.name)
-        .accessibilityValue(row.accessibilityValue(at: now))
-        .accessibilityHint(row.isOpen ? "Hides agent details" : "Shows agent details")
-    }
-
-    private func nodeContent(_ row: AgentTreeLayout.Row, now: Date, showsModel: Bool) -> some View {
         let tint = gradientActive && !increasedContrast
             ? Theme.sessionStateTint(row.phase, preferences: ui.appearance.preferences) : nil
         return HStack(spacing: 7) {
@@ -312,16 +289,8 @@ struct AgentTreeView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
-                .help([row.name, row.node.agent.modelLabel].compactMap { $0 }.joined(separator: " · "))
+                .help(row.name)
             Spacer(minLength: 4)
-            if showsModel, let model = row.modelText {
-                Text(model)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.text2)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .help(row.node.agent.modelLabel ?? model)
-            }
             Text(row.stateText)
                 .font(.system(size: 11))
                 .foregroundStyle(tint.map { Color(hex: $0.label) } ?? Theme.text2.color(increased: increasedContrast))
@@ -332,6 +301,14 @@ struct AgentTreeView: View {
                 Elapsed(since: start, referenceDate: now).fixedSize()
             }
         }
+        .frame(height: AgentTreeLayout.rowHeight)
+        .padding(.leading, indent)
+        .padding(.trailing, 10)
+        .background(HoverFill(hot: ui.hovered == row.target))
+        .islandTarget(row.target)
+        .accessibilityLabel(row.name)
+        .accessibilityValue(row.accessibilityValue(at: now))
+        .accessibilityHint(row.isOpen ? "Hides agent details" : "Shows agent details")
     }
 
     private func detail(_ row: AgentTreeLayout.Row, indent: CGFloat) -> some View {
@@ -344,6 +321,7 @@ struct AgentTreeView: View {
             .frame(height: AgentTreeLayout.detailHeight)
             .padding(.leading, indent + 26)
             .padding(.trailing, 10)
+            .accessibilityHidden(true)
     }
 
     private func disclosure(_ isOpen: Bool) -> some View {
