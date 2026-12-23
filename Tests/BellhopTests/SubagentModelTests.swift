@@ -545,12 +545,14 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
 }
 
 @MainActor @Suite struct AgentTreeModelTextTests {
-    private func rows(_ agents: [Subagent], harness: String = "claude") -> [AgentTreeLayout.Row] {
+    private func rows(_ agents: [Subagent], harness: String = "claude",
+                      details: String? = nil) -> [AgentTreeLayout.Row] {
         var session = AgentSession(id: "s", at: at(0))
         session.agent = harness
         session.subagents = agents
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession("s")
+        if let details { disclosure.toggleDetail(details, in: "s") }
         return AgentTreeLayout(session: session, disclosure: disclosure).rows
     }
 
@@ -561,42 +563,30 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         return agent
     }
 
-    @Test func theModelIsShownByItsDisplayName() throws {
-        let row = try #require(rows([agent("a", model: "claude-sonnet-5-5")]).first)
-        #expect(row.modelText == "Sonnet 5.5")
-        #expect(row.accessibilityValue(at: at(1)) == "Working, Sonnet 5.5, Level 1, details collapsed")
+    @Test(arguments: ["codex", "claude"])
+    func existingTaskTextTakesPrecedenceOverRoleAndNickname(harness: String) throws {
+        var worker = agent("a")
+        worker.nickname = "Viewer"
+        #expect(try #require(rows([worker], harness: harness).first).name == "Map the timing")
+        worker.taskName = "  Audit\n springs  "
+        let row = try #require(rows([worker], harness: harness).first)
+        #expect(row.name == "Audit springs")
+        #expect(row.detailText == "Viewer · Explore")
     }
 
-    @Test func noModelMeansNoModelText() throws {
-        let row = try #require(rows([agent("a")]).first)
-        #expect(row.modelText == nil)
-        #expect(row.accessibilityValue(at: at(1)) == "Working, Level 1, details collapsed")
-    }
-
-    @Test(arguments: [(31, false), (32, false), (33, true), (80, true)])
-    func aModelIsKeptWholeUpToThirtyTwoCharactersThenCutFromTheEnd(length: Int, cut: Bool) throws {
-        // Hyphenated like a real id, ending in a character found nowhere else, so a cut that keeps the
-        // end of the id cannot pass.
-        let filler = "gpt-6.2-sol-experimental-preview-2026-" + String(repeating: "xx-", count: 40)
-        let id = String(filler.prefix(length - 1)) + "Z"
-        #expect(id.count == length)
-        let row = try #require(rows([agent("a", model: id)]).first)
-        let text = try #require(row.modelText)
-        if cut {
-            #expect(text.count == AgentTreeLayout.modelLimit)
-            #expect(text.hasSuffix("…"))
-            #expect(text.hasPrefix("gpt-6.2-sol-experimental"))
-            #expect(text == String(id.prefix(AgentTreeLayout.modelLimit - 1)) + "…")
-            #expect(!text.contains("Z") && text.filter { $0 == "…" }.count == 1)
-        } else {
-            #expect(text == id)
-        }
-        #expect(row.accessibilityValue(at: at(1)).contains(id))
-    }
-
-    @Test func aShortOrDisplayNamedModelIsNeverCut() throws {
-        let row = try #require(rows([agent("a", model: "claude-opus-5-5")]).first)
-        #expect(row.modelText == "Opus 5.5")
+    @Test(arguments: ["codex", "claude"])
+    func unavailableTitleFallsBackToKnownWorkerName(harness: String) throws {
+        var worker = agent("019aaa00-0000-0000-0000-000000111222")
+        worker.taskName = "default"
+        worker.description = "  "
+        worker.nickname = "Viewer"
+        #expect(try #require(rows([worker], harness: harness).first).name == "Viewer")
+        worker.nickname = nil
+        #expect(try #require(rows([worker], harness: harness).first).name == "Explore")
+        worker.type = "default"
+        let unnamed = try #require(rows([worker], harness: harness).first)
+        #expect(unnamed.name == (harness == "codex" ? "Subagent 111222" : "subagent"))
+        #expect(unnamed.detailText == "No activity details")
     }
 
     @Test func theMainRowKeepsItsOwnMiddleCut() {
@@ -607,50 +597,166 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(text.contains("…") && text.hasSuffix(String(id.suffix(8))))
     }
 
-    @Test func theDetailNamesTheModelAfterTheRoleAndBeforeTheEffort() throws {
-        var withTool = agent("a", model: "claude-haiku-5-5", effort: "high")
-        withTool.tool = ToolActivity(name: "Grep", summary: "foo")
-        let row = try #require(rows([withTool]).first)
-        #expect(row.detailText == "Explore · Haiku 5.5 · high effort · Grep · foo")
-        let noEffort = try #require(rows([agent("b", model: "claude-haiku-5-5")]).first)
-        #expect(noEffort.detailText == "Explore · Haiku 5.5")
+    @Test func theModelAndEffortAreAnnouncedOnlyInTheDisclosure() throws {
+        var worker = agent("a", model: "claude-haiku-5-5", effort: "high")
+        worker.tool = ToolActivity(name: "Grep", summary: "foo")
+        let collapsed = try #require(rows([worker]).first)
+        #expect(collapsed.accessibilityValue(at: at(1)) == "Working, Level 1, details collapsed")
+        let opened = try #require(rows([worker], details: worker.id).first)
+        #expect(opened.detailText == "Haiku 5.5 · high effort · Explore · Grep · foo")
+        #expect(opened.accessibilityValue(at: at(1)) == "Working, Level 1, details expanded, \(opened.detailText)")
     }
 
-    @Test func theDetailShowsTheWholeModelEvenWhenTheRowCutsIt() throws {
-        let id = "gpt-6.2-sol-experimental-preview-2026"
-        let row = try #require(rows([agent("a", model: id)]).first)
-        #expect(row.modelText != id)
-        #expect(row.detailText == "Explore · \(id)")
-    }
-
-    @Test func aCodexWorkerDetailPutsTheModelAfterTheThreadAndRole() throws {
-        var worker = agent("019aaa111222", model: "gpt-6.1-mini")
+    @Test func theDetailLeadsWithTheWholeModelAndOmitsTechnicalIdentityForNamedWorkers() throws {
+        let model = "gpt-6.2-sol-experimental-preview-2026"
+        var worker = agent("019aaa111222", model: model)
+        worker.nickname = model
         worker.displayIDSuffix = "111222"
-        worker.taskName = "docs"
-        worker.type = "worker"
+        worker.taskName = "Review release notes"
+        worker.type = "Explore"
         let row = try #require(rows([worker], harness: "codex").first)
-        #expect(row.detailText == "Thread 111222 · worker · gpt-6.1-mini · Map the timing")
+        #expect(row.name == "Review release notes")
+        #expect(row.detailText == "\(model) · Explore")
     }
 
-    @Test func effortGoesInTheDetailAfterTheRoleAndBeforeTheActivity() throws {
-        var withTool = agent("a", model: "claude-haiku-5-5", effort: "high")
-        withTool.tool = ToolActivity(name: "Grep", summary: "foo")
-        let row = try #require(rows([withTool]).first)
-        #expect(row.effortText == "high effort")
-        #expect(row.detailText == "Explore · Haiku 5.5 · high effort · Grep · foo")
+    @Test func duplicateVisibleCodexNamesGetDistinctDetails() throws {
+        var first = agent("019aaa00-0000-0000-0000-000001000001")
+        var second = agent("019aaa00-0000-0000-0000-000002000002")
+        let visibleTitle = String(repeating: "Review ", count: 6)
+        first.taskName = visibleTitle + "parser"
+        second.taskName = visibleTitle + "fixtures"
+        var unique = agent("worker-3000003")
+        unique.taskName = "Verify replay"
+        var hidden = agent("worker-4000004")
+        hidden.taskName = unique.taskName
+        hidden.holds = false
+
+        let shown = rows([first, second, unique, hidden], harness: "codex", details: first.id)
+        let firstRow = try #require(shown.first { $0.id == first.id })
+        let secondRow = try #require(shown.first { $0.id == second.id })
+        let uniqueRow = try #require(shown.first { $0.id == unique.id })
+        #expect(firstRow.name != secondRow.name)
+        #expect(firstRow.detailText == "Explore · Thread 000001")
+        #expect(secondRow.detailText == "Explore · Thread 000002")
+        #expect(uniqueRow.detailText == "Explore")
+        #expect(firstRow.accessibilityValue(at: at(1)).contains("Thread 000001"))
+        #expect(!secondRow.accessibilityValue(at: at(1)).contains("Thread"))
     }
 
-    @Test func theDetailHasNoEffortWhenNoneIsKnown() throws {
-        let row = try #require(rows([agent("a", model: "claude-haiku-5-5")]).first)
-        #expect(row.effortText == nil)
-        #expect(row.detailText == "Explore · Haiku 5.5")
+    @Test func duplicateClaudeNamesGetDistinctDetailsWithoutShowingOpaqueIDs() throws {
+        let first = Subagent(id: "private-first-id", type: "Explore", description: nil)
+        let second = Subagent(id: "private-second-id", type: "Explore", description: nil)
+        let shown = rows([first, second], harness: "claude", details: first.id)
+        let firstRow = try #require(shown.first { $0.id == first.id })
+        let secondRow = try #require(shown.first { $0.id == second.id })
+        #expect(firstRow.name == secondRow.name)
+        #expect(Set(shown.map(\.detailText)) == ["Row 1", "Row 2"])
+        #expect(firstRow.accessibilityValue(at: at(1)).contains(firstRow.detailText))
+        #expect(!secondRow.accessibilityValue(at: at(1)).contains(secondRow.detailText))
     }
 
-    @Test func theDetailHasNoModelSegmentWhenTheSubagentHasNone() throws {
-        let row = try #require(rows([agent("a", effort: "high")]).first)
-        #expect(row.modelText == nil)
-        #expect(row.detailText == "Explore · high effort")
-        #expect(try #require(rows([agent("b")]).first).detailText == "Explore")
+    @Test func wideJapaneseNamesThatClipGetDistinctDetails() throws {
+        let shared = String(repeating: "応答画面の表示確認", count: 3) + "の詳細"
+        let first = Subagent(id: "first", type: "Explore", description: shared + "入力")
+        let second = Subagent(id: "second", type: "Explore", description: shared + "結果")
+        let shown = rows([first, second], details: second.id)
+        #expect(Set(shown.map(\.detailText)) == ["Explore · Row 1", "Explore · Row 2"])
+        let selected = try #require(shown.first { $0.isOpen })
+        #expect(selected.fullName == second.description)
+        #expect(selected.accessibilityValue(at: at(1)).contains("Row 2"))
+    }
+
+    @Test(arguments: [2, 12, 13, 14, 16])
+    func nestedStaleWorkersWithWideSharedPrefixesUseTheirThreadSuffixes(depth: Int) {
+        let shared = switch depth {
+        case 2: String(repeating: "W", count: 25)
+        case 13, 14: "応答画"
+        default: "応答画面確認"
+        }
+        let ancestors = (0..<depth).map { index in
+            Subagent(id: "ancestor-\(index)", type: "worker", description: "Ancestor task \(index)",
+                     parentID: index == 0 ? nil : "ancestor-\(index - 1)")
+        }
+        let first = Subagent(id: "019aaa00-0000-0000-0000-000001000001", type: "worker",
+                             description: shared + "入力", parentID: ancestors.last?.id)
+        let second = Subagent(id: "019aaa00-0000-0000-0000-000002000002", type: "worker",
+                              description: shared + "結果", parentID: ancestors.last?.id)
+        var session = AgentSession(id: "s", at: at(0))
+        session.agent = "codex"
+        let requests = [first, second].map { worker in
+            CodexSubagents.Request(id: worker.id, time: at(0), attention: .init(kind: .permission, title: "Allow Bash?"),
+                                   briefIdentity: UUID(), possiblyStale: true)
+        }
+        session.replaceCodexSubagents(ancestors + [first, second], requests: requests, questions: [],
+                                      possiblyStaleWorkerIDs: [first.id, second.id], at: at(0))
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        let shown = AgentTreeLayout(session: session, disclosure: disclosure).rows.filter { $0.depth == depth }
+        #expect(shown.allSatisfy { $0.stateText == "Waiting · Possibly stale" })
+        #expect(Set(shown.map(\.detailText)) == ["worker · Thread 000001", "worker · Thread 000002"])
+    }
+
+    @Test func anOpenWorkerKeepsItsTargetWhenItsRowNumberChanges() throws {
+        let first = Subagent(id: "first", type: "Explore", description: nil)
+        let second = Subagent(id: "second", type: "Explore", description: nil)
+        let incoming = Subagent(id: "new", type: "Explore", description: nil)
+        var session = AgentSession(id: "s", at: at(0))
+        session.agent = "claude"
+        session.subagents = [first, second]
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        disclosure.toggleDetail(first.id, in: session.id)
+        let before = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        let originallyOpen = try #require(before.first { $0.isOpen })
+        #expect(originallyOpen.detailText == "Row 1")
+
+        session.subagents.insert(incoming, at: 0)
+        let after = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        #expect(after.filter(\.isOpen).map(\.target) == [originallyOpen.target])
+        #expect(after.first { $0.isOpen }?.detailText == "Row 2")
+        #expect(after.first?.isOpen == false)
+    }
+
+    @Test func anUnknownCodexIdentityUsesTheGenericLabelAndRowNumber() throws {
+        let worker = Subagent(id: "opaque-worker", type: "default", description: nil, displayIDSuffix: "worker")
+        let row = try #require(rows([worker], harness: "codex", details: worker.id).first)
+        #expect(row.fullName == "Subagent")
+        #expect(row.detailText == "Row 1")
+        #expect(row.accessibilityValue(at: at(1)) == "Working, Level 1, details expanded, Row 1")
+    }
+
+    @Test func rolloutPathIdentitiesUseDistinctCanonicalThreadSuffixes() throws {
+        let first = "/private/rollout-00000000-0000-0000-0000-000001000000.jsonl"
+        let second = "/private/rollout-00000000-0000-0000-0000-000002000000.jsonl"
+        let unknown = "/private/rollout-incomplete.jsonl"
+        let agents = [first, second, unknown].map { Subagent(id: $0, type: "worker", description: nil) }
+        let shown = rows(agents, harness: "codex", details: first)
+        let firstRow = try #require(shown.first { $0.id == first })
+        let secondRow = try #require(shown.first { $0.id == second })
+        let unknownRow = try #require(shown.first { $0.id == unknown })
+        #expect(firstRow.detailText == "Thread 1000000")
+        #expect(secondRow.detailText == "Thread 2000000")
+        #expect(unknownRow.detailText.hasPrefix("Row "))
+        #expect(shown.allSatisfy { row in
+            [row.fullName, row.detailText, row.accessibilityValue(at: at(1))].allSatisfy {
+                !$0.contains("/private") && !$0.contains(".jsonl")
+            }
+        })
+    }
+
+    @Test func aSharedShortThreadSuffixFallsBackToDistinctRowNumbers() {
+        let first = Subagent(id: "019aaa01-0000-0000-0000-000001000001", type: "worker", description: nil)
+        let second = Subagent(id: "019aaa02-0000-0000-0000-000001000001", type: "worker", description: nil)
+        let shown = rows([first, second], harness: "codex")
+        #expect(Set(shown.map(\.detailText)) == ["Row 1", "Row 2"])
+    }
+
+    @Test func theDetailOnlyIncludesKnownMetadata() throws {
+        let modelOnly = try #require(rows([agent("a", model: "claude-haiku-5-5")]).first)
+        #expect(modelOnly.detailText == "Haiku 5.5 · Explore")
+        let effortOnly = try #require(rows([agent("b", effort: "high")]).first)
+        #expect(effortOnly.detailText == "high effort · Explore")
+        #expect(try #require(rows([agent("c")]).first).detailText == "Explore")
     }
 
     @Test func theLayoutConstantsAreUnchanged() {
