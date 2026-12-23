@@ -46,6 +46,8 @@ private func send(_ text: String, to path: String, afterConnect: () -> Void = {}
 private func connect(to path: String) -> Int32? {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
+    var noSigPipe: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)
@@ -701,6 +703,69 @@ private let neverTimesOut: TimeInterval = 3_600
         #expect(received.numbers == Array(0..<15))
     }
 
+    @Test(arguments: [15, 40], [false, true])
+    @MainActor func deliveryReplayWithApproval(clients: Int, waiterFirst: Bool) async throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let replay = DeliveryReplay(in: directory)
+        defer { replay.stop() }
+        try await replay.start()
+
+        let middle = clients / 2
+        var peers: [Int32] = []
+        defer { peers.forEach { close($0) } }
+        for _ in 0..<clients {
+            peers.append(try replay.connectEvent())
+        }
+        // Finish later senders in reverse order. Leave the permission and final frame in our hands
+        // so both approval arrival orders take place before the burst can finish.
+        for index in (1..<(clients - 1)).reversed() where index != middle {
+            try replay.sendEvent(index, to: peers[index])
+        }
+        try #require(await approvalEventually {
+            let state = replay.server.stateSnapshot
+            return state.inFlight == min(clients, replay.server.maxConcurrentConnections) && state.totalRawBytes > 0
+        })
+        #expect(replay.delivered == [-1])
+        try replay.sendEvent(0, to: peers[0])
+        try await replay.waitForEvent(middle - 1)
+
+        if !waiterFirst {
+            try replay.sendPermission(middle, to: peers[middle])
+            try await replay.waitForEvent(middle)
+            #expect(replay.phase == .attention)
+            #expect(replay.requests.isEmpty)
+        }
+        let waiter = try replay.sendWaiter()
+        defer { close(waiter) }
+        let request = try await replay.waitForRequest(from: waiter)
+        if waiterFirst {
+            #expect(replay.delivered == Array(-1..<middle))
+            #expect(replay.phase == .working)
+            try replay.sendPermission(middle, to: peers[middle])
+        }
+        try replay.sendEvent(clients - 1, to: peers[clients - 1])
+        try await replay.waitForEvent(clients - 1)
+        #expect(replay.server.stateSnapshot.inFlight == 0)
+        // All deliveries have been scheduled by the I/O queue. Let any extra callbacks run.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(replay.delivered == Array(-1..<clients))
+        #expect(replay.store.sessions.count == clients)
+        #expect(replay.store.briefReceiptOrder == UInt64(clients + 1))
+        #expect(replay.requests == [request])
+        #expect(replay.phase == .attention)
+
+        try #require(replay.wiring.path.localApprovals.decide(request.id, .deny))
+        try await replay.expectSingleDenial(on: waiter)
+        #expect(!replay.wiring.path.localApprovals.decide(request.id, .deny))
+        #expect(replay.requests.isEmpty)
+        #expect(replay.offers == 1)
+        #expect(replay.phase == .working)
+        replay.report(clients: clients, waiterFirst: waiterFirst)
+    }
+
     @Test func oneFrameDecodeBackpressureAndSymmetricFlowControlResumePausedReadersAndAccept() throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
@@ -1027,6 +1092,217 @@ private let neverTimesOut: TimeInterval = 3_600
         server.stop()
         #expect(server.listenerDescriptor == -1)
         #expect(fileMode(path) == nil)
+    }
+}
+
+@MainActor
+private final class DeliveryReplay {
+    private static let sessionID = "replay-approval"
+    private static let tool = "Bash"
+    private static let input = ["command": "printf fixture"]
+    private let directory: String
+    private let defaults = PrivateDefaults()
+    private let observed = ReplayTimings.enabled
+    private var timings = ReplayTimings()
+    private var connectStarts: [UInt64] = []
+    private var acceptedAt: (() -> [UInt64])?
+    private var waiterStarted: UInt64?
+    private(set) var delivered: [Int] = []
+    private(set) var offers = 0
+    let store: SessionStore
+    let wiring: ApprovalWiring
+    lazy var server = makeServer()
+
+    var phase: Phase? { store.sessions[Self.sessionID]?.phase }
+    var requests: [LocalRequest] { wiring.coordinator.localRequests }
+    private var eventSocket: String { directory + "/e.sock" }
+    private var decisionSocket: String { directory + "/d.sock" }
+
+    init(in directory: String) {
+        _ = TestEnv.support
+        self.directory = directory
+        // Leave checkout and title lookup out of the delivery timing.
+        store = SessionStore(metadataWork: { _ in })
+        store.clock = { at(100) }
+        store.exactProcessStartLookup = { _ in nil }
+        let clock = ManualScheduler()
+        let presence = SettablePresence()
+        let phone = PhoneNotifications(secrets: MemorySecretStore(), presence: presence, clock: clock,
+                                       makeTransport: { _, _ in FakeRelayTransport() }, audit: { _ in })
+        let controls = fakeLocalApproval()
+        controls.set(true, .claude)
+        var limits = DecisionServer.Limits()
+        limits.deadline = { _, _, _ in {} }
+        wiring = ApprovalWiring(
+            store: store, controls: controls, notifications: phone, presence: presence, clock: clock,
+            socketPath: directory + "/d.sock", sleep: { try await clock.sleep($0) },
+            randomBytes: { Data(repeating: 1, count: $0) }, limits: limits, audit: { _ in })
+        wiring.observe(changed: { [weak self] requests in
+            guard let self, !requests.isEmpty else { return }
+            self.offers += 1
+            if let start = self.waiterStarted {
+                self.timings.record("delivery.waiter-to-offer", nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
+            }
+        })
+    }
+
+    private func makeServer() -> EventServer {
+        let eventServer = EventServer(path: eventSocket, defaults: defaults.defaults) { [weak self] event in
+            self?.receive(event)
+        }
+        eventServer.deadline = { _, _, _ in {} }
+        if observed {
+            let acceptLock = NSLock()
+            var accepts: [UInt64] = []
+            eventServer.afterAccept = { _ in
+                let accepted = DispatchTime.now().uptimeNanoseconds
+                acceptLock.withLock { accepts.append(accepted) }
+            }
+            acceptedAt = { acceptLock.withLock { Array(accepts.dropFirst()) } }
+            eventServer.decodePayload = { bytes in
+                let start = DispatchTime.now().uptimeNanoseconds
+                guard var decoded = EventServer.defaultDecode(bytes) else { return nil }
+                let end = DispatchTime.now().uptimeNanoseconds
+                decoded["replayDecodeTiming"] = (start, end)
+                return decoded
+            }
+        }
+        return eventServer
+    }
+
+    private func receive(_ incoming: [String: Any]) {
+        let arrived = observed ? DispatchTime.now().uptimeNanoseconds : 0
+        var event = incoming
+        guard let index = event.removeValue(forKey: "replayIndex") as? Int else {
+            Issue.record("Replay event lost its sequence number")
+            return
+        }
+        let decode = observed ? event.removeValue(forKey: "replayDecodeTiming") as? (UInt64, UInt64) : nil
+        let ingestStart = observed ? DispatchTime.now().uptimeNanoseconds : 0
+        wiring.ingest(event)
+        if let (decodeStart, decodeEnd) = decode, index >= 0 {
+            timings.record("delivery.ingest", nanoseconds: DispatchTime.now().uptimeNanoseconds - ingestStart)
+            timings.record("delivery.decode", nanoseconds: decodeEnd - decodeStart)
+            // Includes the decoder's handoff through the I/O queue and the main-queue wait.
+            timings.record("delivery.decode-to-main", nanoseconds: arrived - decodeEnd)
+        }
+        delivered.append(index)
+    }
+
+    func start() async throws {
+        try #require(wiring.path.server.isListening)
+        try server.start()
+        let peer = try #require(connect(to: eventSocket))
+        defer { close(peer) }
+        try sendEnvelope("UserPromptSubmit", session: Self.sessionID, index: -1, to: peer)
+        try await waitForEvent(-1)
+        try #require(phase == .working)
+    }
+
+    func stop() {
+        server.stop()
+        wiring.path.server.stop()
+        defaults.remove()
+    }
+
+    func connectEvent() throws -> Int32 {
+        let start = observed ? DispatchTime.now().uptimeNanoseconds : 0
+        let peer = try #require(connect(to: eventSocket))
+        if observed {
+            connectStarts.append(start)
+            timings.record("delivery.connect", nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
+        }
+        return peer
+    }
+
+    func sendEvent(_ index: Int, to peer: Int32) throws {
+        try sendEnvelope("UserPromptSubmit", session: "replay-\(index)", index: index, to: peer)
+    }
+
+    func sendPermission(_ index: Int, to peer: Int32) throws {
+        try sendEnvelope("PermissionRequest", session: Self.sessionID, index: index, to: peer,
+                         extra: ["tool_name": Self.tool, "tool_input": Self.input])
+    }
+
+    private func sendEnvelope(_ name: String, session: String, index: Int, to peer: Int32,
+                              extra: [String: Any] = [:]) throws {
+        var event = envelope(name, session: session, ts: Double(index + 2), cwd: directory, extra: extra)
+        event["replayIndex"] = index
+        let bytes = try JSONSerialization.data(withJSONObject: event)
+        let start = observed ? DispatchTime.now().uptimeNanoseconds : 0
+        try writeAll(String(decoding: bytes, as: UTF8.self), to: peer)
+        try #require(shutdown(peer, SHUT_WR) == 0)
+        if observed && index >= 0 {
+            timings.record("delivery.write", nanoseconds: DispatchTime.now().uptimeNanoseconds - start)
+        }
+    }
+
+    func waitForEvent(_ index: Int) async throws {
+        try #require(await approvalEventually { delivered.contains(index) })
+    }
+
+    func sendWaiter() throws -> Int32 {
+        let line = ApprovalLines.waiter(tool: Self.tool, input: Self.input, cwd: directory, sid: Self.sessionID)
+        if observed { waiterStarted = DispatchTime.now().uptimeNanoseconds }
+        let peer = try #require(connect(to: decisionSocket))
+        do {
+            try writeAll(String(decoding: line, as: UTF8.self) + "\n", to: peer)
+            try #require(UnixSocketIO.setNonBlocking(peer, enabled: true))
+            return peer
+        } catch {
+            close(peer)
+            throw error
+        }
+    }
+
+    func waitForRequest(from peer: Int32) async throws -> LocalRequest {
+        // A refused waiter closes instead of making a request. Surface that failure without timing it out.
+        var byte: UInt8 = 0
+        try #require(await approvalEventually {
+            if !requests.isEmpty { return true }
+            let received = recv(peer, &byte, 1, MSG_PEEK)
+            return received >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        })
+        let request = try #require(requests.first)
+        #expect(request.sessionID == Self.sessionID)
+        #expect(request.tool == Self.tool)
+        return request
+    }
+
+    func expectSingleDenial(on peer: Int32) async throws {
+        let expected = Data(DecisionWire.denyLine.utf8)
+        var bytes = Data()
+        var result: UnixSocketIO.ReadChunkResult?
+        try #require(await approvalEventually {
+            let read = UnixSocketIO.readAvailableNonBlocking(peer, maxBytes: expected.count + 1 - bytes.count,
+                                                             into: &bytes)
+            if case .wouldBlock = read { return false }
+            result = read
+            return true
+        })
+        guard case .eof = result else {
+            Issue.record("The decision socket did not close after one reply")
+            return
+        }
+        #expect(bytes == expected)
+    }
+
+    func report(clients: Int, waiterFirst: Bool) {
+        guard observed else { return }
+        let accepts = acceptedAt?() ?? []
+        #expect(connectStarts.count == clients)
+        #expect(accepts.count == clients)
+        for (index, (start, accepted)) in zip(connectStarts, accepts).enumerated() {
+            // The incomplete first frame keeps the initial connections in flight until the fixture releases it.
+            let label: StaticString = index < server.maxConcurrentConnections
+                ? "delivery.connect-to-accept" : "delivery.connect-to-accept.held"
+            timings.record(label, nanoseconds: accepted - start)
+        }
+        timings.count("delivery.clients", total: clients)
+        timings.count("delivery.waiter-first", total: waiterFirst ? 1 : 0)
+        timings.count("delivery.events", total: delivered.count - 1)
+        timings.count("delivery.offers", total: offers)
+        timings.report()
     }
 }
 

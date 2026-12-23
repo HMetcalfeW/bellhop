@@ -81,6 +81,35 @@ process limit ("fork failed: resource temporarily unavailable"). Two at a time i
 - A new script gets a `scripts/test-<name>.sh`, wired into `scripts/test.sh`, that uses fakes or a
   throwaway repo in a temp directory.
 
+### Responsiveness replay
+
+Use the same Mac and release configuration for paired runs on the baseline and candidate, and repeat
+each pair to see how much the timings vary. Record both tested revisions and the Mac and macOS version.
+
+```sh
+BELLHOP_REPLAY=1 BELLHOP_SWIFTPM_FLAGS='-c release --no-parallel' \
+  scripts/test.sh unit --filter 'ResponsivenessReplayTests|LayoutReplayTests|deliveryReplayWithApproval'
+```
+
+The script isolates the test homes. The fixtures use fixed session data, simulated process facts and
+temporary sockets. The delivery replay holds the first client's frame in 15- and 40-client bursts and
+exercises both arrival orders for the approval. `delivery.connect-to-accept` covers the initial
+connections up to the event server's active cap of 16. `delivery.connect-to-accept.held` includes the
+fixture's deliberate backpressure after that cap. No live UI, provider, or process scan is involved.
+
+Read sample count, median, p95, and maximum by stage. Layout samples time row construction and body
+sizing separately. The `fixture-first` series records the first layout of each session-count fixture
+in the shared process. The `warm-open` series recalculates the initial layout with a new island state
+in each remaining iteration. Layout and main-queue timings are proxies for parts of the work before
+a visible frame.
+
+The store replay discards one warm-up per arm, then reports four pairs with alternating order.
+Compare `whole-workload` with timing probes on and off to estimate their overhead. Both arms include
+event generation, rollout writes, observation tracking, fixture metadata, state capture and workload
+assertions. Replay construction, cleanup, paired outcome assertions and reporting are outside the
+timer. `invalidating-operations` counts replay operations that triggered the store observer at
+least once. With `BELLHOP_REPLAY` unset, CI checks fixture outcomes without elapsed-time thresholds.
+
 ### Running the app and snapshots
 
 Run Bellhop only as `--snapshot <dir>`. Any other launch (even `--help`) starts a second island

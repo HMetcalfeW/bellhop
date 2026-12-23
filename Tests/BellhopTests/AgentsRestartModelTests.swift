@@ -628,6 +628,89 @@ private let everyRestartAction: [AgentsAction] = [
         #expect(ask.detail == "Stops it, then resumes it in a new Terminal window. Anything typed but not sent is lost.")
     }
 
+    @Test func shortenedTitlesKeepDistinctNamesThroughConfirmationAndOutcome() throws {
+        let heading = "Refactor the Codex hook installer to preserve user hooks and back up config in"
+        var alpha = restartClaude("alpha"), omega = restartClaude("omega")
+        alpha.title = heading + " Settings"
+        omega.title = heading + " Finder"
+        omega.tty = "/dev/ttys002"
+        let fakes = AgentsRestartFakes([alpha, omega])
+        let page = agentsRestartPage(fakes)
+        let lines = page.restartLines
+        #expect(lines.map(\.title) == [heading + "…", heading + "…"])
+        #expect(lines.map(\.titleSuffix) == ["ttys001", "ttys002"])
+        #expect(lines.map { $0.buttons.first?.action } == [.restart(alpha.id), .restart(omega.id)])
+        #expect(lines.map(\.spoken) == ["Claude Code session \(heading)… · ttys001, idle",
+                                      "Claude Code session \(heading)… · ttys002, idle"])
+
+        page.perform(.restart(omega.id))
+        let question = "Restart \"\(heading)… · ttys002\"?"
+        #expect(page.restartLines.first { $0.id == omega.id }?.question?.text == question)
+        fakes.sessions.removeAll { $0.id == alpha.id }
+        #expect(page.restartLines.first?.question?.text == question)
+        page.perform(.confirmRestart)
+        let stop = try #require(fakes.stops.first)
+        fakes.sessions.removeAll()
+        stop.done(.exited)
+        #expect(page.restartLines.first?.namedTitle == "\(heading)… · ttys002")
+        #expect(fakes.resumes.first?.entry.title == heading + "…")
+    }
+
+    @Test func restartLabelsFallBackToLocalNumbersWhenIdentifiersAreUnusable() {
+        let title = String(repeating: "Check the current release ", count: 5)
+        var alpha = restartClaude("shared-restart-alpha"), omega = restartClaude("shared-restart-omega")
+        alpha.title = title
+        omega.title = title
+        alpha.tty = "ttys001\u{202E}"
+        omega.tty = "ttys001\u{001B}"
+        let page = agentsRestartPage(AgentsRestartFakes([alpha, omega]))
+        #expect(page.restartLines.map(\.titleSuffix) == ["Session 1", "Session 2"])
+    }
+
+    @Test func differentShortenedTitlesGetVisibleIdentifiersBeforeWidthTruncation() throws {
+        let heading = "Rework the quarterly reconciliation export so that every ledger line keeps "
+        var alpha = restartClaude("alpha"), omega = restartClaude("omega")
+        alpha.title = heading + "VAT before we publish it"
+        omega.title = heading + "tax before we publish it"
+        omega.tty = "ttys002"
+        let page = agentsRestartPage(AgentsRestartFakes([alpha, omega]))
+        let lines = page.restartLines
+        #expect(lines.count == 2 && lines.allSatisfy(\.titleIsShortened))
+        #expect(Set(lines.map(\.title)).count == 2)
+        #expect(lines.map(\.titleSuffix) == ["ttys001", "ttys002"])
+        page.perform(.restart(omega.id))
+        let question = try #require(page.restartLines.first { $0.id == omega.id }?.question)
+        #expect(question.text.hasSuffix(" · ttys002\"?"))
+    }
+
+    @Test func aFailedLiveRestartUsesTheCurrentTitleAfterSmartTitlesClearAndRename() throws {
+        var alpha = restartClaude("alpha"), omega = restartClaude("omega")
+        alpha.title = nil
+        alpha.smartTitle = String(repeating: "Generated release checklist ", count: 4)
+        omega.tty = "ttys002"
+        let fakes = AgentsRestartFakes([alpha, omega])
+        fakes.preflightIssue = .unsafePath
+        let page = agentsRestartPage(fakes)
+        page.perform(.restart(alpha.id))
+        page.perform(.confirmRestart)
+        #expect(page.restart.progress(for: alpha.id) == .failed(.preflight(.unsafePath)))
+        #expect(page.restartLines.first?.titleSuffix == "ttys001")
+
+        fakes.update(alpha.id) { $0.clearSmartText() }
+        page.settingsDidOpen()
+        let cleared = try #require(page.restartLines.first)
+        #expect(cleared.title == "New session" && cleared.titleSuffix == nil)
+        #expect(cleared.spoken.hasPrefix("Claude Code session New session, failed"))
+        #expect(cleared.buttons.first?.action == .restart(alpha.id))
+
+        fakes.update(alpha.id) { $0.title = "Renamed in Terminal" }
+        page.settingsDidOpen()
+        #expect(page.restartLines.first?.spoken.hasPrefix("Claude Code session Renamed in Terminal, failed") == true)
+        page.perform(.restart(alpha.id))
+        #expect(page.restartLines.first?.question?.text == "Restart \"Renamed in Terminal\"?")
+        #expect(fakes.stops.isEmpty)
+    }
+
     @Test("every failure has its words, its dot and its buttons", arguments: [
         (RestartFailure.didNotExit, "Asked it to stop, but it is still running. Nothing more was sent.", AgentsDot.amber, ["Restart"]),
         (.changed, "It started working again, so Bellhop left it alone.", .amber, ["Restart"]),

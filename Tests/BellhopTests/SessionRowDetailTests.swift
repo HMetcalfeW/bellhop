@@ -92,6 +92,7 @@ import Testing
                 == Metrics.contentHeight([session], [], frozen: frozen, detail: .standard, now: now) + SessionRowLayout.line)
 
         let names = rowNames(SessionListRow(session: session, readout: readout, ui: ui, layout: layout), height: layout.height)
+        #expect(names.contains { $0.contains("Check keyboard navigation when several sessions ask a question at the same time…") })
         #expect(names.contains { $0.contains("Requested edit IslandView.swift") })
         #expect(names.contains { $0.contains("Bellhop") })
         #expect(names.contains { $0.contains("Working") })
