@@ -276,7 +276,7 @@ Right-click (or Control-click) the island for **Agent connections…**, **Play S
 ### Share counts only
 
 For a presentation or screen share, right-click the island and choose **Share Counts Only**.
-On a display without a notch, the same option is in the context menu of Bellhop’s menu bar icon.
+If none of your active displays has a notch, right-click Bellhop’s menu bar icon for the same option.
 With the island open and focused, you can also press
 **Command-Shift-P**. Bellhop shows the number of pending sessions and hides work details,
 including questions, approval requests and signals. This setting applies to Bellhop’s own display
@@ -284,7 +284,7 @@ and stays on when you quit or relaunch it.
 
 To bring back details, open the counts-only island and click **Restore Details**, or choose it
 from the context menu. The island closes. Press **Control-Option-B** or click the notch to reopen
-it. On a display without a notch, click Bellhop’s menu bar icon to reopen it.
+it. If none of your active displays has a notch, click Bellhop’s menu bar icon to reopen it.
 
 ### Agent settings
 
