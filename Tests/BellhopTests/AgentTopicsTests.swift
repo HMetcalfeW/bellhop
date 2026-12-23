@@ -65,6 +65,101 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     AgentsTopic.allCases.filter { $0 != .more }.map { (harness, $0) }
 }
 
+@Suite struct AgentTopicsSearchTests {
+    @Test func searchMatchesFoldedSettingsExplanationsAndIndividualInstances() {
+        let source = snap(.claude, [
+            reading("claude.effort", .string("high"), instance: "claude-fable-5-2"),
+            reading("claude.effort", .string("xhigh"), instance: "claude-opus-5-5"),
+        ])
+        func rows(_ query: String) -> [HarnessRowID] {
+            AgentTopics.search(AgentSettingsFilter(query: query), in: source, stale: false).flatMap { $0.rows.map(\.id) }
+        }
+        #expect(page(.model, .claude).folded.contains { $0.id == HarnessRowID("claude.fallback") })
+        #expect(rows("  FIRST one IS unavailable  ") == [HarnessRowID("claude.fallback")])
+        #expect(rows("fable reasoning") == [HarnessRowID("claude.effort", "claude-fable-5-2")])
+        #expect(rows("auto compact not-a-setting").isEmpty)
+        #expect(rows("sandbox network") == [HarnessRowID("claude.sandboxNetwork")])
+        #expect(rows("must refuse") == [AgentTopics.rulesRow])
+        let privacy = AgentTopics.search(AgentSettingsFilter(query: "privacy"), in: source, stale: false)
+        #expect(privacy.first { $0.topic == .privacy }?.rows.map(\.id).contains(HarnessRowID("claude.retention")) == true)
+    }
+
+    @Test func configuredKeepsExplicitFalseEmptyAndIgnoredValuesAtTheirOwnSetting() {
+        let source = snap(.claude, [
+            reading("claude.fast", .bool(false)),
+            reading("claude.plugins", .list([])),
+            reading("claude.deny", .list([])),
+            reading("claude.effortAll", nil, layers: [HarnessLayerValue(layer: .user, value: .string("high"), ignored: true)]),
+            reading("claude.effort", .string("high"), instance: "claude-fable-5-2"),
+            reading("claude.effort", nil, instance: "claude-opus-5-5"),
+        ])
+        let filter = AgentSettingsFilter(configuredOnly: true)
+        let rows = AgentTopics.search(filter, in: source, stale: false).flatMap(\.rows)
+        #expect(Set(rows.map(\.id)) == [
+            HarnessRowID("claude.fast"), HarnessRowID("claude.plugins"), AgentTopics.rulesRow,
+            HarnessRowID("claude.effortAll"), HarnessRowID("claude.effort", "claude-fable-5-2"),
+        ])
+        #expect(rows.allSatisfy { $0.row.control == nil })
+        #expect(rows.first { $0.id == HarnessRowID("claude.fast") }?.row.value == "Off")
+        #expect(rows.first { $0.id == AgentTopics.rulesRow }?.row.valueIsUnset == false)
+
+        let both = AgentSettingsFilter(query: "effort reasoning", configuredOnly: true)
+        let matches = AgentTopics.search(both, in: source, stale: false).flatMap { $0.rows.map(\.id) }
+        #expect(matches == [HarnessRowID("claude.effort", "claude-fable-5-2")])
+    }
+
+    @Test func directMatchesTakePriorityWithoutLosingTopicAndMixedQueries() {
+        let source = snap(.claude, [reading("claude.effort", .string("high"), instance: "claude-fable-5-2")])
+        func rows(_ query: String) -> [HarnessRowID] {
+            AgentTopics.search(AgentSettingsFilter(query: query), in: source, stale: false).flatMap { $0.rows.map(\.id) }
+        }
+        #expect(rows("effort") == [HarnessRowID("claude.effort", "claude-fable-5-2"),
+                                   HarnessRowID("claude.effortAll"), HarnessRowID("claude.effortCap"),
+                                   HarnessRowID("claude.subagentEffort")])
+        #expect(rows("effort fallback") == [HarnessRowID("claude.fallback")])
+        #expect(rows("privacy transcripts") == [HarnessRowID("claude.retention")])
+        #expect(rows("privacy").contains(HarnessRowID("claude.retention")))
+    }
+
+    @Test func combinedRulesKeepActionAndToolGroupsAndShowCountOnlyCategories() throws {
+        let allowed = ["Read", "Bash(example one)", "Read(/demo/**)", "Bash(example two)", "mcp__docs__*", "unknown syntax"]
+        let snapshot = snap(.claude, [
+            reading("claude.allow", .list(allowed), layers: [
+                HarnessLayerValue(layer: .managed, value: .list(["Read"]), ignored: true),
+                HarnessLayerValue(layer: .project, value: .list(["Read", "Bash(example one)"])),
+                HarnessLayerValue(layer: .user, value: .list(["Read", "Read(/demo/**)"])),
+                HarnessLayerValue(layer: .local, value: .count(2)),
+            ]),
+            reading("claude.ask", .count(17)),
+            reading("claude.deny", .list([])),
+        ])
+        let page = AgentRulesPage(snapshot)
+        #expect(page.actions.map(\.action) == [.allow, .ask, .deny])
+        #expect(page.actions.map(\.count) == [6, 17, 0])
+        let allow = try #require(page.actions.first)
+        #expect(allow.tools.map(\.name) == ["Bash", "Read", "mcp__docs__*", "Other rules"])
+        #expect(allow.tools.first?.rules == [
+            AgentListItem(text: "Bash(example one)", trailing: "Project"),
+            AgentListItem(text: "Bash(example two)", trailing: nil),
+        ])
+        #expect(allow.tools[1].rules == [
+            AgentListItem(text: "Read", trailing: "Project"),
+            AgentListItem(text: "Read(/demo/**)", trailing: AgentRows.userFileName(.claude)),
+        ])
+        #expect(page.actions.dropFirst().allSatisfy { $0.tools.isEmpty })
+    }
+
+    @Test func theLongRulesFixturePreservesAll170Entries() throws {
+        let snapshot = try #require(AgentsSettingsModel.demo(.rules).snapshot)
+        let actions = AgentRulesPage(snapshot).actions
+        #expect(actions.map(\.count) == [45, 17, 108])
+        let rules = actions.flatMap(\.tools).flatMap(\.rules).map(\.text)
+        #expect(rules.count == 170)
+        #expect(Set(rules).count == 170)
+        #expect(rules.last?.contains("appendices") == true)
+    }
+}
+
 // MARK: - Home
 
 @Suite struct AgentTopicsHomeTests {
@@ -432,10 +527,10 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         }
     }
 
-    @Test func theRulesAndFixedProviderRowsOpenNothing() throws {
+    @Test func rulesOpenTheCombinedPageAndTheFixedProviderRemainsInformationOnly() throws {
         let rules = try #require(page(.permissions, .claude).rows.first { $0.row.id.setting == "claude.rules" })
-        #expect(rules.detail == nil)
-        #expect(rules.keyAction == nil)
+        #expect(rules.detail == AgentTopics.rulesRow)
+        #expect(rules.keyAction == .open(AgentTopics.rulesRow))
         #expect(rules.explanation == "Open sessions pick up rule changes at once.")
         let provider = try #require(page(.provider, .claude).rows.first)
         #expect(provider.row.id == HarnessRowID("claude.provider"))
@@ -668,7 +763,7 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     }
 
     @Test func anIDWithNoPageIsNil() {
-        #expect(detail("claude.rules") == nil)
+        #expect(detail("claude.rules", harness: .codex) == nil)
         #expect(detail("claude.provider") == nil)
         #expect(detail("claude.nothing") == nil)
         #expect(detail("claude.model", harness: .codex) == nil)
@@ -1209,7 +1304,9 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         let failed = try #require(row())
         #expect(failed.row.value == "Unknown")
         #expect(AgentsTopicRowView.spoken(failed) == "Unknown, The latest read failed.")
-        #expect(failed.keyAction == nil)
+        #expect(failed.keyAction == .open(AgentTopics.rulesRow))
+        #expect(model.detail(AgentTopics.rulesRow)?.body == AgentDetailPage.Body.none)
+        #expect(model.detail(AgentTopics.rulesRow)?.valueSentence == "The latest read failed.")
 
         model.perform(.retry)
         #expect(model.pageState == .refreshing)
@@ -1224,6 +1321,7 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         let invalid = try #require(row())
         #expect(invalid.row.value == "Unknown")
         #expect(AgentsTopicRowView.spoken(invalid) == "Unknown, A settings file is invalid.")
+        #expect(model.detail(AgentTopics.rulesRow)?.body == AgentDetailPage.Body.none)
     }
 
     @Test(arguments: ["invalid", "unreadable"])

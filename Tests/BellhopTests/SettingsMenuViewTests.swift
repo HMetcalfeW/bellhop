@@ -1295,7 +1295,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.agents))
         let rows = model.keyRows
         #expect(rows == model.agents.keyRows(for: .home).map(SettingsAction.agents))
-        #expect(rows == [.agents(.openFolder)] + AgentsTopic.homeList.map { .agents(.openTopic($0)) })
+        #expect(rows == [.agents(.focusSearch), .agents(.configuredOnly), .agents(.openFolder)]
+                + AgentsTopic.homeList.map { .agents(.openTopic($0)) })
         for row in rows { #expect(row.isRow, "\(row)") }
         #expect(!rows.contains(.agents(.tab(.codex))) && !rows.contains(.agents(.retry)), "pointer-only controls")
         model.perform(.agents(.openTopic(.tools)))

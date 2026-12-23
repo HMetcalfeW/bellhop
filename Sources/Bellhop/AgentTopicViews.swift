@@ -619,6 +619,7 @@ struct AgentsDetailPageView: View {
             defaultHeader
             SettingsGroupFooter(text: AgentTopics.noEntries(for: id))
         case .list(let list): items(list)
+        case .rules(let page): AgentsRulesList(page: page)
         case .none: EmptyView()
         }
     }
@@ -682,6 +683,68 @@ struct AgentsDetailPageView: View {
             }
             .padding(.top, SettingsMetrics.sectionGap)
             if let footer = list.footer { SettingsGroupFooter(text: footer) }
+        }
+    }
+}
+
+private struct AgentsRulesList: View {
+    let page: AgentRulesPage
+
+    private enum Line {
+        case action(String, Int)
+        case tool(String)
+        case rule(AgentRuleAction, AgentListItem, RowPlace)
+        case countOnly
+    }
+
+    private var onlyCounts: Bool {
+        page.actions.allSatisfy { $0.tools.isEmpty } && page.actions.contains { $0.count > 0 }
+    }
+
+    private var lines: [Line] {
+        let onlyCounts = onlyCounts
+        let groups = page.actions.flatMap { action -> [Line] in
+            let header = Line.action(action.action.rawValue, action.count)
+            if action.tools.isEmpty { return action.count > 0 && !onlyCounts ? [header, .countOnly] : [header] }
+            return [header] + action.tools.flatMap { tool in
+                [.tool(tool.name)] + tool.rules.enumerated().map { index, rule in
+                    .rule(action.action, rule, RowPlace(index, of: tool.rules.count))
+                }
+            }
+        }
+        return onlyCounts ? [.countOnly] + groups : groups
+    }
+
+    var body: some View {
+        if page.actions.isEmpty {
+            SettingsGroupFooter(text: "No permission rules in visible settings.")
+        }
+        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+            switch line {
+            case .action(let title, let count):
+                SettingsGroupHeader(title: "\(title.uppercased()) · \(count)").accessibilityAddTraits(.isHeader)
+            case .tool(let name):
+                AgentsPageText(text: name, weight: .semibold, color: Theme.text2, top: 6)
+                    .padding(.bottom, 6)
+                    .accessibilityAddTraits(.isHeader)
+            case .rule(let action, let rule, let place):
+                let detail = [action.rawValue, rule.trailing].compactMap { $0 }.joined(separator: " · ")
+                AgentsBlockRow(place: place) {
+                    HStack(alignment: .firstTextBaseline, spacing: SettingsGrid.gap) {
+                        Text(verbatim: rule.text)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Theme.text1)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(verbatim: detail).font(.system(size: 11)).foregroundStyle(Theme.text2)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(verbatim: "\(rule.text), \(detail)"))
+                }
+            case .countOnly:
+                SettingsGroupFooter(text: "Only the count is available.")
+            }
         }
     }
 }

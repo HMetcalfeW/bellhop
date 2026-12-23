@@ -718,7 +718,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
-        rig.controller.handle(.move(1))
+        for _ in 0..<3 { rig.controller.handle(.move(1)) }
         #expect(rig.ui.hovered == .settings(.agents(.openFolder)), "the highlight is the hover")
         #expect(rig.model.reveal == .agents(.openFolder), "a key sets the reveal")
         rig.controller.handle(.right)
@@ -737,7 +737,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
-        for _ in 0..<3 { rig.controller.handle(.move(1)) }
+        for _ in 0..<5 { rig.controller.handle(.move(1)) }
         #expect(rig.ui.hovered == .settings(.agents(.openTopic(.model))))
         rig.controller.handle(.right)
         #expect(rig.model.route == .agents(.topic(.model)))
@@ -747,6 +747,101 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.ui.hovered = nil  // the rows moved: nothing is under the pointer
         rig.controller.handle(.move(1))
         #expect(rig.ui.hovered == .settings(.agents(.openTopic(.context))))
+    }
+
+    @Test func agentsSearchTakesTextAndEscLeavesTheFieldBeforeLeavingThePage() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.handle(.find)
+        #expect(rig.model.textFocused)
+        #expect(rig.controller.keyGoesToField(keyCode: 0))
+        #expect(rig.controller.keyGoesToField(keyCode: KeyPolicy.returnKey))
+        #expect(!rig.controller.keyGoesToField(keyCode: KeyPolicy.escape))
+        rig.model.setAgentsSearchQuery("effort")
+        rig.controller.handle(.close)
+        #expect(!rig.model.textFocused)
+        #expect(rig.model.route == .agents(.home) && rig.model.agents.filter.query == "effort")
+        rig.controller.handle(.close)
+        #expect(rig.model.route == .root)
+        #expect(!rig.model.agents.filter.isActive)
+    }
+
+    @Test func agentsSearchDownSelectsAResultAndReturnUsesTheKeyboardSelection() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.handle(.find)
+        rig.model.setAgentsSearchQuery("first one is unavailable")
+        let id = HarnessRowID("claude.fallback")
+        let action = SettingsAction.agents(.open(id))
+        rig.ui.hovered = .settings(action)
+        #expect(rig.controller.keyGoesToField(keyCode: KeyPolicy.returnKey))
+        #expect(!rig.controller.keyGoesToField(keyCode: 125, action: .move(1)))
+        #expect(rig.controller.keyGoesToField(keyCode: 125, action: .move(1), composing: true))
+        rig.controller.handle(.move(1))
+        #expect(!rig.model.textFocused && rig.model.keyFocus == action)
+        rig.controller.handle(.activate)
+        #expect(rig.model.route == .agents(.list(id)))
+        rig.controller.handle(.close)
+        #expect(rig.model.route == .agents(.home) && rig.model.keyFocus == action)
+        #expect(rig.model.reveal == action && rig.model.returnedAgentsRow == .open(id))
+
+        rig.model.setAgentsSearchQuery("first one is")
+        #expect(rig.model.keyFocus == action && rig.model.reveal == nil && rig.model.returnedAgentsRow == nil)
+        rig.controller.handle(.activate)
+        #expect(rig.model.route == .agents(.list(id)))
+        rig.controller.handle(.close)
+        #expect(rig.model.returnedAgentsRow == .open(id))
+        rig.controller.perform(.settings(.agents(.focusSearch)))
+        #expect(rig.model.textFocused && rig.model.reveal == nil && rig.model.returnedAgentsRow == nil)
+        rig.controller.perform(.settings(.agents(.clearSearch)))
+        #expect(rig.model.textFocused && rig.model.agents.filter.query.isEmpty)
+
+        rig.controller.handle(.close)
+        rig.model.setAgentsSearchQuery("first one is unavailable")
+        rig.model.highlight(action)
+        rig.model.setAgentsSearchQuery("no matching setting")
+        #expect(rig.model.keyFocus == nil)
+        rig.controller.handle(.activate)
+        #expect(rig.model.route == .agents(.home), "Return cannot open a filtered out row")
+    }
+
+    @Test func searchProtectsNewRowsFromDisplacedClicks() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.uptime = { 5 }
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.uptime = { 20 }
+        rig.model.setAgentsSearchQuery("first one is unavailable")
+        let target = IslandTarget.settings(.agents(.open(HarnessRowID("claude.fallback"))))
+        let changed = rig.controller.settingsChangeSince(20, for: target)
+        let click = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 2, sinceSettingsChange: changed)
+        #expect(changed == 0)
+        #expect(InteractionPolicy.click(click) == .none)
+    }
+
+    @Test func aReadThatChangesSearchResultsArmsTheClickGuardAgain() throws {
+        let runner = FakeHarnessRunner()
+        let rig = Rig(harness: HarnessSettingsStore(binary: "test-hook", runner: runner.runner))
+        rig.controller.uptime = { 5 }
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        var snapshot = try #require(AgentsSettingsModel.demo(.claude).snapshot)
+        runner.answer(2, 0, harnessJSON(snapshot))
+        rig.model.setAgentsSearchQuery("effort")
+        rig.controller.perform(.settings(.agents(.configuredOnly)))
+        let id = HarnessRowID("claude.effortCap")
+        let target = IslandTarget.settings(.agents(.open(id)))
+        #expect(!rig.model.agents.accepts(.open(id), on: .home))
+
+        rig.controller.uptime = { 10 }
+        rig.controller.perform(.settings(.agents(.retry)))
+        rig.controller.uptime = { 20 }
+        snapshot.readings.append(HarnessReading(id: id.setting, value: .string("high"), origin: .user))
+        runner.answer(3, 0, harnessJSON(snapshot))
+        #expect(rig.model.agents.accepts(.open(id), on: .home))
+        #expect(rig.controller.settingsChangeSince(20, for: target) == 0)
     }
 
     @Test func thePointerNeverSetsTheRevealAndRightDoesNothingOnARowWithoutAChevron() {

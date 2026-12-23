@@ -98,11 +98,26 @@ struct AgentTopicPage: Equatable {
     let links: [AgentTopicLink]
 }
 
+struct AgentSettingsFilter: Hashable {
+    var query = ""
+    var configuredOnly = false
+
+    var terms: [Substring] { query.split(whereSeparator: \.isWhitespace) }
+    var isActive: Bool { configuredOnly || !terms.isEmpty }
+}
+
+struct AgentSearchGroup: Equatable, Identifiable {
+    let topic: AgentsTopic
+    let rows: [AgentTopicRow]
+    var id: AgentsTopic { topic }
+}
+
 struct AgentDetailPage: Equatable {
     enum Body: Equatable {
         case choices(AgentChoicePage)
         case toggle(AgentRow)
         case list(AgentListPage)
+        case rules(AgentRulesPage)
         /// A per-model setting with no member in the user's own file.
         case noEntries
         case none
@@ -143,11 +158,10 @@ enum AgentTopics {
     /// The longest label the header box holds at its font.
     static let headerLimit = 16
 
-    private static let rulesRow = HarnessRowID("claude.rules")
+    static let rulesRow = HarnessRowID("claude.rules")
     private static let providerRow = HarnessRowID("claude.provider")
     private static let effortPlaceholder = HarnessRowID("claude.effort")
     private static let sharedEffortRow = HarnessRowID("claude.effortAll")
-    private static let ruleLists: Set<String> = ["claude.allow", "claude.ask", "claude.deny"]
     private static let askRows: Set<String> = ["claude.mode", "codex.approval"]
     private static let reviewScope = "Current session · Unverified"
 
@@ -410,6 +424,45 @@ enum AgentTopics {
 
     // MARK: Topic
 
+    static func search(_ filter: AgentSettingsFilter, in snapshot: HarnessSnapshot, stale: Bool) -> [AgentSearchGroup] {
+        let terms = filter.terms.map(String.init)
+        let groups = AgentRows.groups(snapshot.harness, snapshot, writable: false)
+        return AgentsTopic.allCases.compactMap { topic in
+            guard let group = topic.group else { return nil }
+            let listed = groups.first { $0.group == group }?.rows ?? []
+            let termsOutsideTopic = terms.filter { !topic.title.localizedStandardContains($0) }
+            var direct: [AgentTopicRow] = []
+            var throughTopic: [AgentTopicRow] = []
+            for var row in groupRows(group, snapshot.harness, listed: listed) {
+                guard !filter.configuredOnly || isConfigured(row.id, in: snapshot) else { continue }
+                row.control = nil
+                let item = topicRow(row, snapshot, stale: stale)
+                let text = searchText(item)
+                if terms.allSatisfy(text.localizedStandardContains) {
+                    direct.append(item)
+                } else if termsOutsideTopic.allSatisfy(text.localizedStandardContains) {
+                    throughTopic.append(item)
+                }
+            }
+            // A title can supply some words of a query, or open up the topic when no setting matches directly.
+            let rows = direct.isEmpty || !termsOutsideTopic.isEmpty ? direct + throughTopic : direct
+            return rows.isEmpty ? nil : AgentSearchGroup(topic: topic, rows: rows)
+        }
+    }
+
+    private static func isConfigured(_ id: HarnessRowID, in snapshot: HarnessSnapshot) -> Bool {
+        let ids = id == rulesRow ? AgentRuleAction.allCases.map(\.setting) : [id.setting]
+        return ids.contains { AgentRows.isConfigured(AgentRows.lookup($0, id.instance, in: snapshot)) }
+    }
+
+    private static func searchText(_ item: AgentTopicRow) -> String {
+        let ids = item.id == rulesRow ? AgentRuleAction.allCases.map(\.setting) : [item.id.setting]
+        let settings = ids.compactMap(HarnessCatalog.setting)
+        let catalogText = settings.flatMap { [$0.label, $0.explanation] }
+        return ([item.row.label, item.id.instance.map(AgentRows.clean), item.explanation].compactMap { $0 }
+                + catalogText).joined(separator: " ")
+    }
+
     /// `folder` is the folder on the page, already shortened; nil is "Your defaults".
     static func page(_ topic: AgentsTopic, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
                      writable: Bool, saving: HarnessRowID?, stale: Bool = false) -> AgentTopicPage {
@@ -433,11 +486,16 @@ enum AgentTopics {
                                   writable: Bool, saving: HarnessRowID?) -> [AgentRow] {
         let listed = AgentRows.groups(harness, snapshot, writable: writable, saving: saving)
             .first { $0.group == group }?.rows ?? []
+        return groupRows(group, harness, listed: listed)
+    }
+
+    private static func groupRows(_ group: HarnessGroup, _ harness: AgentHarness, listed: [AgentRow]) -> [AgentRow] {
         var rows = listed.filter { $0.id == providerRow }
         for setting in HarnessCatalog.settings(harness, group) {
             // The three rule lists are one row, listed where the first of them is.
-            if ruleLists.contains(setting.id), setting.id != "claude.allow" { continue }
-            let listedAs = ruleLists.contains(setting.id) ? rulesRow.setting : setting.id
+            let action = AgentRuleAction.allCases.first { $0.setting == setting.id }
+            if let action, action != .allow { continue }
+            let listedAs = action == .allow ? rulesRow.setting : setting.id
             let found = listed.filter { $0.id.setting == listedAs }
             rows += found.isEmpty ? [unsetRow(setting)] : found
         }
@@ -453,16 +511,15 @@ enum AgentTopics {
     private static func isShown(_ row: AgentRow, _ snapshot: HarnessSnapshot) -> Bool {
         if row.id.instance != nil || row.control != nil || essentialIDs.contains(row.id.setting) { return true }
         if [rulesRow, providerRow, effortPlaceholder].contains(row.id) { return true }
-        guard let reading = AgentRows.lookup(row.id.setting, in: snapshot) else { return false }
         // An ignored value is still one somebody set.
-        return reading.value != nil || !reading.layers.isEmpty
+        return AgentRows.isConfigured(AgentRows.lookup(row.id.setting, in: snapshot))
     }
 
     private static func topicRow(_ row: AgentRow, _ snapshot: HarnessSnapshot, stale: Bool) -> AgentTopicRow {
         var row = row
         // A switch flips the user's own value, so a topic draws one only while that is also the value in effect.
         if case .toggle(let on)? = row.control, ownState(row.id, snapshot) != on { row.control = .choice }
-        let detail = row.id == rulesRow || row.id == providerRow ? nil : row.id
+        let detail = row.id == providerRow ? nil : row.id
         var keyAction = detail.map(AgentsAction.open)
         if case .toggle? = row.action { keyAction = row.action }
         let review = reviewStatus(row.id.setting, snapshot, stale: stale)
@@ -507,13 +564,16 @@ enum AgentTopics {
 
     // MARK: Detail
 
-    /// Nil for an id that has no page: a rule list, another harness's setting, or a member the
+    /// Nil for an id that has no page: another harness's setting, or a member the
     /// snapshot does not hold.
     static func detail(_ id: HarnessRowID, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
                        writable: Bool, saving: HarnessRowID?, stale: Bool = false,
                        catalog: (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) -> AgentDetailPage? {
+        if id == rulesRow, harness == .claude {
+            return rulesDetail(snapshot, folder: folder, stale: stale)
+        }
         guard let setting = catalog(id.setting), setting.harness == harness,
-              !ruleLists.contains(setting.id) else { return nil }
+              !AgentRuleAction.allCases.contains(where: { $0.setting == setting.id }) else { return nil }
         let reading = AgentRows.lookup(id.setting, id.instance, in: snapshot)
         if id.instance != nil {
             guard setting.path.contains(.each), reading != nil else { return nil }
@@ -557,6 +617,15 @@ enum AgentTopics {
             timing: timing(setting, body),
             sources: sources,
             overrideNote: issue == nil ? overrideNote(setting, reading, snapshot) : nil, body: body)
+    }
+
+    private static func rulesDetail(_ snapshot: HarnessSnapshot, folder: String?, stale: Bool) -> AgentDetailPage {
+        let issue = reviewReadIssue(snapshot, stale: stale)
+        return AgentDetailPage(headerTitle: "Rules", heading: nil, group: .permissions,
+                               meta: meta(.claude, folder), metaNote: readOnlyNote, explanation: rulesExplanation,
+                               valueSentence: issue?.sentence, reviewScope: nil, reviewVisibility: reviewVisibility(snapshot),
+                               timing: nil, sources: [], overrideNote: nil,
+                               body: issue == nil ? .rules(AgentRulesPage(snapshot)) : .none)
     }
 
     private static func detailExplanation(_ setting: HarnessSetting, _ snapshot: HarnessSnapshot, confirmed: Bool) -> String {

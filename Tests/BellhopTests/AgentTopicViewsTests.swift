@@ -136,16 +136,16 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         }
     }
 
-    @Test func theRulesRowAndTheFixedProviderRegisterNoTargetAndTheOtherRowsDo() async throws {
-        for topic in [AgentsTopic.permissions, .provider] {
-            let agents = AgentsSettingsModel.demo(.claude)
-            let rows = try #require(agents.topicPage(topic)).rows
-            let fact = try #require(rows.first { $0.detail == nil }, "\(topic)")
-            let others = rows.compactMap(\.detail)
-            let page = try await live(agents, route: .topic(topic),
-                                      until: { page in others.allSatisfy { page.frame(.open($0)) != nil } })
-            #expect(page.frame(.open(fact.id)) == nil && page.frame(.toggle(fact.id)) == nil, "\(topic)")
-        }
+    @Test func theCombinedRulesRegisterAnOpeningAndTheFixedProviderRegistersNothing() async throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let open = AgentsAction.open(AgentTopics.rulesRow)
+        let permissions = try await live(agents, route: .topic(.permissions), until: { $0.frame(open) != nil })
+        #expect(permissions.frame(open) != nil)
+        #expect(permissions.frame(.toggle(AgentTopics.rulesRow)) == nil)
+
+        let fact = HarnessRowID("claude.provider")
+        let provider = try await live(agents, route: .topic(.provider), until: { $0.frame(.fold(.provider)) != nil })
+        #expect(provider.frame(.open(fact)) == nil && provider.frame(.toggle(fact)) == nil)
     }
 
     @Test func aRowThatOpensAPageEndsInAChevronAndARowThatStatesAFactDoesNot() throws {
@@ -162,7 +162,7 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         #expect(opening > 60 && opening != fact, "\(opening) \(fact)")
     }
 
-    @Test(arguments: [AgentsDemoState.detailInfo, .detailUnset, .detailLong])
+    @Test(arguments: [AgentsDemoState.detailInfo, .detailUnset, .detailLong, .rules, .rulesCounts])
     func aReadOnlyDetailRegistersNoTarget(state: AgentsDemoState) async throws {
         let agents = AgentsSettingsModel.demo(state)
         let route = try #require(state.route)
@@ -170,6 +170,18 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         #expect(agents.detail(id)?.metaNote == "Read-only")
         let page = try await live(agents, route: route)
         #expect(page.targets.isEmpty, "\(page.targets.map(\.target))")
+    }
+
+    @Test func aRuleSpeaksItsActionAndSourceWithItsText() async throws {
+        let page = try await live(.demo(.rules), route: .list(AgentTopics.rulesRow), read: true)
+        #expect(page.spoken().contains { $0.contains("Bash(demo-command-1 *)") && $0.contains("Allow · settings.json") })
+    }
+
+    @Test func aCountOnlyRulesPageSpeaksOneAvailabilityNotice() async throws {
+        let page = try await live(.demo(.rulesCounts), route: .list(AgentTopics.rulesRow), read: true)
+        let spoken = page.spoken()
+        #expect(spoken.filter { $0 == "Only the count is available." }.count == 1)
+        #expect(spoken.contains("ALLOW · 45") && spoken.contains("ASK · 17") && spoken.contains("DENY · 108"))
     }
 
     @Test func theDisclosureIsOneRowTargetThatShowsTheFoldedRowsAndSaysItsState() async throws {
@@ -269,7 +281,7 @@ private func isRowTarget(_ frame: TargetFrame, of actions: [AgentsAction]) -> Bo
         rig.c.wireSettings()
         rig.c.perform(.settings(.open))
         rig.c.perform(.settings(.openPage(.agents)))
-        for _ in 0..<3 { rig.c.handle(.move(1)) }
+        for _ in 0..<5 { rig.c.handle(.move(1)) }
         rig.c.handle(.right)
         rig.c.handle(.close)
         let model = try #require(rig.c.settingsModel)

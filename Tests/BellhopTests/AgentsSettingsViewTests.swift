@@ -130,8 +130,8 @@ private final class LiveProbe {
 }
 
 private let pageTop = notch.height + SettingsMetrics.pageInset
-/// The list starts under the 28 pt segmented control and an 8 pt gap.
-private let listTop = pageTop + SettingsMetrics.tabRowHeight + SettingsMetrics.sectionGap
+private let searchTop = pageTop + SettingsMetrics.tabRowHeight + SettingsMetrics.sectionGap
+private let listTop = searchTop + SettingsMetrics.fieldHeight + SettingsMetrics.sectionGap
 private let bottom = notch.height + pageHeight
 
 /// The groups of a render, top to bottom: the runs of group fill in the 10 pt margin left of the text.
@@ -181,7 +181,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let y = listTop + 16
         #expect(px.isColour(ear + 12, y, Theme.fillRaisedHex) && px.isColour(ear + 548, y, Theme.fillRaisedHex))
         #expect(px.isColour(ear + 8, y, "000000") && px.isColour(ear + 552, y, "000000"), "black outside the group")
-        #expect(px.isColour(ear + 500, listTop - 2, "000000"), "the list starts at y 44")
+        #expect(px.isColour(ear + 500, listTop - 2, "000000"), "the gap below search")
         #expect(px.isColour(ear + 500, listTop + 2, Theme.fillRaisedHex))
         #expect(px.isColour(ear + 500, listTop + 30, Theme.fillRaisedHex), "a 32 pt row")
         #expect(px.isColour(ear + 500, listTop + 34, "000000"), "then the gap before the topics")
@@ -469,10 +469,10 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     @Test func aRowThatOnlyStatesAFactIsNoKeyRow() throws {
         let agents = AgentsSettingsModel.demo(.claude)
-        let page = try #require(agents.topicPage(.permissions))
+        let page = try #require(agents.topicPage(.provider))
         let fact = try #require(page.rows.first { $0.detail == nil })
-        #expect(fact.row.label == "Rules" && fact.keyAction == nil)
-        #expect(!agents.keyRows(for: .topic(.permissions)).contains(.open(fact.id)))
+        #expect(fact.row.label == "Provider" && fact.keyAction == nil)
+        #expect(!agents.keyRows(for: .topic(.provider)).contains(.open(fact.id)))
     }
 }
 
@@ -582,7 +582,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         agents.keyRows(for: route) + [.tab(.claude), .tab(.codex), .retry]
     }
 
-    @Test func theFolderRowIsAFullWidthThirtyTwoPointTargetAtY44() async throws {
+    @Test func theFolderRowIsAFullWidthThirtyTwoPointTargetBelowSearch() async throws {
         let probe = try await live(.demo(.claude), until: { $0.frame(.openFolder) != nil })
         let folder = try #require(probe.frame(.openFolder))
         #expect(folder == CGRect(x: 10, y: listTop, width: 540, height: 32), "\(folder)")
@@ -596,17 +596,48 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(claude.minX == 12 && abs(claude.width - third) < 1 && abs(codex.width - third) < 1, "\(claude) \(codex)")
         #expect(abs(codex.maxX - (12 + 2 * third)) < 1, "the third segment is the dimmed one: \(codex)")
         let region = try #require(probe.region)
-        #expect(region.minY == listTop && region.maxY == bottom, "the list runs from y 44 to the island's foot: \(region)")
+        #expect(region.minY == listTop && region.maxY == bottom, "the list runs from search to the island's foot: \(region)")
         #expect(!region.contains(CGPoint(x: claude.midX, y: claude.midY)), "a segment is not a row of the list")
         #expect(region.minX == 10 && region.maxX == 550)
     }
 
-    @Test func everyKeyRowOfTheHomeIsATargetInTheModelsOrder() async throws {
+    @Test func theHomesPointerTargetsMatchTheModelsOrderIncludingTheSearchField() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
         let keys = agents.keyRows(for: .home)
-        #expect(keys == [.openFolder] + AgentsTopic.homeList.map { .openTopic($0) })
+        #expect(keys == [.focusSearch, .configuredOnly, .openFolder] + AgentsTopic.homeList.map { .openTopic($0) })
         let probe = try await live(agents, height: Self.tall, until: { $0.frame(.openTopic(.more)) != nil })
         #expect(probe.actions(among: keys) == keys)
+    }
+
+    @Test func searchRegistersOnlyMatchingSettingsAndKeepsTheFilterAboveTheList() async throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        agents.setSearchQuery("first one is unavailable")
+        let result = AgentsAction.open(HarnessRowID("claude.fallback"))
+        let probe = try await live(agents, until: { $0.frame(result) != nil && $0.frame(.clearSearch) != nil })
+        let configured = try #require(probe.frame(.configuredOnly))
+        let search = try #require(probe.frame(.focusSearch))
+        let clear = try #require(probe.frame(.clearSearch))
+        let region = try #require(probe.region)
+        #expect(configured.maxY < region.minY)
+        #expect(search.height == SettingsMetrics.fieldHeight && search.contains(clear))
+        #expect(probe.frame(.openFolder) != nil)
+        #expect(AgentsTopic.homeList.allSatisfy { probe.frame(.openTopic($0)) == nil })
+        #expect(probe.actions(among: agents.keyRows(for: .home)) == [.focusSearch, .configuredOnly, .openFolder, result])
+    }
+
+    @Test(arguments: [true, false])
+    func filteringDismissesTheRestartQuestionAndLeavesRestartReachable(configured: Bool) async throws {
+        let agents = AgentsSettingsModel.demo(.restartConfirm)
+        let id = try #require(agents.restart.confirmingID)
+        if configured { agents.perform(.configuredOnly) } else { agents.setSearchQuery("no matching setting") }
+        let restart = AgentsAction.restart(id)
+        #expect(agents.restart.confirmingID == nil)
+        #expect(agents.accepts(restart, on: .home))
+        let probe = try await live(agents, until: { $0.frame(restart) != nil })
+        #expect(probe.frame(.confirmRestart) == nil)
+        #expect(!agents.keyRows(for: .home).contains(restart))
+        agents.perform(restart)
+        #expect(agents.restart.confirmingID == id)
     }
 
     @Test(arguments: [AgentsRoute.home, .topic(.permissions)])
@@ -660,15 +691,18 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         for action in [AgentsAction.tab(.claude), .tab(.codex), .retry] {
             #expect(!action.inList && !action.isRow, "\(action)")
         }
-        #expect(agents.keyRows(for: .home).allSatisfy { $0.inList }, "every key row is a row of the scrolling list")
+        let keys = agents.keyRows(for: .home)
+        #expect(Array(keys.prefix(2)) == [.focusSearch, .configuredOnly])
+        #expect(keys.prefix(2).allSatisfy { $0.isRow && !$0.inList })
+        #expect(keys.dropFirst(2).allSatisfy { $0.inList })
     }
 
-    @Test func loadingRegistersOnlyTheTabsAndTheFolderRow() async throws {
+    @Test func loadingRegistersTheTabsSearchControlsAndTheFolderRow() async throws {
         let probe = try await live(.demo(.loading), until: { $0.frame(.openFolder) != nil && $0.frame(.tab(.codex)) != nil })
-        #expect(probe.targets.count == 3, "\(probe.targets.map(\.target))")
+        #expect(probe.targets.count == 5, "\(probe.targets.map(\.target))")
         #expect(probe.frame(.retry) == nil && probe.frame(.openFolder) != nil)
         let inert = try await live(AgentsSettingsModel(), until: { $0.frame(.openFolder) != nil && $0.frame(.tab(.codex)) != nil })
-        #expect(inert.targets.count == 3, "an inert store reads as loading")
+        #expect(inert.targets.count == 5, "an inert store reads as loading")
     }
 
     @Test func aFailureWithNothingCachedOffersTryAgainAsAButtonOnBlackAndNoRows() async throws {
@@ -676,9 +710,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let retry = try #require(probe.frame(.retry))
         #expect(retry.minX == 10 && retry.height == 28, "\(retry)")
         #expect(retry.minY > listTop + 32, "under the Folder row and the status line")
-        #expect(probe.targets.count == 4, "two segments, the Folder row and Try Again: \(probe.targets.map(\.target))")
+        #expect(probe.targets.count == 6, "two segments, Search, Configured, Folder and Try Again: \(probe.targets.map(\.target))")
         let invalid = try await live(.demo(.invalid), until: { $0.frame(.retry) != nil })
-        #expect(invalid.frame(.retry) != nil && invalid.targets.count == 4)
+        #expect(invalid.frame(.retry) != nil && invalid.targets.count == 6)
         let none = try await live(.demo(.noCodex), until: { $0.frame(.retry) != nil })
         #expect(none.frame(.retry) != nil, "Codex not installed can still be tried again")
     }
@@ -688,7 +722,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let probe = try await live(agents, until: { $0.frame(.openFolder) != nil && $0.frame(.retry) != nil })
         let folder = try #require(probe.frame(.openFolder)), retry = try #require(probe.frame(.retry))
         #expect(folder.maxY <= retry.minY)
-        for row in probe.actions(among: agents.keyRows(for: .home)).dropFirst() {
+        for row in probe.actions(among: agents.keyRows(for: .home).filter(\.inList)).dropFirst() {
             #expect(try #require(probe.frame(row)).minY > retry.maxY, "\(row) is under the button")
         }
         let region = try #require(probe.region)
@@ -934,7 +968,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
             let agents = AgentsSettingsModel(roster: [.claude, .codex, .agy, extra])
             let probe = try await live(agents, until: { $0.frame(.openFolder) != nil })
             #expect(segmentTargets(probe).count == 2, "\(extra.support[.harnessSettings] as Any)")
-            #expect(probe.targets.count == 3, "two segments and the Folder row: \(probe.targets.map(\.target))")
+            #expect(probe.targets.count == 5, "two segments, Search, Configured and Folder: \(probe.targets.map(\.target))")
         }
     }
 
@@ -959,7 +993,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
             ("failed", [.claude: .failed(.unparsable)]),
             ("loaded", [.claude: .loaded(loaded)]),
         ]
-        let area = CGRect(x: 0, y: listTop, width: bodyWidth, height: pageHeight - 44)
+        let area = CGRect(x: 0, y: listTop, width: bodyWidth, height: bottom - listTop)
         for (name, loads) in states {
             let both = AgentsSettingsModel(roster: [.claude, .codex], store: HarnessSettingsStore(demo: loads))
             let three = AgentsSettingsModel(roster: [.claude, .codex, .agy], store: HarnessSettingsStore(demo: loads))
