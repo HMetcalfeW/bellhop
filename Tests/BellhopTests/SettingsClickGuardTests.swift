@@ -1009,18 +1009,39 @@ import Testing
         #expect(r.saved(agent) && r.row(agent).status == "On")
     }
 
-    @Test func codexsUntrustedExitKeepsItOnAndShowsRepair() {
+    @Test(arguments: [Int32(2), Int32(4)])
+    func codexsUnconfirmedTrustExitsKeepItOnAndShowRepair(exitCode: Int32) {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(.codex)
-        r.fake.finish(.untrusted)
+        r.fake.finish(ApprovalHooks.result(exitCode: exitCode, agent: .codex, installing: true))
         #expect(r.saved(.codex), "the entry is written: the switch stays on")
         let row = r.row(.codex)
-        #expect(row.status == "Codex hasn’t trusted the hook yet" && row.dot == .amber && row.offersRepair && row.switchOn)
+        #expect(row.status == "Approval hook trust is unconfirmed" && row.dot == .amber && row.offersRepair && row.switchOn)
+        let answer = SystemRows.approvalAnswer(agent: .codex, r.model.systemState, row: row)
+        #expect(answer?.destination == "Bellhop availability unknown")
+        #expect(answer?.reason == "Approval hook trust is unconfirmed. Choose Repair.")
         r.c.perform(.settings(.repairApproval(.codex)))
         #expect(r.fake.calls == [.codex, .codex] && r.row(.codex).status == "Turning on…")
         r.fake.finish(.installed)
         #expect(r.row(.codex).status == "On" && !r.row(.codex).offersRepair)
+    }
+
+    @Test(arguments: [Int32(0), Int32(3)])
+    func codexsSuccessfulExitsDescribeWhereTheHooksHaveLoaded(exitCode: Int32) throws {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.turnOn(.codex)
+        r.fake.finish(ApprovalHooks.result(exitCode: exitCode, agent: .codex, installing: true))
+        let row = r.row(.codex)
+        #expect(r.saved(.codex) && row.switchOn && !row.offersRepair)
+        let answer = try #require(SystemRows.approvalAnswer(agent: .codex, r.model.systemState, row: row))
+        #expect(answer.destination == "Answer in Bellhop if the approval hook has loaded" && answer.reason == nil)
+        #expect(answer.spoken(switchOn: row.switchOn, switchEnabled: row.switchEnabled) ==
+                "Saved on, Answer in Bellhop if the approval hook has loaded")
+        #expect(SystemRows.approvalFooters(r.model.systemState).map(\.text) == [
+            SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter,
+        ])
     }
 
     @Test func cancelNeverWritesItOnAndRunsNothing() {

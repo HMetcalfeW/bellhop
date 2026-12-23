@@ -216,6 +216,26 @@ struct ApprovalFooter: Equatable {
     var lines: Int
 }
 
+/// The saved preference and the best place to answer based on the states the page already knows.
+struct ApprovalAnswer: Equatable {
+    var savedOn: Bool
+    var destination: String
+    var reason: String?
+    var level: HookStatusLevel
+
+    var savedLabel: String { savedOn ? "Saved · On" : "Saved · Off" }
+    func spoken(switchOn: Bool, switchEnabled: Bool) -> String {
+        var parts = [savedOn ? "Saved on" : "Saved off"]
+        if !switchEnabled || switchOn != savedOn {
+            parts.append(switchOn ? "Switch on" : "Switch off")
+            if !switchEnabled { parts.append("Unavailable") }
+        }
+        parts.append(destination)
+        if let reason { parts.append(reason) }
+        return parts.joined(separator: ", ")
+    }
+}
+
 /// The confirm line shown before a switch is turned off.
 struct TurnOffPrompt: Equatable {
     var question: String
@@ -495,23 +515,90 @@ enum SystemRows {
     static let approvalHeader = "Allow and Deny in Bellhop"
     static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
     static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
+    static let approvalCodexRestartFooter = "Restart Codex in VS Code or Terminal if it was open when you turned this on."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
-    static let approvalUnreachableFooter = "Bellhop can’t receive requests right now, so they stay in the agent’s own prompt. Turn the switch off and on to try again."
+    static let approvalUnreachableReason = "Bellhop can’t receive requests. Switch off and on to retry."
+    private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. When the switch is available, turn it off and on."
+    private static let configuredApprovalAnswer = "Set to answer in Bellhop for new sessions"
+    private static let configuredCodexApprovalAnswer = "Answer in Bellhop if the approval hook has loaded"
 
-    /// The footer lines under the group, top to bottom: that requests cannot arrive, when a switch
-    /// is on and they cannot, then the standing promise, then what the switches that are on add to it.
+    /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
         // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
         let available = Set(approvalListings(state).filter(\.isAvailable).map(\.id))
         let on = state.localApproval.on.intersection(available)
             .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
-        if !on.isEmpty && state.approvalUnreachable {
-            footers.insert(ApprovalFooter(text: approvalUnreachableFooter, lines: 2), at: 0)
+        if on.contains(.codex) {
+            let restart = on.contains(.claude)
+                ? "Restart any Claude sessions and Codex hosts open when you turned this on."
+                : approvalCodexRestartFooter
+            footers.append(ApprovalFooter(text: restart, lines: 1))
+            footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2))
+        } else if !on.isEmpty {
+            footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1))
         }
-        if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
-        if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
         return footers
+    }
+
+    static func approvalAnswer(agent: AgentID, _ state: SystemSettingsState, row: HookRowModel) -> ApprovalAnswer? {
+        guard !row.unavailable else { return nil }
+        let savedOn = state.localApproval.on.contains(agent)
+        func show(_ destination: String = "Answer in Terminal", reason: String? = nil,
+                  level: HookStatusLevel? = nil) -> ApprovalAnswer {
+            ApprovalAnswer(savedOn: savedOn, destination: destination, reason: reason, level: level ?? row.level)
+        }
+        guard savedOn else {
+            return show(reason: row.switchEnabled && row.dot == nil ? nil : row.status)
+        }
+
+        let hook = state.hook(agent)
+        let command = state.command(for: agent)
+        // If the hook may be usable, restoring the listener comes first. The connection row
+        // still shows its own hook status and Repair action.
+        if state.approvalUnreachable, hook.condition != .notInstalled, hook.condition != .nameTaken {
+            let reason = if command != nil || state.localApproval.busy(agent) {
+                "Bellhop can’t receive requests. Wait for the hook change to finish."
+            } else if !row.switchEnabled, hookRow(agent: agent, state).offersRepair {
+                "Bellhop can’t receive requests. Repair the hooks above first."
+            } else {
+                row.switchEnabled && row.switchOn ? approvalUnreachableReason : approvalUnreachableWhileDisabled
+            }
+            return show(reason: reason, level: .secondary)
+        }
+        if state.localApproval.running.contains(agent) || command != nil {
+            return show("Checking where to answer", reason: row.status)
+        }
+        if state.localApproval.syncing.contains(agent) {
+            return show("Checking where to answer", reason: "Updating the approval hook…")
+        }
+        if row.offersRepair {
+            return show("Bellhop availability unknown", reason: "\(row.status). Choose Repair.")
+        }
+        let agentName = name(agent, in: state.roster)
+        switch hook.condition {
+        case .untrusted:
+            return show(reason: "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.", level: .secondary)
+        case .trustUnknown:
+            return show("Bellhop availability unknown", reason: "Couldn’t confirm hook trust. Use Repair above.", level: .secondary)
+        case .needsReload:
+            return show(configuredCodexApprovalAnswer,
+                        reason: "Use Codex’s prompt where it still needs a restart.", level: .secondary)
+        case .partial:
+            return show("Bellhop availability unknown", reason: "Some hooks are missing or changed. Use Repair above.", level: .secondary)
+        case .failed(let failure):
+            let verb = failure == .read ? "read" : "update"
+            return show("Bellhop availability unknown", reason: "Couldn’t \(verb) \(agentName)’s hooks. Use Repair above.", level: .secondary)
+        case .nameTaken:
+            return show(reason: "Another hook is already named bellhop.", level: .secondary)
+        case .notInstalled:
+            return show(reason: row.status, level: .secondary)
+        case .unknown:
+            return show("Checking where to answer")
+        case .installed:
+            if row.dot != nil { return show(reason: row.status) }
+            return show(agent == .codex ? configuredCodexApprovalAnswer : configuredApprovalAnswer)
+        }
     }
 
     /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not
@@ -554,7 +641,7 @@ enum SystemRows {
         guard on else { return HookRowModel(status: "Off", dot: nil, level: .tertiary,
                                             switchOn: false, switchEnabled: true, offersRepair: false) }
         if local.untrusted.contains(agent) {
-            return HookRowModel(status: "\(agentName) hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+            return HookRowModel(status: "Approval hook trust is unconfirmed", dot: .amber, level: .secondary,
                                 switchOn: true, switchEnabled: true, offersRepair: true)
         }
         return HookRowModel(status: "On", dot: nil, level: .tertiary,

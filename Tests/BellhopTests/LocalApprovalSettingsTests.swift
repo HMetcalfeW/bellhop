@@ -275,7 +275,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
     @Test func codexThatHasNotTrustedTheHookIsAmberWithRepairAndStaysOn() {
         let untrusted = row(.codex, .approval(on: [.codex], untrusted: [.codex]))
         #expect(untrusted == HookRowModel(
-            status: "Codex hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+            status: "Approval hook trust is unconfirmed", dot: .amber, level: .secondary,
             switchOn: true, switchEnabled: true, offersRepair: true))
     }
 
@@ -320,7 +320,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(texts(.approval()) == [SystemRows.approvalFooter])
         #expect(texts(.approval(on: [.claude])) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter])
         #expect(texts(.approval(on: [.codex])) ==
-                [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter, SystemRows.approvalCodexFooter])
+                [SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter])
         #expect(texts(.approval(on: [.claude, .codex])).count == 3)
         #expect(SystemRows.approvalFooter.hasPrefix("Bellhop shows the whole request and waits for your click."))
         #expect(SystemRows.approvalAppliesFooter == "Applies to sessions started from now on. Restart the ones already open.")
@@ -333,12 +333,27 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(texts(none) == [SystemRows.approvalFooter], "both read Needs hooks: only the standing promise")
         var codexOnly = SystemSettingsState.approval(on: [.claude, .codex])
         codexOnly.hooks[.claude] = .counted(0, of: 13)
-        #expect(texts(codexOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter, SystemRows.approvalCodexFooter])
+        #expect(texts(codexOnly) == [SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter])
         var claudeOnly = SystemSettingsState.approval(on: [.claude, .codex])
         claudeOnly.hooks[.codex] = .notInstalled
         #expect(texts(claudeOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter],
                 "Codex needs hooks, so its line is gone")
         #expect(texts(.approval(base: .checking, on: [.claude])) == [SystemRows.approvalFooter], "not known yet")
+    }
+
+    @Test(arguments: [HookState.Condition.installed, .needsReload])
+    func codexFooterScopesRestartToTheAffectedInstances(condition: HookState.Condition) {
+        var state = SystemSettingsState.approval(on: [.codex])
+        state.hooks[.codex] = HookState(condition: condition)
+        #expect(SystemRows.approvalFooters(state).map(\.text) == [
+            SystemRows.approvalFooter, "Restart Codex in VS Code or Terminal if it was open when you turned this on.",
+            SystemRows.approvalCodexFooter,
+        ])
+        state.localApproval.on.insert(.claude)
+        #expect(SystemRows.approvalFooters(state).map(\.text) == [
+            SystemRows.approvalFooter, "Restart any Claude sessions and Codex hosts open when you turned this on.",
+            SystemRows.approvalCodexFooter,
+        ])
     }
 
     @Test func anApprovalChangeInFlightDimsTheHookRowButKeepsItsWords() {
@@ -374,23 +389,207 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(!blocked.switchEnabled, "turning on still waits for the hooks command")
     }
 
-    @Test func aSocketThatCannotBeOpenedIsSaidFirstWhileASwitchIsOn() {
-        var state = SystemSettingsState.approval(on: [.claude])
-        state.approvalUnreachable = true
-        #expect(SystemRows.approvalFooters(state).map(\.text) ==
-                [SystemRows.approvalUnreachableFooter, SystemRows.approvalFooter, SystemRows.approvalAppliesFooter])
-        #expect(SystemRows.approvalUnreachableFooter ==
-                "Bellhop can’t receive requests right now, so they stay in the agent’s own prompt. Turn the switch off and on to try again.")
-        #expect(SystemRows.approvalRow(agent: .claude, state).switchOn, "the saved switch is left as it was")
+    private func answer(_ agent: AgentID, _ state: SystemSettingsState) -> ApprovalAnswer? {
+        SystemRows.approvalAnswer(agent: agent, state, row: row(agent, state))
     }
 
-    @Test func aSocketThatCannotBeOpenedIsNotSaidWhenNoSwitchHereIsOn() {
-        var off = SystemSettingsState.approval()
-        off.approvalUnreachable = true
+    @Test func aSocketFailureChangesWhereToAnswerForEachOptedInAgent() throws {
+        var state = SystemSettingsState.approval(on: [.claude])
+        let available = try #require(answer(.claude, state))
+        #expect(available.savedLabel == "Saved · On")
+        #expect(available.spoken(switchOn: true, switchEnabled: true) == "Saved on, Set to answer in Bellhop for new sessions")
+        let off = try #require(answer(.codex, state))
+        #expect(off.savedLabel == "Saved · Off")
+        #expect(off.spoken(switchOn: false, switchEnabled: true) == "Saved off, Answer in Terminal")
+        state.approvalUnreachable = true
+        let unavailable = try #require(answer(.claude, state))
+        #expect(unavailable.savedLabel == available.savedLabel)
+        #expect(unavailable.destination == "Answer in Terminal")
+        #expect(unavailable.reason == SystemRows.approvalUnreachableReason)
+        #expect(unavailable.spoken(switchOn: true, switchEnabled: true)
+                == "Saved on, Answer in Terminal, \(SystemRows.approvalUnreachableReason)")
+        #expect(row(.claude, state).switchOn && row(.claude, state).switchEnabled)
+        #expect(answer(.codex, state) == off)
+        #expect(answer(.agy, state) == nil)
+        state.localApproval.on.insert(.codex)
+        #expect(answer(.codex, state) == unavailable)
+    }
+
+    @Test func aRowKeepsItsOwnReasonWhenTheAgentCannotUseBellhop() throws {
         var needsHooks = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude])
         needsHooks.approvalUnreachable = true
-        for state in [off, needsHooks] {
-            #expect(SystemRows.approvalFooters(state).map(\.text) == [SystemRows.approvalFooter])
+        let missing = try #require(answer(.claude, needsHooks))
+        let disabledSwitch = row(.claude, needsHooks)
+        #expect(!disabledSwitch.switchOn && !disabledSwitch.switchEnabled)
+        #expect(missing.spoken(switchOn: disabledSwitch.switchOn, switchEnabled: disabledSwitch.switchEnabled)
+                == "Saved on, Switch off, Unavailable, Answer in Terminal, Needs Claude Code hooks")
+    }
+
+    @Test(arguments: [HookState.Condition.installed, .untrusted, .trustUnknown, .needsReload])
+    func theApprovalRowsOwnRepairTakesPriorityOverHookStatus(condition: HookState.Condition) throws {
+        var state = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
+        state.hooks[.codex] = HookState(condition: condition)
+        #expect(row(.codex, state).offersRepair)
+        let codex = try #require(answer(.codex, state))
+        #expect(codex.destination == "Bellhop availability unknown")
+        #expect(codex.reason == "Approval hook trust is unconfirmed. Choose Repair.")
+    }
+
+    @Test func savedCodexApprovalUsesHookStatusAfterRelaunch() throws {
+        let cases: [(HookState.Condition, String, String)] = [
+            (.untrusted, "Answer in Terminal", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
+            (.trustUnknown, "Bellhop availability unknown", "Couldn’t confirm hook trust. Use Repair above."),
+            (.needsReload, "Answer in Bellhop if the approval hook has loaded", "Use Codex’s prompt where it still needs a restart."),
+        ]
+        for (condition, destination, reason) in cases {
+            var state = SystemSettingsState.approval(on: [.claude, .codex])
+            state.hooks[.codex] = HookState(condition: condition)
+            #expect(state.localApproval.untrusted.isEmpty)
+            let codex = try #require(answer(.codex, state))
+            #expect(codex.destination == destination)
+            #expect(codex.savedLabel == "Saved · On" && codex.reason == reason)
+            #expect(row(.codex, state).switchOn && row(.codex, state).switchEnabled)
+            #expect(!row(.codex, state).offersRepair, "the lower row does not gain a new control")
+            #expect(SystemRows.hookRow(agent: .codex, state).offersRepair == (condition != .needsReload))
+            #expect(codex.level == .secondary)
+            #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop for new sessions")
+            state.hooks[.codex] = HookState(condition: .installed)
+            let installed = try #require(answer(.codex, state))
+            #expect(installed.destination == "Answer in Bellhop if the approval hook has loaded" && installed.reason == nil)
+        }
+    }
+
+    @Test func listenerFailureTakesPriorityWithoutRemovingRepair() throws {
+        for condition in [HookState.Condition.installed, .untrusted, .trustUnknown, .needsReload] {
+            var state = SystemSettingsState.approval(on: [.codex])
+            state.hooks[.codex] = HookState(condition: condition)
+            let connection = SystemRows.hookRow(agent: .codex, state)
+            let approval = row(.codex, state)
+            state.approvalUnreachable = true
+            let result = try #require(answer(.codex, state))
+            #expect(result.destination == "Answer in Terminal")
+            #expect(result.reason == SystemRows.approvalUnreachableReason)
+            #expect(result.level == .secondary)
+            #expect(SystemRows.hookRow(agent: .codex, state) == connection)
+            #expect(row(.codex, state) == approval)
+        }
+
+        var state = SystemSettingsState.approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])
+        state.approvalUnreachable = true
+        #expect(row(.codex, state).offersRepair)
+        #expect(answer(.codex, state)?.reason == SystemRows.approvalUnreachableReason)
+    }
+
+    @Test func listenerFailureAdvisesWaitingUntilTheApprovalHookSyncFinishes() throws {
+        var state = SystemSettingsState.approval(on: [.claude], syncing: [.claude])
+        let availableSwitch = row(.claude, state)
+        #expect(availableSwitch.switchOn && availableSwitch.switchEnabled)
+        state.approvalUnreachable = true
+        let waiting = try #require(answer(.claude, state))
+        #expect(waiting.destination == "Answer in Terminal" && waiting.level == .secondary)
+        #expect(waiting.reason == "Bellhop can’t receive requests. Wait for the hook change to finish.")
+        #expect(row(.claude, state) == availableSwitch)
+        state.localApproval.syncing.remove(.claude)
+        #expect(answer(.claude, state)?.reason == SystemRows.approvalUnreachableReason)
+        state.approvalUnreachable = false
+        #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop for new sessions")
+        #expect(answer(.claude, state)?.level == .tertiary)
+    }
+
+    @Test func listenerFailureNamesRepairWhenTheApprovalSwitchCannotBeRetried() {
+        var state = SystemSettingsState.approval(on: [.claude])
+        state.hooks[.claude] = HookState(condition: .failed(.read))
+        state.approvalUnreachable = true
+        #expect(!row(.claude, state).switchEnabled)
+        #expect(SystemRows.hookRow(agent: .claude, state).offersRepair)
+        #expect(answer(.claude, state)?.destination == "Answer in Terminal")
+        #expect(answer(.claude, state)?.reason == "Bellhop can’t receive requests. Repair the hooks above first.")
+    }
+
+    @Test func aPartialInstallOrFailedUpdateLeavesAvailabilityUnknown() throws {
+        let cases: [(HookState, String)] = [
+            (.counted(9, of: 13), "Some hooks are missing or changed. Use Repair above."),
+            (HookState(condition: .failed(.update), lastCount: 13), "Couldn’t update Claude Code’s hooks. Use Repair above."),
+            (HookState(condition: .failed(.read)), "Couldn’t read Claude Code’s hooks. Use Repair above."),
+        ]
+        for (hook, reason) in cases {
+            var state = SystemSettingsState.approval(on: [.claude])
+            state.hooks[.claude] = hook
+            let claude = try #require(answer(.claude, state))
+            #expect(claude.destination == "Bellhop availability unknown")
+            #expect(claude.reason == reason && claude.savedLabel == "Saved · On")
+            #expect(SystemRows.hookRow(agent: .claude, state).offersRepair)
+        }
+    }
+
+    @Test func pendingChecksAndHookChangesDoNotPromiseADestination() throws {
+        let checking = SystemSettingsState.approval(base: .checking, on: [.claude])
+        var installing = SystemSettingsState.approval(on: [.claude])
+        installing.running[.claude] = .installing
+        let starting = SystemSettingsState.approval(on: [.claude], running: [.claude])
+        let syncing = SystemSettingsState.approval(on: [.claude], syncing: [.claude])
+        let cases: [(SystemSettingsState, String?)] = [
+            (checking, nil), (installing, "Waiting for Claude Code hooks…"),
+            (starting, "Turning on…"), (syncing, "Updating the approval hook…"),
+        ]
+        for (state, reason) in cases {
+            let pending = try #require(answer(.claude, state))
+            #expect(pending.destination == "Checking where to answer")
+            #expect(pending.savedLabel == "Saved · On" && pending.reason == reason && pending.level == .tertiary)
+            #expect(answer(.codex, state)?.destination == "Answer in Terminal")
+        }
+        let startingAnswer = try #require(answer(.claude, starting))
+        let startingSwitch = row(.claude, starting)
+        #expect(startingAnswer.spoken(switchOn: startingSwitch.switchOn, switchEnabled: startingSwitch.switchEnabled)
+                == "Saved on, Switch on, Unavailable, Checking where to answer, Turning on…")
+        installing.approvalUnreachable = true
+        #expect(answer(.claude, installing)?.reason == "Bellhop can’t receive requests. Wait for the hook change to finish.")
+        #expect(answer(.claude, installing)?.destination == "Answer in Terminal")
+        var disabled = checking
+        disabled.approvalUnreachable = true
+        #expect(answer(.claude, disabled)?.destination == "Answer in Terminal")
+        #expect(answer(.claude, disabled)?.reason
+                == "Bellhop can’t receive requests. When the switch is available, turn it off and on.")
+    }
+
+    @Test func reasonTextFitsBesideTheSavedLabelAndControls() throws {
+        let font = NSFont.systemFont(ofSize: 10)
+        // The switch and its trailing inset use 38 pt. Count the spacer and saved-label padding too.
+        let content = Metrics.expandedWidth - 2 * SettingsGrid.marginEdge - 38 - 12 - 6
+        var unreachable = SystemSettingsState.approval(on: [.claude])
+        unreachable.approvalUnreachable = true
+        var disabled = SystemSettingsState.approval(base: .checking, on: [.claude])
+        disabled.approvalUnreachable = true
+        var unreachableWithRepair = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
+        unreachableWithRepair.approvalUnreachable = true
+        var waiting = unreachable
+        waiting.running[.claude] = .installing
+        var failedRead = unreachable
+        failedRead.hooks[.claude] = HookState(condition: .failed(.read))
+        let cases: [(AgentID, SystemSettingsState)] = [
+            (.claude, unreachable), (.claude, disabled), (.codex, unreachableWithRepair),
+            (.claude, waiting), (.claude, failedRead),
+            (.codex, .approval(base: .codexUntrusted, on: [.codex])),
+            (.codex, .approval(on: [.codex], untrusted: [.codex])),
+            (.codex, SettingsMenuDemoState.hooksApprovalReload.system),
+            (.codex, SettingsMenuDemoState.hooksApprovalTrustUnknown.system),
+            (.claude, .approval(base: .claudePartial, on: [.claude])),
+            (.claude, .approval(base: .failed, on: [.claude])),
+        ]
+        for (agent, state) in cases {
+            let presentation = try #require(answer(agent, state))
+            let reason = try #require(presentation.reason)
+            let switchRow = row(agent, state)
+            let repair = switchRow.offersRepair
+                ? ("Repair" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]).width + 30
+                : 0
+            let dot: CGFloat = switchRow.dot == nil ? 0 : 12
+            let saved = (presentation.savedLabel as NSString).size(withAttributes: [.font: font]).width
+            let reasonWidth = (reason as NSString).size(withAttributes: [.font: font]).width
+            #expect(reasonWidth.rounded(.up) <= content - saved - repair - dot, "\(reason) fits on one line")
+            let destinationFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+            let destinationWidth = (presentation.destination as NSString).size(withAttributes: [.font: destinationFont]).width
+            #expect(destinationWidth.rounded(.up) <= content - saved - repair, "\(presentation.destination) fits on one line")
         }
     }
 
@@ -399,11 +598,12 @@ func fakeLocalApproval() -> LocalApprovalControls {
     @Test func everyFooterTakesNoMoreLinesThanTheHeightAllowsFor() {
         let width = 560 - 2 * (SettingsGrid.inset + SettingsGrid.pad)
         let font = NSFont.systemFont(ofSize: 11)
-        var unreachable = SystemSettingsState.approval(on: [.claude, .codex])
-        unreachable.approvalUnreachable = true
-        let all = SystemRows.approvalFooters(unreachable)
-        #expect(all.count == 4)
-        for footer in all {
+        var bothOnWithReload = SettingsMenuDemoState.hooksApprovalReload.system
+        bothOnWithReload.localApproval.on.insert(.claude)
+        let states: [SystemSettingsState] = [
+            .approval(on: [.claude, .codex]), SettingsMenuDemoState.hooksApprovalReload.system, bothOnWithReload,
+        ]
+        for footer in states.flatMap(SystemRows.approvalFooters) {
             let bounds = (footer.text as NSString).boundingRect(
                 with: CGSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin],
                 attributes: [.font: font])
