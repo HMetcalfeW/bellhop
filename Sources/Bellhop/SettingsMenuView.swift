@@ -381,7 +381,7 @@ private struct ApprovalSwitchRow: View {
                         if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
                         Text(status)
                             .font(.system(size: answer == nil ? 11 : 10))
-                            .foregroundStyle(state.level == .secondary ? Theme.text2 : SettingsText.tertiary(hot: hot))
+                            .foregroundStyle((answer?.level ?? state.level) == .secondary ? Theme.text2 : SettingsText.tertiary(hot: hot))
                             .lineLimit(1)
                     }
                     .accessibilityHidden(true)

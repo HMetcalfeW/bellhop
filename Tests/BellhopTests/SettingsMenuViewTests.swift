@@ -446,13 +446,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             return (row, SystemRows.approvalAnswer(agent: .claude, state, row: row))
         }
         let (switchBefore, answerBefore) = presentation()
-        #expect(answerBefore?.destination == "Set to answer in Bellhop")
+        #expect(answerBefore?.destination == "Set to answer in Bellhop for new sessions")
         rig.log.listenFails = true
         rig.coordinator.start()
         let (switchDuring, answerDuring) = presentation()
         #expect(switchDuring == switchBefore)
         #expect(answerDuring?.destination == "Answer in Terminal")
         #expect(answerDuring?.reason == SystemRows.approvalUnreachableReason)
+        #expect(answerDuring?.level == .secondary)
         #expect(SystemRows.approvalFooters(model.systemState).first?.text == SystemRows.approvalFooter)
         #expect(model.pageHeight == listening)
         rig.log.listenFails = false

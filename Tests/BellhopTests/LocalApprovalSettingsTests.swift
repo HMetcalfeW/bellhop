@@ -382,7 +382,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         var state = SystemSettingsState.approval(on: [.claude])
         let available = try #require(answer(.claude, state))
         #expect(available.savedLabel == "Saved · On")
-        #expect(available.spoken(switchOn: true, switchEnabled: true) == "Saved on, Set to answer in Bellhop")
+        #expect(available.spoken(switchOn: true, switchEnabled: true) == "Saved on, Set to answer in Bellhop for new sessions")
         let off = try #require(answer(.codex, state))
         #expect(off.savedLabel == "Saved · Off")
         #expect(off.spoken(switchOn: false, switchEnabled: true) == "Saved off, Answer in Terminal")
@@ -436,7 +436,8 @@ func fakeLocalApproval() -> LocalApprovalControls {
             #expect(row(.codex, state).switchOn && row(.codex, state).switchEnabled)
             #expect(!row(.codex, state).offersRepair, "the lower row does not gain a new control")
             #expect(SystemRows.hookRow(agent: .codex, state).offersRepair == (condition != .needsReload))
-            #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop")
+            #expect(codex.level == .secondary)
+            #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop for new sessions")
             state.hooks[.codex] = HookState(condition: .installed)
             #expect(answer(.codex, state)?.destination == "Set to answer in Bellhop for new sessions")
         }
@@ -452,6 +453,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
             let result = try #require(answer(.codex, state))
             #expect(result.destination == "Answer in Terminal")
             #expect(result.reason == SystemRows.approvalUnreachableReason)
+            #expect(result.level == .secondary)
             #expect(SystemRows.hookRow(agent: .codex, state) == connection)
             #expect(row(.codex, state) == approval)
         }
@@ -460,6 +462,22 @@ func fakeLocalApproval() -> LocalApprovalControls {
         state.approvalUnreachable = true
         #expect(row(.codex, state).offersRepair)
         #expect(answer(.codex, state)?.reason == SystemRows.approvalUnreachableReason)
+    }
+
+    @Test func listenerFailureAdvisesWaitingUntilTheApprovalHookSyncFinishes() throws {
+        var state = SystemSettingsState.approval(on: [.claude], syncing: [.claude])
+        let availableSwitch = row(.claude, state)
+        #expect(availableSwitch.switchOn && availableSwitch.switchEnabled)
+        state.approvalUnreachable = true
+        let waiting = try #require(answer(.claude, state))
+        #expect(waiting.destination == "Answer in Terminal" && waiting.level == .secondary)
+        #expect(waiting.reason == "Bellhop can’t receive requests. Wait for the hook change to finish.")
+        #expect(row(.claude, state) == availableSwitch)
+        state.localApproval.syncing.remove(.claude)
+        #expect(answer(.claude, state)?.reason == SystemRows.approvalUnreachableReason)
+        state.approvalUnreachable = false
+        #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop for new sessions")
+        #expect(answer(.claude, state)?.level == .tertiary)
     }
 
     @Test func listenerFailureNamesRepairWhenTheApprovalSwitchCannotBeRetried() {
@@ -501,7 +519,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         for (state, reason) in cases {
             let pending = try #require(answer(.claude, state))
             #expect(pending.destination == "Checking where to answer")
-            #expect(pending.savedLabel == "Saved · On" && pending.reason == reason)
+            #expect(pending.savedLabel == "Saved · On" && pending.reason == reason && pending.level == .tertiary)
             #expect(answer(.codex, state)?.destination == "Answer in Terminal")
         }
         let startingAnswer = try #require(answer(.claude, starting))
