@@ -222,6 +222,25 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(sync(hooks: false, local: false, phone: nil).1 == [["approve-uninstall", agent.rawValue]], "no hooks settles it")
     }
 
+    static let approvals: [(local: Bool, phone: Bool?)] = [true, false].flatMap { local in
+        [true, false, nil].map { (local, $0) }
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, LocalApprovalSettingsHooksTests.approvals)
+    func anUnreadHookStatusRemovesTheEntryOnlyWhenNeitherApprovalCouldUseIt(
+        agent: AgentID, approval: (local: Bool, phone: Bool?)
+    ) {
+        let runs = Runs()
+        var result: ApprovalSyncResult?
+        ApprovalHooks(hooksOn: { _ in nil }, localOn: { _ in approval.local }, phoneOn: { _ in approval.phone },
+                      run: { arguments, completion in runs.list.append(arguments); completion(0, "") })
+            .sync(agent) { result = $0 }
+        let removes = !approval.local && approval.phone == false
+        #expect(runs.list == (removes ? [["approve-uninstall", agent.rawValue]] : []),
+                "local \(approval.local), phone \(String(describing: approval.phone))")
+        #expect(result == (removes ? .removed : .skipped))
+    }
+
     @Test func codexsUntrustedExitReachesTheCaller() {
         let runs = Runs()
         runs.exit = 2

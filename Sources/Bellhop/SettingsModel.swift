@@ -1376,10 +1376,11 @@ extension SettingsModel {
     /// The switch is saved at once, so the island stops or starts offering with the click; the
     /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
     /// while a hooks command runs or before the hook status arrives is only saved: the row shows no
-    /// change of its own, because the entry is brought in line later. On needs the hooks, whichever
-    /// control asked.
+    /// change of its own, because the entry is brought in line later. Off is also taken while the entry
+    /// is changed without a word on the row, and the controller then runs that change once more. On
+    /// needs the hooks and no change in flight, whichever control asked.
     private func startApproval(_ agent: AgentID, on: Bool) {
-        guard !system.localApproval.busy(agent) else { return }
+        guard !(on ? system.localApproval.busy(agent) : system.localApproval.running.contains(agent)) else { return }
         let hooksOn = SystemRows.hooksAreOn(agent: agent, system)
         guard !on || hooksOn == true else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }

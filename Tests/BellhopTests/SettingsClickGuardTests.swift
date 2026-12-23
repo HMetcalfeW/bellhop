@@ -1807,6 +1807,190 @@ private final class HeldHookDriver: HookDriving {
         r.finishChange()
         #expect(r.commands.value.count == 1 && r.row(agent).status == "Off")
     }
+
+    // MARK: A status that could not be read
+
+    enum Phone: CaseIterable { case on, off, unreadable }
+
+    private func phone(_ setting: Phone, for agent: AgentID) throws -> PhoneNotifications {
+        _ = TestEnv.support
+        let secrets = PairingSecrets()
+        var config = RelayConfig(secret: Data(repeating: 0x42, count: 32), phoneKey: Data(repeating: 0x04, count: 65))
+        config.approval = [agent.rawValue: setting == .on]
+        secrets.data = try StrictJSON.encode(config)
+        secrets.failLoad = setting == .unreadable
+        return PhoneNotifications(secrets: secrets, presence: AwayPresence(), clock: StillClock(),
+                                  makeTransport: { _, _ in SilentTransport() })
+    }
+
+    private func removal(_ agent: AgentID) -> [[String]] { [["approve-uninstall", agent.rawValue]] }
+
+    /// The switch is saved off, the row is not left waiting, and only `commands` ran.
+    private func expectSettledOff(_ r: HeldHooksRig, _ agent: AgentID, commands: [[String]]) {
+        #expect(!r.saved(agent), "saved at once")
+        #expect(r.commands.value == commands)
+        if !commands.isEmpty { r.finishChange() }
+        #expect(!r.row(agent).switchOn && r.row(agent).status != "Turning off…")
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
+        #expect(r.commands.value == commands, "nothing follows")
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, Phone.allCases)
+    func aStatusThatFailsAfterAnOffClickKeepsAnEntryThePhoneMayNeed(agent: AgentID, setting: Phone) throws {
+        let r = HeldHooksRig(saved: [agent], phoneNotifications: try phone(setting, for: agent))
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        r.driver(agent).arrive(HookState(condition: .failed(.read)))
+        expectSettledOff(r, agent, commands: setting == .off ? removal(agent) : [])
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, Phone.allCases)
+    func offOnAFailedStatusKeepsAnEntryThePhoneMayNeed(agent: AgentID, setting: Phone) throws {
+        let r = HeldHooksRig(saved: [agent], status: HookState(condition: .failed(.read)),
+                             phoneNotifications: try phone(setting, for: agent))
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        expectSettledOff(r, agent, commands: setting == .off ? removal(agent) : [])
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, [0, 13])
+    func aFailedStatusThatKeptItsCountStillSaysWhetherTheHooksAreThere(agent: AgentID, count: Int) throws {
+        let r = HeldHooksRig(saved: [agent], status: HookState(condition: .failed(.update), lastCount: count),
+                             phoneNotifications: try phone(.on, for: agent))
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        expectSettledOff(r, agent,
+                         commands: count == 0 ? removal(agent) : [["approve-install", agent.rawValue]])
+    }
+
+    /// Codex says "not installed" for one missing event hook too, with the approval entry still in the file.
+    @Test(arguments: LocalApprovalSetting.agents, Phone.allCases)
+    func onlyCodexsNotInstalledNeedsTheFileToProveIt(agent: AgentID, setting: Phone) throws {
+        let r = HeldHooksRig(saved: [agent], status: Self.missing, phoneNotifications: try phone(setting, for: agent))
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        expectSettledOff(r, agent, commands: agent == .codex && setting != .off ? [] : removal(agent))
+    }
+
+    @Test(arguments: Phone.allCases)
+    func aCodexFileThatNamesNoHookLosesTheEntryWhateverThePhoneSays(setting: Phone) throws {
+        let r = HeldHooksRig(saved: [.codex], status: HookState(condition: .notInstalled, absentFromFile: true),
+                             phoneNotifications: try phone(setting, for: .codex))
+        defer { r.suite.remove() }
+        r.toggle(.codex)
+        expectSettledOff(r, .codex, commands: removal(.codex))
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, Phone.allCases)
+    func hooksRemovedThroughBellhopStillRemoveTheEntry(agent: AgentID, setting: Phone) throws {
+        let r = HeldHooksRig(saved: [agent], status: Self.installed, phoneNotifications: try phone(setting, for: agent))
+        defer { r.suite.remove() }
+        r.c.runHook(agent, .removing)
+        r.driver(agent).arrive(HookState(condition: .notInstalled, absentFromFile: agent == .codex))
+        #expect(r.commands.value.isEmpty, "the command is still rewriting the file")
+        r.driver(agent).finish()
+        expectSettledOff(r, agent, commands: removal(agent))
+    }
+
+    /// Through the real Codex driver: its removal proves the file has no hook before the entry is synced.
+    @Test func codexsOwnRemovalProvesTheFileBeforeTheEntryFollows() throws {
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-removal-\(UUID().uuidString).json")
+        try Data("bellhop-hook".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let r = HeldHooksRig(saved: [.codex], phoneNotifications: try phone(.on, for: .codex))
+        defer { r.suite.remove() }
+        let fake = FakeHookRunner()
+        let codex = CodexHooks(binary: "/fake/bellhop-hook", hooksURL: { file }, runner: fake.runner)
+        r.c.setHookDriver(codex, for: .codex)
+        codex.refresh()
+        fake.answer(0, 0)
+
+        r.c.runHook(.codex, .removing)
+        try Data(#"{"hooks":{}}"#.utf8).write(to: file)
+        fake.answer(1, 0)
+        #expect(fake.calls == [["codex-status"], ["codex-uninstall"]])
+        expectSettledOff(r, .codex, commands: removal(.codex))
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, Phone.allCases)
+    func aHooksCommandThatEndsFailedChangesNothingWithTheSwitchOn(agent: AgentID, setting: Phone) throws {
+        let r = HeldHooksRig(saved: [agent], status: Self.installed, phoneNotifications: try phone(setting, for: agent))
+        defer { r.suite.remove() }
+        r.c.runHook(agent, .installing)
+        r.driver(agent).arrive(HookState(condition: .failed(.update)))
+        r.driver(agent).finish()
+        #expect(r.commands.value.isEmpty && r.saved(agent))
+        #expect(r.row(agent) == needsHooks(agent, on: true))
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
+    }
+
+    // MARK: A change of the entry that the row does not show
+
+    /// A hooks command that leaves no hooks, known for certain.
+    private func leftWithoutHooks(_ agent: AgentID) -> HookState {
+        agent == .codex ? HookState(condition: .notInstalled, absentFromFile: true)
+            : HookState(condition: .failed(.update), lastCount: 0)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func offDuringASilentChangeIsSavedAtOnceAndTheEntryFollowsOnce(agent: AgentID) {
+        let r = HeldHooksRig(saved: [agent], status: Self.installed)
+        defer { r.suite.remove() }
+        var writes: [Bool] = []
+        let controls = r.c.localApproval
+        r.c.localApproval = LocalApprovalControls(isOn: controls.isOn, set: { on, agent in
+            writes.append(on)
+            controls.set(on, agent)
+        })
+        r.c.runHook(agent, .installing)
+        r.driver(agent).arrive(leftWithoutHooks(agent))
+        r.driver(agent).finish()
+        #expect(r.commands.value == removal(agent))
+        #expect(r.model.systemState.localApproval.syncing == [agent] && r.model.systemState.localApproval.running.isEmpty)
+        #expect(r.row(agent) == needsHooks(agent, on: true))
+
+        r.toggle(agent)
+        #expect(!r.saved(agent) && writes == [false], "the island stops offering with the click")
+        #expect(r.commands.value.count == 1, "one change at a time")
+        #expect(r.row(agent).status == "Turning off…")
+        r.tryToTurnOn(agent)
+
+        r.finishChange()
+        #expect(r.commands.value == removal(agent) + removal(agent), "the follow-up")
+        #expect(r.row(agent).status == "Turning off…")
+        r.tryToTurnOn(agent)
+
+        r.finishChange()
+        #expect(r.commands.value.count == 2 && writes == [false] && !r.saved(agent))
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
+        #expect(r.row(agent) == needsHooks(agent, on: false))
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func turningOnDuringASilentChangeDoesNothing(agent: AgentID) {
+        let r = HeldHooksRig(saved: [], status: Self.installed)
+        defer { r.suite.remove() }
+        r.c.runHook(agent, .installing)
+        r.driver(agent).finish()
+        #expect(r.model.systemState.localApproval.syncing == [agent] && r.model.systemState.localApproval.running.isEmpty)
+        r.tryToTurnOn(agent)
+        #expect(!r.saved(agent) && r.commands.value.count == 1)
+        r.finishChange()
+        #expect(r.commands.value.count == 1 && r.row(agent).status == "Off")
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func offWhileTurningOnShowsIsStillRefused(agent: AgentID) {
+        let r = HeldHooksRig(saved: [], status: Self.installed)
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        r.c.perform(.settings(.confirmApprovalOn(agent)))
+        #expect(r.row(agent).status == "Turning on…")
+        r.toggle(agent)
+        #expect(r.saved(agent) && r.commands.value == [["approve-install", agent.rawValue]])
+        r.finishChange()
+        #expect(r.commands.value.count == 1 && r.row(agent).status == "On")
+    }
 }
 
 // MARK: - The configured Phone page scrolls like the Hooks page

@@ -3128,14 +3128,20 @@ final class IslandController: NSObject {
     /// test hands it a runner that records instead of launching.
     func makeApprovalHooks(run: @escaping ApprovalHooks.Runner) -> ApprovalHooks {
         ApprovalHooks(
-            hooksOn: { [weak self] in self?.hooksAreOn($0) ?? false },
+            hooksOn: { [weak self] in self?.hookEntries($0) },
             localOn: { [weak self] in self?.localApproval.isOn($0) ?? false },
             phoneOn: { [weak self] in self?.phoneApprovalIsOn($0) },
             run: run)
     }
 
-    /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
-    private func hooksAreOn(_ agent: AgentID) -> Bool { hooksStatus(agent) ?? false }
+    /// Whether Bellhop's hooks are in the agent's file, for the approval entry that rides on them: nil
+    /// when the status does not say. Codex also reports "not installed" when only one event's hook is
+    /// missing, so there it takes a file that names no Bellhop hook.
+    private func hookEntries(_ agent: AgentID) -> Bool? {
+        let hook = sharedHooks.states[agent] ?? HookState()
+        if agent == .codex, hook.condition == .notInstalled, !hook.absentFromFile { return nil }
+        return hook.knownEntriesPresent
+    }
 
     private func hooksStatus(_ agent: AgentID) -> Bool? {
         var state = SystemSettingsState()
