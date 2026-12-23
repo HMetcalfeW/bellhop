@@ -58,7 +58,8 @@ struct SessionMatch: Identifiable {
         self.openQuestions = openQuestions
         self.markedForFollowUp = markedForFollowUp
         searchable = [title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch,
-                      pullRequest.map { "#\($0.number)" }, Self.shortCommit(checkout), openQuestions?.preview]
+                      pullRequest.map { "#\($0.number)" }, pullRequest?.checkStatus?.label, Self.shortCommit(checkout),
+                      openQuestions?.preview]
             .compactMap { $0.map(Self.fold) }
     }
 
@@ -69,17 +70,29 @@ struct SessionMatch: Identifiable {
     }
 
     /// The branch, or "detached 1a2b3c4", then the pull request: `feat/x #27 draft`.
-    private var branchPiece: String? {
+    private func branchPiece(_ pullLabel: String?) -> String? {
         let place = branch ?? checkout.flatMap { Self.shortCommit($0) == nil ? nil : $0.head.label }
-        let piece = [place, pullRequest?.label].compactMap { $0 }.joined(separator: " ")
+        let piece = [place, pullLabel].compactMap { $0 }.joined(separator: " ")
         return piece.isEmpty ? nil : piece
     }
 
+    /// The width a result's context line has beside its "Jump" and, when marked, its bookmark.
+    private var contextWidth: CGFloat {
+        Metrics.expandedWidth - 4 * 10 - 3 * 8 - RowMeasure.meta("Jump") - (markedForFollowUp ? 18 : 0)
+    }
+
+    /// A check verdict the line cannot hold whole is left out; search still matches it.
     var context: String {
+        let whole = context(pullLabel: pullRequest?.labelWithChecks)
+        guard pullRequest?.checkStatus != nil, RowMeasure.meta(whole) > contextWidth else { return whole }
+        return context(pullLabel: pullRequest?.label)
+    }
+
+    private func context(pullLabel: String?) -> String {
         let repository = checkout.map { ($0.repository as NSString).lastPathComponent }
         let place = location ?? "No working directory"
         let repo = repository == (cwd as NSString).lastPathComponent ? nil : repository
-        return [place, repo, branchPiece, harness, sessionHint].compactMap { $0 }.joined(separator: " · ")
+        return [place, repo, branchPiece(pullLabel), harness, sessionHint].compactMap { $0 }.joined(separator: " · ")
     }
 
     private static let questionFilter: Substring = "is:question"
@@ -136,7 +149,8 @@ struct SessionMatch: Identifiable {
             text.range(of: String(word), options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         }
         for word in words where !Self.fold(title).contains(word) && !Self.fold(context).contains(word) {
-            for source in [cwd, checkout?.path, checkout?.repository, fullTitle].compactMap({ $0 }) {
+            for source in [cwd, checkout?.path, checkout?.repository, fullTitle,
+                           pullRequest?.checkStatus?.label].compactMap({ $0 }) {
                 if let found = range(in: source, matching: word) {
                     return Excerpt(source, range: found, context: context)
                 }

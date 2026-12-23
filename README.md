@@ -499,9 +499,13 @@ Open a live session’s details to see the open pull request for its branch, suc
 Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
 appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
 including when the session is running in a subfolder of a linked worktree.
+Where the row has room, the number is followed by **Checks failed**, **Checks pending** or
+**Checks passed**; there is no verdict when GitHub’s answer is missing, unclear or possibly cut
+short. A verdict stays while the next look is on its way, and one that no newer answer has
+replaced is dropped within two and a half minutes.
 
 The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
-Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`,
+Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository,statusCheckRollup --limit 100`,
 once per repository, at most every two minutes, and only while the island is open or when a row
 for a new session appears. A peek does not run it. Nothing but the repository's directory is given
 to `gh`: no session title, path list or prompt. Bellhop does not read `gh`'s sign-in or config, and

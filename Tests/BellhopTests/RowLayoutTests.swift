@@ -306,6 +306,39 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(plan(title: "t", width: w - 1).text != whole, "one point narrower, step 1 no longer applies")
     }
 
+    private func checked(title: String = "t", width: CGFloat) -> RowText.MetaPlan {
+        RowText.metaPlan(title: title, harness: "Claude Code", model: "Sonnet 5.5", folder: "finder-keys",
+                         branch: branch, pullRequest: pull, checkedPullRequest: "\(pull) · Checks failed",
+                         keepsFolder: true, width: width,
+                         measureTitle: { CGFloat($0.count) * 7 }, measureMeta: { CGFloat($0.count) * 5 })
+    }
+
+    @Test func aVerdictJoinsTheLineBesideTheTitleOnlyWhereItFits() {
+        let w = 7 + RowText.metaGap + width(whole + " · Checks failed")
+        let fits = checked(width: w)
+        #expect(fits.text == whole + " · Checks failed")
+        #expect(fits.spokenText == fits.text)
+        #expect(fits.placement == .inline)
+        let narrower = checked(width: w - 1)
+        #expect(narrower == plan(title: "t", width: w - 1), "dropped, and nothing else gives way to it")
+        #expect(narrower.text == whole)
+        #expect(narrower.placement == .inline, "it does not move to a line of its own")
+        #expect(!narrower.spokenText.contains("Checks"))
+    }
+
+    @Test func aVerdictJoinsTheLineUnderTheTitleOnlyWhereItFits() {
+        let w = width(whole + " · Checks failed")
+        #expect(checked(title: longTitle, width: w).text == whole + " · Checks failed")
+        #expect(checked(title: longTitle, width: w).placement == .below)
+        #expect(checked(title: longTitle, width: w - 1) == plan(width: w - 1))
+    }
+
+    @Test func aLineWithACutBranchNeverGainsAVerdict() {
+        let cut = width(noModel) - 1
+        #expect(plan(width: cut).fullBranch != nil)
+        #expect(checked(title: longTitle, width: cut) == plan(width: cut))
+    }
+
     @Test func step2TheModelGoesAndTheLineStaysBesideTheTitle() {
         let w = 7 + RowText.metaGap + width(noModel)
         let p = plan(title: "t", width: w)
@@ -472,6 +505,51 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         store.setPullRequests(nil, forRepository: repository)
         let cleared = SessionReadout.make(store.ordered, now: at(10), home: "/")
         #expect(cleared.allSatisfy { $0.pullRequest == nil })
+    }
+
+    private func setChecks(_ status: PullRequest.CheckStatus, for id: String) throws {
+        let session = try #require(store.sessions[id])
+        let checkout = try #require(session.checkout)
+        var pull = try #require(session.pullRequest)
+        pull.checkStatus = status
+        store.setPullRequests([try #require(checkout.branch): pull], forRepository: checkout.repository)
+    }
+
+    @Test func readoutAndDetailsSayTheVerdictAndANarrowLineKeepsTheNumber() throws {
+        try setChecks(.failure, for: "g4")
+        let readout = try #require(SessionReadout.make(store.ordered, now: at(10), home: "/").first { $0.id == "g4" })
+        #expect(readout.pullRequest == "#131 · Checks failed")
+        let measure: (String) -> CGFloat = { CGFloat($0.count) }
+        let whole = try #require(RowText.sessionContext(readout, width: 1000, measure: measure))
+        #expect(whole.hasSuffix(" · #131 · Checks failed"))
+        #expect(RowText.sessionContext(readout, width: measure(whole), measure: measure) == whole)
+        let narrow = try #require(RowText.sessionContext(readout, width: measure(whole) - 1, measure: measure))
+        #expect(narrow + " · Checks failed" == whole, "only the verdict goes")
+        #expect(RowText.sessionContext(readout, includesPullRequest: false, width: 1000, measure: measure)?
+            .contains("#131") == false)
+    }
+
+    @Test func aRowWithNoRoomForTheVerdictKeepsItsLineAndAShorterOneSaysIt() throws {
+        let fullLine = try plan("g4", peek: true)
+        try setChecks(.pending, for: "g4")
+        #expect(try plan("g4", peek: true) == fullLine)
+
+        let labels = RowLabels(store.ordered)
+        #expect(labels.trailing("g4") == "#131")
+        #expect(labels.trailing("g4", includesChecks: true) == "#131 · Checks pending")
+        var session = try #require(store.sessions["g4"])
+        session.title = "Short"
+        session.pullRequest?.checkStatus = .success
+        session.checkout = Git.Checkout(path: "/work/site", repository: "/work/site", head: .branch("hero"))
+        session.branch = "hero"
+        session.cwd = "/work/site"
+        let short = RowLabels([session])
+        let peek = RowMeasure.plan(session, labels: short, peek: true)
+        #expect(peek.text.hasSuffix("hero #131 · Checks passed"))
+        #expect(peek.spokenText == peek.text)
+        #expect(RowMeasure.meta(peek.text) <= Metrics.peekTextColumn)
+        let header = RowMeasure.plan(session, labels: short, peek: false)
+        #expect(header.text.hasSuffix("hero #131"), "the narrower approval header says no verdict")
     }
 
     @Test func theDemoStoreCarriesTheCheckoutsBranchesAndPullRequestsTheShotsNeed() throws {

@@ -1831,8 +1831,10 @@ enum SessionLabels {
         var distinguishesFolder = false
         /// A shorter `folder` for a row too narrow to draw it whole; unique among the rows.
         var compactFolder: String?
-        /// `#27` or `#27 draft`, drawn after the branch.
+        /// `#27` or `#27 draft`, then `· Checks failed` or another verdict when there is one.
         var pullRequest: String?
+        /// `pullRequest` without the verdict, which a line too narrow for both keeps.
+        var pullRequestNumber: String?
 
         var parts: [String] { [folder, branch, pullRequest, agent].compactMap { $0 } }
     }
@@ -1875,7 +1877,8 @@ enum SessionLabels {
             result[s.id] = Meta(folder: suffix?.full ?? (path == common && !linked ? nil : folders[path]),
                                 branch: branchLabel(s), agent: mixedAgents ? s.agent : nil,
                                 distinguishesFolder: suffix != nil || linked, compactFolder: suffix?.compact,
-                                pullRequest: s.pullRequest?.label)
+                                pullRequest: s.pullRequest?.labelWithChecks,
+                                pullRequestNumber: s.pullRequest?.label)
         }
         return result
     }

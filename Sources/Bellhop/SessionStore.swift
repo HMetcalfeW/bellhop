@@ -1778,8 +1778,10 @@ final class SessionStore {
         if let reload { loadSpool(at: reload) }
     }
 
+    static let housekeepingInterval: TimeInterval = 4
+
     func startHousekeeping() {
-        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: Self.housekeepingInterval, repeats: true) { [weak self] _ in
             self?.prune()
             self?.sweepCodexTerminals()
             self?.refreshCheckouts()
@@ -1853,6 +1855,17 @@ final class SessionStore {
             current.pullRequest = pullRequest(for: current)
             if current != session { sessions[id] = current }
         }
+    }
+
+    /// Drops a repository's check verdicts and keeps its pull request numbers.
+    func clearPullRequestChecks(forRepository repository: String) {
+        guard let pulls = pullRequests[repository] else { return }
+        let numbers = pulls.mapValues { pull in
+            var pull = pull
+            pull.checkStatus = nil
+            return pull
+        }
+        setPullRequests(numbers, forRepository: repository)
     }
 
     /// The events that bring a removed session back: the user has used it again.

@@ -169,6 +169,40 @@ import Testing
         #expect(!ready.context.contains("draft"))
     }
 
+    @Test(arguments: PullRequest.CheckStatus.allCases)
+    func theContextSaysTheVerdictAndSearchFindsIt(status: PullRequest.CheckStatus) throws {
+        var live = livePullRequest(draft: false)
+        live.pullRequest?.checkStatus = status
+        let match = try #require(SessionMatch.find(status.label.lowercased(), live: [live], history: []).first)
+        #expect(match.target == .jump("pr"))
+        #expect(match.context.contains(" · feat/x #27 · \(status.label) · "))
+        for other in PullRequest.CheckStatus.allCases where other != status {
+            #expect(SessionMatch.find(other.label, live: [live], history: []).isEmpty)
+        }
+    }
+
+    @Test func aPullRequestWithNoVerdictIsNotFoundByOne() throws {
+        for status in PullRequest.CheckStatus.allCases {
+            #expect(SessionMatch.find(status.label, live: [livePullRequest()], history: []).isEmpty)
+        }
+        let match = try #require(SessionMatch.find("", live: [livePullRequest()], history: []).first)
+        #expect(!match.context.contains("Checks"))
+    }
+
+    @Test func aContextTooLongForTheVerdictLeavesItOutAndShowsItWhenSearched() throws {
+        var live = livePullRequest(draft: false)
+        let branch = "feat/a-branch-name-that-leaves-no-room-for-a-verdict-on-this-line"
+        live.checkout = Git.Checkout(path: "/work/wt/finder", repository: "/work/repo", head: .branch(branch))
+        live.branch = branch
+        live.pullRequest?.checkStatus = .failure
+        let unsearched = try #require(SessionMatch.find("", live: [live], history: []).first)
+        #expect(unsearched.context.contains(" · \(branch) #27 · "))
+        #expect(!unsearched.context.contains("Checks"))
+        let searched = try #require(SessionMatch.find("failed", live: [live], history: []).first)
+        #expect(searched.matchedContext?.match == "failed")
+        #expect(searched.matchedContext?.prefix.hasSuffix("Checks ") == true)
+    }
+
     @Test func aDetachedSessionIsFoundByItsShortCommitAndReadsDetached() throws {
         var live = session("detached")
         live.title = "Look around"
