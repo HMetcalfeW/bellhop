@@ -115,10 +115,10 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     }
 
     @Test(arguments: [HarnessValue?.none, .string("delegate"), .string(""), .bool(true), .present])
-    func aMissingOrUnfamiliarModeNeverReadsManual(value: HarnessValue?) {
+    func anUnsetOrUnfamiliarModeNeverReadsManual(value: HarnessValue?) {
         let cases: [(AgentHarness, String)] = [(.claude, "claude.mode"), (.codex, "codex.approval")]
         for (harness, id) in cases {
-            let row = homeRow(.permissions, harness, value.map { [reading(id, $0)] } ?? [])
+            let row = homeRow(.permissions, harness, [reading(id, value)])
             #expect(row?.value == "", "no name is shown")
             #expect(row?.sentence == cantTell)
             #expect(row?.sentence?.contains("Manual") == false)
@@ -146,7 +146,7 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
             #expect(both?.warnings == [.promptsOff, .fullAccess])
             #expect(both?.sentence == "Codex won’t ask for approval. Its commands run without a sandbox.")
 
-            let unknown = homeRow(.permissions, .codex, [access])
+            let unknown = homeRow(.permissions, .codex, [reading("codex.approval", nil), access])
             #expect(unknown?.sentence == cantTell + " Commands run without a sandbox.")
         }
     }
@@ -379,7 +379,7 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     }
 
     @Test func anUnsetClaudeModeIsShownAndNamesNoMode() throws {
-        let built = page(.permissions, .claude)
+        let built = page(.permissions, .claude, [reading("claude.mode", nil)])
         let mode = try #require(built.rows.first { $0.row.id == HarnessRowID("claude.mode") })
         #expect(!built.folded.contains { $0.row.id == HarnessRowID("claude.mode") })
         #expect(mode.row.value == "Provider default")
@@ -716,11 +716,11 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
 
     @Test func anUnsetModeUsesTheDefaultAndAnUnfamiliarModeIsUnknown() {
         for id in ["claude.mode", "codex.approval"] {
-            #expect(detail(id)?.sources.first?.value == "Provider default")
+            #expect(detail(id, nil, [reading(id, nil)])?.sources.first?.value == "Provider default")
             #expect(detail(id, nil, [text(id, "delegate")])?.valueSentence
                 == "Saved setting unknown. Bellhop doesn’t recognize this saved value.")
         }
-        #expect(detail("codex.reviewer")?.valueSentence == nil)
+        #expect(detail("codex.reviewer", nil, [reading("codex.reviewer", nil)])?.valueSentence == nil)
         #expect(detail("codex.sandbox")?.valueSentence == nil)
         #expect(detail("claude.model")?.valueSentence == nil)
     }
@@ -802,7 +802,8 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     }
 
     @Test func visibleClaudeSettingsCarryTheirVisibilityLimit() throws {
-        let snapshot = snap(.claude, blind: ["managed", "shellEnvironment", "settingsFlag"])
+        let snapshot = snap(.claude, [reading("claude.mode", nil)],
+                            blind: ["managed", "shellEnvironment", "settingsFlag"])
         let page = AgentTopics.page(.permissions, harness: .claude, snapshot: snapshot, folder: nil,
                                     writable: false, saving: nil)
         let mode = HarnessRowID("claude.mode")
@@ -886,7 +887,119 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(reviewRow("codex.reviewer", in: missing)?.row.value == "Unknown")
         #expect(reviewRow("claude.mode", in: unreadable)?.row.value == "Unknown")
         #expect(reviewRow(unresolved.id, in: snap(.codex, [unresolved]))?.row.value == "Unknown")
-        #expect(reviewRow(policy.id, in: snap(.codex, blind: ["requirements"]))?.row.value == "Provider default")
+        let unreadRequirements = snap(.codex, [reading(policy.id, nil)], blind: ["requirements"])
+        #expect(reviewRow(policy.id, in: unreadRequirements)?.row.value == "Provider default")
+    }
+
+    @Test(arguments: AgentHarness.allCases)
+    func anOmittedReviewReadingIsUnknownWhileAProjectedEmptyReadingIsDefault(_ harness: AgentHarness) throws {
+        let snapshot: HarnessSnapshot
+        switch harness {
+        case .claude:
+            let projected = ClaudeSettingsProjection.readings(layers: [(.user, Data("{}".utf8))], fileNames: [:])
+            snapshot = snap(.claude, projected.readings)
+        case .codex:
+            let empty: [String: Any] = [:]
+            snapshot = try #require(CodexConfigProjection.snapshot(
+                configRead: ["config": empty, "origins": empty], models: [], profiles: [],
+                requirements: ["requirements": NSNull()], fileNames: [:], cwd: nil))
+        }
+        let ask = harness == .claude ? "claude.mode" : "codex.approval"
+        let ids = harness == .claude ? [ask] : [ask, "codex.reviewer"]
+        let missing = "Bellhop didn’t receive this saved setting."
+        for id in ids {
+            let unset = try #require(snapshot.readings.first { $0.id == id })
+            #expect(unset.value == nil)
+            #expect(reviewRow(id, in: snapshot)?.row.value == "Provider default")
+            let details = try #require(AgentTopics.detail(HarnessRowID(id), harness: harness, snapshot: snapshot,
+                                                          folder: nil, writable: false, saving: nil))
+            #expect(details.sources == [AgentSource(layer: "No value in visible settings",
+                                                     value: "Provider default", note: nil)])
+
+            var incomplete = snapshot
+            incomplete.readings.removeAll { $0.id == id }
+            let row = try #require(reviewRow(id, in: incomplete))
+            #expect(row.row.value == "Unknown")
+            #expect(row.explanation == missing)
+            #expect(!AgentsTopicRowView.spoken(row).contains("No value in visible settings"))
+            let unknown = try #require(AgentTopics.detail(HarnessRowID(id), harness: harness, snapshot: incomplete,
+                                                          folder: nil, writable: false, saving: nil))
+            #expect(unknown.valueSentence == "Saved setting unknown. " + missing)
+            #expect(unknown.sources.isEmpty)
+            #expect(unknown.reviewScope == "Current session · Unverified")
+            if id == ask {
+                #expect(AgentTopics.home(harness, snapshot, folder: nil).rows.first?.sentence == cantTell)
+                #expect(AgentTopics.home(harness, incomplete, folder: nil).rows.first?.sentence == missing)
+            }
+        }
+    }
+
+    @Test(arguments: [nil, "on-request"] as [String?])
+    func codexSeparatesTheRequirementsReadFromSavedSettingsAndSessionScope(_ policy: String?) throws {
+        var config: [String: Any] = ["approvals_reviewer": "user"]
+        config["approval_policy"] = policy
+        let name = ["type": "user", "file": "/Users/you/.codex/config.toml"]
+        let origin: [String: Any] = ["name": name, "version": "sha256:u"]
+        let reply: [String: Any] = [
+            "config": config,
+            "origins": Dictionary(uniqueKeysWithValues: config.keys.map { ($0, origin) }),
+            "layers": [["name": name, "version": "sha256:u", "config": config]],
+        ]
+        let gap = "Couldn’t check managed requirements."
+        let scope = "Current session · Unverified"
+        let expectedValue = policy == nil ? "Provider default" : "On request"
+        for answered in [false, true] {
+            let requirements: [String: Any]? = answered ? ["requirements": NSNull()] : nil
+            let snapshot = try #require(CodexConfigProjection.snapshot(
+                configRead: reply, models: [], profiles: [], requirements: requirements, fileNames: [:], cwd: nil))
+            let home = AgentTopics.home(.codex, snapshot, folder: nil)
+            let page = AgentTopics.page(.permissions, harness: .codex, snapshot: snapshot, folder: nil,
+                                        writable: false, saving: nil)
+            let approval = try #require(page.rows.first { $0.id.setting == "codex.approval" })
+            #expect(approval.row.value == expectedValue)
+            if policy != nil {
+                #expect(home.rows.first { $0.topic == .permissions }?.value == expectedValue)
+            }
+            #expect(home.note == (answered ? codexSource : gap))
+            #expect(page.reviewVisibility == (answered ? nil : gap))
+            #expect(page.reviewScope == scope)
+            for (id, value) in [("codex.approval", expectedValue), ("codex.reviewer", "You")] {
+                let details = try #require(AgentTopics.detail(HarnessRowID(id), harness: .codex, snapshot: snapshot,
+                                                              folder: nil, writable: false, saving: nil))
+                #expect(details.sources.first?.value == value)
+                #expect(details.reviewScope == scope)
+                #expect(details.reviewVisibility == (answered ? nil : gap))
+            }
+        }
+    }
+
+    @Test func codexDisclosesTheManagedGapWhenItHasntBeenSetUp() throws {
+        let snapshot = CodexConfigProjection.notSetUp(userFile: "/Users/you/.codex/config.toml", cwd: nil)
+        let home = AgentTopics.home(.codex, snapshot, folder: nil)
+        let permissions = try #require(home.rows.first { $0.topic == .permissions })
+        let page = AgentTopics.page(.permissions, harness: .codex, snapshot: snapshot, folder: nil,
+                                    writable: false, saving: nil)
+        let details = try #require(AgentTopics.detail(HarnessRowID("codex.approval"), harness: .codex, snapshot: snapshot,
+                                                      folder: nil, writable: false, saving: nil))
+        let gap = "Couldn’t check managed requirements."
+        #expect(permissions.sentence?.contains(gap) == true)
+        #expect(home.note == codexUnasked)
+        #expect(page.reviewVisibility?.contains(gap) == true)
+        #expect(page.reviewVisibility?.contains(codexUnasked) == true)
+        #expect(details.reviewVisibility == page.reviewVisibility)
+        #expect(details.reviewScope == "Current session · Unverified")
+    }
+
+    @Test func anIgnoredAutoRestrictionHasAReadableSourceWithoutChangingTheHeadline() throws {
+        let id = "claude.autoModeOff"
+        let ignored = HarnessLayerValue(layer: .project, value: .string("disable"), ignored: true)
+        let snapshot = snap(.claude, [reading(id, nil, layers: [ignored])])
+        #expect(reviewRow(id, in: snapshot)?.row.value == "Provider default")
+        for stale in [false, true] {
+            let details = try #require(AgentTopics.detail(HarnessRowID(id), harness: .claude, snapshot: snapshot,
+                                                          folder: nil, writable: false, saving: nil, stale: stale))
+            #expect(details.sources.first == AgentSource(layer: "Project", value: "Disabled", note: "Ignored"))
+        }
     }
 
     @Test func anInvalidFileLabelsRetainedWarningsAsLastKnown() throws {
@@ -907,16 +1020,55 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     }
 
     @Test func homeQualifiesAConflictingPolicyWithoutChangingTheCurrentSandboxWarning() throws {
-        let policy = text("codex.approval", "never")
-        let snapshot = snap(.codex, [policy, text("codex.sandbox", "danger-full-access")],
+        let policy = overridden("codex.approval", "never", saved: "on-request")
+        var snapshot = snap(.codex, [policy, text("codex.sandbox", "danger-full-access")],
                             requirements: HarnessRequirements(allowedApprovalPolicies: ["on-request"]))
         let home = try #require(AgentTopics.home(.codex, snapshot, folder: nil).rows.first)
+        #expect(!home.projectOverride)
         #expect(home.warnings == [.promptsOff, .fullAccess])
         #expect(home.lastKnownWarnings == [.promptsOff])
         #expect(AgentsHomeRowView.spoken(home) == "Last known warning, Prompts off, Full access, "
             + "The saved value conflicts with managed policy. Commands run without a sandbox.")
         #expect(reviewRow(policy.id, in: snapshot)?.lastKnownWarning == "Last known · Prompts off.")
         #expect(reviewRow("codex.sandbox", in: snapshot)?.lastKnownWarning == nil)
+
+        snapshot.readings[1] = overridden("codex.sandbox", "danger-full-access", saved: "workspace-write")
+        let independent = try #require(AgentTopics.home(.codex, snapshot, folder: nil).rows.first)
+        #expect(independent.projectOverride)
+        #expect(AgentsHomeRowView.spoken(independent).contains(AgentTopics.projectOverrideTag))
+        #expect(independent.lastKnownWarnings == [.promptsOff])
+        #expect(independent.warnings == home.warnings)
+    }
+
+    @Test func aFailedFolderRefreshHidesUnconfirmedOverrideBadgesUntilAMatchingReadSucceeds() throws {
+        let folder = "/Users/you/work/site"
+        let project = Data(#"{"permissions":{"defaultMode":"acceptEdits"},"model":"sonnet"}"#.utf8)
+        let user = Data(#"{"permissions":{"defaultMode":"default"},"model":"opus"}"#.utf8)
+        let readings = ClaudeSettingsProjection.readings(layers: [(.project, project), (.user, user)], fileNames: [:])
+        var snapshot = snap(.claude, readings.readings)
+        snapshot.cwd = folder
+        let fake = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        let model = AgentsSettingsModel(store: store, folders: { [folder] }, home: "/Users/you")
+
+        model.perform(.pickFolder(folder))
+        fake.answer(0, 0, harnessJSON(snapshot))
+        let confirmed = try #require(model.home)
+        #expect(confirmed.rows.filter(\.projectOverride).map(\.topic) == [.permissions, .model])
+
+        model.perform(.retry)
+        #expect(model.home == confirmed, "the last successful read still holds while refreshing")
+        fake.answer(1, 6)
+        #expect(model.snapshot == snapshot)
+        let failed = try #require(model.home)
+        #expect(failed.rows.allSatisfy { !$0.projectOverride })
+        #expect(failed.rows.allSatisfy { !AgentsHomeRowView.spoken($0).contains(AgentTopics.projectOverrideTag) })
+        #expect(failed.rows.first?.sentence == "The latest read failed.")
+
+        model.perform(.retry)
+        #expect(model.home == failed, "a retry does not confirm the old overrides")
+        fake.answer(2, 0, harnessJSON(snapshot))
+        #expect(model.home == confirmed)
     }
 
     @Test func aManagedReviewerRetainsItsLockAndSpokenSource() throws {
@@ -1320,7 +1472,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         return "{\"permissions\":{\(parts.compactMap { $0 }.joined(separator: ","))}}"
     }
 
-    @Test(arguments: [("default", "Manual"), ("manual", "Manual"), ("auto", "Auto"), ("delegate", ""), (nil, "")]
+    @Test(arguments: [("default", "Manual"), ("manual", "Manual"), ("delegate", ""), (nil, "")]
         as [(String?, String)])
     @MainActor func aModeThatWouldAskSaysClaudeDeclinesWhenPromptsAreDenied(raw: String?, name: String) throws {
         let declines = "Claude declines actions that would need approval without asking you."
@@ -1341,6 +1493,67 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         let staleMode = try #require(stale.rows.first { $0.id.setting == "claude.mode" })
         #expect(staleMode.row.value == "Unknown")
         #expect(!AgentsTopicRowView.spoken(staleMode).contains(declines))
+    }
+
+    @Test(arguments: [nil, "disable", "unrecognized"] as [String?])
+    func autoExplainsWhatCanProceedAndWhichRequestsAreDeclined(_ off: String?) throws {
+        let restriction = off.map { #"{"disableAutoMode":"\#($0)"}"# }
+        let readings = files(user: mode("auto", deny: "true"), project: restriction)
+        let disabled = off == "disable"
+        let summary = (disabled ? "Auto mode is disabled in these settings."
+            : "Auto can approve actions on supported models.") + " Claude declines requests that still need your approval."
+        let push = "push to the current repository without a prompt"
+        let id = HarnessRowID("claude.mode")
+        let homePermissions = try #require(home(.permissions, readings))
+        let row = try #require(page(.permissions, .claude, readings).rows.first { $0.id == id })
+        let details = try #require(detail(id.setting, nil, readings))
+        #expect(homePermissions.value == "Auto")
+        #expect(homePermissions.warnings == [])
+        #expect(homePermissions.sentence == summary)
+        #expect(AgentsHomeRowView.spoken(homePermissions).contains(summary))
+        #expect(row.row.value == "Auto")
+        #expect(AgentsTopicRowView.spoken(row).contains(summary))
+        #expect(details.valueSentence?.contains(summary) == true)
+        #expect(details.valueSentence?.contains(push) == !disabled)
+        #expect(details.reviewScope == "Current session · Unverified")
+
+        let snapshot = snap(.claude, readings)
+        let staleHome = try #require(AgentTopics.home(.claude, snapshot, folder: nil, stale: true).rows.first)
+        let stalePage = AgentTopics.page(.permissions, harness: .claude, snapshot: snapshot, folder: nil,
+                                         writable: false, saving: nil, stale: true)
+        let staleDetails = try #require(AgentTopics.detail(id, harness: .claude, snapshot: snapshot, folder: nil,
+                                                          writable: false, saving: nil, stale: true))
+        #expect(staleHome.sentence == "The latest read failed.")
+        #expect(stalePage.rows.first { $0.id == id }?.row.value == "Unknown")
+        #expect(staleDetails.valueSentence == "Saved setting unknown. The latest read failed.")
+        #expect(staleDetails.sources == [AgentSource(layer: "settings.json", value: "Auto", note: "Unconfirmed")])
+        #expect(staleDetails.reviewScope == details.reviewScope)
+    }
+
+    @Test func autoRestrictionSourcesKeepTheirLabelsAcrossPrecedenceAndAFailedRefresh() throws {
+        let disabled = #"{"disableAutoMode":"disable"}"#
+        let id = HarnessRowID("claude.autoModeOff")
+        let layered = files(user: disabled, project: disabled)
+        let snapshot = snap(.claude, layered)
+        let page = AgentTopics.page(.permissions, harness: .claude, snapshot: snapshot, folder: nil,
+                                    writable: false, saving: nil)
+        let row = (page.rows + page.folded).first { $0.id == id }
+        #expect(row?.row.value == "Unavailable")
+        let fresh = try #require(detail(id.setting, nil, layered))
+        #expect(fresh.sources == [
+            AgentSource(layer: "Project", value: "Disabled", note: "Configured"),
+            AgentSource(layer: "settings.json", value: "Disabled", note: nil),
+        ])
+        let stale = try #require(AgentTopics.detail(id, harness: .claude, snapshot: snapshot, folder: nil,
+                                                   writable: false, saving: nil, stale: true))
+        #expect(stale.valueSentence == "Saved setting unknown. The latest read failed.")
+        #expect(stale.sources == [
+            AgentSource(layer: "Project", value: "Disabled", note: "Unconfirmed"),
+            AgentSource(layer: "settings.json", value: "Disabled", note: "Unconfirmed"),
+        ])
+        let unavailable = files(user: #"{"disableAutoMode":"unrecognized"}"#, project: disabled)
+        #expect(detail(id.setting, nil, unavailable)?.overrideNote
+                == "This project sets it to Disabled. Changing your default won’t change it here.")
     }
 
     @Test(arguments: ["plan", "acceptEdits", "dontAsk", "bypassPermissions"])

@@ -207,8 +207,9 @@ struct AgentsHomePage: View {
     @ViewBuilder
     private var content: some View {
         AgentsValueRow(label: "Folder", value: model.folderValue, spoken: spokenFolder, chevron: true,
-                       action: .openFolder, symbol: "folder", ui: ui, targets: targets)
-        AgentsPageStatus(model: model, ui: ui, targets: targets, showsChecking: true)
+                        action: .openFolder, symbol: "folder", checking: model.pageState == .refreshing,
+                        ui: ui, targets: targets)
+        AgentsPageStatus(model: model, ui: ui, targets: targets)
         AgentsWriteResult(model: model, route: .home)
         if let home = model.home {
             group(home.rows.filter { $0.sentence != nil })
@@ -336,6 +337,7 @@ struct AgentsValueRow: View {
     /// The question is open under this row: the hairline waits for the end of it.
     var asking = false
     var place: RowPlace = .only
+    var checking = false
     let ui: IslandUI
     let targets: AgentsTargets
 
@@ -344,6 +346,7 @@ struct AgentsValueRow: View {
         if let origin { parts.append("from \(origin)") }
         if locked { parts.append("locked by managed settings") }
         if saving { parts.append("saving") }
+        if checking { parts.append(AgentsCheckingText.label) }
         return parts.joined(separator: ", ")
     }
 
@@ -364,6 +367,7 @@ struct AgentsValueRow: View {
                 .frame(minWidth: 160, alignment: .leading)
                 .layoutPriority(1)
                 .accessibilityHidden(switchOn != nil)
+            if checking { AgentsCheckingText().accessibilityHidden(true) }
             Spacer(minLength: 12)
             if warning != nil {
                 SettingsDot(color: SettingsTint.dot(.amber)).padding(.trailing, 6)
