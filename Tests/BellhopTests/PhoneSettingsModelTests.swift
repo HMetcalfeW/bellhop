@@ -320,24 +320,115 @@ import Testing
         #expect(rig.phone.summary(for: .claude, preferences: off) == "All alerts")
     }
 
-    private static func future(phoneAlerts: AgentDescriptor.Support) -> AgentDescriptor {
+    private static func future(phoneAlerts: AgentDescriptor.Support,
+                               reportsWaiting: Bool = true) -> AgentDescriptor {
         var support = AgentDescriptor.claude.support
         support[.phoneAlerts] = phoneAlerts
+        if !reportsWaiting {
+            support[.permissionRequest] = .unsupported("no approval event")
+            support[.question] = .unsupported("no question event")
+        }
         return AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future Agent", shortName: "Future",
                                processModel: .ownProcess, approvalTiming: nil, support: support)
     }
 
-    private static let notOffered = "Not offered for Antigravity yet"
+    private static let cannotWait = "Antigravity doesn’t report this"
 
-    @Test func everyKnownAgentIsARowAndOnlyAntigravityIsDimmed() throws {
+    @Test func everyKnownAgentIsALiveRowAndOnlyAntigravityStartsOff() throws {
         let rig = try Rig(paired: true)
         let rows = rig.phone.alertRows
         #expect(rows.map(\.id) == [.claude, .codex, .agy])
-        #expect(rows.map(\.unavailable) == [nil, nil, Self.notOffered])
+        #expect(rows.map(\.unavailable) == [nil, nil, nil])
         #expect(rig.phone.label(.agy) == "Antigravity" && rig.phone.label(AgentID(rawValue: "other")) == "other")
         let preferences = try #require(rig.phone.preferences)
         #expect(rig.phone.summary(for: .claude, preferences: preferences) == "All alerts")
         #expect(rig.phone.summary(for: .codex, preferences: preferences) == "All alerts")
+        #expect(rig.phone.summary(for: .agy, preferences: preferences) == "Off")
+    }
+
+    @Test(arguments: [false, true])
+    func antigravityStartsOffWithAnAbsentAndAPartialRecord(partial: Bool) throws {
+        let secret = Secret()
+        var config = RelayConfig(secret: Data(repeating: 5, count: 32))
+        if partial { config.alerts = ["agy": ["finished": true]] }
+        secret.data = try StrictJSON.encode(config)
+        let rig = try Rig(secret: secret)
+        let preferences = try #require(rig.phone.preferences)
+        #expect(SoundMoment.allCases.map { preferences.alertEnabled(bucket: "agy", moment: $0) }
+                == [false, partial, false])
+        #expect(rig.phone.summary(for: .agy, preferences: preferences) == (partial ? "Finished" : "Off"))
+        #expect(secret.saveCount == 0, "reading the defaults writes nothing")
+    }
+
+    @Test func antigravitysPageOffersOnlyTheMomentsItReports() throws {
+        let rig = try Rig(paired: true)
+        #expect(rig.model.keyRows.contains(.phone(.moments(.agy))))
+        rig.act(.moments(.agy))
+        #expect(rig.model.route == .phoneAlerts(.agy))
+        #expect(rig.model.pageHeight == SettingsLayout.compact)
+        #expect(rig.phone.momentRows(.agy).map(\.moment) == SoundMoment.allCases, "all three are drawn")
+        #expect(rig.phone.momentRows(.agy).map(\.unavailable) == [Self.cannotWait, nil, nil])
+        let targets = [PhoneSettingsAction.toggleMoment(.agy, .finished), .toggleMoment(.agy, .error)]
+        #expect(rig.phone.keyActions(for: .phoneAlerts(.agy)) == targets)
+        #expect(rig.model.keyRows == targets.map { .phone($0) })
+        #expect(rig.phone.momentRows(AgentID(rawValue: "other")).isEmpty)
+    }
+
+    @Test func theMomentsAntigravityReportsAreWrittenAndBothOnReadsAllAlerts() throws {
+        let rig = try Rig(paired: true)
+        rig.act(.moments(.agy))
+        func summary() throws -> String {
+            rig.phone.summary(for: .agy, preferences: try #require(rig.phone.preferences))
+        }
+        rig.act(.toggleMoment(.agy, .finished))
+        #expect(try summary() == "Finished")
+        rig.act(.toggleMoment(.agy, .error))
+        #expect(try summary() == "All alerts")
+        var saved = try JSONDecoder().decode(RelayConfig.self, from: #require(rig.secret.data))
+        #expect(saved.alerts == ["agy": ["finished": true, "error": true]])
+        rig.act(.toggleMoment(.agy, .finished))
+        #expect(try summary() == "Error")
+        rig.act(.toggleMoment(.agy, .error))
+        #expect(try summary() == "Off")
+        saved = try JSONDecoder().decode(RelayConfig.self, from: #require(rig.secret.data))
+        #expect(saved.alerts == ["agy": ["finished": false, "error": false]])
+    }
+
+    @Test func theMomentAntigravityCannotReportWritesNothing() throws {
+        let rig = try Rig(paired: true)
+        rig.act(.moments(.agy))
+        let stored = try #require(rig.secret.data)
+        let saves = rig.secret.saveCount
+        rig.act(.toggleMoment(.agy, .attention))
+        rig.phone.updatePreference(.toggleMoment(.agy, .attention))
+        #expect(rig.secret.data == stored, "the stored record is byte-identical")
+        #expect(rig.secret.saveCount == saves)
+        #expect(rig.phone.notice == nil)
+
+        rig.phone.updatePreference(.toggleMoment(.agy, .finished))
+        #expect(rig.secret.saveCount == saves + 1, "the same call writes a moment that is reported")
+    }
+
+    @Test func aSavedMomentAnAgentCannotReportDoesNotCountInItsSummary() throws {
+        let secret = Secret()
+        var config = RelayConfig(secret: Data(repeating: 5, count: 32))
+        config.alerts = ["agy": ["attention": true]]
+        secret.data = try StrictJSON.encode(config)
+        let rig = try Rig(secret: secret)
+        let preferences = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: .agy, preferences: preferences) == "Off")
+    }
+
+    @Test func aNewAgentThatReportsNoWaitingHasThatMomentDimmedUnderItsOwnName() throws {
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all
+                          + [Self.future(phoneAlerts: .native, reportsWaiting: false)])
+        let future = AgentID(rawValue: "future")
+        rig.act(.moments(future))
+        #expect(rig.phone.momentRows(future).map(\.unavailable) == ["Future doesn’t report this", nil, nil])
+        #expect(rig.model.keyRows == [.phone(.toggleMoment(future, .finished)), .phone(.toggleMoment(future, .error))])
+        let stored = try #require(rig.secret.data)
+        rig.act(.toggleMoment(future, .attention))
+        #expect(rig.secret.data == stored)
     }
 
     @Test func togglingAClaudeMomentStillWritesTheRecord() throws {
@@ -350,18 +441,20 @@ import Testing
     }
 
     @Test func aDimmedAgentIsNeitherAKeyNorARouteNorAWrite() throws {
-        let rig = try Rig(paired: true)
-        #expect(!rig.phone.keyActions(for: .phone).contains(.moments(.agy)))
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all
+                          + [Self.future(phoneAlerts: .unsupported("not offered for Future yet"))])
+        let future = AgentID(rawValue: "future")
+        #expect(!rig.phone.keyActions(for: .phone).contains(.moments(future)))
         #expect(rig.phone.keyActions(for: .phone).contains(.moments(.claude)))
-        #expect(!rig.model.keyRows.contains(.phone(.moments(.agy))))
-        rig.act(.moments(.agy))
+        #expect(!rig.model.keyRows.contains(.phone(.moments(future))))
+        rig.act(.moments(future))
         #expect(rig.model.route == .phone)
-        #expect(rig.phone.keyActions(for: .phoneAlerts(.agy)).isEmpty)
+        #expect(rig.phone.keyActions(for: .phoneAlerts(future)).isEmpty)
 
         let stored = try #require(rig.secret.data)
         let saves = rig.secret.saveCount
-        rig.act(.toggleMoment(.agy, .finished))
-        rig.phone.updatePreference(.toggleMoment(.agy, .attention))
+        rig.act(.toggleMoment(future, .finished))
+        rig.phone.updatePreference(.toggleMoment(future, .attention))
         #expect(rig.secret.data == stored, "the stored record is byte-identical")
         #expect(rig.secret.saveCount == saves)
         #expect(rig.phone.notice == nil)
@@ -396,7 +489,8 @@ import Testing
 
     @Test func thePagePutsOneTargetOnEachLiveAgentRowAndNoneOnTheDimmedOne() async throws {
         final class Probe { var targets: [TargetFrame] = [] }
-        let rig = try Rig(paired: true)
+        let rig = try Rig(paired: true, roster: AgentDescriptor.all
+                          + [Self.future(phoneAlerts: .unsupported("not offered for Future yet"))])
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
@@ -420,14 +514,89 @@ import Testing
         func count(_ action: PhoneSettingsAction) -> Int { probe.targets.filter { $0.target == .settings(.phone(action)) }.count }
         #expect(count(.moments(.claude)) == 1)
         #expect(count(.moments(.codex)) == 1)
-        #expect(count(.moments(.agy)) == 0)
+        #expect(count(.moments(.agy)) == 1)
+        #expect(count(.moments(AgentID(rawValue: "future"))) == 0)
         let agentTargets = probe.targets.filter {
             switch $0.target {
             case .settings(.phone(.moments)), .settings(.phone(.toggleMoment)): true
             default: false
             }
         }
-        #expect(agentTargets.count == 2, "no target names the dimmed agent in any form")
+        #expect(agentTargets.count == 3, "no target names the dimmed agent in any form")
+    }
+
+    /// One agent's alert page in a window, where its targets and what VoiceOver reads can be asked for.
+    private func momentsPage(_ agent: AgentID, rig: Rig) async throws -> (targets: [SettingsAction], spoken: [String]) {
+        final class Probe { var targets: [TargetFrame] = [] }
+        let ui = IslandUI()
+        ui.mode = .expanded
+        let probe = Probe()
+        let size = CGSize(width: Metrics.expandedWidth, height: SettingsLayout.compact)
+        let view = PhoneAlertMomentsPage(model: rig.model, ui: ui, agent: agent)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .coordinateSpace(name: IslandSpace.name)
+            .environment(\.colorScheme, .dark)
+            .environment(\.accessibilityEnabled, true)
+            .onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 }
+        let host = NSHostingView(rootView: view)
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let last = SettingsAction.phone(.toggleMoment(agent, .error))
+        try await mainActorWait { probe.targets.contains { $0.target == .settings(last) } }
+        var pending = NSAccessibility.unignoredChildrenForOnlyChild(from: host).compactMap { $0 as? NSObject }
+        var spoken: [String] = []
+        while let node = pending.popLast() {
+            func attribute(_ name: String, legacy: String) -> Any? {
+                let selector = NSSelectorFromString(name)
+                if node.responds(to: selector), let value = node.perform(selector) { return value.takeUnretainedValue() }
+                let getter = NSSelectorFromString("accessibilityAttributeValue:")
+                return node.responds(to: getter) ? node.perform(getter, with: legacy)?.takeUnretainedValue() : nil
+            }
+            // A row with no control role publishes its value as the value description.
+            spoken += [attribute("accessibilityLabel", legacy: "AXDescription"),
+                       attribute("accessibilityValue", legacy: "AXValue"),
+                       attribute("accessibilityValueDescription", legacy: "AXValueDescription")]
+                .compactMap { $0 as? String }
+            let children = attribute("accessibilityChildren", legacy: "AXChildren") as? [Any] ?? []
+            pending += NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject }
+        }
+        withExtendedLifetime((window, host)) {}
+        let targets = probe.targets.compactMap { frame -> SettingsAction? in
+            if case .settings(let action) = frame.target { action } else { nil }
+        }
+        return (targets, spoken)
+    }
+
+    @Test func theDimmedMomentRowHasNoTargetAndSaysWhy() async throws {
+        let rig = try Rig(paired: true)
+        let page = try await momentsPage(.agy, rig: rig)
+        #expect(page.targets.count == 2)
+        #expect(Set(page.targets) == [.phone(.toggleMoment(.agy, .finished)), .phone(.toggleMoment(.agy, .error))])
+        #expect(page.spoken.contains("Antigravity, Needs you"))
+        #expect(page.spoken.contains(SettingsUnavailable.spoken(Self.cannotWait)))
+
+        let claude = try await momentsPage(.claude, rig: rig)
+        #expect(claude.targets.count == 3)
+        #expect(!claude.spoken.contains { $0.hasPrefix("Unavailable") })
+    }
+
+    @Test(arguments: [AgentID.claude, .agy])
+    func onlyAMomentTheAgentReportsHasAStateColouredDot(agent: AgentID) throws {
+        let rig = try Rig(paired: true)
+        let view = PhoneAlertMomentsPage(model: rig.model, ui: IslandUI(), agent: agent)
+            .frame(width: Metrics.expandedWidth, height: SettingsLayout.compact)
+            .environment(\.colorScheme, .dark).environment(\.bellhopSnapshot, true)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        let shot = Shot(try #require(renderer.cgImage))
+        for (index, moment) in SoundMoment.allCases.enumerated() {
+            let row = CGRect(x: 0, y: SettingsMetrics.pageInset + CGFloat(index) * SettingsMetrics.rowHeight,
+                             width: Metrics.expandedWidth, height: SettingsMetrics.rowHeight)
+            let dimmed = agent == .agy && moment == .attention
+            #expect(shot.chroma(in: row, over: 24).isEmpty == dimmed, "\(agent) \(moment)")
+        }
     }
 
     @Test func theConfiguredPageIsTallerThanThePanelSoItsHeightIsClampedAndItScrolls() throws {

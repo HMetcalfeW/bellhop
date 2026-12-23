@@ -116,6 +116,15 @@ final class PhoneSettingsModel {
         alertRows.first { $0.id == agent }?.isAvailable ?? false
     }
 
+    /// The rows of `agent`'s alert page, dimmed where it cannot report the moment.
+    func momentRows(_ agent: AgentID) -> [MomentListing] {
+        roster.first { $0.id == agent }.map(AgentMenu.moments) ?? []
+    }
+
+    private func reportedMoments(_ agent: AgentID) -> [SoundMoment] {
+        momentRows(agent).filter(\.isAvailable).map(\.moment)
+    }
+
     var rootValue: String {
         guard notifications != nil else { return "Set up" }
         switch state {
@@ -182,7 +191,7 @@ final class PhoneSettingsModel {
             }
         case .phoneAlerts(let agent):
             guard preferences != nil, offersAlerts(agent) else { return [] }
-            return SoundMoment.allCases.map { .toggleMoment(agent, $0) }
+            return reportedMoments(agent).map { .toggleMoment(agent, $0) }
         case .phoneSubscription:
             return subscription == nil ? [] : [.copyTopic]
         case .phonePairing:
@@ -213,10 +222,11 @@ final class PhoneSettingsModel {
     }
 
     func summary(for agent: AgentID, preferences: PhoneNotifications.Preferences) -> String {
-        let moments = SoundMoment.allCases.filter { preferences.alertEnabled(bucket: agent.rawValue, moment: $0) }
+        let reported = reportedMoments(agent)
+        let moments = reported.filter { preferences.alertEnabled(bucket: agent.rawValue, moment: $0) }
         switch moments.count {
         case 0: return "Off"
-        case SoundMoment.allCases.count: return "All alerts"
+        case reported.count: return "All alerts"
         default: return moments.map(\.label).joined(separator: ", ")
         }
     }
@@ -308,7 +318,7 @@ final class PhoneSettingsModel {
             case .decreaseAway: try notifications.setAwayMinutes(preferences.awayMinutes - 1)
             case .increaseAway: try notifications.setAwayMinutes(preferences.awayMinutes + 1)
             case .toggleMoment(let agent, let moment):
-                guard offersAlerts(agent) else { return }
+                guard offersAlerts(agent), reportedMoments(agent).contains(moment) else { return }
                 let wasEnabled = preferences.alertEnabled(bucket: agent.rawValue, moment: moment)
                 try notifications.setAlertEnabled(!wasEnabled, bucket: agent.rawValue, moment: moment)
             default: return

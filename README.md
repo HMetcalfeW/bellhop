@@ -247,7 +247,7 @@ Click the gear in the open island to see the [settings menu](docs/screens/18-app
 
 - [**Appearance**](#appearance) shows your current palette and opens the preview and controls.
 - **Sounds** shows the current volume or mute state and opens the sound grid below.
-- **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
+- **Phone** sets up ntfy alerts and controls delivery for each agent.
 - **Agent settings** shows and changes how [Claude Code and Codex are set up](#agent-settings).
 - **Agent connections** installs, repairs and removes the hooks for Claude Code, Codex and
   Antigravity CLI. Turning a switch off asks for confirmation. **Allow and Deny in Bellhop**
@@ -348,8 +348,10 @@ the test. If you don’t see it on the phone, check the server and topic under
 **Subscription details**, then check ntfy’s notification permissions. The automated tests
 use a fake transport and the snapshots render sample data.
 
-Phone alerts are opt-in. By default, both agents send alerts when a session needs you,
-finishes or hits an error. **External signals** is off by default; when you switch it on,
+Phone alerts are opt-in. By default, Claude Code and Codex send alerts when a session needs you,
+finishes or hits an error. Antigravity CLI’s alerts start off; turn them on under
+**Alert me when**. They cover finishing and errors, because Antigravity doesn’t report when it
+waits for you. **External signals** is off by default; when you switch it on,
 newly alerted local PR signals also send a fixed `Local PR signal · …` status line (up to 30
 per 24 hours within the topic’s 200-publish daily cap, in bursts of up to four with a
 60-second refill; reconciled snapshots, repeated event IDs and `info` notices send nothing).
@@ -880,7 +882,8 @@ stuck in it), so a hand-edited file cannot make `brew uninstall` fail.
 Bellhop shows Antigravity commands after they finish. The session stays working until Antigravity
 reports that background commands and subagents are idle. The row shows the parent session only.
 Answer approval prompts and questions in `agy`. Bellhop has no Antigravity approval or question
-alerts, phone alerts, launch or resume actions, or Agent settings controls.
+alerts, launch or resume actions, or Agent settings controls. Its [phone alerts](#phone-alerts)
+cover finishing and errors, and start off.
 
 ## How it works
 

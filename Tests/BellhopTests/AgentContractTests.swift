@@ -34,9 +34,10 @@ import Testing
         #expect(DecisionWire.timing(for: AgentID(rawValue: "future")) == nil)
     }
 
-    @Test func antigravityIsKnownButOffersNoAlertsLaunchResumeOrApprovals() {
+    @Test func antigravityOffersPhoneAlertsButNoLaunchResumeOrApprovals() {
         #expect(AgentDescriptor.all.contains(.agy))
-        for feature: AgentDescriptor.Feature in [.phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings] {
+        #expect(AgentID.agy.support(.phoneAlerts) == .native)
+        for feature: AgentDescriptor.Feature in [.phoneApprovals, .launch, .resume, .harnessSettings] {
             #expect(!AgentID.agy.support(feature).isAvailable, "\(feature)")
         }
         #expect(AgentID.agy.support(.hookInstall).isAvailable)
