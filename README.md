@@ -501,13 +501,18 @@ appears when the checkout has a branch. **Copy Worktree Path** copies the checko
 including when the session is running in a subfolder of a linked worktree.
 Where the row has room, the number is followed by **Checks failed**, **Checks pending** or
 **Checks passed**; there is no verdict when GitHub’s answer is missing, unclear or possibly cut
-short. A verdict stays while the next look is on its way, and one that no newer answer has
-replaced is dropped within two and a half minutes.
+short. A verdict covers only the checks GitHub lists for the pull request at that moment. It stays
+while the next look is on its way, and one that no newer answer has replaced is dropped within two
+and a half minutes.
 
 The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
 Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository,statusCheckRollup --limit 100`,
 once per repository, at most every two minutes, and only while the island is open or when a row
-for a new session appears. A peek does not run it. Nothing but the repository's directory is given
+for a new session appears. A peek does not run it. If that call fails, the numbers on screen stay
+without a verdict and the next look runs
+`gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`
+instead; if that fails too the numbers go, and once it succeeds Bellhop keeps using it for an hour
+before asking for checks again. Nothing but the repository's directory is given
 to `gh`: no session title, path list or prompt. Bellhop does not read `gh`'s sign-in or config, and
 a missing, signed-out or offline `gh` simply shows no numbers. Pull requests from forks are ignored.
 

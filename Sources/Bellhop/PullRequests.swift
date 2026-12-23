@@ -61,37 +61,95 @@ struct PullRequest: Equatable {
                            checkStatus: checkStatus(element["statusCheckRollup"]))
     }
 
-    private enum CheckResult { case failure, pending, success, neutral, unknown }
+    private enum CheckResult {
+        case failure, cancelled, pending, success, neutral
+        /// Finished, with a conclusion Bellhop does not know.
+        case unknown
+        /// Of a kind or in a state Bellhop does not know, so it may not have finished.
+        case unreadable
+
+        /// A cancelled run reads as a failure when nothing replaces it.
+        var settled: CheckResult { self == .cancelled ? .failure : self }
+    }
+
+    /// One entry of the rollup: a single run of a check.
+    private struct CheckEntry {
+        /// What its runs share; nil when gh names nothing to group it by.
+        let check: [String]?
+        let result: CheckResult
+        /// Nil when missing, unreadable or gh's zero time.
+        let started: Date?
+    }
 
     /// gh lists at most this many checks of a pull request and does not say whether there are more.
     private static let checkLimit = 100
 
-    /// A known failure stands whatever else the list holds. Any other verdict needs a list that is
-    /// whole and understood, since a check that was cut off or cannot be read may have failed.
+    /// A list that may be cut off gives no verdict: the runs it leaves out may have failed, or have
+    /// replaced a failure it shows. In a whole one a failure stands, then a run that has not finished,
+    /// and "passed" needs every check understood, since one that cannot be read may have failed.
     private static func checkStatus(_ rollup: Any?) -> CheckStatus? {
-        guard let checks = rollup as? [Any], !checks.isEmpty else { return nil }
-        let results = Set(checks.map(checkResult))
+        guard let list = rollup as? [Any], !list.isEmpty, list.count < checkLimit else { return nil }
+        var runs: [[String]: [CheckEntry]] = [:]
+        var results = Set<CheckResult>()
+        for entry in list.map(checkEntry) {
+            if let check = entry.check {
+                runs[check, default: []].append(entry)
+            } else {
+                results.insert(result(of: [entry]))
+            }
+        }
+        results.formUnion(runs.values.map(result(of:)))
         if results.contains(.failure) { return .failure }
-        guard checks.count < checkLimit, !results.contains(.unknown) else { return nil }
         if results.contains(.pending) { return .pending }
+        guard !results.contains(.unknown) else { return nil }
         return results.contains(.success) ? .success : nil
     }
 
+    /// gh lists every run of a check, superseded ones included, and does not say which run replaced
+    /// which. An unfinished run makes the check pending whatever its date; otherwise the newest run
+    /// decides. An older failure behind a newer run that did not fail may have been re-run, or may be
+    /// a separate run that still stands, so the check is left undecided.
+    private static func result(of runs: [CheckEntry]) -> CheckResult {
+        if runs.contains(where: { $0.result == .pending }) { return .pending }
+        guard !runs.contains(where: { $0.result == .unreadable }) else { return .unknown }
+        let all = Set(runs.map(\.result.settled))
+        if all.count == 1, let only = all.first { return only }
+        let dates = runs.compactMap(\.started)
+        guard dates.count == runs.count, let latest = dates.max() else { return .unknown }
+        let newest = Set(runs.filter { $0.started == latest }.map(\.result.settled))
+        guard newest.count == 1, let decided = newest.first else { return .unknown }
+        if decided != .failure, runs.contains(where: { $0.result == .failure }) { return .unknown }
+        return decided
+    }
+
     /// GitHub's two kinds of check: an Actions or app check run, and a commit status.
-    private static func checkResult(_ value: Any) -> CheckResult {
-        guard let check = value as? [String: Any] else { return .unknown }
-        switch check["__typename"] as? String {
+    private static func checkEntry(_ value: Any) -> CheckEntry {
+        guard let check = value as? [String: Any] else {
+            return CheckEntry(check: nil, result: .unreadable, started: nil)
+        }
+        func text(_ key: String) -> String? {
+            (check[key] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let started = text("startedAt").flatMap { try? Date($0, strategy: .iso8601) }
+            .flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        switch text("__typename") {
         case "CheckRun":
-            return checkRunResult(check)
+            return CheckEntry(check: text("name").map { ["CheckRun", text("workflowName") ?? "", $0] },
+                              result: checkRunResult(check), started: started)
         case "StatusContext":
-            switch check["state"] as? String {
-            case "FAILURE", "ERROR": return .failure
-            case "PENDING", "EXPECTED": return .pending
-            case "SUCCESS": return .success
-            default: return .unknown
-            }
+            return CheckEntry(check: text("context").map { ["StatusContext", $0] },
+                              result: statusResult(check), started: started)
         default:
-            return .unknown
+            return CheckEntry(check: nil, result: .unreadable, started: started)
+        }
+    }
+
+    private static func statusResult(_ status: [String: Any]) -> CheckResult {
+        switch status["state"] as? String {
+        case "FAILURE", "ERROR": return .failure
+        case "PENDING", "EXPECTED": return .pending
+        case "SUCCESS": return .success
+        default: return .unreadable
         }
     }
 
@@ -101,13 +159,14 @@ struct PullRequest: Equatable {
             return .pending
         case "COMPLETED":
             switch check["conclusion"] as? String {
-            case "FAILURE", "ACTION_REQUIRED", "CANCELLED", "STARTUP_FAILURE", "TIMED_OUT": return .failure
+            case "FAILURE", "ACTION_REQUIRED", "STARTUP_FAILURE", "TIMED_OUT": return .failure
+            case "CANCELLED": return .cancelled
             case "SUCCESS": return .success
             case "NEUTRAL", "SKIPPED": return .neutral
             default: return .unknown
             }
         default:
-            return .unknown
+            return .unreadable
         }
     }
 
@@ -137,14 +196,20 @@ struct GitHubCLI {
     /// Lists `directory`'s open pull requests; `completion` runs on the main queue with gh's
     /// standard output, or nil when gh is missing, exits non-zero or runs out of time.
     var list: (_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void
-    /// Ends the gh process that `list` started, if it is still running: SIGTERM, then SIGKILL. Its
-    /// completion still arrives, with nil.
+    /// `list` without asking for checks, which some tokens cannot read and a server can time out
+    /// on. Nil: `list` serves for both.
+    var listWithoutChecks: ((_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void)? = nil
+    /// Ends the gh process that `list` or `listWithoutChecks` started, if it is still running:
+    /// SIGTERM, then SIGKILL. Its completion still arrives, with nil.
     var cancel: () -> Void = {}
 
     /// Constant: nothing about a session is ever given to gh. The only input is the directory it runs in.
-    static let arguments = ["pr", "list", "--state", "open",
-                            "--json", "number,headRefName,isDraft,url,isCrossRepository,statusCheckRollup",
-                            "--limit", "100"]
+    static let arguments = listing(fields + ",statusCheckRollup")
+    static let argumentsWithoutChecks = listing(fields)
+    private static let fields = "number,headRefName,isDraft,url,isCrossRepository"
+    private static func listing(_ fields: String) -> [String] {
+        ["pr", "list", "--state", "open", "--json", fields, "--limit", "100"]
+    }
     static let timeout: TimeInterval = 10
     /// How long gh gets to exit after SIGTERM before it is killed.
     static let killGrace: TimeInterval = 2
@@ -181,24 +246,26 @@ struct GitHubCLI {
                      killGrace: TimeInterval = GitHubCLI.killGrace,
                      schedule: Run.Schedule? = nil) -> GitHubCLI {
         let current = CurrentRun()
+        func run(_ arguments: [String], in directory: String, completion: @escaping (Data?) -> Void) {
+            guard let gh = locate() else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let handle = Run.Handle()
+            current.set(handle)
+            Run.detached(gh, arguments, queue: .main,
+                         environment: environment(gh: gh, home: home),
+                         directory: URL(fileURLWithPath: directory, isDirectory: true),
+                         timeout: timeout, killGrace: killGrace, handle: handle,
+                         discardStderr: true, schedule: schedule) { status, output in
+                completion(status == 0 ? Data(output.utf8) : nil)
+            }
+        }
         return GitHubCLI(
             isInstalled: { locate() != nil },
-            list: { directory, completion in
-                guard let gh = locate() else {
-                    DispatchQueue.main.async { completion(nil) }
-                    return
-                }
-                let home = FileManager.default.homeDirectoryForCurrentUser.path
-                let handle = Run.Handle()
-                current.set(handle)
-                Run.detached(gh, arguments, queue: .main,
-                             environment: environment(gh: gh, home: home),
-                             directory: URL(fileURLWithPath: directory, isDirectory: true),
-                             timeout: timeout, killGrace: killGrace, handle: handle,
-                             discardStderr: true, schedule: schedule) { status, output in
-                    completion(status == 0 ? Data(output.utf8) : nil)
-                }
-            },
+            list: { run(arguments, in: $0, completion: $1) },
+            listWithoutChecks: { run(argumentsWithoutChecks, in: $0, completion: $1) },
             cancel: { current.handle?.terminate() })
     }
 
@@ -226,6 +293,16 @@ struct GitHubCLI {
 /// is expanded or a repository has a row that was not there on the last look.
 final class PullRequestWatcher {
     static let interval: TimeInterval = 120
+    /// How long a repository that answers only without checks is asked that way.
+    static let withoutChecksInterval: TimeInterval = 3600
+
+    /// How a repository whose call with checks failed is asked.
+    private enum Fallback {
+        /// The next call leaves the checks out.
+        case trying
+        /// Such a call worked, so the checks stay out until then.
+        case until(Date)
+    }
 
     private let store: SessionStore
     private let cli: GitHubCLI
@@ -249,6 +326,8 @@ final class PullRequestWatcher {
         + GitHubCLI.timeout + GitHubCLI.killGrace
     /// Per repository, when the check verdicts in the store become too old to show.
     private var checksExpiry: [String: Date] = [:]
+    /// Per repository; absent while it is asked for its checks.
+    private var fallbacks: [String: Fallback] = [:]
 
     /// The General switch. Off: nothing runs, no number is shown. On: the floor is forgotten.
     var enabled = true {
@@ -265,6 +344,7 @@ final class PullRequestWatcher {
                 for repository in loaded { store.setPullRequests(nil, forRepository: repository) }
                 loaded = []
                 checksExpiry = [:]
+                fallbacks = [:]
             }
         }
     }
@@ -318,19 +398,42 @@ final class PullRequestWatcher {
         inFlight = true
         running = repository
         let wanted = generation
-        cli.list(repository) { [weak self] data in
+        let checked: Bool
+        switch fallbacks[repository] {
+        case nil: checked = true
+        case .trying: checked = false
+        case .until(let end): checked = started >= end
+        }
+        if checked { fallbacks[repository] = nil }
+        let list = checked ? cli.list : cli.listWithoutChecks ?? cli.list
+        list(repository) { [weak self] data in
             guard let self else { return }
             self.inFlight = false
             self.running = nil
             if wanted == self.generation, self.enabled {
-                // A failed fetch clears the numbers rather than leave a stale one on screen.
-                self.store.setPullRequests(data.map(PullRequest.parse), forRepository: repository)
-                if data != nil { self.loaded.insert(repository) } else { self.loaded.remove(repository) }
-                self.checksExpiry[repository] = data == nil ? nil : started.addingTimeInterval(Self.checksLifetime)
-                self.expireChecks(at: self.now())
+                self.receive(data, for: repository, checked: checked, started: started)
             }
             self.startNext()
         }
+    }
+
+    private func receive(_ data: Data?, for repository: String, checked: Bool, started: Date) {
+        if checked, data == nil {
+            // The checks may be all gh could not read, so the numbers stay.
+            fallbacks[repository] = .trying
+            checksExpiry[repository] = nil
+            store.clearPullRequestChecks(forRepository: repository)
+            return
+        }
+        if !checked, case .trying = fallbacks[repository] {
+            // A failure without the checks too says nothing against them.
+            fallbacks[repository] = data == nil ? nil : .until(now().addingTimeInterval(Self.withoutChecksInterval))
+        }
+        // A failed fetch clears the numbers rather than leave a stale one on screen.
+        store.setPullRequests(data.map(PullRequest.parse), forRepository: repository)
+        if data != nil { loaded.insert(repository) } else { loaded.remove(repository) }
+        checksExpiry[repository] = data == nil ? nil : started.addingTimeInterval(Self.checksLifetime)
+        expireChecks(at: now())
     }
 
     private func expireChecks(at time: Date) {

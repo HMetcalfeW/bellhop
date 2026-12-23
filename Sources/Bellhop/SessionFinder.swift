@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 struct SessionMatch: Identifiable {
     struct Excerpt: Equatable {
@@ -81,6 +81,13 @@ struct SessionMatch: Identifiable {
         Metrics.expandedWidth - 4 * 10 - 3 * 8 - RowMeasure.meta("Jump") - (markedForFollowUp ? 18 : 0)
     }
 
+    private static let matchFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+
+    /// The drawn width of a highlighted line, whose match is set semibold.
+    private static func drawnWidth(_ excerpt: Excerpt) -> CGFloat {
+        RowMeasure.meta(excerpt.text) + RowMeasure.width(excerpt.match, matchFont) - RowMeasure.meta(excerpt.match)
+    }
+
     /// A check verdict the line cannot hold whole is left out; search still matches it.
     var context: String {
         let whole = context(pullLabel: pullRequest?.labelWithChecks)
@@ -148,11 +155,14 @@ struct SessionMatch: Identifiable {
         func range(in text: String, matching word: Substring) -> Range<String.Index>? {
             text.range(of: String(word), options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         }
-        for word in words where !Self.fold(title).contains(word) && !Self.fold(context).contains(word) {
-            for source in [cwd, checkout?.path, checkout?.repository, fullTitle,
-                           pullRequest?.checkStatus?.label].compactMap({ $0 }) {
+        let shown = context
+        let verdict = pullRequest?.checkStatus?.label
+        // Nothing measures an excerpt and the line behind it together, so that line has no verdict.
+        let unchecked = context(pullLabel: pullRequest?.label)
+        for word in words where !Self.fold(title).contains(word) && !Self.fold(shown).contains(word) {
+            for source in [cwd, checkout?.path, checkout?.repository, fullTitle, verdict].compactMap({ $0 }) {
                 if let found = range(in: source, matching: word) {
-                    return Excerpt(source, range: found, context: context)
+                    return Excerpt(source, range: found, context: unchecked)
                 }
             }
         }
@@ -160,10 +170,16 @@ struct SessionMatch: Identifiable {
         for word in words where !Self.fold(title).contains(word) {
             if let location, let pathRange = range(in: location, matching: word) {
                 let before = location.distance(from: location.startIndex, to: pathRange.lowerBound)
-                if before > 24 { return Excerpt(location, range: pathRange, context: context) }
+                if before > 24 { return Excerpt(location, range: pathRange, context: unchecked) }
             }
-            if let found = range(in: context, matching: word) {
-                return Excerpt(context, range: found)
+            if let found = range(in: shown, matching: word) {
+                let highlighted = Excerpt(shown, range: found)
+                if shown == unchecked || Self.drawnWidth(highlighted) <= contextWidth { return highlighted }
+                // The semibold match leaves no room for the verdict; a match inside it moves to the front.
+                if let found = range(in: unchecked, matching: word) { return Excerpt(unchecked, range: found) }
+                if let verdict, let found = range(in: verdict, matching: word) {
+                    return Excerpt(verdict, range: found, context: unchecked)
+                }
             }
         }
         return nil
