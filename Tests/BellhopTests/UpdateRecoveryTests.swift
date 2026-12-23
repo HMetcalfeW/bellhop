@@ -274,6 +274,32 @@ import Testing
         #expect(fixture.installedBuild == "10")
     }
 
+    @Test(arguments: ["previous", "save", "restore"])
+    func aChildSharingTheLockDescriptorDoesNotKeepTheStoreLocked(_ operation: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let (recovery, target) = try await fixture.upgrade()
+        let child = InheritedDescriptor()
+        defer { child.close() }
+        let storage = fixture.storage
+        // Only a copy inside the store is inspected while the store is locked.
+        let transaction = fixture.store(running: "10", inspect: { url in
+            if url.path.hasPrefix(storage.path + "/") { child.inherit(storage) }
+            return Fixture.inspect(url)
+        }).operations
+
+        switch operation {
+        case "previous": #expect(await transaction.previous() == target)
+        case "save": #expect(await transaction.save("11"))
+        case "restore": #expect(await !transaction.restore(target) { false })
+        default: Issue.record("Unknown fixture")
+        }
+
+        #expect(child.isOpen)
+        #expect(child.secondWriterWasRefused)
+        #expect(await recovery.previous() == target)
+    }
+
     @Test func liveRequirementCompilesAndRejectsUnsignedCode() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -293,6 +319,39 @@ import Testing
     func call(at fixture: Fixture, succeed: Bool) -> Bool {
         builds.append(fixture.installedBuild)
         return succeed
+    }
+}
+
+/// What a subprocess holds between its start and its exec: a second descriptor for the same open file.
+private final class InheritedDescriptor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32?
+    private var refused = false
+
+    var isOpen: Bool { lock.withLock { descriptor != nil } }
+    var secondWriterWasRefused: Bool { lock.withLock { refused } }
+
+    func inherit(_ directory: URL) {
+        lock.withLock {
+            guard descriptor == nil else { return }
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd")) ?? []
+            guard let held = names.compactMap({ Int32($0) }).first(where: {
+                fcntl($0, F_GETPATH, &path) == 0 && strcmp(path, directory.path) == 0
+            }) else { return }
+            let other = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            refused = other >= 0 && flock(other, LOCK_EX | LOCK_NB) != 0
+            Darwin.close(other)
+            let copy = fcntl(held, F_DUPFD_CLOEXEC, 0)
+            if copy >= 0 { descriptor = copy }
+        }
+    }
+
+    func close() {
+        lock.withLock {
+            if let descriptor { Darwin.close(descriptor) }
+            descriptor = nil
+        }
     }
 }
 
@@ -333,10 +392,11 @@ private struct Fixture: Sendable {
     }
 
     func store(running: String, installed: URL? = nil,
+               inspect: @escaping @Sendable (URL) -> RecoveryRelease? = { Fixture.inspect($0) },
                isRunning: @escaping @Sendable (RecoveryRelease) -> Bool = { _ in true }) -> UpdateRecoveryStore {
         UpdateRecoveryStore(installed: installed ?? self.installed, runningBuild: running,
                             runningVersion: "1.0.\(running)", storage: storage,
-                            inspect: { Self.inspect($0) }, isRunning: isRunning)
+                            inspect: inspect, isRunning: isRunning)
     }
 
     func recovery(running: String) -> UpdateRecovery { store(running: running).operations }
