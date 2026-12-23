@@ -1331,6 +1331,7 @@ final class AgentsSettingsModel {
     /// The folder whose project layers are read; nil is "Your defaults". It returns there each time settings open.
     private(set) var folder: String?
     private(set) var filter = AgentSettingsFilter()
+    let rulesScroll = AgentsRulesScroll()
     /// The question that is open: one at a time, and only on a page that can write.
     private(set) var question: AgentsQuestion?
     /// The write that is running. While it runs no choice or switch is a target.

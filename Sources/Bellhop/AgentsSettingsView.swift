@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // The Agent settings pages: the route switch, home, Folder, and the rows the pages share. Everything
@@ -86,10 +87,12 @@ struct AgentsListFrame<Content: View>: View {
     var reveal: AgentsAction?
     var scrollsToEnd = false
     var snapshotOffset: CGFloat = 0
+    var rulesScroll: AgentsRulesScroll?
     @ViewBuilder let content: Content
 
     var body: some View {
-        AgentsList(keyRows: keyRows, reveal: reveal, scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset) {
+        AgentsList(keyRows: keyRows, reveal: reveal, scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset,
+                   rulesScroll: rulesScroll) {
             content
         }
             .frame(maxHeight: .infinity, alignment: .top)
@@ -107,6 +110,7 @@ struct AgentsList<Content: View>: View {
     let reveal: AgentsAction?
     let scrollsToEnd: Bool
     let snapshotOffset: CGFloat
+    let rulesScroll: AgentsRulesScroll?
     let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -117,11 +121,13 @@ struct AgentsList<Content: View>: View {
     private enum Anchor: Hashable { case top, end }
 
     init(keyRows: @escaping () -> [AgentsAction], reveal: AgentsAction?, scrollsToEnd: Bool, snapshotOffset: CGFloat,
+         rulesScroll: AgentsRulesScroll? = nil,
          @ViewBuilder content: () -> Content) {
         self.keyRows = keyRows
         self.reveal = reveal
         self.scrollsToEnd = scrollsToEnd
         self.snapshotOffset = snapshotOffset
+        self.rulesScroll = rulesScroll
         self.content = content()
         _buildsEveryRow = State(initialValue: reveal != nil)
     }
@@ -147,6 +153,9 @@ struct AgentsList<Content: View>: View {
                         Color.clear.frame(height: 0).id(Anchor.end)
                     }
                     .padding(.bottom, SettingsMetrics.pageFoot)
+                    .background {
+                        if let rulesScroll { rulesScroll.marker.allowsHitTesting(false).accessibilityHidden(true) }
+                    }
                 }
                 .onChange(of: reveal) { _, row in
                     guard let row else { return }
@@ -180,6 +189,32 @@ struct AgentsList<Content: View>: View {
             }
         }
         if animated { withAnimation(Motion.rowHover, move) } else { move() }
+    }
+}
+
+/// Scroll the mounted viewport from its current position, including after pointer scrolling.
+/// The marker stays outside the lazy rows so it is available throughout the Rules page.
+final class AgentsRulesScroll {
+    @MainActor private weak var view: NSView?
+
+    @MainActor fileprivate var marker: some View { Marker(scroll: self) }
+
+    @MainActor func move(_ direction: Int, byPage: Bool) {
+        guard let view, view.window != nil, let scroll = view.enclosingScrollView else { return }
+        let clip = scroll.contentView
+        let line = SettingsMetrics.rowHeight
+        let distance = byPage ? max(line, clip.bounds.height - line) : line
+        let offset = CGFloat(direction) * distance * (clip.isFlipped ? 1 : -1)
+        let proposed = clip.bounds.offsetBy(dx: 0, dy: offset)
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private struct Marker: NSViewRepresentable {
+        let scroll: AgentsRulesScroll
+
+        func makeNSView(context: Context) -> NSView { NSView() }
+        func updateNSView(_ view: NSView, context: Context) { scroll.view = view }
     }
 }
 
@@ -343,7 +378,12 @@ private struct AgentsSearchBar: View {
         .padding(.horizontal, SettingsGrid.pad)
         .frame(height: SettingsMetrics.fieldHeight)
         .background(RoundedRectangle(cornerRadius: 8).fill(
-            hot || filter.configuredOnly ? Theme.fillHover : Theme.fillRaised))
+            filter.configuredOnly ? Theme.fillStrong : Theme.fillRaised))
+        .overlay {
+            if hot {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.text2, lineWidth: 1).allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Configured")

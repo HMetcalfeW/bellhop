@@ -4095,7 +4095,20 @@ final class IslandController: NSObject {
             return
         }
         if handleQuestionPageKey(keyCode, modifiers: modifiers) { return }
+        if modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
+           let direction = KeyPolicy.pageDirection(keyCode: keyCode), scrollAgentRules(direction, byPage: true) {
+            return
+        }
         handle(action)
+    }
+
+    private func scrollAgentRules(_ direction: Int, byPage: Bool) -> Bool {
+        guard ui.mode == .expanded, ui.settingsOpen, !ui.privacy.masksDetails,
+              ui.permissionReview == nil, ui.jumpRecovery == nil,
+              let model = settingsModel, model.route == .agents(.list(AgentTopics.rulesRow)),
+              !model.textFocused, !model.choosingFile else { return false }
+        MainActor.assumeIsolated { model.agents.rulesScroll.move(direction, byPage: byPage) }
+        return true
     }
 
     func handle(_ action: KeyAction) {
@@ -4411,6 +4424,7 @@ final class IslandController: NSObject {
         case .left:
             if clip { adjustFocusedClipControl(model, .decrease) } else { settingsBack(model) }
         case .move(let delta), .tab(let delta):
+            if case .move = action, scrollAgentRules(delta, byPage: false) { return }
             let order = model.keyRows.map(IslandTarget.settings) + (isDeletingClip ? [] : recoveryKeys)
             let current: IslandTarget?
             if clip {

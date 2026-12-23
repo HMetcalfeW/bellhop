@@ -31,13 +31,14 @@ private func notchUI(hovering action: AgentsAction? = nil) -> IslandUI {
 
 /// A page as the snapshots draw it: inside the island frame, under the notch band.
 @MainActor private func render(_ model: AgentsSettingsModel, route: AgentsRoute = .home, hover: AgentsAction? = nil,
-                               scrollsToEnd: Bool = false, snapshotOffset: CGFloat = 0) throws -> Shot {
+                               focus: AgentsAction? = nil, scrollsToEnd: Bool = false,
+                               snapshotOffset: CGFloat = 0) throws -> Shot {
     let ui = notchUI(hovering: hover)
     let view = SettingsIslandFrame(ui: ui, route: .main, pageHeight: pageHeight) {
         VStack(spacing: 0) {
             Color.clear.frame(height: notch.height)
-            AgentsSettingsView(model: model, ui: ui, route: route, targets: stubTargets, scrollsToEnd: scrollsToEnd,
-                               snapshotOffset: snapshotOffset)
+            AgentsSettingsView(model: model, ui: ui, route: route, targets: stubTargets, keyFocus: focus,
+                               scrollsToEnd: scrollsToEnd, snapshotOffset: snapshotOffset)
                 .frame(height: pageHeight)
         }
     }
@@ -221,6 +222,25 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(plain.isColour(ear + 250, y, Theme.fillRaisedHex))
         #expect(!lit.isColour(ear + 250, y, Theme.fillRaisedHex), "the keyboard's or pointer's highlight fills the row")
         #expect(lit.isColour(ear + 8, y, "000000"), "and stops at the group's edge")
+    }
+
+    @Test func configuredShowsSelectionAndFocusIndependently() throws {
+        let off = AgentsSettingsModel.demo(.claude)
+        let on = AgentsSettingsModel.demo(.configured)
+        let selected = try render(on)
+        let focused = try render(on, focus: .configuredOnly)
+        let hovered = try render(on, hover: .configuredOnly)
+        let unselected = try render(off)
+        let unselectedFocused = try render(off, focus: .configuredOnly)
+        let y = listTop - SettingsMetrics.sectionGap - SettingsMetrics.fieldHeight / 2
+        let interior = ear + 546
+        let edge = ear + 549
+        #expect(selected.at(interior, y).r > unselected.at(interior, y).r + 8)
+        #expect(abs(selected.at(interior, y).r - focused.at(interior, y).r) <= 1)
+        #expect(focused.at(edge, y).r > selected.at(edge, y).r + 40)
+        #expect(abs(hovered.at(edge, y).r - focused.at(edge, y).r) <= 1)
+        #expect(unselectedFocused.at(edge, y).r > unselected.at(edge, y).r + 40)
+        #expect(abs(unselectedFocused.at(interior, y).r - unselected.at(interior, y).r) <= 1)
     }
 
     @Test func theFolderRowEndsInAChevronAndAnInformationRowDoesNot() throws {

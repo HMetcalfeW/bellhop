@@ -1,5 +1,6 @@
 import AppKit
 import BellhopSupport
+import Carbon.HIToolbox
 import Foundation
 import SwiftUI
 import Testing
@@ -1800,6 +1801,92 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     // MARK: Keys
+
+    @Test func rulesKeysScrollTheNativeViewportToTheEndWithoutSelectingAnAction() throws {
+        let rig = Rig()
+        let snapshot = try #require(AgentsSettingsModel.demo(.rules).snapshot)
+        let rules = AgentTopics.rulesRow
+        rig.controller.harnessStore = HarnessSettingsStore(demo: [.claude: .loaded(snapshot)])
+        rig.controller.wireSettings()
+        rig.gear()
+        rig.go(.agents)
+        rig.controller.perform(.settings(.agents(.openTopic(.permissions))))
+        rig.controller.perform(.settings(.agents(.open(rules))))
+        try #require(rig.model.route == .agents(.list(rules)))
+        guard case .rules(let page)? = rig.model.agents.detail(rules)?.body else {
+            Issue.record("Expected the Rules detail fixture")
+            return
+        }
+        #expect(page.actions.map(\.count) == [45, 17, 108])
+        #expect(rig.model.keyRows.isEmpty)
+
+        rig.ui.notch = notch
+        let root = SettingsIslandFrame(model: rig.model, ui: rig.ui)
+        let host = NSHostingView(rootView: root)
+        host.frame.size = SettingsView.bodySize(notch: notch, pageHeight: rig.model.pageHeight)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { withExtendedLifetime(window) {} }
+        host.layoutSubtreeIfNeeded()
+        _ = host.fittingSize
+
+        func findScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { findScroll(in: $0) }.first
+        }
+        let scroll = try #require(findScroll(in: host))
+        let document = try #require(scroll.documentView)
+        let visible = scroll.documentVisibleRect
+        try #require(!visible.isEmpty && document.bounds.height > visible.height * 8)
+
+        func press(_ code: Int, modifiers: NSEvent.ModifierFlags = [], repeatKey: Bool = false) {
+            rig.controller.key(keyCode: code, characters: nil, modifiers: modifiers, isRepeat: repeatKey)
+            host.layoutSubtreeIfNeeded()
+        }
+        func remaining() -> CGFloat {
+            let viewport = scroll.documentVisibleRect
+            return document.isFlipped ? document.bounds.maxY - viewport.maxY : viewport.minY - document.bounds.minY
+        }
+
+        let start = remaining()
+        press(KeyPolicy.down)
+        let down = remaining()
+        #expect(down < start && start - down < visible.height)
+        press(KeyPolicy.up)
+        #expect(abs(remaining() - start) < 1)
+        press(Int(kVK_PageDown), modifiers: .command)
+        #expect(abs(remaining() - start) < 1)
+        press(Int(kVK_PageDown))
+        #expect(remaining() < down)
+        press(Int(kVK_PageUp))
+        #expect(abs(remaining() - start) < 1)
+
+        for _ in 0..<40 where remaining() >= 1 { press(Int(kVK_PageDown), repeatKey: true) }
+        #expect(abs(remaining()) < 1, "the viewport reaches the document foot below the final Deny rule")
+        press(KeyPolicy.down)
+        #expect(abs(remaining()) < 1, "scrolling stops at the end")
+        for key in [KeyPolicy.tab, KeyPolicy.returnKey, KeyPolicy.space, KeyPolicy.right] { press(key) }
+        #expect(rig.model.route == .agents(.list(rules)))
+        #expect(rig.model.keyFocus == nil && !rig.ui.keyHighlighted)
+        #expect(rig.model.agents.question == nil && rig.model.agents.saving == nil)
+
+        rig.ui.permissionReview = LocalRequest(
+            id: "review", agent: "claude", sessionID: "fixture", agentID: nil, tool: "Read", cwd: "/fixture",
+            detail: ApprovalDetail.render(tool: "Read", input: [:], cwd: "/fixture", oversize: false), offeredAt: 1)
+        press(KeyPolicy.up)
+        press(Int(kVK_PageUp))
+        #expect(abs(remaining()) < 1, "a permission review has priority over the Rules scroller")
+        rig.ui.permissionReview = nil
+        press(Int(kVK_PageUp), repeatKey: true)
+        #expect(remaining() > 1)
+        press(KeyPolicy.escape)
+        #expect(rig.model.route == .agents(.topic(.permissions)))
+        press(KeyPolicy.escape)
+        rig.controller.perform(.settings(.agents(.focusSearch)))
+        #expect(rig.model.textFocused)
+        #expect(rig.controller.keyGoesToField(keyCode: Int(kVK_PageDown)))
+        #expect(rig.controller.keyGoesToField(keyCode: Int(kVK_PageUp)))
+    }
 
     @Test func downUpReturnRightAndLeftDoTheirThingOnTheRoot() {
         let rig = Rig()

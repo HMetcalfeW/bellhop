@@ -563,7 +563,7 @@ struct AgentsDetailPageView: View {
 
     var body: some View {
         AgentsListFrame(keyRows: { model.keyRows(for: .list(id)) }, reveal: reveal, scrollsToEnd: scrollsToEnd,
-                        snapshotOffset: snapshotOffset) {
+                        snapshotOffset: snapshotOffset, rulesScroll: id == AgentTopics.rulesRow ? model.rulesScroll : nil) {
             if let page = model.detail(id) {
                 content(page)
             } else if model.snapshot == nil {
