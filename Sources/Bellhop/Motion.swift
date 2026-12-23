@@ -23,8 +23,11 @@ enum Motion {
     // Open and close
     static let openResponse: Double = 0.30
     static let openDamping: Double = 0.80
-    static let closeResponse: Double = 0.24
-    static let closeDamping: Double = 1.0
+    static let closeDuration: Double = 0.30
+    static let closeCurve = UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.42, y: 0),
+                                             endControlPoint: UnitPoint(x: 0.24, y: 1))
+    static let closeContentEnd: Double = 0.32
+    static let closeCompactStart: Double = 0.67
     static let earCollapsed: CGFloat = 6
     static let earOpen: CGFloat = 12
     static let radiusCollapsed: CGFloat = 9
@@ -67,7 +70,7 @@ enum Motion {
     static let approvalUnarmedOpacity: Double = 0.4
 
     /// How long the panel stays up after closing under a menu bar item, so the close animation can finish.
-    static let statusItemHideDelay: TimeInterval = 0.4
+    static let statusItemHideDelay: TimeInterval = closeDuration + 0.1
 
     // Peek
     static let peekNeedsYou: TimeInterval = 6
@@ -83,11 +86,23 @@ enum Motion {
 
     // Animations built from the constants above.
     static var open: Animation { .spring(response: openResponse, dampingFraction: openDamping) }
-    static var close: Animation { .spring(response: closeResponse, dampingFraction: closeDamping) }
+    static var close: Animation { .timingCurve(closeCurve, duration: closeDuration) }
+    static var closeContent: Animation { .easeOut(duration: closeDuration * closeContentEnd) }
+    static var closeCompact: Animation {
+        .easeOut(duration: closeDuration * (1 - closeCompactStart)).delay(closeDuration * closeCompactStart)
+    }
+    static var sizeSettle: Animation { .spring(response: 0.24, dampingFraction: 1) }
     static var contentIn: Animation { .easeOut(duration: contentInDuration) }
     static var contentOut: Animation { .easeIn(duration: contentOutDuration) }
     static var rowHover: Animation { .easeOut(duration: rowHoverFade) }
     static var reorder: Animation { .spring(duration: reorderDuration) }
+
+    static func suppressIslandAnimation(_ transaction: inout Transaction, mode: IslandMode,
+                                        snapshot: Bool, reduceMotion: Bool, occluded: Bool) {
+        guard snapshot || reduceMotion || (occluded && mode == .collapsed) else { return }
+        transaction.animation = nil
+        transaction.disablesAnimations = true
+    }
 
     /// A row's fade-in delay: 18 ms per row for rows 0-5; later rows arrive with row 5.
     static func staggerDelay(row: Int) -> Double {

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import QuartzCore
+import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -352,8 +353,7 @@ import Testing
         #expect(Motion.rowStagger == 0.018)
         #expect(Motion.rowStaggerLast == 5)
         #expect(Motion.rowFade == 0.16)
-        #expect(Motion.closeResponse == 0.24)
-        #expect(Motion.closeDamping == 1.0)
+        #expect(Motion.closeDuration == 0.30)
         #expect(Motion.contentOutDuration == 0.08)
         #expect(Motion.collapseExpanded == 0.3)
         #expect(Motion.rowClickGuard == 0.25)
@@ -370,6 +370,45 @@ import Testing
         #expect(Motion.breatheHigh == 1.0)
         #expect(Motion.breathePeriod == 1.6)
         #expect(Motion.quietAge == 900)
+    }
+
+    @Test func closeEasesIntoTravelAndDeceleratesWithoutOvershooting() {
+        let curve = Motion.closeCurve
+        #expect(abs(curve.velocity(at: 0)) < 0.001)
+        #expect(abs(curve.velocity(at: 1)) < 0.001)
+        #expect(curve.velocity(at: 0.4) > curve.velocity(at: 0.1))
+        #expect(curve.velocity(at: 0.4) > curve.velocity(at: 0.8))
+        let samples = (0...20).map { curve.value(at: Double($0) / 20) }
+        #expect(samples.allSatisfy { (0...1).contains($0) })
+        #expect(zip(samples, samples.dropFirst()).allSatisfy { $0 < $1 })
+    }
+
+    @Test func closeFadesTheRowsEarlyAndRevealsTheCompactContentNearArrival() {
+        let curve = Motion.closeCurve
+        #expect(curve.value(at: Motion.closeContentEnd) < 0.5)
+        #expect(curve.value(at: Motion.closeCompactStart) > 0.85)
+        #expect(Motion.closeContentEnd < Motion.closeCompactStart && Motion.closeCompactStart < 1)
+    }
+
+    @Test func islandMotionRespectsSnapshotsReduceMotionAndOccludedCloses() {
+        func check(_ mode: IslandMode, snapshot: Bool = false, reduceMotion: Bool = false,
+                   occluded: Bool = false, suppressed: Bool, source: SourceLocation = #_sourceLocation) {
+            let inherited = Motion.open
+            var transaction = Transaction(animation: inherited)
+            Motion.suppressIslandAnimation(&transaction, mode: mode, snapshot: snapshot,
+                                           reduceMotion: reduceMotion, occluded: occluded)
+            #expect(transaction.animation == (suppressed ? nil : inherited), sourceLocation: source)
+            #expect(transaction.disablesAnimations == suppressed, sourceLocation: source)
+        }
+
+        check(.expanded, suppressed: false)
+        check(.collapsed, suppressed: false)
+        check(.expanded, occluded: true, suppressed: false)
+        check(.expanded, snapshot: true, suppressed: true)
+        check(.collapsed, snapshot: true, suppressed: true)
+        check(.expanded, reduceMotion: true, suppressed: true)
+        check(.collapsed, reduceMotion: true, suppressed: true)
+        check(.collapsed, occluded: true, suppressed: true)
     }
 
     @Test func staggerRule() {

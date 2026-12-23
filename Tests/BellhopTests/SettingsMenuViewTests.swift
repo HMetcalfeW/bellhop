@@ -92,16 +92,20 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list == [.setOpen(true), .refreshHookStatus])
     }
 
-    @Test func openingOntoAKeptPageAsksAgainButEnteringHooksAsksForNothing() {
+    @Test(arguments: RootRowKind.allCases)
+    func theGearReopensAtTheRootAndRefreshesOnce(from page: RootRowKind) {
         let log = EffectLog()
         let model = opened(log)
-        model.perform(.openPage(.hooks))
-        #expect(log.list == [.setOpen(true), .refreshHookStatus], "entering Hooks asks for nothing")
-        model.islandClosed()
-        #expect(model.route == .hooks && !model.isShown, "the place is kept")
+        let row = SettingsAction.openPage(page)
+        model.perform(row)
         model.perform(.open)
-        #expect(model.route == .hooks)
-        #expect(log.list.filter { $0 == .refreshHookStatus }.count == 2, "reopening onto Hooks reads again")
+        #expect(model.route == page.route)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus])
+        model.islandClosed()
+        #expect(!model.isShown)
+        model.perform(.open)
+        #expect(model.route == .root && model.keyFocus == nil)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus, .setOpen(true), .refreshHookStatus])
     }
 
     @Test(arguments: RootRowKind.allCases)
@@ -157,6 +161,18 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .hooks && model.pageTitle == "Connections")
         #expect(model.keyFocus == nil && model.confirmingHookOff == nil)
         #expect(log.list == [.setOpen(true), .refreshHookStatus])
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
+    @Test func theExplicitConnectionsRouteOpensFromClosedSettings() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.about))
+        model.islandClosed()
+        model.perform(.openHooks)
+        #expect(model.route == .hooks && model.isShown)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus, .setOpen(true), .refreshHookStatus])
         model.perform(.back)
         #expect(model.route == .root)
     }
@@ -1163,7 +1179,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!reads(runner).prefix(2).contains { $0.contains("--models") }, "the root's read never does")
     }
 
-    @Test func tryAgainReadsAgainAndReopeningOntoAKeptAgentsPageReadsLikeANewPage() {
+    @Test func tryAgainReadsAgainAndReopeningShowsTheRootWithDefaultAgentScope() {
         let (runner, agents) = fake(folders: ["/Users/you/work/site"])
         let model = opened(EffectLog(), agents: agents)
         model.perform(.openPage(.agents))
@@ -1176,32 +1192,29 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.islandClosed()
         let closed = reads(runner).count
         model.perform(.open)
-        #expect(model.route == .agents(.home) && agents.folder == nil, "the folder is Your defaults again")
-        #expect(reads(runner).count > closed)
-        #expect(reads(runner).last == ["harness-config", "read", "claude"], "read for the defaults, forced")
+        #expect(model.route == .root && agents.folder == nil)
+        #expect(Array(reads(runner)[closed...]) == [["harness-config", "read", "claude"]],
+                "only Claude needs a refresh after a project-scoped read")
+        model.perform(.openPage(.agents))
+        #expect(reads(runner).count == closed + 2)
+        #expect(reads(runner).last == ["harness-config", "read", "claude"])
     }
 
-    @Test func reopeningOntoTheAgentsPageStartsOneReadOfTheShownHarnessNotTwo() {
-        let (runner, agents) = fake(folders: ["/Users/you/work/site"])
+    @Test func reopeningFromTheCodexAgentsPageDoesNotAskForModelsUntilReentering() {
+        let (runner, agents) = fake()
         let model = opened(EffectLog(), agents: agents)
         model.perform(.openPage(.agents))
-        model.perform(.agents(.openFolder))
-        model.perform(.agents(.pickFolder("/Users/you/work/site")))
+        model.perform(.agents(.tab(.codex)))
         model.islandClosed()
         let closed = reads(runner).count
         model.perform(.open)
-        #expect(model.route == .agents(.home))
-        #expect(reads(runner)[closed...].map { $0 } == [["harness-config", "read", "claude"]],
-                "the forced read of the page, and no quiet read of the same harness before it")
-        // The other harness still reads quietly (here: reused, since it was read a moment ago).
-        model.perform(.agents(.tab(.codex)))
-        model.islandClosed()
-        let again = reads(runner).count
-        model.perform(.open)
-        #expect(reads(runner)[again...].map { $0 } == [["harness-config", "read", "codex", "--models"]])
+        #expect(model.route == .root)
+        #expect(reads(runner).count == closed)
+        model.perform(.openPage(.agents))
+        #expect(Array(reads(runner)[closed...]) == [["harness-config", "read", "codex", "--models"]])
     }
 
-    @Test func reopeningOntoAgentsStillReadsTheOtherHarnessQuietlyWhenItIsStale() {
+    @Test func reopeningFromAgentsReadsBothHarnessesQuietlyWhenStale() {
         let runner = FakeHarnessRunner(), clock = StoreClock()
         let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner, now: { clock.date })
         let model = opened(EffectLog(), agents: AgentsSettingsModel(store: store, home: "/Users/you"))
@@ -1210,9 +1223,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         clock.advance(HarnessSettingsStore.refreshInterval)
         let closed = reads(runner).count
         model.perform(.open)
-        #expect(reads(runner)[closed...].map { $0 }
-                == [["harness-config", "read", "codex"], ["harness-config", "read", "claude"]],
-                "Codex quietly, then the page's own forced read of Claude")
+        #expect(model.route == .root)
+        #expect(Array(reads(runner)[closed...])
+                == [["harness-config", "read", "claude"], ["harness-config", "read", "codex"]])
     }
 
     @Test func reopeningOntoTheRootOrAnotherPageDoesNotForceAnAgentsRead() {
@@ -1225,7 +1238,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.hooks))
         model.islandClosed()
         model.perform(.open)
-        #expect(reads(runner).count == first, "nor does a kept Hooks page")
+        #expect(reads(runner).count == first, "reopening from Hooks also reuses a recent result")
     }
 
     @Test func goingBackWithinAgentsIsNotEnteringThePage() {

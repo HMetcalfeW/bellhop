@@ -261,6 +261,64 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.mode == .expanded, "nothing in settings closes the island")
     }
 
+    @Test func staleSoundsAccessibilityActionsLeaveTheResumedDownloadIntact() async throws {
+        let rig = Rig(wired: false)
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        let downloadedBytes = Data([1, 2, 3, 4])
+        let fetch = FakeFetch { request in
+            request.url?.host == "itunes.apple.com" ? (Data(PreviewFixtures.threeSongs.utf8), 200) : (downloadedBytes, 200)
+        }
+        let clips = ClipWork(inspect: { _ in .success(8) },
+                             export: { _, _, _ in throw ClipError.writeFailed },
+                             waveform: { _ in Waveform(duration: 8, peaks: [0.5]) }, length: { _ in 8 })
+        let directory = soundTempDir("sounds-accessibility")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        rig.controller.wireSettings(clips: clips, search: MusicPreviewSearch(fetch: fetch.fetch), previewsDir: directory)
+        rig.model.store.update { $0.set(.builtin("system/Glass"), bucket: slot.bucket, moment: slot.moment) }
+
+        let action = rig.controller.actionForCurrentPresentation()
+        let edit = IslandTarget.settings(.editSlot(slot))
+        let play = IslandTarget.settings(.playSlot(slot))
+        action(.settings(.open))
+        action(.settings(.openPage(.sounds)))
+        action(play)
+        try #require(rig.output.plays.count == 1)
+        action(edit)
+        try #require(rig.model.route == .picker(slot))
+        action(.settings(.tab(.search)))
+        rig.model.setQuery("come together")
+        action(.settings(.submitSearch))
+        await rig.model.settled()
+        action(.settings(.searchResult(1001)))
+        await rig.model.settled()
+        rig.model.adjustClip(.length, .decrease)
+        let draft = try #require(rig.model.draft)
+        try #require(draft.disposable && rig.model.route == .clip(slot))
+
+        func reopenMenu() {
+            rig.controller.set(.collapsed)
+            action(.open)
+            action(.settings(.open))
+        }
+
+        reopenMenu()
+        try #require(rig.model.route == .root)
+        action(play)
+        action(edit)
+        #expect(rig.output.plays.count == 1)
+        #expect(rig.model.route == .root)
+
+        reopenMenu()
+        action(.settings(.openPage(.sounds)))
+        action(edit)
+        try #require(rig.model.route == .clip(slot) && rig.model.draft == draft)
+        action(edit)
+        action(play)
+        #expect(rig.output.plays.count == 1)
+        #expect(rig.model.route == .clip(slot) && rig.model.draft == draft)
+        #expect(try Data(contentsOf: draft.source) == downloadedBytes)
+    }
+
     @Test func aGearClickRoutedByTheTableOpensSettings() throws {
         let rig = Rig()
         let gear = CGRect(x: 300, y: 4, width: 28, height: 28)
@@ -319,7 +377,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.model.route == .picker(slot))
     }
 
-    @Test func closingTheIslandClosesSettingsKeepsTheRouteAndTheGearComesBack() {
+    @Test func closingTheIslandClearsSettingsFocusAndTheGearOpensTheMenu() {
         let rig = Rig()
         let slot = SoundSlot(bucket: "codex", moment: .finished)
         rig.controller.perform(.settings(.open))
@@ -328,13 +386,13 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.set(.collapsed)
         #expect(!rig.ui.settingsOpen)
         #expect(!rig.model.textFocused, "islandClosed dropped the focus")
-        #expect(rig.model.route == .picker(slot), "the place is kept")
 
         rig.controller.set(.expanded, opener: .click)
         #expect(!rig.ui.settingsOpen, "reopening shows the list until the gear is pressed")
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsOpen)
-        #expect(rig.model.route == .picker(slot))
+        #expect(rig.model.route == .root)
+        #expect(rig.model.keyFocus == nil)
     }
 
     @Test func aHoverOpenedIslandOpensSettingsToo() {
@@ -841,16 +899,18 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(page.rig.model.route == .agents(.topic(page.topic)))
     }
 
-    @Test func closingTheIslandKeepsTheAgentsRouteAndTheGearComesBackToIt() {
+    @Test func theGearReopensAtTheMenuFromTheAgentsFolderPicker() {
         let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.agents)))
         rig.controller.perform(.settings(.agents(.openFolder)))
         rig.controller.set(.collapsed)
-        #expect(rig.model.route == .agents(.folder) && !rig.model.isShown)
+        #expect(!rig.model.isShown)
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
-        #expect(rig.model.route == .agents(.folder) && rig.ui.settingsOpen)
+        #expect(rig.model.route == .root && rig.ui.settingsOpen)
+        rig.controller.perform(.settings(.openPage(.agents)))
+        #expect(rig.model.route == .agents(.home))
     }
 }
 

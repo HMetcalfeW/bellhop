@@ -161,6 +161,72 @@ import Testing
         }
     }
 
+    @Test func narrowSurfaceClipsTheOpenForegroundWithoutReflowingIt() throws {
+        let open = CGSize(width: 320, height: 160)
+        let retreating = CGSize(width: 96, height: 32)
+        let view = Color.clear.overlay(alignment: .top) {
+            GeometryReader { region in
+                Rectangle()
+                    .fill(region.size == open ? Color.white : Color.red)
+                    .frame(width: 8, height: open.height)
+                    .position(x: region.size.width / 2, y: open.height / 2)
+            }
+            .modifier(IslandContentFrame(size: open))
+        }
+        .modifier(IslandSurface(size: retreating, mode: .collapsed, housing: .zero, preferences: .classic))
+        .frame(height: 44, alignment: .top)
+        .environment(\.bellhopSnapshot, true)
+
+        let pixels = Pixels(try #require(Snapshot.render(view, scale: 1)))
+        #expect(pixels.width == Int(retreating.width + 2 * Metrics.ear(.collapsed)))
+        #expect(pixels.rgb(pixels.width / 2, 12) == [255, 255, 255])
+        #expect(pixels.rgb(pixels.width / 2 + 12, 12) == [0, 0, 0])
+        #expect(pixels.rgb(pixels.width / 2, 36) == [0, 0, 0])
+    }
+
+    @Test func collapsedSurfaceDiscardsLateOpenPreferencesAndReopenAcceptsFreshOnes() async throws {
+        let ui = IslandUI()
+        ui.mode = .expanded
+
+        func rect(_ x: CGFloat) -> CGRect { CGRect(x: x, y: 12, width: 12, height: 12) }
+        func targets(_ x: CGFloat) -> [TargetFrame] {
+            [TargetFrame(target: .open, rect: rect(x)), TargetFrame(target: .jump("live"), rect: rect(x + 20))]
+        }
+        func regions(_ x: CGFloat) -> [NativeRegion] { [NativeRegion(kind: .text, rect: rect(x))] }
+        func fixture(_ x: CGFloat) -> some View {
+            Color.clear
+                .preference(key: TargetFramesKey.self, value: targets(x))
+                .preference(key: ScrollRegionsKey.self, value: [.sessions: rect(x)])
+                .preference(key: NativeRegionsKey.self, value: regions(x))
+                .modifier(IslandInteractionFrames(ui: ui))
+        }
+
+        let mounted = MountedView(fixture(10), size: CGSize(width: 120, height: 80))
+        let host = mounted.host
+        func settle(_ ready: () -> Bool, source: SourceLocation = #_sourceLocation) async throws {
+            for _ in 0..<60 {
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+                _ = host.fittingSize
+                if ready() { return }
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+            try #require(ready(), sourceLocation: source)
+        }
+
+        try await settle { ui.targets == targets(10) && ui.scrollRegions == [.sessions: rect(10)] && ui.nativeRegions == regions(10) }
+
+        ui.mode = .collapsed
+        host.rootView = fixture(20)
+        try await settle { ui.targets == Array(targets(20).prefix(1)) && ui.scrollRegions.isEmpty && ui.nativeRegions.isEmpty }
+
+        ui.mode = .expanded
+        host.rootView = fixture(30)
+        try await settle { ui.targets == targets(30) && ui.scrollRegions == [.sessions: rect(30)] && ui.nativeRegions == regions(30) }
+    }
+
     @Test func sessionRowsAndSettingsTilesRenderWithNavigationFocusInSnapshots() throws {
         let store = Snapshot.demoStore(only: ["d1"])
         let reference = try #require(store.ordered.first).updatedAt
