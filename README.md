@@ -46,24 +46,22 @@ Requires macOS 14 or later.
 
    Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
    pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself and guides you through connecting Claude Code and Codex.
+   opens by itself when no agent is connected and guides you through connecting Claude Code, Codex
+   and Antigravity CLI.
 
 3. Click **Connect** beside each agent you use.
 
-4. Start a new `claude` session in a terminal. It appears in the island. For Codex, restart Codex
-   (reload the VS Code window, or quit and reopen the terminal session).
+4. Start a new `claude` or `agy` session in a terminal. For Codex, restart Codex (reload the VS Code
+   window, or quit and reopen the terminal session). The session appears in the island. See
+   [Antigravity CLI](#antigravity-cli) for the events it reports.
 
 The setup guide shows **Waiting for the first event…** until Bellhop receives a live event.
 **Settings → Agent connections** asks you to start or restart the agent to send its first event,
-then shows **Receiving events**. Codex also has to trust the installed hooks. If the guide cannot
-confirm the connection, it says why and offers **Try Again**.
+then shows **Receiving events**. Codex also has to trust the installed hooks. If the guide finds a
+problem, follow the action or **Troubleshooting** link it shows.
 
-For Antigravity CLI, click the gear in the island, choose **Agent connections**, turn on
-**Antigravity CLI**, and start a new `agy` session. See [Antigravity CLI](#antigravity-cli) for its limits.
-
-Bellhop switches **Open at Login** on the first time you connect an agent, so it is there after a
-restart. The guide shows the switch under the agents; turn it off there or in **Settings → General**,
-and it stays off.
+Bellhop switches **Open at Login** on when your first connection through the guide is confirmed
+while the guide is still visible. Turn it off under the agents or in **Settings → General** and it stays off.
 
 ![setup](docs/screens/5-setup-not-connected.png)
 
@@ -105,8 +103,8 @@ switch in **Agent connections** install the same hooks.
 
 ## Nothing showing?
 
-- **Start a new session.** A `claude` session that was open before you connected stays invisible.
-  Quit it and start it again.
+- **Start a new session.** Quit and restart any `claude` or `agy` session that was open before
+  you connected.
 - **Restart Codex.** Reload the VS Code window (*Developer: Reload Window*), or quit and reopen the
   terminal session. Bellhop says "Restart Codex" for as long as an old Codex process is running.
 - **Check the connection.** Click the gear, then **Agent connections**. The line under each
@@ -156,8 +154,8 @@ use the feature that needs it.
   Bellhop reads each live session's `.git/HEAD` (and `commondir` for a worktree) to show its branch.
   macOS may ask whether Bellhop can access that folder the first time a session in it appears. If you
   decline, the row shows no branch, worktree or pull request.
-- **Open at Login** is switched on when you connect your first agent, and you can turn it off in the
-  guide or in **Settings → General**; macOS lists Bellhop under Login Items. If macOS holds the
+- **Open at Login** is switched on when the visible guide confirms your first connection. Turn it off
+  in the guide or in **Settings → General**. macOS lists Bellhop under Login Items. If macOS holds the
   request for approval, the guide's row says where to allow it.
 - The hot key needs no Accessibility permission.
 
