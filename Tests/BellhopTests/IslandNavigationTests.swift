@@ -78,6 +78,8 @@ import Testing
 
         controller.perform(.navigationBack(.usage))
         #expect(controller.ui.destination == .questions)
+        controller.perform(.question(.showIndex))
+        #expect(controller.ui.questionSelection.showingIndex)
         controller.perform(.navigationBack(.questions))
         #expect(controller.ui.destination == .glance)
         #expect(controller.ui.navigationFocus?.focus == .target(.findQuestions))

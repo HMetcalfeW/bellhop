@@ -52,7 +52,8 @@ enum Snapshot {
         try MainActor.assumeIsolated {
             let referenceDate = fixtureDate
             let agentTree = try agentTreeFixture(referenceDate)
-            let waitingTree = try demoAgentTreeStore(now: referenceDate, awaitingApproval: true)
+            let waitingTree = try demoAgentTreeStore(now: referenceDate, wait: .live)
+            let staleWaitingTree = try demoAgentTreeStore(now: referenceDate, wait: .possiblyStale)
             let out = URL(fileURLWithPath: dir, isDirectory: true)
             let signalSupport = FileManager.default.temporaryDirectory
                 .appendingPathComponent("bellhop-snapshot-signals-\(UUID().uuidString)", isDirectory: true)
@@ -196,7 +197,7 @@ enum Snapshot {
                      placement: realNotch, appearance: AppearancePreferences(palette: .dune), privacy: .countsOnly),
             ]
             shots += newTaskShots(store: full, history: history)
-            shots += agentTreeShots(store: agentTree, waitingStore: waitingTree,
+            shots += agentTreeShots(store: agentTree, waitingStore: waitingTree, staleWaitingStore: staleWaitingTree,
                                     history: noHistory, referenceDate: referenceDate)
             var claudeTree = AgentTreeDisclosure()
             claudeTree.toggleSession("d1")
@@ -321,6 +322,11 @@ enum Snapshot {
         let narrow = Shot(name: "20-questions-narrow-excerpt", store: QuestionFocusSnapshot.store(now: now, long: true),
                           history: history, mode: .expanded, questions: .excerpt, referenceDate: now,
                           appearance: AppearancePreferences(palette: .dune))
+        let wide = Shot(name: "20-questions-wide-excerpt", store: QuestionFocusSnapshot.store(now: now, long: true),
+                        history: history, mode: .expanded, questions: .wideExcerpt, referenceDate: now)
+        let recovery = Shot(name: "20-questions-recovery", store: QuestionFocusSnapshot.store(now: now, long: true),
+                            history: history, mode: .expanded, questions: .recovery, referenceDate: now,
+                            appearance: AppearancePreferences(palette: .dune))
         let empty = Shot(name: "20-questions-empty", store: inlineStore(),
                          history: history, mode: .expanded, questions: .empty, referenceDate: now)
         let mixed = QuestionFocusSnapshot.staleStore(now: now)
@@ -328,7 +334,11 @@ enum Snapshot {
                          questions: .possiblyStale, referenceDate: now, placement: placement)
         let finder = Shot(name: "12-session-finder-possibly-stale", store: mixed, history: history, mode: .expanded,
                           finderQuery: "is:question ", referenceDate: now, placement: placement)
-        return standard + [narrow, empty, stale, finder]
+        let ended = Shot(name: "20-questions-ended", store: QuestionFocusSnapshot.store(now: now),
+                         history: history, mode: .expanded, questions: .ended, referenceDate: now)
+        let index = Shot(name: "20-questions-index", store: QuestionFocusSnapshot.store(now: now, long: true),
+                         history: history, mode: .expanded, questions: .index, referenceDate: now)
+        return standard + [narrow, wide, recovery, empty, stale, ended, index, finder]
     }
 
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
@@ -880,16 +890,19 @@ enum Snapshot {
         }
     }
 
-    static func agentTreeShots(store: SessionStore, waitingStore: SessionStore,
+    static func agentTreeShots(store: SessionStore, waitingStore: SessionStore, staleWaitingStore: SessionStore,
                                history: HistoryStore, referenceDate: Date) -> [Shot] {
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession("tree")
         disclosure.toggleDetail("review", in: "tree")
         disclosure.toggleDetail("tests", in: "tree")
-        // The rows whose model the collapsed line cuts or drops show it whole in their detail.
+        // Exercise a long model ID and a long task name with their details open.
         var longModels = disclosure
         longModels.toggleDetail("fixtures", in: "tree")
         longModels.toggleDetail("ux", in: "tree")
+        var staleWaiting = AgentTreeDisclosure()
+        staleWaiting.toggleSession("tree")
+        staleWaiting.toggleDetail("ux", in: "tree")
         return [
             Shot(name: "15-codex-agents", store: store, history: history, mode: .expanded,
                  referenceDate: referenceDate),
@@ -899,6 +912,10 @@ enum Snapshot {
                  tree: longModels, referenceDate: referenceDate, appearance: AppearancePreferences(palette: .iris)),
             Shot(name: "15-codex-agents-waiting", store: waitingStore, history: history, mode: .expanded,
                  tree: disclosure, referenceDate: referenceDate),
+            Shot(name: "15-codex-agents-waiting-closed", store: waitingStore, history: history, mode: .expanded,
+                 referenceDate: referenceDate),
+            Shot(name: "15-codex-agents-possibly-stale", store: staleWaitingStore, history: history, mode: .expanded,
+                 tree: staleWaiting, referenceDate: referenceDate),
         ]
     }
 
@@ -1077,28 +1094,43 @@ enum Snapshot {
         return store
     }
 
+    enum AgentTreeWait {
+        case none, live, possiblyStale
+    }
+
     static func demoAgentTreeStore(now: Date = Date(), additionalLevels: Int = 0,
-                                   awaitingApproval: Bool = false) throws -> SessionStore {
+                                   wait: AgentTreeWait = .none) throws -> SessionStore {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-agents-\(UUID().uuidString)")
         let rollouts = home.appendingPathComponent("sessions")
         try FileManager.default.createDirectory(at: rollouts, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.codexHome = home
+        store.codexSpoolDirectory = home.appendingPathComponent("spool")
+        store.clock = { now }
         // The workers' own models, as their thread records would give them; the host's comes from its hook.
         let workerModels = ["docs": "gpt-6.1-mini", "ux": "gpt-6.2-sol", "build": "gpt-6.1-mini", "review": "gpt-6.2-sol",
                             "tests": "gpt-6.2-sol", "fixtures": "gpt-6.2-sol-experimental-preview-2026"]
         store.detailsLookup = { _, id, _ in TitleLookup.Details(model: workerModels[id], originator: "codex-tui") }
         defer { store.detailsLookup = nil }
 
-        func send(_ name: String, ago: TimeInterval, _ payload: [String: Any]) {
+        func send(_ name: String, ago: TimeInterval, sessionID: String = "tree", replay: Bool = true,
+                  _ payload: [String: Any]) {
             var event = payload
-            event["session_id"] = "tree"
+            event["session_id"] = sessionID
             event["hook_event_name"] = name
-            store.ingest(["agent": "codex", "event": event, "ts": now.timeIntervalSince1970 - ago], replay: true)
+            store.ingest(["agent": "codex", "event": event, "ts": now.timeIntervalSince1970 - ago], replay: replay)
         }
 
-        send("SessionStart", ago: 480, ["session_title": "Verify the new history parser", "model": "gpt-6.2-sol"])
+        let staleAge = AgentSession.subagentExpiry + 20
+        send("SessionStart", ago: wait == .possiblyStale ? staleAge + 90 : 480,
+             ["session_title": "Verify the new history parser", "model": "gpt-6.2-sol"])
+        func requestApproval(for id: String, ago: TimeInterval, detached: Bool = false) {
+            send("PermissionRequest", ago: ago, sessionID: detached ? id : "tree", replay: !detached, [
+                "agent_id": id, "tool_name": "Bash", "tool_use_id": "parser-tests",
+                "tool_input": ["command": "swift test", "description": "Run the parser tests"]
+            ])
+        }
         let workers = [
             (id: "docs", parent: "tree", path: "/root/documentation"),
             (id: "ux", parent: "tree", path: "/root/interface-accessibility-and-keyboard-navigation-review"),
@@ -1111,6 +1143,9 @@ enum Snapshot {
             (id: "worker-\($0)", parent: $0 == 0 ? "fixtures" : "worker-\($0 - 1)", path: "/root/worker-\($0)")
         }
         for (index, worker) in (workers + deeper).enumerated() {
+            let staleWaiter = wait == .possiblyStale && worker.id == "ux"
+            // An approval from a detached worker can be retained after the worker joins its parent.
+            if staleWaiter { requestApproval(for: worker.id, ago: staleAge + 10, detached: true) }
             let rollout = rollouts.appendingPathComponent("rollout-\(worker.id).jsonl")
             let spawn = ["parent_thread_id": worker.parent, "agent_path": worker.path, "agent_role": "default"]
             var header = try JSONSerialization.data(withJSONObject: [
@@ -1119,19 +1154,15 @@ enum Snapshot {
             ])
             header.append(10)
             try header.write(to: rollout)
-            send("SubagentStart", ago: 240 - Double(index), [
+            send("SubagentStart", ago: staleWaiter ? staleAge : 240 - Double(index), replay: !staleWaiter, [
                 "agent_id": worker.id, "agent_type": "default", "transcript_path": rollout.path
             ])
         }
         send("PostToolUse", ago: 20, [
             "agent_id": "tests", "tool_name": "Read", "tool_input": ["file_path": "/project/Tests/ParserTests.swift"]
         ])
-        if awaitingApproval {
-            send("PermissionRequest", ago: 15, [
-                "agent_id": "tests", "tool_name": "Bash",
-                "tool_input": ["command": "swift test", "description": "Run the parser tests"]
-            ])
-        }
+        if wait == .live { requestApproval(for: "tests", ago: 15) }
+        if wait == .possiblyStale { store.prune(now: now, alive: { _ in true }) }
         return store
     }
 

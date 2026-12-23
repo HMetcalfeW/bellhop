@@ -965,7 +965,7 @@ struct IslandView: View {
                 let queue = QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
                 VStack(spacing: 0) {
                     QuestionFocusHeader(ui: ui)
-                    QuestionFocusView(ui: ui, queue: queue, sessions: store.sessions, now: now)
+                    QuestionFocusView(ui: ui, queue: queue, store: store, now: now)
                     Color.clear.frame(height: Metrics.footer)
                 }
                 .transition(reveal)

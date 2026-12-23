@@ -3,7 +3,11 @@ import Foundation
 enum QuestionFocusSnapshot {
     case standard
     case excerpt
+    case wideExcerpt
+    case recovery
     case possiblyStale
+    case ended
+    case index
     case empty
 
     @MainActor func prepare(_ ui: IslandUI, store: SessionStore, now: Date) {
@@ -11,7 +15,7 @@ enum QuestionFocusSnapshot {
         store.clock = { now.addingTimeInterval(-47 * 60) }
         ui.returnBrief.willSleep(store: store, external: external)
         store.clock = { now }
-        if self == .standard || self == .excerpt {
+        if self != .possiblyStale && self != .empty {
             Self.ask(in: store, session: "sounds", fields: [
                 ["question": "When a task finishes while you’re working in another app, should Bellhop play a sound or only show the alert?"],
                 ["question": "Should quiet hours silence sounds until morning?"]
@@ -19,17 +23,29 @@ enum QuestionFocusSnapshot {
         }
         ui.returnBrief.sample(isAway: false, store: store, external: external)
         ui.navigation = IslandNavigation(destination: .questions)
-        if self == .excerpt {
-            ui.availableQuestionWidth = 410
-            let index = store.questionIndex
-            if let excerpt = index.entries.first(where: \.isClipped) {
-                ui.questionSelection.select(excerpt.id, in: index.entries.map(\.id))
+        let index = store.questionIndex
+        let queue = QuestionFocusQueue(index: index, newIDs: ui.returnBrief.newQuestionIDs(in: index))
+        ui.questionSelection.begin(in: queue.ids, restoring: false)
+        switch self {
+        case .excerpt, .wideExcerpt, .recovery:
+            if self != .wideExcerpt { ui.availableQuestionWidth = 410 }
+            if let excerpt = queue.entries.first(where: \.isClipped) {
+                ui.questionSelection.select(excerpt.id, in: queue.ids)
+                if self == .recovery { ui.questionRecovery = QuestionFocusRecovery(id: excerpt.id, issue: .appUnavailable) }
             }
-        } else if self == .possiblyStale {
-            let index = store.questionIndex
-            if let stale = index.entries.first(where: \.possiblyStale) {
-                ui.questionSelection.select(stale.id, in: index.entries.map(\.id))
+        case .possiblyStale:
+            if let stale = queue.entries.first(where: \.possiblyStale) {
+                ui.questionSelection.select(stale.id, in: queue.ids)
             }
+        case .ended:
+            if let selected = ui.questionSelection.selected {
+                Self.send("PostToolUse", to: store, session: selected.sessionID, at: now,
+                          fields: ["tool_name": "AskUserQuestion", "tool_use_id": "\(selected.sessionID)-question"])
+            }
+        case .index:
+            ui.questionSelection.showIndex()
+        case .standard, .empty:
+            break
         }
     }
 

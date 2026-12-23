@@ -434,20 +434,31 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         return (model, log)
     }
 
-    @MainActor @Test func theSentenceFollowsTheSocketAndThePageGrowsForItsTwoLines() throws {
+    @MainActor @Test func theRowFollowsTheSocketWithoutChangingTheSwitchOrPageHeight() throws {
         let rig = try ApprovalRig(config: RelayConfig(secret: RelayVectors.secret), start: false, localOn: ["claude"])
         let (model, _) = hooksPage(.approval(on: [.claude]))
         #expect(model.approvalSocket === ApprovalSocketStatus.app, "a page reads what the app's wiring writes")
         model.approvalSocket = rig.coordinator.socketStatus
         let listening = model.pageHeight
+        func presentation() -> (HookRowModel, ApprovalAnswer?) {
+            let state = model.systemState
+            let row = SystemRows.approvalRow(agent: .claude, state)
+            return (row, SystemRows.approvalAnswer(agent: .claude, state, row: row))
+        }
+        let (switchBefore, answerBefore) = presentation()
+        #expect(answerBefore?.destination == "Set to answer in Bellhop for new sessions")
         rig.log.listenFails = true
         rig.coordinator.start()
-        #expect(SystemRows.approvalFooters(model.systemState).first?.text == SystemRows.approvalUnreachableFooter)
-        #expect(model.pageHeight == listening + SettingsLayout.footerGap + 2 * SettingsLayout.footerLineHeight)
-        #expect(model.pageHeight <= SettingsLayout.full)
+        let (switchDuring, answerDuring) = presentation()
+        #expect(switchDuring == switchBefore)
+        #expect(answerDuring?.destination == "Answer in Terminal")
+        #expect(answerDuring?.reason == SystemRows.approvalUnreachableReason)
+        #expect(answerDuring?.level == .secondary)
+        #expect(SystemRows.approvalFooters(model.systemState).first?.text == SystemRows.approvalFooter)
+        #expect(model.pageHeight == listening)
         rig.log.listenFails = false
         rig.coordinator.localSettingChanged()
-        #expect(!SystemRows.approvalFooters(model.systemState).map(\.text).contains(SystemRows.approvalUnreachableFooter))
+        #expect(presentation().1 == answerBefore)
         #expect(model.pageHeight == listening)
     }
 

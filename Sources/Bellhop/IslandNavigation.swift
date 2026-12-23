@@ -57,6 +57,9 @@ struct IslandBack {
 enum IslandFocus: Equatable {
     case target(IslandTarget)
     case heading
+    case questionWording(QuestionIndex.Entry.ID)
+    case questionEnded(QuestionIndex.Entry.ID)
+    case questionIndexRow(QuestionIndex.Entry.ID)
 }
 
 final class IslandFocusRequest {
