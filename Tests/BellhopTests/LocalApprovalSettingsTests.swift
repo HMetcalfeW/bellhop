@@ -382,16 +382,17 @@ func fakeLocalApproval() -> LocalApprovalControls {
         var state = SystemSettingsState.approval(on: [.claude])
         let available = try #require(answer(.claude, state))
         #expect(available.savedLabel == "Saved · On")
-        #expect(available.spoken == "Saved on, Answer in Bellhop")
+        #expect(available.spoken(switchOn: true, switchEnabled: true) == "Saved on, Answer in Bellhop")
         let off = try #require(answer(.codex, state))
         #expect(off.savedLabel == "Saved · Off")
-        #expect(off.spoken == "Saved off, Answer in Terminal")
+        #expect(off.spoken(switchOn: false, switchEnabled: true) == "Saved off, Answer in Terminal")
         state.approvalUnreachable = true
         let unavailable = try #require(answer(.claude, state))
         #expect(unavailable.savedLabel == available.savedLabel)
         #expect(unavailable.destination == "Answer in Terminal")
         #expect(unavailable.reason == SystemRows.approvalUnreachableReason)
-        #expect(unavailable.spoken == "Saved on, Answer in Terminal, \(SystemRows.approvalUnreachableReason)")
+        #expect(unavailable.spoken(switchOn: true, switchEnabled: true)
+                == "Saved on, Answer in Terminal, \(SystemRows.approvalUnreachableReason)")
         #expect(row(.claude, state).switchOn && row(.claude, state).switchEnabled)
         #expect(answer(.codex, state) == off)
         #expect(answer(.agy, state) == nil)
@@ -403,14 +404,106 @@ func fakeLocalApproval() -> LocalApprovalControls {
         var needsHooks = SystemSettingsState.approval(base: .nothingInstalled, on: [.claude])
         needsHooks.approvalUnreachable = true
         let missing = try #require(answer(.claude, needsHooks))
-        #expect(missing.spoken == "Saved on, Answer in Terminal, Needs Claude Code hooks")
-        #expect(!row(.claude, needsHooks).switchEnabled)
+        let disabledSwitch = row(.claude, needsHooks)
+        #expect(!disabledSwitch.switchOn && !disabledSwitch.switchEnabled)
+        #expect(missing.spoken(switchOn: disabledSwitch.switchOn, switchEnabled: disabledSwitch.switchEnabled)
+                == "Saved on, Switch off, Unavailable, Answer in Terminal, Needs Claude Code hooks")
         let untrusted = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
-        #expect(answer(.codex, untrusted)?.spoken == "Saved on, Answer in Terminal, Codex hasn’t trusted the hook yet")
+        #expect(answer(.codex, untrusted)?.destination == "Answer in Terminal")
+        #expect(answer(.codex, untrusted)?.reason == "Codex hasn’t trusted the approval hook. Choose Repair.")
         #expect(row(.codex, untrusted).offersRepair)
+    }
 
+    @Test func savedCodexApprovalUsesHookStatusAfterRelaunch() throws {
+        let cases: [(HookState.Condition, String)] = [
+            (.untrusted, "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
+            (.trustUnknown, "Couldn’t confirm hook trust. Use Repair above."),
+            (.needsReload, "Restart Codex sessions opened before the hooks changed."),
+        ]
+        for (condition, reason) in cases {
+            var state = SystemSettingsState.approval(on: [.claude, .codex])
+            state.hooks[.codex] = HookState(condition: condition)
+            #expect(state.localApproval.untrusted.isEmpty)
+            let codex = try #require(answer(.codex, state))
+            #expect(codex.destination == "Answer in Terminal")
+            #expect(codex.savedLabel == "Saved · On" && codex.reason == reason)
+            #expect(row(.codex, state).switchOn && row(.codex, state).switchEnabled)
+            #expect(!row(.codex, state).offersRepair, "the lower row does not gain a new control")
+            #expect(SystemRows.hookRow(agent: .codex, state).offersRepair == (condition != .needsReload))
+            #expect(answer(.claude, state)?.destination == "Answer in Bellhop")
+            state.hooks[.codex] = HookState(condition: .installed)
+            #expect(answer(.codex, state)?.destination == "Answer in Bellhop")
+        }
+    }
+
+    @Test func aPartialInstallOrFailedUpdateLeavesAvailabilityUnknown() throws {
+        let cases: [(HookState, String)] = [
+            (.counted(9, of: 13), "Some hooks are missing or changed. Use Repair above."),
+            (HookState(condition: .failed(.update), lastCount: 13), "Couldn’t update Claude Code’s hooks. Use Repair above."),
+            (HookState(condition: .failed(.read)), "Couldn’t read Claude Code’s hooks. Use Repair above."),
+        ]
+        for (hook, reason) in cases {
+            var state = SystemSettingsState.approval(on: [.claude])
+            state.hooks[.claude] = hook
+            let claude = try #require(answer(.claude, state))
+            #expect(claude.destination == "Bellhop availability unknown")
+            #expect(claude.reason == reason && claude.savedLabel == "Saved · On")
+            #expect(SystemRows.hookRow(agent: .claude, state).offersRepair)
+        }
+    }
+
+    @Test func pendingChecksAndHookChangesDoNotPromiseADestination() throws {
+        let checking = SystemSettingsState.approval(base: .checking, on: [.claude])
+        var installing = SystemSettingsState.approval(on: [.claude])
+        installing.running[.claude] = .installing
         let starting = SystemSettingsState.approval(on: [.claude], running: [.claude])
-        #expect(answer(.claude, starting)?.spoken == "Saved on, Answer in Terminal, Turning on…")
+        let syncing = SystemSettingsState.approval(on: [.claude], syncing: [.claude])
+        let cases: [(SystemSettingsState, String?)] = [
+            (checking, nil), (installing, "Waiting for Claude Code hooks…"),
+            (starting, "Turning on…"), (syncing, "Updating the approval hook…"),
+        ]
+        for (state, reason) in cases {
+            let pending = try #require(answer(.claude, state))
+            #expect(pending.destination == "Checking where to answer")
+            #expect(pending.savedLabel == "Saved · On" && pending.reason == reason)
+            #expect(answer(.codex, state)?.destination == "Answer in Terminal")
+        }
+        let startingAnswer = try #require(answer(.claude, starting))
+        let startingSwitch = row(.claude, starting)
+        #expect(startingAnswer.spoken(switchOn: startingSwitch.switchOn, switchEnabled: startingSwitch.switchEnabled)
+                == "Saved on, Switch on, Unavailable, Checking where to answer, Turning on…")
+        installing.approvalUnreachable = true
+        #expect(answer(.claude, installing)?.reason == SystemRows.approvalUnreachableReason)
+        #expect(answer(.claude, installing)?.destination == "Answer in Terminal")
+    }
+
+    @Test func reasonTextFitsBesideTheSavedLabelAndControls() throws {
+        let font = NSFont.systemFont(ofSize: 10)
+        // The switch and its trailing inset use 38 pt. Count the spacer and saved-label padding too.
+        let content = Metrics.expandedWidth - 2 * SettingsGrid.marginEdge - 38 - 12 - 6
+        var unreachable = SystemSettingsState.approval(on: [.claude])
+        unreachable.approvalUnreachable = true
+        var needsReload = SystemSettingsState.approval(on: [.codex])
+        needsReload.hooks[.codex] = HookState(condition: .needsReload)
+        let cases: [(AgentID, SystemSettingsState)] = [
+            (.claude, unreachable),
+            (.codex, .approval(base: .codexUntrusted, on: [.codex])),
+            (.codex, .approval(on: [.codex], untrusted: [.codex])),
+            (.codex, needsReload),
+            (.claude, .approval(base: .failed, on: [.claude])),
+        ]
+        for (agent, state) in cases {
+            let presentation = try #require(answer(agent, state))
+            let reason = try #require(presentation.reason)
+            let switchRow = row(agent, state)
+            let repair = switchRow.offersRepair
+                ? ("Repair" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]).width + 30
+                : 0
+            let dot: CGFloat = switchRow.dot == nil ? 0 : 12
+            let saved = (presentation.savedLabel as NSString).size(withAttributes: [.font: font]).width
+            let reasonWidth = (reason as NSString).size(withAttributes: [.font: font]).width
+            #expect(reasonWidth.rounded(.up) <= content - saved - repair - dot, "\(reason) fits on one line")
+        }
     }
 
     /// The page's height is built from line counts. This is the same text in the same font at the

@@ -419,7 +419,8 @@ private struct ApprovalSwitchRow: View {
             .frame(width: 44, height: 32)
             .contentShape(Rectangle())
             .accessibilityLabel("Allow and Deny in Bellhop for \(name)")
-            .accessibilityValue(answer?.spoken ?? SettingsUnavailable.spoken(state.status))
+            .accessibilityValue(answer?.spoken(switchOn: state.switchOn, switchEnabled: state.switchEnabled)
+                                ?? SettingsUnavailable.spoken(state.status))
             .accessibilityAddTraits(.isToggle)
         Group {
             if state.switchEnabled && !state.unavailable { drawn.settingsTarget(.toggleApproval(agent)) } else { drawn }

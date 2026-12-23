@@ -219,14 +219,19 @@ struct ApprovalFooter: Equatable {
 /// The saved preference and the best place to answer based on the states the page already knows.
 struct ApprovalAnswer: Equatable {
     var savedOn: Bool
-    var inBellhop: Bool
+    var destination: String
     var reason: String?
 
-    var destination: String { inBellhop ? "Answer in Bellhop" : "Answer in Terminal" }
     var savedLabel: String { savedOn ? "Saved · On" : "Saved · Off" }
-    var spoken: String {
-        ([savedOn ? "Saved on" : "Saved off", destination] + [reason].compactMap { $0 })
-            .joined(separator: ", ")
+    func spoken(switchOn: Bool, switchEnabled: Bool) -> String {
+        var parts = [savedOn ? "Saved on" : "Saved off"]
+        if !switchEnabled || switchOn != savedOn {
+            parts.append(switchOn ? "Switch on" : "Switch off")
+            if !switchEnabled { parts.append("Unavailable") }
+        }
+        parts.append(destination)
+        if let reason { parts.append(reason) }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -527,14 +532,51 @@ enum SystemRows {
     static func approvalAnswer(agent: AgentID, _ state: SystemSettingsState, row: HookRowModel) -> ApprovalAnswer? {
         guard !row.unavailable else { return nil }
         let savedOn = state.localApproval.on.contains(agent)
-        if !row.switchEnabled || state.command(for: agent) != nil || row.dot != nil {
-            return ApprovalAnswer(savedOn: savedOn, inBellhop: false, reason: row.status)
+        func show(_ destination: String = "Answer in Terminal", reason: String? = nil) -> ApprovalAnswer {
+            ApprovalAnswer(savedOn: savedOn, destination: destination, reason: reason)
         }
-        guard savedOn else { return ApprovalAnswer(savedOn: false, inBellhop: false, reason: nil) }
-        if state.approvalUnreachable {
-            return ApprovalAnswer(savedOn: true, inBellhop: false, reason: approvalUnreachableReason)
+        guard savedOn else {
+            return show(reason: row.switchEnabled && row.dot == nil ? nil : row.status)
         }
-        return ApprovalAnswer(savedOn: true, inBellhop: true, reason: nil)
+
+        let hook = state.hook(agent)
+        let socketFailure = state.approvalUnreachable ? show(reason: approvalUnreachableReason) : nil
+        if state.localApproval.running.contains(agent) || state.command(for: agent) != nil {
+            return socketFailure ?? show("Checking where to answer", reason: row.status)
+        }
+        if state.localApproval.syncing.contains(agent) {
+            return socketFailure ?? show("Checking where to answer", reason: "Updating the approval hook…")
+        }
+        let agentName = name(agent, in: state.roster)
+        switch hook.condition {
+        case .untrusted:
+            return show(reason: row.offersRepair
+                        ? "\(agentName) hasn’t trusted the approval hook. Choose Repair."
+                        : "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.")
+        case .trustUnknown:
+            return show(reason: "Couldn’t confirm hook trust. Use Repair above.")
+        case .needsReload:
+            return show(reason: "Restart \(agentName) sessions opened before the hooks changed.")
+        case .partial:
+            return socketFailure ?? show("Bellhop availability unknown",
+                                         reason: "Some hooks are missing or changed. Use Repair above.")
+        case .failed(let failure):
+            let verb = failure == .read ? "read" : "update"
+            return socketFailure ?? show("Bellhop availability unknown",
+                                         reason: "Couldn’t \(verb) \(agentName)’s hooks. Use Repair above.")
+        case .nameTaken:
+            return show(reason: "Another hook is already named bellhop.")
+        case .notInstalled:
+            return show(reason: row.status)
+        case .unknown:
+            return socketFailure ?? show("Checking where to answer")
+        case .installed:
+            if row.offersRepair {
+                return show(reason: "\(agentName) hasn’t trusted the approval hook. Choose Repair.")
+            }
+            if row.dot != nil { return show(reason: row.status) }
+            return socketFailure ?? show("Answer in Bellhop")
+        }
     }
 
     /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not
