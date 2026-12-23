@@ -24,6 +24,7 @@ enum AgentsRoute: Equatable {
 
 enum AgentsAction: Hashable {
     case tab(AgentHarness), openFolder, pickFolder(String?), open(HarnessRowID), retry, reveal(AgentHarness)
+    case focusSearch, clearSearch, configuredOnly
     /// A row that opens a topic, and the disclosure of a topic's folded rows.
     case openTopic(AgentsTopic), fold(AgentsTopic)
     /// The choice at this position among the open choice page's choices, a switch, and the two buttons
@@ -40,7 +41,7 @@ enum AgentsAction: Hashable {
         switch self {
         case .openFolder, .pickFolder, .open, .reveal, .openTopic, .fold, .pick, .toggle, .confirm, .cancel,
              .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
-        case .tab, .retry: false
+        case .tab, .retry, .focusSearch, .clearSearch, .configuredOnly: false
         }
     }
 
@@ -49,8 +50,8 @@ enum AgentsAction: Hashable {
     /// confirm a loosening change.
     var isRow: Bool {
         switch self {
-        case .openFolder, .pickFolder, .open, .reveal, .openTopic, .fold, .pick, .toggle: true
-        case .tab, .retry, .confirm, .cancel,
+        case .openFolder, .pickFolder, .open, .reveal, .openTopic, .fold, .pick, .toggle, .focusSearch, .configuredOnly: true
+        case .tab, .retry, .confirm, .cancel, .clearSearch,
              .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
     }
@@ -59,7 +60,8 @@ enum AgentsAction: Hashable {
     var hasChevron: Bool {
         switch self {
         case .openFolder, .open, .openTopic: true
-        case .tab, .pickFolder, .retry, .reveal, .fold, .pick, .toggle, .confirm, .cancel,
+        case .tab, .pickFolder, .retry, .reveal, .fold, .pick, .toggle, .confirm, .cancel, .focusSearch, .clearSearch,
+             .configuredOnly,
              .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
     }
@@ -145,6 +147,93 @@ struct AgentListPage: Equatable {
     let title: String
     let items: [AgentListItem]
     let footer: String?
+}
+
+enum AgentRuleAction: String, CaseIterable {
+    case allow = "Allow", ask = "Ask", deny = "Deny"
+
+    var setting: String { "claude.\(rawValue.lowercased())" }
+}
+
+struct AgentRulesPage: Equatable {
+    struct Action: Equatable {
+        let action: AgentRuleAction
+        let count: Int
+        let tools: [Tool]
+    }
+
+    struct Tool: Equatable {
+        let name: String
+        let rules: [AgentListItem]
+    }
+
+    private static let otherTools = "Other rules"
+    let actions: [Action]
+    let projectionNote: String?
+
+    init(_ snapshot: HarnessSnapshot) {
+        let readings = AgentRuleAction.allCases.compactMap { action in
+            AgentRows.lookup(action.setting, in: snapshot).map { (action, $0) }
+        }
+        let reachedLimit = readings.contains { _, reading in
+            Self.reachesProjectionLimit(reading.value) || reading.layers.contains { Self.reachesProjectionLimit($0.value) }
+        }
+        projectionNote = reachedLimit ? Self.projectionLimitNote : nil
+        actions = readings.compactMap { action, reading in
+            switch reading.value {
+            case .list(let rules)?:
+                let grouped = Self.rulesByTool(rules, layers: reading.layers)
+                let names = grouped.keys.sorted()
+                var tools = names.filter { $0 != Self.otherTools }.compactMap { name in
+                    grouped[name].map { Tool(name: name, rules: $0) }
+                }
+                if let other = grouped[Self.otherTools] { tools.append(Tool(name: Self.otherTools, rules: other)) }
+                return Action(action: action, count: rules.count, tools: tools)
+            case .count(let count)? where count >= 0:
+                return Action(action: action, count: count, tools: [])
+            default:
+                return nil
+            }
+        }
+    }
+
+    private static let projectionLimitNote = "Rules may be incomplete. Bellhop shows up to "
+        + "\(ClaudeSettingsProjection.maxListItems) rules per action and "
+        + "\(ClaudeSettingsProjection.maxStringCharacters) characters per rule."
+
+    private static func reachesProjectionLimit(_ value: HarnessValue?) -> Bool {
+        guard case .list(let rules)? = value else { return false }
+        return rules.count >= ClaudeSettingsProjection.maxListItems
+            || rules.contains { $0.count >= ClaudeSettingsProjection.maxStringCharacters }
+    }
+
+    private static func rulesByTool(_ rules: [String], layers: [HarnessLayerValue]) -> [String: [AgentListItem]] {
+        var sources: [String: HarnessLayer] = [:]
+        for layer in layers where !layer.ignored {
+            guard case .list(let items) = layer.value else { continue }
+            for item in items where sources[item] == nil { sources[item] = layer.layer }
+        }
+        return rules.reduce(into: [:]) { groups, rule in
+            let text = AgentRows.clean(rule)
+            let origin = sources[rule].map { AgentRows.originName($0, .claude) }
+            let name = tool(text, atProjectionLimit: rule.count == ClaudeSettingsProjection.maxStringCharacters)
+            groups[name, default: []].append(AgentListItem(text: text, trailing: origin))
+        }
+    }
+
+    private static func tool(_ rule: String, atProjectionLimit: Bool) -> String {
+        let name: Substring
+        // The projection may have cut off the closing parenthesis.
+        if let open = rule.firstIndex(of: "("), rule.hasSuffix(")") || atProjectionLimit {
+            name = rule[..<open]
+        } else {
+            name = rule[...]
+        }
+        let stem = name.hasPrefix("mcp__") && name.hasSuffix("__*") ? name.dropLast() : name
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard stem.first?.isLetter == true, stem.unicodeScalars.allSatisfy(allowed.contains) else { return otherTools }
+        return String(name)
+    }
 }
 
 struct AgentFolderRow: Equatable {
@@ -526,6 +615,10 @@ enum AgentRows {
         snapshot.readings.first { $0.id == id && $0.instance == instance }
     }
 
+    static func isConfigured(_ reading: HarnessReading?) -> Bool {
+        reading.map { $0.value != nil || !$0.layers.isEmpty } ?? false
+    }
+
     /// The groups of one harness's page, in the order of `HarnessGroup`. A group with no row is left out.
     /// `writable` is false while a write runs or a read has failed: choices and switches then show their
     /// value and are no target. `saving` is the row a running write is for.
@@ -729,11 +822,13 @@ enum AgentRows {
             default: 0
             }
         }
-        let (allow, ask, deny) = (count("claude.allow"), count("claude.ask"), count("claude.deny"))
-        let none = allow + ask + deny == 0
+        let (allow, ask, deny) = (count(AgentRuleAction.allow.setting), count(AgentRuleAction.ask.setting),
+                                  count(AgentRuleAction.deny.setting))
+        let none = allow == 0 && ask == 0 && deny == 0
+        let configured = AgentRuleAction.allCases.contains { isConfigured(lookup($0.setting, in: snapshot)) }
         let text = none ? "None" : "\(allow) allow · \(ask) ask · \(deny) deny"
-        return AgentRow(id: HarnessRowID("claude.rules"), label: "Rules", value: text, fullValue: text,
-                        valueIsUnset: none, origin: nil, warning: nil, locked: false, opens: false)
+        return AgentRow(id: AgentTopics.rulesRow, label: "Rules", value: text, fullValue: text,
+                        valueIsUnset: !configured, origin: nil, warning: nil, locked: false, opens: true)
     }
 
     // MARK: Lists
@@ -1256,6 +1351,8 @@ final class AgentsSettingsModel {
     private(set) var tab: AgentHarness = .claude
     /// The folder whose project layers are read; nil is "Your defaults". It returns there each time settings open.
     private(set) var folder: String?
+    private(set) var filter = AgentSettingsFilter()
+    let rulesScroll = AgentsRulesScroll()
     /// The question that is open: one at a time, and only on a page that can write.
     private(set) var question: AgentsQuestion?
     /// The write that is running. While it runs no choice or switch is a target.
@@ -1303,6 +1400,7 @@ final class AgentsSettingsModel {
     func settingsDidOpen() {
         folder = nil
         expanded = []
+        filter = AgentSettingsFilter()
         // The island closed on a question or a result: neither is there when it comes back. A restart that
         // is running, or failed, is not a question: it stays, and a finished one is dropped.
         question = nil
@@ -1319,6 +1417,7 @@ final class AgentsSettingsModel {
         tab = AgentTopics.entryTab(named: named, claude: store.last[.claude].flatMap(AgentRows.rootWarning),
                                    codex: store.last[.codex].flatMap(AgentRows.rootWarning), last: tab)
         expanded = []
+        filter = AgentSettingsFilter()
         pageDidOpen()
     }
 
@@ -1440,6 +1539,26 @@ final class AgentsSettingsModel {
         snapshot.map { AgentTopics.home(tab, $0, folder: shownFolder, stale: reviewReadIsStale) }
     }
 
+    var searchResults: [AgentSearchGroup] {
+        guard filter.isActive, let snapshot else { return [] }
+        return AgentTopics.search(filter, in: snapshot, stale: reviewReadIsStale)
+    }
+
+    func searchNote(isEmpty: Bool) -> String? {
+        guard let snapshot else { return nil }
+        // A failed refresh already shows its status and retry above the results.
+        if case .failedStale = pageState { return nil }
+        if let issue = AgentTopics.searchReadNote(snapshot, stale: reviewReadIsStale) { return issue }
+        guard isEmpty else { return nil }
+        return filter.terms.isEmpty ? "No configured settings" : "No matching settings"
+    }
+
+    func setSearchQuery(_ text: String) {
+        guard filter.query != text else { return }
+        restart.cancel()
+        filter.query = text
+    }
+
     func topicPage(_ topic: AgentsTopic) -> AgentTopicPage? {
         snapshot.map {
             AgentTopics.page(topic, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
@@ -1475,7 +1594,11 @@ final class AgentsSettingsModel {
         case .folder: .openFolder
         case .topic(let topic): .openTopic(topic)
         case .list(let id):
-            AgentTopics.topic(of: id).flatMap { drawnRows($0).first { $0.detail == id }?.keyAction }
+            if filter.isActive {
+                searchResults.lazy.flatMap(\.rows).first { $0.detail == id }?.keyAction
+            } else {
+                AgentTopics.topic(of: id).flatMap { drawnRows($0).first { $0.detail == id }?.keyAction }
+            }
         }
     }
 
@@ -1623,7 +1746,9 @@ final class AgentsSettingsModel {
     func keyRows(for route: AgentsRoute) -> [AgentsAction] {
         switch route {
         case .home:
-            return [.openFolder] + (home?.rows.map { .openTopic($0.topic) } ?? [])
+            let settings = filter.isActive ? searchResults.flatMap { $0.rows.compactMap(\.keyAction) }
+                : (home?.rows.map { .openTopic($0.topic) } ?? [])
+            return [.focusSearch, .configuredOnly, .openFolder] + settings
         case .folder:
             return folderRows.map { .pickFolder($0.path) }
         case .topic(let topic):
@@ -1657,6 +1782,15 @@ final class AgentsSettingsModel {
     @discardableResult
     func perform(_ action: AgentsAction) -> AgentsRoute? {
         switch action {
+        case .focusSearch:
+            return nil
+        case .clearSearch:
+            setSearchQuery("")
+            return nil
+        case .configuredOnly:
+            restart.cancel()
+            filter.configuredOnly.toggle()
+            return nil
         case .confirm:
             confirmQuestion()
             return nil
@@ -1731,7 +1865,8 @@ final class AgentsSettingsModel {
             if let url = revealTarget(harness) { revealFile(url) }
             return nil
         case .confirm, .cancel, .pick, .toggle,
-             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart:
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart,
+             .focusSearch, .clearSearch, .configuredOnly:
             return nil
         }
     }
@@ -1744,6 +1879,7 @@ final class AgentsSettingsModel {
         restart.cancel()
         switch route {
         case .home:
+            filter = AgentSettingsFilter()
             return nil
         case .folder:
             return .home
@@ -1752,6 +1888,7 @@ final class AgentsSettingsModel {
             return topic.parent.map(AgentsRoute.topic) ?? .home
         case .list(let id):
             openChoice = nil
+            if filter.isActive { return .home }
             return AgentTopics.topic(of: id).map(AgentsRoute.topic) ?? .home
         }
     }
@@ -1766,8 +1903,11 @@ final class AgentsSettingsModel {
         case .home:
             switch action {
             case .tab, .openFolder, .retry,
-                 .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
-            case .openTopic(let topic): AgentsTopic.homeList.contains(topic)
+                 .focusSearch, .configuredOnly: true
+            case .clearSearch: !filter.query.isEmpty
+            case .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
+            case .openTopic(let topic): !filter.isActive && AgentsTopic.homeList.contains(topic)
+            case .open(let id): searchResults.contains { $0.rows.contains { $0.detail == id } }
             default: false
             }
         case .folder:
@@ -1946,6 +2086,8 @@ enum AgentsDemoState: String, CaseIterable {
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
     case invalid = "agents-invalid", noCodex = "agents-no-codex"
     case folder = "agents-folder", list = "agents-list"
+    case search = "agents-search", searchEmpty = "agents-search-empty", configured = "agents-configured"
+    case rules = "agents-rules", rulesEnd = "agents-rules-end", rulesCounts = "agents-rules-counts"
     // Topic pages: folded, open, the widest header title, More, and rows kept after a failed read.
     case topic = "agents-topic", topicOpen = "agents-topic-open", topicContext = "agents-topic-context"
     case more = "agents-more", topicFailedStale = "agents-topic-failed-stale"
@@ -1976,6 +2118,7 @@ enum AgentsDemoState: String, CaseIterable {
         case .rootWarning: nil
         case .folder: .folder
         case .list: .list(HarnessRowID("claude.plugins"))
+        case .rules, .rulesEnd, .rulesCounts: .list(AgentTopics.rulesRow)
         case .choice, .choiceConfirm, .choiceSaving, .choiceSaved, .choiceOverridden, .choiceConflict,
              .choiceSavedStale:
             .list(HarnessRowID("claude.model"))
@@ -2001,7 +2144,7 @@ enum AgentsDemoState: String, CaseIterable {
     var scrollsToEnd: Bool {
         switch self {
         // The restart list closes the home page, past the fold.
-        case .choiceModels, .restart, .restartCodex, .restartConfirm, .restartStopping, .restartDone,
+        case .choiceModels, .rulesEnd, .restart, .restartCodex, .restartConfirm, .restartStopping, .restartDone,
              .restartFailedStop, .restartFailedResume, .restartLong: true
         default: false
         }
@@ -2036,6 +2179,10 @@ extension AgentsSettingsModel {
             loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never"))
             tab = .claude
         case .claude, .list, .topic, .topicOpen, .topicContext, .more, .detailUnset, .detailToggle: tab = .claude
+        case .search, .searchEmpty, .configured: tab = .claude
+        case .rules, .rulesEnd, .rulesCounts:
+            loads[.claude] = .loaded(AgentsDemoData.rulesSnapshot(countOnly: state == .rulesCounts))
+            tab = .claude
         case .claudeReview:
             var snapshot = AgentsDemoData.claude(mode: "auto")
             snapshot.readings.append(AgentsDemoData.reading("claude.autoModeOff", .string("disable")))
@@ -2135,6 +2282,9 @@ extension AgentsSettingsModel {
         switch state {
         case .toggleConfirm: perform(.toggle(HarnessRowID("codex.mcp", "linear")))
         case .topicOpen: perform(.fold(.model))
+        case .search: setSearchQuery("effort")
+        case .searchEmpty: setSearchQuery("weather")
+        case .configured: perform(.configuredOnly)
         default: break
         }
         guard case .list(let id)? = state.route else { return }
@@ -2187,6 +2337,22 @@ private enum AgentsDemoData {
 
     static func rules(_ count: Int, _ tool: String) -> HarnessValue {
         .list((1...count).map { "\(tool)(command-\($0) *)" })
+    }
+
+    static func rulesSnapshot(countOnly: Bool) -> HarnessSnapshot {
+        var snapshot = claude()
+        let rules: [(AgentRuleAction, HarnessValue)] = countOnly
+            ? [(.allow, .count(45)), (.ask, .count(17)), (.deny, .count(108))]
+            : [
+                (.allow, .list((1...21).map { "Bash(demo-command-\($0) *)" }
+                               + (1...24).map { "Read(/demo/reference/folder-\($0)/**)" })),
+                (.ask, .list((1...17).map { "Edit(/demo/drafts/file-\($0).md)" })),
+                (.deny, .list((1...107).map { "Read(/demo/archive/folder-\($0)/**)" }
+                              + ["Read(/demo/archive/quarterly-reports/2026/december/working-drafts/revisions/archived/appendices/**)"])),
+            ]
+        snapshot.readings.removeAll { reading in rules.contains { $0.0.setting == reading.id } }
+        snapshot.readings += rules.map { reading($0.0.setting, $0.1) }
+        return snapshot
     }
 
     static func members(_ id: String, _ states: [(String, Bool)]) -> HarnessReading {

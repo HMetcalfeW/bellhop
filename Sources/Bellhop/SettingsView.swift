@@ -235,7 +235,8 @@ private struct SettingsContent: View {
             AgentsSettingsView(model: model.agents, ui: ui, route: page, targets: AgentsTargets { .settings(.agents($0)) },
                                reveal: model.agentsReveal, keyFocus: model.agentsKeyFocus,
                                returned: model.returnedAgentsRow, scrollsToEnd: model.agentsScroll.toEnd,
-                               snapshotOffset: model.agentsScroll.offset)
+                               snapshotOffset: model.agentsScroll.offset, searchFocused: model.textFocused,
+                               onSearchFocus: model.setAgentsSearchFocused, onSearchQuery: model.setAgentsSearchQuery)
         }
     }
 }
