@@ -547,7 +547,7 @@ struct AgentsRestartRow: View {
                 Spacer(minLength: 8)
                 HStack(spacing: 8) {
                     ForEach(line.buttons) { button in
-                        AgentsRestartButtonView(button: button, title: line.title, ui: ui, targets: targets)
+                        AgentsRestartButtonView(button: button, title: line.namedTitle, ui: ui, targets: targets)
                     }
                 }
             }
@@ -556,8 +556,7 @@ struct AgentsRestartRow: View {
 
     private var text: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(line.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
-                .truncationMode(.middle)
+            titleLine(line.title, ending: line.titleEnding)
             if let dot = line.dot {
                 Text(line.place).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(1)
                     .truncationMode(.middle)
@@ -577,12 +576,27 @@ struct AgentsRestartRow: View {
         .accessibilityLabel(line.spoken)
     }
 
+    private func titleLine(_ title: String, ending: String) -> some View {
+        HStack(spacing: 0) {
+            Text(title).lineLimit(1).truncationMode(line.titleIsShortened ? .tail : .middle)
+            if !ending.isEmpty { Text(ending).fixedSize() }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(Theme.text1)
+    }
+
     /// The detail wraps to two lines beside the buttons, so the row is taller than the write question's.
     private func questionRow(_ question: AgentsRestartQuestion) -> some View {
         SettingsRow(height: 60, place: place) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(question.text).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
-                    .truncationMode(.middle)
+                if line.titleIsShortened || line.titleSuffix != nil {
+                    titleLine("Restart \"\(line.title)", ending: line.titleEnding + "\"?")
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(question.text)
+                } else {
+                    Text(question.text).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 Text(question.detail).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -594,7 +608,7 @@ struct AgentsRestartRow: View {
                     .accessibilityLabel("Cancel")
                     .agentsTarget(.cancelRestart, targets)
                 SettingsSmallPrimaryButton(label: "Restart", hot: targets.isHot(.confirmRestart, in: ui))
-                    .accessibilityLabel("Restart \(line.title)")
+                    .accessibilityLabel("Restart \(line.namedTitle)")
                     .agentsTarget(.confirmRestart, targets)
             }
         }
