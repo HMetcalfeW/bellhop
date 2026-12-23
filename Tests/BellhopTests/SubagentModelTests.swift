@@ -666,9 +666,13 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(selected.accessibilityValue(at: at(1)).contains("Row 2"))
     }
 
-    @Test(arguments: [2, 12, 16])
+    @Test(arguments: [2, 12, 13, 14, 16])
     func nestedStaleWorkersWithWideSharedPrefixesUseTheirThreadSuffixes(depth: Int) {
-        let shared = depth == 2 ? String(repeating: "W", count: 25) : "応答画面確認"
+        let shared = switch depth {
+        case 2: String(repeating: "W", count: 25)
+        case 13, 14: "応答画"
+        default: "応答画面確認"
+        }
         let ancestors = (0..<depth).map { index in
             Subagent(id: "ancestor-\(index)", type: "worker", description: "Ancestor task \(index)",
                      parentID: index == 0 ? nil : "ancestor-\(index - 1)")
