@@ -85,6 +85,93 @@ import Testing
         }
     }
 
+    // MARK: Opened pull requests
+
+    /// Session `a`, on `main` in `repo`, that opened `links`.
+    private func opener(_ links: [String], rig: Rig) {
+        rig.session("a", head: "ref: refs/heads/main\n")
+        rig.store.setShowsOpenedPullRequests(true)
+        rig.store.ingest(envelope("PostToolUse", session: "a", ts: 1,
+                                  extra: [HookDialect.openedPullRequestsKey: links]))
+    }
+
+    private func submenu(_ menu: NSMenu, _ title: String) throws -> NSMenu {
+        try #require(menu.item(withTitle: title)?.submenu)
+    }
+
+    private func choose(_ item: NSMenuItem) {
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+    }
+
+    @Test func oneOpenedPullRequestHasTheTwoPlainEntries() throws {
+        let rig = Rig()
+        opener(["https://github.com/o/r/pull/7"], rig: rig)
+        #expect(rig.titles("a").prefix(2) == ["Open Pull Request #7", "Copy PR Link"])
+        try rig.choose("Open Pull Request #7", removing: "a")
+        try rig.choose("Copy PR Link", removing: "a")
+        #expect(rig.opened.value.map(\.absoluteString) == ["https://github.com/o/r/pull/7"])
+        #expect(rig.copied.value == ["https://github.com/o/r/pull/7"])
+    }
+
+    @Test func severalPullRequestsGetASubmenuForEachAction() throws {
+        let rig = Rig()
+        let repo = rig.session("a")
+        rig.pull(repository: repo)
+        rig.store.setShowsOpenedPullRequests(true)
+        rig.store.ingest(envelope("PostToolUse", session: "a", ts: 1, extra: [
+            HookDialect.openedPullRequestsKey: ["https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"]]))
+        #expect(rig.titles("a").prefix(3) == ["Open Pull Request", "Copy PR Link", "Copy Branch Name"])
+        let menu = rig.controller.makeMenu(removing: "a")
+        let open = try submenu(menu, "Open Pull Request"), copy = try submenu(menu, "Copy PR Link")
+        #expect(open.items.map(\.title) == ["#27", "#8", "#7"])
+        #expect(copy.items.map(\.title) == open.items.map(\.title))
+        choose(open.items[1])
+        choose(copy.items[2])
+        choose(open.items[0])
+        #expect(rig.opened.value.map(\.lastPathComponent) == ["8", "27"])
+        #expect(rig.copied.value == ["https://github.com/o/r/pull/7"])
+    }
+
+    @Test func entriesFromSeveralRepositoriesNameThemAndSaySoWhenTheNameIsShared() throws {
+        let rig = Rig()
+        opener(["https://github.com/o/r/pull/1", "https://github.com/o/tool/pull/2",
+                "https://github.com/fork/tool/pull/3"], rig: rig)
+        let titles = try submenu(rig.controller.makeMenu(removing: "a"), "Open Pull Request").items.map(\.title)
+        #expect(titles == ["fork/tool #3", "o/tool #2", "r #1"])
+    }
+
+    @Test func anEntryForALinkThatWentAwayDoesNothing() throws {
+        let rig = Rig()
+        opener(["https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"], rig: rig)
+        let menu = rig.controller.makeMenu(removing: "a")
+        let gone = try [submenu(menu, "Open Pull Request"), submenu(menu, "Copy PR Link")].map { $0.items[0] }
+        rig.store.setShowsOpenedPullRequests(false)
+        gone.forEach(choose)
+        #expect(rig.opened.value.isEmpty && rig.copied.value.isEmpty)
+        rig.store.setShowsOpenedPullRequests(true)
+        rig.store.dismiss("a")
+        gone.forEach(choose)
+        #expect(rig.opened.value.isEmpty && rig.copied.value.isEmpty)
+    }
+
+    @Test func anEntryChosenAfterCountsOnlyDoesNothing() throws {
+        let rig = Rig()
+        opener(["https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"], rig: rig)
+        let menu = rig.controller.makeMenu(removing: "a")
+        let stale = try [submenu(menu, "Open Pull Request"), submenu(menu, "Copy PR Link")].map { $0.items[0] }
+        let share = rig.controller.makeMenu()
+        share.performActionForItem(at: try #require(share.items.firstIndex { $0.title == "Share Counts Only" }))
+        stale.forEach(choose)
+        #expect(rig.opened.value.isEmpty && rig.copied.value.isEmpty)
+        let restore = rig.controller.makeMenu()
+        restore.performActionForItem(at: try #require(restore.items.firstIndex { $0.title == "Restore Details" }))
+        rig.controller.ui.privacy = .details
+        stale.forEach(choose)
+        #expect(rig.opened.value.isEmpty && rig.copied.value.isEmpty, "details are back, the old menu is not")
+        try submenu(rig.controller.makeMenu(removing: "a"), "Copy PR Link").performActionForItem(at: 0)
+        #expect(rig.copied.value == ["https://github.com/o/r/pull/8"])
+    }
+
     // MARK: Menu
 
     @Test func aRowWithAPullRequestAndABranchListsItsGitActionsBeforeRemove() {

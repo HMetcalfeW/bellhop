@@ -78,6 +78,7 @@ enum Snapshot {
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
             let checks = demoPullRequestChecksStore()
+            let openedPulls = demoOpenedPullRequestsStore()
             let sameFolder = demoSameFolderStore()
             let antigravity = demoAntigravityStore()
             let smart = demoSmartStore()
@@ -129,6 +130,8 @@ enum Snapshot {
                 Shot(name: "15-peek-pr-checks", store: checks, history: noHistory, mode: .peek, peek: "g3"),
                 Shot(name: "12-session-finder-pr-checks", store: checks, history: noHistory, mode: .expanded,
                      finderQuery: "checks"),
+                Shot(name: "15-expanded-opened-prs", store: openedPulls, history: noHistory, mode: .expanded,
+                     openDetails: ["o1", "o2", "o3"]),
             ] + SetupDemo.allCases.map {
                 Shot(name: $0.fileName, store: empty, history: $0.hasHistory ? history : noHistory, mode: .expanded,
                      hover: $0.hover, setup: $0)
@@ -1452,6 +1455,59 @@ enum Snapshot {
             byBranch[branch] = PullRequest(number: pull.number, isDraft: pull.draft, url: url, checkStatus: pull.checks)
         }
         store.setPullRequests(byBranch, forRepository: repository)
+        return store
+    }
+
+    /// Sessions that opened pull requests: five from `main` with one failing, one more beside a
+    /// branch's own, and a single one.
+    static func demoOpenedPullRequestsStore() -> SessionStore {
+        let root = demoRoot.appendingPathComponent("opened-prs", isDirectory: true)
+        let main = root.appendingPathComponent("Projects/lighthouse", isDirectory: true)
+        let tree = root.appendingPathComponent("lighthouse-worktrees/map-tiles", isDirectory: true)
+        let gitDir = main.appendingPathComponent(".git/worktrees/map-tiles", isDirectory: true)
+        func write(_ text: String, to url: URL) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        write("ref: refs/heads/main\n", to: main.appendingPathComponent(".git/HEAD"))
+        write("ref: refs/heads/feat/map-tiles\n", to: gitDir.appendingPathComponent("HEAD"))
+        write("../..\n", to: gitDir.appendingPathComponent("commondir"))
+        write("gitdir: \(gitDir.path)\n", to: tree.appendingPathComponent(".git"))
+
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let now = Date().timeIntervalSince1970
+        func link(_ number: Int) -> String { "https://github.com/example/lighthouse/pull/\(number)" }
+        func run(_ id: String, title: String, cwd: URL, opened: [Int], reply: String, ago: Double) {
+            func send(_ event: [String: Any], ago: Double) {
+                var event = event
+                event["session_id"] = id
+                event["cwd"] = cwd.path
+                store.ingest(["ts": now - ago, "event": event, "env": demoEnv], replay: true)
+            }
+            send(["hook_event_name": "SessionStart", "source": "startup", "session_title": title,
+                  "model": "claude-opus-5-5"], ago: 9 * 60)
+            send(["hook_event_name": "PostToolUse", "tool_name": "Bash",
+                  HookDialect.openedPullRequestsKey: opened.map(link)], ago: ago + 1)
+            send(["hook_event_name": "Stop", "last_assistant_message": reply], ago: ago)
+        }
+        run("o1", title: "Split the sync rewrite", cwd: main, opened: [44, 45, 46, 47, 48],
+            reply: "Five pull requests are open. One has a failing check.", ago: 40)
+        run("o2", title: "Draw the map tiles", cwd: tree, opened: [52],
+            reply: "Opened a second pull request for the fixtures.", ago: 90)
+        run("o3", title: "Fix the typo in the welcome text", cwd: main, opened: [41],
+            reply: "The pull request is open.", ago: 150)
+
+        guard let repository = store.sessions["o2"]?.checkout?.repository else { return store }
+        let listed: [[String: Any]] = [39, 41, 44, 45, 46, 47, 48, 52].map { number in
+            let conclusion = number == 46 ? "FAILURE" : "SUCCESS"
+            return ["number": number, "headRefName": number == 39 ? "feat/map-tiles" : "change-\(number)",
+                    "isDraft": number == 48, "url": link(number), "isCrossRepository": false,
+                    "statusCheckRollup": [["__typename": "CheckRun", "name": "tests", "status": "COMPLETED",
+                                           "conclusion": conclusion]]]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: listed) else { return store }
+        store.setShowsOpenedPullRequests(true)
+        store.setPullRequestList(PullRequestList(data, started: Date()), forRepository: repository)
         return store
     }
 

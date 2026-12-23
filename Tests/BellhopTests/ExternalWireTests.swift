@@ -967,4 +967,29 @@ private struct AcksFixture: Decodable {
     func rejectsAdversarialOrNonCanonicalURLs(raw: String) {
         #expect(GitHubURL.publicPullOrIssue(raw) == nil, "Expected URL to be rejected: \(raw)")
     }
+
+    @Test func aPullRequestLinkGivesItsRepositoryAndNumber() throws {
+        let raw = "https://github.com/owner.name_1-2/repo.name_3-4/pull/100"
+        let link = try #require(GitHubURL.publicPullRequest(raw))
+        #expect(link.url.absoluteString == raw)
+        #expect(link.repository == "owner.name_1-2/repo.name_3-4")
+        #expect(link.number == 100)
+        #expect(GitHubURL.publicPullRequest("https://github.com/A/b/pull/999999999999999999")?.number
+            == 999_999_999_999_999_999)
+    }
+
+    @Test(arguments: [
+        "",
+        "https://github.com/owner/repo/issues/42",
+        "https://github.com/owner/repo/pull/new/topic",
+        "https://github.com/owner/repo/pull/1/",
+        "https://github.com/owner/repo/pull/1?w=1",
+        "http://github.com/owner/repo/pull/1",
+        "https://gitlab.com/owner/repo/pull/1",
+        "https://user@github.com/owner/repo/pull/1",
+        "https://github.com/owner/repo/pull/0",
+    ])
+    func anythingButAPublicPullRequestLinkIsNotOne(raw: String) {
+        #expect(GitHubURL.publicPullRequest(raw) == nil, "Expected URL to be rejected: \(raw)")
+    }
 }
