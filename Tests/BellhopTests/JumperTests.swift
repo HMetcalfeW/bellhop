@@ -104,42 +104,28 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(r.1.contains("out") && r.1.contains("err"))
     }
 
-    /// A named pipe in a temp directory. A child that reads it cannot exit until `release()` opens and
-    /// closes the write end, so the test, not a clock, decides when the child ends.
-    private struct Fifo {
+    /// A child that cannot exit until `release()` creates a file, so the test, not a clock, decides when
+    /// it ends. It also ends if the test process goes first.
+    private struct Gate {
         let directory: URL
-        let path: String
 
         init() throws {
-            directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-fifo-\(UUID().uuidString)")
+            directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-gate-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            path = directory.appendingPathComponent("gate").path
-            guard mkfifo(path, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
 
-        /// A file the shell that reads the pipe creates once its reader has ended.
-        var endedMarker: String { directory.appendingPathComponent("reader-ended").path }
+        var releaseFile: String { directory.appendingPathComponent("release").path }
 
-        /// Opens the writing end once a reader has the pipe, and closes it so the reader gets end-of-file.
-        /// The open does not block: no reader yet is `ENXIO`, and the loop tries again until a reader
-        /// shows up or `readerEnded` says none ever will. Returns whether the reader was released.
-        func release(readerEnded: @escaping @Sendable () -> Bool) async -> Bool {
-            let target = path
-            return await Task.detached {
-                while true {
-                    let descriptor = open(target, O_WRONLY | O_NONBLOCK)
-                    if descriptor >= 0 {
-                        close(descriptor)
-                        return true
-                    }
-                    guard errno == ENXIO, !readerEnded() else { return false }
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
-            }.value
-        }
+        /// A file the shell that starts a waiting child creates once that child has ended.
+        var endedMarker: String { directory.appendingPathComponent("waiter-ended").path }
 
-        /// Returns once the shell that reads the pipe has seen its reader end.
-        func waitForReaderToEnd() async {
+        /// `/bin/sh` arguments for a child that does nothing but wait for the release.
+        var arguments: [String] { ["-c", fixtureWait(release: "\"$1\""), "sh", releaseFile] }
+
+        func release() -> Bool { FileManager.default.createFile(atPath: releaseFile, contents: nil) }
+
+        /// Returns once the shell has seen its waiting child end.
+        func waitForChildToEnd() async {
             let marker = endedMarker
             await Task.detached {
                 while !FileManager.default.fileExists(atPath: marker) {
@@ -159,11 +145,11 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
     }
 
     @Test func returnsBeforeTheProcessEnds() async throws {
-        let fifo = try Fifo()
-        defer { fifo.remove() }
+        let gate = try Gate()
+        defer { gate.remove() }
         let arrival = Arrival()
         let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
-        let launched = Run.detached("/bin/cat", [fifo.path], queue: queue) { status, _ in
+        let launched = Run.detached("/bin/sh", gate.arguments, queue: queue) { status, _ in
             arrival.mark()
             sink.yield(status)
         }
@@ -174,10 +160,9 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(launched)
         #expect(!atReturn, "not run when detached returned")
         #expect(!afterDrain, "not run after the queue drained")
-        // Without a launched child nothing would ever open the pipe for reading.
+        // Without a launched child there is no completion to wait for.
         guard launched else { return }
-        let released = await fifo.release { arrival.hasArrived }
-        #expect(released, "the child opened the pipe for reading")
+        try #require(gate.release())
         var status: Int32?
         for await value in statuses { status = value; break }
         #expect(status == 0, "the completion arrives once the child ends")
@@ -197,21 +182,19 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
     }
 
     @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async throws {
-        let fifo = try Fifo()
-        defer { fifo.remove() }
-        // The background `cat` inherits the captured stdout and cannot end until the test releases it. Its shell
-        // leaves a marker when `cat` ends, which also covers a `cat` that never started.
-        let script = "printf parent; { /bin/cat \"$1\"; : > \"$2\"; } &"
-        let r = await result("/bin/sh", ["-c", script, "sh", fifo.path, fifo.endedMarker])
+        let gate = try Gate()
+        defer { gate.remove() }
+        // The background child inherits the captured stdout and cannot end until the test releases it. Its
+        // shell leaves a marker when it has ended.
+        let script = "printf parent; { \(fixtureWait(release: "\"$1\"")); : > \"$2\"; } &"
+        let r = await result("/bin/sh", ["-c", script, "sh", gate.releaseFile, gate.endedMarker])
         #expect(r.0 == 0)
         #expect(r.1 == "parent")
-        // Without the shell's own output nothing is known to have started the reader that release() waits for.
+        #expect(!FileManager.default.fileExists(atPath: gate.endedMarker), "the child still holds stdout")
+        // Without the shell's own output nothing is known to have started the child that leaves the marker.
         guard r.0 == 0, r.1 == "parent" else { return }
-        let marker = fifo.endedMarker
-        let released = await fifo.release { FileManager.default.fileExists(atPath: marker) }
-        #expect(released, "the background reader opened the pipe")
-        guard released else { return }
-        await fifo.waitForReaderToEnd()
+        try #require(gate.release())
+        await gate.waitForChildToEnd()
     }
 
     @Test func nilCompletionIsFine() {
@@ -234,20 +217,17 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
     }
 
     @Test func handleReleasesItsProcessAfterExitAndOnLaunchFailure() async throws {
-        let fifo = try Fifo()
-        defer { fifo.remove() }
+        let gate = try Gate()
+        defer { gate.remove() }
         let handle = Run.Handle()
-        let arrival = Arrival()
         let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
-        let launched = Run.detached("/bin/cat", [fifo.path], queue: queue, handle: handle) { status, _ in
-            arrival.mark()
+        let launched = Run.detached("/bin/sh", gate.arguments, queue: queue, handle: handle) { status, _ in
             sink.yield(status)
         }
         #expect(launched)
         #expect(handle.hasAttachedProcess)
         guard launched else { return }
-        let released = await fifo.release { arrival.hasArrived }
-        #expect(released)
+        try #require(gate.release())
         var status: Int32?
         for await value in statuses { status = value; break }
         #expect(status == 0)
@@ -1259,20 +1239,6 @@ private final class ArmedJumpDeadline: @unchecked Sendable {
         return dir
     }
 
-    private func releaseFifo(_ path: String, stopWhen done: @escaping @Sendable () -> Bool) async -> Bool {
-        await Task.detached {
-            while true {
-                let fd = open(path, O_WRONLY | O_NONBLOCK)
-                if fd >= 0 {
-                    close(fd)
-                    return true
-                }
-                guard errno == ENXIO, !done() else { return false }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-        }.value
-    }
-
     @Test func childEnvironmentKeepsAllowlistedKeysAndDropsSecrets() {
         let parent: [String: String] = [
             "PATH": "/opt/homebrew/bin:/usr/bin",
@@ -1432,10 +1398,9 @@ private final class ArmedJumpDeadline: @unchecked Sendable {
     @MainActor @Test func concurrentSiblingSubprocessesOfOneJumpDoNotCancelEachOther() async throws {
         let dir = try makeScratch()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let tmuxFifo = dir.appendingPathComponent("tmux.fifo").path
-        let weztermFifo = dir.appendingPathComponent("wezterm.fifo").path
-        try #require(mkfifo(tmuxFifo, 0o600) == 0)
-        try #require(mkfifo(weztermFifo, 0o600) == 0)
+        let tmuxGate = dir.appendingPathComponent("tmux.release").path
+        let weztermGate = dir.appendingPathComponent("wezterm.release").path
+        let waits = ["-c", fixtureWait(release: "\"$1\""), "sh"]
         let hung = try makeScript("exec /bin/sleep 600", in: dir, name: "hung.sh")
 
         let sessionEnv = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]
@@ -1454,9 +1419,9 @@ private final class ArmedJumpDeadline: @unchecked Sendable {
             runCount += 1
             if let handle { handles.append(handle) }
             if exe.hasSuffix("/tmux"), args.contains("switch-client") {
-                liveIO.runWithHandle?("/bin/cat", [tmuxFifo], handle, done)
+                liveIO.runWithHandle?("/bin/sh", waits + [tmuxGate], handle, done)
             } else if exe.hasSuffix("/wezterm") {
-                liveIO.runWithHandle?("/bin/cat", [weztermFifo], handle, done)
+                liveIO.runWithHandle?("/bin/sh", waits + [weztermGate], handle, done)
             } else {
                 liveIO.runWithHandle?("/usr/bin/true", [], handle, done)
             }
@@ -1470,10 +1435,7 @@ private final class ArmedJumpDeadline: @unchecked Sendable {
         let tmuxHandle = handles[0]
         let weztermHandle = handles[1]
         try #require(tmuxHandle.hasAttachedProcess && weztermHandle.hasAttachedProcess)
-        async let releasedTmux = releaseFifo(tmuxFifo) { !tmuxHandle.hasAttachedProcess }
-        async let releasedWezterm = releaseFifo(weztermFifo) { !weztermHandle.hasAttachedProcess }
-        let (tmuxDone, weztermDone) = await (releasedTmux, releasedWezterm)
-        #expect(tmuxDone && weztermDone)
+        for gate in [tmuxGate, weztermGate] { try #require(FileManager.default.createFile(atPath: gate, contents: nil)) }
         try await mainActorWait { finished }
         #expect(outcome == nil)
         #expect(runCount == 4, "all three tmux steps and wezterm complete without cancelling each other")

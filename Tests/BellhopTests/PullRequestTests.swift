@@ -560,10 +560,10 @@ private func passedRuns(_ count: Int) -> [String] {
 
     @Test func aGhThatIgnoresSigtermIsKilledAndTheLookupEndsWithNil() async throws {
         let f = GitFixture()
-        let path = try gh(f, "echo $$ > \"\(f.base.path)/pid\"\ntrap '' TERM\nwhile :; do /bin/sleep 0.1; done")
+        let path = try gh(f, "echo $$ > \"\(f.base.path)/pid\"\ntrap '' TERM\n\(fixtureWait())")
         let data = await list(.live(locate: { path }, timeout: 0.5, killGrace: 0.3), in: f.dir("repo").path)
         #expect(data == nil)
-        // The loop never ends on its own, so the process can only be gone because it was ended from outside.
+        // The loop does not end while this process lives, so only a kill from outside can have removed the child.
         if let child = pid(f) { #expect(processIsGone(child)) }
     }
 
@@ -635,7 +635,7 @@ private func passedRuns(_ count: Int) -> [String] {
     }
 
     private func trapScript(_ f: GitFixture) throws -> String {
-        let script = f.write("#!/bin/sh\ntrap '' TERM\necho up > \"\(f.base.path)/ready\"\nwhile :; do /bin/sleep 0.1; done\n", "trap.sh")
+        let script = f.write("#!/bin/sh\ntrap '' TERM\necho up > \"\(f.base.path)/ready\"\n\(fixtureWait())\n", "trap.sh")
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         return script.path
     }

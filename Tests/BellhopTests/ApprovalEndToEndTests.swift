@@ -225,7 +225,8 @@ private final class Harness {
     private var helper: Process?
 
     /// A process, other than this one, listening on the socket path: `python3 -I` as
-    /// `scripts/test-hook.sh` does. It keeps listening until `close()`.
+    /// `scripts/test-hook.sh` does. It keeps listening until `close()`, or until this process is gone:
+    /// a run that is killed never gets to `close()`, and the failed `os.kill` then ends the script.
     func startHolder() async throws {
         let directory = (socket as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
@@ -236,11 +237,13 @@ private final class Harness {
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(sys.argv[1]); s.listen(16)
             open(sys.argv[2], "w").close()
-            while True: time.sleep(1)
+            while True:
+                os.kill(int(sys.argv[3]), 0)
+                time.sleep(0.1)
             """.utf8).write(to: URL(fileURLWithPath: script))
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-I", script, socket, ready]
+        process.arguments = ["-I", script, socket, ready, "\(getpid())"]
         process.environment = ["PATH": "/usr/bin:/bin"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -326,9 +329,9 @@ private final class Harness {
         return try #require(rig.details().last)
     }
 
-    /// A `tail -f` of a file in the run's directory, started through `Run.detached` the way the app starts
-    /// children. It runs until `end()` or `terminate()`; its arguments name that directory, so the run's
-    /// cleanup finds it if the test is killed.
+    /// A shell started through `Run.detached` the way the app starts children. While this process lives it
+    /// runs until `end()` or `terminate()`; its arguments name a file in the run's directory, so the run's
+    /// cleanup finds it too.
     @MainActor
     final class Child {
         private(set) var exited = false
@@ -342,7 +345,7 @@ private final class Harness {
         }
 
         func start() {
-            Run.detached("/usr/bin/tail", ["-f", file], handle: handle) { [self] _, _ in
+            Run.detached("/bin/sh", ["-c", fixtureWait(), file], handle: handle) { [self] _, _ in
                 exited = true
                 waiting?.resume()
                 waiting = nil
