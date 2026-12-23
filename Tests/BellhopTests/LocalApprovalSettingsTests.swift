@@ -489,6 +489,44 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(trusted.destination == "Answer in Bellhop if the approval hook has loaded" && trusted.reason == nil)
     }
 
+    enum CodexHooksFile: CaseIterable {
+        case missing, otherHooksOnly, unreadable, mentionsBellhop
+
+        var provesNoHook: Bool { self == .missing || self == .otherHooksOnly }
+
+        func make() throws -> URL {
+            let url = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-approval-\(UUID().uuidString).json")
+            switch self {
+            case .missing: break
+            case .otherHooksOnly: try Data(#"{"hooks":{}}"#.utf8).write(to: url)
+            case .unreadable: try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            case .mentionsBellhop: try Data("bellhop-hook".utf8).write(to: url)
+            }
+            return url
+        }
+    }
+
+    @Test(arguments: CodexHooksFile.allCases)
+    func onlyAFileProvenToHaveNoHookSendsASavedCodexApprovalToTheTerminal(file: CodexHooksFile) throws {
+        let fake = FakeHookRunner()
+        let url = try file.make()
+        let hooks = CodexHooks(binary: "/fake/bellhop-hook", hooksURL: { url }, runner: fake.runner)
+        hooks.refresh()
+        if file == .mentionsBellhop { fake.answer(0, 1, "Codex hooks: 9/10 events installed") }
+
+        var state = SystemSettingsState.approval(on: [.codex])
+        state.hooks[.codex] = hooks.state
+        #expect(hooks.state.condition == .notInstalled && hooks.state.absentFromFile == file.provesNoHook)
+        let on = try #require(answer(.codex, state))
+        #expect(on.destination == (file.provesNoHook ? "Answer in Terminal" : "Bellhop availability unknown"))
+        #expect(on.reason == "Needs Codex hooks" && on.savedLabel == "Saved · On" && on.level == .secondary)
+
+        state.localApproval.on = []
+        let off = try #require(answer(.codex, state))
+        #expect(off.destination == "Answer in Terminal" && off.reason == "Needs Codex hooks")
+        #expect(off.savedLabel == "Saved · Off")
+    }
+
     @Test func aDownListenerOrAnotherAgentsMissingHooksStillAnswerInTheTerminal() throws {
         var codex = SystemSettingsState.approval(on: [.codex])
         codex.hooks[.codex] = HookState.codex(exitCode: 1, output: "Codex hooks: 9/10 events installed")
