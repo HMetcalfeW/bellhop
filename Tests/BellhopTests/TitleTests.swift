@@ -38,10 +38,29 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(titled(first: "short prompt").displayTitle == "Short prompt")
     }
 
-    @Test func foundAndSessionTitlesAreCappedAtEightyCharacters() {
-        let long = String(repeating: "abcdefghij", count: 12)
-        #expect(titled(title: long).displayTitle == String(long.prefix(80)))
-        #expect(titled(found: long).displayTitle?.count == 80)
+    @Test func titlesAtOrBelowTheLimitKeepEveryCharacter() {
+        let exact = String(repeating: "abcdefghij", count: 8)
+        let shorter = String(exact.dropLast())
+        #expect(titled(title: exact).displayTitle == exact)
+        #expect(titled(found: shorter).displayTitle == shorter)
+    }
+
+    @Test func longTitlesEndAtANearbyWordBoundary() {
+        let heading = "Refactor the Codex hook installer to preserve user hooks and back up config in"
+        let long = heading + " the web app"
+        #expect(titled(title: long).displayTitle == heading + "…")
+        #expect(titled(found: long).displayTitle == heading + "…")
+
+        let fullBeforeSpace = String(repeating: "123456789 ", count: 7) + "123456789"
+        #expect(titled(title: fullBeforeSpace + " then stop").displayTitle == fullBeforeSpace + "…")
+    }
+
+    @Test func longWordsKeepAsMuchOfTheTitleAsFitsWithoutSplittingAGrapheme() {
+        let grapheme = "👩🏽‍💻"
+        let longWord = String(repeating: grapheme, count: 100)
+        let titleWithLongWord = "Review " + longWord
+        #expect(titled(title: longWord).displayTitle == String(repeating: grapheme, count: 79) + "…")
+        #expect(titled(found: titleWithLongWord).displayTitle == "Review " + String(repeating: grapheme, count: 72) + "…")
     }
 
     @Test func titleWithNewlinesIsFlattened() {
@@ -128,6 +147,15 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(l["aaaa1111"] == "Same · ttys001")
         #expect(l["bbbb2222"] == "Same · ttys002")
         #expect(l["cccc3333"] == "Other")
+    }
+
+    @Test func titlesThatCollideAfterTruncationKeepTheirTerminalSuffixes() {
+        let heading = "Refactor the Codex hook installer to preserve user hooks and back up config in"
+        let labels = SessionLabels.titles([
+            titled("aaaa", title: heading + " Settings", tty: "ttys001"),
+            titled("bbbb", title: heading + " Finder", tty: "ttys002"),
+        ])
+        #expect(labels == ["aaaa": heading + "… · ttys001", "bbbb": heading + "… · ttys002"])
     }
 
     @Test func missingTtyFallsBackToTheIdPrefix() {

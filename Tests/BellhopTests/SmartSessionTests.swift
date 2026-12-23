@@ -136,8 +136,10 @@ private func threeQuestions() -> [String: Any] {
     }
 
     @Test func aSmartTitleIsCutToTheTitleLimit() {
-        #expect((titled(smart: String(repeating: "a", count: 200)).displayTitle ?? "").count == AgentSession.titleLimit)
-        #expect((titled(generated: String(repeating: "a", count: 200)).displayTitle ?? "").count == AgentSession.titleLimit)
+        let long = String(repeating: "a", count: 200)
+        let expected = String(repeating: "a", count: AgentSession.titleLimit - 1) + "…"
+        #expect(titled(smart: long).displayTitle == expected)
+        #expect(titled(generated: long).displayTitle == expected)
     }
 
     @Test func aSmartOrGeneratedTitleAloneSendsNoPhoneTitleAndDoesNotReplaceTheResolvedOne() {

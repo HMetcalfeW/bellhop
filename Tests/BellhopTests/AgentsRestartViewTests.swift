@@ -192,6 +192,27 @@ private final class LiveProbe {
             #expect(px.brightest(in: gap) < 60, "row \(row): text ends before the button: \(gap)")
         }
     }
+
+    @Test func aNarrowRestartRowKeepsTheEndingOnlyForAnIntactTitle() throws {
+        let prefix = "Check every change in the release notes and confirm the rollout for "
+        func renderRow(title: String) throws -> Shot {
+            let line = AgentsRestartLine(id: "restart", title: title, place: "Claude Code", state: "Idle",
+                                         dot: nil, quiet: false, buttons: [], question: nil, spoken: title)
+            let row = AgentsRestartRow(line: line, place: .only, ui: notchUI(), targets: stubTargets)
+                .frame(width: 220)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(ImageRenderer(content: row).cgImage))
+        }
+
+        let clippedAlpha = try renderRow(title: prefix + "Alpha…")
+        let clippedOmega = try renderRow(title: prefix + "Omega…")
+        let intactAlpha = try renderRow(title: prefix + "Alpha")
+        let intactOmega = try renderRow(title: prefix + "Omega")
+        let headline = CGRect(x: 0, y: 0, width: CGFloat(clippedAlpha.width), height: CGFloat(clippedAlpha.height / 2))
+        #expect(clippedAlpha.matches(headline, clippedOmega, headline))
+        #expect(!intactAlpha.matches(headline, intactOmega, headline))
+    }
 }
 
 // MARK: - Targets

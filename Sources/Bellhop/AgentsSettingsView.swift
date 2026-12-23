@@ -557,7 +557,7 @@ struct AgentsRestartRow: View {
     private var text: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(line.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(line.title.hasSuffix("…") ? .tail : .middle)
             if let dot = line.dot {
                 Text(line.place).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(1)
                     .truncationMode(.middle)

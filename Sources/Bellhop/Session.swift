@@ -1756,11 +1756,22 @@ extension AgentSession {
     /// The folder never leads; the view renders `nil` as "New session".
     var displayTitle: String? {
         for candidate in [title, foundTitle, smartTitle, generatedTitle] {
-            guard let c = candidate else { continue }
-            let t = String(Self.clean(c).prefix(Self.titleLimit)).trimmingCharacters(in: .whitespaces)
-            if !t.isEmpty { return t }
+            guard let candidate else { continue }
+            let title = Self.clean(candidate)
+            if !title.isEmpty { return Self.shortenTitle(title) }
         }
         return Headline.make(firstPrompt)
+    }
+
+    private static func shortenTitle(_ title: String) -> String {
+        guard title.count > titleLimit else { return title }
+        let cutoff = title.index(title.startIndex, offsetBy: titleLimit - 1)
+        var head = title[..<cutoff]
+        // Prefer a whole word when it costs no more than a quarter of the title budget.
+        if title[cutoff] != " ", let space = head.suffix(titleLimit / 4).lastIndex(of: " ") {
+            head = head[..<space]
+        }
+        return head + "…"
     }
 
     /// "atlas", or "~/Projects" when cwd is the home directory or a direct child of it. Only home is

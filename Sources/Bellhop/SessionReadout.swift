@@ -239,8 +239,7 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     static func taskTitles(_ sessions: [AgentSession]) -> [String: (text: String, isDisambiguated: Bool)] {
-        // The title projection can silently cut text in the middle of a secret. Clean its inputs
-        // first, preserving the existing precedence and disambiguation of the resulting labels.
+        // Check the original text for secrets before the title projection can cut through one.
         let candidates = sessions.map { session in
             var copy = session
             copy.title = safeLine(session.title)
