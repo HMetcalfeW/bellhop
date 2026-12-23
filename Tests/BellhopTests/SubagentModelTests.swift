@@ -666,25 +666,28 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(selected.accessibilityValue(at: at(1)).contains("Row 2"))
     }
 
-    @Test func nestedStaleWorkersWithWideSharedPrefixesUseTheirThreadSuffixes() throws {
-        let shared = String(repeating: "W", count: 25)
+    @Test(arguments: [2, 12, 16])
+    func nestedStaleWorkersWithWideSharedPrefixesUseTheirThreadSuffixes(depth: Int) {
+        let shared = depth == 2 ? String(repeating: "W", count: 25) : "応答画面確認"
+        let ancestors = (0..<depth).map { index in
+            Subagent(id: "ancestor-\(index)", type: "worker", description: "Ancestor task \(index)",
+                     parentID: index == 0 ? nil : "ancestor-\(index - 1)")
+        }
         let first = Subagent(id: "019aaa00-0000-0000-0000-000001000001", type: "worker",
-                             description: shared + " parser", parentID: "child")
+                             description: shared + "入力", parentID: ancestors.last?.id)
         let second = Subagent(id: "019aaa00-0000-0000-0000-000002000002", type: "worker",
-                              description: shared + " replay", parentID: "child")
-        let parent = Subagent(id: "parent", type: "worker", description: "Parent task")
-        let child = Subagent(id: "child", type: "worker", description: "Child task", parentID: parent.id)
+                              description: shared + "結果", parentID: ancestors.last?.id)
         var session = AgentSession(id: "s", at: at(0))
         session.agent = "codex"
         let requests = [first, second].map { worker in
             CodexSubagents.Request(id: worker.id, time: at(0), attention: .init(kind: .permission, title: "Allow Bash?"),
                                    briefIdentity: UUID(), possiblyStale: true)
         }
-        session.replaceCodexSubagents([parent, child, first, second], requests: requests, questions: [],
+        session.replaceCodexSubagents(ancestors + [first, second], requests: requests, questions: [],
                                       possiblyStaleWorkerIDs: [first.id, second.id], at: at(0))
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession(session.id)
-        let shown = AgentTreeLayout(session: session, disclosure: disclosure).rows.filter { $0.depth == 2 }
+        let shown = AgentTreeLayout(session: session, disclosure: disclosure).rows.filter { $0.depth == depth }
         #expect(shown.allSatisfy { $0.stateText == "Waiting · Possibly stale" })
         #expect(Set(shown.map(\.detailText)) == ["worker · Thread 000001", "worker · Thread 000002"])
     }

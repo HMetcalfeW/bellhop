@@ -179,8 +179,8 @@ struct AgentTreeLayout {
         let broad = names.contains { name in
             name.contains { $0.asciiValue == nil || $0 == "W" || $0 == "M" }
         }
-        let limit = max(10, (stale ? 30 : 36) - Int(indentation / 8))
-        let prefixes = names.map { $0.prefix(broad ? max(8, limit * 2 / 3) : limit) }
+        let limit = (stale ? 30 : 36) - Int(indentation / 8)
+        let prefixes = names.map { $0.prefix(broad ? limit * 2 / 3 : limit) }
         let nameCounts = Dictionary(prefixes.map { ($0, 1) }, uniquingKeysWith: +)
         let ids = visible.map { isCodex ? threadID($0.node.agent) : nil }
         let disambiguating = visible.indices.filter { index in
