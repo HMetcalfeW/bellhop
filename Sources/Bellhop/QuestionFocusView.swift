@@ -267,7 +267,8 @@ struct QuestionFocusView: View {
 
     private func indexRow(_ entry: QuestionIndex.Entry) -> some View {
         let target = IslandTarget.question(.select(entry.id))
-        let session = store.sessions[entry.sessionID]
+        let title = store.sessions[entry.sessionID]?.displayTitle ?? "New session"
+        let status = queue.label(for: entry)
         return HStack(spacing: 8) {
             Image(systemName: "circle")
                 .font(.system(size: 8, weight: .medium))
@@ -279,8 +280,16 @@ struct QuestionFocusView: View {
                     .lineLimit(2)
                     .foregroundStyle(Theme.text1)
                 HStack(spacing: 4) {
-                    Text("\(session?.displayTitle ?? "New session") · \(queue.label(for: entry))")
-                        .lineLimit(1)
+                    // One string while it fits; otherwise only the title gives up width.
+                    ViewThatFits(in: .horizontal) {
+                        Text("\(title) · \(status)").lineLimit(1)
+                        HStack(spacing: 0) {
+                            Text(title).lineLimit(1)
+                            Text(" · \(status)").fixedSize()
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(title) · \(status)")
                     if entry.isClipped { Text("· Excerpt").fixedSize() }
                 }
                 .font(.system(size: 11))

@@ -523,7 +523,7 @@ private func passedRuns(_ count: Int) -> [String] {
     @Test func theCallWithoutChecksDiffersOnlyInItsFields() async throws {
         let f = GitFixture()
         let script = try gh(f, #"printf '%s\n' "$@""#)
-        let cli = GitHubCLI.live(locate: { script })
+        let cli = GitHubCLI.live(locate: { script }, schedule: neverFires)
         let plain = try #require(cli.listWithoutChecks)
         let printed: Data? = await awaitEvent { done in plain(f.base.path, done) }
         let output = String(decoding: try #require(printed), as: UTF8.self)
