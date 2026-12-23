@@ -1280,8 +1280,8 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         return model.question
     }
 
-    /// Every switch offered flips the user's own text, and its question says the other one turns on exactly
-    /// when the other one changes in the folder on the page.
+    /// Every switch offered flips the user's own text, and its question says where the other one turns on: the
+    /// folder on the page, a folder with no settings files, or both.
     @Test @MainActor func everyOfferedAttributionSwitchSaysWhetherTheOtherTextTurnsOn() throws {
         let paths = ["claude.commitTrailer": ["attribution", "commit"], "claude.prLine": ["attribution", "pr"]]
         let labels = ["claude.commitTrailer": "Add Claude to commits", "claude.prLine": "Add Claude to pull requests"]
@@ -1308,7 +1308,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
             #"{"attribution":{"pr":"x"}}"#,
         ]
         var withheld: [String] = []
-        var followed: Set<String> = []
+        var named: Set<String> = []
         for user in users {
             for project in folderFiles {
                 for local in folderFiles {
@@ -1333,13 +1333,23 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
                         #expect(try state(id, AgentRows.userValue(after.first { $0.id == id })) == !on, context)
 
                         let was = try effective(other, before), isNow = try effective(other, after)
-                        let sentence = "Also turns on \(try #require(labels[other])) in this folder."
-                        #expect(question.detail.contains(sentence) == (was != isNow), context)
-                        #expect(question.detail.contains("Also turns") == (was != isNow), context)
-                        if was != isNow {
-                            #expect(!was && isNow, context)
-                            followed.insert(id)
+                        let bare = try effective(other, files(user: user))
+                        let bareNow = try effective(other, files(user: String(decoding: edited, as: UTF8.self)))
+                        let scope: String? = switch (!was && isNow, !bare && bareNow) {
+                        case (true, false): "in this folder"
+                        case (true, true): "in this folder and others"
+                        case (false, true): "in other folders"
+                        case (false, false): nil
                         }
+                        #expect(question.detail.contains("Also turns") == (scope != nil), context)
+                        if let scope {
+                            let sentence = "Also turns on \(try #require(labels[other])) \(scope). "
+                            #expect(question.detail.hasPrefix(sentence), context)
+                            named.insert("\(id) \(scope)")
+                        }
+                        if was != isNow { #expect(!was && isNow, context) }
+                        // Only turning a switch on can hand a folder back to the old key.
+                        if bare && !bareNow { #expect(question.confirm == "Turn On", context) }
                         if userOnly {
                             #expect(row.row.control == .toggle(on: on), context)
                             #expect(try effective(id, before) == on, context)
@@ -1350,7 +1360,9 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
                 }
             }
         }
-        #expect(followed == ["claude.commitTrailer", "claude.prLine"])
+        #expect(named == Set(["claude.commitTrailer", "claude.prLine"].flatMap { id in
+            ["in this folder", "in this folder and others", "in other folders"].map { "\(id) \($0)" }
+        }))
         #expect(withheld == [
             #"claude.commitTrailer {"includeCoAuthoredBy":false}"#, #"claude.prLine {"includeCoAuthoredBy":false}"#,
             #"claude.prLine {"attribution":{"pr":""},"includeCoAuthoredBy":false}"#,
@@ -1361,18 +1373,25 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
     @Test(arguments: [
         ("claude.commitTrailer", "Add Claude to pull requests"), ("claude.prLine", "Add Claude to commits"),
     ], [
-        ("{}", #"{"includeCoAuthoredBy":false}"#, nil),
-        ("{}", nil, #"{"includeCoAuthoredBy":false}"#),
-        ("{}", #"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":false}"#),
-        (#"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":false}"#, nil),
-        (#"{"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":false}"#, nil),
-    ] as [(String, String?, String?)])
+        ("{}", #"{"includeCoAuthoredBy":false}"#, nil, "in this folder"),
+        ("{}", nil, #"{"includeCoAuthoredBy":false}"#, "in this folder"),
+        ("{}", #"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":false}"#, "in this folder"),
+        (#"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":false}"#, nil, "in this folder"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":false}"#, nil, "in this folder and others"),
+        (#"{"includeCoAuthoredBy":false}"#, nil, #"{"includeCoAuthoredBy":false}"#, "in this folder and others"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":true}"#, nil, "in other folders"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"attribution":{"commit":""}}"#, nil, "in other folders"),
+        (#"{"includeCoAuthoredBy":false}"#, nil, #"{"attribution":{"pr":"x"}}"#, "in other folders"),
+        (#"{"includeCoAuthoredBy":false}"#, #"{"attribution":false,"includeCoAuthoredBy":true}"#, nil,
+         "in other folders"),
+    ] as [(String, String?, String?, String)])
     @MainActor func turningOffATextSaysTheOtherTurnsOnWhereOnlyTheOldKeyHeldIt(
-        asking: (id: String, other: String), folder: (user: String, project: String?, local: String?)) throws {
+        asking: (id: String, other: String),
+        folder: (user: String, project: String?, local: String?, scope: String)) throws {
         let question = try #require(asked(asking.id, files(user: folder.user, project: folder.project,
                                                            local: folder.local)))
         #expect(question.confirm == "Turn Off")
-        #expect(question.detail == "Also turns on \(asking.other) in this folder. "
+        #expect(question.detail == "Also turns on \(asking.other) \(folder.scope). "
                 + "Claude Code doesn’t specify when this takes effect.")
     }
 
@@ -1385,12 +1404,27 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         ("{}", #"{"attribution":false,"includeCoAuthoredBy":false}"#, nil),
         ("{}", #"{"attribution":false}"#, #"{"includeCoAuthoredBy":false}"#),
         ("{}", #"{"includeCoAuthoredBy":false}"#, #"{"attribution":false}"#),
+        (#"{"includeCoAuthoredBy":true}"#, #"{"includeCoAuthoredBy":true}"#, nil),
+        (#"{"attribution":{"commit":"x"},"includeCoAuthoredBy":false}"#, nil, nil),
+        (#"{"attribution":{"commit":"x"},"includeCoAuthoredBy":false}"#, #"{"includeCoAuthoredBy":true}"#, nil),
     ] as [(String, String?, String?)])
     @MainActor func theQuestionIsSilentAboutTheOtherTextWhereItDoesNotTurnOn(
         id: String, folder: (user: String, project: String?, local: String?)) throws {
         let question = try #require(asked(id, files(user: folder.user, project: folder.project, local: folder.local)))
         #expect(question.confirm == "Turn Off")
-        #expect(question.detail == "Claude Code doesn’t specify when this takes effect.")
+        #expect(question.detail.replacingOccurrences(of: "Replaces your custom text. ", with: "")
+                == "Claude Code doesn’t specify when this takes effect.")
+    }
+
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"],
+          [#"{"attribution":false}"#, #"{"attribution":false,"includeCoAuthoredBy":false}"#])
+    @MainActor func theUsersOwnAttributionFalseOffersNoSwitchAndNoSentence(id: String, user: String) {
+        for project in [nil, Self.oldOff, #"{"includeCoAuthoredBy":true}"#, Self.commitOff] as [String?] {
+            let readings = files(user: user, project: project)
+            #expect(asked(id, readings) == nil, "\(project ?? "-")")
+            #expect(AgentRows.otherTextNote(id, turnOn: false, in: snap(.claude, readings)) == nil,
+                    "\(project ?? "-")")
+        }
     }
 
     @Test(arguments: [("claude.commitTrailer", "claude.prLine"), ("claude.prLine", "claude.commitTrailer")])
@@ -1400,6 +1434,11 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(AgentRows.otherTextNote(id, turnOn: false, in: held) != nil)
         #expect(AgentRows.otherTextNote(id, turnOn: true, in: held) == nil)
         #expect(AgentRows.otherTextNote("claude.fast", turnOn: false, in: held) == nil)
+
+        let elsewhere = snap(.claude, files(user: Self.oldOff, project: #"{"includeCoAuthoredBy":true}"#))
+        #expect(AgentRows.otherTextNote(id, turnOn: false, in: elsewhere)?.hasSuffix(" in other folders.") == true)
+        #expect(AgentRows.otherTextNote(id, turnOn: true, in: elsewhere) == nil)
+        #expect(AgentRows.otherTextNote("claude.fast", turnOn: false, in: elsewhere) == nil)
 
         let question = try #require(asked(id, files(user: #"{"attribution":{"commit":"","pr":""}}"#,
                                                     project: Self.oldOff)))
@@ -1422,22 +1461,33 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(question.text == "Turn off \(own.label) for Claude Code?")
     }
 
+    /// The row draws its detail on a limited number of lines and cuts off the rest, so the longest sentence
+    /// is drawn whole only if its last character changes the picture.
     @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
     @MainActor func theQuestionsLongerDetailFitsItsTwoLines(id: String) throws {
-        let question = try #require(asked(id, files(project: Self.oldOff)))
-        func size(_ view: some View) -> CGSize { NSHostingView(rootView: view).fittingSize }
-        let buttons = size(HStack(spacing: 8) {
-            SettingsGroupButton(label: "Cancel")
-            SettingsSmallPrimaryButton(label: question.confirm)
-        }).width
-        // The 560 pt island body, less the group's inset and padding, the spacer and the buttons.
-        let width = 560 - 2 * SettingsGrid.marginEdge - 8 - buttons
-        func height(_ text: String) -> CGFloat {
-            size(Text(text).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
-                .frame(width: width)).height
+        let question = try #require(asked(id, files(user: Self.oldOff, project: Self.oldOff)))
+        #expect(question.detail.contains(" in this folder and others. "))
+        func drawn(_ detail: String) throws -> Shot {
+            let shown = AgentsQuestion(row: question.row, option: question.option, text: question.text,
+                                       detail: detail, confirm: question.confirm, request: question.request,
+                                       pointerOnly: question.pointerOnly)
+            let view = AgentsQuestionView(question: shown, place: .middle, ui: IslandUI(),
+                                          targets: AgentsTargets(map: { .jump("agents:\($0)") }))
+                .padding(.horizontal, SettingsGrid.inset)
+                .frame(width: Metrics.expandedWidth)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            return Shot(try #require(renderer.cgImage), scale: 2)
         }
-        #expect(height(question.detail) <= height("A\nA"))
-        #expect(height(question.detail + " " + question.detail + " " + question.detail) > height("A\nA"))
+        func drawsItsEnd(_ detail: String) throws -> Bool {
+            let shot = try drawn(detail)
+            #expect(shot.isEqual(to: try drawn(detail)), "one detail draws one way")
+            return !shot.isEqual(to: try drawn(detail.dropLast() + "!"))
+        }
+        #expect(try drawsItsEnd(question.detail))
+        #expect(try !drawsItsEnd([question.detail, question.detail, question.detail].joined(separator: " ")))
     }
 
     // MARK: Effort

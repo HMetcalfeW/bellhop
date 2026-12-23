@@ -565,14 +565,27 @@ enum AgentRows {
     }
 
     /// What turning an attribution text off does to the other one, where `includeCoAuthoredBy: false` alone
-    /// keeps that one off: Claude Code ignores the key once a file sets either text.
+    /// keeps that one off: Claude Code ignores the key once a file sets either text. The text goes in the
+    /// user's file, so the user's own key stops counting in other folders too.
     static func otherTextNote(_ id: String, turnOn: Bool, in snapshot: HarnessSnapshot) -> String? {
         let texts = ["claude.commitTrailer", "claude.prLine"]
         guard !turnOn, texts.contains(id), let other = texts.first(where: { $0 != id }),
-              // Any further layer, such as `attribution: false` in another file, would still hold it off.
-              lookup(other, in: snapshot)?.layers.map(\.detail) == ["includeCoAuthoredBy"],
               let label = HarnessCatalog.setting(other)?.label else { return nil }
-        return "Also turns on \(label) in this folder."
+        // Any further layer, such as `attribution: false` in another file, would still hold it off here.
+        let here = lookup(other, in: snapshot)?.layers.map(\.detail) == ["includeCoAuthoredBy"]
+        // The user's file sets no text and no `attribution: false`, so its old key is what decides elsewhere.
+        let elsewhere = userValue(lookup("claude.coAuthored", in: snapshot)) == .bool(false) && texts.allSatisfy {
+            let reading = lookup($0, in: snapshot)
+            return userValue(reading) == nil || offKey(reading) == "includeCoAuthoredBy"
+        }
+        let scope: String
+        switch (here, elsewhere) {
+        case (true, false): scope = "in this folder"
+        case (true, true): scope = "in this folder and others"
+        case (false, true): scope = "in other folders"
+        case (false, false): return nil
+        }
+        return "Also turns on \(label) \(scope)."
     }
 
     /// A setting's row as the user's own file alone gives it, whatever another layer puts in effect.
