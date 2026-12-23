@@ -160,15 +160,15 @@ import Testing
         let menu = rig.controller.makeMenu(removing: "a")
         let stale = try [submenu(menu, "Open Pull Request"), submenu(menu, "Copy PR Link")].map { $0.items[0] }
         let share = rig.controller.makeMenu()
-        share.performActionForItem(at: try #require(share.items.firstIndex { $0.title == "Share Counts Only" }))
+        share.chooseItem(at: try #require(share.items.firstIndex { $0.title == "Share Counts Only" }))
         stale.forEach(choose)
         #expect(rig.opened.value.isEmpty && rig.copied.value.isEmpty)
         let restore = rig.controller.makeMenu()
-        restore.performActionForItem(at: try #require(restore.items.firstIndex { $0.title == "Restore Details" }))
+        restore.chooseItem(at: try #require(restore.items.firstIndex { $0.title == "Restore Details" }))
         rig.controller.ui.privacy = .details
         stale.forEach(choose)
         #expect(rig.opened.value.isEmpty && rig.copied.value.isEmpty, "details are back, the old menu is not")
-        try submenu(rig.controller.makeMenu(removing: "a"), "Copy PR Link").performActionForItem(at: 0)
+        try submenu(rig.controller.makeMenu(removing: "a"), "Copy PR Link").chooseItem(at: 0)
         #expect(rig.copied.value == ["https://github.com/o/r/pull/8"])
     }
 

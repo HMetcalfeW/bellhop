@@ -1102,6 +1102,8 @@ for line in sys.stdin:
             for _ in range(48):
                 sys.stdout.write("x" * 65536)
                 sys.stdout.flush()
+            # Reached only once the whole flood has been taken in, past anything a capped reader accepts.
+            open(os.environ["FAKE_APPPID"] + ".flooded", "w").close()
             time.sleep(300)
         if m == "error":
             print(json.dumps({"id": msg["id"], "error": {"code": -32603, "message": "not signed in"}}), flush=True)
@@ -1327,7 +1329,14 @@ runmodels
 check "models/fallback: app-server never answers: bundled list after its limit" mjq "d['source'] == 'bundled' and len(d['models']) == 4"
 check "models/fallback: the silent app-server was killed" dead "$T/fake-app-pid"
 setmode app flood
-runmodels
+# The app-server's time limit counts from its start, so a very busy machine can spend it before the
+# flood is through. A time limit that fires with the flood unfinished says nothing about the cap, so
+# that run is repeated. One that fires after the whole flood was taken in means no cap applied.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  rm -f "$T/fake-app-pid.flooded"
+  runmodels
+  if [ -e "$T/fake-app-pid.flooded" ] || ! grep -q 'app-server: timed out waiting for' "$T/m.err"; then break; fi
+done
 check "models/fallback: app-server floods stdout: bundled list" mjq "d['source'] == 'bundled' and len(d['models']) == 4"
 check "models/fallback: the flood is stopped at the cap, not left to the time limit" grep -q 'reply is over 2097152 bytes' "$T/m.err"
 check "models/fallback: the flooding app-server was killed" dead "$T/fake-app-pid"
@@ -2567,7 +2576,6 @@ def hold(c):
         while c.recv(65536): pass
     except OSError: pass
 def handle(c):
-    open(conn, "a").write("c\n")
     line = b""
     while not line.endswith(b"\n"):
         b = c.recv(65536)
@@ -2604,6 +2612,8 @@ def handle(c):
     c.close()
 while True:
     c, _ = s.accept()
+    # Logged here, not in the handler's thread, so the log is in the order the connections were made.
+    open(conn, "a").write("c\n")
     threading.Thread(target=handle, args=(c,), daemon=True).start()
 PY
 start_fakeapp() {
@@ -2618,6 +2628,14 @@ start_fakeapp() {
 }
 stop_fakeapp() { kill "$FAKEAPP_PID" 2>/dev/null; wait "$FAKEAPP_PID" 2>/dev/null; FAKEAPP_PID=""; rm -f "$DSOCK"; }
 conns() { wc -l < "$DCONN" | tr -d ' '; }
+# A connection of the test's own that sends nothing and waits for the fake to close it. The fake
+# accepts in the order the connections were made, so every earlier one is in the log when this
+# returns, and this one is too.
+conns_barrier() { python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1]); s.shutdown(socket.SHUT_WR)
+while s.recv(65536): pass' "$DSOCK"; }
 dq() { python3 -I -c "import json;d=json.loads(open('$DOUT').read().splitlines()[$1-1]);print($2)"; }
 # run_timed OUTFILE cmd...: stdin passes through; prints "<elapsed ms> <exit code>".
 run_timed() { python3 -I -c '
@@ -2766,11 +2784,12 @@ done
 check "none of those opened a connection" test "$(conns)" = "$n"
 
 echo "== await: the peer must be Bellhop"
-n=$(conns); : > "$DOUT"
+conns_barrier; n=$(conns); : > "$DOUT"
 APP_PATH_OVERRIDE=/bin/ls await_as allow await
+conns_barrier
 check "peer is not the expected executable: stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 check "peer is not the expected executable: no request line was sent" test ! -s "$DOUT"
-check "peer is not the expected executable: it did connect (the check is after)" test "$(conns)" = "$((n+1))"
+check "peer is not the expected executable: it did connect (the check is after)" test "$(conns)" = "$((n+2))"
 APP_PATH_OVERRIDE=/nonexistent/Bellhop await_as allow await
 check "expected executable missing: stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 APP_PATH_OVERRIDE="$T/$(basename "$APP_PATH")-sibling" await_as allow codex-await
@@ -4357,8 +4376,16 @@ else
   printf '#!/bin/sh\nexec /usr/bin/sandbox-exec -p "(version 1)(allow default)(deny network*)" "%s" "$@"\n' "$REAL_CODEX" > "$WRAP/codex"
   chmod +x "$WRAP/codex"
   "$HOOK" codex-status >"$T/o" 2>&1; rc=$?
-  check "trust: status of untrusted hooks exits 2" test $rc -eq 2
-  check "trust: status of untrusted hooks says untrusted" grep -q untrusted "$T/o"
+  # A real Codex answers here, so a failure shows what it said.
+  status_check() {
+    local name="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "$name"; return; fi
+    bad "$name"
+    echo "    codex-status exit $rc, output:"
+    sed 's/^/    | /' "$T/o"
+  }
+  status_check "trust: status of untrusted hooks exits 2" test $rc -eq 2
+  status_check "trust: status of untrusted hooks says untrusted" grep -q untrusted "$T/o"
   check "trust: status did not touch config.toml" cmp -s "$CFG" "$T/cx-config-seed.toml"
 
   "$HOOK" codex-install >"$T/o" 2>&1; rc=$?

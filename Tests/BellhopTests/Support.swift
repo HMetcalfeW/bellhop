@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 @testable import Bellhop
 
@@ -58,6 +59,16 @@ func run(_ s: inout AgentSession, _ steps: [(String, [String: Any])], from start
         t += 1
     }
     return t
+}
+
+extension NSMenu {
+    /// Chooses an item as a click would. AppKit sends the action through the app object, which a test process
+    /// has only once something asks for it, and drops the action without a word until then. Asking creates
+    /// no window or menu bar item, and no Dock icon: an unbundled process starts with activation prohibited.
+    @MainActor func chooseItem(at index: Int) {
+        _ = NSApplication.shared
+        performActionForItem(at: index)
+    }
 }
 
 func envelope(_ name: String, session: String = "s1", ts: Double = 1, pid: Int? = nil,
