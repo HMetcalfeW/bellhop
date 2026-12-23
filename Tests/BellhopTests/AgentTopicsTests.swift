@@ -2148,12 +2148,12 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
                             named.insert("\(id) \(scope)")
                         }
                         if was != isNow { #expect(!was && isNow, context) }
-                        #expect(question.detail.hasPrefix("Without overrides,") == (bare && !bareNow), context)
+                        #expect(question.detail.hasPrefix("In folders without overrides,") == (bare && !bareNow), context)
                         if bare && !bareNow {
                             #expect(question.confirm == "Turn On", context)
                             let staysOff = id == "claude.commitTrailer" ? "commits" : "pull requests"
                             let turnsOff = other == "claude.commitTrailer" ? "commits" : "pull requests"
-                            let warning = "Without overrides, attribution stays off for \(staysOff) and turns off for \(turnsOff)."
+                            let warning = "In folders without overrides, it stays off for \(staysOff) and turns off for \(turnsOff)."
                             #expect(question.detail == warning + " Claude Code doesn’t specify when this takes effect.",
                                     context)
                             #expect(try !effective(id, outsideBefore), context)
@@ -2288,7 +2288,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         text: (id: String, field: String, staysOff: String, turnsOff: String), local: Bool) async throws {
         _ = TestEnv.support
         let question = try #require(asked(text.id, turnOnReadings(text.field, local: local)))
-        let warning = "Without overrides, attribution stays off for \(text.staysOff) and turns off for \(text.turnsOff)."
+        let warning = "In folders without overrides, it stays off for \(text.staysOff) and turns off for \(text.turnsOff)."
         #expect(question.confirm == "Turn On")
         #expect(question.detail == warning + " Claude Code doesn’t specify when this takes effect.")
 
@@ -2303,25 +2303,29 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        host.layoutSubtreeIfNeeded()
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-        host.layoutSubtreeIfNeeded()
-
-        var pending = NSAccessibility.unignoredChildrenForOnlyChild(from: host).compactMap { $0 as? NSObject }
-        var visited = Set<ObjectIdentifier>()
-        var spoken: [String] = []
-        while let node = pending.popLast(), visited.count < 256 {
-            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
-            func attribute(_ name: String) -> Any? {
-                let selector = NSSelectorFromString(name)
-                return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+        func spokenText() -> [String] {
+            host.layoutSubtreeIfNeeded()
+            var pending = NSAccessibility.unignoredChildrenForOnlyChild(from: host).compactMap { $0 as? NSObject }
+            var visited = Set<ObjectIdentifier>()
+            var spoken: [String] = []
+            while let node = pending.popLast(), visited.count < 256 {
+                guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+                func attribute(_ name: String) -> Any? {
+                    let selector = NSSelectorFromString(name)
+                    return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+                }
+                spoken += ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"]
+                    .compactMap { attribute($0) as? String }
+                let children = attribute("accessibilityChildren") as? [Any] ?? []
+                pending += NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject }
             }
-            spoken += ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"]
-                .compactMap { attribute($0) as? String }
-            let children = attribute("accessibilityChildren") as? [Any] ?? []
-            pending += NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject }
+            return spoken
+        }
+        var spoken: [String] = []
+        // The question and its detail are one element. Waiting on the question ends even without the warning.
+        try await mainActorWait {
+            spoken = spokenText()
+            return spoken.contains { $0.contains(question.text) }
         }
         #expect(spoken.contains { $0.contains(warning) }, "\(spoken)")
     }
@@ -2332,7 +2336,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
     @MainActor func theQuestionsLongerDetailFitsItsTwoLines(text: (id: String, field: String), turnOn: Bool) throws {
         let readings = turnOn ? turnOnReadings(text.field, local: false) : files(user: Self.oldOff, project: Self.oldOff)
         let question = try #require(asked(text.id, readings))
-        #expect(turnOn ? question.detail.hasPrefix("Without overrides,")
+        #expect(turnOn ? question.detail.hasPrefix("In folders without overrides,")
                        : question.detail.contains(" in this folder and others. "))
         func drawn(_ detail: String) throws -> Shot {
             let shown = AgentsQuestion(row: question.row, option: question.option, text: question.text,

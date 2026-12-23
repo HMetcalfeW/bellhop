@@ -674,7 +674,7 @@ enum AgentRows {
                   userValue(lookup(other, in: snapshot)) == nil else { return nil }
             let staysOff = id == "claude.commitTrailer" ? "commits" : "pull requests"
             let turnsOff = other == "claude.commitTrailer" ? "commits" : "pull requests"
-            return "Without overrides, attribution stays off for \(staysOff) and turns off for \(turnsOff)."
+            return "In folders without overrides, it stays off for \(staysOff) and turns off for \(turnsOff)."
         }
         guard let label = HarnessCatalog.setting(other)?.label else { return nil }
         // Any further layer, such as `attribution: false` in another file, would still hold it off here.
