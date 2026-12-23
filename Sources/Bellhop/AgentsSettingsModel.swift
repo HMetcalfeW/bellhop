@@ -672,8 +672,9 @@ enum AgentRows {
             // Removing the last user text lets the old key take over in folders without overrides.
             guard userOldKeyOff, userValue(lookup(id, in: snapshot)) == .string(""),
                   userValue(lookup(other, in: snapshot)) == nil else { return nil }
-            let text = other == "claude.commitTrailer" ? "commit" : "pull request"
-            return "Also turns off \(text) attribution in folders without overrides."
+            let staysOff = id == "claude.commitTrailer" ? "commits" : "pull requests"
+            let turnsOff = other == "claude.commitTrailer" ? "commits" : "pull requests"
+            return "Without overrides, attribution stays off for \(staysOff) and turns off for \(turnsOff)."
         }
         guard let label = HarnessCatalog.setting(other)?.label else { return nil }
         // Any further layer, such as `attribution: false` in another file, would still hold it off here.

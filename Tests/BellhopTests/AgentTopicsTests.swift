@@ -2148,13 +2148,15 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
                             named.insert("\(id) \(scope)")
                         }
                         if was != isNow { #expect(!was && isNow, context) }
-                        #expect(question.detail.contains("Also turns off") == (bare && !bareNow), context)
+                        #expect(question.detail.hasPrefix("Without overrides,") == (bare && !bareNow), context)
                         if bare && !bareNow {
                             #expect(question.confirm == "Turn On", context)
-                            let otherText = other == "claude.commitTrailer" ? "commit" : "pull request"
-                            let warning = "Also turns off \(otherText) attribution in folders without overrides."
+                            let staysOff = id == "claude.commitTrailer" ? "commits" : "pull requests"
+                            let turnsOff = other == "claude.commitTrailer" ? "commits" : "pull requests"
+                            let warning = "Without overrides, attribution stays off for \(staysOff) and turns off for \(turnsOff)."
                             #expect(question.detail == warning + " Claude Code doesn’t specify when this takes effect.",
                                     context)
+                            #expect(try !effective(id, outsideBefore), context)
                             #expect(try !effective(id, outsideAfter), context)
                             #expect(was == isNow, context)
                             warned.insert(id)
@@ -2279,13 +2281,14 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         return files(user: user, project: local ? nil : folder, local: local ? folder : nil)
     }
 
-    @Test(arguments: [("claude.commitTrailer", "commit", "pull request"), ("claude.prLine", "pr", "commit")],
+    @Test(arguments: [("claude.commitTrailer", "commit", "commits", "pull requests"),
+                      ("claude.prLine", "pr", "pull requests", "commits")],
           [false, true])
     @MainActor func theTurnOnConfirmationSpeaksTheOtherAttributionWarning(
-        text: (id: String, field: String, other: String), local: Bool) async throws {
+        text: (id: String, field: String, staysOff: String, turnsOff: String), local: Bool) async throws {
         _ = TestEnv.support
         let question = try #require(asked(text.id, turnOnReadings(text.field, local: local)))
-        let warning = "Also turns off \(text.other) attribution in folders without overrides."
+        let warning = "Without overrides, attribution stays off for \(text.staysOff) and turns off for \(text.turnsOff)."
         #expect(question.confirm == "Turn On")
         #expect(question.detail == warning + " Claude Code doesn’t specify when this takes effect.")
 
@@ -2329,7 +2332,8 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
     @MainActor func theQuestionsLongerDetailFitsItsTwoLines(text: (id: String, field: String), turnOn: Bool) throws {
         let readings = turnOn ? turnOnReadings(text.field, local: false) : files(user: Self.oldOff, project: Self.oldOff)
         let question = try #require(asked(text.id, readings))
-        #expect(question.detail.contains(turnOn ? " in folders without overrides. " : " in this folder and others. "))
+        #expect(turnOn ? question.detail.hasPrefix("Without overrides,")
+                       : question.detail.contains(" in this folder and others. "))
         func drawn(_ detail: String) throws -> Shot {
             let shown = AgentsQuestion(row: question.row, option: question.option, text: question.text,
                                        detail: detail, confirm: question.confirm, request: question.request,
