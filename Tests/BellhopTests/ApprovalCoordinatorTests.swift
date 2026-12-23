@@ -1724,6 +1724,38 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
         #expect(rig.log.listening == [true, true] && !rig.coordinator.socketStatus.failed)
     }
 
+    @Test func turningOneOfTwoSwitchesOffAfterAFailedStartTriesAgain() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), start: false, localOn: ["claude", "codex"])
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        #expect(rig.log.listening == [true] && rig.coordinator.socketStatus.failed)
+        rig.setLocal("codex", false)
+        #expect(rig.log.listening == [true, true] && rig.coordinator.socketStatus.failed, "a retry, not a stop")
+        #expect(rig.log.reasons(.relayError) == ["listen_failed"])
+        rig.setLocal("codex", true)
+        #expect(rig.log.listening == [true, true, true] && rig.coordinator.socketStatus.failed)
+        rig.log.listenFails = false
+        rig.setLocal("codex", false)
+        #expect(rig.log.listening == [true, true, true, true] && !rig.coordinator.socketStatus.failed)
+        #expect(rig.log.reasons(.relayError) == ["listen_failed"])
+    }
+
+    @Test func turningTheSwitchOffWithThePhoneArmedAfterAFailedStartTriesAgain() async throws {
+        let rig = try ApprovalRig(start: false, localOn: ["claude"])
+        rig.log.listenFails = true
+        rig.coordinator.start()
+        #expect(rig.log.listening == [true] && rig.coordinator.socketStatus.failed)
+        rig.setLocal("claude", false)
+        #expect(rig.log.listening == [true, true] && rig.coordinator.socketStatus.failed, "a retry, not a stop")
+        #expect(rig.log.reasons(.relayError) == ["listen_failed"])
+        rig.setLocal("claude", true)
+        #expect(rig.log.listening == [true, true, true] && rig.coordinator.socketStatus.failed)
+        rig.log.listenFails = false
+        rig.setLocal("claude", false)
+        #expect(rig.log.listening == [true, true, true, true] && !rig.coordinator.socketStatus.failed)
+        #expect(rig.log.reasons(.relayError) == ["listen_failed"])
+    }
+
     @Test func theSwitchChangesAreAuditedOncePerChangeAndPerAgent() async throws {
         let rig = try ApprovalRig(config: manualConfig())
         rig.setLocal("claude", true)

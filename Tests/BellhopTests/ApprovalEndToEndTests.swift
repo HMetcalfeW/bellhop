@@ -169,6 +169,7 @@ private final class Harness {
     let socket: String
     /// The app's own wiring, built by the factory the app uses.
     let wiring: ApprovalWiring
+    let socketStatus = ApprovalSocketStatus()
     let path: ApprovalPath
     let admissions = Admissions()
     /// What the app's own wiring is given: the store the session rows live in, and the saved switch.
@@ -213,7 +214,7 @@ private final class Harness {
         wiring = ApprovalWiring(
             store: store, controls: saved, notifications: rig.notifications, presence: rig.presence,
             clock: scheduler, socketPath: socket, sleep: { try await scheduler.sleep($0) }, limits: limits,
-            audit: { log.audit.append($0) })
+            audit: { log.audit.append($0) }, socketStatus: socketStatus)
         wiring.observe(changed: { answers.lists.append($0) }, decided: { answers.decisions.append(($0, $1)) })
         path = wiring.path
         controls = wiring.localApproval
@@ -694,7 +695,9 @@ struct LocalApprovalEndToEndTests {
         try Data().write(to: URL(fileURLWithPath: folder))
         h.ask(.claude)
         h.controls.set(true, .claude)
-        #expect(!h.path.server.isListening && h.path.coordinator.socketStatus.failed)
+        #expect(!h.path.server.isListening && h.socketStatus.failed)
+        #expect(h.path.coordinator.socketStatus === h.socketStatus, "the wiring hands on the instance it was given")
+        #expect(!ApprovalSocketStatus.app.failed, "and writes no other")
         #expect(h.rig.log.reasons(.relayError) == ["listen_failed"])
         let unheard = try h.runHook(stdin: h.payload(.claude))
         await h.expectNoDecision(unheard, .claude)

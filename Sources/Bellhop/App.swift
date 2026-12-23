@@ -50,7 +50,7 @@ func makeApprovalPath(
     sessionKnown: @escaping (String, String) -> Bool = { _, _ in false },
     onLocalChange: @escaping ([LocalRequest]) -> Void = { _ in },
     onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in },
-    socketStatus: ApprovalSocketStatus = ApprovalSocketStatus()
+    socketStatus: ApprovalSocketStatus
 ) -> ApprovalPath {
     // The handler needs the coordinator and the coordinator needs the server. Both references
     // are weak so that `ApprovalPath` is the only owner.
@@ -112,7 +112,7 @@ final class ApprovalWiring {
         randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
         limits: DecisionServer.Limits = DecisionServer.Limits(),
         audit: @escaping (RelayAuditEntry) -> Void,
-        socketStatus: ApprovalSocketStatus = ApprovalSocketStatus()
+        socketStatus: ApprovalSocketStatus
     ) {
         self.store = store
         let link = self.link
