@@ -1,6 +1,7 @@
 import Testing
 @testable import Bellhop
 @testable import BellhopSupport
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -2074,9 +2075,8 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         return model.question
     }
 
-    /// Every switch offered flips the user's own text, and its question says where the other one turns on: the
-    /// folder on the page, a folder with no settings files, or both.
-    @Test @MainActor func everyOfferedAttributionSwitchSaysWhetherTheOtherTextTurnsOn() async throws {
+    /// The other text can turn on in either folder. It can turn off only in the folder without settings files.
+    @Test @MainActor func everyOfferedAttributionSwitchNamesChangesToTheOtherText() async throws {
         let paths = ["claude.commitTrailer": ["attribution", "commit"], "claude.prLine": ["attribution", "pr"]]
         let labels = ["claude.commitTrailer": "Add Claude to commits", "claude.prLine": "Add Claude to pull requests"]
         func state(_ id: String, _ value: HarnessValue?) throws -> Bool {
@@ -2103,6 +2103,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         ]
         var withheld: [String] = []
         var named: Set<String> = []
+        var warned: Set<String> = []
         for user in users {
             // Lets the other main-actor tests in between the files.
             await Task.yield()
@@ -2122,30 +2123,42 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
                         }
                         let question = try #require(asked(id, before), context)
                         let path = try #require(paths[id])
+                        #expect(question.request.id == id, context)
+                        #expect(question.request.op == (on ? "set" : "unset"), context)
+                        #expect(question.request.value == (on ? .string("") : nil), context)
                         let edit: JSONTextEdit.Change = question.request.op == "unset" ? .remove : .set(json: "\"\"")
-                        #expect(question.request.value == (question.request.op == "unset" ? nil : .string("")), context)
                         let edited = try JSONTextEdit.apply(edit, at: path, to: Data(user.utf8))
                         let after = files(user: String(decoding: edited, as: UTF8.self), project: project, local: local)
                         #expect(try state(id, AgentRows.userValue(after.first { $0.id == id })) == !on, context)
 
+                        let outsideBefore = files(user: user)
+                        let outsideAfter = files(user: String(decoding: edited, as: UTF8.self))
                         let was = try effective(other, before), isNow = try effective(other, after)
-                        let bare = try effective(other, files(user: user))
-                        let bareNow = try effective(other, files(user: String(decoding: edited, as: UTF8.self)))
+                        let bare = try effective(other, outsideBefore), bareNow = try effective(other, outsideAfter)
                         let scope: String? = switch (!was && isNow, !bare && bareNow) {
                         case (true, false): "in this folder"
                         case (true, true): "in this folder and others"
                         case (false, true): "in other folders"
                         case (false, false): nil
                         }
-                        #expect(question.detail.contains("Also turns") == (scope != nil), context)
+                        #expect(question.detail.contains("Also turns on") == (scope != nil), context)
                         if let scope {
                             let sentence = "Also turns on \(try #require(labels[other])) \(scope). "
                             #expect(question.detail.hasPrefix(sentence), context)
                             named.insert("\(id) \(scope)")
                         }
                         if was != isNow { #expect(!was && isNow, context) }
-                        // Only turning a switch on can hand a folder back to the old key.
-                        if bare && !bareNow { #expect(question.confirm == "Turn On", context) }
+                        #expect(question.detail.contains("Also turns off") == (bare && !bareNow), context)
+                        if bare && !bareNow {
+                            #expect(question.confirm == "Turn On", context)
+                            let otherText = other == "claude.commitTrailer" ? "commit" : "pull request"
+                            let warning = "Also turns off \(otherText) attribution in folders without overrides."
+                            #expect(question.detail == warning + " Claude Code doesn’t specify when this takes effect.",
+                                    context)
+                            #expect(try !effective(id, outsideAfter), context)
+                            #expect(was == isNow, context)
+                            warned.insert(id)
+                        }
                         if userOnly {
                             #expect(row.row.control == .toggle(on: on), context)
                             #expect(try effective(id, before) == on, context)
@@ -2159,6 +2172,7 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(named == Set(["claude.commitTrailer", "claude.prLine"].flatMap { id in
             ["in this folder", "in this folder and others", "in other folders"].map { "\(id) \($0)" }
         }))
+        #expect(warned == ["claude.commitTrailer", "claude.prLine"])
         #expect(withheld == [
             #"claude.commitTrailer {"includeCoAuthoredBy":false}"#, #"claude.prLine {"includeCoAuthoredBy":false}"#,
             #"claude.prLine {"attribution":{"pr":""},"includeCoAuthoredBy":false}"#,
@@ -2220,11 +2234,13 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
             #expect(asked(id, readings) == nil, "\(project ?? "-")")
             #expect(AgentRows.otherTextNote(id, turnOn: false, in: snap(.claude, readings)) == nil,
                     "\(project ?? "-")")
+            #expect(AgentRows.otherTextNote(id, turnOn: true, in: snap(.claude, readings)) == nil,
+                    "\(project ?? "-")")
         }
     }
 
-    @Test(arguments: [("claude.commitTrailer", "claude.prLine"), ("claude.prLine", "claude.commitTrailer")])
-    @MainActor func onlyTurningATextOffNamesTheOtherOne(id: String, other: String) throws {
+    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
+    @MainActor func keepingAUserAttributionTextLeavesTheOtherOneAloneWhenTurningOn(id: String) throws {
         let readings = files(project: Self.oldOff)
         let held = snap(.claude, readings)
         #expect(AgentRows.otherTextNote(id, turnOn: false, in: held) != nil)
@@ -2236,8 +2252,8 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(AgentRows.otherTextNote(id, turnOn: true, in: elsewhere) == nil)
         #expect(AgentRows.otherTextNote("claude.fast", turnOn: false, in: elsewhere) == nil)
 
-        let question = try #require(asked(id, files(user: #"{"attribution":{"commit":"","pr":""}}"#,
-                                                    project: Self.oldOff)))
+        let question = try #require(asked(id, files(user: #"{"attribution":{"commit":"","pr":""},"includeCoAuthoredBy":false}"#,
+                                                    project: #"{"includeCoAuthoredBy":true}"#)))
         #expect(question.confirm == "Turn On")
         #expect(!question.detail.contains("Also turns"))
     }
@@ -2257,12 +2273,63 @@ private func layered(_ id: String, _ layers: [(HarnessLayer, HarnessValue)]) -> 
         #expect(question.text == "Turn off \(own.label) for Claude Code?")
     }
 
+    private func turnOnReadings(_ field: String, local: Bool) -> [HarnessReading] {
+        let user = #"{"attribution":{"\#(field)":""},"includeCoAuthoredBy":false}"#
+        let folder = #"{"includeCoAuthoredBy":true}"#
+        return files(user: user, project: local ? nil : folder, local: local ? folder : nil)
+    }
+
+    @Test(arguments: [("claude.commitTrailer", "commit", "pull request"), ("claude.prLine", "pr", "commit")],
+          [false, true])
+    @MainActor func theTurnOnConfirmationSpeaksTheOtherAttributionWarning(
+        text: (id: String, field: String, other: String), local: Bool) async throws {
+        _ = TestEnv.support
+        let question = try #require(asked(text.id, turnOnReadings(text.field, local: local)))
+        let warning = "Also turns off \(text.other) attribution in folders without overrides."
+        #expect(question.confirm == "Turn On")
+        #expect(question.detail == warning + " Claude Code doesn’t specify when this takes effect.")
+
+        let view = AgentsQuestionView(question: question, place: .middle, ui: IslandUI(),
+                                      targets: AgentsTargets(map: { .jump("agents:\($0)") }))
+            .padding(.horizontal, SettingsGrid.inset)
+            .frame(width: Metrics.expandedWidth)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.accessibilityEnabled, true)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: Metrics.expandedWidth, height: 48),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        host.layoutSubtreeIfNeeded()
+
+        var pending = NSAccessibility.unignoredChildrenForOnlyChild(from: host).compactMap { $0 as? NSObject }
+        var visited = Set<ObjectIdentifier>()
+        var spoken: [String] = []
+        while let node = pending.popLast(), visited.count < 256 {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            func attribute(_ name: String) -> Any? {
+                let selector = NSSelectorFromString(name)
+                return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+            }
+            spoken += ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"]
+                .compactMap { attribute($0) as? String }
+            let children = attribute("accessibilityChildren") as? [Any] ?? []
+            pending += NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject }
+        }
+        #expect(spoken.contains { $0.contains(warning) }, "\(spoken)")
+    }
+
     /// The row draws its detail on a limited number of lines and cuts off the rest, so the longest sentence
     /// is drawn whole only if its last character changes the picture.
-    @Test(arguments: ["claude.commitTrailer", "claude.prLine"])
-    @MainActor func theQuestionsLongerDetailFitsItsTwoLines(id: String) throws {
-        let question = try #require(asked(id, files(user: Self.oldOff, project: Self.oldOff)))
-        #expect(question.detail.contains(" in this folder and others. "))
+    @Test(arguments: [("claude.commitTrailer", "commit"), ("claude.prLine", "pr")], [false, true])
+    @MainActor func theQuestionsLongerDetailFitsItsTwoLines(text: (id: String, field: String), turnOn: Bool) throws {
+        let readings = turnOn ? turnOnReadings(text.field, local: false) : files(user: Self.oldOff, project: Self.oldOff)
+        let question = try #require(asked(text.id, readings))
+        #expect(question.detail.contains(turnOn ? " in folders without overrides. " : " in this folder and others. "))
         func drawn(_ detail: String) throws -> Shot {
             let shown = AgentsQuestion(row: question.row, option: question.option, text: question.text,
                                        detail: detail, confirm: question.confirm, request: question.request,
