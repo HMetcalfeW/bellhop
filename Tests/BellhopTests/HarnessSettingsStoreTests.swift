@@ -41,8 +41,8 @@ private func makeStore(_ fake: FakeHarnessRunner, _ clock: StoreClock = StoreClo
     HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner, now: { clock.date })
 }
 
-private func snapshot(_ harness: AgentHarness, version: String = "sha256:one") -> HarnessSnapshot {
-    HarnessSnapshot(harness: harness, version: version,
+private func snapshot(_ harness: AgentHarness, version: String = "sha256:one", cwd: String? = nil) -> HarnessSnapshot {
+    HarnessSnapshot(harness: harness, version: version, cwd: cwd,
                     readings: [HarnessReading(id: "\(harness.rawValue).model", value: .string("m"), origin: .user)])
 }
 
@@ -180,7 +180,8 @@ private func snapshot(_ harness: AgentHarness, version: String = "sha256:one") -
         let store = makeStore(fake)
         store.refresh(.claude, cwd: nil)
         store.refresh(.claude, cwd: "/work", force: true)
-        let old = snapshot(.claude, version: "sha256:old"), fresh = snapshot(.claude, version: "sha256:fresh")
+        let old = snapshot(.claude, version: "sha256:old")
+        let fresh = snapshot(.claude, version: "sha256:fresh", cwd: "/work")
         fake.answer(0, 0, harnessJSON(old))
         #expect(store.load(.claude) == .loading, "the first read was superseded")
         #expect(store.last[.claude] == nil)
@@ -219,7 +220,7 @@ private func snapshot(_ harness: AgentHarness, version: String = "sha256:one") -
         """#
         let fake = FakeHarnessRunner()
         let store = makeStore(fake)
-        store.refresh(.codex, cwd: nil, force: true, models: true)
+        store.refresh(.codex, cwd: "/Users/you/work/site", force: true, models: true)
         fake.answer(0, 0, text)
         guard case .loaded(let loaded) = store.load(.codex) else { Issue.record("not loaded"); return }
         #expect(loaded.models.first?.name == "GPT-6.2-Sol")

@@ -169,7 +169,8 @@ struct AgentChoiceRow: Equatable {
 struct AgentSource: Equatable {
     let layer: String
     let value: String
-    /// `In effect` on the winning layer, `Ignored` on one the harness skips.
+    /// `In effect` or `Configured` on the winning layer, `Ignored` on a skipped layer,
+    /// and `Unconfirmed` when the read cannot establish the value in effect.
     let note: String?
 }
 
@@ -968,19 +969,44 @@ enum AgentRows {
         }
     }
 
+    struct SettingSource {
+        enum Status { case unmarked, inEffect, ignored, unset }
+
+        let layer: String
+        let value: String
+        let status: Status
+
+        static func unset(_ value: String) -> SettingSource {
+            SettingSource(layer: "No value in visible settings", value: value, status: .unset)
+        }
+
+        var note: String? {
+            switch status {
+            case .inEffect: "In effect"
+            case .ignored: "Ignored"
+            case .unmarked, .unset: nil
+            }
+        }
+
+        var display: AgentSource { AgentSource(layer: layer, value: value, note: note) }
+    }
+
+    static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?, in snapshot: HarnessSnapshot) -> [AgentSource] {
+        settingSources(setting, reading, in: snapshot).map(\.display)
+    }
+
     /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the one that holds the
     /// value in effect marked. Nothing set anywhere reads as the row's unset state. No layer is marked on a
     /// merged list, on a value another setting makes inert, or on the user's own `effortLevel`, which
     /// current models ignore.
-    static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
-                                in snapshot: HarnessSnapshot) -> [AgentSource] {
+    static func settingSources(_ setting: HarnessSetting, _ reading: HarnessReading?,
+                               in snapshot: HarnessSnapshot) -> [SettingSource] {
         var layers = reading?.layers ?? []
         if layers.isEmpty, let value = reading?.value, let origin = reading?.origin {
             layers = [HarnessLayerValue(layer: origin, detail: reading?.originDetail, value: value)]
         }
         guard let reading, !layers.isEmpty else {
-            return [AgentSource(layer: "No value in visible settings",
-                                value: unsetDescription(setting).text, note: nil)]
+            return [.unset(unsetDescription(setting).text)]
         }
         let skipped = setting.id == "codex.profile" && ignoresProfile(snapshot)
         let unmarked = isMerged(setting, reading) || isInert(setting, reading, in: snapshot)
@@ -988,14 +1014,16 @@ enum AgentRows {
             !$0.ignored && $0.layer == reading.origin && $0.value == reading.value
         }
         return layers.enumerated().map { index, layer in
-            var note: String?
+            let status: SettingSource.Status
             if layer.ignored || skipped {
-                note = "Ignored"
+                status = .ignored
             } else if index == winner, !(setting.id == "claude.effortAll" && layer.layer == .user) {
-                note = "In effect"
+                status = .inEffect
+            } else {
+                status = .unmarked
             }
-            return AgentSource(layer: originName(layer.layer, of: setting),
-                               value: cut(valueText(setting, layer.value, in: snapshot), limit: 40), note: note)
+            return SettingSource(layer: originName(layer.layer, of: setting),
+                                 value: cut(valueText(setting, layer.value, in: snapshot), limit: 40), status: status)
         }
     }
 
@@ -1404,12 +1432,18 @@ final class AgentsSettingsModel {
     /// The folder on the page as the builders draw it; nil is "Your defaults".
     private var shownFolder: String? { folder == nil ? nil : folderValue }
 
-    var home: AgentHomePage? { snapshot.map { AgentTopics.home(tab, $0, folder: shownFolder) } }
+    private var reviewReadIsStale: Bool {
+        store.isSnapshotStale(tab, cwd: folder)
+    }
+
+    var home: AgentHomePage? {
+        snapshot.map { AgentTopics.home(tab, $0, folder: shownFolder, stale: reviewReadIsStale) }
+    }
 
     func topicPage(_ topic: AgentsTopic) -> AgentTopicPage? {
         snapshot.map {
             AgentTopics.page(topic, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
-                             saving: saving?.row)
+                             saving: saving?.row, stale: reviewReadIsStale)
         }
     }
 
@@ -1417,7 +1451,7 @@ final class AgentsSettingsModel {
     func detail(_ id: HarnessRowID) -> AgentDetailPage? {
         snapshot.flatMap {
             AgentTopics.detail(id, harness: tab, snapshot: $0, folder: shownFolder, writable: canWrite,
-                               saving: saving?.row, catalog: catalog)
+                               saving: saving?.row, stale: reviewReadIsStale, catalog: catalog)
         }
     }
 
@@ -1908,6 +1942,7 @@ enum AgentsDemoState: String, CaseIterable {
     case managed = "agents-managed", noPrompt = "agents-noprompt", long = "agents-long"
     /// Codex's permissions with a long permission profile name, which the `long` home does not show.
     case longProfile = "agents-long-profile"
+    case claudeReview = "agents-claude-review"
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
     case invalid = "agents-invalid", noCodex = "agents-no-codex"
     case folder = "agents-folder", list = "agents-list"
@@ -1952,7 +1987,7 @@ enum AgentsDemoState: String, CaseIterable {
         case .topicContext: .topic(.context)
         case .more: .topic(.more)
         case .managed, .toggleConfirm, .topicFailedStale: .topic(.tools)
-        case .longProfile: .topic(.permissions)
+        case .longProfile, .claudeReview: .topic(.permissions)
         case .detailInfo: .list(HarnessRowID("codex.sandbox"))
         case .detailUnset: .list(HarnessRowID("claude.sandbox"))
         case .detailToggle: .list(HarnessRowID("claude.fast"))
@@ -2001,6 +2036,11 @@ extension AgentsSettingsModel {
             loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never"))
             tab = .claude
         case .claude, .list, .topic, .topicOpen, .topicContext, .more, .detailUnset, .detailToggle: tab = .claude
+        case .claudeReview:
+            var snapshot = AgentsDemoData.claude(mode: "auto")
+            snapshot.readings.append(AgentsDemoData.reading("claude.autoModeOff", .string("disable")))
+            loads[.claude] = .loaded(snapshot)
+            tab = .claude
         case .detailMode:
             loads[.claude] = .loaded(AgentsDemoData.claude(mode: "default"))
             tab = .claude
@@ -2019,8 +2059,16 @@ extension AgentsSettingsModel {
             folder = AgentsDemoData.folders[1]
         case .managed: loads[.codex] = .loaded(AgentsDemoData.codex(webManaged: true))
         case .noPrompt: loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never", sandbox: "danger-full-access"))
-        case .long, .longProfile:
+        case .long:
             loads[.codex] = .loaded(AgentsDemoData.codexLong())
+            folder = AgentsDemoData.folders[0]
+        case .longProfile:
+            var snapshot = AgentsDemoData.codexLong()
+            if let index = snapshot.readings.firstIndex(where: { $0.id == "codex.reviewer" }) {
+                snapshot.readings[index] = AgentsDemoData.reading(
+                    "codex.reviewer", .string("auto_review"), origin: .managed, locked: true)
+            }
+            loads[.codex] = .loaded(snapshot)
             folder = AgentsDemoData.folders[0]
         case .loading: loads[.codex] = .loading
         case .failed: loads[.codex] = .failed(.noAnswer)

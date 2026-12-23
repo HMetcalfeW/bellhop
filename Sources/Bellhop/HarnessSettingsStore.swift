@@ -14,7 +14,7 @@ typealias AgentHarness = BellhopSupport.Harness
 final class HarnessSettingsStore {
     typealias Runner = (_ executable: String, _ args: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
 
-    /// Exits 3, 4, 5 and 6 of the read contract; any other exit, and output that does not decode.
+    /// Exits 3, 4, 5 and 6 of the read contract; any other exit or invalid reply.
     enum Failure: Equatable { case unparsable, noProgram, noAnswer, unreadable, other }
     enum Load: Equatable { case idle, loading, loaded(HarnessSnapshot), failed(Failure) }
 
@@ -36,6 +36,8 @@ final class HarnessSettingsStore {
     /// The last good snapshot of each harness and folder, kept through a refresh or a failure. Besides
     /// "Your defaults", only the latest folder of a harness is kept.
     private(set) var kept: [Kept: HarnessSnapshot] = [:]
+    /// Retained snapshots whose latest completed read failed, even while a retry is pending.
+    private var staleSnapshots: Set<Kept> = []
     /// The last good snapshot of each harness for "Your defaults" (the root row reads these).
     var last: [AgentHarness: HarnessSnapshot] {
         var defaults: [AgentHarness: HarnessSnapshot] = [:]
@@ -76,7 +78,11 @@ final class HarnessSettingsStore {
         for (harness, load) in loads {
             if case .loaded(let snapshot) = load { snapshots[harness] = snapshot }
         }
-        for (harness, snapshot) in snapshots { self.kept[Kept(harness: harness, cwd: snapshot.cwd)] = snapshot }
+        for (harness, snapshot) in snapshots {
+            let key = Kept(harness: harness, cwd: snapshot.cwd)
+            self.kept[key] = snapshot
+            if case .failed? = loads[harness] { staleSnapshots.insert(key) }
+        }
     }
 
     func load(_ harness: AgentHarness) -> Load { loads[harness] ?? .idle }
@@ -89,6 +95,10 @@ final class HarnessSettingsStore {
     /// The last good snapshot of `harness` read for `cwd` (nil: "Your defaults"), or nil.
     func snapshot(_ harness: AgentHarness, cwd: String?) -> HarnessSnapshot? {
         kept[Kept(harness: harness, cwd: cwd)]
+    }
+
+    func isSnapshotStale(_ harness: AgentHarness, cwd: String?) -> Bool {
+        staleSnapshots.contains(Kept(harness: harness, cwd: cwd))
     }
 
     /// Reads `harness`. `models` passes `--models` (Codex's `model/list`, which may go online), so
@@ -164,18 +174,22 @@ final class HarnessSettingsStore {
 
     private func finish(_ harness: AgentHarness, cwd: String?, token: Int, code: Int32, output: String) {
         guard token == generation[harness] else { return }
-        if code == 0, let snapshot = Self.decode(output, expecting: harness) {
+        let key = Kept(harness: harness, cwd: cwd)
+        if code == 0, let snapshot = Self.decode(output, expecting: harness), snapshot.cwd == cwd {
             // One folder per harness besides the defaults, so a long session cannot pile up megabytes.
             if cwd != nil { kept = kept.filter { $0.key.harness != harness || $0.key.cwd == nil } }
-            kept[Kept(harness: harness, cwd: cwd)] = snapshot
+            kept[key] = snapshot
+            staleSnapshots.remove(key)
+            staleSnapshots.formIntersection(kept.keys)
             loads[harness] = .loaded(snapshot)
         } else {
+            if kept[key] != nil { staleSnapshots.insert(key) }
             loads[harness] = .failed(Self.failure(forExit: code))
         }
         onChange?()
     }
 
-    /// Exit 0 with output that does not decode is `.other` as well.
+    /// Exit 0 with an invalid reply is `.other` as well.
     private static func failure(forExit code: Int32) -> Failure {
         switch code {
         case 3: .unparsable
