@@ -275,7 +275,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
     @Test func codexThatHasNotTrustedTheHookIsAmberWithRepairAndStaysOn() {
         let untrusted = row(.codex, .approval(on: [.codex], untrusted: [.codex]))
         #expect(untrusted == HookRowModel(
-            status: "Codex hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+            status: "Approval hook trust is unconfirmed", dot: .amber, level: .secondary,
             switchOn: true, switchEnabled: true, offersRepair: true))
     }
 
@@ -408,17 +408,23 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(!disabledSwitch.switchOn && !disabledSwitch.switchEnabled)
         #expect(missing.spoken(switchOn: disabledSwitch.switchOn, switchEnabled: disabledSwitch.switchEnabled)
                 == "Saved on, Switch off, Unavailable, Answer in Terminal, Needs Claude Code hooks")
-        let untrusted = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
-        #expect(answer(.codex, untrusted)?.destination == "Answer in Terminal")
-        #expect(answer(.codex, untrusted)?.reason == "Codex hasn’t trusted the approval hook. Choose Repair.")
-        #expect(row(.codex, untrusted).offersRepair)
+    }
+
+    @Test(arguments: [HookState.Condition.installed, .untrusted, .trustUnknown, .needsReload])
+    func theApprovalRowsOwnRepairTakesPriorityOverHookStatus(condition: HookState.Condition) throws {
+        var state = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
+        state.hooks[.codex] = HookState(condition: condition)
+        #expect(row(.codex, state).offersRepair)
+        let codex = try #require(answer(.codex, state))
+        #expect(codex.destination == "Bellhop availability unknown")
+        #expect(codex.reason == "Approval hook trust is unconfirmed. Choose Repair.")
     }
 
     @Test func savedCodexApprovalUsesHookStatusAfterRelaunch() throws {
         let cases: [(HookState.Condition, String, String)] = [
             (.untrusted, "Answer in Terminal", "Codex hasn’t trusted Bellhop’s hooks. Use Repair above."),
             (.trustUnknown, "Bellhop availability unknown", "Couldn’t confirm hook trust. Use Repair above."),
-            (.needsReload, "Bellhop for new sessions", "For sessions opened before the hooks changed, use Terminal or restart them."),
+            (.needsReload, "Set to answer in Bellhop for new sessions", "For sessions opened before the hooks changed, use Terminal or restart them."),
         ]
         for (condition, destination, reason) in cases {
             var state = SystemSettingsState.approval(on: [.claude, .codex])
@@ -432,7 +438,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
             #expect(SystemRows.hookRow(agent: .codex, state).offersRepair == (condition != .needsReload))
             #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop")
             state.hooks[.codex] = HookState(condition: .installed)
-            #expect(answer(.codex, state)?.destination == "Set to answer in Bellhop")
+            #expect(answer(.codex, state)?.destination == "Set to answer in Bellhop for new sessions")
         }
     }
 
@@ -454,6 +460,16 @@ func fakeLocalApproval() -> LocalApprovalControls {
         state.approvalUnreachable = true
         #expect(row(.codex, state).offersRepair)
         #expect(answer(.codex, state)?.reason == SystemRows.approvalUnreachableReason)
+    }
+
+    @Test func listenerFailureNamesRepairWhenTheApprovalSwitchCannotBeRetried() {
+        var state = SystemSettingsState.approval(on: [.claude])
+        state.hooks[.claude] = HookState(condition: .failed(.read))
+        state.approvalUnreachable = true
+        #expect(!row(.claude, state).switchEnabled)
+        #expect(SystemRows.hookRow(agent: .claude, state).offersRepair)
+        #expect(answer(.claude, state)?.destination == "Answer in Terminal")
+        #expect(answer(.claude, state)?.reason == "Bellhop can’t receive requests. Repair the hooks above first.")
     }
 
     @Test func aPartialInstallOrFailedUpdateLeavesAvailabilityUnknown() throws {
@@ -493,7 +509,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(startingAnswer.spoken(switchOn: startingSwitch.switchOn, switchEnabled: startingSwitch.switchEnabled)
                 == "Saved on, Switch on, Unavailable, Checking where to answer, Turning on…")
         installing.approvalUnreachable = true
-        #expect(answer(.claude, installing)?.reason == SystemRows.approvalUnreachableReason)
+        #expect(answer(.claude, installing)?.reason == "Bellhop can’t receive requests. Wait for the hook change to finish.")
         #expect(answer(.claude, installing)?.destination == "Answer in Terminal")
         var disabled = checking
         disabled.approvalUnreachable = true
@@ -512,8 +528,13 @@ func fakeLocalApproval() -> LocalApprovalControls {
         disabled.approvalUnreachable = true
         var unreachableWithRepair = SystemSettingsState.approval(on: [.codex], untrusted: [.codex])
         unreachableWithRepair.approvalUnreachable = true
+        var waiting = unreachable
+        waiting.running[.claude] = .installing
+        var failedRead = unreachable
+        failedRead.hooks[.claude] = HookState(condition: .failed(.read))
         let cases: [(AgentID, SystemSettingsState)] = [
             (.claude, unreachable), (.claude, disabled), (.codex, unreachableWithRepair),
+            (.claude, waiting), (.claude, failedRead),
             (.codex, .approval(base: .codexUntrusted, on: [.codex])),
             (.codex, .approval(on: [.codex], untrusted: [.codex])),
             (.codex, SettingsMenuDemoState.hooksApprovalReload.system),
@@ -532,6 +553,9 @@ func fakeLocalApproval() -> LocalApprovalControls {
             let saved = (presentation.savedLabel as NSString).size(withAttributes: [.font: font]).width
             let reasonWidth = (reason as NSString).size(withAttributes: [.font: font]).width
             #expect(reasonWidth.rounded(.up) <= content - saved - repair - dot, "\(reason) fits on one line")
+            let destinationFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+            let destinationWidth = (presentation.destination as NSString).size(withAttributes: [.font: destinationFont]).width
+            #expect(destinationWidth.rounded(.up) <= content - saved - repair, "\(presentation.destination) fits on one line")
         }
     }
 

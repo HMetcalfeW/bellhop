@@ -517,6 +517,7 @@ enum SystemRows {
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
     static let approvalUnreachableReason = "Bellhop can’t receive requests. Switch off and on to retry."
     private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. When the switch is available, turn it off and on."
+    private static let codexConfiguredAnswer = "Set to answer in Bellhop for new sessions"
 
     /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
@@ -541,27 +542,35 @@ enum SystemRows {
         }
 
         let hook = state.hook(agent)
+        let command = state.command(for: agent)
         // If the hook may be usable, restoring the listener comes first. The connection row
         // still shows its own hook status and Repair action.
         if state.approvalUnreachable, hook.condition != .notInstalled, hook.condition != .nameTaken {
+            if command != nil {
+                return show(reason: "Bellhop can’t receive requests. Wait for the hook change to finish.")
+            }
+            if !row.switchEnabled, hookRow(agent: agent, state).offersRepair {
+                return show(reason: "Bellhop can’t receive requests. Repair the hooks above first.")
+            }
             return show(reason: row.switchEnabled && row.switchOn ? approvalUnreachableReason : approvalUnreachableWhileDisabled)
         }
-        if state.localApproval.running.contains(agent) || state.command(for: agent) != nil {
+        if state.localApproval.running.contains(agent) || command != nil {
             return show("Checking where to answer", reason: row.status)
         }
         if state.localApproval.syncing.contains(agent) {
             return show("Checking where to answer", reason: "Updating the approval hook…")
         }
+        if row.offersRepair {
+            return show("Bellhop availability unknown", reason: "\(row.status). Choose Repair.")
+        }
         let agentName = name(agent, in: state.roster)
         switch hook.condition {
         case .untrusted:
-            return show(reason: row.offersRepair
-                        ? "\(agentName) hasn’t trusted the approval hook. Choose Repair."
-                        : "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.")
+            return show(reason: "\(agentName) hasn’t trusted Bellhop’s hooks. Use Repair above.")
         case .trustUnknown:
             return show("Bellhop availability unknown", reason: "Couldn’t confirm hook trust. Use Repair above.")
         case .needsReload:
-            return show("Bellhop for new sessions",
+            return show(codexConfiguredAnswer,
                         reason: "For sessions opened before the hooks changed, use Terminal or restart them.")
         case .partial:
             return show("Bellhop availability unknown", reason: "Some hooks are missing or changed. Use Repair above.")
@@ -575,11 +584,8 @@ enum SystemRows {
         case .unknown:
             return show("Checking where to answer")
         case .installed:
-            if row.offersRepair {
-                return show(reason: "\(agentName) hasn’t trusted the approval hook. Choose Repair.")
-            }
             if row.dot != nil { return show(reason: row.status) }
-            return show("Set to answer in Bellhop")
+            return show(agent == .codex ? codexConfiguredAnswer : "Set to answer in Bellhop")
         }
     }
 
@@ -623,7 +629,7 @@ enum SystemRows {
         guard on else { return HookRowModel(status: "Off", dot: nil, level: .tertiary,
                                             switchOn: false, switchEnabled: true, offersRepair: false) }
         if local.untrusted.contains(agent) {
-            return HookRowModel(status: "\(agentName) hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+            return HookRowModel(status: "Approval hook trust is unconfirmed", dot: .amber, level: .secondary,
                                 switchOn: true, switchEnabled: true, offersRepair: true)
         }
         return HookRowModel(status: "On", dot: nil, level: .tertiary,

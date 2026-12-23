@@ -369,7 +369,7 @@ private struct ApprovalSwitchRow: View {
         let hot = model.keyFocus == .toggleApproval(agent)
         let row = SettingsRow(height: SettingsLayout.hookRowHeight, place: place, hot: hot,
                               ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: answer?.reason == nil ? 2 : 1) {
                 Text(name).font(.system(size: 13)).foregroundStyle(state.unavailable ? Theme.text3 : Theme.text1).lineLimit(1)
                 if let answer {
                     Text(answer.destination).font(.system(size: 11, weight: .medium))
