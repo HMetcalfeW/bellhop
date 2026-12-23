@@ -46,8 +46,8 @@ Requires macOS 14 or later.
 
    Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
    pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself when no agent is connected and guides you through connecting Claude Code, Codex
-   and Antigravity CLI.
+   opens by itself if Bellhop finds no connected agents. The setup guide helps you connect
+   Claude Code, Codex and Antigravity CLI.
 
 3. Click **Connect** beside each agent you use.
 
@@ -109,10 +109,9 @@ switch in **Agent connections** install the same hooks.
   terminal session. Bellhop says "Restart Codex" for as long as an old Codex process is running.
 - **Check the connection.** Click the gear, then **Agent connections**. The line under each
   agent shows its status. Use **Repair** or **Update** if offered, then follow the restart instructions.
-- **Connect failed.** The island says why. "Couldn't update `~/.claude/settings.json`" most often
-  means the file is not valid JSON, in which case Bellhop leaves it untouched, or that it is not
-  writable. Fix the file and click **Try Again**. To see the full error, run the command yourself
-  (see [Command line](#command-line) for the path):
+- **Connect failed.** Check that the file named in the error is readable, writable and valid JSON.
+  Bellhop leaves invalid JSON untouched. Fix the file and click **Try Again**. To see the full error,
+  run the command yourself (see [Command line](#command-line) for the path):
 
   ```sh
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook install        # Claude Code

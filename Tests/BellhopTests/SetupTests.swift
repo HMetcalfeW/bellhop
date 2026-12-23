@@ -230,7 +230,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     @Test(arguments: [
         (HookState.untrusted, "Codex hasn’t trusted the hooks yet", StatusDot.amber),
         (.trustUnknown, "Couldn’t confirm Codex trusts the hooks", .amber),
-        (.readFailed, "Couldn’t read ~/.codex/hooks.json", .red),
+        (.readFailed, "Couldn’t read or write ~/.codex/hooks.json", .red),
     ])
     func codexThatIsUntrustedUnconfirmedOrBrokenOffersTryAgain(state: HookState, status: String, dot: StatusDot) {
         let r = row(.codex, inputs(codex: state))
@@ -494,11 +494,10 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
             "Restart Codex to load the hooks",
             "Codex hasn’t trusted the hooks yet",
             "Couldn’t confirm Codex trusts the hooks",
-            "Couldn’t read ~/.codex/hooks.json",
+            "Couldn’t read or write ~/.codex/hooks.json",
             "Adds the “bellhop” hook to ~/.gemini/config/hooks.json",
             "The “bellhop” hook needs repair",
-            "Couldn’t read ~/.gemini/config/hooks.json",
-            "Couldn’t update ~/.gemini/config/hooks.json",
+            "Couldn’t read or write ~/.gemini/config/hooks.json",
             "Another hook is already named bellhop",
         ]
         let said = Set(Self.everyGuide.flatMap(\.rows).map(\.status).filter { $0.lowercased().contains("hook") })
@@ -524,6 +523,18 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
             let link = NSAttributedString(string: g.link.label, attributes: [.font: font]).size().width
             #expect(text + 6 + 2 + link + 3 + 8 <= 520, "\(g.footer) \(g.link.label)")
         }
+    }
+
+    @Test(arguments: [AgentID.codex, .agy])
+    func theDefaultHooksFileFailureFitsBesideTryAgain(agent: AgentID) throws {
+        let g = guide(inputs(codex: .readFailed, agy: .readFailed))
+        let r = try #require(g.rows.first { $0.agent == agent })
+        let status = NSAttributedString(string: r.status, attributes: [.font: NSFont.systemFont(ofSize: 11)])
+        let retry = NSAttributedString(string: SetupButtonKind.tryAgain.label,
+                                      attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)])
+        // Tile and its gap, the status dot and its gap, the spacer, and the button's horizontal padding.
+        let occupied = SettingsGrid.tileEdge + 6 + 6 + status.size().width + 12 + retry.size().width + 24
+        #expect(occupied <= Metrics.expandedWidth - SettingsGrid.marginEdge, "\(r.status) beside Try Again")
     }
 
     @Test func noGuideCarriesAHueOnAControlOrTheChrome() {

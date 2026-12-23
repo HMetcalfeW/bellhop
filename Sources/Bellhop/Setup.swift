@@ -320,7 +320,11 @@ struct SetupGuide: Equatable {
         case .untrusted:
             return make("Codex hasn’t trusted the hooks yet", .button(.tryAgain, .primary, live: true), dot: .amber)
         case .failed(let kind):
-            let verb = kind == .read ? "read" : "update"
+            let verb: String
+            switch agent.id {
+            case .codex, .agy: verb = "read or write"
+            default: verb = kind == .read ? "read" : "update"
+            }
             return make("Couldn’t \(verb) \(path)", .button(.tryAgain, .primary, live: true), dot: .red)
         case .nameTaken:
             return make("Another hook is already named bellhop", .none, dot: .red)

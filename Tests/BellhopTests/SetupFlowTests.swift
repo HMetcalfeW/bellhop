@@ -324,6 +324,25 @@ private final class Rig {
         #expect(rig.ui.mode == .collapsed && rig.saves.value.isEmpty)
     }
 
+    @Test(arguments: [Int32(1), 0])
+    func aFailedClaudeReadCannotSettleAbsenceWhenAntigravityAnswers(exit: Int32) {
+        let rig = Rig()
+        rig.launch()
+        rig.answer("status", code: 1)
+        #expect(rig.c.sharedHooks.states[.claude]?.condition == .failed(.read))
+        #expect(rig.saves.value.isEmpty)
+
+        rig.answer("agy-status", code: exit)
+        #expect(rig.ui.mode == .collapsed)
+        #expect(rig.runs.value == ["status", "agy-status"])
+        if exit == 0 {
+            #expect(rig.saves.value == [true] && rig.guide == nil)
+        } else {
+            #expect(rig.saves.value.isEmpty && rig.stored.value == nil)
+            #expect(rig.guide?.link.action == .openTroubleshooting)
+        }
+    }
+
     @Test func aConnectionAfterAnInconclusiveReadWaitsForTheFirstSessionAcrossRelaunch() {
         let rig = Rig(agyAtStart: 5)
         rig.start()
@@ -624,8 +643,20 @@ private final class Rig {
         rig.connect(.codex)
         rig.answerCodex(5)
         #expect(rig.row(.codex)?.dot == .red)
+        #expect(rig.row(.codex)?.status == "Couldn’t read or write ~/.codex/hooks.json")
         #expect(rig.row(.codex)?.control == .button(.tryAgain, .primary, live: true))
         #expect(rig.row(.claude) == claudeBefore)
+        #expect(rig.guide?.footer == "Check that hooks.json is readable, writable and valid JSON.")
+    }
+
+    @Test func antigravityInstallExit5OffersTheFileFailureAndRetry() {
+        let rig = Rig()
+        rig.start()
+        rig.connect(.agy)
+        rig.answer("agy-install", code: 5)
+        #expect(rig.row(.agy)?.dot == .red)
+        #expect(rig.row(.agy)?.status == "Couldn’t read or write ~/.gemini/config/hooks.json")
+        #expect(rig.row(.agy)?.control == .button(.tryAgain, .primary, live: true))
         #expect(rig.guide?.footer == "Check that hooks.json is readable, writable and valid JSON.")
     }
 
@@ -725,6 +756,33 @@ private final class Rig {
         #expect(rig.row(.codex)?.status == "Connecting…")
         rig.answerCodex(0)
         #expect(rig.row(.codex)?.control == .connected)
+    }
+
+    @Test(arguments: [false, true])
+    func anInstallFromAgentConnectionsPreservesFirstRunAcrossRelaunch(afterFailedRead: Bool) {
+        let rig = Rig(agyAtStart: afterFailedRead ? 5 : 1)
+        rig.launch()
+        if afterFailedRead { rig.settleLaunch() }
+        #expect(rig.stored.value == nil && rig.saves.value.isEmpty)
+
+        rig.openByClick()
+        rig.c.perform(.settings(.openHooks))
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        rig.answerCodex(0)
+        rig.settleLaunch()
+        #expect(rig.row(.codex)?.control == .connected)
+        #expect(rig.saves.value == [false] && !rig.c.setupDone)
+        #expect(rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
+
+        let relaunched = Rig(stored: rig.stored.value, presence: HookPresence(codex: true))
+        relaunched.start()
+        #expect(relaunched.ui.mode == .collapsed && !relaunched.c.setupDone)
+        #expect(relaunched.guide?.state == .connectedWaiting)
+        #expect(relaunched.saves.value.isEmpty && relaunched.loginCalls.value.isEmpty && !relaunched.loginOffered.value)
+        relaunched.liveSession("first-codex", agent: "codex")
+        #expect(relaunched.saves.value == [true] && relaunched.c.setupDone)
+        #expect(relaunched.ui.mode == .peek && relaunched.ui.peekID == "first-codex" && relaunched.c.peekFuseArmed)
+        #expect(relaunched.loginCalls.value.isEmpty && !relaunched.loginOffered.value)
     }
 
     @Test func anInstallDoneOutsideTheAppIsSeenOnTheNextOpen() {

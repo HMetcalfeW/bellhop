@@ -3096,6 +3096,11 @@ final class IslandController: NSObject {
         guard let driver = hookDrivers[agent] else { return }
         // The installers rewrite the same file and take no lock, so not while an approval change does.
         guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
+        if command == .installing, setupStarted {
+            // An explicit install cannot count as evidence of a preexisting setup.
+            setupLaunch = nil
+            if !setupDone, setupStore.load() == nil { setupStore.save(false) }
+        }
         if command == .removing { turnApprovalOffWithHooks(agent) }
         changeHooks { $0.running[agent] = command }
         let revision = store.hookReceiptRevision(for: agent)
@@ -3270,14 +3275,16 @@ final class IslandController: NSObject {
         let hasSessions = !store.sessions.isEmpty
         // The text hints also identify upgrades whose Claude or Codex hook needs replacing.
         let present = agents.contains { hints.contains($0.id) } || exactHookPresent(in: agents, hints: hints)
-        if !setupDone, !hasSessions, !present, agents.contains(where: { $0.id == .agy }) {
-            switch sharedHooks.states[.agy]?.condition ?? .unknown {
-            case .unknown: return
-            case .failed:
+        if !setupDone, !hasSessions, !present {
+            if agents.contains(where: { $0.id == .agy }),
+               (sharedHooks.states[.agy]?.condition ?? .unknown) == .unknown { return }
+            if agents.contains(where: { agent in
+                if case .failed? = sharedHooks.states[agent.id]?.condition { return true }
+                return false
+            }) {
                 // A read failure cannot settle absence. Leave the guide available for troubleshooting.
                 setupLaunch = nil
                 return
-            default: break
             }
         }
         setupLaunch = nil
@@ -3384,9 +3391,6 @@ final class IslandController: NSObject {
         case .connect(let agent):
             guard guide.rows.contains(where: { $0.action == action }), hookDrivers[agent] != nil,
                   sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
-            // A hook installed through this guide cannot count as evidence of a preexisting setup.
-            setupLaunch = nil
-            if !setupDone, setupStore.load() == nil { setupStore.save(false) }
             setupInstalls.insert(agent)
             runHook(agent, .installing)
         case .toggleLogin:

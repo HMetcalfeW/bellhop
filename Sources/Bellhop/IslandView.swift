@@ -1971,7 +1971,7 @@ struct EmptyLine: View {
                     .accessibilityHidden(true)
                 Text("Set Up Hooks")
                     .fontWeight(.medium)
-                Text(ui.setupAgents.map(\.name).formatted(.list(type: .and)))
+                Text(ui.setupAgents.map(\.name).formatted(.list(type: .and).locale(Locale(identifier: "en_US"))))
                     .foregroundStyle(Theme.text3)
                 Spacer(minLength: 0)
                 SettingsChevron()
