@@ -320,7 +320,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(texts(.approval()) == [SystemRows.approvalFooter])
         #expect(texts(.approval(on: [.claude])) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter])
         #expect(texts(.approval(on: [.codex])) ==
-                [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter, SystemRows.approvalCodexFooter])
+                [SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter])
         #expect(texts(.approval(on: [.claude, .codex])).count == 3)
         #expect(SystemRows.approvalFooter.hasPrefix("Bellhop shows the whole request and waits for your click."))
         #expect(SystemRows.approvalAppliesFooter == "Applies to sessions started from now on. Restart the ones already open.")
@@ -333,7 +333,7 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(texts(none) == [SystemRows.approvalFooter], "both read Needs hooks: only the standing promise")
         var codexOnly = SystemSettingsState.approval(on: [.claude, .codex])
         codexOnly.hooks[.claude] = .counted(0, of: 13)
-        #expect(texts(codexOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter, SystemRows.approvalCodexFooter])
+        #expect(texts(codexOnly) == [SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter])
         var claudeOnly = SystemSettingsState.approval(on: [.claude, .codex])
         claudeOnly.hooks[.codex] = .notInstalled
         #expect(texts(claudeOnly) == [SystemRows.approvalFooter, SystemRows.approvalAppliesFooter],
@@ -341,14 +341,17 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(texts(.approval(base: .checking, on: [.claude])) == [SystemRows.approvalFooter], "not known yet")
     }
 
-    @Test func codexReloadFooterScopesRestartToTheAffectedInstances() {
-        var state = SettingsMenuDemoState.hooksApprovalReload.system
+    @Test(arguments: [HookState.Condition.installed, .needsReload])
+    func codexFooterScopesRestartToTheAffectedInstances(condition: HookState.Condition) {
+        var state = SystemSettingsState.approval(on: [.codex])
+        state.hooks[.codex] = HookState(condition: condition)
         #expect(SystemRows.approvalFooters(state).map(\.text) == [
             SystemRows.approvalFooter, "Restart Codex where needed in VS Code or Terminal.", SystemRows.approvalCodexFooter,
         ])
         state.localApproval.on.insert(.claude)
         #expect(SystemRows.approvalFooters(state).map(\.text) == [
-            SystemRows.approvalFooter, "Restart open Claude sessions and affected Codex instances.", SystemRows.approvalCodexFooter,
+            SystemRows.approvalFooter, "Restart open Claude sessions. Restart Codex where needed in VS Code or Terminal.",
+            SystemRows.approvalCodexFooter,
         ])
     }
 
@@ -450,7 +453,8 @@ func fakeLocalApproval() -> LocalApprovalControls {
             #expect(codex.level == .secondary)
             #expect(answer(.claude, state)?.destination == "Set to answer in Bellhop for new sessions")
             state.hooks[.codex] = HookState(condition: .installed)
-            #expect(answer(.codex, state)?.destination == "Set to answer in Bellhop for new sessions")
+            let installed = try #require(answer(.codex, state))
+            #expect(installed.destination == "Answer in Bellhop where hooks have loaded" && installed.reason == nil)
         }
     }
 

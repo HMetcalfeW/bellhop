@@ -1028,16 +1028,20 @@ import Testing
     }
 
     @Test(arguments: [Int32(0), Int32(3)])
-    func codexsSuccessfulExitsShowTheConfiguredRouteForNewSessions(exitCode: Int32) {
+    func codexsSuccessfulExitsDescribeWhereTheHooksHaveLoaded(exitCode: Int32) throws {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(.codex)
         r.fake.finish(ApprovalHooks.result(exitCode: exitCode, agent: .codex, installing: true))
         let row = r.row(.codex)
         #expect(r.saved(.codex) && row.switchOn && !row.offersRepair)
-        let answer = SystemRows.approvalAnswer(agent: .codex, r.model.systemState, row: row)
-        #expect(answer?.destination == "Set to answer in Bellhop for new sessions")
-        #expect(SystemRows.approvalFooters(r.model.systemState).contains { $0.text == SystemRows.approvalAppliesFooter })
+        let answer = try #require(SystemRows.approvalAnswer(agent: .codex, r.model.systemState, row: row))
+        #expect(answer.destination == "Answer in Bellhop where hooks have loaded" && answer.reason == nil)
+        #expect(answer.spoken(switchOn: row.switchOn, switchEnabled: row.switchEnabled) ==
+                "Saved on, Answer in Bellhop where hooks have loaded")
+        #expect(SystemRows.approvalFooters(r.model.systemState).map(\.text) == [
+            SystemRows.approvalFooter, SystemRows.approvalCodexRestartFooter, SystemRows.approvalCodexFooter,
+        ])
     }
 
     @Test func cancelNeverWritesItOnAndRunsNothing() {

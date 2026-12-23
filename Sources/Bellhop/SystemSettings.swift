@@ -515,10 +515,12 @@ enum SystemRows {
     static let approvalHeader = "Allow and Deny in Bellhop"
     static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
     static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
+    static let approvalCodexRestartFooter = "Restart Codex where needed in VS Code or Terminal."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
     static let approvalUnreachableReason = "Bellhop can’t receive requests. Switch off and on to retry."
     private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. When the switch is available, turn it off and on."
     private static let configuredApprovalAnswer = "Set to answer in Bellhop for new sessions"
+    private static let configuredCodexApprovalAnswer = "Answer in Bellhop where hooks have loaded"
 
     /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
@@ -527,15 +529,15 @@ enum SystemRows {
         let on = state.localApproval.on.intersection(available)
             .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
-        if on.contains(.codex), state.hook(.codex).condition == .needsReload {
+        if on.contains(.codex) {
             let restart = on.contains(.claude)
-                ? "Restart open Claude sessions and affected Codex instances."
-                : "Restart Codex where needed in VS Code or Terminal."
+                ? "Restart open Claude sessions. \(approvalCodexRestartFooter)"
+                : approvalCodexRestartFooter
             footers.append(ApprovalFooter(text: restart, lines: 1))
+            footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2))
         } else if !on.isEmpty {
             footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1))
         }
-        if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
         return footers
     }
 
@@ -580,7 +582,7 @@ enum SystemRows {
         case .trustUnknown:
             return show("Bellhop availability unknown", reason: "Couldn’t confirm hook trust. Use Repair above.", level: .secondary)
         case .needsReload:
-            return show("Answer in Bellhop where hooks have loaded",
+            return show(configuredCodexApprovalAnswer,
                         reason: "Use Codex’s prompt where it still needs a restart.", level: .secondary)
         case .partial:
             return show("Bellhop availability unknown", reason: "Some hooks are missing or changed. Use Repair above.", level: .secondary)
@@ -595,7 +597,7 @@ enum SystemRows {
             return show("Checking where to answer")
         case .installed:
             if row.dot != nil { return show(reason: row.status) }
-            return show(configuredApprovalAnswer)
+            return show(agent == .codex ? configuredCodexApprovalAnswer : configuredApprovalAnswer)
         }
     }
 
