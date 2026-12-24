@@ -23,6 +23,8 @@ struct SessionRowLayout {
     }
 
     let detail: AppearancePreferences.Detail
+    let detailsOpen: Bool
+    let metadataHeight: CGFloat
     let fit: Fit
     let height: CGFloat
     let titleWidth: CGFloat
@@ -31,7 +33,7 @@ struct SessionRowLayout {
 
     init(_ session: AgentSession, readout: SessionReadout? = nil, detail: AppearancePreferences.Detail,
          section: String? = nil, frozen: FrozenOrder? = nil, promotesQuestion: Bool = false,
-         width: CGFloat = Self.width, showsDisclosure: Bool = true) {
+         width: CGFloat = Self.width, showsDisclosure: Bool = true, detailsOpen: Bool = false) {
         self.detail = detail
         let readout = readout ?? SessionReadout.make([session], now: session.updatedAt, home: NSHomeDirectory())[0]
         caption = promotesQuestion ? "Question" : RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApproval)
@@ -46,17 +48,18 @@ struct SessionRowLayout {
         let title = readout.task ?? SessionLabels.placeholder
         fit = held ?? Fit(titleLines: RowMeasure.title(title) > titleWidth ? 2 : 1,
                           statusWidth: statusWidth, questionLines: promotesQuestion ? 2 : 0)
+        self.detailsOpen = detailsOpen
+        metadataHeight = detail == .detailed && !detailsOpen ? Self.line + Self.spacing : 0
         let base: CGFloat = switch detail {
-        case .brief: 44
+        case .brief, .detailed: 44
         case .standard: 48
-        case .detailed: 62
         }
-        height = base + CGFloat(fit.titleLines - 1) * Self.line
+        height = base + metadataHeight + CGFloat(fit.titleLines - 1) * Self.line
             + (fit.questionLines > 0 ? CGFloat(fit.questionLines) * Self.line + Self.spacing : 0)
     }
 
     var showsAge: Bool { detail != .brief }
-    var showsMetadata: Bool { detail == .detailed }
+    var showsMetadata: Bool { metadataHeight > 0 }
     var titleHeight: CGFloat { Self.line * CGFloat(fit.titleLines) }
     var top: CGFloat { detail == .standard ? 7 : 5 }
 }
@@ -113,7 +116,7 @@ struct SessionDetailsView: View {
                 let estimate = session.flatMap { usage?.estimatedCost(for: $0) }
                 let context = Self.contextLine(readout, cost: estimate?.amount.rowLabel)
                     ?? "No session context reported"
-                Text(context).lineLimit(1).truncationMode(.middle).help(context)
+                Text(context).lineLimit(1).truncationMode(.middle).help(context).accessibilityLabel(context)
                 Spacer(minLength: 0)
                 if let estimate {
                     let age = Elapsed.format(now.timeIntervalSince(estimate.seenAt))
@@ -196,7 +199,6 @@ struct SessionListRow: View {
     @Environment(\.contrastIncreased) private var increasedContrast
 
     private var detailTarget: IslandTarget { .sessionDetails(session.id) }
-    private var isOpen: Bool { ui.sessionDetails[session.id] != nil }
     private var hot: Bool { DismissButton.isArmed(hovered: ui.hovered, id: session.id) }
     private var markPhase: Phase { leadingQuestion == nil ? RowText.sessionMark(readout.state) : .attention }
     private var shortcut: Int? {
@@ -371,15 +373,17 @@ struct SessionListRow: View {
     }
 
     private var disclosure: some View {
-        Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+        Image(systemName: layout.detailsOpen ? "chevron.down" : "chevron.right")
             .font(.system(size: 9, weight: .semibold))
             .foregroundStyle(ui.hovered == detailTarget ? Theme.text1 : Theme.text2)
             .frame(width: SessionRowLayout.disclosureWidth, height: 28)
             .background(HoverFill(hot: ui.hovered == detailTarget, radius: 7))
             .accessibilityLabel("Session details for \(readout.task ?? SessionLabels.placeholder)")
-            .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+            .accessibilityValue(layout.detailsOpen ? "Expanded" : "Collapsed")
             .islandTarget(detailTarget)
             .id(detailTarget)
             .padding(.trailing, SessionRowLayout.trailing)
+            // Center the disclosure above the removable metadata without extending its target.
+            .padding(.bottom, layout.metadataHeight)
     }
 }
