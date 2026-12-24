@@ -985,7 +985,7 @@ import Testing
         r.c.perform(.settings(.confirmApprovalOn(agent)))
         #expect(r.saved(agent), "saved")
         #expect(r.fake.calls == [agent] && r.fake.savedWhenCalled == [true], "the entry changes after the save")
-        #expect(r.row(agent).status == "Turning on…" && !r.row(agent).switchEnabled)
+        #expect(r.row(agent).status == "Turning on…" && r.row(agent).switchEnabled)
         r.fake.finish(.installed)
         #expect(r.row(agent) == HookRowModel(status: "On", dot: nil, level: .tertiary,
                                              switchOn: true, switchEnabled: true, offersRepair: false))
@@ -1111,11 +1111,14 @@ import Testing
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(.claude)
+        r.fake.finish(.installed)
+        r.c.perform(.settings(.toggleApproval(.claude)))
         r.c.perform(.settings(.toggleApproval(.claude)))
         r.c.perform(.settings(.repairApproval(.claude)))
-        #expect(r.fake.calls.count == 1 && r.saved(.claude), "the row is dimmed, so the click does nothing")
-        r.fake.finish(.installed)
-        #expect(r.fake.calls.count == 1 && r.row(.claude).status == "On")
+        #expect(r.fake.calls.count == 2 && !r.saved(.claude), "the row is dimmed, so the clicks do nothing")
+        #expect(r.model.confirmingApprovalOn == nil)
+        r.fake.finish(.removed)
+        #expect(r.fake.calls.count == 2 && r.row(.claude).status == "Off")
     }
 
     @Test func aHooksClickWhileTheEntryChangesRunsNothingSoTheEntryIsNeverSyncedTwiceAtOnce() {
@@ -1292,7 +1295,9 @@ import Testing
     @Test func aKeyAimedAtADimmedRowDoesNothing() {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
-        r.turnOn(.claude)  // the change is in flight: Claude's hook row and approval row are dimmed
+        r.turnOn(.claude)
+        r.fake.finish(.installed)
+        r.c.perform(.settings(.toggleApproval(.claude)))  // the removal is in flight: both of Claude's rows are dimmed
         let keys = r.model.keyRows
         #expect(!keys.contains(.toggleHook(.claude)) && !keys.contains(.toggleApproval(.claude)))
         r.c.handle(.move(1))
@@ -1302,7 +1307,7 @@ import Testing
         #expect(r.model.confirmingHookOff == nil && r.rig.runs.value.allSatisfy { $0 != "uninstall" })
         r.model.highlight(.toggleApproval(.claude))
         r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
-        #expect(r.model.confirmingApprovalOn == nil && r.fake.calls == [.claude])
+        #expect(r.model.confirmingApprovalOn == nil && r.fake.calls == [.claude, .claude])
     }
 
     @Test func aChangeStartedBeforeTheSettingsModelExistedStillDimsTheHookRowSoNothingStrands() {
@@ -1414,6 +1419,18 @@ import Testing
         r.c.settingsModel?.updateSystem { $0.hooks[.claude] = .counted(13, of: 13) }
         try await r.rig.settle { r.rig.rect(.toggleApproval(.claude)) != nil }
         #expect(r.rig.rect(.repairApproval(.codex)) == nil)
+    }
+
+    @Test func aSwitchTurningOnIsATargetAndOneTurningOffIsNot() async throws {
+        let r = ApprovalSwitchRig(hosted: true)
+        defer { r.suite.remove() }
+        r.turnOn(.claude)
+        try #require(r.row(.claude).status == "Turning on…" && r.row(.claude).switchEnabled)
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.claude)) != nil }
+        r.c.perform(.settings(.toggleApproval(.claude)))
+        #expect(r.row(.claude).status == "Turning off…")
+        try await r.rig.settle { r.rig.rect(.toggleApproval(.claude)) == nil }
+        #expect(r.rig.rect(.toggleApproval(.codex)) != nil, "only that agent")
     }
 
     @Test func repairIsATargetOnlyForCodexThatHasNotTrustedTheHook() async throws {
@@ -1665,12 +1682,12 @@ private final class HeldHookDriver: HookDriving {
     func toggle(_ agent: AgentID) { c.perform(.settings(.toggleApproval(agent))) }
 
     /// Ends the oldest running change of the hook entry.
-    func finishChange() {
+    func finishChange(exitCode: Int32 = 0) {
         guard !completions.value.isEmpty else {
             Issue.record("no change to the hook entry is running")
             return
         }
-        completions.value.removeFirst()(0, "")
+        completions.value.removeFirst()(exitCode, "")
     }
 
     /// Every route that could turn the switch on.
@@ -1735,7 +1752,7 @@ private final class HeldHookDriver: HookDriving {
         #expect(r.row(agent) == checking(on: true))
         r.toggle(agent)
         #expect(!r.saved(agent))
-        #expect(r.commands.value.isEmpty, "an unread status would read as no hooks")
+        #expect(r.commands.value.isEmpty, "the change waits for the status, since a skipped one is not tried again")
         #expect(r.row(agent) == checking(on: false), "not Turning off…")
         #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
         r.tryToTurnOn(agent)
@@ -1979,17 +1996,92 @@ private final class HeldHookDriver: HookDriving {
         #expect(r.commands.value.count == 1 && r.row(agent).status == "Off")
     }
 
-    @Test(arguments: LocalApprovalSetting.agents)
-    func offWhileTurningOnShowsIsStillRefused(agent: AgentID) {
+    // MARK: Off while the row says Turning on
+
+    private func install(_ agent: AgentID) -> [[String]] { [["approve-install", agent.rawValue]] }
+
+    private func settledOff() -> HookRowModel {
+        HookRowModel(status: "Off", dot: nil, level: .tertiary, switchOn: false, switchEnabled: true, offersRepair: false)
+    }
+
+    /// The switch confirmed on, with its install still running.
+    private func turningOn(_ agent: AgentID) -> HeldHooksRig {
         let r = HeldHooksRig(saved: [], status: Self.installed)
-        defer { r.suite.remove() }
         r.toggle(agent)
         r.c.perform(.settings(.confirmApprovalOn(agent)))
-        #expect(r.row(agent).status == "Turning on…")
-        r.toggle(agent)
-        #expect(r.saved(agent) && r.commands.value == [["approve-install", agent.rawValue]])
+        #expect(r.row(agent).status == "Turning on…" && r.row(agent).switchOn && r.row(agent).switchEnabled)
+        #expect(r.model.keyRows.contains(.toggleApproval(agent)))
+        #expect(r.commands.value == install(agent))
+        return r
+    }
+
+    private func pressReturn(_ r: HeldHooksRig, _ agent: AgentID) {
+        r.model.highlight(.toggleApproval(agent))
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, [false, true])
+    func offWhileTurningOnShowsIsSavedAtOnceAndOneRemovalFollows(agent: AgentID, byKey: Bool) {
+        let r = turningOn(agent)
+        defer { r.suite.remove() }
+        if byKey { pressReturn(r, agent) } else { r.toggle(agent) }
+        #expect(!r.saved(agent), "saved at once")
+        func expectTurningOff() {
+            let row = r.row(agent)
+            #expect(row.status == "Turning off…" && !row.switchOn && !row.switchEnabled)
+            #expect(!r.model.keyRows.contains(.toggleApproval(agent)))
+        }
+        expectTurningOff()
+        #expect(r.commands.value == install(agent), "one change at a time")
+        // A further click, a key and a direct Turn On: none turns it back on or queues anything.
+        r.tryToTurnOn(agent)
+        pressReturn(r, agent)
+        #expect(!r.saved(agent) && r.model.confirmingApprovalOn == nil)
+        expectTurningOff()
+
         r.finishChange()
-        #expect(r.commands.value.count == 1 && r.row(agent).status == "On")
+        #expect(r.commands.value == install(agent) + removal(agent))
+        expectTurningOff()
+        r.tryToTurnOn(agent)
+
+        r.finishChange()
+        #expect(r.commands.value == install(agent) + removal(agent), "exactly one removal")
+        #expect(r.row(agent) == settledOff() && !r.saved(agent))
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
+    }
+
+    /// Exit 1 is a failed install; Codex's 2 and 4 leave the entry written and untrusted.
+    @Test(arguments: [(AgentID.claude, Int32(1)), (.codex, 1), (.codex, 2), (.codex, 4)])
+    func anInstallEndingBadlyAfterOffLeavesTheRowPlainlyOff(agent: AgentID, exitCode: Int32) {
+        let r = turningOn(agent)
+        defer { r.suite.remove() }
+        r.toggle(agent)
+        r.finishChange(exitCode: exitCode)
+        #expect(r.commands.value == install(agent) + removal(agent))
+        #expect(r.row(agent).status == "Turning off…" && r.row(agent).dot == nil)
+        #expect(r.model.systemState.localApproval.failed.isEmpty && r.model.systemState.localApproval.untrusted.isEmpty)
+        r.finishChange()
+        #expect(r.row(agent) == settledOff() && !r.saved(agent))
+        #expect(r.model.systemState.localApproval.on.isEmpty)
+        #expect(r.model.systemState.localApproval.failed.isEmpty && r.model.systemState.localApproval.untrusted.isEmpty)
+        #expect(r.commands.value.count == 2)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func offIsTakenWhileTheEntryFollowsAHooksInstall(agent: AgentID) {
+        let r = HeldHooksRig(saved: [agent], status: Self.installed)
+        defer { r.suite.remove() }
+        r.c.runHook(agent, .installing)
+        r.driver(agent).finish()
+        #expect(r.row(agent).status == "Turning on…" && r.row(agent).switchEnabled)
+        r.toggle(agent)
+        #expect(!r.saved(agent))
+        #expect(r.row(agent).status == "Turning off…" && !r.row(agent).switchEnabled)
+        #expect(r.commands.value == install(agent))
+        r.finishChange()
+        r.finishChange()
+        #expect(r.commands.value == install(agent) + removal(agent))
+        #expect(r.row(agent) == settledOff() && !r.saved(agent))
     }
 }
 

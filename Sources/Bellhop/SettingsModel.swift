@@ -1360,7 +1360,8 @@ extension SettingsModel {
 
     /// A click on an Allow and Deny switch. Off asks first, because on changes the user's config and
     /// lets a click run a command; on needs no question, since turning it off only removes that. A
-    /// switch that is dimmed (off without the hooks, or a change running) is not a target.
+    /// switch that is dimmed (off without the hooks or beside a hooks command, or turning off) is not a
+    /// target.
     private func toggleApproval(_ agent: AgentID) {
         let row = approvalRow(agent)
         guard route == .hooks, !row.unavailable, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
@@ -1374,15 +1375,15 @@ extension SettingsModel {
     }
 
     /// The switch is saved at once, so the island stops or starts offering with the click; the
-    /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
-    /// while a hooks command runs or before the hook status arrives is only saved: the row shows no
-    /// change of its own, because the entry is brought in line later. Off is also taken while the entry
-    /// is changed without a word on the row, and the controller then runs that change once more. On
-    /// needs the hooks and no change in flight, whichever control asked.
+    /// controller then runs the hook entry's change and reports back through `updateSystem`. On
+    /// needs the hooks and no change in flight, whichever control asked. Off is taken whenever the
+    /// saved switch is on, and a change already in flight is then followed by one more. Off while a
+    /// hooks command runs or before the hook status arrives is only saved: the row shows no change of
+    /// its own, because the entry is brought in line later.
     private func startApproval(_ agent: AgentID, on: Bool) {
-        guard !(on ? system.localApproval.busy(agent) : system.localApproval.running.contains(agent)) else { return }
         let hooksOn = SystemRows.hooksAreOn(agent: agent, system)
-        guard !on || hooksOn == true else { return }
+        guard on ? hooksOn == true && !system.localApproval.busy(agent)
+                 : system.localApproval.on.contains(agent) else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
         if on || (system.command(for: agent) == nil && hooksOn != nil) { system.localApproval.running.insert(agent) }
         system.localApproval.failed.remove(agent)

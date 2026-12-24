@@ -624,8 +624,9 @@ enum SystemRows {
         let agentName = name(agent, in: state.roster)
         let on = local.on.contains(agent)
         if local.running.contains(agent) {
+            // Turning on can be called off, since off is only a saved setting that the entry follows.
             return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
-                                switchOn: on, switchEnabled: false, offersRepair: false)
+                                switchOn: on, switchEnabled: on, offersRepair: false)
         }
         // A hooks command is rewriting the same file: the entry waits for it and for the change that
         // follows it. A switch that is on can still be turned off, because that is only a saved

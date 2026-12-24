@@ -494,7 +494,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.approvalChanges == [.setLocalApproval(agent, true)])
         #expect(model.confirmingApprovalOn == nil)
         let row = SystemRows.approvalRow(agent: agent, model.systemState)
-        #expect(row.status == "Turning on…" && row.switchOn && !row.switchEnabled, "the row waits for the entry")
+        #expect(row.status == "Turning on…" && row.switchOn && row.switchEnabled, "it can be called off")
     }
 
     @Test func turnOnNeedsTheQuestionToBeOpenForThatAgent() {
@@ -624,12 +624,25 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.approvalChanges.isEmpty && model.systemState.localApproval.running.isEmpty)
     }
 
-    @Test func aRunningChangeIsNotATargetAndAChangeCannotStartTwice() {
-        let (model, log) = hooksPage(.approval(on: [.claude], running: [.claude]))
+    @Test func aTurnOffInFlightIsNotATargetAndAChangeCannotStartTwice() {
+        let (model, log) = hooksPage(.approval(running: [.claude]))
         model.perform(.toggleApproval(.claude))
+        model.perform(.confirmApprovalOn(.claude))
         model.perform(.repairApproval(.claude))
-        #expect(log.approvalChanges.isEmpty)
+        #expect(log.approvalChanges.isEmpty && model.confirmingApprovalOn == nil)
         #expect(!model.keyRows.contains(.toggleApproval(.claude)))
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func aTurnOnInFlightTakesOneOffAndNothingElse(agent: AgentID) {
+        let (model, log) = hooksPage(.approval(on: [agent], running: [agent]))
+        model.perform(.repairApproval(agent))
+        #expect(log.approvalChanges.isEmpty)
+        #expect(model.keyRows.contains(.toggleApproval(agent)))
+        model.perform(.toggleApproval(agent))
+        model.perform(.toggleApproval(agent))
+        model.perform(.confirmApprovalOn(agent))
+        #expect(log.approvalChanges == [.setLocalApproval(agent, false)])
     }
 
     @Test func repairIsOfferedOnlyForCodexThatHasNotTrustedTheHookAndRunsTheChangeAgain() {

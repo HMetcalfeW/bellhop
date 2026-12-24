@@ -277,9 +277,9 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(row(.codex, .approval(on: [.claude])).status == "Off", "the other agent is not on")
     }
 
-    @Test func aRunningChangeDimsTheSwitchAndSaysWhichWay() {
+    @Test func aRunningChangeSaysWhichWayAndOnlyTurningOnCanBeCalledOff() {
         let turningOn = row(.claude, .approval(on: [.claude], running: [.claude]))
-        #expect(turningOn.status == "Turning on…" && turningOn.switchOn && !turningOn.switchEnabled)
+        #expect(turningOn.status == "Turning on…" && turningOn.switchOn && turningOn.switchEnabled)
         let turningOff = row(.claude, .approval(running: [.claude]))
         #expect(turningOff.status == "Turning off…" && !turningOff.switchOn && !turningOff.switchEnabled)
     }
@@ -668,7 +668,12 @@ func fakeLocalApproval() -> LocalApprovalControls {
         let startingAnswer = try #require(answer(.claude, starting))
         let startingSwitch = row(.claude, starting)
         #expect(startingAnswer.spoken(switchOn: startingSwitch.switchOn, switchEnabled: startingSwitch.switchEnabled)
-                == "Saved on, Switch on, Unavailable, Checking where to answer, Turning on…")
+                == "Saved on, Checking where to answer, Turning on…")
+        let stopping = SystemSettingsState.approval(running: [.claude])
+        let stoppingAnswer = try #require(answer(.claude, stopping))
+        let stoppingSwitch = row(.claude, stopping)
+        #expect(stoppingAnswer.spoken(switchOn: stoppingSwitch.switchOn, switchEnabled: stoppingSwitch.switchEnabled)
+                == "Saved off, Switch off, Unavailable, Answer in Terminal, Turning off…")
         installing.approvalUnreachable = true
         #expect(answer(.claude, installing)?.reason == "Bellhop can’t receive requests. Wait for the hook change to finish.")
         #expect(answer(.claude, installing)?.destination == "Answer in Terminal")

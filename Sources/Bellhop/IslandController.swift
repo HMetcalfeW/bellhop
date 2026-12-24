@@ -3166,8 +3166,8 @@ final class IslandController: NSObject {
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
     /// While a hooks command rewrites the same file only the save happens: the entry is synced when
     /// that command ends, and by then it reads the saved switch. Before the hook status arrives only
-    /// the save happens too, because the installer reads unknown as off and would remove an entry that
-    /// phone approval may still need.
+    /// the save happens too: the installer skips a change it cannot decide without the status, and a
+    /// skipped change is not tried again, so it waits and runs once with the status known.
     private func setLocalApproval(_ agent: AgentID, _ on: Bool) {
         localApproval.set(on, agent)
         guard hooksStatus(agent) != nil else {
@@ -3232,7 +3232,8 @@ final class IslandController: NSObject {
     }
 
     /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
-    /// once the hooks' state is known, since an unread state would read as off and remove the entry.
+    /// with the hooks' state known. A change skipped for an unread state is not tried again, so none
+    /// is started then, and an awaited one stays awaited until the state arrives.
     private func syncApprovalAfterHooks(_ agent: AgentID) {
         guard let hooksOn = hooksStatus(agent) else { return }
         approvalAwaitingHooks.remove(agent)
