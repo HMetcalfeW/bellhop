@@ -56,6 +56,13 @@ struct HookState: Equatable {
         }
     }
 
+    /// `entriesPresent` for a decision that must not take "could not be read" as "no": also nil after a
+    /// failure with no count to go by.
+    var knownEntriesPresent: Bool? {
+        if case .failed = condition, lastCount == nil { return nil }
+        return entriesPresent
+    }
+
     /// The state for a status that counts events: none installed, all of them, or some.
     static func counted(_ count: Int, of total: Int) -> HookState {
         let condition: Condition = count <= 0 ? .notInstalled : count >= total ? .installed : .partial

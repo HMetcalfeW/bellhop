@@ -46,24 +46,22 @@ Requires macOS 14 or later.
 
    Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
    pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself and guides you through connecting Claude Code and Codex.
+   opens by itself if Bellhop finds no connected agents (it stays closed if Antigravity’s hook status
+   cannot be read). The setup guide helps you connect Claude Code, Codex and Antigravity CLI.
 
 3. Click **Connect** beside each agent you use.
 
-4. Start a new `claude` session in a terminal. It appears in the island. For Codex, restart Codex
-   (reload the VS Code window, or quit and reopen the terminal session).
+4. Start a new `claude` or `agy` session in a terminal. For Codex, restart Codex (reload the VS Code
+   window, or quit and reopen the terminal session). The session appears in the island. See
+   [Antigravity CLI](#antigravity-cli) for the events it reports.
 
 The setup guide shows **Waiting for the first event…** until Bellhop receives a live event.
 **Settings → Agent connections** asks you to start or restart the agent to send its first event,
-then shows **Receiving events**. Codex also has to trust the installed hooks. If the guide cannot
-confirm the connection, it says why and offers **Try Again**.
+then shows **Receiving events**. Codex also has to trust the installed hooks. If the guide finds a
+problem, follow the action or **Troubleshooting** link it shows.
 
-For Antigravity CLI, click the gear in the island, choose **Agent connections**, turn on
-**Antigravity CLI**, and start a new `agy` session. See [Antigravity CLI](#antigravity-cli) for its limits.
-
-Bellhop switches **Open at Login** on the first time you connect an agent, so it is there after a
-restart. The guide shows the switch under the agents; turn it off there or in **Settings → General**,
-and it stays off.
+Bellhop switches **Open at Login** on when your first connection through the guide is confirmed
+while the guide is still visible. Turn it off under the agents or in **Settings → General** and it stays off.
 
 ![setup](docs/screens/5-setup-not-connected.png)
 
@@ -105,16 +103,15 @@ switch in **Agent connections** install the same hooks.
 
 ## Nothing showing?
 
-- **Start a new session.** A `claude` session that was open before you connected stays invisible.
-  Quit it and start it again.
+- **Start a new session.** Quit and restart any `claude` or `agy` session that was open before
+  you connected.
 - **Restart Codex.** Reload the VS Code window (*Developer: Reload Window*), or quit and reopen the
   terminal session. Bellhop says "Restart Codex" for as long as an old Codex process is running.
 - **Check the connection.** Click the gear, then **Agent connections**. The line under each
   agent shows its status. Use **Repair** or **Update** if offered, then follow the restart instructions.
-- **Connect failed.** The island says why. "Couldn't update `~/.claude/settings.json`" most often
-  means the file is not valid JSON, in which case Bellhop leaves it untouched, or that it is not
-  writable. Fix the file and click **Try Again**. To see the full error, run the command yourself
-  (see [Command line](#command-line) for the path):
+- **Connect failed.** Check that the file named in the error is readable, writable and valid JSON.
+  Bellhop leaves invalid JSON untouched. Fix the file and click **Try Again**. To see the full error,
+  run the command yourself (see [Command line](#command-line) for the path):
 
   ```sh
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook install        # Claude Code
@@ -122,6 +119,10 @@ switch in **Agent connections** install the same hooks.
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # Antigravity CLI
   ```
 
+- **Antigravity CLI says another hook is named `bellhop`.** Identify the owner of the existing hook
+  in `~/.gemini/config/hooks.json`. Rename the hook only with its owner's agreement, then reopen the
+  island and click **Connect**. If you no longer see the guide, turn Antigravity CLI back on in
+  **Settings → Agent connections**.
 - **The agent runs somewhere else.** Bellhop shows sessions that run on this Mac, because the hooks
   run where the agent runs. Sessions over SSH, in a dev container or in a cloud environment never
   appear. For the Claude Code or Codex extension in VS Code or Cursor, reload the window
@@ -156,8 +157,8 @@ use the feature that needs it.
   Bellhop reads each live session's `.git/HEAD` (and `commondir` for a worktree) to show its branch.
   macOS may ask whether Bellhop can access that folder the first time a session in it appears. If you
   decline, the row shows no branch, worktree or pull request.
-- **Open at Login** is switched on when you connect your first agent, and you can turn it off in the
-  guide or in **Settings → General**; macOS lists Bellhop under Login Items. If macOS holds the
+- **Open at Login** is switched on when the visible guide confirms your first connection. Turn it off
+  in the guide or in **Settings → General**. macOS lists Bellhop under Login Items. If macOS holds the
   request for approval, the guide's row says where to allow it.
 - The hot key needs no Accessibility permission.
 
@@ -382,10 +383,12 @@ for each agent, and it needs that agent's hooks to be on first. Click the switch
 in the question that opens (**Cancel** or a second click closes it and changes nothing). Only a click
 or a VoiceOver press confirms **Turn On**; Return and Space on the switch open and close the question
 and never turn it on. Turning an agent's hooks off turns its switch off too, so putting the hooks back
-asks again. Bellhop
+asks again. A switch that is on can
+always be turned off, even while the agent's hooks are missing or still being checked. Bellhop
 adds one extra hook to that agent's settings. It applies to sessions started from now on, so
 restart the ones already open. Turning it off takes effect at once. The hook is removed a
-moment later, unless phone approval for that agent still needs it.
+moment later (after the status check, if that is still running), unless phone approval for that
+agent still needs it.
 
 **Review.** Choose **Review in Bellhop** on a Permission notification to open that exact request in
 place. Opening it leaves the request waiting. Choose **All Sessions** to return to the list without
