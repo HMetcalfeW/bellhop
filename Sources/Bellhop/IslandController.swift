@@ -239,6 +239,8 @@ final class IslandController: NSObject {
     /// because a switch moved meanwhile.
     private var approvalSyncing: Set<AgentID> = []
     private var approvalResync: Set<AgentID> = []
+    /// Agents whose switch was saved before their hook status arrived: the entry is synced once it has.
+    private var approvalAwaitingHooks: Set<AgentID> = []
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
@@ -3126,14 +3128,20 @@ final class IslandController: NSObject {
     /// test hands it a runner that records instead of launching.
     func makeApprovalHooks(run: @escaping ApprovalHooks.Runner) -> ApprovalHooks {
         ApprovalHooks(
-            hooksOn: { [weak self] in self?.hooksAreOn($0) ?? false },
+            hooksOn: { [weak self] in self?.hookEntries($0) },
             localOn: { [weak self] in self?.localApproval.isOn($0) ?? false },
             phoneOn: { [weak self] in self?.phoneApprovalIsOn($0) },
             run: run)
     }
 
-    /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
-    private func hooksAreOn(_ agent: AgentID) -> Bool { hooksStatus(agent) ?? false }
+    /// Whether Bellhop's hooks are in the agent's file, for the approval entry that rides on them: nil
+    /// when the status does not say. Codex also reports "not installed" when only one event's hook is
+    /// missing, so there it takes a file that names no Bellhop hook.
+    private func hookEntries(_ agent: AgentID) -> Bool? {
+        let hook = sharedHooks.states[agent] ?? HookState()
+        if agent == .codex, hook.condition == .notInstalled, !hook.absentFromFile { return nil }
+        return hook.knownEntriesPresent
+    }
 
     private func hooksStatus(_ agent: AgentID) -> Bool? {
         var state = SystemSettingsState()
@@ -3157,9 +3165,15 @@ final class IslandController: NSObject {
 
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
     /// While a hooks command rewrites the same file only the save happens: the entry is synced when
-    /// that command ends, and by then it reads the saved switch.
+    /// that command ends, and by then it reads the saved switch. Before the hook status arrives only
+    /// the save happens too: the installer skips a change it cannot decide without the status, and a
+    /// skipped change is not tried again, so it waits and runs once with the status known.
     private func setLocalApproval(_ agent: AgentID, _ on: Bool) {
         localApproval.set(on, agent)
+        guard hooksStatus(agent) != nil else {
+            approvalAwaitingHooks.insert(agent)
+            return
+        }
         guard sharedHooks.running[agent] == nil else { return }
         syncApproval(agent, shows: true)
     }
@@ -3218,9 +3232,11 @@ final class IslandController: NSObject {
     }
 
     /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
-    /// once the hooks' state is known, since an unread state would read as off and remove the entry.
+    /// with the hooks' state known. A change skipped for an unread state is not tried again, so none
+    /// is started then, and an awaited one stays awaited until the state arrives.
     private func syncApprovalAfterHooks(_ agent: AgentID) {
         guard let hooksOn = hooksStatus(agent) else { return }
+        approvalAwaitingHooks.remove(agent)
         syncApproval(agent, shows: hooksOn && localApproval.isOn(agent))
     }
 
@@ -3248,7 +3264,8 @@ final class IslandController: NSObject {
         for agent in before.running.keys where before.running[agent] == .installing && now.running[agent] == nil {
             offerLoginAfterSetupInstall(agent)
         }
-        for agent in LocalApprovalSetting.agents where before.running[agent] != nil && now.running[agent] == nil {
+        for agent in LocalApprovalSetting.agents where now.running[agent] == nil
+            && (before.running[agent] != nil || approvalAwaitingHooks.contains(agent)) {
             syncApprovalAfterHooks(agent)
         }
     }

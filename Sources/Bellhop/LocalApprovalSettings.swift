@@ -80,8 +80,9 @@ enum ApprovalSyncResult: Equatable {
     /// Codex's exit for an entry that is written but not trusted yet (or whose trust it could not
     /// confirm). The entry is in place, so the switch stays on and offers Repair.
     case untrusted
-    /// Nothing ran: whether the phone needs the entry could not be read, and removing an entry it may
-    /// still need is worse than leaving one that nothing asks for.
+    /// Nothing ran: whether the entry is still needed could not be told, because the hooks' status or
+    /// the phone setting could not be read, and removing an entry the phone may still need is worse than
+    /// leaving one that nothing asks for.
     case skipped
     case failed(Int32, installing: Bool)
 }
@@ -94,22 +95,28 @@ protocol ApprovalHooking {
 }
 
 /// One entry serves the local switch and the phone's, so one function owns it: installed while the
-/// agent's hooks are on and either approval is on, removed otherwise.
+/// agent's hooks are on and either approval is on, removed otherwise, and left alone while that cannot
+/// be told.
 struct ApprovalHooks: ApprovalHooking {
     typealias Runner = (_ arguments: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
 
-    var hooksOn: (AgentID) -> Bool
+    /// Nil when the hooks' status does not say.
+    var hooksOn: (AgentID) -> Bool?
     var localOn: (AgentID) -> Bool
     /// Nil when the pairing cannot be read.
     var phoneOn: (AgentID) -> Bool?
     /// Runs `bellhop-hook` with these arguments; the completion gets the exit code and the output.
     var run: Runner
 
-    /// Whether the entry should be there, or nil when that depends on a phone setting that cannot be read.
+    /// Whether the entry should be there, or nil when that depends on the hooks' status or a phone setting
+    /// that cannot be read.
     func wantsEntry(for agent: AgentID) -> Bool? {
-        guard hooksOn(agent) else { return false }
-        if localOn(agent) { return true }
-        return phoneOn(agent)
+        switch hooksOn(agent) {
+        case false?: return false
+        case true?: return localOn(agent) ? true : phoneOn(agent)
+        // With both approvals off, nothing could use the entry whatever the hooks turn out to be.
+        case nil: return !localOn(agent) && phoneOn(agent) == false ? false : nil
+        }
     }
 
     func sync(_ agent: AgentID, completion: @escaping (ApprovalSyncResult) -> Void) {
