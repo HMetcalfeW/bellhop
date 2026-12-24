@@ -494,7 +494,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.approvalChanges == [.setLocalApproval(agent, true)])
         #expect(model.confirmingApprovalOn == nil)
         let row = SystemRows.approvalRow(agent: agent, model.systemState)
-        #expect(row.status == "Turning on…" && row.switchOn && !row.switchEnabled, "the row waits for the entry")
+        #expect(row.status == "Turning on…" && row.switchOn && row.switchEnabled, "it can be called off")
     }
 
     @Test func turnOnNeedsTheQuestionToBeOpenForThatAgent() {
@@ -591,12 +591,58 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 "only the agent whose hooks are on")
     }
 
-    @Test func aRunningChangeIsNotATargetAndAChangeCannotStartTwice() {
-        let (model, log) = hooksPage(.approval(on: [.claude], running: [.claude]))
+    @Test(arguments: LocalApprovalSetting.agents, [SystemSettingsState.nothingInstalled, .checking])
+    func aSwitchSavedOnWithoutTheHooksIsAKeyRowThatTurnsOffAndNeverBackOn(agent: AgentID, base: SystemSettingsState) {
+        let (model, log) = hooksPage(.approval(base: base, on: [agent]))
+        #expect(model.keyRows.contains(.toggleApproval(agent)))
+        model.perform(.repairApproval(agent))
+        model.perform(.confirmApprovalOn(agent))
+        #expect(log.approvalChanges.isEmpty, "nothing asked and nothing to repair")
+        model.perform(.toggleApproval(agent))
+        #expect(model.confirmingApprovalOn == nil && !model.systemState.localApproval.on.contains(agent))
+        #expect(log.approvalChanges == [.setLocalApproval(agent, false)])
+        #expect(model.systemState.localApproval.running.contains(agent) == (base == .nothingInstalled),
+                "before the status arrives no change of the entry is shown, so the row cannot get stuck")
+        #expect(!model.keyRows.contains(.toggleApproval(agent)))
+        model.perform(.toggleApproval(agent))
+        model.perform(.confirmApprovalOn(agent))
+        model.perform(.repairApproval(agent))
+        #expect(log.approvalChanges.count == 1 && model.confirmingApprovalOn == nil)
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents, [HookState.Condition.notInstalled, .unknown])
+    func aQuestionLeftOpenOnASwitchThatBecameOnNeverTurnsOnWithoutTheHooks(agent: AgentID, condition: HookState.Condition) {
+        let (model, log) = hooksPage()
+        model.perform(.toggleApproval(agent))
+        #expect(model.confirmingApprovalOn == agent)
+        model.updateSystem {
+            $0.hooks[agent] = HookState(condition: condition)
+            $0.localApproval.on.insert(agent)
+        }
+        #expect(SystemRows.approvalRow(agent: agent, model.systemState).switchEnabled, "enabled, for turning off")
+        model.perform(.confirmApprovalOn(agent))
+        #expect(log.approvalChanges.isEmpty && model.systemState.localApproval.running.isEmpty)
+    }
+
+    @Test func aTurnOffInFlightIsNotATargetAndAChangeCannotStartTwice() {
+        let (model, log) = hooksPage(.approval(running: [.claude]))
         model.perform(.toggleApproval(.claude))
+        model.perform(.confirmApprovalOn(.claude))
         model.perform(.repairApproval(.claude))
-        #expect(log.approvalChanges.isEmpty)
+        #expect(log.approvalChanges.isEmpty && model.confirmingApprovalOn == nil)
         #expect(!model.keyRows.contains(.toggleApproval(.claude)))
+    }
+
+    @Test(arguments: LocalApprovalSetting.agents)
+    func aTurnOnInFlightTakesOneOffAndNothingElse(agent: AgentID) {
+        let (model, log) = hooksPage(.approval(on: [agent], running: [agent]))
+        model.perform(.repairApproval(agent))
+        #expect(log.approvalChanges.isEmpty)
+        #expect(model.keyRows.contains(.toggleApproval(agent)))
+        model.perform(.toggleApproval(agent))
+        model.perform(.toggleApproval(agent))
+        model.perform(.confirmApprovalOn(agent))
+        #expect(log.approvalChanges == [.setLocalApproval(agent, false)])
     }
 
     @Test func repairIsOfferedOnlyForCodexThatHasNotTrustedTheHookAndRunsTheChangeAgain() {

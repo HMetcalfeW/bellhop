@@ -111,6 +111,74 @@ import Testing
         #expect(!names.contains { $0.contains("Updated") })
     }
 
+    @MainActor @Test(arguments: [AppearancePreferences.Detail.standard, .detailed],
+                      [(59, "59m"), (60, "1h00"), (599, "9h59"), (600, "10h00"), (1439, "23h59"),
+                       (7217, "120h17"), (60017, "1000h17")])
+    func sessionAgeDrawsEveryDigit(detail: AppearancePreferences.Detail, example: (Int, String)) throws {
+        let (minutes, expected) = example
+        let now = at(60 * 60 * 24 * 60)
+        let updated = now.addingTimeInterval(-Double(minutes * 60))
+        var session = AgentSession(id: "old-session", at: updated)
+        session.apply("SessionStart", ["session_title": "Check elapsed time in the session row"], at: updated)
+        let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
+
+        let reference = try renderAgeFixture(
+            Text(expected).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.glanceMetadata)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(width: 80, height: SessionRowLayout.line, alignment: .trailing))
+        let firstInk = try #require((0..<reference.width).first {
+            reference.litSpan(column: $0, rows: 0..<reference.height, over: 4) != nil
+        })
+        let ageWidth = CGFloat(reference.width - firstInk + 1)
+        let expectedAge = CGRect(x: CGFloat(firstInk - 1), y: 0, width: ageWidth, height: SessionRowLayout.line)
+
+        for isPreview in [false, true] {
+            let width: CGFloat = isPreview ? 400 : SessionRowLayout.width
+            let layout = SessionRowLayout(session, readout: readout, detail: detail, section: "Ready",
+                                          width: width, showsDisclosure: !isPreview)
+            let row = SessionListRow(session: session, readout: readout, ui: IslandUI(), layout: layout,
+                                     previewPreferences: isPreview ? AppearancePreferences(detail: detail) : nil)
+            let actual = try renderAgeFixture(row.frame(width: width))
+            let disclosureRoom = isPreview ? 0
+                : SessionRowLayout.trailing + SessionRowLayout.disclosureWidth + SessionRowLayout.disclosureGap
+            let actualAge = CGRect(x: width - disclosureRoom - ageWidth, y: layout.top,
+                                   width: ageWidth, height: SessionRowLayout.line)
+            #expect(actual.matches(actualAge, reference, expectedAge),
+                    "Expected the complete, right-aligned \(expected) label at width \(width)")
+            if !isPreview {
+                #expect(rowNames(row, height: layout.height).contains { $0.contains("Updated \(expected) ago") })
+            }
+        }
+    }
+
+    @Test func olderAgeTakesTitleRoomWithoutMovingFrozenRows() throws {
+        var session = AgentSession(id: "aging", at: at(1))
+        session.apply("SessionStart", ["session_title": "Watch the age cross ten hours"], at: at(2))
+        let justBefore = at(2 + 599 * 60)
+        let initialReadout = try #require(SessionReadout.make([session], now: justBefore, home: "/").first)
+        let nextReadout = try #require(SessionReadout.make([session], now: justBefore.addingTimeInterval(60), home: "/").first)
+        let initial = SessionRowLayout(session, readout: initialReadout, detail: .standard, section: "Ready")
+        let title = try #require(initialReadout.task)
+        let width = SessionRowLayout.width - initial.titleWidth + RowMeasure.title(title)
+        let before = SessionRowLayout(session, readout: initialReadout, detail: .standard, section: "Ready", width: width)
+        var frozen = FrozenOrder(Metrics.groups([session]), now: justBefore)
+        frozen.sessionFits[session.id] = before.fit
+        let after = SessionRowLayout(session, readout: nextReadout, detail: .standard, section: "Ready",
+                                     frozen: frozen, width: width)
+        let natural = SessionRowLayout(session, readout: nextReadout, detail: .standard, section: "Ready", width: width)
+        #expect(before.ageWidth == 32)
+        #expect(after.ageWidth > before.ageWidth)
+        #expect(before.titleWidth - after.titleWidth == after.ageWidth - before.ageWidth)
+        #expect(before.fit.titleLines == 1 && natural.fit.titleLines == 2)
+        #expect(after.fit == before.fit && after.height == before.height)
+    }
+
+    @MainActor private func renderAgeFixture<V: View>(_ view: V) throws -> Shot {
+        let renderer = ImageRenderer(content: view.background(Color.black)
+            .environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark))
+        return Shot(try #require(renderer.cgImage))
+    }
+
     @MainActor @Test func hoveringLeavesSecondaryTextInPlace() throws {
         var session = AgentSession(id: "working", at: at(1))
         session.cwd = "/Projects/Bellhop"
@@ -201,7 +269,7 @@ import Testing
         if detail == .brief {
             #expect(RowText.sessionActivity(session, readout: readout, detail: detail) == nil)
         }
-        let layout = SessionRowLayout(session, detail: detail)
+        let layout = SessionRowLayout(session, readout: readout, detail: detail)
         let ui = IslandUI()
         ui.mode = .expanded
         ui.taskUsage = usage

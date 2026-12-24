@@ -182,7 +182,8 @@ struct HookRowModel: Equatable {
     var dot: StatusDot?
     var level: HookStatusLevel
     var switchOn: Bool
-    /// False while the status is unknown or a command runs: drawn at 40 % and not a target.
+    /// False is drawn at 40 % and is not a target. A hook switch waits while the status is unknown or a
+    /// command runs; an approval switch that is saved on never does.
     var switchEnabled: Bool
     var offersRepair: Bool
     /// Outdated but working: the quiet "Update" button, in the place Repair takes.
@@ -518,7 +519,7 @@ enum SystemRows {
     static let approvalCodexRestartFooter = "Restart Codex in VS Code or Terminal if it was open when you turned this on."
     static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
     static let approvalUnreachableReason = "Bellhop can’t receive requests. Switch off and on to retry."
-    private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. When the switch is available, turn it off and on."
+    private static let approvalUnreachableWhileDisabled = "Bellhop can’t receive requests. After the hook check, turn this off and on."
     private static let configuredApprovalAnswer = "Set to answer in Bellhop for new sessions"
     private static let configuredCodexApprovalAnswer = "Answer in Bellhop if the approval hook has loaded"
 
@@ -559,10 +560,11 @@ enum SystemRows {
         if state.approvalUnreachable, hook.condition != .notInstalled, hook.condition != .nameTaken {
             let reason = if command != nil || state.localApproval.busy(agent) {
                 "Bellhop can’t receive requests. Wait for the hook change to finish."
-            } else if !row.switchEnabled, hookRow(agent: agent, state).offersRepair {
+            } else if hooksAreOn(agent: agent, state) != true, hookRow(agent: agent, state).offersRepair {
                 "Bellhop can’t receive requests. Repair the hooks above first."
             } else {
-                row.switchEnabled && row.switchOn ? approvalUnreachableReason : approvalUnreachableWhileDisabled
+                hooksAreOn(agent: agent, state) == true && row.switchOn
+                    ? approvalUnreachableReason : approvalUnreachableWhileDisabled
             }
             return show(reason: reason, level: .secondary)
         }
@@ -595,7 +597,7 @@ enum SystemRows {
             return show(reason: "Another hook is already named bellhop.", level: .secondary)
         case .notInstalled:
             // Codex gives this status for any missing event hook, and the approval hook is a separate
-            // entry that may still run, unless hooks.json names no hook at all. With the listener down,
+            // entry that may still run, unless hooks.json names no Bellhop hook. With the listener down,
             // no request can arrive.
             if agent == .codex, !state.approvalUnreachable, !hook.absentFromFile {
                 return show("Bellhop availability unknown", reason: row.status, level: .secondary)
@@ -623,8 +625,9 @@ enum SystemRows {
         let agentName = name(agent, in: state.roster)
         let on = local.on.contains(agent)
         if local.running.contains(agent) {
+            // Turning on can be called off, since off is only a saved setting that the entry follows.
             return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
-                                switchOn: on, switchEnabled: false, offersRepair: false)
+                                switchOn: on, switchEnabled: on, offersRepair: false)
         }
         // A hooks command is rewriting the same file: the entry waits for it and for the change that
         // follows it. A switch that is on can still be turned off, because that is only a saved
@@ -633,12 +636,17 @@ enum SystemRows {
             return HookRowModel(status: "Waiting for \(agentName) hooks…", dot: nil, level: .tertiary,
                                 switchOn: on, switchEnabled: on, offersRepair: false)
         }
+        // Without the hooks a saved switch still shows on and can be turned off. Turning on needs them.
+        let canTurnOff = on && LocalApprovalSetting.agents.contains(agent)
         switch hooksAreOn(agent: agent, state) {
         case nil:
-            return checkingRow
+            var row = checkingRow
+            row.switchOn = canTurnOff
+            row.switchEnabled = canTurnOff
+            return row
         case false?:
             return HookRowModel(status: "Needs \(agentName) hooks", dot: nil, level: .tertiary,
-                                switchOn: false, switchEnabled: false, offersRepair: false)
+                                switchOn: canTurnOff, switchEnabled: canTurnOff, offersRepair: false)
         case true?:
             break
         }

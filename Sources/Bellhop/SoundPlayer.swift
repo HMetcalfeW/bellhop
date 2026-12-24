@@ -42,7 +42,7 @@ struct SoundGate {
         sounding = (moment.priority, t + lasting)
     }
 
-    /// Something other than a moment cut the sound off (a settings preview).
+    /// Clears the sounding moment when the output stops, keeping its cooldown.
     mutating func interrupted() { sounding = nil }
 
     private static func key(_ bucket: String, _ moment: SoundMoment) -> String {
@@ -91,17 +91,18 @@ final class SoundPlayer {
         guard let url = resolve(bucket: bucket, moment: moment) else {
             return rememberSilence(moment, because: .missingMedia)
         }
-        let t = now()
-        if let reason = gate.suppression(bucket: bucket, moment: moment, at: t) {
+        if let reason = gate.suppression(bucket: bucket, moment: moment, at: now()) {
             return rememberSilence(moment, because: reason)
         }
 
         let volume = settings.volume(for: moment)
         output.stop()
+        gate.interrupted()
         let lasting = output.play(PlayRequest(url: url, volume: volume))
         previewUntil = 0
         guard lasting > 0 else { return rememberSilence(moment, because: .playbackFailed) }
-        gate.started(bucket: bucket, moment: moment, at: t, lasting: lasting)
+        // Opening and preparing the audio can take longer than the sound itself.
+        gate.started(bucket: bucket, moment: moment, at: now(), lasting: lasting)
         store.lastSilentSound = volume == 0 ? SilentSound(moment: moment, reason: .zeroVolume) : nil
     }
 

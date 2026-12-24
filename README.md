@@ -46,8 +46,8 @@ Requires macOS 14 or later.
 
    Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
    pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself if Bellhop finds no connected agents. The setup guide helps you connect
-   Claude Code, Codex and Antigravity CLI.
+   opens by itself if Bellhop finds no connected agents (it stays closed if Antigravity’s hook status
+   cannot be read). The setup guide helps you connect Claude Code, Codex and Antigravity CLI.
 
 3. Click **Connect** beside each agent you use.
 
@@ -383,10 +383,12 @@ for each agent, and it needs that agent's hooks to be on first. Click the switch
 in the question that opens (**Cancel** or a second click closes it and changes nothing). Only a click
 or a VoiceOver press confirms **Turn On**; Return and Space on the switch open and close the question
 and never turn it on. Turning an agent's hooks off turns its switch off too, so putting the hooks back
-asks again. Bellhop
+asks again. A switch that is on can
+always be turned off, even while the agent's hooks are missing or still being checked. Bellhop
 adds one extra hook to that agent's settings. It applies to sessions started from now on, so
 restart the ones already open. Turning it off takes effect at once. The hook is removed a
-moment later, unless phone approval for that agent still needs it.
+moment later (after the status check, if that is still running), unless phone approval for that
+agent still needs it.
 
 **Review.** Choose **Review in Bellhop** on a Permission notification to open that exact request in
 place. Opening it leaves the request waiting. Choose **All Sessions** to return to the list without
