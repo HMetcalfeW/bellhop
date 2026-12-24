@@ -2192,7 +2192,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         let r = request("r1", session: "a")
         ui.approval = ApprovalDisplay(open: r, userOpened: true, armed: true)
         ui.hovered = lit ? .approvalCard : nil
-        return ApprovalCardView(request: r, display: ui.approval, session: session, labels: labels, ui: ui)
+        return ApprovalCardView(request: r, display: ui.approval, session: session, labels: labels, ui: ui, referenceDate: nil)
             .frame(width: 540)
             .background(Color.black)
             .environment(\.bellhopSnapshot, true)
