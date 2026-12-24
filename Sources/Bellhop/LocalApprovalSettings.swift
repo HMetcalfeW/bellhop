@@ -57,7 +57,8 @@ struct LocalApprovalControls {
 struct LocalApprovalState: Equatable {
     /// The saved setting, as the controller last read or wrote it.
     var on: Set<AgentID> = []
-    /// The hook entry is being changed and the row says so: the switch waits.
+    /// The hook entry is being changed and the row says so. The switch waits only while turning off;
+    /// turning on can be called off.
     var running: Set<AgentID> = []
     /// Any change of the hook entry in flight, shown or not (the one after a hooks command touches the
     /// entry without a word on the row). The agent's hook switch waits for it, because the installers
