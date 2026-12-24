@@ -435,7 +435,8 @@ import Testing
         #expect(RowText.sessionActivity(session, readout: failed, detail: .brief)?.text == "The network connection closed")
     }
 
-    @Test func tallDetailAddsOnlyItsOwnedSpaceToTheScrollableContent() throws {
+    @Test(arguments: AppearancePreferences.Detail.allCases)
+    func tallDetailAddsOnlyItsOwnedSpaceToTheScrollableContent(detail: AppearancePreferences.Detail) throws {
         var owner = AgentSession(id: "owner", at: at(2))
         owner.title = String(repeating: "Long task heading ", count: 24)
         owner.cwd = "/Projects/owner"
@@ -443,12 +444,77 @@ import Testing
         let sessions = [owner] + others
         let row = try #require(SessionReadout.make(sessions, now: at(5), home: "/").first)
         #expect(row.task?.count ?? 0 <= 120)
-        let open = [owner.id: SessionDetailLayout(row)]
-        let full = Metrics.contentHeight(sessions, [], detail: .detailed)
-        #expect(Metrics.contentHeight(sessions, [], detail: .detailed, sessionDetails: open)
-                    == full + open[owner.id]!.height)
-        #expect(Metrics.listHeight(sessions, [], detail: .detailed, sessionDetails: open) == Metrics.maxList)
-        #expect(Metrics.contentHeight(others, [], detail: .detailed, sessionDetails: open)
-                    == Metrics.contentHeight(others, [], detail: .detailed))
+        let disclosure = SessionDetailLayout(row)
+        let open = [owner.id: disclosure]
+        let reclaimed = detail == .detailed ? SessionRowLayout.line + SessionRowLayout.spacing : 0
+        let full = Metrics.contentHeight(sessions, [], detail: detail)
+        #expect(Metrics.contentHeight(sessions, [], detail: detail, sessionDetails: open)
+                    == full + disclosure.height - reclaimed)
+        #expect(Metrics.listHeight(sessions, [], detail: detail, sessionDetails: open) == Metrics.maxList)
+        #expect(Metrics.contentHeight(others, [], detail: detail, sessionDetails: open)
+                    == Metrics.contentHeight(others, [], detail: detail))
+        #expect(Metrics.contentHeight(sessions, [], detail: detail, sessionDetails: open, represented: [owner.id])
+                    == Metrics.contentHeight(others, [], detail: detail) + disclosure.height)
+    }
+
+    @MainActor @Test func theOpenDetailedRowLeavesContextToTheDisclosureAndKeepsBothTargets() async throws {
+        let now = at(5)
+        var session = AgentSession(id: "question", at: at(1))
+        session.cwd = "/Projects/Bellhop"
+        session.branch = "original-branch"
+        session.pullRequest = PullRequest(number: 27, isDraft: true,
+                                          url: try #require(URL(string: "https://github.com/o/r/pull/27")))
+        session.apply("SessionStart", ["session_title": "Check the open question", "model": "claude-sonnet-4-6"], at: at(2))
+        session.apply("PreToolUse", [
+            "tool_name": "AskUserQuestion",
+            "tool_input": ["questions": [["question": "Which fixture should I use?",
+                                           "options": [["label": "Legacy"], ["label": "Current"]]]]],
+        ], at: at(3))
+        let ui = IslandUI(appearance: IslandAppearance(AppearancePreferences(detail: .detailed)))
+        ui.mode = .expanded
+        ui.frozen = FrozenOrder(Metrics.groups([session]), detail: .detailed, now: now)
+
+        func capture() async throws -> (names: [String], row: CGRect, disclosure: CGRect) {
+            let size = Metrics.bodySize(.expanded, ui, [session], [], now: now)
+            let row = IslandTarget.jump(session.id)
+            let disclosure = IslandTarget.sessionDetails(session.id)
+            var frames: [TargetFrame] = []
+            let view = ExpandedView(sessions: [session], history: [], ui: ui, now: now, referenceDate: now)
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .coordinateSpace(name: IslandSpace.name)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.accessibilityEnabled, true)
+                .onPreferenceChange(TargetFramesKey.self) { frames = $0 }
+            let host = NSHostingView(rootView: view)
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            try await mainActorWait { frames.contains { $0.target == row } && frames.contains { $0.target == disclosure } }
+            return try withExtendedLifetime(window) {
+                (accessibleRowNames(in: host),
+                 try #require(frames.first { $0.target == row }?.rect),
+                 try #require(frames.first { $0.target == disclosure }?.rect))
+            }
+        }
+
+        let closed = try await capture()
+        #expect(closed.names.contains { $0.contains("Claude Code · original-branch · Sonnet 4.6") })
+        #expect(closed.names.contains("Collapsed"))
+
+        let leading = try #require(Metrics.leadingQuestion([session], frozen: ui.frozen))
+        ui.sessionDetails[session.id] = SessionDetailLayout(session: session, now: now, leadingQuestion: leading)
+        session.branch = "current-branch"
+        let open = try await capture()
+        #expect(open.names.contains { $0.contains("Claude Code · current-branch · Sonnet 4.6 · #27 draft") })
+        #expect(!open.names.contains { $0.contains("current-branch") && !$0.contains("#27 draft") })
+        #expect(open.names.contains { $0.contains("Legacy · Current") })
+        #expect(open.names.contains("Expanded"))
+        #expect(open.row.minY == closed.row.minY && open.row.width == closed.row.width)
+        #expect(open.row.height == closed.row.height - SessionRowLayout.line - SessionRowLayout.spacing)
+        #expect(open.disclosure == closed.disclosure)
+        #expect(open.disclosure.size == CGSize(width: SessionRowLayout.disclosureWidth, height: 28))
+        #expect(open.row.minY <= open.disclosure.minY && open.disclosure.maxY <= open.row.maxY)
+        #expect(!open.row.intersects(open.disclosure))
     }
 }

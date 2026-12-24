@@ -345,7 +345,8 @@ struct GlanceRows {
     let layouts: [String: SessionRowLayout]
     let leadingQuestion: QuestionIndex.Entry?
 
-    init(_ sessions: [AgentSession], detail: AppearancePreferences.Detail, frozen: FrozenOrder?, now: Date) {
+    init(_ sessions: [AgentSession], detail: AppearancePreferences.Detail, frozen: FrozenOrder?, now: Date,
+         sessionDetails: [String: SessionDetailLayout] = [:]) {
         groups = Metrics.groups(sessions, frozen: frozen)
         leadingQuestion = Metrics.leadingQuestion(sessions, frozen: frozen)
         let measured = SessionReadout.make(sessions, now: now, home: NSHomeDirectory())
@@ -356,7 +357,8 @@ struct GlanceRows {
             group.sessions.compactMap { session -> (String, SessionRowLayout)? in
                 guard let readout = readouts[session.id] else { return nil }
                 return (session.id, SessionRowLayout(session, readout: readout, detail: detail, section: group.title,
-                                                     frozen: frozen, promotesQuestion: leadingID == session.id))
+                                                     frozen: frozen, promotesQuestion: leadingID == session.id,
+                                                     detailsOpen: sessionDetails[session.id] != nil))
             }
         })
     }
@@ -587,7 +589,7 @@ enum Metrics {
                               detail: AppearancePreferences.Detail = .standard,
                               sessionDetails: [String: SessionDetailLayout] = [:],
                               represented: Set<String> = [], now: Date = .now, rows: GlanceRows? = nil) -> CGFloat {
-        let rows = rows ?? GlanceRows(ss, detail: detail, frozen: frozen, now: now)
+        let rows = rows ?? GlanceRows(ss, detail: detail, frozen: frozen, now: now, sessionDetails: sessionDetails)
         let groups = listGroups(rows.groups, represented: represented, frozen: frozen,
                                 agentTree: agentTree, sessionDetails: sessionDetails)
         let questionSection = questionControl(in: groups, live: ss)?.sectionID
@@ -835,7 +837,8 @@ struct IslandView: View {
         let signals = PinnedSignals.make(ui, snapshot: signalSnapshot)
         let brief = ReturnBriefPresentation.make(ui, store: store, snapshot: signalSnapshot)
         let showsRows = mode == .expanded && ui.permissionReview == nil && (ui.destination == .glance || ui.destination == .signals)
-        let rows = showsRows ? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now) : nil
+        let rows = showsRows ? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now,
+                                         sessionDetails: ui.sessionDetails) : nil
         let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
         let frame = CGSize(width: size.width + 2 * Metrics.ear(mode), height: size.height)
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
@@ -1527,7 +1530,8 @@ struct ExpandedView: View {
     var body: some View {
         let approvalDisplay = ui.approval
         let approval = ApprovalListPresentation(ui, sessions: sessions)
-        let rows = measuredRows ?? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now)
+        let rows = measuredRows ?? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now,
+                                              sessionDetails: ui.sessionDetails)
         let jumpOrder = rows.groups.flatMap { $0.sessions.map(\.id) }
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen,
