@@ -46,8 +46,8 @@ Requires macOS 14 or later.
 
    Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
    pill at the top of the main display on a Mac without one). The first time it runs, the island
-   opens by itself if Bellhop finds no connected agents. The setup guide helps you connect
-   Claude Code, Codex and Antigravity CLI.
+   opens by itself if Bellhop finds no connected agents (it stays closed if Antigravity’s hook status
+   cannot be read). The setup guide helps you connect Claude Code, Codex and Antigravity CLI.
 
 3. Click **Connect** beside each agent you use.
 

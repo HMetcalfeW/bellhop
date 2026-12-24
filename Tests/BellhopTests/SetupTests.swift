@@ -62,6 +62,87 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test(arguments: [
+        (HookState.Condition.partial, true),
+        (.untrusted, true),
+        (.trustUnknown, true),
+        (.failed(.read), true),
+        (.failed(.update), true),
+        (.nameTaken, true),
+        (.installed, false),
+        (.needsReload, false),
+        (.notInstalled, false),
+        (.unknown, false),
+    ])
+    func onlyARowWithSomethingToFixIsAProblem(condition: HookState.Condition, problem: Bool) throws {
+        let row = try #require(guide(inputs(codex: HookState(condition: condition))).rows.first { $0.agent == .codex })
+        #expect(row.isProblem == problem)
+        #expect(!row.isConnecting)
+    }
+
+    @Test func voiceOverNamesTheRowACommandEndedOnAndForgetsItWhenTheRowChanges() {
+        var connecting = inputs()
+        connecting.running = [.agy: .installing]
+        var voice = SetupVoiceOver(guide(connecting))
+        let failed = guide(inputs(agy: .nameTaken))
+        voice.show(failed)
+        #expect(voice.moves == 1)
+        #expect(voice.text == "Antigravity CLI: Another hook is already named bellhop. \(failed.accessibleLeadText)")
+        voice.show(failed)
+        #expect(voice.moves == 1, "the same guide again")
+        let cleared = guide(inputs(agy: .notInstalled))
+        voice.show(cleared)
+        #expect(voice.moves == 1 && voice.text == cleared.accessibleLeadText)
+    }
+
+    @Test func voiceOverDoesNotNameARowNoCommandWasRunningOn() {
+        var voice = SetupVoiceOver(guide(inputs()))
+        let failed = guide(inputs(agy: .nameTaken))
+        voice.show(failed)
+        #expect(voice.moves == 0 && voice.text == failed.accessibleLeadText)
+    }
+
+    @Test func voiceOverStaysPutWhileStatusReadsSettleTheLead() {
+        let checking = guide(inputs(codex: .unknown))
+        var voice = SetupVoiceOver(checking)
+        let settled = guide(inputs())
+        #expect(settled.accessibleLeadText != checking.accessibleLeadText)
+        voice.show(settled)
+        #expect(voice.moves == 0 && voice.text == settled.accessibleLeadText)
+    }
+
+    @Test func voiceOverStaysPutWhenAReadFailsAndRecovers() {
+        let settled = guide(inputs(done: true))
+        let unverified = guide(inputs(agy: .readFailed, done: true))
+        #expect(unverified.accessibleLeadText == "Couldn’t verify agent connections.")
+        var voice = SetupVoiceOver(settled)
+        voice.show(unverified)
+        #expect(voice.moves == 0 && voice.text == unverified.accessibleLeadText)
+        voice.show(settled)
+        #expect(voice.moves == 0 && voice.text == settled.accessibleLeadText)
+    }
+
+    @Test func voiceOverStaysPutWhenADisconnectRewordsTheLead() {
+        let connected = guide(inputs(claude: full))
+        let removing = guide(inputs(claude: full, running: [.claude: .removing]))
+        #expect(removing.accessibleLeadText != connected.accessibleLeadText)
+        var voice = SetupVoiceOver(connected)
+        voice.show(removing)
+        #expect(voice.moves == 0 && voice.text == removing.accessibleLeadText)
+    }
+
+    @Test(arguments: [
+        (full, 1),
+        (.updateFailed, 1),
+        // Neither connected nor something to fix: the button is simply back.
+        (none, 0),
+    ])
+    func voiceOverMovesWhenAConnectionEndsInSuccessOrAProblem(ended: HookState, moves: Int) {
+        var voice = SetupVoiceOver(guide(inputs(running: [.claude: .installing])))
+        voice.show(guide(inputs(claude: ended)))
+        #expect(voice.moves == moves)
+    }
+
+    @Test(arguments: [
         (full, HookState.notInstalled, HookState.notInstalled, "Start a new claude session to see it here."),
         (none, .notInstalled, .installed, "Start a new agy session to see it here."),
         (none, .installed, .notInstalled, "Start a new Codex session to see it here."),
@@ -318,6 +399,29 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(row(.agy, inputs()).controlLabel == "Connect Antigravity CLI")
         #expect(row(.agy, inputs(agy: .readFailed)).controlLabel == "Try again, Antigravity CLI")
         #expect(row(.agy, inputs(agy: .partial)).controlLabel == "Repair Antigravity CLI")
+    }
+
+    @Test func aLiveButtonIsEnabledAndInTheAccessibilityTree() {
+        #expect(row(.claude, inputs()).buttonAccess
+                == SetupButtonAccess(label: "Connect Claude Code", live: true, connecting: false))
+        let access = row(.codex, inputs(codex: .untrusted)).buttonAccess
+        #expect(access?.label == "Try again, Codex" && access?.enabled == true && access?.hidden == false)
+        #expect(row(.claude, inputs(claude: full)).buttonAccess == nil)
+    }
+
+    @Test(arguments: [(AgentID.claude, "Claude Code"), (.codex, "Codex"), (.agy, "Antigravity CLI")])
+    func aConnectingButtonStaysInTheTreeDisabledAndSaysSo(agent: AgentID, name: String) {
+        let connecting = row(agent, inputs(running: [agent: .installing]))
+        #expect(connecting.controlLabel == "Connecting \(name)")
+        #expect(connecting.buttonAccess?.label == "Connecting \(name)")
+        #expect(connecting.buttonAccess?.enabled == false)
+        #expect(connecting.buttonAccess?.hidden == false)
+        #expect(connecting.action == nil)
+    }
+
+    @Test func aButtonThatIsNotLiveForAnotherReasonIsHidden() {
+        let access = SetupButtonAccess(label: "Connect Codex", live: false, connecting: false)
+        #expect(!access.enabled && access.hidden)
     }
 
     @Test func theLiveTargetsAreTheLiveButtonsTopToBottom() {

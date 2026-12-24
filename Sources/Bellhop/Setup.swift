@@ -167,10 +167,37 @@ struct SetupRow: Equatable {
         if case .button(_, _, true) = control { .connect(agent) } else { nil }
     }
 
-    /// What VoiceOver reads for the button: "Connect Claude Code", "Try again, Codex".
+    var isConnecting: Bool {
+        if case .button(_, _, false) = control { true } else { false }
+    }
+
+    /// Something to fix. A Codex that only needs a restart is connected, so its amber dot is not one.
+    var isProblem: Bool { dot != nil && control != .connected }
+
+    /// What VoiceOver reads for the button: "Connect Claude Code", "Try again, Codex", "Connecting Codex".
     var controlLabel: String? {
         guard case .button(let kind, _, _) = control else { return nil }
+        if isConnecting { return "Connecting \(name)" }
         return kind == .tryAgain ? "Try again, \(name)" : "\(kind.label) \(name)"
+    }
+
+    var buttonAccess: SetupButtonAccess? {
+        guard case .button(_, _, let live) = control, let label = controlLabel else { return nil }
+        return SetupButtonAccess(label: label, live: live, connecting: isConnecting)
+    }
+}
+
+/// How the row's button meets accessibility. While its command runs it stays in the tree, disabled, so
+/// VoiceOver is not dropped from the button just pressed.
+struct SetupButtonAccess: Equatable {
+    var label: String
+    var enabled: Bool
+    var hidden: Bool
+
+    init(label: String, live: Bool, connecting: Bool) {
+        self.label = label
+        enabled = live
+        hidden = !live && !connecting
     }
 }
 
@@ -391,6 +418,38 @@ struct SetupGuide: Equatable {
         }
     }
 
+}
+
+// MARK: - VoiceOver
+
+/// What VoiceOver hears on the lead, and when it is taken there. Built from one guide to the next,
+/// since only the change says which row a command has just ended on.
+struct SetupVoiceOver: Equatable {
+    private(set) var guide: SetupGuide
+    /// The rows a command has just ended on in a problem, for as long as they read the same.
+    private var problems: [SetupRow] = []
+    /// Goes up each time VoiceOver should move to the lead.
+    private(set) var moves = 0
+
+    init(_ guide: SetupGuide) { self.guide = guide }
+
+    var text: String {
+        problems.map { "\($0.name): \($0.status). " }.joined() + guide.accessibleLeadText
+    }
+
+    mutating func show(_ next: SetupGuide) {
+        let connecting = Set(guide.rows.filter(\.isConnecting).map(\.agent))
+        // Only the end of a connection moves VoiceOver. A status read that settles by itself, or a
+        // command starting, rewords the lead under a user who is on some other control.
+        let ended = next.rows.filter { connecting.contains($0.agent) && ($0.control == .connected || $0.isProblem) }
+        if ended.isEmpty {
+            problems = problems.filter(next.rows.contains)
+        } else {
+            problems = ended.filter(\.isProblem)
+            moves += 1
+        }
+        guide = next
+    }
 }
 
 // MARK: - When the guide shows
