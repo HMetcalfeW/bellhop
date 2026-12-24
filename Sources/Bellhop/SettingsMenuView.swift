@@ -305,7 +305,8 @@ private struct HookQuestionView: View {
 
 /// The second group on the Hooks page: one switch for each agent, those that can answer in the island
 /// live and the rest dimmed with their reason. It reuses the hook rows' states, its confirm line and its
-/// click guard; a switch whose agent has no hooks is dimmed and is not a target.
+/// click guard. Without the agent's hooks only a switch that is off is dimmed and not a target: one saved
+/// on can still be turned off.
 private struct ApprovalGroup: View {
     let model: SettingsModel
     let ui: IslandUI
