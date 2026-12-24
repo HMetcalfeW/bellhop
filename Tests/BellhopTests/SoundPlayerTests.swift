@@ -9,12 +9,18 @@ final class RecordingOutput: SoundOutput {
     var events: [Event] = []
     /// File lengths, by file name; anything else is half a second.
     var durations: [String: TimeInterval] = [:]
+    private let prepare: () -> Void
+
+    init(prepare: @escaping () -> Void = {}) {
+        self.prepare = prepare
+    }
 
     var plays: [PlayRequest] {
         events.compactMap { if case .play(let r, _) = $0 { r } else { nil } }
     }
 
     func play(_ r: PlayRequest) -> TimeInterval {
+        prepare()
         let length = SoundPlayer.plan(for: r, fileDuration: durations[r.url.lastPathComponent] ?? 0.5)?.length ?? 0
         events.append(.play(r, length))
         return length
@@ -169,13 +175,13 @@ final class Clock {
     }
 
     private func rig(tones: [String] = ["Glass", "Tink", "Basso", "Ping", "Pop", "Sosumi", "Submarine", "Bottle", "Funk", "Hero"],
-                     legacy: Bool? = nil) -> Rig {
+                     legacy: Bool? = nil, preparationTime: TimeInterval = 0) -> Rig {
         let dir = soundToneRoot(tones.map { "\($0).aiff" })
         let lib = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: dir)])
         let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
                                        legacySound: { legacy })
-        let output = RecordingOutput()
         let clock = Clock()
+        let output = RecordingOutput { clock.t += preparationTime }
         let player = SoundPlayer(store: store, library: lib, output: output, now: { clock.t })
         return Rig(player: player, output: output, store: store, clock: clock, dir: dir)
     }
@@ -293,6 +299,23 @@ final class Clock {
         #expect(r.output.plays.count == 1)
     }
 
+    @Test func cooldownStartsAfterSlowPreparation() throws {
+        let r = rig(preparationTime: 11)
+        r.player.play(agent: "claude", moment: .finished)
+
+        r.player.play(agent: "claude", moment: .finished)
+        try #require(r.output.plays.count == 1)
+        #expect(r.store.lastSilentSound?.reason == .cooldown)
+
+        r.clock.t += 9.75
+        r.player.play(agent: "claude", moment: .finished)
+        #expect(r.output.plays.count == 1)
+
+        r.clock.t += 0.25
+        r.player.play(agent: "claude", moment: .finished)
+        #expect(r.output.plays.count == 2)
+    }
+
     @Test func finishedDoesNotCutOffNeedsYouButNeedsYouReplacesFinished() {
         let r = rig()
         r.output.durations["Ping.aiff"] = 2
@@ -307,6 +330,24 @@ final class Clock {
         r.player.play(agent: "claude", moment: .attention)      // replaces
         #expect(r.output.plays.map { $0.url.lastPathComponent }.suffix(2) == ["Tink.aiff", "Glass.aiff"])
         if case .stop = r.output.events[r.output.events.count - 2] {} else { Issue.record("expected a stop before the replacing play") }
+    }
+
+    @Test func finishedWaitsForNeedsYouToEndAfterSlowPreparation() throws {
+        let r = rig(preparationTime: 1)
+        r.player.play(agent: "codex", moment: .attention)
+        let sounding = r.output.events
+
+        r.player.play(agent: "claude", moment: .finished)
+        try #require(r.output.events == sounding)
+        #expect(r.store.lastSilentSound?.reason == .higherPriority)
+
+        r.clock.t += 0.25
+        r.player.play(agent: "claude", moment: .finished)
+        #expect(r.output.events == sounding)
+
+        r.clock.t += 0.25
+        r.player.play(agent: "claude", moment: .finished)
+        #expect(r.output.plays.map { $0.url.lastPathComponent } == ["Ping.aiff", "Tink.aiff"])
     }
 
     @Test func aPreviewIgnoresEnabledAndTheGate() {
@@ -387,13 +428,36 @@ final class Clock {
     }
 
     @Test func aFailedPlayDoesNotStampTheCooldown() {
-        let r = rig()
+        let r = rig(preparationTime: 1)
         r.output.durations["Tink.aiff"] = 0                     // the output reports nothing started
         r.player.play(agent: "claude", moment: .finished)
+        #expect(r.store.lastSilentSound?.reason == .playbackFailed)
         r.output.durations["Tink.aiff"] = 1
         r.player.play(agent: "claude", moment: .finished)
         #expect(r.output.plays.count == 2)
         #expect(r.output.plays.last.map { SoundPlayer.plan(for: $0, fileDuration: 1)?.length } == 1)
+    }
+
+    @Test func aFailedReplacementClearsSoundingPriorityAndKeepsTheOriginalCooldown() throws {
+        let r = rig()
+        r.output.durations["Ping.aiff"] = 2
+        r.player.play(agent: "codex", moment: .attention)
+
+        r.output.durations["Glass.aiff"] = 0
+        r.player.play(agent: "claude", moment: .attention)
+        #expect(r.store.lastSilentSound?.reason == .playbackFailed)
+
+        r.player.play(agent: "claude", moment: .finished)
+        try #require(r.output.plays.map { $0.url.lastPathComponent } == ["Ping.aiff", "Glass.aiff", "Tink.aiff"])
+
+        r.player.play(agent: "codex", moment: .attention)
+        #expect(r.output.plays.count == 3)
+        #expect(r.store.lastSilentSound?.reason == .cooldown)
+
+        r.output.durations["Glass.aiff"] = 0.5
+        r.player.play(agent: "claude", moment: .attention)
+        #expect(r.output.plays.count == 4)
+        #expect(r.store.lastSilentSound == nil)
     }
 
     @Test func warmUpNeverPlays() {
