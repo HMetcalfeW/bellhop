@@ -121,7 +121,7 @@ import Testing
     }
 
     private func makeOutputDirectory() throws -> URL {
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-legend-\(UUID())", isDirectory: true)
+        let out = TestEnv.support.appendingPathComponent("legend-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         return out
     }
