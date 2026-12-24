@@ -182,7 +182,8 @@ struct HookRowModel: Equatable {
     var dot: StatusDot?
     var level: HookStatusLevel
     var switchOn: Bool
-    /// False while the status is unknown or a command runs: drawn at 40 % and not a target.
+    /// False is drawn at 40 % and is not a target. A hook switch waits while the status is unknown or a
+    /// command runs; an approval switch that is saved on never does.
     var switchEnabled: Bool
     var offersRepair: Bool
     /// Outdated but working: the quiet "Update" button, in the place Repair takes.
