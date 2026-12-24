@@ -30,6 +30,7 @@ private final class Rig {
     let loginNeedsApproval = Box(false)
     let loginOffered: Box<Bool>
     private let claudeAtStart: (Int32, String)
+    private let agyAtStart: Int32
     private let codexFile: URL
     let saves = Box<[Bool]>([])
     let clock = Box<TimeInterval>(1_000)
@@ -40,10 +41,12 @@ private final class Rig {
     /// `startStatus` is what `bellhop-hook status` answers at launch: by default 13 of 13 when the
     /// presence says Claude has the hook, none otherwise. A presence with no matching status is a stale entry.
     init(stored: Bool? = nil, presence: HookPresence = HookPresence(), history: [HistoryEntry] = [],
-         restoredSession: Bool = false, startStatus: Int? = nil, loginOffered: Bool = false, loginOn: Bool = false) {
+         restoredSession: Bool = false, startStatus: Int? = nil, agyAtStart: Int32 = 1, agyAnswersSynchronously: Bool = false,
+         loginOffered: Bool = false, loginOn: Bool = false) {
         _ = TestEnv.support
         let status = startStatus ?? (presence.claude ? 13 : 0)
         claudeAtStart = (status == 13 ? 0 : 1, Rig.status(status))
+        self.agyAtStart = agyAtStart
         self.loginOffered = Box(loginOffered)
         self.loginOn.value = loginOn
         let codexFile = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-codex-\(UUID().uuidString).json")
@@ -65,7 +68,11 @@ private final class Rig {
         let (runs, pending) = (runs, pending)
         c.runHooks = { command, completion in
             runs.value.append(command)
-            pending.value.append((command, completion))
+            if command == "agy-status" && agyAnswersSynchronously {
+                completion(agyAtStart, "")
+            } else {
+                pending.value.append((command, completion))
+            }
         }
         let (presenceBox, storedBox, foundBox, saves, opened, clock) = (self.presence, self.stored, found, saves, opened, clock)
         c.hookPresence = { presenceBox.value }
@@ -103,7 +110,7 @@ private final class Rig {
         settleLaunch()
     }
 
-    /// What `show()` does, in its order: both status reads, then `startSetup`.
+    /// What `show()` does, in its order: status reads, then `startSetup`.
     func launch() {
         c.runSettingsEffect(.refreshHookStatus)
         c.startSetup()
@@ -111,6 +118,7 @@ private final class Rig {
 
     func settleLaunch() {
         while pending.value.contains(where: { $0.0 == "status" }) { answer("status", code: claudeAtStart.0, output: claudeAtStart.1) }
+        while pending.value.contains(where: { $0.0 == "agy-status" }) { answer("agy-status", code: agyAtStart) }
         while let index = codexPending.value.firstIndex(where: { $0.0 == "codex-status" }) {
             codexPending.value.remove(at: index).1(0, "")
         }
@@ -248,12 +256,252 @@ private final class Rig {
         // show() asks for the statuses; startSetup and the launch auto-open do not ask again.
         let open = Rig()
         open.launch()
-        #expect(open.ui.mode == .expanded)
-        #expect(open.count("status") == 1)
-        let quiet = Rig(stored: true, presence: HookPresence(claude: true))
+        #expect(open.ui.mode == .collapsed)
+        #expect(open.stored.value == nil)
+        #expect(open.row(.agy)?.status == "Checking…" && open.row(.agy)?.action == nil)
+        open.answer("agy-status", code: 1)
+        #expect(open.ui.mode == .expanded && open.stored.value == false)
+        #expect(open.runs.value == ["status", "agy-status"])
+        #expect(open.codexRuns.value.isEmpty, "Codex’s file check found nothing to ask about")
+        let quiet = Rig(stored: true, presence: HookPresence(claude: true, codex: true))
         quiet.launch()
-        #expect(quiet.count("status") == 1)
+        #expect(quiet.runs.value == ["status", "agy-status"])
+        #expect(quiet.codexRuns.value == ["codex-status"])
         #expect(quiet.ui.mode == .collapsed)
+    }
+
+    @Test(arguments: [Bool?.none, .some(false), .some(true)], [false, true])
+    func anExistingAntigravityHookKeepsLaunchCollapsed(stored: Bool?, synchronous: Bool) {
+        for exit in [Int32(0), 2] {
+            verifyExistingAntigravityLaunch(stored: stored, exit: exit, synchronous: synchronous)
+        }
+    }
+
+    private func verifyExistingAntigravityLaunch(stored: Bool?, exit: Int32, synchronous: Bool) {
+        let rig = Rig(stored: stored, agyAtStart: exit, agyAnswersSynchronously: synchronous)
+        rig.launch()
+        if !synchronous {
+            rig.answer("status", code: 1, output: Rig.status(0))
+            rig.answer("agy-status", code: exit)
+        }
+        #expect(rig.ui.mode == .collapsed)
+        #expect(rig.stored.value == (stored ?? true))
+        #expect(rig.saves.value == (stored == nil ? [true] : []))
+        #expect(rig.runs.value == ["status", "agy-status"])
+        #expect(rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
+        if stored == false {
+            rig.openByClick()
+            #expect(rig.row(.agy)?.control == (exit == 0 ? .connected : .button(.repair, .group, live: true)))
+            #expect(rig.c.keyRows().contains(.setup(.toggleLogin)) == (exit == 0))
+            #expect(rig.count("agy-status") == 2, "only the manual open starts another read")
+        } else {
+            #expect(rig.guide == nil)
+            rig.openByClick()
+            #expect(rig.count("agy-status") == 1, "the ordinary empty view starts no read")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func anAbsentAntigravityHookResolvesLaunchOnceInEitherResponseOrder(synchronous: Bool) {
+        let rig = Rig(agyAnswersSynchronously: synchronous)
+        rig.launch()
+        if !synchronous { rig.answer("agy-status", code: 1) }
+        #expect(rig.saves.value == [false])
+        #expect(rig.ui.mode == .expanded && rig.panel.keyRequests == 0)
+        rig.answer("status", code: 1, output: Rig.status(0))
+        #expect(rig.saves.value == [false] && rig.count("agy-status") == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func aLateClaudeReadFailureUpdatesTheGuideWithoutReopening(dismissed: Bool) {
+        let rig = Rig()
+        rig.launch()
+        rig.answer("agy-status", code: 1)
+        #expect(rig.ui.mode == .expanded && rig.saves.value == [false])
+        let agy = rig.row(.agy)
+        let codex = rig.row(.codex)
+        if dismissed { rig.c.set(.collapsed) }
+
+        rig.answer("status", code: 1)
+        #expect(rig.row(.claude)?.status == "Couldn’t read ~/.claude/settings.json")
+        #expect(rig.row(.claude)?.control == .button(.tryAgain, .primary, live: true))
+        #expect(rig.guide?.link.action == .openTroubleshooting)
+        #expect(rig.row(.agy) == agy && rig.row(.codex) == codex)
+        #expect(rig.ui.mode == (dismissed ? .collapsed : .expanded) && rig.panel.keyRequests == 0)
+        #expect(rig.saves.value == [false] && rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
+        #expect(rig.runs.value == ["status", "agy-status"] && rig.codexRuns.value.isEmpty)
+    }
+
+    @Test func anInconclusiveAntigravityReadOffersTroubleshootingWithoutOpening() {
+        let rig = Rig(agyAtStart: 5)
+        rig.start()
+        #expect(rig.saves.value.isEmpty && rig.stored.value == nil)
+        #expect(rig.ui.mode == .collapsed)
+        #expect(rig.guide?.link.action == .openTroubleshooting)
+        #expect(rig.row(.agy)?.control == .button(.tryAgain, .primary, live: true))
+        rig.c.runSettingsEffect(.refreshHookStatus)
+        rig.answer("agy-status", code: 1)
+        #expect(rig.ui.mode == .collapsed && rig.saves.value.isEmpty)
+    }
+
+    @Test(arguments: [Int32(1), 0])
+    func aFailedClaudeReadLeavesAbsenceForAntigravityToSettle(exit: Int32) {
+        let rig = Rig()
+        rig.launch()
+        rig.answer("status", code: 1)
+        #expect(rig.c.sharedHooks.states[.claude]?.condition == .failed(.read))
+        #expect(rig.saves.value.isEmpty)
+
+        rig.answer("agy-status", code: exit)
+        #expect(rig.runs.value == ["status", "agy-status"])
+        if exit == 0 {
+            #expect(rig.ui.mode == .collapsed)
+            #expect(rig.saves.value == [true] && rig.guide == nil)
+        } else {
+            #expect(rig.ui.mode == .expanded && rig.panel.keyRequests == 0)
+            #expect(rig.saves.value == [false])
+            #expect(rig.row(.claude)?.control == .button(.tryAgain, .primary, live: true))
+            #expect(rig.guide?.link.action == .openTroubleshooting)
+        }
+    }
+
+    @Test(arguments: [Int32(1), 0, 2, 5])
+    func theLaunchDecisionIsTheSameWhicheverStatusAnswersFirst(agy: Int32) {
+        func settle(claudeFirst: Bool) -> (IslandMode, [Bool], [SetupRow]?) {
+            let rig = Rig()
+            rig.launch()
+            if claudeFirst { rig.answer("status", code: 1) }
+            rig.answer("agy-status", code: agy)
+            if !claudeFirst { rig.answer("status", code: 1) }
+            return (rig.ui.mode, rig.saves.value, rig.guide?.rows)
+        }
+        let claudeFirst = settle(claudeFirst: true)
+        let agyFirst = settle(claudeFirst: false)
+        #expect(claudeFirst.0 == agyFirst.0)
+        #expect(claudeFirst.1 == agyFirst.1)
+        #expect(claudeFirst.2 == agyFirst.2)
+        #expect(claudeFirst.0 == (agy == 1 ? .expanded : .collapsed))
+        #expect(claudeFirst.1 == (agy == 1 ? [false] : agy == 5 ? [] : [true]))
+    }
+
+    @Test(arguments: [HookPresence(claude: true), HookPresence(codex: true)])
+    func aFailedReadOfAHookTheSettingsMentionStillCountsAsPresent(presence: HookPresence) {
+        let rig = Rig(presence: presence)
+        // The failure is in before setup first looks.
+        rig.c.runSettingsEffect(.refreshHookStatus)
+        if presence.claude { rig.answer("status", code: 1) } else { rig.answerCodex(1) }
+        rig.c.startSetup()
+        rig.answer("agy-status", code: 1)
+        #expect(rig.saves.value == [true] && rig.ui.mode == .collapsed)
+    }
+
+    @Test func aConnectionAfterAnInconclusiveReadWaitsForTheFirstSessionAcrossRelaunch() {
+        let rig = Rig(agyAtStart: 5)
+        rig.start()
+        rig.openByClick()
+        rig.settleLaunch()
+        #expect(rig.stored.value == nil && rig.saves.value.isEmpty)
+        #expect(rig.row(.agy)?.control == .button(.tryAgain, .primary, live: true))
+
+        rig.connect(.agy)
+        rig.answer("agy-install")
+        rig.answer("agy-status", code: 0)
+        #expect(rig.row(.agy)?.control == .connected)
+        #expect(rig.saves.value == [false])
+        #expect(rig.loginCalls.value == [true])
+
+        let relaunched = Rig(stored: rig.stored.value, agyAtStart: 0, loginOffered: rig.loginOffered.value)
+        relaunched.start()
+        #expect(relaunched.ui.mode == .collapsed && !relaunched.c.setupDone)
+        #expect(relaunched.guide?.state == .connectedWaiting)
+        #expect(relaunched.saves.value.isEmpty && relaunched.loginCalls.value.isEmpty)
+        relaunched.liveSession("first-agy", agent: "agy")
+        #expect(relaunched.saves.value == [true] && relaunched.c.setupDone)
+        #expect(relaunched.ui.mode == .peek && relaunched.ui.peekID == "first-agy" && relaunched.c.peekFuseArmed)
+    }
+
+    @Test func repairingFromTheGuideAfterAnInconclusiveReadPreservesCompletedSetup() {
+        let rig = Rig(stored: true, agyAtStart: 5)
+        rig.start()
+        rig.openByClick()
+        rig.settleLaunch()
+        #expect(rig.row(.agy)?.control == .button(.tryAgain, .primary, live: true))
+
+        rig.connect(.agy)
+        rig.answer("agy-install")
+        rig.answer("agy-status", code: 0)
+        #expect(rig.c.sharedHooks.states[.agy]?.condition == .installed && rig.guide == nil)
+        #expect(rig.stored.value == true && rig.saves.value.isEmpty)
+        #expect(rig.loginCalls.value.isEmpty)
+    }
+
+    @Test func closingTheIslandWhileLaunchIsPendingCancelsTheDelayedOpen() {
+        let rig = Rig()
+        rig.launch()
+        rig.openByClick()
+        rig.c.set(.collapsed)
+        rig.settleLaunch()
+        #expect(rig.ui.mode == .collapsed && rig.saves.value == [false])
+    }
+
+    @Test func openingAMenuWhileLaunchIsPendingCancelsTheDelayedOpen() {
+        let rig = Rig()
+        var menus = 0
+        rig.c.presentSettingsMenu = { _ in menus += 1 }
+        rig.launch()
+        rig.c.statusItemClicked(secondary: true)
+        #expect(menus == 1)
+        rig.settleLaunch()
+        #expect(rig.ui.mode == .collapsed && rig.saves.value == [false])
+    }
+
+    @Test func aLiveReceiptWithNoSessionRowCancelsTheDelayedOpen() {
+        let rig = Rig()
+        rig.launch()
+        // A Codex worker's event confirms the hook works without adding a row or finishing setup.
+        var worker = envelope("SubagentStart", session: "root", ts: 1,
+                              extra: ["agent_id": "worker", "turn_id": "turn"])
+        worker["agent"] = "codex"
+        rig.c.store.ingest(worker)
+        #expect(rig.c.store.liveHookAgents == [.codex] && rig.c.store.sessions.isEmpty)
+        #expect(!rig.c.setupDone)
+        rig.settleLaunch()
+        #expect(rig.ui.mode == .collapsed && rig.saves.value == [false])
+    }
+
+    @Test func aGuidedInstallWhileLaunchIsPendingWaitsForTheFirstSession() {
+        let rig = Rig()
+        rig.launch()
+        rig.openByClick()
+        #expect(rig.count("agy-status") == 2, "launch and manual open each request a status")
+        rig.connect(.codex)
+        #expect(rig.saves.value == [false], "the guide stays incomplete across a relaunch")
+        rig.answerCodex(0)
+
+        #expect(rig.row(.codex)?.control == .connected)
+        #expect(rig.guide?.login?.on == true)
+        #expect(rig.loginCalls.value == [true] && rig.loginOffered.value)
+        #expect(rig.count("agy-status") == 2)
+        rig.answer("agy-status", code: 1)
+        rig.answer("agy-status", code: 1)
+        #expect(rig.c.sharedHooks.states[.agy]?.condition == .notInstalled)
+        #expect(rig.saves.value == [false] && !rig.c.setupDone)
+        #expect(rig.loginCalls.value == [true])
+
+        rig.c.set(.collapsed)
+        rig.liveSession("first-codex", agent: "codex")
+        #expect(rig.saves.value == [false, true] && rig.c.setupDone)
+        #expect(rig.ui.mode == .peek && rig.ui.peekID == "first-codex" && rig.c.peekFuseArmed)
+    }
+
+    @Test func aLiveSessionWhileLaunchIsPendingStillPeeksAndFinishesSetup() {
+        let rig = Rig()
+        rig.launch()
+        rig.liveSession("first-agy", agent: "agy")
+        #expect(rig.ui.mode == .peek && rig.ui.peekID == "first-agy")
+        #expect(rig.saves.value == [true])
+        rig.settleLaunch()
+        #expect(rig.ui.mode == .peek && rig.saves.value == [true])
     }
 
     @Test func startSetupAloneStartsNoProcess() {
@@ -267,7 +515,7 @@ private final class Rig {
         rig.start()
         rig.c.set(.collapsed)
         rig.c.set(.expanded, opener: .hover)
-        #expect(rig.count("status") == 1)
+        #expect(rig.runs.value == ["status", "agy-status"])
     }
 
     @Test func aPartialInstallLeavesTheGuideUpOfferingRepair() {
@@ -276,7 +524,7 @@ private final class Rig {
         rig.start()
         #expect(rig.c.sharedHooks.states[.claude] == .counted(9, of: 13))
         #expect(rig.guide == nil)
-        #expect(!SetupInputs(hooks: [.claude: rig.c.sharedHooks.states[.claude] ?? HookState()]).claudeConnected)
+        #expect(!SetupInputs.connected(rig.c.sharedHooks.states[.claude] ?? HookState(), for: .claude))
     }
 
     @Test func aControllerThatNeverStartedSetupDoesNoFirstRunWork() {
@@ -291,7 +539,7 @@ private final class Rig {
         let rig = Rig()
         rig.found.value = [.claude]
         rig.start()
-        #expect(rig.guide?.leadText == "Found Claude Code on this Mac. Connect it to see its sessions here.")
+        #expect(rig.guide?.leadText == "Found Claude Code on this Mac.")
         #expect(rig.row(.codex)?.status == "Not found on this Mac")
         #expect(rig.row(.codex)?.action == .connect(.codex), "a missed agent still has a button")
     }
@@ -312,6 +560,56 @@ private final class Rig {
         #expect(rig.guide?.state == .connecting)
     }
 
+    @Test func connectingAntigravityWaitsForExactStatusAndThenUsesTheLiveReceipt() {
+        let rig = Rig()
+        rig.found.value.insert(.agy)
+        rig.start()
+        #expect(rig.row(.agy)?.status == "Adds the “bellhop” hook to ~/.gemini/config/hooks.json")
+        rig.connect(.agy)
+        rig.connect(.agy)
+        #expect(rig.runs.value == ["agy-install"])
+        rig.answer("agy-install")
+        #expect(rig.runs.value == ["agy-install", "agy-status"])
+        #expect(rig.row(.agy)?.status == "Connecting…")
+        #expect(rig.loginCalls.value.isEmpty)
+        rig.answer("agy-status")
+        #expect(rig.guide?.leadText == "Start a new agy session to see it here.")
+        #expect(rig.row(.agy)?.control == .connected)
+        #expect(rig.row(.agy)?.status == "Waiting for the first event…")
+        #expect(rig.loginCalls.value == [true])
+
+        rig.liveSession("connected-agy", agent: "agy")
+        #expect(rig.c.store.liveHookAgents.contains(.agy))
+        #expect(rig.c.setupDone && rig.guide == nil)
+    }
+
+    @Test func repairingAntigravityRestoresTheConnectedRow() {
+        let rig = Rig(stored: false, agyAtStart: 2)
+        rig.start()
+        rig.openByClick()
+        rig.settleLaunch()
+        #expect(rig.row(.agy)?.control == .button(.repair, .group, live: true))
+        #expect(rig.row(.agy)?.dot == .amber)
+        rig.connect(.agy)
+        rig.answer("agy-install")
+        rig.answer("agy-status")
+        #expect(rig.row(.agy)?.control == .connected)
+        #expect(rig.stored.value == false && rig.saves.value.isEmpty)
+    }
+
+    @Test func anAntigravityConflictShowsTroubleshootingAndRejectsAStaleConnect() {
+        let rig = Rig()
+        rig.start()
+        rig.connect(.agy)
+        rig.answer("agy-install", code: 6)
+        #expect(rig.row(.agy)?.status == "Another hook is already named bellhop")
+        #expect(rig.row(.agy)?.dot == .red && rig.row(.agy)?.action == nil)
+        #expect(rig.guide?.state == .failed && rig.guide?.link.action == .openTroubleshooting)
+        #expect(rig.loginCalls.value.isEmpty)
+        rig.connect(.agy)
+        #expect(rig.runs.value == ["agy-install"])
+    }
+
     @Test func aSecondConnectWhileOneRunsStartsNothing() {
         let rig = Rig()
         rig.start()
@@ -330,7 +628,7 @@ private final class Rig {
         #expect(rig.row(.claude)?.status == "Connecting…", "still running until the read answers")
         rig.answer("status", output: Rig.status(13))
         let guide = rig.guide
-        #expect(guide?.leadText == "Connected. Start a new claude session in a terminal and it appears here.")
+        #expect(guide?.leadText == "Start a new claude session to see it here.")
         #expect(guide?.footer == "Sessions that were already open won’t show until you restart them.")
         #expect(guide?.rows.first?.control == .connected)
         #expect(guide?.rows.first?.status == "Waiting for the first event…")
@@ -395,7 +693,7 @@ private final class Rig {
         #expect(rig.guide?.state == .failed)
         #expect(rig.guide?.footer == "Bellhop couldn’t reach Codex to confirm trust. Try again, or see")
         #expect(rig.guide?.link.action == .openTroubleshooting)
-        #expect(rig.guide?.leadText.hasPrefix("Connected.") == false)
+        #expect(rig.guide?.leadText == "Connect the agents you use on this Mac.")
         #expect(rig.guide?.login == nil, "nothing is connected, so no login switch")
         #expect(rig.loginCalls.value.isEmpty)
         rig.connect(.codex)  // Try Again is the same action
@@ -409,7 +707,7 @@ private final class Rig {
         rig.answerCodex(2)
         #expect(rig.row(.codex)?.control == .button(.tryAgain, .primary, live: true))
         #expect(rig.guide?.footer == "Try again. If it stays untrusted, see")
-        #expect(!(rig.guide?.leadText.hasPrefix("Connected.") ?? true))
+        #expect(rig.guide?.leadText == "Connect the agents you use on this Mac.")
     }
 
     @Test func codexExit5GivesItsRedRowWhileAConnectedClaudeRowIsUnchanged() {
@@ -422,9 +720,21 @@ private final class Rig {
         rig.connect(.codex)
         rig.answerCodex(5)
         #expect(rig.row(.codex)?.dot == .red)
+        #expect(rig.row(.codex)?.status == "Couldn’t read or write ~/.codex/hooks.json")
         #expect(rig.row(.codex)?.control == .button(.tryAgain, .primary, live: true))
         #expect(rig.row(.claude) == claudeBefore)
-        #expect(rig.guide?.footer == "Check that ~/.codex/hooks.json is valid JSON and writable, then try again.")
+        #expect(rig.guide?.footer == "Check that hooks.json is readable, writable and valid JSON.")
+    }
+
+    @Test func antigravityInstallExit5OffersTheFileFailureAndRetry() {
+        let rig = Rig()
+        rig.start()
+        rig.connect(.agy)
+        rig.answer("agy-install", code: 5)
+        #expect(rig.row(.agy)?.dot == .red)
+        #expect(rig.row(.agy)?.status == "Couldn’t read or write ~/.gemini/config/hooks.json")
+        #expect(rig.row(.agy)?.control == .button(.tryAgain, .primary, live: true))
+        #expect(rig.guide?.footer == "Check that hooks.json is readable, writable and valid JSON.")
     }
 
     @Test func aParseFailureGivesTheRedRowTheJSONFooterAndTryAgainAndSetupStaysNotDone() {
@@ -525,6 +835,33 @@ private final class Rig {
         #expect(rig.row(.codex)?.control == .connected)
     }
 
+    @Test(arguments: [false, true])
+    func anInstallFromAgentConnectionsPreservesFirstRunAcrossRelaunch(afterFailedRead: Bool) {
+        let rig = Rig(agyAtStart: afterFailedRead ? 5 : 1)
+        rig.launch()
+        if afterFailedRead { rig.settleLaunch() }
+        #expect(rig.stored.value == nil && rig.saves.value.isEmpty)
+
+        rig.openByClick()
+        rig.c.perform(.settings(.openHooks))
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        rig.answerCodex(0)
+        rig.settleLaunch()
+        #expect(rig.row(.codex)?.control == .connected)
+        #expect(rig.saves.value == [false] && !rig.c.setupDone)
+        #expect(rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
+
+        let relaunched = Rig(stored: rig.stored.value, presence: HookPresence(codex: true))
+        relaunched.start()
+        #expect(relaunched.ui.mode == .collapsed && !relaunched.c.setupDone)
+        #expect(relaunched.guide?.state == .connectedWaiting)
+        #expect(relaunched.saves.value.isEmpty && relaunched.loginCalls.value.isEmpty && !relaunched.loginOffered.value)
+        relaunched.liveSession("first-codex", agent: "codex")
+        #expect(relaunched.saves.value == [true] && relaunched.c.setupDone)
+        #expect(relaunched.ui.mode == .peek && relaunched.ui.peekID == "first-codex" && relaunched.c.peekFuseArmed)
+        #expect(relaunched.loginCalls.value.isEmpty && !relaunched.loginOffered.value)
+    }
+
     @Test func anInstallDoneOutsideTheAppIsSeenOnTheNextOpen() {
         let rig = Rig(stored: false, presence: HookPresence(claude: true))
         rig.start()
@@ -532,7 +869,7 @@ private final class Rig {
         rig.openByClick()
         #expect(rig.count("status") == 1, "the guide is live, so opening reads the agents again")
         rig.answer("status", output: Rig.status(13))
-        #expect(rig.guide?.leadText.hasPrefix("Connected.") == true)
+        #expect(rig.guide?.leadText == "Start a new claude session to see it here.")
         rig.c.set(.collapsed)
         rig.c.set(.expanded, opener: .click)
         #expect(rig.count("status") == 2)
@@ -542,7 +879,7 @@ private final class Rig {
         let rig = Rig(stored: false, presence: HookPresence())
         rig.found.value = []
         rig.start()
-        #expect(rig.guide?.leadText.hasPrefix("No agent found") == true)
+        #expect(rig.guide?.leadText == "Install an agent, then connect it here.")
         rig.found.value = [.claude]
         rig.openByClick()
         #expect(rig.guide?.leadText.hasPrefix("Found Claude Code") == true)
@@ -573,6 +910,18 @@ private final class Rig {
         #expect(rig.row(.claude)?.control == .button(.connect, .primary, live: true))
     }
 
+    @Test func removingTheLastAntigravityHookBringsBackTheReturningGuide() {
+        let rig = Rig(agyAtStart: 0)
+        rig.start()
+        #expect(rig.stored.value == true && rig.guide == nil)
+        rig.c.runHook(.agy, .removing)
+        rig.answer("agy-uninstall")
+        rig.answer("agy-status", code: 1)
+        #expect(rig.guide?.header == nil)
+        #expect(rig.guide?.state == .notConnected && rig.row(.agy)?.action == .connect(.agy))
+        #expect(rig.loginCalls.value.isEmpty)
+    }
+
     @Test func oneAgentStillConnectedKeepsTheCardAway() {
         let rig = Rig(stored: true, presence: HookPresence(claude: true, codex: true))
         rig.start()
@@ -587,6 +936,8 @@ private final class Rig {
         let rig = Rig(stored: true)
         rig.start()
         #expect(rig.guide?.header == nil)
+        rig.openByClick()
+        rig.settleLaunch()
         rig.connect(.claude)
         #expect(rig.guide?.header == nil)
         rig.answer("install", code: 1, output: "Could not parse x")
@@ -610,6 +961,209 @@ private final class Rig {
     }
 }
 
+// MARK: - VoiceOver
+
+/// Feeds the model each guide the view would see, one per step.
+@MainActor
+@Suite struct SetupVoiceOverFlowTests {
+    @MainActor private final class Listener {
+        let rig: Rig
+        var voice: SetupVoiceOver
+
+        init(_ rig: Rig) throws {
+            self.rig = rig
+            voice = SetupVoiceOver(try #require(rig.guide))
+        }
+
+        /// Runs a step and says whether VoiceOver moved to the lead.
+        func moves(_ step: (Rig) -> Void) throws -> Bool {
+            let before = voice.moves
+            step(rig)
+            voice.show(try #require(rig.guide))
+            return voice.moves != before
+        }
+
+        var lead: String { rig.guide?.accessibleLeadText ?? "" }
+    }
+
+    private static let agyUnreadable = "Antigravity CLI: Couldn’t read or write ~/.gemini/config/hooks.json. "
+
+    @Test(arguments: [
+        (Int32(5), agyUnreadable),
+        (Int32(6), "Antigravity CLI: Another hook is already named bellhop. "),
+    ])
+    func aFailedConnectionIsAnnouncedWithItsRow(exit: Int32, row: String) throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        #expect(try !heard.moves { $0.connect(.agy) })
+        #expect(try heard.moves { $0.answer("agy-install", code: exit) })
+        #expect(heard.voice.text == row + "Connect the agents you use on this Mac.")
+    }
+
+    @Test func theSameFailureAfterARetryIsAnnouncedAgain() throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.agy) }
+        _ = try heard.moves { $0.answer("agy-install", code: 5) }
+        let first = heard.voice.text
+        #expect(try !heard.moves { $0.connect(.agy) })
+        #expect(heard.voice.text == heard.lead, "a retry in flight names no problem")
+        #expect(try heard.moves { $0.answer("agy-install", code: 5) })
+        #expect(heard.voice.text == first && first.hasPrefix(Self.agyUnreadable))
+    }
+
+    @Test func aRetryThatSucceedsIsAnnouncedAsAConnection() throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.agy) }
+        _ = try heard.moves { $0.answer("agy-install", code: 5) }
+        #expect(try !heard.moves { $0.connect(.agy) })
+        #expect(try !heard.moves { $0.answer("agy-install") })
+        #expect(try heard.moves { $0.answer("agy-status") })
+        #expect(heard.voice.text == "Connected. Start a new agy session to see it here.")
+    }
+
+    @Test func aRetryThatRewordsTheLeadLeavesVoiceOverOnTheButton() throws {
+        let rig = Rig(stored: true, agyAtStart: 5)
+        rig.start()
+        rig.openByClick()
+        rig.settleLaunch()
+        let heard = try Listener(rig)
+        #expect(heard.lead == "Couldn’t verify agent connections.")
+        #expect(try !heard.moves { $0.connect(.agy) })
+        #expect(heard.lead == "No agent is connected. Connect one to see its sessions here.")
+        #expect(try !heard.moves { $0.answer("agy-install") })
+        #expect(try heard.moves { $0.answer("agy-status", code: 5) })
+        #expect(heard.voice.text == Self.agyUnreadable + "Couldn’t verify agent connections.")
+    }
+
+    @Test(arguments: [
+        (Int32(1), 9, "Claude Code: Some hooks are missing. "),
+        (Int32(1), -1, "Claude Code: Couldn’t read ~/.claude/settings.json. "),
+    ])
+    func aProblemFoundByTheReadAfterAnInstallIsAnnounced(code: Int32, events: Int, row: String) throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.claude) }
+        #expect(try !heard.moves { $0.answer("install") })
+        #expect(try heard.moves { $0.answer("status", code: code, output: events < 0 ? "" : Rig.status(events)) })
+        #expect(heard.voice.text == row + "Connect the agents you use on this Mac.")
+    }
+
+    @Test func aCodexTrustProblemIsAnnounced() throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.codex) }
+        #expect(try heard.moves { $0.answerCodex(4) })
+        #expect(heard.voice.text == "Codex: Couldn’t confirm Codex trusts the hooks. "
+                + "Connect the agents you use on this Mac.")
+    }
+
+    @Test func anUnrelatedRebuildNeitherMovesVoiceOverNorForgetsTheProblem() throws {
+        // The reads on open keep answering that the file cannot be read, so the row stays as it was.
+        let rig = Rig(agyAtStart: 5)
+        rig.start()
+        rig.openByClick()  // the launch stayed closed
+        rig.settleLaunch()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.agy) }
+        _ = try heard.moves { $0.answer("agy-install", code: 5) }
+        let announced = heard.voice.text
+        let guide = rig.guide
+        #expect(try !heard.moves {
+            $0.found.value = [.claude, .agy]
+            $0.openByClick()
+            $0.settleLaunch()
+        })
+        #expect(rig.guide != guide, "the guide did change")
+        #expect(heard.voice.text == announced)
+    }
+
+    @Test func anotherAgentsConnectionKeepsItsOwnAnnouncement() throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.agy) }
+        _ = try heard.moves { $0.answer("agy-install", code: 6) }
+        #expect(try !heard.moves { $0.connect(.claude) })
+        #expect(try !heard.moves { $0.answer("install") })
+        #expect(try heard.moves { $0.answer("status", output: Rig.status(13)) })
+        #expect(heard.voice.text == "Connected. Start a new claude session to see it here.")
+    }
+
+    @Test func theLaunchReadsSettlingLeaveVoiceOverWhereItIs() throws {
+        let rig = Rig()
+        rig.launch()
+        let heard = try Listener(rig)
+        #expect(heard.lead == "Checking agent connections…")
+        #expect(try !heard.moves { $0.answer("status", code: 1, output: Rig.status(0)) })
+        #expect(try !heard.moves { $0.answer("agy-status", code: 1) })
+        #expect(heard.lead == "Connect the agents you use on this Mac.")
+        #expect(heard.voice.text == heard.lead)
+    }
+
+    @Test func aReadFailingAndRecoveringLeavesVoiceOverWhereItIs() throws {
+        let rig = Rig(stored: true)
+        rig.start()
+        let heard = try Listener(rig)
+        let settled = heard.lead
+        #expect(try !heard.moves {
+            $0.c.runSettingsEffect(.refreshHookStatus)
+            $0.answer("agy-status", code: 5)
+        })
+        #expect(heard.lead == "Couldn’t verify agent connections.")
+        #expect(heard.voice.text == heard.lead)
+        #expect(try !heard.moves {
+            $0.c.runSettingsEffect(.refreshHookStatus)
+            $0.answer("agy-status", code: 1)
+        })
+        #expect(heard.lead == settled && heard.voice.text == settled)
+    }
+
+    @Test(arguments: [true, false])
+    func twoConnectionsAreEachAnnouncedInEitherOrder(claudeFirst: Bool) throws {
+        let rig = Rig()
+        rig.start()
+        let heard = try Listener(rig)
+        _ = try heard.moves { $0.connect(.agy) }
+        _ = try heard.moves { $0.connect(.claude) }
+        let connected = "Connected. Start a new claude session to see it here."
+        func endClaude() throws {
+            #expect(try !heard.moves { $0.answer("install") })
+            #expect(try heard.moves { $0.answer("status", output: Rig.status(13)) })
+        }
+        func failAgy() throws {
+            #expect(try heard.moves { $0.answer("agy-install", code: 5) })
+        }
+        if claudeFirst {
+            try endClaude()
+            #expect(heard.voice.text == connected)
+            try failAgy()
+            #expect(heard.voice.text == Self.agyUnreadable + connected)
+        } else {
+            try failAgy()
+            #expect(heard.voice.text == Self.agyUnreadable + "Connect the agents you use on this Mac.")
+            try endClaude()
+            #expect(heard.voice.text == connected)
+        }
+    }
+
+    @Test func aReadThatNoCommandAskedForIsNotAnnounced() throws {
+        let rig = Rig()
+        rig.launch()
+        rig.answer("agy-status", code: 1)
+        let heard = try Listener(rig)
+        #expect(try !heard.moves { $0.answer("status", code: 1) })
+        #expect(rig.row(.claude)?.isProblem == true)
+        #expect(heard.voice.text == heard.lead)
+    }
+}
+
 // MARK: - Open at Login
 
 @MainActor
@@ -629,7 +1183,47 @@ private final class Rig {
         #expect(rig.loginCalls.value == [true])
         #expect(rig.loginOffered.value)
         #expect(rig.guide?.login == SetupLoginRow(on: true, status: "Bellhop opens when you log in", dot: nil))
-        #expect(rig.guide?.height == 196)
+        #expect(rig.guide?.height == 244)
+    }
+
+    @Test func anUnrelatedInstallAndAFailedGuideInstallCannotEnableLogin() {
+        let rig = Rig()
+        rig.start()
+        rig.connect(.agy)
+        rig.c.runSettingsEffect(.runHook(.claude, .installing))
+        rig.answer("install")
+        rig.answer("status", output: Rig.status(13))
+        #expect(rig.row(.claude)?.control == .connected)
+        #expect(rig.loginCalls.value.isEmpty)
+        rig.answer("agy-install", code: 5)
+        #expect(rig.row(.agy)?.control == .button(.tryAgain, .primary, live: true))
+        #expect(rig.guide?.state == .failed && rig.guide?.link.action == .openTroubleshooting)
+        #expect(rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
+        rig.connect(.agy)
+        #expect(rig.guide?.footerIsProblem == false)
+        rig.answer("agy-install")
+        rig.answer("agy-status")
+        #expect(rig.loginCalls.value == [true] && rig.loginOffered.value)
+    }
+
+    @Test func anExplicitOffChoiceInGeneralSticksBeforeTheFirstGuideInstall() {
+        let rig = Rig(loginOn: true)
+        rig.start()
+        rig.c.runSettingsEffect(.setLogin(false))
+        connectClaude(rig)
+        #expect(rig.loginCalls.value == [false])
+        #expect(rig.guide?.login?.on == false)
+    }
+
+    @Test func aGuideInstallCompletingAfterCloseLeavesLoginAlone() {
+        let rig = Rig()
+        rig.start()
+        rig.connect(.agy)
+        rig.c.set(.collapsed)
+        rig.answer("agy-install")
+        rig.answer("agy-status")
+        #expect(rig.row(.agy)?.control == .connected)
+        #expect(rig.loginCalls.value.isEmpty && !rig.loginOffered.value)
     }
 
     @Test func turningItOffSticksThroughTheNextRebuildAndTheNextConnect() {
@@ -655,6 +1249,19 @@ private final class Rig {
         #expect(rig.loginCalls.value.isEmpty)
         #expect(rig.loginOffered.value)
         #expect(rig.guide?.login?.on == true)
+    }
+
+    @Test func turningItOffFromTheMenuSticksThroughTheFirstGuideInstall() throws {
+        let rig = Rig(loginOn: true)
+        rig.start()
+        let item = try #require(rig.c.makeMenu().item(withTitle: "Open at Login"))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.loginCalls.value == [false] && rig.loginOffered.value)
+        rig.openByClick()
+        rig.settleLaunch()
+        connectClaude(rig)
+        #expect(rig.loginCalls.value == [false])
+        #expect(rig.guide?.login?.on == false)
     }
 
     @Test func aLaterLaunchNeverSwitchesItBackOn() {
@@ -732,7 +1339,7 @@ private final class Rig {
         rig.openByClick()
         rig.settleLaunch()
         connectClaude(rig)
-        #expect(rig.c.keyRows() == [.setup(.connect(.codex)), .setup(.toggleLogin), .historyToggle])
+        #expect(rig.c.keyRows() == [.setup(.connect(.codex)), .setup(.connect(.agy)), .setup(.toggleLogin), .historyToggle])
     }
 
     @Test func theSwitchDoesNothingWhileNoGuideShowsTheRow() {
@@ -965,8 +1572,13 @@ private final class Rig {
         rig.start()
         rig.c.perform(.setup(.openDetails))
         rig.c.perform(.setup(.openTroubleshooting))
-        #expect(rig.opened.value == [SetupLinks.details, SetupLinks.troubleshooting])
+        #expect(rig.opened.value == [SetupLinks.details])
         #expect(rig.runs.value.isEmpty && rig.codexRuns.value.isEmpty, "a link runs no command")
+        rig.connect(.agy)
+        rig.answer("agy-install", code: 6)
+        rig.c.perform(.setup(.openDetails))
+        rig.c.perform(.setup(.openTroubleshooting))
+        #expect(rig.opened.value == [SetupLinks.details, SetupLinks.troubleshooting])
     }
 
     @Test func theSettingsAllowListStillRefusesGitHubLinks() {
@@ -983,30 +1595,48 @@ private final class Rig {
         #expect(rig.runs.value.isEmpty)
     }
 
-    @Test func theArrowsVisitConnectClaudeThenConnectCodexThenTheHistoryToggleAndReturnInstalls() {
+    @Test func staleConnectTargetsAreInertWhenTheGuideIsHiddenOrNoLongerEmpty() {
+        let rig = Rig()
+        rig.start()
+        rig.c.set(.collapsed)
+        rig.connect(.agy)
+        #expect(rig.count("agy-install") == 0)
+        rig.openByClick()
+        rig.c.perform(.settings(.open))
+        rig.connect(.agy)
+        #expect(rig.count("agy-install") == 0)
+        rig.c.set(.collapsed)
+        rig.openByClick()
+        rig.liveSession("live")
+        rig.connect(.agy)
+        #expect(rig.count("agy-install") == 0)
+    }
+
+    @Test func theArrowsVisitEachConnectThenHistoryAndReturnInstallsTheSelection() {
         let rig = Rig(history: history())
         rig.start()
         rig.openByClick()
         rig.settleLaunch()
-        #expect(rig.c.keyRows() == [.setup(.connect(.claude)), .setup(.connect(.codex)), .historyToggle])
+        #expect(rig.c.keyRows() == [.setup(.connect(.claude)), .setup(.connect(.codex)), .setup(.connect(.agy)), .historyToggle])
         rig.c.key(keyCode: 125, characters: nil)
         #expect(rig.ui.hovered == .setup(.connect(.claude)))
         rig.c.key(keyCode: 125, characters: nil)
         #expect(rig.ui.hovered == .setup(.connect(.codex)))
         rig.c.key(keyCode: 125, characters: nil)
+        #expect(rig.ui.hovered == .setup(.connect(.agy)))
+        rig.c.key(keyCode: 125, characters: nil)
         #expect(rig.ui.hovered == .historyToggle)
         rig.c.key(keyCode: 126, characters: nil)
-        rig.c.key(keyCode: 126, characters: nil)
-        #expect(rig.ui.hovered == .setup(.connect(.claude)))
+        #expect(rig.ui.hovered == .setup(.connect(.agy)))
         rig.c.key(keyCode: 36, characters: "\r")
-        #expect(rig.runs.value == ["install"])
+        #expect(rig.runs.value == ["agy-install"])
     }
 
     @Test func aConnectingRowLeavesTheKeyboardOrder() {
         let rig = Rig()
         rig.start()
         rig.connect(.claude)
-        #expect(rig.c.keyRows() == [.setup(.connect(.codex))])
+        #expect(rig.c.keyRows() == [.setup(.connect(.codex)), .setup(.connect(.agy))])
     }
 
     @Test func anIslandOpenedAtLaunchIgnoresTheArrowsAndReturn() {

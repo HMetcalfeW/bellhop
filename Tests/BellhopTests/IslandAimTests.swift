@@ -93,7 +93,7 @@ import Testing
         ui.frozen = frozen
         let labels = RowLabels(after)
         let hints = held.enumerated().map { index, session in
-            SessionRow(session: session, ui: ui, labels: labels, order: index).jumpHint
+            SessionRow(session: session, ui: ui, labels: labels, order: index, referenceDate: nil).jumpHint
         }
         #expect(hints == (1...9).map { Optional($0) } + [nil])
         for (index, hint) in hints.enumerated() {

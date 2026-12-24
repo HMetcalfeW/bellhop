@@ -342,7 +342,7 @@ import Testing
         ui.mode = .expanded
         let waiting = question()
         let labels = RowLabels([waiting])
-        let row = SessionRow(session: waiting, ui: ui, labels: labels)
+        let row = SessionRow(session: waiting, ui: ui, labels: labels, referenceDate: nil)
         #expect(row.jumpHint == nil, "hover-only opens and snapshots leave the signal off")
 
         ui.showsJumpHints = true
@@ -360,7 +360,7 @@ import Testing
         ui.settingsOpen = true
         #expect(row.jumpHint == nil)
         ui.settingsOpen = false
-        #expect(SessionRow(session: waiting, ui: ui, labels: labels, inPeek: true).jumpHint == nil)
+        #expect(SessionRow(session: waiting, ui: ui, labels: labels, inPeek: true, referenceDate: nil).jumpHint == nil)
         ui.mode = .collapsed
         #expect(row.jumpHint == nil)
         ui.mode = .expanded
