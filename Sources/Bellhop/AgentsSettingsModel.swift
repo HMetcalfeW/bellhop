@@ -662,17 +662,25 @@ enum AgentRows {
         }
     }
 
-    /// What turning an attribution text off does to the other one, where `includeCoAuthoredBy: false` alone
-    /// keeps that one off: Claude Code ignores the key once a file sets either text. The text goes in the
-    /// user's file, so the user's own key stops counting in other folders too.
+    /// What changing one attribution text does to the other one. Claude Code follows the old key when
+    /// no file sets either text. Adding or removing a user text can change that in other folders too.
     static func otherTextNote(_ id: String, turnOn: Bool, in snapshot: HarnessSnapshot) -> String? {
         let texts = ["claude.commitTrailer", "claude.prLine"]
-        guard !turnOn, texts.contains(id), let other = texts.first(where: { $0 != id }),
-              let label = HarnessCatalog.setting(other)?.label else { return nil }
+        guard texts.contains(id), let other = texts.first(where: { $0 != id }) else { return nil }
+        let userOldKeyOff = userValue(lookup("claude.coAuthored", in: snapshot)) == .bool(false)
+        if turnOn {
+            // Removing the last user text lets the old key take over in folders without overrides.
+            guard userOldKeyOff, userValue(lookup(id, in: snapshot)) == .string(""),
+                  userValue(lookup(other, in: snapshot)) == nil else { return nil }
+            let staysOff = id == "claude.commitTrailer" ? "commits" : "pull requests"
+            let turnsOff = other == "claude.commitTrailer" ? "commits" : "pull requests"
+            return "In folders without overrides, it stays off for \(staysOff) and turns off for \(turnsOff)."
+        }
+        guard let label = HarnessCatalog.setting(other)?.label else { return nil }
         // Any further layer, such as `attribution: false` in another file, would still hold it off here.
         let here = lookup(other, in: snapshot)?.layers.map(\.detail) == ["includeCoAuthoredBy"]
         // The user's file sets no text and no `attribution: false`, so its old key is what decides elsewhere.
-        let elsewhere = userValue(lookup("claude.coAuthored", in: snapshot)) == .bool(false) && texts.allSatisfy {
+        let elsewhere = userOldKeyOff && texts.allSatisfy {
             let reading = lookup($0, in: snapshot)
             return userValue(reading) == nil || offKey(reading) == "includeCoAuthoredBy"
         }

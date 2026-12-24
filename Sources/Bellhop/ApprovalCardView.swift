@@ -205,7 +205,7 @@ struct ApprovalNotificationReview: View {
     let display: ApprovalDisplay
     let sessions: [AgentSession]
     let ui: IslandUI
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     static let showSessions = IslandTarget.approval(.showSessions)
 
@@ -271,22 +271,31 @@ struct ApprovalBlock: View {
     let display: ApprovalDisplay
     let presentation: ApprovalListPresentation
     let jumpOrder: [String]
+    let referenceDate: Date?
+
+    func card(for request: LocalRequest, labels: RowLabels) -> ApprovalCardView {
+        ApprovalCardView(request: request, display: display, session: sessions.first { $0.id == request.sessionID },
+                         labels: labels, ui: ui, referenceDate: referenceDate,
+                         hasSessionControls: presentation.represented.contains(request.sessionID),
+                         jumpHint: shortcut(request.sessionID))
+    }
+
+    func stubRow(for request: LocalRequest, labels: RowLabels) -> ApprovalStubRow {
+        ApprovalStubRow(request: request, session: sessions.first { $0.id == request.sessionID },
+                        labels: labels, ui: ui, userOpened: display.userOpened,
+                        offersJump: presentation.represented.contains(request.sessionID),
+                        jumpHint: shortcut(request.sessionID), referenceDate: referenceDate)
+    }
 
     var body: some View {
         if let open = display.open {
             let labels = RowLabels(sessions)
             let size = Metrics.approvalBlock(ui)
             VStack(spacing: ApprovalLayout.stubGap) {
-                ApprovalCardView(request: open, display: display,
-                                 session: sessions.first { $0.id == open.sessionID },
-                                 labels: labels, ui: ui, hasSessionControls: presentation.represented.contains(open.sessionID),
-                                 jumpHint: shortcut(open.sessionID))
+                card(for: open, labels: labels)
                     .id(open.id)
                 ForEach(presentation.stubs) { stub in
-                    ApprovalStubRow(request: stub, session: sessions.first { $0.id == stub.sessionID },
-                                    labels: labels, ui: ui, userOpened: display.userOpened,
-                                    offersJump: presentation.represented.contains(stub.sessionID),
-                                    jumpHint: shortcut(stub.sessionID))
+                    stubRow(for: stub, labels: labels)
                 }
                 if let next = presentation.overflow {
                     let target = IslandTarget.approval(.show(next.sessionID))
@@ -344,7 +353,7 @@ struct ApprovalCardView: View {
     let session: AgentSession?
     let labels: RowLabels
     let ui: IslandUI
-    var referenceDate: Date?
+    let referenceDate: Date?
     var hasSessionControls = false
     var jumpHint: Int?
 
@@ -494,6 +503,8 @@ struct ApprovalCardView: View {
     /// column). VoiceOver says the same words.
     static let tooLongNotice = "Too long to show in full, so it can only be denied or answered in the terminal"
 
+    var elapsed: Elapsed? { display.since[request.id].map { Elapsed(since: $0, referenceDate: referenceDate) } }
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
@@ -509,7 +520,7 @@ struct ApprovalCardView: View {
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(Theme.text3)
                 }
-                if let since = display.since[request.id] { Elapsed(since: since, referenceDate: referenceDate) }
+                if let elapsed { elapsed }
             }
             .fixedSize()
         }
@@ -692,6 +703,9 @@ struct ApprovalStubRow: View {
     let userOpened: Bool
     var offersJump = false
     var jumpHint: Int?
+    let referenceDate: Date?
+
+    var elapsed: Elapsed? { ui.approval.since[request.id].map { Elapsed(since: $0, referenceDate: referenceDate) } }
 
     var body: some View {
         let target = IslandTarget.approval(.show(request.sessionID))
@@ -708,7 +722,7 @@ struct ApprovalStubRow: View {
                 .frame(maxWidth: 210, alignment: .leading)
                 .clipped()
             Spacer(minLength: 0)
-            if let since = ui.approval.since[request.id] { Elapsed(since: since) }
+            if let elapsed { elapsed }
             Image(systemName: "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(Theme.text3)

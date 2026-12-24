@@ -303,7 +303,7 @@ struct AgentTreeView: View {
     let ui: IslandUI
     @Environment(\.islandGradientActive) private var gradientActive
     @Environment(\.contrastIncreased) private var increasedContrast
-    var referenceDate: Date?
+    let referenceDate: Date?
 
     var body: some View {
         if tree.height > 0 {
