@@ -165,6 +165,37 @@ import Testing
         #expect(label == "Usage. Claude. No reading yet. From the status line or an enabled idle check. Codex. 0% remaining. 5h.")
     }
 
+    @MainActor @Test func resourcesOnlyFooterRendersTheSameBandAsAQuotaFooter() {
+        let usage = testUsage(claude: .absent, codex: false, agy: .absent)
+        func height(opensUsage: Bool) -> CGFloat {
+            NSHostingView(rootView: UsageStrip(usage: usage, now: now, opensUsage: opensUsage)
+                .frame(width: Metrics.expandedWidth)).fittingSize.height
+        }
+        #expect(UsageStrip.accessibilityLabel([], now: now) == "Usage. Mac resources.")
+        #expect(UsageStrip.accessibilityLabel([], now: now, hasCosts: true) == "Usage.")
+        #expect(height(opensUsage: false) == UsageStrip.height(lines: 0))
+        #expect(height(opensUsage: true) == UsageStrip.height(lines: 0, opensUsage: true))
+        usage.showCodex = true
+        #expect(height(opensUsage: true) == UsageStrip.height(lines: 1))
+    }
+
+    @MainActor @Test func resourcesOnlyPanelOmitsProviderRowsOnlyWhenEveryProviderAndCostsAreOff() throws {
+        let support = soundTempDir("resources-only-panel")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .absent, agyStatus: .absent, showCodex: false)
+        func height() -> CGFloat {
+            NSHostingView(rootView: UsagePanel(usage: usage, now: now)
+                .frame(width: Metrics.expandedWidth)).fittingSize.height
+        }
+        let resourcesOnly = height()
+        #expect(resourcesOnly > 0)
+        usage.showCodex = true
+        #expect(height() - resourcesOnly > 100)
+        usage.showCodex = false
+        try #require(usage.setShowClaudeCost(true))
+        #expect(height() - resourcesOnly > 100)
+    }
+
     @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
         let usage = testUsage()
         let active = try window(300, used: 70, resetsIn: 1800)
