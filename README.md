@@ -36,7 +36,7 @@ You need macOS 14 or later.
    its icon in the menu bar.
 
 2. Bellhop's panel, called the island, opens the first time you run it. Click **Connect** beside each
-   agent you use. If it stays closed, click the notch.
+   agent you use. If it stays closed, click the notch or the menu bar icon.
 
 3. Start a new `claude` or `agy` session. For Codex, reload the VS Code window
    (*Developer: Reload Window*) or quit and reopen the terminal session.
@@ -60,7 +60,7 @@ appear. Connecting your first agent here also turns on **Open at Login**. You ca
 - [Alerts you](docs/guide.md#sounds): the island drops down and plays a sound when a session needs
   you, finishes or fails. You choose the sound for each agent.
 - [Takes you there](docs/guide.md#jump-to-a-session): click a session to go to its Terminal or iTerm2
-  tab, its tmux, WezTerm or kitty pane, or its editor window.
+  tab, its tmux or WezTerm pane, or its editor window.
 - [Answers permission requests](docs/guide.md#allow-and-deny-in-the-notch): allow or deny from the
   notch. This is off until you turn it on.
 - [Starts tasks](docs/guide.md#start-a-task): pick a folder, write a prompt and launch Claude or Codex.
@@ -90,11 +90,11 @@ The [user guide](docs/guide.md) covers the rest.
 - **Check where the agent runs.** Bellhop only sees sessions on this Mac. Sessions over SSH, in a
   dev container or in a cloud environment don't appear.
 - **Bellhop can't find Codex.** Codex has to trust Bellhop's hooks before it runs them, so Bellhop needs
-  to find it. It misses a Codex installed with nvm, fnm, volta, mise or asdf. Link it into a folder
-  Bellhop checks, then click **Try Again** and restart Codex:
+  to find it. It can't use a Codex installed with nvm, fnm, volta, mise or asdf. Install one with Homebrew
+  as well, then click **Try Again** or **Repair** and restart Codex:
 
   ```sh
-  mkdir -p ~/.local/bin && ln -s "$(command -v codex)" ~/.local/bin/codex
+  brew install --cask codex
   ```
 
 - **You moved the app.** In **Agent connections**, turn the agent off and on again.
@@ -116,7 +116,7 @@ settings and hooks stay as they are.
 | Antigravity CLI | `~/.gemini/config/hooks.json` | One hook named `bellhop`                                      |
 
 Codex records its trust in `~/.codex/config.toml`, which is also backed up first. Backups sit beside
-the original, with `.bellhop-backup-<time>` added to the name.
+the original, with `.bellhop-backup-<time>` added to the name. Bellhop keeps the newest three.
 
 To undo it, turn the agent off in **Settings → Agent connections**.
 
@@ -138,8 +138,8 @@ Your prompts, commands and code stay on this Mac by default. Bellhop goes online
 | Feature                               | What it contacts                           | On by default                 |
 |---------------------------------------|--------------------------------------------|-------------------------------|
 | Pull request numbers and checks       | GitHub, through your own `gh` login        | Yes, if `gh` is installed     |
-| Update checks                         | GitHub Releases                            | Yes, from version 0.3.0       |
-| Phone alerts                          | ntfy.sh, or a server you choose            | No                            |
+| Update checks                         | GitHub Releases                            | Yes, from 0.3.0. Not in copies you build |
+| Phone alerts                          | ntfy.sh                                    | No                            |
 | Smart Titles with the Claude API      | Anthropic, with your own API key           | No                            |
 | Codex status, settings and model list | Your installed Codex, which may contact OpenAI | Once you connect Codex, or choose it in New Task or Agent settings |
 | Refresh usage while idle              | Each provider, through its own CLI         | No                            |
@@ -151,15 +151,16 @@ own command, that command gets the same excerpts.
 
 ## Update or uninstall
 
-To update, quit Bellhop, run these commands and open it again:
+To update, quit Bellhop, run these commands and open it again. To quit, right-click an empty part of the
+island and choose **Quit Bellhop**.
 
 ```sh
 brew update
 brew upgrade --cask hmetcalfew/bellhop/bellhop
 ```
 
-To uninstall, follow [these steps](docs/install.md#uninstall). They turn off your agents and **Open at Login**
-first, and let you keep or delete your settings and saved session events.
+To uninstall, follow [these steps](docs/install.md#uninstall). They turn off your agents and **Open at
+Login** first, and let you keep or delete your settings and saved session events.
 
 The [install guide](docs/install.md) covers ZIP and source installs, going back to an earlier version
 and the command line.
@@ -170,11 +171,11 @@ and the command line.
 claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app ──▶ notch
 ```
 
-Your agents run a small program, `bellhop-hook`, each time something happens in a session. It passes
-the event to Bellhop on the same Mac and exits. It also saves the latest event for each session in
-`~/Library/Application Support/Bellhop/sessions`, so your sessions are there when you open Bellhop. A saved
-event can include your prompt, a command or file edit, an error message and the agent's last message. Normal
-tool output isn't saved, except for links to pull requests the session opened.
+Your agents run a small program, `bellhop-hook`, each time something happens in a session. It passes the
+event to Bellhop on the same Mac and exits. It also saves the latest event for each session in
+`~/Library/Application Support/Bellhop/sessions`, so your sessions are there when you open Bellhop. A
+saved event can include your prompt, a command or file edit, an error message and the agent's last
+message. Normal tool output isn't saved, except for links to pull requests the session opened.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the details.
 

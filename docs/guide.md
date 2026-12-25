@@ -6,7 +6,7 @@ New to Bellhop? Start with the [README](../README.md) to install it and connect 
 > This guide describes `main`. Version 0.2.0, the one Homebrew installs, is missing many of these
 > features, including Antigravity CLI, Appearance, Allow and Deny, Agent settings, Smart Titles, the
 > question reader, follow-ups, Share Counts Only, pull request check results, Usage & Costs, Doorman
-> signals, While You Were Away and in-app updates. The
+> signals, While You Were Away and in-app updates (which only release builds have). The
 > [0.2.0 README](https://github.com/HMetcalfeW/bellhop/blob/v0.2.0/README.md) describes that version.
 
 **Everyday use:** [The island](#the-island) · [Sessions](#sessions) ·
@@ -25,8 +25,9 @@ New to Bellhop? Start with the [README](../README.md) to install it and connect 
 
 ## The island
 
-Bellhop's window is called the island. Click the notch, hover over it or press **Control-Option-B**
-to open it. Opening Bellhop again from Spotlight or Finder opens it too.
+Bellhop's window is called the island. Click the notch or press **Control-Option-B** to open it.
+Hovering over the notch works too, unless you turn off **Open on hover**. So does opening Bellhop again
+from Spotlight or Finder.
 
 **Closed**, it shows two things:
 
@@ -45,11 +46,11 @@ to open it. Opening Bellhop again from Spotlight or Finder opens it too.
 | Check   | Open the island to see what a session needs                   |
 
 The counts disappear when every session is new or finished more than 15 minutes ago. A
-[grey ring](screens/16-collapsed-notice-sessions.png) means Bellhop has a notice for you, and a
-download icon means an update is ready.
+[grey ring](screens/16-collapsed-notice-sessions.png) means Bellhop has a notice for you. A ring with
+a number counts [Doorman signals](#doorman-signals), and a download icon means an update is ready.
 
 On a Mac without a notch, Bellhop is an icon in the menu bar. It shows up to four session dots, most
-urgent first, and a count. Click it to open the island.
+urgent first, and a count, or a bell when nothing is happening. Click it to open the island.
 
 **Peek** is the short drop-down that appears when something happens. It stays for six seconds when a
 session needs you or fails, and three seconds when one finishes. Hover over it to keep it open.
@@ -78,11 +79,12 @@ the default.
   helper agents a session starts.
 - Right-click a row to copy its branch name, pull request link or worktree path (a worktree is a second
   checkout of the same repository), start a new task in the same folder, or mark it for follow-up.
-- Click the **×** on a row to take it off the list. This doesn't stop the session, and the row comes back if
-  you use the session again.
+- Click the **×** on a row, or right-click it and choose **Remove session**, to take it off the list. This
+  doesn't stop the session, and the row comes back if you use the session again.
 
-**History** lists past sessions, newest first. Click one to resume it in Terminal, and **Show more**
-to see older ones. Sessions that started in VS Code also resume in Terminal. If VS Code still has the
+Click **History** to see past Claude Code and Codex sessions, newest first, and **Show more** for older
+ones. Click one to resume it in Terminal. If a Codex session is still open in a terminal, Bellhop goes
+there instead. Sessions that started in VS Code also resume in Terminal. If VS Code still has the
 session open, you'll have it open in both places.
 
 Bellhop uses the icons of the apps and editor extensions on your Mac. If it can't find one, it shows
@@ -95,8 +97,8 @@ Click a session's title to go to it.
 | Where it runs                  | What Bellhop opens             |
 |--------------------------------|--------------------------------|
 | Terminal, iTerm2               | The exact tab                  |
-| tmux, WezTerm, kitty           | The exact pane                 |
-| VS Code, Cursor, Zed           | The window for that repository |
+| tmux, WezTerm                  | The exact pane                 |
+| VS Code, VSCodium, Cursor, Windsurf, Zed | The window for that repository |
 | Any other terminal or editor   | The app                        |
 
 macOS asks once for permission to control Terminal or iTerm2.
@@ -114,7 +116,8 @@ You can change the second shortcut to **Control-Option-Shift-J** or turn it off 
 **Settings → General → Jump to next waiting session**. If another app already uses a shortcut, Settings
 says so.
 
-These work when the island is open. If you opened it by hovering, click it first.
+These work when the island is open. If it opened because you hovered, close it and
+click the notch or press **Control-Option-B**.
 
 | Key                    | What it does                                                             |
 |------------------------|--------------------------------------------------------------------------|
@@ -143,14 +146,15 @@ pull request number (`#27` or `27`), check result (`checks failed`) or agent. Wo
 Two filters work alongside other words:
 
 - `is:question` shows live sessions with an unanswered question.
-- `is:follow-up` shows sessions you marked with **Mark for Follow-up** in the right-click menu. You can
-  also right-click and choose **Show Follow-ups**. Marks last until you clear them, the session ends or
+- `is:follow-up` shows sessions you marked with **Mark for Follow-up** in the right-click menu. Once
+  you've marked one, you can also right-click an empty part of the island and choose **Show Follow-ups**.
+  Marks last until you clear them, the session ends or
   you quit Bellhop.
 
 ## Read open questions
 
-Click **Questions** under **Needs you** to read each open question in full and see who asked it and
-how long ago. If Bellhop only has part of the wording, it says so.
+Click **Questions** under **Needs you** to read the open questions and see who asked each one and how
+long ago. Long questions are shortened, and marked as an excerpt.
 
 Use the arrows to move between questions, and **Open Session** to answer in the agent. Opening a
 session doesn't answer the question. If a question ends while you're reading it, the reader tells you.
@@ -165,8 +169,9 @@ To start in the same folder as a running session, right-click its row and choose
 - An empty prompt opens the agent ready for you to type. A prompt can be up to 8,000 characters and
   can't start with a dash.
 - **Return** adds a line to the prompt. It doesn't launch the task.
-- **Model** and **Effort** start at the agent's defaults for that folder. **Custom…** takes any model
-  ID, and **Last used** brings back your previous choice.
+- **Model** and **Effort** start at the agent's defaults for that folder. **Custom…** takes
+  another model ID, unless your Claude settings limit the models. **Last used** brings back your previous
+  choice.
 - **Terminal style** picks a Terminal profile. Open Terminal first so Bellhop can list them.
 - Your draft is cleared once Bellhop confirms the agent started. If it couldn't confirm, check
   Terminal before you try again.
@@ -195,9 +200,9 @@ Disconnecting an agent also turns its switch off.
 
 ### Answer a request
 
-The card shows the tool, the folder and the command or change. It leaves out the description an agent
-writes for its own request. The buttons work once the card has been fully visible and still for one
-second.
+The card shows the tool, the folder and the command or change. For most tools it leaves out the
+description an agent writes for its own request. The buttons work once the card has been fully visible
+and still for one second.
 
 - Click **Allow** or **Deny**.
 - Or use the keyboard: after the island opens, move the pointer onto the card or select it with **↓**
@@ -222,19 +227,20 @@ shows and the others wait below it. A peek shows **Review in Bellhop**, which op
 - Characters that could hide something, such as invisible or right-to-left ones, appear as a small
   chip with their code.
 
-If a request times out, or you quit Bellhop or turn the switch off, the agent asks in its own terminal
+If a request times out, or you quit Bellhop or turn the switch off, the agent asks in its own prompt
 as usual.
 
 ### Good to know
 
 - **Codex hides its own prompt** while a request waits in Bellhop, for up to two minutes. Then the
   prompt comes back in Codex, unanswered.
-- **A Claude Code card can stay after you've answered in the terminal.** If you allow a long command in the terminal, the card
-  stays until the command ends or five minutes pass. Clicking **Deny** then doesn't stop the command.
-  **Answer in Terminal** clears the card.
+- **A Claude Code card can stay after you've answered in the terminal.** If you allow a long command in the
+  terminal, the card stays until the command ends or five minutes pass. Clicking **Deny** then doesn't stop
+  the command. **Answer in Terminal** clears the card.
 - **"Approval hook trust is unconfirmed"** means Codex may not run the hook yet. Click **Repair**.
-- **No card for a session?** It started before you turned the switch on, or its hook was removed by
-  hand. Turn the switch off and on, then restart the session.
+- **No card for a request?** Questions and plans never get one, so answer those in the agent. A session
+  can have four cards waiting at most. Otherwise, the session started before you turned the switch on, or
+  its hook was removed by hand. Turn the switch off and on, then restart the session.
 
 ## Sounds
 
@@ -246,8 +252,11 @@ Open **Settings → Sounds** to choose a sound for each agent and event, set the
 | Finished  | Tink        | Pop    | Bottle                     |
 | Error     | Basso       | Sosumi | Funk                       |
 
-Sounds last three seconds at most, and **Finished** plays more quietly than the others. To mute
-everything, right-click the island and turn off **Play Sounds**.
+Antigravity CLI doesn't tell Bellhop when it needs you, so that sound never plays for it.
+
+Sounds last three seconds at most, and **Finished** plays more quietly than the others. Choose **None**
+to silence one alert. To mute everything, right-click the island, away from the session rows, and turn
+off **Play Sounds**.
 
 You can pick a sound from:
 
@@ -271,8 +280,9 @@ Clips are saved in `~/Library/Application Support/Bellhop/Sounds`.
 
 ## Phone alerts
 
-Bellhop can send alerts to your iPhone or Android phone through [ntfy](https://docs.ntfy.sh/subscribe/phone/).
-They are off until you set them up, and they work even when sounds are off.
+Bellhop can send alerts to your iPhone or Android phone through
+[ntfy](https://docs.ntfy.sh/subscribe/phone/). They are off until you set them up, and they work even
+when sounds are off.
 
 1. Install the ntfy app on your phone and allow its notifications.
 2. On your Mac, open **Settings → Phone → Set up phone alerts**.
@@ -283,7 +293,7 @@ They are off until you set them up, and they work even when sounds are off.
 5. Click **Send test alert** on the Mac and check your phone.
 
 If you'd rather not use the pairing page, choose **Set up by hand**, type the server and topic into ntfy
-yourself, then click **Enable alerts** on the Mac. The default server is `https://ntfy.sh`, and you can use your own.
+yourself, then click **Enable alerts** on the Mac. The server is `https://ntfy.sh`.
 
 **No test alert?** "Test sent to ntfy" means the server accepted it. Check the server and topic under
 **Subscription details**, then ntfy's notification permission on the phone.
@@ -303,7 +313,8 @@ yourself, then click **Enable alerts** on the Mac. The default server is `https:
 
 ### What ntfy can see
 
-An alert says which agent it is and what kind of event happened. Prompts, commands, paths and session
+An alert says which agent it is and what kind of event happened. If several sessions need you at once, it
+only says how many. Prompts, commands, paths and session
 IDs stay on your Mac. The ntfy server can see the topic, the alert text and when it was sent.
 
 Anyone who knows a topic's name can read it, so keep the topic and its QR code private.
@@ -314,9 +325,9 @@ phone only ever gets a fixed status line, with no titles, links or paths.
 ## While You Were Away
 
 If you were away for five minutes, or your Mac was locked or its display asleep, you see a short recap the
-next time you click the notch or press **Control-Option-B**. It lists requests that still need you, turns
-that finished or failed, and new [signals](#doorman-signals). Dismissing the recap doesn't dismiss the
-signals.
+next time you click the notch or press **Control-Option-B**. It lists new questions, turns that
+finished or failed, and new [signals](#doorman-signals). It doesn't appear while a permission request is
+waiting. Dismissing the recap doesn't dismiss the signals.
 [See an example](screens/19-signals-return-brief-dune.png).
 
 ## Pull requests
@@ -327,7 +338,7 @@ session opened with `gh pr create`.
 
 Where there's room, you also see **Checks passed**, **Checks pending** or **Checks failed**. With
 several pull requests, the result covers all of them. A result disappears if GitHub hasn't confirmed it
-for two and a half minutes. No result means GitHub's answer was missing, unclear or out of date.
+for a little over two minutes. No result means GitHub's answer was missing, unclear or out of date.
 
 Right-click a session to open the pull request or copy its link.
 
@@ -352,16 +363,19 @@ Turn each agent on or off in **Settings → Usage & Costs**. Until a first readi
 - **Codex**: Bellhop reads the limits Codex saves in its own session files.
 - **Claude**: turn on **Show Claude usage** and start a new session. Bellhop adds a status line to
   Claude Code. If you already have one, Bellhop leaves it alone and tells you.
-- **Antigravity CLI**: **Show Antigravity usage** works the same way.
+- **Antigravity CLI**: **Show Antigravity usage** works the same way. The switch appears once
+  Antigravity is connected.
 
 Three more switches start off:
 
 - **Refresh usage while idle** asks the agent's own CLI when a reading is missing, more than 11
   minutes old or past its reset. It needs Claude Code 2.1.353 or Antigravity CLI 1.5.22, or later. The
-  CLI may contact its provider.
+  CLI may contact its provider. Bellhop looks for each CLI in the Homebrew folders, `/usr/local/bin`,
+  `~/.local/bin`, `~/.npm-global/bin` and `~/.bun/bin`.
 - **Show plans and credits** adds your Codex plan and credit balance, and your Antigravity plan, when
-  the CLIs report them.
-- **Show estimated Claude session cost** shows Claude Code's own estimate in US dollars. It
+  the CLIs report them. The Codex details also need **Refresh usage while idle**.
+- **Show estimated Claude session cost** shows Claude Code's own estimate in US dollars. It needs
+  **Show Claude usage**, and it
   [can differ from your bill](https://code.claude.com/docs/en/statusline).
 
 Costs, plans and credits stay in memory on your Mac and never go to your phone.
@@ -369,17 +383,26 @@ Costs, plans and credits stay in memory on your Mac and never go to your phone.
 ## Doorman signals
 
 [Doorman](https://github.com/HMetcalfeW/doorman) is a separate, optional tool that watches your pull
-requests without changing them. With it, Bellhop can show CI results, reviews and pull requests that are ready to merge.
+requests without changing them. With it, Bellhop can show CI results, reviews and pull requests that are
+ready to merge.
 
 1. Turn on **Settings → General → Show external signals**.
-2. [Build Doorman](https://github.com/HMetcalfeW/doorman#build) on the same Mac. It needs GitHub CLI
-   2.106.0 or later, signed in.
-3. In the Doorman folder, track a pull request at its latest commit. Replace the repository, number and
-   commit with your own:
+2. Install [Go](https://go.dev/dl/) 1.24 or later, and GitHub CLI 2.106.0 or later. Sign in with
+   `gh auth login`.
+3. [Build Doorman](https://github.com/HMetcalfeW/doorman#build-from-source) on the same Mac, in a folder
+   you'll keep:
 
    ```sh
+   git clone https://github.com/HMetcalfeW/doorman.git
+   cd doorman
    CGO_ENABLED=0 go build -o doorman ./cmd/doorman
    ./doorman doctor --require-bellhop
+   ```
+
+4. Track a pull request at its latest commit. Replace the repository, number and full 40-character commit
+   with your own:
+
+   ```sh
    ./doorman track add --repo OWNER/REPO --pr 42 --head PR_HEAD_SHA
    ./doorman sweep run
    ```
@@ -392,13 +415,16 @@ Click the pin at the top of the island to see **Pinned Signals**. Click a signal
 The closed island counts important signals, such as a failed check, separately from your sessions.
 Turning the switch off stops listening and clears the signals.
 
+Your own scripts can post signals too. For the options, run
+`~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook notify --help`.
+
 ## Settings
 
 Click the gear in the open island. **Esc** or **←** goes back.
 
 | Page                  | What's there                                                                      |
 |-----------------------|-----------------------------------------------------------------------------------|
-| **Appearance**        | [Colours, finish and light](#appearance)                                          |
+| **Appearance**        | [Colours, finish, light and how much each row shows](#appearance)                 |
 | **Sounds**            | [Alert sounds and volume](#sounds)                                                |
 | **Phone**             | [Phone alerts](#phone-alerts)                                                     |
 | **Agent connections** | Connect, repair or disconnect agents, and [Allow and Deny](#allow-and-deny-in-the-notch) |
@@ -408,7 +434,7 @@ Click the gear in the open island. **Esc** or **←** goes back.
 | **Usage & Costs**     | [Allowances and estimates](#usage-and-costs)                                      |
 | **About**             | Version, [updates](install.md#update), feedback and Quit                          |
 
-Right-click the island for **Agent connections…**, **Share Counts Only**, **Play Sounds**,
+Right-click an empty part of the island for **Agent connections…**, **Share Counts Only**, **Play Sounds**,
 **Open on Hover**, **Open at Login** and **Quit Bellhop**.
 
 To report a bug or suggest something, choose **About → Feedback or Report an Issue**. It opens GitHub
@@ -437,6 +463,8 @@ Gradients have a finish and a **Light** level from 10% to 100%:
 - [**Rim**](screens/18-appearance-rim-no-notch.png) moves a reflection around the edge of the island.
   It holds still with Reduce Motion or Share Counts Only.
 
+**Session detail** sets how much each session row shows: **Brief**, **Standard** or **Detailed**.
+
 **Reset** goes back to Classic. If you turn on Increase Contrast in macOS, the island turns black and
 its text gets brighter. Your palette comes back when you turn it off.
 
@@ -458,10 +486,11 @@ Any of these can override what the page shows.
 Open sessions keep the settings they started with. After a change, **Restart to apply** lists the ones
 that may still use the old setting.
 
-![Restart to apply, with a Restart button beside each idle session](screens/settings-agents-restart.png)
+![Restart to apply lists two sessions. Restart is greyed out for the working one and available for the idle one](screens/settings-agents-restart.png)
 
-Click **Restart** and confirm. Only a click or a VoiceOver press can confirm it, never a key. Bellhop asks that session's process to quit, waits for it, and resumes the
-session in a new Terminal window. **Anything you typed but didn't send is lost.**
+Click **Restart** and confirm. Only a click or an accessibility press, such as VoiceOver's, can confirm
+it. Bellhop asks that session's process to quit, waits for it, and resumes the session in a new Terminal
+window. **Anything you typed but didn't send is lost.**
 
 - Only idle sessions can restart. The others say what they're waiting for.
 - Restart sessions in VS Code from VS Code.

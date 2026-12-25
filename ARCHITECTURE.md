@@ -151,8 +151,9 @@ parsing `.git/HEAD`, not by running `git`.
 
 Terminals Bellhop knows how to focus, by bundle id in `Jumper.swift`: Terminal, iTerm2, WezTerm,
 kitty, Ghostty, Warp, and the editors VS Code, VS Code Insiders, VSCodium, Cursor, Windsurf and Zed.
-Terminal and iTerm2 are focused by tab through AppleScript; WezTerm and kitty by pane through their
-CLIs; the rest come forward as an app.
+Terminal and iTerm2 are focused by tab through AppleScript, and WezTerm by pane through its CLI. kitty's
+CLI can focus a pane only when `KITTY_LISTEN_ON` is in Bellhop's own environment, which it isn't when the
+app is opened from Finder. Otherwise kitty comes forward as an app, like the rest.
 
 ### 3.4 External services
 
@@ -162,7 +163,7 @@ requests (uses GitHub CLI)** turns it off.
 
 | Service | What is sent | When |
 |---|---|---|
-| ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
+| ntfy (`https://ntfy.sh`) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
