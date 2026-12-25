@@ -14,16 +14,19 @@ permissions:
   contents: read
 
 concurrency:
-  # The nightly run gets its own group, so it never cancels (or is cancelled by) the push run for the
-  # same commit: on a schedule event github.sha is the tip of the default branch.
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  # The nightly run gets its own group, so it never cancels (or is cancelled by) a push run. Pushes to
+  # main share one group and leave the running run alone: GitHub holds one pending run, which a later
+  # arrival replaces. Merges that land close together then cost fewer macOS runs, and a newer push
+  # stops no run part way. Arrival order is not guaranteed; the nightly run is the backstop.
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   # Decides whether the macOS suite is needed. The suite job below is skipped, not removed, for a
   # docs-only PR: a job skipped by its `if:` reports success, so a required check with that name
   # still passes, which a `paths-ignore` filter on the trigger would not do (the check would stay
-  # pending). Everything that is not a PR (a push to main, the nightly run) always runs the suite.
+  # pending). This decision never skips the suite for anything that is not a PR (a push to main, the
+  # nightly run).
   changes:
     name: Which checks apply
     runs-on: ubuntu-latest

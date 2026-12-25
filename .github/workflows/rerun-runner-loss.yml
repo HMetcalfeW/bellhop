@@ -4,11 +4,12 @@ name: Re-run on runner loss
 # and the annotation "The job was not acquired by Runner of type hosted even after multiple
 # attempts". Nothing is wrong with the code, so re-run the run, at most twice (three attempts in
 # total). A job that ran any step, or failed for any other reason, is left alone, and so is a pull
-# request run for a commit that is no longer the PR's head.
+# request run for a commit that is no longer the PR's head, or a push run that a newer push run has
+# followed.
 #
 # SECURITY. workflow_run runs in the base repository with a write token, even for runs started by
 # fork PRs. So this workflow checks nothing out, runs nothing from the PR, uses no third-party
-# action, and puts no event text into the script. Only numbers, a commit SHA and a fixed word reach
+# action, and puts no event text into the script. Only numbers, a commit SHA and fixed words reach
 # the script, through env, and the script validates every one. Branch names and titles never do. Keep it that way: do not add a checkout, and
 # do not write ${{ ... }} inside the run block.
 on:
@@ -48,6 +49,11 @@ jobs:
           PR_NUMBERS: ${{ toJSON(github.event.workflow_run.pull_requests.*.number) }}
           PR_BASE_REPO_IDS: ${{ toJSON(github.event.workflow_run.pull_requests.*.base.repo.id) }}
           REPO_ID: ${{ github.repository_id }}
+          # The event name (a fixed word), the run's number within its workflow and the workflow's
+          # id, to tell whether a newer push run exists.
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
         run: |
           set -euo pipefail
 
@@ -60,6 +66,9 @@ jobs:
           REAL_FAILURE_JOBS='.jobs[] | select((.steps // []) | length > 0) | select(.conclusion == "failure" or .conclusion == "timed_out") | .id'
           # True when any annotation says the runner was never acquired.
           RUNNER_LOSS_NOTE='[.[][]] | any((.message // "") | contains("was not acquired by Runner"))'
+
+          # The highest run number in a list of runs; an error unless every entry has a number.
+          NEWEST_RUN_NUMBER='.workflow_runs | if type == "array" and all(.[]; .run_number | type == "number") then (map(.run_number) | max) else error("not a run list") end'
 
           # Explicit character lists, never ranges: in bash 3.2 (macOS) a range such as 0-9 or a-f is
           # collated by the locale, and under en_US.UTF-8 it can match uppercase letters.
@@ -75,6 +84,12 @@ jobs:
           is_number "$RUN_ATTEMPT" || { echo "::error::run attempt is not a number"; exit 1; }
           is_sha "$HEAD_SHA" || { echo "::error::head sha is not 40 hex characters"; exit 1; }
           is_number "$REPO_ID" || { echo "::error::repository id is not a number"; exit 1; }
+          is_number "$RUN_NUMBER" || { echo "::error::run number is not a number"; exit 1; }
+          is_number "$WORKFLOW_ID" || { echo "::error::workflow id is not a number"; exit 1; }
+          case "$RUN_EVENT" in
+            push | pull_request | schedule) ;;
+            *) echo "::error::run event is not push, pull_request or schedule"; exit 1 ;;
+          esac
           # An empty value means the expression did not run as expected; only [] means "no PR".
           [ -n "$PR_NUMBERS" ] && [ -n "$PR_BASE_REPO_IDS" ] || { echo "::error::PR list is missing"; exit 1; }
           is_id_array "$PR_NUMBERS" || { echo "::error::PR numbers are not an array of positive whole numbers"; exit 1; }
@@ -115,9 +130,9 @@ jobs:
           fi
 
           # A pull request run whose commit is no longer the head of any of its PRs is superseded:
-          # a newer push already has its own run. A run with no PR (push, schedule, fork PR) is
-          # re-run. If a PR's head cannot be read (API error, odd response), fail closed: say so
-          # and do not re-run, rather than guess.
+          # a newer push already has its own run. A run with no PR (push, schedule, fork PR) passes
+          # this check; a push run must also pass the push rule below. If a PR's head cannot be read
+          # (API error, odd response), fail closed: say so and do not re-run, rather than guess.
           # Only PRs that target this repository count, paired with their numbers by index. If the
           # two arrays differ in length, nothing can be trusted, so treat it as "no PR listed".
           prs=""
@@ -143,6 +158,27 @@ jobs:
             fi
             if [ "$current" -eq 0 ]; then
               echo "Run $RUN_ID tested a commit that is no longer its PR's head; not re-running."
+              exit 0
+            fi
+          fi
+
+          # Push runs share one concurrency group, where the latest arrival replaces the pending run.
+          # A re-run of an older one would arrive last and cancel the run of a newer commit, so it
+          # is left failed. A list that cannot be read, or does not reach this run, fails the step
+          # rather than guess. The branch is the one macos-tests.yml runs on push.
+          # Accepted window: a push can land between this list and the re-run, and near-simultaneous
+          # arrivals have no guaranteed order; the nightly run is the backstop.
+          if [ "$RUN_EVENT" = push ]; then
+            runs_json="$(gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs?event=push&branch=main&per_page=20")" ||
+              { echo "::error::could not list push runs; not re-running run $RUN_ID"; exit 1; }
+            newest="$(jq -r "$NEWEST_RUN_NUMBER" <<<"$runs_json")" ||
+              { echo "::error::the push run list is malformed; not re-running run $RUN_ID"; exit 1; }
+            if ! is_number "$newest" || [ "$newest" -lt "$RUN_NUMBER" ]; then
+              echo "::error::the push run list does not reach run $RUN_ID; not re-running"
+              exit 1
+            fi
+            if [ "$newest" -gt "$RUN_NUMBER" ]; then
+              echo "::notice::A newer push run exists; not re-running run $RUN_ID."
               exit 0
             fi
           fi
