@@ -18,7 +18,10 @@ Each rule gives its reason, which usually comes from a real incident.
   dependency, framework, system tool or external service updates it in the same PR.
 - CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. The macOS job runs
   `scripts/test.sh mac` (every stage except the three Linux-portable ones) and checks the release
-  build for warnings. `Static checks` runs shellcheck, actionlint, `scripts/check-banned.sh` and
+  build for warnings. On a PR that changes nothing the `test-entry` and `hang-guard` stages read
+  (`affects_runner_tests` in `scripts/ci-changes.sh`), it adds `--skip-runner-tests` and leaves out those
+  two, which test only the test runner; a push to `main`, the nightly run and a missing or failed decision
+  run them. `Static checks` runs shellcheck, actionlint, `scripts/check-banned.sh` and
   `scripts/test.sh portable` (the stages check-banned, ci-workflows and ci-changes, which run no
   Swift). `scripts/test.sh` with no argument still runs every stage, and so does `scripts/gate.sh`; a
   new stage belongs to `mac` unless it is proven on a hosted Linux runner, and
@@ -32,7 +35,7 @@ Each rule gives its reason, which usually comes from a real incident.
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests in two processes (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
-scripts/test.sh mac                   # every stage except the three Linux-portable ones: what the hosted macOS job runs
+scripts/test.sh mac                   # every stage except the three Linux-portable ones: what the hosted macOS job runs (on some PRs with --skip-runner-tests)
 scripts/test.sh portable              # only check-banned, ci-workflows and ci-changes (no Swift): what "Static checks" runs
 scripts/test.sh unit                  # the Swift tests only, in the same two processes
 scripts/test.sh unit --filter <Name>  # a focused Swift run, one process (still adds the CLT flags)

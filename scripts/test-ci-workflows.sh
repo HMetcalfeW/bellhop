@@ -496,6 +496,9 @@ check "checkout still does not persist credentials" grep -qx '          persist-
 # The docs-only fast path. The suite job is skipped, never removed, so the required check name still
 # reports; it must also run whenever the decision job did not succeed.
 check "the suite job needs the 'changes' job" grep -qx '    needs: changes' "$MACOS"
+for verdict in code runner_tests; do
+  check "'changes' hands on its $verdict verdict" grep -qxF "      $verdict: \${{ steps.decide.outputs.$verdict }}" "$MACOS"
+done
 # The evaluator knows only the names the real expression uses, and rejects any other function (for
 # example success()) instead of guessing its meaning. A rewrite that uses another status function
 # must extend the evaluator and the table together.
@@ -578,15 +581,22 @@ make_merge() {
   git -C "$pr" merge -q --no-ff -m merge pr
 }
 base_sha="$(git -C "$pr" rev-parse HEAD)"
+# decided CODE RUNNER_TESTS: the step succeeded and wrote the script's two lines, and nothing else.
+decided() { [ "$decide_rc" = 0 ] && [ "$decide_out" = "code=$1"$'\n'"runner_tests=$2" ]; }
 make_merge docs/TODO.md
 decide_in "$pr" pull_request
-check "Decide: a docs-only PR merge commit gives code=false" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=false' ]"
+check "Decide: a docs-only PR merge commit gives code=false and runner_tests=false" decided false false
 make_merge README.md
 decide_in "$pr" pull_request
-check "Decide: a README PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+check "Decide: a README PR merge commit gives code=true and runner_tests=false" decided true false
 make_merge Sources/a.swift
 decide_in "$pr" pull_request
-check "Decide: a code PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+check "Decide: a code PR merge commit gives code=true and runner_tests=false" decided true false
+for runner_file in scripts/test.sh scripts/hang-guard.sh Tests/BellhopTests/IslandSurfaceTests.swift; do
+  make_merge "$runner_file"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that changes $runner_file gives runner_tests=true" decided true true
+done
 # The PR's own copy of the script decides, so a PR that rewrites it to print code=false must still run
 # the suite, as must a PR that changes anything under .github/.
 for guarded in scripts/ci-changes.sh scripts/test-ci-changes.sh; do
@@ -671,48 +681,97 @@ check "'Run tests' passes the same directory as --cache-path" \
 check "the release build passes --cache-path with the same directory" \
   grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
 run_block="$(step_block "$MACOS" "Run tests")"
-check "'Run tests' has its 40 minute limit" grep -qx '        timeout-minutes: 40' <<<"$run_block"
+check "'Run tests' has its 45 minute limit" grep -qx '        timeout-minutes: 45' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
-# log: the limit leaves 30 minutes of run plus the guard's default silence limit.
+# log: the limit leaves the longest measured hosted run plus the guard's default silence limit.
+longest_run_s=2168
 # outlasts_guard STEP_BLOCK GUARD_SCRIPT
 outlasts_guard() {
   local step_min guard_s
   step_min="$(sed -n 's/^        timeout-minutes: \([0-9][0-9]*\)$/\1/p' <<<"$1")"
   guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$2")"
-  [ -n "$step_min" ] && [ -n "$guard_s" ] && [ $((step_min * 60)) -ge $((30 * 60 + guard_s)) ]
+  [ -n "$step_min" ] && [ -n "$guard_s" ] && [ $((step_min * 60)) -ge $((longest_run_s + guard_s)) ]
 }
-check "'Run tests' outlasts a 30 minute run plus the run guard's silence limit" \
+check "'Run tests' outlasts the longest measured run plus the run guard's silence limit" \
   outlasts_guard "$run_block" "$ROOT/scripts/hang-guard.sh"
-check_not "a 25 minute 'Run tests' limit would cut off the run guard's report" \
-  outlasts_guard "$(sed 's/^        timeout-minutes: 40$/        timeout-minutes: 25/' <<<"$run_block")" "$ROOT/scripts/hang-guard.sh"
+check_not "a 40 minute 'Run tests' limit could cut off the run guard's report" \
+  outlasts_guard "$(sed 's/^        timeout-minutes: 45$/        timeout-minutes: 40/' <<<"$run_block")" "$ROOT/scripts/hang-guard.sh"
+# The job's limit covers every step limit, with five minutes for the steps that have none (checkout,
+# cache and logs take about a minute).
+# job_covers_steps WORKFLOW_FILE
+job_covers_steps() {
+  awk '/^  test:/ { t = 1; next } t && /^  [a-z]/ { exit }
+    t && /^    timeout-minutes:/ { job = $2 } t && /^        timeout-minutes:/ { steps += $2 }
+    END { exit !(job > 0 && steps > 0 && job >= steps + 5) }' "$1"
+}
+check "the job's limit covers its step limits" job_covers_steps "$MACOS"
+sed 's/^        timeout-minutes: 45$/        timeout-minutes: 55/' "$MACOS" > "$TMP/short-job.yml"
+check_not "a 55 minute step would not fit in the job's limit" job_covers_steps "$TMP/short-job.yml"
 check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" grep -qx '        shell: bash' <<<"$run_block"
 check "'Release build has no warnings' keeps its limit and command" bash -c "
   step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }
   step_block | grep -q 'timeout-minutes: 10' && step_block | grep -q 'swift build -c release'"
 
-# Run the real command line with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
-test_cmd="$(sed -n 's/^        run: \(scripts\/test\.sh .*\)$/\1/p' <<<"$run_block")"
+# Run the real step with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
+extract_run "$MACOS" "Run tests" > "$TMP/run-tests.sh"
 # The macOS job runs the `mac` group, which leaves out the three Linux-portable stages that "Static checks"
 # runs (the lint section below). A bare `scripts/test.sh` would run all of them twice.
-check "'Run tests' invokes scripts/test.sh mac and tees the log" \
-  bash -c "[ \"\$1\" = 'scripts/test.sh mac 2>&1 | tee \"\$RUNNER_TEMP/test.log\"' ]" _ "$test_cmd"
-for exit_code in 0 3; do
-  work="$TMP/macos-$exit_code"
+check "'Run tests' has one call of scripts/test.sh, for mac, and tees the log" \
+  test "$(grep 'scripts/test\.sh' "$TMP/run-tests.sh")" = 'scripts/test.sh mac ${skip[@]+"${skip[@]}"} 2>&1 | tee "$RUNNER_TEMP/test.log"'
+check "'Run tests' reads the event" grep -qxF '          CHANGES_EVENT: ${{ github.event_name }}' <<<"$run_block"
+check "'Run tests' reads the result of 'changes'" \
+  grep -qxF '          CHANGES_RESULT: ${{ needs.changes.result }}' <<<"$run_block"
+check "'Run tests' reads the runner_tests verdict" \
+  grep -qxF '          CHANGES_RUNNER_TESTS: ${{ needs.changes.outputs.runner_tests }}' <<<"$run_block"
+# run_tests DIR EVENT RESULT VERDICT EXIT [BASH_OPTIONS...]: the step's exit code is left in step_rc, and
+# the arguments the fake test.sh got in DIR/rt/args. The fake exits EXIT.
+run_tests() {
+  local work="$1" event="$2" result="$3" verdict="$4" exit_code="$5"
+  shift 5
+  rm -rf "$work"
   mkdir -p "$work/scripts" "$work/rt"
-  printf '#!/usr/bin/env bash\necho "Test run with 5 tests passed"\necho "recorded an issue"\nexit %s\n' "$exit_code" > "$work/scripts/test.sh"
+  printf '#!/usr/bin/env bash\necho "$*" > "$RUNNER_TEMP/args"\necho "Test run with 5 tests passed"\necho "recorded an issue"\nexit %s\n' "$exit_code" > "$work/scripts/test.sh"
   chmod +x "$work/scripts/test.sh"
-  rc=0
-  (cd "$work" && RUNNER_TEMP="$work/rt" bash --noprofile --norc -eo pipefail -c "$test_cmd") >/dev/null 2>&1 || rc=$?
-  if [ "$exit_code" -eq 0 ]; then
-    if [ "$rc" -eq 0 ] && grep -q 'Test run with' "$work/rt/test.log"; then ok "passing tests: step passes and the log is written"; else bad "passing tests: exit $rc"; fi
-  else
-    if [ "$rc" -ne 0 ] && grep -q 'recorded an issue' "$work/rt/test.log"; then ok "failing tests: step fails and the log is written"; else bad "failing tests: exit $rc"; fi
-  fi
+  step_rc=0
+  (cd "$work" && CHANGES_EVENT="$event" CHANGES_RESULT="$result" CHANGES_RUNNER_TESTS="$verdict" RUNNER_TEMP="$work/rt" \
+    bash --noprofile --norc "$@" "$TMP/run-tests.sh") >/dev/null 2>&1 || step_rc=$?
+}
+# Only a pull request whose 'changes' succeeded and said runner_tests=false leaves the two stages out.
+# event|result of 'changes'|runner_tests|arguments to test.sh|description
+while IFS='|' read -r e r v want desc; do
+  run_tests "$TMP/macos-args" "$e" "$r" "$v" 0 -eo pipefail
+  got="$(cat "$TMP/macos-args/rt/args" 2>/dev/null)" || got="test.sh did not run"
+  if [ "$step_rc" -eq 0 ] && [ "$got" = "$want" ]; then ok "'Run tests': $desc"; else bad "'Run tests': $desc (wanted '$want', got '$got', exit $step_rc)"; fi
+done <<'TABLE'
+pull_request|success|false|mac --skip-runner-tests|a PR that touches nothing the runner stages read leaves them out
+pull_request|success|true|mac|a PR that touches what they read runs them
+pull_request|success||mac|a missing runner_tests verdict runs them
+pull_request|success|False|mac|an unexpected spelling of false runs them
+pull_request|success|no|mac|an unexpected verdict runs them
+pull_request|success|false true|mac|a verdict with more than the word false runs them
+pull_request|failure|false|mac|a failed 'changes' runs them even with a stale verdict
+pull_request|failure||mac|a failed 'changes' with no verdict runs them
+pull_request|cancelled|false|mac|a cancelled 'changes' runs them
+pull_request|skipped|false|mac|a skipped 'changes' runs them
+push|success|false|mac|a push to main runs them
+schedule|success|false|mac|the nightly run runs them
+workflow_dispatch|success|false|mac|a manual run runs them
+|||mac|no inputs at all run them
+TABLE
+for verdict in false true; do
+  for exit_code in 0 3; do
+    work="$TMP/macos-$verdict-$exit_code"
+    run_tests "$work" pull_request success "$verdict" "$exit_code" -eo pipefail
+    if [ "$exit_code" -eq 0 ]; then
+      if [ "$step_rc" -eq 0 ] && grep -q 'Test run with' "$work/rt/test.log"; then ok "passing tests (runner_tests=$verdict): step passes and the log is written"; else bad "passing tests (runner_tests=$verdict): exit $step_rc"; fi
+    else
+      if [ "$step_rc" -ne 0 ] && grep -q 'recorded an issue' "$work/rt/test.log"; then ok "failing tests (runner_tests=$verdict): step fails and the log is written"; else bad "failing tests (runner_tests=$verdict): exit $step_rc"; fi
+    fi
+  done
 done
-# Why `shell: bash` matters: without pipefail the same line would pass over a failing script.
-rc=0
-(cd "$TMP/macos-3" && RUNNER_TEMP="$TMP/macos-3/rt" bash --noprofile --norc -e -c "$test_cmd") >/dev/null 2>&1 || rc=$?
-if [ "$rc" -eq 0 ]; then ok "control: without pipefail the failure would be hidden (hence shell: bash)"; else bad "control: expected a hidden failure without pipefail"; fi
+# Why `shell: bash` matters: without pipefail the same script would pass over a failing test.sh.
+run_tests "$TMP/macos-no-pipefail" pull_request success false 3 -e
+if [ "$step_rc" -eq 0 ]; then ok "control: without pipefail the failure would be hidden (hence shell: bash)"; else bad "control: expected a hidden failure without pipefail"; fi
 
 # The failure summary step.
 extract_run "$MACOS" "Failure summary" > "$TMP/summary.sh"
