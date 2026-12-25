@@ -47,6 +47,9 @@ brew upgrade --cask hmetcalfew/bellhop/bellhop
 
 Use the full name. A plain `brew upgrade` skips apps that update themselves.
 
+If you installed from a ZIP, [replace your copy with the new release](#from-a-release). If you built from
+source, pull the latest changes and run `scripts/build.sh install` again.
+
 The planned 0.3.0 release will check GitHub for updates once a day. When there is one, a download icon appears in
 the notch or menu bar. Click **Update & Restart** in the island or in **Settings → About**. Your agents
 keep running while Bellhop restarts. You can also:
@@ -90,7 +93,16 @@ If the option is missing or Bellhop won't open:
    brew uninstall --cask hmetcalfew/bellhop/bellhop
    ```
 
-Your Bellhop preferences stay on your Mac.
+Your settings and `~/Library/Application Support/Bellhop` stay on your Mac. That folder holds your alert
+sounds and Bellhop's saved session events, which can include prompt text. To delete them as well, uninstall
+with:
+
+```sh
+brew uninstall --zap --cask hmetcalfew/bellhop/bellhop
+```
+
+Neither command removes what Bellhop saved in your Keychain. Before you uninstall, use **Remove Key** in
+**Settings → Smart Titles** and **Disconnect** in **Settings → Phone** if you set those up.
 
 ## Other ways to install
 
@@ -123,6 +135,9 @@ Bellhop, then move `Bellhop.app` to where your current copy is, or to `~/Applica
 Open it and check **Settings → Agent connections**.
 
 ### From source
+
+If you have the Homebrew version, [uninstall it](#uninstall) first. Otherwise you'd have two copies, and
+uninstalling the Homebrew one later would also remove the hooks of the one you built.
 
 You need the Xcode Command Line Tools (`xcode-select --install`).
 

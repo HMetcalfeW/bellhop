@@ -48,11 +48,10 @@ appear. Connecting your first agent here also turns on **Open at Login**. You ca
 ![Setup guide with a Connect button for Claude Code, Codex and Antigravity CLI](docs/screens/5-setup-not-connected.png)
 
 > [!NOTE]
-> Homebrew installs version 0.2.0. This page describes `main`, which has more: Antigravity CLI, colour
-> palettes, Allow and Deny in the notch, pull request check results, Agent settings, Smart Titles, the
-> Usage & Costs page, Doorman signals and in-app updates, among other things. To use them now,
-> [build from source](docs/install.md#from-source). In 0.2.0, the **Agent connections** page is called
-> **Hooks**, and the closed notch shows coloured dots and one number.
+> Homebrew installs version 0.2.0. This page describes `main`, which has features 0.2.0 doesn't, such as
+> Antigravity CLI, Allow and Deny in the notch, pull request check results and the usage page. To use
+> them now, [build from source](docs/install.md#from-source). In 0.2.0, the **Agent connections** page is
+> called **Hooks**, and the closed notch shows coloured dots and one number.
 
 ## What it does
 
@@ -65,7 +64,8 @@ appear. Connecting your first agent here also turns on **Open at Login**. You ca
 - [Answers permission requests](docs/guide.md#allow-and-deny-in-the-notch): allow or deny from the
   notch. This is off until you turn it on.
 - [Starts tasks](docs/guide.md#start-a-task): pick a folder, write a prompt and launch Claude or Codex.
-- [Reaches your phone](docs/guide.md#phone-alerts): get alerts through ntfy when you're away.
+- [Reaches your phone](docs/guide.md#phone-alerts): get alerts when you're away, through ntfy, a free
+  notification app.
 - [Follows pull requests](docs/guide.md#pull-requests): see each session's pull request and whether
   its checks passed.
 - [Tracks usage](docs/guide.md#usage-and-costs): see how much of each agent's allowance is left.
@@ -77,7 +77,7 @@ appear. Connecting your first agent here also turns on **Open at Login**. You ca
 | ↑ and ↓, then Return        | Choose a session and go to it                 |
 | Command-F, with island open | Find a session                                |
 
-The [user guide](docs/guide.md) covers every feature, setting and shortcut.
+The [user guide](docs/guide.md) covers the rest.
 
 ## Nothing showing?
 
@@ -141,7 +141,7 @@ Your prompts, commands and code stay on this Mac by default. Bellhop goes online
 | Update checks                         | GitHub Releases                            | Yes, from version 0.3.0       |
 | Phone alerts                          | ntfy.sh, or a server you choose            | No                            |
 | Smart Titles with the Claude API      | Anthropic, with your own API key           | No                            |
-| Codex model list, for a new task      | Codex, which may contact OpenAI            | Only when you start a task    |
+| Codex model list                      | Codex, which may contact OpenAI            | Only when you choose Codex in New Task or Agent settings |
 | Refresh usage while idle              | Each provider, through its own CLI         | No                            |
 | Song search for alert sounds          | Apple                                      | Only when you search or pick a song |
 
@@ -164,6 +164,9 @@ To uninstall, turn off each agent in **Settings → Agent connections** and turn
 ```sh
 brew uninstall --cask hmetcalfew/bellhop/bellhop
 ```
+
+This leaves your settings and saved session events on the Mac.
+[Remove those too](docs/install.md#uninstall).
 
 The [install guide](docs/install.md) covers ZIP and source installs, going back to an earlier version
 and the command line.

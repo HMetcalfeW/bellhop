@@ -61,7 +61,8 @@ pointer is over the island.
 
 ## Sessions
 
-Each session has a coloured dot.
+Each session has a coloured dot. The colours depend on the [palette](#appearance) you choose. Classic is
+the default.
 
 | State     | Classic | Focus and gradients | Meaning                                                |
 |-----------|---------|---------------------|--------------------------------------------------------|
@@ -75,8 +76,9 @@ Each session has a coloured dot.
   question choices and shell activity.
 - Click the agent count under a row to see its [subagents](screens/15-codex-agents-expanded.png), the
   helper agents a session starts.
-- Right-click a row to copy its branch name, worktree path or pull request link, start a new task in
-  the same folder, or mark it for follow-up.
+- Right-click a row to copy its branch name, pull request link or worktree path (a worktree is a second
+  checkout of the same repository), start a new task in the same folder, or mark it for follow-up.
+- Click the **×** on a row to take it off the list. This doesn't stop the session.
 
 **History** lists past sessions, newest first. Click one to resume it in Terminal, and **Show more**
 to see older ones. Sessions that started in VS Code also resume in Terminal. If VS Code still has the
@@ -121,6 +123,7 @@ These work when the island is open. If you opened it by hovering, click it first
 | **→**                  | Show a session's subagents. Press again to select the first one          |
 | **←**                  | Close the details, or go back to the parent                              |
 | **Return**, **Space**  | On a subagent, show or hide its details                                  |
+| **Delete**             | Take the selected session or signal off the list                         |
 | **Command-F**          | [Find a session](#find-a-session)                                        |
 | **Command-Shift-P**    | [Share counts only](#share-counts-only)                                  |
 | **Command-Return**     | Allow the selected request ([when this works](#answer-a-request))        |
@@ -258,8 +261,10 @@ Tests work even when sounds are off. If an alert was silent, **Last silent alert
 
 **What Apple receives.** Bellhop sends your search when you press **Return**, with nothing that
 identifies you. If a song in your library can't be read from its file, Bellhop looks up its title and
-artist to find the preview. The rest of your library stays on your Mac. Clips made from previews are
-for personal use only, and Bellhop marks them "Apple Music preview".
+artist to find the preview. The rest of your library stays on your Mac.
+
+Apple's terms for previews don't cover keeping one as an alert sound. Bellhop marks clips made from them
+"Apple Music preview", and they are for personal use only.
 
 Clips are saved in `~/Library/Application Support/Bellhop/Sounds`.
 
@@ -286,8 +291,9 @@ yourself, then click **Enable alerts** on the Mac. The default server is `https:
 
 - **Alert me when** picks the events for each agent. Claude Code and Codex start with all of them on.
   Antigravity CLI starts with them off, and can only tell you about finishing and errors.
-- **Only when I'm away** waits until your Mac has been idle for three minutes, or is locked or its
-  display is asleep. You can change the three minutes.
+- **Only when I'm away** is on at first. Bellhop then sends an alert only if your Mac has been idle for
+  three minutes, is locked or its display is asleep. You can change the three minutes. Alerts from while
+  you were at the Mac aren't sent later. Test alerts ignore this setting.
 - **Pause phone alerts** stops everything, tests included, and keeps your choices.
 - **Disconnect** removes the pairing from your Mac. Unsubscribe in the ntfy app as well.
 - **External signals** also sends [Doorman signals](#doorman-signals), at most 30 in 24 hours.
@@ -304,9 +310,10 @@ phone only ever gets a fixed status line, with no titles, links or paths.
 
 ## While You Were Away
 
-After five minutes away, or after your Mac was locked or its display asleep, the next time you click the
-notch or press **Control-Option-B** you see a short recap: requests that still need you, turns that finished or failed, and new
-[signals](#doorman-signals). Dismissing the recap doesn't dismiss the signals.
+If you were away for five minutes, or your Mac was locked or its display asleep, you see a short recap the
+next time you click the notch or press **Control-Option-B**. It lists requests that still need you, turns
+that finished or failed, and new [signals](#doorman-signals). Dismissing the recap doesn't dismiss the
+signals.
 [See an example](screens/19-signals-return-brief-dune.png).
 
 ## Pull requests
