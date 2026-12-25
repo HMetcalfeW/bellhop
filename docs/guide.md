@@ -65,13 +65,13 @@ pointer is over the island.
 Each session has a coloured dot. The colours depend on the [palette](#appearance) you choose. Classic is
 the default.
 
-| State     | Classic | Focus and gradients | Meaning                                                |
-|-----------|---------|---------------------|--------------------------------------------------------|
-| Needs you | Amber   | Amber               | It asked a question, or wants a permission or plan approved |
-| Your turn | Green   | Grey                | It finished and is waiting for your next prompt        |
-| Working   | Blue    | Grey                | It is thinking, running tools or waiting on subagents  |
-| Error     | Red     | Red                 | The turn failed                                        |
-| Ready     | Grey    | Grey                | It is new and waiting for its first prompt             |
+| State     | Classic | Focus | Gradients         | Meaning                                                     |
+|-----------|---------|-------|-------------------|-------------------------------------------------------------|
+| Needs you | Amber   | Amber | Amber             | It asked a question, or wants a permission or plan approved |
+| Your turn | Green   | Grey  | Tinted to match   | It finished and is waiting for your next prompt             |
+| Working   | Blue    | Grey  | Tinted to match   | It is thinking, running tools or waiting on subagents       |
+| Error     | Red     | Red   | Red               | The turn failed                                             |
+| Ready     | Grey    | Grey  | Tinted to match   | It is new and waiting for its first prompt                  |
 
 - Click the arrow beside a row for details such as the branch, [pull request](#pull-requests),
   question choices and shell activity.
@@ -98,7 +98,7 @@ Click a session's title to go to it.
 |--------------------------------|--------------------------------|
 | Terminal, iTerm2               | The exact tab                  |
 | tmux, WezTerm                  | The exact pane                 |
-| VS Code, VSCodium, Cursor, Windsurf, Zed | The window for that repository |
+| VS Code, VS Code Insiders, VSCodium, Cursor, Windsurf, Zed | The window for that repository |
 | Any other terminal or editor   | The app                        |
 
 macOS asks once for permission to control Terminal or iTerm2.
@@ -362,15 +362,16 @@ Turn each agent on or off in **Settings → Usage & Costs**. Until a first readi
 
 - **Codex**: Bellhop reads the limits Codex saves in its own session files.
 - **Claude**: turn on **Show Claude usage** and start a new session. Bellhop adds a status line to
-  Claude Code. If you already have one, Bellhop leaves it alone and tells you.
+  Claude Code. If you already have your own, Bellhop leaves it alone, tells you and can't show Claude's
+  usage.
 - **Antigravity CLI**: **Show Antigravity usage** works the same way. The switch appears once
   Antigravity is connected.
 
 Three more switches start off:
 
 - **Refresh usage while idle** asks the agent's own CLI when a reading is missing, more than 11
-  minutes old or past its reset. It needs Claude Code 2.1.353 or Antigravity CLI 1.5.22, or later. The
-  CLI may contact its provider. Bellhop looks for each CLI in the Homebrew folders, `/usr/local/bin`,
+  minutes old or past its reset. It only checks agents you've turned on
+  above. It needs Claude Code 2.1.353 or Antigravity CLI 1.5.22, or later. The CLI may contact its provider. Bellhop looks for each CLI in the Homebrew folders, `/usr/local/bin`,
   `~/.local/bin`, `~/.npm-global/bin` and `~/.bun/bin`.
 - **Show plans and credits** adds your Codex plan and credit balance, and your Antigravity plan, when
   the CLIs report them. The Codex details also need **Refresh usage while idle**.

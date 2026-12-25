@@ -126,7 +126,8 @@ The first folder holds your alert sounds and Bellhop's saved session events. The
 prompts, commands, file edits, error messages and the agent's last message.
 
 However you uninstall, Bellhop's newest three backups of each agent's settings file stay. They are next
-to the original, with `.bellhop-backup-` in the name.
+to the original, with `.bellhop-backup-` in the name. If you changed anything in **Agent settings**, a copy
+ending in `.bellhop-original` stays too. Delete them yourself if you don't want them.
 
 ## Other ways to install
 
