@@ -955,6 +955,9 @@ check "--filter with mac is a usage error" test "$code" -eq 2
 check "--filter with mac runs nothing" test "$(stage_count)" -eq 0
 run portable --filter Foo
 check "--filter with portable is a usage error" test "$code" -eq 2
+run scripts --filter Foo
+check "--filter with scripts is a usage error" test "$code" -eq 2
+check "--filter with scripts runs nothing" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
 check "a usage error runs nothing" test "$(stage_count)" -eq 0
 for group in all portable unit hook; do
   run "$group" --skip-runner-tests
@@ -1060,6 +1063,52 @@ check "no stage ran in both mac and portable" test -z "$(comm -12 <(echo "$mac_r
 disk_stages="$(printf '%s\n' "$disk_list" test-task-hook.py | sort)"
 check "the stages mac and portable ran, together, are every test script on disk" \
   test "$(printf '%s\n%s\n' "$mac_ran" "$portable_ran" | sort)" = "$disk_stages"
+
+# The hosted workflow splits `mac` over two macOS jobs, one for `unit` and one for `scripts`. A stage in
+# neither never runs there, and one in both runs twice. The rows are read from the output, so that the
+# Swift stage and the hook build, which are not stage scripts, are counted too.
+# stage_rows: the stages the last run reported, one name per line, in the order they ran.
+stage_rows() { sed -n 's/^== \(.*\): [A-Z ]*[ ][(].*$/\1/p' <<<"$out"; }
+run mac
+mac_rows="$(stage_rows)"
+split_rows=""
+for group in unit scripts; do
+  run "$group"
+  check "$group exits 0" test "$code" -eq 0
+  check "$group says all stages passed" has "all stages passed"
+  check "$group leaves no temp file or temp home" leftovers_none
+  case "$group" in
+    unit)
+      check "unit runs only the Swift stage" test "$(stage_rows)" = "swift tests"
+      check "unit runs no stage script" test "$(stage_count)" -eq 0 ;;
+    scripts)
+      check "scripts builds the hook and calls swift for nothing else" \
+        test "$(cut -d'|' -f1,2 "$dir/swift.log")" = "build|build --product bellhop-hook"
+      check "scripts runs every script stage of mac" ran_exactly "$mac_stages" ;;
+  esac
+  split_rows="$split_rows${split_rows:+$'\n'}$(stage_rows)"
+done
+check "mac reports its stages" test "$(grep -c . <<<"$mac_rows")" -eq "$((n_stages - 3 + 2))"
+check "unit and scripts have no stage in both" test -z "$(sort <<<"$split_rows" | uniq -d)"
+check "unit and scripts together are exactly mac, in mac's order" test "$split_rows" = "$mac_rows"
+run scripts --skip-runner-tests
+check "scripts --skip-runner-tests exits 0" test "$code" -eq 0
+check "scripts --skip-runner-tests runs scripts without test-entry and hang-guard" \
+  ran_exactly "$(comm -23 <(echo "$mac_stages") <(echo "$runner_stages"))"
+check "scripts --skip-runner-tests runs no Swift test" test "$(grep -c '^test|' "$dir/swift.log" || true)" -eq 0
+check "scripts --skip-runner-tests says what it skipped" \
+  test "$(tail -n 1 <<<"$out")" = "all stages that ran passed; skipped: test-entry, hang-guard"
+RUN_ENV=(BELLHOP_TEST_BLOCKING_LIST="$dir/no-such-list.txt")
+run scripts
+check "scripts does not read the blocking list" test "$code" -eq 0
+RUN_ENV=()
+FAKE_FAIL_STAGE=test-hang-guard.sh run scripts
+check "a failing runner stage fails the scripts group and is named" \
+  test "$code:$(grep -x 'FAILED: .*' <<<"$out")" = "1:FAILED: hang-guard"
+FAKE_BUILD_FAILS=1 run scripts
+check "a failed hook build fails the scripts group" test "$code" -eq 1
+check "a failed hook build leaves the hook stages not run, and the rest still run" \
+  test "$(grep -x 'FAILED: .*' <<<"$out")$(never_ran test-hook.sh && ran test-release.sh && ran test-hang-guard.sh && echo ,rest-ran)" = "FAILED: hook build, task-hook, hook,rest-ran"
 
 # Self-check: caller_env_cases again, started the way a nested run is, with the caller's environment full
 # of another test.sh's homes and BELLHOP_TEST_* values. They must still pass.

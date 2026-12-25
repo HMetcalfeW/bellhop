@@ -16,16 +16,19 @@ Each rule gives its reason, which usually comes from a real incident.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. The macOS job runs
-  `scripts/test.sh mac` (every stage except the three Linux-portable ones) and checks the release
-  build for warnings. On a PR that changes nothing the `test-entry` and `hang-guard` stages read
-  (`affects_runner_tests` in `scripts/ci-changes.sh`), it adds `--skip-runner-tests` and leaves out those
-  two, which test only the test runner; a push to `main`, the nightly run and a missing or failed decision
-  run them. `Static checks` runs shellcheck, actionlint, `scripts/check-banned.sh` and
+- CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. Two macOS jobs split
+  `scripts/test.sh mac` (every stage except the three Linux-portable ones) between them: `Swift tests`
+  (`unit`) and `Hook, script and release checks` (the zero-warning release build, then `scripts`).
+  `Swift and hook tests` is a Linux job that passes only when both do. On a PR that changes nothing the
+  `test-entry` and `hang-guard` stages read (`affects_runner_tests` in `scripts/ci-changes.sh`), the second
+  job adds `--skip-runner-tests` and leaves out those two, which test only the test runner; a push to
+  `main`, the nightly run and a missing or failed decision run them. `Static checks` runs shellcheck,
+  actionlint, `scripts/check-banned.sh` and
   `scripts/test.sh portable` (the stages check-banned, ci-workflows and ci-changes, which run no
   Swift). `scripts/test.sh` with no argument still runs every stage, and so does `scripts/gate.sh`; a
-  new stage belongs to `mac` unless it is proven on a hosted Linux runner, and
-  `scripts/test-test-entry.sh` fails if a stage is lost or run in both. The nightly run (05:17 UTC on `main`)
+  new stage belongs to `mac` unless it is proven on a hosted Linux runner, a stage of `mac` belongs to
+  exactly one of `unit` and `scripts`, and `scripts/test-test-entry.sh` fails if a stage is lost or run
+  twice. The nightly run (05:17 UTC on `main`)
   reports a failure by opening or updating one issue titled `Nightly macOS tests failed on main`; the
   next green nightly comments on it and closes it.
   A docs-only PR is the one exception: when the `Which checks apply` job reports it,
@@ -35,7 +38,8 @@ Each rule gives its reason, which usually comes from a real incident.
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests in two processes (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
-scripts/test.sh mac                   # every stage except the three Linux-portable ones: what the hosted macOS job runs (on some PRs with --skip-runner-tests)
+scripts/test.sh mac                   # every stage except the three Linux-portable ones: what the hosted macOS jobs run between them
+scripts/test.sh scripts               # `mac` without the Swift tests: the second hosted macOS job (on some PRs with --skip-runner-tests)
 scripts/test.sh portable              # only check-banned, ci-workflows and ci-changes (no Swift): what "Static checks" runs
 scripts/test.sh unit                  # the Swift tests only, in the same two processes
 scripts/test.sh unit --filter <Name>  # a focused Swift run, one process (still adds the CLT flags)
