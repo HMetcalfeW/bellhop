@@ -207,6 +207,29 @@ import Testing
                 "Manage provider usage and costs in Settings → \(page.title).")
     }
 
+    @Test func quotaHeadingFollowsVisiblePercentages() throws {
+        let support = soundTempDir("quota-heading")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .absent,
+                              agyStatus: .absent, showCodex: true)
+        func heading(at date: Date) -> String? {
+            let providers = UsageSource.allCases.map { usage.providerDetail(for: $0, now: date) }
+            return UsagePanelLabel.quotaHeading(providers, now: date)
+        }
+
+        #expect(heading(at: now) == nil)
+        let spent = try window(300, used: 100, resetsIn: 7200)
+        usage.record(UsageReading(windows: [spent], seenAt: now), for: .codex)
+        #expect(heading(at: now) == "Quota remaining")
+        #expect(heading(at: now.addingTimeInterval(3600)) == "Quota remaining")
+        #expect(heading(at: now.addingTimeInterval(7200)) == nil)
+
+        usage.showCodex = false
+        #expect(heading(at: now) == nil)
+        try #require(usage.setShowClaudeCost(true))
+        #expect(heading(at: now) == nil)
+    }
+
     @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
         let usage = testUsage()
         let active = try window(300, used: 70, resetsIn: 1800)

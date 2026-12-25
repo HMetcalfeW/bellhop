@@ -219,12 +219,23 @@ struct UsagePanel: View {
     var body: some View {
         let providers = UsageSource.allCases.map { usage.providerDetail(for: $0, now: now) }
         let showsProviderRows = usage.showClaudeCost || providers.contains { $0.enablement != .off }
+        let quotaHeading = UsagePanelLabel.quotaHeading(providers, now: now)
         VStack(alignment: .leading, spacing: 0) {
             MacResourcesView(fixture: resourceSnapshot, makeSample: makeResourceSample)
             Hairline(leading: 0, trailing: 0)
             if showsProviderRows {
+                if let quotaHeading {
+                    Text(quotaHeading)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.text1)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.top, 8)
+                }
                 ForEach(providers, id: \.source) { detail in
+                    let followsHeading = quotaHeading != nil && detail.source == providers.first?.source
                     UsageProviderRow(detail: detail, now: now, account: usage.accountDetails(for: detail.source, now: now))
+                        .padding(.top, followsHeading ? 8 : 12)
+                        .padding(.bottom, 12)
                     Hairline(leading: 0, trailing: 0)
                 }
             }
@@ -366,7 +377,6 @@ private struct UsageProviderRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 12)
     }
 
     private var provider: some View {
@@ -503,6 +513,13 @@ private struct UsageWindowCell: View {
 }
 
 enum UsagePanelLabel {
+    static func quotaHeading(_ providers: [UsageProviderDetail], now: Date) -> String? {
+        let showsPercent = providers.contains { detail in
+            detail.reading?.windows.contains { detail.state(of: $0, now: now) != .reset } == true
+        }
+        return showsPercent ? "Quota remaining" : nil
+    }
+
     static func settingsHelp(showsProviderRows: Bool) -> String {
         let page = SystemRows.usageTitle
         if showsProviderRows { return "Manage provider usage and costs in Settings → \(page)." }
