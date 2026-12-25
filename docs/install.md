@@ -45,8 +45,6 @@ brew update
 brew upgrade --cask hmetcalfew/bellhop/bellhop
 ```
 
-Use the full name. A plain `brew upgrade` skips apps that update themselves.
-
 If you installed from a ZIP, [replace your copy with the new release](#from-a-release). If you built from
 source, pull the latest changes and run `scripts/build.sh install` again.
 
@@ -57,9 +55,6 @@ keep running while Bellhop restarts. You can also:
 - turn off daily checks with **Check Automatically**;
 - look for an update yourself with **Check for Updates**. If one is already waiting, quit and reopen
   Bellhop to look for a newer one.
-
-For a source build, update your checkout and run `scripts/build.sh install`. `scripts/install-main.sh`
-installs the latest `origin/main`.
 
 Updates keep your settings and connections. If an agent shows **Repair** afterwards, click it and restart
 your sessions.
@@ -78,31 +73,47 @@ If the option is missing or Bellhop won't open:
 1. Quit Bellhop.
 2. Download the version you want from [GitHub Releases](https://github.com/HMetcalfeW/bellhop/releases),
    with its `.sha256` file.
-3. Check that the ZIP's SHA-256 checksum matches that file. Keep macOS security checks on.
+3. Check that the ZIP's SHA-256 checksum matches that file. Don't turn off Gatekeeper to open it.
 4. [Replace the app](#from-a-release) in the same folder, open it and check
    **Settings → Agent connections**.
 
 ## Uninstall
 
-1. Turn off **Open at Login** in **Settings → General**.
-2. Turn off each agent in **Settings → Agent connections**. This removes Bellhop's hooks. You can also run
-   `bellhop-hook uninstall-all`, which removes the usage status lines too.
-3. Quit Bellhop and run:
+1. If you use Smart Titles with an API key, click **Remove Key** in **Settings → Smart Titles**. If you set up
+   phone alerts, click **Disconnect** in **Settings → Phone**. Uninstalling doesn't remove these from your
+   Keychain.
+2. Turn off **Open at Login** in **Settings → General**.
+3. Turn off each agent in **Settings → Agent connections**. This removes Bellhop's hooks.
+4. Quit Bellhop and remove the app, as below.
 
-   ```sh
-   brew uninstall --cask hmetcalfew/bellhop/bellhop
-   ```
+**Homebrew.** To keep your settings and saved data, run:
 
-Your settings and `~/Library/Application Support/Bellhop` stay on your Mac. That folder holds your alert
-sounds and Bellhop's saved session events, which can include prompt text. To delete them as well, uninstall
-with:
+```sh
+brew uninstall --cask hmetcalfew/bellhop/bellhop
+```
+
+To delete them as well, run this instead:
 
 ```sh
 brew uninstall --zap --cask hmetcalfew/bellhop/bellhop
 ```
 
-Neither command removes what Bellhop saved in your Keychain. Before you uninstall, use **Remove Key** in
-**Settings → Smart Titles** and **Disconnect** in **Settings → Phone** if you set those up.
+**Source or ZIP.** Remove the usage status lines, then move `Bellhop.app` to the Trash:
+
+```sh
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook uninstall-all
+```
+
+To delete your settings and saved data too, or if you already uninstalled and kept them:
+
+1. Move `~/Library/Application Support/Bellhop` to the Trash.
+2. Run `defaults delete dev.bellhop.app`.
+
+That folder holds your alert sounds and Bellhop's saved session events. The events can include your prompts,
+commands, file edits, error messages and the agent's last message.
+
+The backups Bellhop made of your agents' settings files stay whichever way you uninstall. Each is next to the
+original, with `.bellhop-backup-` in its name.
 
 ## Other ways to install
 
@@ -118,15 +129,15 @@ brew install --cask --appdir="$HOME/Applications" hmetcalfew/bellhop/bellhop
 If the app has to move, turn off your agents in the old copy first. Then open the new one, connect them
 again and restart your sessions.
 
-To look at the cask before you install it:
+To see what Homebrew will install first:
 
 ```sh
 brew trust --cask hmetcalfew/bellhop/bellhop
 brew info --cask hmetcalfew/bellhop/bellhop
 ```
 
-Homebrew 6 and later won't use a cask from a tap you haven't trusted. Installing with the full name trusts
-this one.
+Homebrew 6 and later asks you to trust software from outside its own catalogue. Installing with the full name
+does that for Bellhop.
 
 ### From a release
 

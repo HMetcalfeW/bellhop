@@ -141,7 +141,7 @@ Your prompts, commands and code stay on this Mac by default. Bellhop goes online
 | Update checks                         | GitHub Releases                            | Yes, from version 0.3.0       |
 | Phone alerts                          | ntfy.sh, or a server you choose            | No                            |
 | Smart Titles with the Claude API      | Anthropic, with your own API key           | No                            |
-| Codex model list                      | Codex, which may contact OpenAI            | Only when you choose Codex in New Task or Agent settings |
+| Codex status, settings and model list | Your installed Codex, which may contact OpenAI | Once you connect Codex, or choose it in New Task or Agent settings |
 | Refresh usage while idle              | Each provider, through its own CLI         | No                            |
 | Song search for alert sounds          | Apple                                      | Only when you search or pick a song |
 
@@ -158,15 +158,8 @@ brew update
 brew upgrade --cask hmetcalfew/bellhop/bellhop
 ```
 
-To uninstall, turn off each agent in **Settings → Agent connections** and turn off
-**Open at Login**, then run:
-
-```sh
-brew uninstall --cask hmetcalfew/bellhop/bellhop
-```
-
-This leaves your settings and saved session events on the Mac.
-[Remove those too](docs/install.md#uninstall).
+To uninstall, follow [these steps](docs/install.md#uninstall). They turn off your agents and **Open at Login**
+first, and let you keep or delete your settings and saved session events.
 
 The [install guide](docs/install.md) covers ZIP and source installs, going back to an earlier version
 and the command line.
@@ -178,9 +171,10 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
 ```
 
 Your agents run a small program, `bellhop-hook`, each time something happens in a session. It passes
-the event to Bellhop on the same Mac and exits. It also saves the latest event for each session, without
-tool output, in `~/Library/Application Support/Bellhop/sessions`. That way your sessions are there when
-you open Bellhop.
+the event to Bellhop on the same Mac and exits. It also saves the latest event for each session in
+`~/Library/Application Support/Bellhop/sessions`, so your sessions are there when you open Bellhop. A saved
+event can include your prompt, a command or file edit, an error message and the agent's last message. Normal
+tool output isn't saved, except for links to pull requests the session opened.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the details.
 

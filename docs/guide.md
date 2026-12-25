@@ -78,7 +78,8 @@ the default.
   helper agents a session starts.
 - Right-click a row to copy its branch name, pull request link or worktree path (a worktree is a second
   checkout of the same repository), start a new task in the same folder, or mark it for follow-up.
-- Click the **×** on a row to take it off the list. This doesn't stop the session.
+- Click the **×** on a row to take it off the list. This doesn't stop the session, and the row comes back if
+  you use the session again.
 
 **History** lists past sessions, newest first. Click one to resume it in Terminal, and **Show more**
 to see older ones. Sessions that started in VS Code also resume in Terminal. If VS Code still has the
@@ -123,7 +124,7 @@ These work when the island is open. If you opened it by hovering, click it first
 | **→**                  | Show a session's subagents. Press again to select the first one          |
 | **←**                  | Close the details, or go back to the parent                              |
 | **Return**, **Space**  | On a subagent, show or hide its details                                  |
-| **Delete**             | Take the selected session or signal off the list                         |
+| **Delete**             | Take the selected session or [signal](#doorman-signals) off the list     |
 | **Command-F**          | [Find a session](#find-a-session)                                        |
 | **Command-Shift-P**    | [Share counts only](#share-counts-only)                                  |
 | **Command-Return**     | Allow the selected request ([when this works](#answer-a-request))        |
@@ -294,6 +295,8 @@ yourself, then click **Enable alerts** on the Mac. The default server is `https:
 - **Only when I'm away** is on at first. Bellhop then sends an alert only if your Mac has been idle for
   three minutes, is locked or its display is asleep. You can change the three minutes. Alerts from while
   you were at the Mac aren't sent later. Test alerts ignore this setting.
+- Bellhop limits how many alerts it sends. When many come close together you get fewer alerts, and on a
+  very busy day some are dropped.
 - **Pause phone alerts** stops everything, tests included, and keeps your choices.
 - **Disconnect** removes the pairing from your Mac. Unsubscribe in the ntfy app as well.
 - **External signals** also sends [Doorman signals](#doorman-signals), at most 30 in 24 hours.
@@ -493,4 +496,4 @@ or resume Antigravity sessions, list their subagents or change their settings.
 - After you rebuild Bellhop from source, macOS may ask for Automation permission again. A
   [local signing identity](../CONTRIBUTING.md#stable-code-signing) prevents that.
 - Other agents can report to Bellhop by sending the same messages as `bellhop-hook`
-  (see `Sources/BellhopHook/main.swift`). Messages with a top-level `schema` field are ignored.
+  (see `Sources/BellhopHook/main.swift`).

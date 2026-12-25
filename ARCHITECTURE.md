@@ -57,7 +57,7 @@ Claude Code’s estimated session cost requires a separate opt-in. Bellhop recei
 to the Claude session and keeps it in memory. The quota files still contain only quota windows and
 their observation times.
 
-Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
+The app ignores an envelope that has a top-level `schema` field. Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan. Before it removes the tool output, the hook also reads the output of a finished `gh pr create` and, when it holds links of created pull requests, adds `opened_pull_requests`: at most five links and no other text of the command or its output (`OpenedPullRequests`, in `BellhopSupport`; Claude Code's `gitOperation` record is not read). The app keeps them in memory per session, each with when a list proved it closed.
 
 The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
