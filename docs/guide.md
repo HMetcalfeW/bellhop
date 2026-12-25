@@ -70,8 +70,12 @@ the default.
 | Needs you | Amber   | Amber | Amber             | It asked a question, or wants a permission or plan approved |
 | Your turn | Green   | Grey  | Tinted to match   | It finished and is waiting for your next prompt             |
 | Working   | Blue    | Grey  | Tinted to match   | It is thinking, running tools or waiting on subagents       |
+| Stale     | Grey    | Grey  | Tinted to match   | No news for five minutes. It may still be working           |
 | Error     | Red     | Red   | Red               | The turn failed                                             |
 | Ready     | Grey    | Grey  | Tinted to match   | It is new and waiting for its first prompt                  |
+
+**Unknown** means Bellhop can see the session but not what it's doing. **Possibly stale** on a request
+means the Codex subagent that asked has been quiet for 30 minutes, so the request may no longer be open.
 
 - Click the arrow beside a row for details such as the branch, [pull request](#pull-requests),
   question choices and shell activity.
@@ -288,7 +292,7 @@ when sounds are off.
 2. On your Mac, open **Settings → Phone → Set up phone alerts**.
 3. Scan the QR code with your phone's camera. Check that both devices show the same six digits, then
    confirm on the Mac and choose **They match** on the phone.
-4. Subscribe in ntfy. On Android, **Subscribe in ntfy** can open the app for you. On iPhone, use
+4. Subscribe in ntfy. On Android, **Subscribe in ntfy on Android** can open the app for you. On iPhone, use
    **Copy topic** and add the server and topic in the app.
 5. Click **Send test alert** on the Mac and check your phone.
 
@@ -324,17 +328,18 @@ phone only ever gets a fixed status line, with no titles, links or paths.
 
 ## While You Were Away
 
-If you were away for five minutes, or your Mac was locked or its display asleep, you see a short recap the
-next time you click the notch or press **Control-Option-B**. It lists new questions, turns that
-finished or failed, and new [signals](#doorman-signals). It doesn't appear while a permission request is
-waiting. Dismissing the recap doesn't dismiss the signals.
+If you were away for five minutes, or your Mac was locked or its display asleep, you see a short recap
+the next time you click the notch or menu bar icon, or press **Control-Option-B**. It lists new
+questions, turns that finished or failed, and new [signals](#doorman-signals). It doesn't appear while a
+permission request is waiting. Dismissing the recap doesn't dismiss the signals.
 [See an example](screens/19-signals-return-brief-dune.png).
 
 ## Pull requests
 
 If the [GitHub CLI](https://cli.github.com) (`gh`) is installed and signed in, Bellhop shows the pull
 request for each session's branch, such as `#27` or `#27 draft`. It also lists pull requests the
-session opened with `gh pr create`.
+session opened with `gh pr create`. Bellhop looks for `gh` in the Homebrew folders and `/usr/local/bin`,
+so a copy installed elsewhere may not be found.
 
 Where there's room, you also see **Checks passed**, **Checks pending** or **Checks failed**. With
 several pull requests, the result covers all of them. A result disappears if GitHub hasn't confirmed it
@@ -369,10 +374,10 @@ Turn each agent on or off in **Settings → Usage & Costs**. Until a first readi
 
 Three more switches start off:
 
-- **Refresh usage while idle** asks the agent's own CLI when a reading is missing, more than 11
-  minutes old or past its reset. It only checks agents you've turned on
-  above. It needs Claude Code 2.1.353 or Antigravity CLI 1.5.22, or later. The CLI may contact its provider. Bellhop looks for each CLI in the Homebrew folders, `/usr/local/bin`,
-  `~/.local/bin`, `~/.npm-global/bin` and `~/.bun/bin`.
+- **Refresh usage while idle** asks the agent's own CLI when a reading is missing, more than 11 minutes
+  old or past its reset. It only checks agents you've turned on above. It needs Claude Code 2.1.353 or
+  Antigravity CLI 1.5.22, or later. The CLI may contact its provider. Bellhop looks for each CLI in the
+  Homebrew folders, `/usr/local/bin`, `~/.local/bin`, `~/.npm-global/bin` and `~/.bun/bin`.
 - **Show plans and credits** adds your Codex plan and credit balance, and your Antigravity plan, when
   the CLIs report them. The Codex details also need **Refresh usage while idle**.
 - **Show estimated Claude session cost** shows Claude Code's own estimate in US dollars. It needs

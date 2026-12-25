@@ -137,7 +137,7 @@ Your prompts, commands and code stay on this Mac by default. Bellhop goes online
 
 | Feature                               | What it contacts                           | On by default                 |
 |---------------------------------------|--------------------------------------------|-------------------------------|
-| Pull request numbers and checks       | GitHub, through your own `gh` login        | Yes, if `gh` is installed     |
+| Pull request numbers and checks       | GitHub, through your own `gh` login        | Yes, if Bellhop finds `gh`    |
 | Update checks                         | GitHub Releases                            | Yes, from 0.3.0. Not in copies you build |
 | Phone alerts                          | ntfy.sh                                    | No                            |
 | Smart Titles with the Claude API      | Anthropic, with your own API key           | No                            |
