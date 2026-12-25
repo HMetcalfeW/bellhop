@@ -33,10 +33,42 @@ import Testing
         #expect(rows.map { $0.metrics.map { $0.display(locale: locale) } } ==
                 [["0%", "—", "100%"], ["<0.1%", "1.8%", "—"], ["—", "—", "—"]])
         #expect(rows.map { $0.spoken(locale: locale) } == [
-            "CPU, 0%. Memory, no current reading. Disk input and output, 100%.",
-            "CPU, less than 0.1%. Memory, 1.8%. Disk input and output, no current reading.",
+            "CPU, 0%. Estimated memory footprint, no current reading. Disk input and output, 100%.",
+            "CPU, less than 0.1%. Estimated memory footprint, 1.8%. Disk input and output, no current reading.",
             "Not detected.",
         ])
+    }
+
+    @Test func idleDiskIsDistinctFromZeroShareAndUnavailable() throws {
+        let reading = MacResourceReading(cpu: 20, memory: 62, diskUsed: 47, agents: [
+            .init(agent: .claude, cpu: 0, memory: 1, diskIO: nil, diskIOIdle: true),
+            .init(agent: .codex, cpu: 0, memory: 2, diskIO: nil),
+        ])
+        let rows = MacResourceDisplay(reading: reading).rows
+        let idle = try #require(rows[0].metrics.last)
+        let unavailable = try #require(rows[1].metrics.last)
+        let zero = MacResourceDisplay.Metric(label: "Disk I/O", value: 0)
+        #expect([idle, unavailable, zero].map { $0.display(locale: locale) } == ["Idle", "—", "0%"])
+        #expect(idle.spoken(locale: locale) == "Disk input and output, idle.")
+        #expect(unavailable.spoken(locale: locale) == "Disk input and output, no current reading.")
+    }
+
+    @Test func statusMeasuresThroughTheFirstIntervalEvenWhenMemoryIsAvailable() {
+        let agents = [AgentResourceReading(agent: .claude, cpu: nil, memory: 1, diskIO: nil)]
+        let first = MacResourceReading(cpu: nil, memory: 62, diskUsed: 47, agents: agents, isMeasuring: true)
+        let waiting = MacResourceDisplay(reading: first)
+        #expect(waiting.status == "Measuring…")
+        #expect(waiting.mac.map { $0.display(locale: locale) } == ["—", "62%", "47%"])
+        #expect(waiting.mac.first?.spoken(locale: locale) == "CPU, measuring.")
+        #expect(waiting.rows.first?.spoken(locale: locale) ==
+                "CPU, measuring. Estimated memory footprint, 1%. Disk input and output, measuring.")
+
+        let second = MacResourceReading(cpu: nil, memory: 62, diskUsed: 47, agents: agents)
+        let measured = MacResourceDisplay(reading: second)
+        #expect(measured.status == nil)
+        #expect(measured.mac.first?.spoken(locale: locale) == "CPU, no current reading.")
+        #expect(measured.rows.first?.spoken(locale: locale) ==
+                "CPU, no current reading. Estimated memory footprint, 1%. Disk input and output, no current reading.")
     }
 
     @Test func waitingEmptyAndUnavailableKeepTheSameLayout() {

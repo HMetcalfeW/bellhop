@@ -218,10 +218,11 @@ struct UsagePanel: View {
 
     var body: some View {
         let providers = UsageSource.allCases.map { usage.providerDetail(for: $0, now: now) }
+        let showsProviderRows = usage.showClaudeCost || providers.contains { $0.enablement != .off }
         VStack(alignment: .leading, spacing: 0) {
             MacResourcesView(fixture: resourceSnapshot, makeSample: makeResourceSample)
             Hairline(leading: 0, trailing: 0)
-            if usage.showClaudeCost || providers.contains(where: { $0.enablement != .off }) {
+            if showsProviderRows {
                 ForEach(providers, id: \.source) { detail in
                     UsageProviderRow(detail: detail, now: now, account: usage.accountDetails(for: detail.source, now: now))
                     Hairline(leading: 0, trailing: 0)
@@ -231,7 +232,7 @@ struct UsagePanel: View {
                 SessionCostsSection(costs: costs, now: now, expanded: costDetailsExpanded, highlighted: costDetailsHighlighted)
                 Hairline(leading: 0, trailing: 0)
             }
-            Text("Manage under Usage & Costs in Settings")
+            Text(UsagePanelLabel.settingsHelp(showsProviderRows: showsProviderRows))
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
                 .padding(.vertical, 10)
@@ -502,6 +503,12 @@ private struct UsageWindowCell: View {
 }
 
 enum UsagePanelLabel {
+    static func settingsHelp(showsProviderRows: Bool) -> String {
+        let page = SystemRows.usageTitle
+        if showsProviderRows { return "Manage provider usage and costs in Settings → \(page)." }
+        return "Turn on provider usage in Settings → \(page)."
+    }
+
     struct Account {
         let display: String
         let accessibility: String

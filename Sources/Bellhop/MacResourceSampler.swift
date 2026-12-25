@@ -7,6 +7,15 @@ struct AgentResourceReading: Equatable, Sendable {
     let cpu: Double?
     let memory: Double?
     let diskIO: Double?
+    let diskIOIdle: Bool
+
+    init(agent: AgentID, cpu: Double?, memory: Double?, diskIO: Double?, diskIOIdle: Bool = false) {
+        self.agent = agent
+        self.cpu = cpu
+        self.memory = memory
+        self.diskIO = diskIO
+        self.diskIOIdle = diskIOIdle
+    }
 }
 
 struct MacResourceReading: Equatable, Sendable {
@@ -14,6 +23,15 @@ struct MacResourceReading: Equatable, Sendable {
     let memory: Double?
     let diskUsed: Double?
     let agents: [AgentResourceReading]?
+    let isMeasuring: Bool
+
+    init(cpu: Double?, memory: Double?, diskUsed: Double?, agents: [AgentResourceReading]?, isMeasuring: Bool = false) {
+        self.cpu = cpu
+        self.memory = memory
+        self.diskUsed = diskUsed
+        self.agents = agents
+        self.isMeasuring = isMeasuring
+    }
 }
 
 actor MacResourceSampler {
@@ -161,7 +179,8 @@ actor MacResourceSampler {
             memory: host.pages?.used(of: Double(host.physicalBytes)),
             diskUsed: host.disk?.used,
             agents: agents.map { readings(for: $0, previous: interval == nil ? [:] : previous?.observations ?? [:],
-                                          host: host, interval: interval) }
+                                          host: host, interval: interval) },
+            isMeasuring: interval == nil
         )
     }
 
@@ -184,7 +203,8 @@ actor MacResourceSampler {
                 agent: descriptor.id,
                 cpu: tickSeconds.flatMap { scale in Self.percent(total.cpuTicks.map { $0 * scale }, of: cpuCapacity) },
                 memory: Self.percent(total.footprint, of: Double(host.physicalBytes)),
-                diskIO: Self.percent(total.diskBytes, of: allDiskBytes)
+                diskIO: Self.percent(total.diskBytes, of: allDiskBytes),
+                diskIOIdle: total.diskBytes == 0 && allDiskBytes == 0
             )
         }
     }
@@ -297,7 +317,7 @@ actor MacResourceSampler {
 }
 
 extension MacResourceSampler.Sources {
-    fileprivate static func live() -> Self {
+    static func live() -> Self {
         let origin = ContinuousClock.now
         let ownPID = getpid()
         var timebase = mach_timebase_info_data_t()

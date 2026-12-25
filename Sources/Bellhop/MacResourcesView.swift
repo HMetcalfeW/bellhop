@@ -40,23 +40,30 @@ final class MacResourceMonitor {
 
 struct MacResourceDisplay {
     struct Metric {
+        enum Missing: String {
+            case unavailable = "no current reading"
+            case measuring = "measuring"
+            case idle = "idle"
+        }
+
         let label: String
         let value: Double?
         var accessibilityLabel: String? = nil
+        var missing: Missing = .unavailable
 
         var known: Double? {
             value.flatMap { (0...100).contains($0) ? $0 : nil }
         }
 
         func display(locale: Locale) -> String {
-            guard let known else { return "—" }
+            guard let known else { return missing == .idle ? "Idle" : "—" }
             if known > 0 && known < 0.1 { return "<\(percent(0.1, locale: locale))" }
             return percent(known, locale: locale)
         }
 
         func spoken(locale: Locale) -> String {
             let name = accessibilityLabel ?? label
-            guard let known else { return "\(name), no current reading." }
+            guard let known else { return "\(name), \(missing.rawValue)." }
             let value = known > 0 && known < 0.1
                 ? "less than \(percent(0.1, locale: locale))"
                 : percent(known, locale: locale)
@@ -78,11 +85,15 @@ struct MacResourceDisplay {
         let agent: AgentDescriptor
         let reading: AgentResourceReading?
         let status: Status?
+        let isMeasuring: Bool
         var id: AgentID { agent.id }
 
         var metrics: [Metric] {
-            [Metric(label: "CPU", value: reading?.cpu), Metric(label: "Memory", value: reading?.memory),
-             Metric(label: "Disk I/O", value: reading?.diskIO, accessibilityLabel: "Disk input and output")]
+            let awaitingInterval: Metric.Missing = isMeasuring ? .measuring : .unavailable
+            return [Metric(label: "CPU", value: reading?.cpu, missing: awaitingInterval),
+                    Metric(label: "Memory", value: reading?.memory, accessibilityLabel: "Estimated memory footprint"),
+                    Metric(label: "Disk I/O", value: reading?.diskIO, accessibilityLabel: "Disk input and output",
+                           missing: reading?.diskIOIdle == true ? .idle : awaitingInterval)]
         }
 
         func spoken(locale: Locale) -> String {
@@ -93,14 +104,17 @@ struct MacResourceDisplay {
 
     let reading: MacResourceReading?
 
+    private var isMeasuring: Bool { reading?.isMeasuring ?? true }
+
     var mac: [Metric] {
-        [Metric(label: "CPU", value: reading?.cpu), Metric(label: "Memory", value: reading?.memory),
+        [Metric(label: "CPU", value: reading?.cpu, missing: isMeasuring ? .measuring : .unavailable),
+         Metric(label: "Memory", value: reading?.memory),
          Metric(label: "Disk used", value: reading?.diskUsed)]
     }
 
     var status: String? {
-        guard let reading else { return "Measuring…" }
-        guard let agents = reading.agents else { return "Readings unavailable" }
+        if isMeasuring { return "Measuring…" }
+        guard let agents = reading?.agents else { return "Readings unavailable" }
         return agents.isEmpty ? "No agents detected" : nil
     }
 
@@ -111,7 +125,7 @@ struct MacResourceDisplay {
             else if reading == nil { .measuring }
             else if reading?.agents == nil { .unavailable }
             else { .notDetected }
-            return Row(agent: agent, reading: detected, status: status)
+            return Row(agent: agent, reading: detected, status: status, isMeasuring: isMeasuring)
         }
     }
 }
@@ -144,7 +158,7 @@ struct MacResourcesView: View {
                 }
             }
             agentTable(display)
-            Text("CPU and memory use Mac totals. Disk I/O shares use measured agent read and write bytes.")
+            Text("Agent CPU and estimated memory footprints use Mac totals. Disk I/O is a share of measured agent bytes.")
                 .foregroundStyle(Theme.text2)
                 .fixedSize(horizontal: false, vertical: true)
         }

@@ -24,6 +24,7 @@ import Testing
                           table: processes, paths: Self.paths,
                           counters: [10: Self.counters(4, 8, 100, 7, 8), 11: Self.counters(12, 4, 200, 10, 20)]))
         let first = await sampler.sample()
+        #expect(first.isMeasuring)
         #expect(first.cpu == nil)
         #expect(first.memory == 50)
         #expect(first.diskUsed == 75)
@@ -40,6 +41,7 @@ import Testing
                               12: Self.counters(1_000, 1_000, 20, 1_000, 1_000),
                           ]))
         let second = await sampler.sample()
+        #expect(!second.isMeasuring)
         #expect(second.cpu == 25)
         #expect(second.agents == [
             .init(agent: .claude, cpu: 25, memory: 50, diskIO: 25),
@@ -179,12 +181,13 @@ import Testing
     @Test func resetsBaselinesAfterSleepFailedReadsOrNonfiniteClock() async {
         let fixture = Fixture()
         let sampler = fixture.sampler()
-        for (time, hasTable, hasCounters) in [(1.0, true, true), (7.1, true, true), (8, false, false),
-                                              (9, true, true), (10, true, false), (11, true, true),
-                                              (.nan, true, true), (12, true, true)] {
+        for (time, hasTable, hasCounters, isMeasuring) in [(1.0, true, true, true), (7.1, true, true, true),
+            (8, false, false, false), (9, true, true, false), (10, true, false, false), (11, true, true, false),
+            (.nan, true, true, true), (12, true, true, true)] {
             fixture.set(Frame(time: time, table: hasTable ? [Self.claude] : nil, paths: Self.paths,
                               counters: hasCounters ? [10: Self.counters(4, 5, 100, 20, 20)] : [:]))
             let reading = await sampler.sample()
+            #expect(reading.isMeasuring == isMeasuring)
             #expect(reading.agents == (hasTable ? [
                 .init(agent: .claude, cpu: nil, memory: hasCounters ? 10 : nil, diskIO: nil),
             ] : nil))
@@ -194,19 +197,36 @@ import Testing
     @Test func zeroDiskActivityAndRegressionsAreIndependentOfCurrentMemory() async {
         let fixture = Fixture()
         let sampler = fixture.sampler(secondsPerCPUTick: 0.5)
+        let table = [Self.claude, Self.codex]
         fixture.set(Frame(time: 1, host: Self.host(ticks: .init(user: 10, system: 10, nice: 0, idle: 100)),
-                          table: [Self.claude], paths: Self.paths, counters: [10: Self.counters(5, 5, 100, 20, 20)]))
+                          table: table, paths: Self.paths, counters: [10: Self.counters(5, 5, 100, 20, 20)]))
         _ = await sampler.sample()
         fixture.set(Frame(time: 2, host: Self.host(ticks: .init(user: 9, system: 15, nice: 0, idle: 180)),
-                          table: [Self.claude], paths: Self.paths, counters: [10: Self.counters(5, 7, 150, 20, 20)]))
+                          table: table, paths: Self.paths, counters: [10: Self.counters(5, 7, 150, 20, 20)]))
         let idle = await sampler.sample()
         #expect(idle.cpu == nil)
-        #expect(idle.agents == [.init(agent: .claude, cpu: 25, memory: 15, diskIO: nil)])
+        #expect(!idle.isMeasuring)
+        #expect(idle.agents == [
+            .init(agent: .claude, cpu: 25, memory: 15, diskIO: nil, diskIOIdle: true),
+            .init(agent: .codex, cpu: nil, memory: nil, diskIO: nil),
+        ])
         fixture.set(Frame(time: 3, host: Self.host(ticks: .init(user: 9, system: 15, nice: 0, idle: 200)),
-                          table: [Self.claude], paths: Self.paths, counters: [10: Self.counters(7, 7, 150, 19, 50)]))
+                          table: table, paths: Self.paths,
+                          counters: [10: Self.counters(7, 7, 150, 19, 50), 11: Self.counters(0, 0, 100, 100, 100)]))
         let regressed = await sampler.sample()
         #expect(regressed.cpu == 0)
-        #expect(regressed.agents == [.init(agent: .claude, cpu: 25, memory: 15, diskIO: nil)])
+        #expect(regressed.agents == [
+            .init(agent: .claude, cpu: 25, memory: 15, diskIO: nil),
+            .init(agent: .codex, cpu: nil, memory: 10, diskIO: nil),
+        ])
+
+        fixture.set(Frame(time: 4, table: table, paths: Self.paths,
+                          counters: [10: Self.counters(7, 7, 150, 19, 50), 11: Self.counters(0, 0, 100, 101, 100)]))
+        let active = await sampler.sample()
+        #expect(active.agents == [
+            .init(agent: .claude, cpu: 0, memory: 15, diskIO: 0),
+            .init(agent: .codex, cpu: 0, memory: 10, diskIO: 100),
+        ])
     }
 
     @Test func validatesHostCountersAndDenominatorsIndependently() async {

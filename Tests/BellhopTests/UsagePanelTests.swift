@@ -196,6 +196,17 @@ import Testing
         #expect(height() - resourcesOnly > 100)
     }
 
+    @Test func settingsHelpNamesProviderUsageAndTheDirectSettingsPage() throws {
+        let state = SystemSettingsState(claudeUsage: .absent)
+        let page = try #require(SystemRows.rootRows(state).first { $0.kind == .usageAndCosts })
+        #expect(page.title == "Usage & Costs")
+        #expect(SystemRows.usageRows(state).contains { $0.action == .toggleClaudeUsage && $0.enabled && !$0.on })
+        #expect(UsagePanelLabel.settingsHelp(showsProviderRows: false) ==
+                "Turn on provider usage in Settings → \(page.title).")
+        #expect(UsagePanelLabel.settingsHelp(showsProviderRows: true) ==
+                "Manage provider usage and costs in Settings → \(page.title).")
+    }
+
     @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
         let usage = testUsage()
         let active = try window(300, used: 70, resetsIn: 1800)

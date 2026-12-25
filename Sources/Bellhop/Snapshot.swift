@@ -467,9 +467,10 @@ enum Snapshot {
 
     // MARK: Demo data
 
-    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
-    /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
-    /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
+    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `.none`: all
+    /// provider switches are off. The expanded island still offers Mac resources.
+    /// `threeLines`: Antigravity's status line is installed too. `agyOnly`: it is the only line.
+    /// `staleAgy`: all three, Antigravity last read an hour ago.
     /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
     enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
