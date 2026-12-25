@@ -1,0 +1,22 @@
+name: Cancel experiment
+on:
+  push:
+    branches: [exp/ci-compile]
+permissions: {}
+jobs:
+  parts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: sleep 200
+  gate:
+    needs: parts
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          PARTS_RESULT: ${{ needs.parts.result }}
+        run: |
+          echo "parts: $PARTS_RESULT"
+          [ "$PARTS_RESULT" = success ]

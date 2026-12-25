@@ -1,7 +1,5 @@
 name: Compile experiment
-on:
-  push:
-    branches: [exp/ci-compile]
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
