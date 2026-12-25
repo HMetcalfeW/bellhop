@@ -443,6 +443,7 @@ final class SessionStore {
         } else {
             briefReceiptOrder &+= 1
             ingest(envelope, source: .live(BriefReceipt(order: briefReceiptOrder, at: clock())))
+            if envelope["agent"] as? String == "codex" { sweepDeferredSpool() }
         }
     }
 
@@ -1698,6 +1699,7 @@ final class SessionStore {
     private final class Flag: @unchecked Sendable { var value = false }
 
     func loadSpool(at directory: URL = Paths.spool) {
+        loadedSpool = directory
         if recoveringSpool {
             // Recovery may already have read a snapshot that predates a successful socket bind.
             spoolReload = directory
@@ -1728,6 +1730,39 @@ final class SessionStore {
             let spool = Self.readSpool(at: directory)
             deliver { [weak self] in self?.replaySpool(spool) }
             CodexSpool.pruneEndMarks(in: directory)
+        }
+    }
+
+    private static let spoolSweepSpacing: TimeInterval = 60
+    /// The folder the last spool load named. A store that never loaded one sweeps none.
+    @ObservationIgnored private var loadedSpool: URL?
+    @ObservationIgnored private var sweepingSpool = false
+    @ObservationIgnored private var lastSpoolSweep = Date.distantPast
+
+    /// Applies the events hooks set aside on a busy lock, so they do not pile up until the next launch.
+    /// Nothing is replayed: the socket has already delivered them.
+    private func sweepDeferredSpool() {
+        guard let directory = loadedSpool, !sweepingSpool, !recoveringSpool else { return }
+        let now = clock()
+        let elapsed = now.timeIntervalSince(lastSpoolSweep)
+        // A clock moved back counts as due, or no sweep would run until it caught up.
+        guard elapsed < 0 || elapsed >= Self.spoolSweepSpacing else { return }
+        sweepingSpool = true
+        lastSpoolSweep = now
+        let home = codexHome
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            if CodexSpool.hasPending(in: directory) {
+                do {
+                    try CodexSpool.recover(in: directory, home: home)
+                } catch CodexSpool.Failure.busy {
+                    // The next sweep takes what is left.
+                } catch {
+                    NSLog("Bellhop: could not recover deferred Codex hook events")
+                }
+            }
+            CodexSpool.pruneEndMarks(in: directory)
+            deliver { [weak self] in self?.sweepingSpool = false }
         }
     }
 

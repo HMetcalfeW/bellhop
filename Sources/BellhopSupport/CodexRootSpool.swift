@@ -76,6 +76,11 @@ public enum CodexSpool {
     public enum Failure: Error { case busy }
 
     private static let pendingDirectory = ".codex-pending"
+    /// Locked shared by every write, so ids do not wait on each other. A hook or app still running that
+    /// locks it exclusively for its writes, and these, shut each other out.
+    private static let folderLock = ".codex-root-spool.lock"
+    /// A fixed set: a lock file cannot be removed safely, so one per id would pile up.
+    private static let lockSlots: UInt32 = 32
 
     public static func save(_ envelope: [String: Any], in directory: URL, home: URL) throws {
         guard envelope["agent"] as? String == "codex",
@@ -125,20 +130,52 @@ public enum CodexSpool {
         try save(envelope, at: file, child: worker ? id : nil, with: &workers, wait: .zero)
     }
 
-    public static func recover(in directory: URL, home: URL) throws {
-        let pending = pendingFiles(in: directory).compactMap(Pending.init).sorted {
+    /// Applies the deferred events, oldest first. One that fails stays on disk and holds back the later
+    /// ones for its id, so they keep their order; other ids carry on. Throws `busy` if any id was locked,
+    /// else the first other failure. `foundBusy` is a seam for tests, run as an id is found locked, with
+    /// the time that try was given.
+    public static func recover(in directory: URL, home: URL, foundBusy: (Duration) -> Void = { _ in }) throws {
+        let pending = pendingRecords(in: directory).sorted {
             ($0.time, $0.endsSession ? 1 : 0, $0.file.lastPathComponent) <
                 ($1.time, $1.endsSession ? 1 : 0, $1.file.lastPathComponent)
         }
-        for next in pending {
-            let target = directory.appendingPathComponent("\(next.id).json")
-            if next.worker {
-                var workers = CodexWorkerSpool(home: home)
-                try workers.save(next.envelope, workerID: next.id, at: target, sessionHint: next.sessionHint)
-            } else {
-                try CodexRootSpool.save(next.envelope, at: target)
+        var held: Set<String> = []
+        var busy = false
+        var failure: Error?
+        // After one busy id the rest get a single try each, or the waits add up on a queue other work shares.
+        var wait = Duration.milliseconds(25)
+        for next in pending where !held.contains(next.id.lowercased()) {
+            do {
+                let target = directory.appendingPathComponent("\(next.id).json")
+                if next.worker {
+                    var workers = CodexWorkerSpool(home: home)
+                    try workers.save(next.envelope, workerID: next.id, at: target,
+                                     sessionHint: next.sessionHint, wait: wait)
+                } else {
+                    try CodexRootSpool.save(next.envelope, at: target, wait: wait)
+                }
+                try FileManager.default.removeItem(at: next.file)
+            } catch Failure.busy {
+                held.insert(next.id.lowercased())
+                busy = true
+                foundBusy(wait)
+                wait = .zero
+            } catch {
+                held.insert(next.id.lowercased())
+                failure = failure ?? error
             }
-            try FileManager.default.removeItem(at: next.file)
+        }
+        if busy { throw Failure.busy }
+        if let failure { throw failure }
+    }
+
+    private static func pendingRecords(in directory: URL) -> [Pending] {
+        pendingFiles(in: directory).compactMap { file in
+            // A file that could not be read may be next time. Bytes that make no record never will.
+            guard let bytes = try? Data(contentsOf: file) else { return nil }
+            let record = Pending(file: file, bytes: bytes)
+            if record == nil { try? FileManager.default.removeItem(at: file) }
+            return record
         }
     }
 
@@ -185,9 +222,8 @@ public enum CodexSpool {
         let time: Date
         let endsSession: Bool
 
-        init?(file: URL) {
-            guard let bytes = try? Data(contentsOf: file),
-                  let record = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+        init?(file: URL, bytes: Data) {
+            guard let record = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
                   let id = record["id"] as? String, safeID(id),
                   let envelope = record["envelope"] as? [String: Any],
                   envelope["agent"] as? String == "codex",
@@ -218,27 +254,49 @@ public enum CodexSpool {
         try write(pending, to: folder.appendingPathComponent("\(UUID().uuidString).json"))
     }
 
+    /// FNV-1a, because `Hasher` is seeded differently in each process. The id is lowercased because the
+    /// file system usually ignores case, so two spellings can name one spool file.
+    static func lockSlot(_ id: String) -> Int {
+        let hash = id.lowercased().utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+        return Int(hash % lockSlots)
+    }
+
+    /// The lock a write of the spool file `file` holds; ids in one slot share it.
+    static func lockFile(for file: URL) -> URL {
+        let slot = lockSlot(file.deletingPathExtension().lastPathComponent)
+        return file.deletingLastPathComponent().appendingPathComponent(".codex-spool-\(slot).lock")
+    }
+
     static func withLock(for file: URL, wait: Duration = .milliseconds(25), _ body: () throws -> Void) throws {
         let directory = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let lockPath = directory.appendingPathComponent(".codex-root-spool.lock").path
-        let lock = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
-        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(lock) }
-
         // Give concurrent hooks a chance to finish their write without using up the time
-        // the hook has to forward the event to the running app.
-        let clock = ContinuousClock()
-        let deadline = clock.now + wait
-        while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+        // the hook has to forward the event to the running app. One deadline covers both locks.
+        let deadline = ContinuousClock.now + wait
+        let folder = try lock(directory.appendingPathComponent(folderLock), LOCK_SH, until: deadline)
+        defer { close(folder) }
+        let slot = try lock(lockFile(for: file), LOCK_EX, until: deadline)
+        defer { close(slot) }
+        try body()
+    }
+
+    /// The caller closes the returned descriptor, which releases the lock.
+    private static func lock(_ file: URL, _ operation: Int32, until deadline: ContinuousClock.Instant) throws -> Int32 {
+        let descriptor = open(file.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        while flock(descriptor, operation | LOCK_NB) != 0 {
             let failure = errno
             guard failure == EWOULDBLOCK || failure == EINTR else {
+                close(descriptor)
                 throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
-            guard clock.now < deadline else { throw Failure.busy }
+            guard ContinuousClock.now < deadline else {
+                close(descriptor)
+                throw Failure.busy
+            }
             usleep(2_000)
         }
-        try body()
+        return descriptor
     }
 
     static func write(_ envelope: [String: Any], to file: URL) throws {
