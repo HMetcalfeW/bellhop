@@ -1,5 +1,4 @@
 name: Compile experiment
-# Throwaway: compares debug compile settings on the hosted runner. Never merged.
 on:
   push:
     branches: [exp/ci-compile]
@@ -7,24 +6,9 @@ permissions:
   contents: read
 jobs:
   compile:
-    name: ${{ matrix.name }}
+    name: paired
     runs-on: macos-26
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        include:
-          - name: wmo-lean
-            flags: "--disable-index-store -debug-info-format none -Xswiftc -whole-module-optimization -Xswiftc -num-threads -Xswiftc 3"
-          - name: wmo
-            flags: "-Xswiftc -whole-module-optimization"
-          - name: base
-            flags: ""
-          - name: lean
-            flags: "--disable-index-store -debug-info-format none"
-          - name: profile
-            flags: "-Xswiftc -Xfrontend -Xswiftc -debug-time-function-bodies -Xswiftc -Xfrontend -Xswiftc -debug-time-expression-type-checking"
+    timeout-minutes: 80
     steps:
       - id: toolchain
         run: |
@@ -36,29 +20,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/swiftpm-cache
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
-      - name: Build
-        shell: bash
-        env:
-          FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache ${{ matrix.flags }}
-        run: |
-          read -r -a flags <<<"$FLAGS"
-          sysctl vm.swapusage
-          /usr/bin/time -l swift build --build-tests "${flags[@]}" >"$RUNNER_TEMP/build.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
-          sysctl vm.swapusage
-          grep -E 'Build complete|real|maximum resident' "$RUNNER_TEMP/build.log"
-          grep -E 'warning: ' "$RUNNER_TEMP/build.log" | sort | uniq -c | sort -rn | head -10 || true
-          du -sh .build .build/debug/*.xctest .build/debug/*.build | sort -h | tail
-      - name: Slowest to type-check
-        if: matrix.name == 'profile'
+      - name: Build each variant twice on this machine
         shell: bash
         run: |
-          grep -E '^ *[0-9.]+ms' "$RUNNER_TEMP/build.log" | sort -rnu | head -120
-      - name: Tests
-        if: matrix.name != 'profile'
-        shell: bash
-        env:
-          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache ${{ matrix.flags }}
-        run: |
-          scripts/test.sh unit >"$RUNNER_TEMP/test.log" 2>&1 || rc=$?
-          grep -E 'Test run (started|with)|pass [AB]|Build complete|PASS|FAIL|recorded an issue' "$RUNNER_TEMP/test.log" | head -60
-          exit "${rc:-0}"
+          cache=(--cache-path "$RUNNER_TEMP/swiftpm-cache")
+          swift build --product bellhop-hook --scratch-path "$RUNNER_TEMP/warm" "${cache[@]}" | tail -1
+          n=0
+          for v in base lean lean base; do
+            n=$((n + 1)); flags=()
+            [ "$v" = base ] || flags=(--disable-index-store -debug-info-format none)
+            /usr/bin/time -l swift build --build-tests --scratch-path "$RUNNER_TEMP/b$n" "${cache[@]}" ${flags[@]+"${flags[@]}"} >"$RUNNER_TEMP/b$n.log" 2>&1 || { tail -40 "$RUNNER_TEMP/b$n.log"; exit 1; }
+            echo "RESULT $n $v $(grep -E ' real ' "$RUNNER_TEMP/b$n.log")"
+            rm -rf "$RUNNER_TEMP/b$n"
+          done
