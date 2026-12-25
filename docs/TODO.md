@@ -45,7 +45,7 @@ it's DRM-protected and Spotify removed previews for new apps.
 
 ## Phone relay replies
 
-Phone alerts use ntfy. See [Phone alerts in the README](../README.md#phone-alerts) for setup
+Phone alerts use ntfy. See [Phone alerts in the user guide](guide.md#phone-alerts) for setup
 and [the wire protocol](remote/PROTOCOL.md) for the approval and encrypted-detail messages.
 
 ## Allow and Deny in the notch: checks on the owner's Mac

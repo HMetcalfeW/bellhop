@@ -1,0 +1,177 @@
+# Install, update and troubleshoot Bellhop
+
+The [README](../README.md#install) has the quick Homebrew install. This page covers everything else.
+
+- [Troubleshooting](#troubleshooting)
+- [Update](#update)
+- [Restore the previous version](#restore-the-previous-version)
+- [Uninstall](#uninstall)
+- [Other ways to install](#other-ways-to-install)
+- [Command line](#command-line)
+
+## Troubleshooting
+
+Start with [Nothing showing?](../README.md#nothing-showing) in the README. If that doesn't help:
+
+- **Connect failed.** Check that the file named in the error is valid JSON and that you can read and
+  write it. Bellhop doesn't touch a file it can't parse. Fix the file and click **Try Again**. To see the
+  full error, run the command yourself:
+
+  ```sh
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook install        # Claude Code
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install  # Codex
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # Antigravity CLI
+  ```
+
+- **Another Antigravity hook is named `bellhop`.** Bellhop won't replace a hook it didn't create. Find out
+  what added it in `~/.gemini/config/hooks.json`. If you can rename it, do that and click **Connect** again.
+- **Codex isn't found.** Bellhop looks in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`,
+  `~/.npm-global/bin`, `~/.bun/bin` and the VS Code and Cursor extension folders. If yours is somewhere
+  else, [link it](../README.md#nothing-showing).
+- **Subagents don't show after an update.** Click **Repair** in **Settings → Agent connections**, then
+  restart your sessions.
+- **You declined a macOS permission.** Turn it on in **System Settings → Privacy & Security**, under
+  **Automation** or **Media & Apple Music**.
+- **macOS asks for Automation permission again.** This can happen after you replace an app that had a
+  local signature, or rebuild from source.
+- **Bellhop 0.1.0** has no Connect button. Click **Install** in the empty island and start a new session.
+
+## Update
+
+For version 0.2.0 or earlier, quit Bellhop, run this and open it again:
+
+```sh
+brew update
+brew upgrade --cask hmetcalfew/bellhop/bellhop
+```
+
+Use the full name. A plain `brew upgrade` skips apps that update themselves.
+
+The planned 0.3.0 release will check GitHub for updates once a day. When there is one, a download icon appears in
+the notch or menu bar. Click **Update & Restart** in the island or in **Settings → About**. Your agents
+keep running while Bellhop restarts. You can also:
+
+- turn off daily checks with **Check Automatically**;
+- look for an update yourself with **Check for Updates**. If one is already waiting, quit and reopen
+  Bellhop to look for a newer one.
+
+For a source build, update your checkout and run `scripts/build.sh install`. `scripts/install-main.sh`
+installs the latest `origin/main`.
+
+Updates keep your settings and connections. If an agent shows **Repair** afterwards, click it and restart
+your sessions.
+
+## Restore the previous version
+
+After an in-app update, **Settings → About → Restore Bellhop** goes back to the version you had before.
+Check the version it shows, then click **Restore & Restart**.
+
+Your settings and sessions stay. An older version may lack security fixes or ignore newer settings.
+Bellhop keeps one earlier copy, and only when it could save and check it, so the option isn't always there.
+The app and the copy have to be on the same local disk.
+
+If the option is missing or Bellhop won't open:
+
+1. Quit Bellhop.
+2. Download the version you want from [GitHub Releases](https://github.com/HMetcalfeW/bellhop/releases),
+   with its `.sha256` file.
+3. Check that the ZIP's SHA-256 checksum matches that file. Keep macOS security checks on.
+4. [Replace the app](#from-a-release) in the same folder, open it and check
+   **Settings → Agent connections**.
+
+## Uninstall
+
+1. Turn off **Open at Login** in **Settings → General**.
+2. Turn off each agent in **Settings → Agent connections**. This removes Bellhop's hooks. You can also run
+   `bellhop-hook uninstall-all`, which removes the usage status lines too.
+3. Quit Bellhop and run:
+
+   ```sh
+   brew uninstall --cask hmetcalfew/bellhop/bellhop
+   ```
+
+Your Bellhop preferences stay on your Mac.
+
+## Other ways to install
+
+### Homebrew, in another folder
+
+Homebrew puts Bellhop in `/Applications`. If you already have a copy from source or a ZIP, install to the
+same place, because the hooks contain the app's full path. Quit Bellhop, move the old app aside, then:
+
+```sh
+brew install --cask --appdir="$HOME/Applications" hmetcalfew/bellhop/bellhop
+```
+
+If the app has to move, turn off your agents in the old copy first. Then open the new one, connect them
+again and restart your sessions.
+
+To look at the cask before you install it:
+
+```sh
+brew trust --cask hmetcalfew/bellhop/bellhop
+brew info --cask hmetcalfew/bellhop/bellhop
+```
+
+Homebrew 6 and later won't use a cask from a tap you haven't trusted. Installing with the full name trusts
+this one.
+
+### From a release
+
+Download the ZIP from [GitHub Releases](https://github.com/HMetcalfeW/bellhop/releases) and unzip it. Quit
+Bellhop, then move `Bellhop.app` to where your current copy is, or to `~/Applications` for a new install.
+Open it and check **Settings → Agent connections**.
+
+### From source
+
+You need the Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/HMetcalfeW/bellhop.git
+cd bellhop
+scripts/build.sh install
+```
+
+This builds Bellhop, copies it to `~/Applications` and opens it. Click **Connect** beside your agents, as in
+the README.
+
+macOS may ask for Automation permission again each time you rebuild. A one-time
+[local signing identity](../CONTRIBUTING.md#stable-code-signing) prevents that.
+
+To work on Bellhop itself, read [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Command line
+
+The **Connect** buttons run `bellhop-hook`, a program inside the app. You can run it yourself.
+
+| Installed with | Path                                                          |
+|----------------|---------------------------------------------------------------|
+| Homebrew       | `/Applications/Bellhop.app/Contents/MacOS/bellhop-hook`       |
+| Source or ZIP  | `~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook`      |
+
+| Agent           | Connect         | Check          | Disconnect        | File it changes               |
+|-----------------|-----------------|----------------|-------------------|-------------------------------|
+| Claude Code     | `install`       | `status`       | `uninstall`       | `~/.claude/settings.json`     |
+| Codex           | `codex-install` | `codex-status` | `codex-uninstall` | `~/.codex/hooks.json`         |
+| Antigravity CLI | `agy-install`   | `agy-status`   | `agy-uninstall`   | `~/.gemini/config/hooks.json` |
+
+`agy-uninstall` deletes `hooks.json` if nothing else is in it.
+
+`uninstall-all` disconnects every agent. It leaves a file that isn't valid JSON alone, and reports an
+error only if that file mentions `bellhop-hook`.
+
+Restart your agent sessions after connecting. `CODEX_HOME` overrides `~/.codex`. If `bellhop-hook` can't
+find Codex, set `BELLHOP_CODEX=/path/to/codex` for that command. The app doesn't read `BELLHOP_CODEX`.
+
+### Exit codes
+
+| Code | `status`                  | `codex-status`                   | `agy-status`                      |
+|------|---------------------------|----------------------------------|-----------------------------------|
+| 0    | All 13 events installed   | Installed and trusted            | Installed                         |
+| 1    | Some or all are missing   | Not installed, or only partly    | Not installed                     |
+| 2    |                           | Installed, not trusted           | Installed but changed; repair it  |
+| 3    |                           | Restart Codex                    |                                   |
+| 4    |                           | Codex couldn't be asked          |                                   |
+| 5    |                           | The file can't be read           | The file can't be read or changed |
+
+`agy-install` also exits 6 when another hook is already named `bellhop`.
