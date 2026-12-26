@@ -35,7 +35,8 @@ Where things live:
 
 ```sh
 scripts/test.sh                       # the test gate: Swift tests, hook, release, cask, relaunch and helper scripts
-scripts/test.sh mac                   # every stage except the three Linux-portable ones (the hosted macOS job)
+scripts/test.sh mac                   # every stage except the three Linux-portable ones (what the hosted macOS jobs run; see below)
+scripts/test.sh scripts               # every stage of `mac` except the Swift tests
 scripts/test.sh portable              # only the check-banned, ci-workflows and ci-changes stages, no Swift (the hosted Static checks)
 scripts/test.sh unit                  # Swift tests only, in two processes (see below)
 scripts/test.sh unit --filter <Name>  # a focused Swift run, in one process
@@ -49,9 +50,13 @@ while running nothing. Use `scripts/test.sh`, which passes the flags that make S
 and check that its output reports a non-zero test count. A green run with no count is not a pass.
 
 GitHub Actions runs **Swift and hook tests** and **Static checks** on every pull request to `main`.
-The macOS job runs `scripts/test.sh mac`, which is every stage except the three that test Linux-portable
-scripts (`scripts/test.sh portable`: check-banned, ci-workflows and ci-changes, run by **Static checks** on
-Linux), and requires a zero-warning release build. A bare `scripts/test.sh` runs both groups. After the hosted
+Two macOS jobs split `scripts/test.sh mac` between them, which is every stage except the three that test
+Linux-portable scripts (`scripts/test.sh portable`: check-banned, ci-workflows and ci-changes, run by **Static
+checks** on Linux): **Swift tests** (`unit`) and **Hook, script and release checks** (a zero-warning release
+build, then `scripts`). **Swift and hook tests** passes only when both do. On a pull request that changes
+nothing the `test-entry` and `hang-guard` stages read (`scripts/ci-changes.sh` lists the paths), the second job
+adds `--skip-runner-tests` and leaves out those two, which test only the test runner; pushes to `main` and the
+nightly run keep them. A bare `scripts/test.sh` runs both `mac` and `portable`. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
 
@@ -59,10 +64,10 @@ The Swift tests run as two `swift test` processes: pass A, everything except the
 `scripts/blocking-test-suites.txt`, in parallel; pass B, those suites, one test at a time. Suites that
 wait on a socket, a child process or the main queue block a thread of the shared pool, and several at
 once starve the rest of the run on a small machine. If you add a test that blocks a thread, add its
-suite to that file (`BlockingTestRulesTests` tells you which). The count floor applies to both passes
-together, and each pass must print its own passing count.
+suite to that file (`BlockingTestRulesTests` tells you which). Each pass must print its own passing count
+and has its own count floor; `BELLHOP_TEST_MIN_TESTS` replaces the two floors with one on the total.
 
-A documentation-only pull request skips the macOS job; see
+A documentation-only pull request skips the macOS jobs; see
 [Pull requests](#pull-requests).
 
 Do not run many builds at once. Several parallel builds and test runs can exhaust the per-user

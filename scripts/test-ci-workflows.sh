@@ -54,6 +54,15 @@ step_block() {
   ' "$1"
 }
 
+# job_block <workflow file> <job id>: the job's own lines, up to the next job.
+job_block() {
+  awk -v want="  $2:" '
+    $0 == want { found = 1; print; next }
+    found && /^  [A-Za-z0-9_-]+:/ { exit }
+    found { print }
+  ' "$1"
+}
+
 RERUN="$WF/rerun-runner-loss.yml"
 MACOS="$WF/macos-tests.yml"
 LINT="$WF/lint.yml"
@@ -117,7 +126,7 @@ cp "$FIX/ann-4001.json" "$FIX/ann-7002.json"
 echo '[]' > "$FIX/ann-7011.json"
 cp "$FIX/ann-4001.json" "$FIX/ann-7012.json"
 # A job that timed out without a step is lost too (710). A job that ran steps and then timed out
-# is a real failure, so a lost job beside it must not trigger a whole-run re-run (720).
+# is a real failure, so a lost job beside it must not trigger a re-run (720).
 cat > "$FIX/jobs-710.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":7101,"run_id":710,"status":"completed","conclusion":"timed_out","name":"Swift and hook tests","steps":[]}]}
 JSON
@@ -140,6 +149,35 @@ cat > "$FIX/jobs-900.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":9001,"run_id":900,"status":"completed","conclusion":"cancelled","name":"Swift and hook tests"}]}
 JSON
 cp "$FIX/ann-4001.json" "$FIX/ann-9001.json"
+
+# The split layout: the macOS jobs, and the Linux job with the required name that fails when one of them
+# does not pass. jobs_file RUN JOB...: a jobs answer holding these job objects.
+jobs_file() {
+  local run="$1" sep="" j
+  shift
+  {
+    printf '{"total_count":%s,"jobs":[' "$#"
+    for j in "$@"; do printf '%s%s' "$sep" "$j"; sep=","; done
+    printf ']}\n'
+  } > "$FIX/jobs-$run.json"
+}
+# job ID NAME CONCLUSION STEPS: STEPS is 1 for a job that ran a step and 0 for one that never got a runner.
+job() {
+  local steps='[]'
+  [ "$4" = 0 ] || steps='[{"name":"Set up job","number":1}]'
+  printf '{"id":%s,"status":"completed","conclusion":"%s","name":"%s","steps":%s}' "$1" "$3" "$2" "$steps"
+}
+gate="Swift and hook tests"
+# 1000: one part lost. 1100: one part really failed. 1200: both. 1300: a part lost and a part that ran
+# and timed out. 1400: a part lost and a failed job whose name only starts like the gate's. 1500: the
+# gate itself lost its runner.
+jobs_file 1000 "$(job 10001 'Swift tests' cancelled 0)" "$(job 10002 'Hook, script and release checks' success 1)" "$(job 10003 "$gate" failure 1)"
+jobs_file 1100 "$(job 11001 'Swift tests' failure 1)" "$(job 11002 'Hook, script and release checks' success 1)" "$(job 11003 "$gate" failure 1)"
+jobs_file 1200 "$(job 12001 'Swift tests' cancelled 0)" "$(job 12002 'Hook, script and release checks' failure 1)" "$(job 12003 "$gate" failure 1)"
+jobs_file 1300 "$(job 13001 'Swift tests' cancelled 0)" "$(job 13002 'Hook, script and release checks' timed_out 1)" "$(job 13003 "$gate" failure 1)"
+jobs_file 1400 "$(job 14001 'Swift tests' cancelled 0)" "$(job 14002 "$gate (extra)" failure 1)"
+jobs_file 1500 "$(job 15001 'Swift tests' success 1)" "$(job 15003 "$gate" cancelled 0)"
+for lost_id in 10001 12001 13001 14001 15003; do cp "$FIX/ann-4001.json" "$FIX/ann-$lost_id.json"; done
 
 # Pull requests: 53 is at HEAD_A, 54 at HEAD_B, and 55 does not exist (a failed lookup).
 HEAD_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -257,7 +295,7 @@ run_rerun() {
 expect_rerun() { # description, run id, attempt
   run_rerun "$2" "$3" failure
   if [ "$RC" -eq 0 ] && [ "$(grep -c '^run rerun ' <<<"$CALLS" || true)" -eq 1 ] \
-     && grep -qx "run rerun $2" <<<"$CALLS"; then
+     && grep -qx "run rerun $2 --failed" <<<"$CALLS"; then
     ok "$1"
   else
     bad "$1 (exit $RC, calls: $CALLS)"
@@ -276,7 +314,7 @@ expect_no_calls() { # description, run id, attempt, conclusion
   if [ -z "$CALLS" ]; then ok "$1: makes no API call"; else bad "$1: made API calls: $CALLS"; fi
 }
 
-expect_rerun    "runner loss (real fixture) is re-run, once, the whole run" 48102795418 1
+expect_rerun    "runner loss (real fixture) is re-run, once, only what did not pass" 48102795418 1
 expect_rerun    "runner loss on attempt 2 is re-run again" 48102795418 2
 expect_no_calls "attempt 3 is never re-run (the bound)" 48102795418 3 failure
 expect_no_calls "attempt 7 is never re-run" 48102795418 7 failure
@@ -284,14 +322,20 @@ expect_no_rerun "a real test failure (real fixture) is not re-run" 48094183612 1
 expect_no_rerun "zero steps without the runner-loss note is not re-run" 300 1 failure
 expect_no_rerun "a job that ran steps is not re-run even if a note has the phrase" 400 1 failure
 expect_no_rerun "a skipped job with the phrase is not re-run" 600 1 failure
-expect_no_rerun "a run with a job that ran and failed is not re-run as a whole (mixed case)" 700 1 failure
+expect_no_rerun "a run with a job that ran and failed is not re-run (mixed case)" 700 1 failure
 if grep -q '::notice::' "$TMP/rerun.out"; then ok "the mixed case is reported with a notice"; else bad "no notice for the mixed case: $(cat "$TMP/rerun.out")"; fi
 expect_rerun    "a zero-step job that timed out, with the runner-loss note, is re-run" 710 1
-expect_no_rerun "a job that ran steps and timed out blocks the whole-run re-run, even beside a lost job" 720 1 failure
+expect_no_rerun "a job that ran steps and timed out blocks the re-run, even beside a lost job" 720 1 failure
 if grep -q '::notice::' "$TMP/rerun.out"; then ok "the timed-out mixed case is reported with a notice"; else bad "no notice for the timed-out mixed case: $(cat "$TMP/rerun.out")"; fi
 expect_rerun    "runner loss on the second page of jobs is found" 701 1
 expect_rerun    "the phrase on the second page of annotations is found" 800 1
 expect_rerun    "a job object without a steps key counts as zero steps" 900 1
+expect_rerun    "a part that lost its runner is re-run, although the gate ran steps and failed" 1000 1
+expect_no_rerun "a part that ran and failed, with the failed gate, is not re-run" 1100 1 failure
+expect_no_rerun "a really failed part blocks the re-run of a lost one" 1200 1 failure
+expect_no_rerun "a part that ran and timed out blocks the re-run of a lost one" 1300 1 failure
+expect_no_rerun "only the gate's exact name is left out of the real failures" 1400 1 failure
+expect_rerun    "a gate that lost its own runner is re-run" 1500 1
 expect_no_calls "a successful run is ignored" 48102795418 1 success
 expect_no_calls "a cancelled run is ignored" 48102795418 1 cancelled
 
@@ -404,6 +448,8 @@ check_not "re-run workflow checks nothing out" grep -Eq 'actions/checkout|git (c
 check_not "re-run workflow uses no action at all" grep -Eq '^ *- *uses:|^ *uses:' "$RERUN"
 check_not "re-run script has no \${{ }} expression in it" grep -Fq '${{' "$TMP/rerun.sh"
 check_not "re-run script has no bracket range (locale-collated in bash 3.2): explicit character lists only" grep -Eq '\[!?\^?[^]]*[0-9A-Za-z]-[0-9A-Za-z]' "$TMP/rerun.sh"
+check "the job the re-run script leaves out is the required job of macOS tests, by its exact name" \
+  grep -Fq "select(.name != \"$(job_block "$MACOS" test | sed -n 's/^    name: //p')\")" "$TMP/rerun.sh"
 check_not "re-run script never evals or sources" grep -Eq '(^|[^a-z_])(eval|source)[[:space:]]|^\. ' "$TMP/rerun.sh"
 perms="$(awk '/^permissions:/ { p = 1; next } p && /^  [a-z-]+:/ { print; next } p { exit }' "$RERUN" | sed 's/^ *//' | sort | tr '\n' ' ')"
 if [ "$perms" = "actions: write checks: read pull-requests: read " ]; then ok "re-run permissions are exactly actions: write, checks: read, pull-requests: read"; else bad "re-run permissions are: $perms"; fi
@@ -417,7 +463,7 @@ else
 fi
 check "the PR numbers are taken as numbers only, not as names" grep -Fq 'pull_requests.*.number' "$RERUN"
 check "only PRs that target this repository are counted" bash -c "grep -Fq 'pull_requests.*.base.repo.id' '$RERUN' && grep -Fq 'github.repository_id' '$RERUN'"
-check_not "re-run uses no --failed flag" grep -Fq -e '--failed' "$TMP/rerun.sh"
+check "the re-run command takes only the jobs that did not pass (--failed)" grep -qx ' *gh run rerun "$RUN_ID" --failed' "$TMP/rerun.sh"
 check_not "no event field is interpolated into a run block" bash -c "
   awk '/^ +run:/ { r = 1 } r && /\\\$\\{\\{/ { print; bad = 1 } END { exit !bad }' '$RERUN'"
 
@@ -457,10 +503,10 @@ for workflow in "$MACOS" "$LINT"; do
   ' "$workflow")"
   check "${workflow##*/} keeps the required job name '$job_name'" \
     grep -qxF "    name: $job_name" <<<"$job_keys"
-  # The one exception is the docs-only path: 'Swift and hook tests' alone may carry `needs: changes`
-  # and a single-line `if:`, whose behaviour the table further down pins.
+  # The one exception: 'Swift and hook tests' alone needs `changes` and the macOS jobs and carries a
+  # single-line `if:`, whose behaviour the tables further down pin.
   if [ "$workflow" = "$MACOS" ]; then
-    job_keys="$(grep -vxE '    needs: changes|    if: \$\{\{ .* \}\}' <<<"$job_keys")"
+    job_keys="$(grep -vxE '    needs: \[changes, parts\]|    if: \$\{\{ .* \}\}' <<<"$job_keys")"
   fi
   check_not "'$job_name' has no job conditions, dependencies, matrix or permission overrides beyond the documented ones" \
     grep -Eq '^    (if|needs|strategy|continue-on-error|permissions):' <<<"$job_keys"
@@ -480,48 +526,72 @@ fi
 # ---------------------------------------------------------------------------------------------
 # macos-tests.yml
 # ---------------------------------------------------------------------------------------------
-check "job runs on macos-26" grep -qx '    runs-on: macos-26' "$MACOS"
-check "job timeout is 60 minutes" grep -qx '    timeout-minutes: 60' "$MACOS"
+parts_job="$(job_block "$MACOS" parts)"
+gate_job="$(job_block "$MACOS" test | grep -v '^ *#')"
+check "the parts job runs on macos-26" grep -qx '    runs-on: macos-26' <<<"$parts_job"
+check "the parts job timeout is 60 minutes" grep -qx '    timeout-minutes: 60' <<<"$parts_job"
+check "only the parts job uses macOS runners" test "$(grep -c 'runs-on: macos' "$MACOS")" -eq 1
 check "triggers include push and the nightly schedule" \
   bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
 check "first step prints swift and Xcode versions" bash -c "
-  step_first=\$(awk '/^  test:/ { t = 1 } t && /^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
-  checkout=\$(awk '/^  test:/ { t = 1 } t && /actions\/checkout@/ { print NR; exit }' '$MACOS')
-  swiftv=\$(awk '/^  test:/ { t = 1 } t && /swift --version/ { print NR; exit }' '$MACOS')
-  xcodev=\$(awk '/^  test:/ { t = 1 } t && /xcodebuild -version/ { print NR; exit }' '$MACOS')
+  step_first=\$(awk '/^  parts:/ { t = 1 } t && /^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
+  checkout=\$(awk '/^  parts:/ { t = 1 } t && /actions\/checkout@/ { print NR; exit }' '$MACOS')
+  swiftv=\$(awk '/^  parts:/ { t = 1 } t && /swift --version/ { print NR; exit }' '$MACOS')
+  xcodev=\$(awk '/^  parts:/ { t = 1 } t && /xcodebuild -version/ { print NR; exit }' '$MACOS')
   [ -n \"\$swiftv\" ] && [ -n \"\$xcodev\" ] && [ \"\$swiftv\" -lt \"\$checkout\" ] && [ \"\$xcodev\" -lt \"\$checkout\" ] && [ \"\$swiftv\" -gt \"\$step_first\" ]"
 check "checkout still does not persist credentials" grep -qx '          persist-credentials: false' "$MACOS"
 
-# The docs-only fast path. The suite job is skipped, never removed, so the required check name still
-# reports; it must also run whenever the decision job did not succeed.
-check "the suite job needs the 'changes' job" grep -qx '    needs: changes' "$MACOS"
-# The evaluator knows only the names the real expression uses, and rejects any other function (for
-# example success()) instead of guessing its meaning. A rewrite that uses another status function
-# must extend the evaluator and the table together.
-# Evaluate the suite job's real `if:` against a table. The expression is translated to Python with a
-# fixed set of names, so any name or function it does not know fails the run instead of passing.
-if_line="$(sed -n 's/^    if: \${{ \(.*\) }}$/\1/p' "$MACOS")"
-check "the suite job has one 'if:' expression" test -n "$if_line"
-# cond_runs RESULT CODE EVENT CANCELLED: prints 1 when the suite job would run.
-cond_runs() {
-  python3 -I -c '
-import re, sys
-expr, result, code, event, cancelled = sys.argv[1:6]
-py = expr.replace("&&", " and ").replace("||", " or ")
-py = py.replace("!cancelled()", "(not cancelled)")
-py = re.sub(r"!(?!=)", " not ", py)
-py = py.replace("github.event_name", "event").replace("needs.changes.result", "result").replace("needs.changes.outputs.code", "code")
-left = re.sub(r"\x27[^\x27]*\x27|\b(and|or|not|result|code|event|cancelled)\b|!=|==|[()\s]", "", py)
-if left:
+# The docs-only fast path. The macOS jobs and the gate are skipped, never removed, so the required check
+# name still reports; they must also run whenever the decision job did not succeed.
+check "the parts job needs the 'changes' job" grep -qx '    needs: changes' <<<"$parts_job"
+check "the gate needs 'changes' and the macOS jobs" grep -qx '    needs: \[changes, parts\]' <<<"$gate_job"
+for verdict in code runner_tests; do
+  check "'changes' hands on its $verdict verdict" grep -qxF "      $verdict: \${{ steps.decide.outputs.$verdict }}" "$MACOS"
+done
+# Evaluates a real `if:` as GitHub does, for the names and functions given here and no other: any other
+# name or function fails the check instead of passing, so a rewrite has to extend this and the tables
+# together. An expression with no status function has an implicit success() in front of it.
+cat > "$TMP/gha-if.py" <<'PY'
+import re
+import sys
+
+expr, cancelled, failed = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
+names = {"cancelled": cancelled}
+py = expr
+for i, pair in enumerate(sorted(sys.argv[4:], key=lambda a: -len(a.split("=")[0]))):
+    name, value = pair.split("=", 1)
+    py = re.sub(re.escape(name) + r"(?![\w.])", "v%d" % i, py)
+    names["v%d" % i] = value
+py = py.replace("&&", " and ").replace("||", " or ").replace("always()", "True").replace("cancelled()", "cancelled")
+py = re.sub(r"!(?!=)", " not ", py).strip()
+left = re.sub(r"'[^']*'|\b(and|or|not|True|cancelled|v\d+)\b|!=|==|[()\s]", "", py)
+if not expr or left:
     sys.exit("unknown token " + left + " in: " + py)
-print(1 if eval(py, {"__builtins__": {}}, {"result": result, "code": code, "event": event, "cancelled": cancelled == "1"}) else 0)
-' "$if_line" "$1" "$2" "$3" "$4"
+runs = bool(eval(py, {"__builtins__": {}}, names))
+if "always()" not in expr and "cancelled()" not in expr:
+    runs = runs and not cancelled and not failed
+print(1 if runs else 0)
+PY
+# gha_if EXPR CANCELLED FAILED NAME=VALUE...: prints 1 when GitHub would run the job or step, else 0.
+# FAILED is whether a needed job, or an earlier step, did not succeed.
+gha_if() { python3 -I "$TMP/gha-if.py" "$@"; }
+job_if() { sed -n 's/^    if: \${{ \(.*\) }}$/\1/p' <<<"$1"; }
+parts_if="$(job_if "$parts_job")"
+gate_if="$(job_if "$gate_job")"
+check "the parts job has one 'if:' expression" test "$(grep -c . <<<"$parts_if")" -eq 1
+check "the gate has one 'if:' expression" test "$(grep -c . <<<"$gate_if")" -eq 1
+# cond_runs EXPR RESULT CODE EVENT CANCELLED PARTS: RESULT and CODE are those of 'changes', PARTS the
+# result of the macOS jobs ('-' for the macOS jobs' own condition, which needs only 'changes').
+cond_runs() {
+  local failed=0
+  [ "$2" = success ] && { [ "$6" = - ] || [ "$6" = success ]; } || failed=1
+  gha_if "$1" "$5" "$failed" "needs.changes.result=$2" "needs.changes.outputs.code=$3" "github.event_name=$4"
 }
 # result code event cancelled expected description
 while IFS='|' read -r r c e x want desc; do
-  got="$(cond_runs "$r" "$c" "$e" "$x" 2>&1)" || got="error: $got"
-  if [ "$got" = "$want" ]; then ok "suite job condition: $desc"; else bad "suite job condition: $desc (wanted $want, got: $got)"; fi
+  got="$(cond_runs "$parts_if" "$r" "$c" "$e" "$x" - 2>&1)" || got="error: $got"
+  if [ "$got" = "$want" ]; then ok "macOS jobs condition: $desc"; else bad "macOS jobs condition: $desc (wanted $want, got: $got)"; fi
 done <<'TABLE'
 success|true|pull_request|0|1|a PR with code=true runs
 success|false|pull_request|0|0|a docs-only PR skips
@@ -536,6 +606,83 @@ failure||push|0|1|a push whose 'changes' failed runs
 success|false|schedule|0|1|the nightly run with code=false still runs
 success|true|pull_request|1|0|a cancelled workflow does not start the suite
 TABLE
+# result code event cancelled parts expected description
+while IFS='|' read -r r c e x parts want desc; do
+  got="$(cond_runs "$gate_if" "$r" "$c" "$e" "$x" "$parts" 2>&1)" || got="error: $got"
+  if [ "$got" = "$want" ]; then ok "gate condition: $desc"; else bad "gate condition: $desc (wanted $want, got: $got)"; fi
+done <<'TABLE'
+success|true|pull_request|0|success|1|runs after passing macOS jobs
+success|true|pull_request|0|failure|1|runs after a failed macOS job
+success|true|pull_request|0|cancelled|1|runs after a cancelled macOS job
+success|true|pull_request|0|skipped|1|runs after skipped macOS jobs on a code PR
+success|true|pull_request|1|cancelled|1|runs in a cancelled run
+cancelled||pull_request|1|skipped|1|runs when the run was cancelled during 'changes'
+failure||pull_request|0|success|1|runs when 'changes' failed
+success|false|pull_request|0|skipped|0|skips a docs-only PR
+success|false|push|0|success|1|runs on a push with code=false
+success|false|schedule|0|failure|1|runs on the nightly run with code=false
+TABLE
+# A skipped required check counts as passed, so over every input the gate is skipped for a docs-only
+# PR alone.
+gate_wrong=""
+for e in pull_request push schedule; do
+  for r in success failure cancelled skipped; do
+    for c in true false ''; do
+      for x in 0 1; do
+        want=1
+        [ "$e" = pull_request ] && [ "$r" = success ] && [ "$c" = false ] && want=0
+        got="$(cond_runs "$gate_if" "$r" "$c" "$e" "$x" failure 2>&1)" || got=error
+        [ "$got" = "$want" ] || gate_wrong="$gate_wrong $e/$r/${c:-empty}/$x=$got"
+      done
+    done
+  done
+done
+if [ -z "$gate_wrong" ]; then ok "gate condition: skipped for a docs-only PR and nothing else"; else bad "gate condition is wrong for:$gate_wrong"; fi
+
+# The gate's own step, over every result the macOS jobs can end in.
+extract_run "$MACOS" "Every macOS job passed" > "$TMP/gate.sh"
+check "the gate step was extracted" test -s "$TMP/gate.sh"
+for parts in success failure cancelled skipped '' neutral Success 'success ' 'success failure'; do
+  rc=0
+  PARTS_RESULT="$parts" bash --noprofile --norc -eo pipefail "$TMP/gate.sh" > "$TMP/gate.out" 2>&1 || rc=$?
+  if [ "$parts" = success ]; then
+    if [ "$rc" -eq 0 ]; then ok "gate: passes when the macOS jobs ended as 'success'"; else bad "gate failed on success (exit $rc)"; fi
+  elif [ "$rc" -ne 0 ] && grep -qF "::error::the macOS jobs ended as '$parts'" "$TMP/gate.out"; then
+    ok "gate: fails, naming the result, when the macOS jobs ended as '${parts:-empty}'"
+  else
+    bad "gate on '$parts': exit $rc, output: $(cat "$TMP/gate.out")"
+  fi
+done
+check "the gate reads the macOS jobs' result through env" \
+  grep -qxF '          PARTS_RESULT: ${{ needs.parts.result }}' <<<"$gate_job"
+check_not "the gate script has no \${{ }} expression in it" grep -Fq '${{' "$TMP/gate.sh"
+check "the gate runs on Linux" grep -qx '    runs-on: ubuntu-latest' <<<"$gate_job"
+check_not "the gate uses no action and no checkout" grep -Eq 'uses:|checkout' <<<"$gate_job"
+check_not "the gate cannot skip its step or ignore a failure" grep -Eq '^        if:|continue-on-error' <<<"$gate_job"
+check "the gate has one step" test "$(grep -c '^      - ' <<<"$gate_job")" -eq 1
+
+# The two macOS jobs: one matrix, one entry for each of test.sh's groups that make up `mac`
+# (scripts/test-test-entry.sh proves that they do).
+# matrix_entries: "group|name|minutes" for each entry.
+matrix_entries="$(awk '
+  /^          - group: / { sub(/^          - group: /, ""); group = $0; next }
+  /^            name: / { sub(/^            name: /, ""); name = $0; next }
+  /^            minutes: / { sub(/^            minutes: /, ""); print group "|" name "|" $0 }
+' <<<"$parts_job")"
+matrix_groups="$(cut -d'|' -f1 <<<"$matrix_entries" | sort | tr '\n' ' ')"
+if [ "$matrix_groups" = "scripts unit " ]; then ok "the matrix has exactly the groups unit and scripts, once each"; else bad "matrix groups are: $matrix_groups"; fi
+check "the matrix has the two job names" test "$(cut -d'|' -f1,2 <<<"$matrix_entries")" = \
+  $'unit|Swift tests\nscripts|Hook, script and release checks'
+check "the matrix is its include list alone, with no other dimension" \
+  test "$(awk '/^      matrix:/ { m = 1; next } m && /^    [^ ]/ { exit } m && /^        [^ #]/ { print }' <<<"$parts_job")" = '        include:'
+check "one part's failure does not cancel the others" grep -qx '      fail-fast: false' <<<"$parts_job"
+check "each job takes its name from the matrix" grep -qxF '    name: ${{ matrix.name }}' <<<"$parts_job"
+check_not "the parts job cannot ignore a failure" grep -q 'continue-on-error' <<<"$parts_job"
+for group in $matrix_groups; do
+  check "scripts/test.sh accepts the group '$group'" \
+    grep -Eq "^case \"\\\$what\" in ([a-z]+\\|)*$group(\\|[a-z]+)*\\) ;;" "$ROOT/scripts/test.sh"
+done
+
 check_not "the trigger has no paths filter (a filtered-out required check stays pending)" \
   grep -Eq '^ +(paths|paths-ignore):' "$MACOS"
 check "'changes' runs on Linux, not a macOS runner" bash -c "awk '/^  changes:/ { c = 1 } c && /runs-on:/ { print; exit }' '$MACOS' | grep -qx '    runs-on: ubuntu-latest'"
@@ -578,15 +725,22 @@ make_merge() {
   git -C "$pr" merge -q --no-ff -m merge pr
 }
 base_sha="$(git -C "$pr" rev-parse HEAD)"
+# decided CODE RUNNER_TESTS: the step succeeded and wrote the script's two lines, and nothing else.
+decided() { [ "$decide_rc" = 0 ] && [ "$decide_out" = "code=$1"$'\n'"runner_tests=$2" ]; }
 make_merge docs/TODO.md
 decide_in "$pr" pull_request
-check "Decide: a docs-only PR merge commit gives code=false" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=false' ]"
+check "Decide: a docs-only PR merge commit gives code=false and runner_tests=false" decided false false
 make_merge README.md
 decide_in "$pr" pull_request
-check "Decide: a README PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+check "Decide: a README PR merge commit gives code=true and runner_tests=false" decided true false
 make_merge Sources/a.swift
 decide_in "$pr" pull_request
-check "Decide: a code PR merge commit gives code=true" bash -c "[ '$decide_rc' = 0 ] && [ '$decide_out' = 'code=true' ]"
+check "Decide: a code PR merge commit gives code=true and runner_tests=false" decided true false
+for runner_file in scripts/test.sh scripts/hang-guard.sh Tests/BellhopTests/IslandSurfaceTests.swift; do
+  make_merge "$runner_file"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that changes $runner_file gives runner_tests=true" decided true true
+done
 # The PR's own copy of the script decides, so a PR that rewrites it to print code=false must still run
 # the suite, as must a PR that changes anything under .github/.
 for guarded in scripts/ci-changes.sh scripts/test-ci-changes.sh; do
@@ -639,10 +793,39 @@ decide_in "$broken" pull_request
 check "Decide: a failing ci-changes.sh fails the step with no output, so the suite job runs" bash -c "[ '$decide_rc' != 0 ] && [ -z '$decide_out' ]"
 
 
+step_if() { sed -n 's/^        if: //p' <<<"$1" | sed 's/^\${{ \(.*\) }}$/\1/'; }
+release_if="$(step_if "$(step_block "$MACOS" "Release build has no warnings")")"
+tests_if="$(step_if "$(step_block "$MACOS" "Run tests")")"
 for mac_step in "Run tests" "Release build has no warnings"; do
-  check_not "'$mac_step' cannot skip or ignore failures" \
-    grep -Eq '^        (if|continue-on-error):' <<<"$(step_block "$MACOS" "$mac_step")"
+  check_not "'$mac_step' cannot ignore failures" \
+    grep -Eq '^        continue-on-error:|\|\| *true' <<<"$(step_block "$MACOS" "$mac_step")"
 done
+# step_runs EXPR CANCELLED FAILED GROUP CHECKOUT
+step_runs() { gha_if "$1" "$2" "$3" "matrix.group=$4" "steps.checkout.outcome=$5"; }
+check "the release build runs in the scripts part" test "$(step_runs "$release_if" 0 0 scripts success)" = 1
+check "the release build does not run in the unit part" test "$(step_runs "$release_if" 0 0 unit success)" = 0
+for group in unit scripts; do
+  check "'Run tests' runs in the $group part" test "$(step_runs "$tests_if" 0 0 "$group" success)" = 1
+  check "'Run tests' does not run in a cancelled $group part" test "$(step_runs "$tests_if" 1 0 "$group" success)" = 0
+  check "'Run tests' does not run in the $group part without a checkout" test "$(step_runs "$tests_if" 0 1 "$group" skipped)" = 0
+done
+check "'Run tests' still runs after a failed release build" test "$(step_runs "$tests_if" 0 1 scripts success)" = 1
+check "the checkout step has the id that 'Run tests' reads" \
+  bash -c 'grep -A1 "uses: actions/checkout@" <<<"$1" | grep -qx "        id: checkout"' _ "$parts_job"
+
+# The release build step, run for real against a fake swift.
+extract_run "$MACOS" "Release build has no warnings" > "$TMP/release.sh"
+mkdir -p "$TMP/swift-bin" "$TMP/release-rt"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$FAKE_SWIFT_LINE"\nexit "$FAKE_SWIFT_EXIT"\n' > "$TMP/swift-bin/swift"
+chmod +x "$TMP/swift-bin/swift"
+# release_step LINE EXIT
+release_step() {
+  PATH="$TMP/swift-bin:$PATH" FAKE_SWIFT_LINE="$1" FAKE_SWIFT_EXIT="$2" RUNNER_TEMP="$TMP/release-rt" \
+    bash --noprofile --norc -eo pipefail "$TMP/release.sh"
+}
+check "a clean release build passes" release_step "Build complete!" 0
+check_not "a release build with a warning fails" release_step "a.swift:1:1: warning: unused" 0
+check_not "a failed release build fails" release_step "error: no" 1
 
 # The SwiftPM download cache. Only that directory is cached: .build is never restored, a key that
 # changes with the toolchain and the pinned dependencies is the only way an entry is found, and both
@@ -671,48 +854,121 @@ check "'Run tests' passes the same directory as --cache-path" \
 check "the release build passes --cache-path with the same directory" \
   grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
 run_block="$(step_block "$MACOS" "Run tests")"
-check "'Run tests' has its 40 minute limit" grep -qx '        timeout-minutes: 40' <<<"$run_block"
+check "'Run tests' takes its limit from the matrix" grep -qxF '        timeout-minutes: ${{ matrix.minutes }}' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
-# log: the limit leaves 30 minutes of run plus the guard's default silence limit.
-# outlasts_guard STEP_BLOCK GUARD_SCRIPT
-outlasts_guard() {
-  local step_min guard_s
-  step_min="$(sed -n 's/^        timeout-minutes: \([0-9][0-9]*\)$/\1/p' <<<"$1")"
-  guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$2")"
-  [ -n "$step_min" ] && [ -n "$guard_s" ] && [ $((step_min * 60)) -ge $((30 * 60 + guard_s)) ]
+# log: each part's limit leaves its longest measured hosted time plus the guard's default silence limit.
+guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$ROOT/scripts/hang-guard.sh")"
+# outlasts_guard MINUTES LONGEST_SECONDS
+outlasts_guard() { [ -n "$1" ] && [ -n "$guard_s" ] && [ $(($1 * 60)) -ge $(($2 + guard_s)) ]; }
+# group|longest measured hosted seconds
+while IFS='|' read -r group longest; do
+  minutes="$(sed -n "s/^$group|[^|]*|//p" <<<"$matrix_entries")"
+  check "the $group part's limit outlasts its longest run plus the run guard's silence limit" outlasts_guard "$minutes" "$longest"
+done <<'TABLE'
+unit|1114
+scripts|884
+TABLE
+check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
+# The job's limit covers each part's step limits, with five minutes for the steps that have none
+# (checkout, cache and logs take about a minute).
+# job_covers_steps PARTS_JOB
+job_covers_steps() {
+  local job_min release_min minutes
+  job_min="$(sed -n 's/^    timeout-minutes: //p' <<<"$1")"
+  release_min="$(sed -n 's/^        timeout-minutes: \([0-9][0-9]*\)$/\1/p' <<<"$1")"
+  [ -n "$job_min" ] && [ "$(grep -c . <<<"$release_min")" -eq 1 ] || return 1
+  for minutes in $(sed -n 's/^            minutes: //p' <<<"$1"); do
+    [ "$job_min" -ge $((minutes + release_min + 5)) ] || return 1
+  done
 }
-check "'Run tests' outlasts a 30 minute run plus the run guard's silence limit" \
-  outlasts_guard "$run_block" "$ROOT/scripts/hang-guard.sh"
-check_not "a 25 minute 'Run tests' limit would cut off the run guard's report" \
-  outlasts_guard "$(sed 's/^        timeout-minutes: 40$/        timeout-minutes: 25/' <<<"$run_block")" "$ROOT/scripts/hang-guard.sh"
+check "the job's limit covers its step limits" job_covers_steps "$parts_job"
+check_not "a 50 minute part would not fit in the job's limit" \
+  job_covers_steps "$(sed 's/^            minutes: 30$/            minutes: 50/' <<<"$parts_job")"
 check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" grep -qx '        shell: bash' <<<"$run_block"
 check "'Release build has no warnings' keeps its limit and command" bash -c "
   step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }
   step_block | grep -q 'timeout-minutes: 10' && step_block | grep -q 'swift build -c release'"
 
-# Run the real command line with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
-test_cmd="$(sed -n 's/^        run: \(scripts\/test\.sh .*\)$/\1/p' <<<"$run_block")"
-# The macOS job runs the `mac` group, which leaves out the three Linux-portable stages that "Static checks"
-# runs (the lint section below). A bare `scripts/test.sh` would run all of them twice.
-check "'Run tests' invokes scripts/test.sh mac and tees the log" \
-  bash -c "[ \"\$1\" = 'scripts/test.sh mac 2>&1 | tee \"\$RUNNER_TEMP/test.log\"' ]" _ "$test_cmd"
-for exit_code in 0 3; do
-  work="$TMP/macos-$exit_code"
+# Run the real step with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
+extract_run "$MACOS" "Run tests" > "$TMP/run-tests.sh"
+# Each part runs its own group; the two together are the `mac` group, which leaves out the Linux-portable
+# stages that "Static checks" runs (the lint section below).
+check "'Run tests' has one call of scripts/test.sh, for the part's group, and tees the log" \
+  test "$(grep 'scripts/test\.sh' "$TMP/run-tests.sh")" = 'scripts/test.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"'
+check "'Run tests' reads the part's group" grep -qxF '          TEST_GROUP: ${{ matrix.group }}' <<<"$run_block"
+check "'Run tests' reads the event" grep -qxF '          CHANGES_EVENT: ${{ github.event_name }}' <<<"$run_block"
+check "'Run tests' reads the result of 'changes'" \
+  grep -qxF '          CHANGES_RESULT: ${{ needs.changes.result }}' <<<"$run_block"
+check "'Run tests' reads the runner_tests verdict" \
+  grep -qxF '          CHANGES_RUNNER_TESTS: ${{ needs.changes.outputs.runner_tests }}' <<<"$run_block"
+# run_tests DIR GROUP EVENT RESULT VERDICT EXIT [BASH_OPTIONS...]: the step's exit code is left in step_rc,
+# and the arguments the fake test.sh got in DIR/rt/args. The fake exits EXIT.
+run_tests() {
+  local work="$1" group="$2" event="$3" result="$4" verdict="$5" exit_code="$6"
+  shift 6
+  rm -rf "$work"
   mkdir -p "$work/scripts" "$work/rt"
-  printf '#!/usr/bin/env bash\necho "Test run with 5 tests passed"\necho "recorded an issue"\nexit %s\n' "$exit_code" > "$work/scripts/test.sh"
+  printf '#!/usr/bin/env bash\necho "$*" > "$RUNNER_TEMP/args"\necho "Test run with 5 tests passed"\necho "recorded an issue"\nexit %s\n' "$exit_code" > "$work/scripts/test.sh"
   chmod +x "$work/scripts/test.sh"
-  rc=0
-  (cd "$work" && RUNNER_TEMP="$work/rt" bash --noprofile --norc -eo pipefail -c "$test_cmd") >/dev/null 2>&1 || rc=$?
-  if [ "$exit_code" -eq 0 ]; then
-    if [ "$rc" -eq 0 ] && grep -q 'Test run with' "$work/rt/test.log"; then ok "passing tests: step passes and the log is written"; else bad "passing tests: exit $rc"; fi
-  else
-    if [ "$rc" -ne 0 ] && grep -q 'recorded an issue' "$work/rt/test.log"; then ok "failing tests: step fails and the log is written"; else bad "failing tests: exit $rc"; fi
-  fi
+  step_rc=0
+  (cd "$work" && TEST_GROUP="$group" CHANGES_EVENT="$event" CHANGES_RESULT="$result" CHANGES_RUNNER_TESTS="$verdict" RUNNER_TEMP="$work/rt" \
+    bash --noprofile --norc "$@" "$TMP/run-tests.sh") >/dev/null 2>&1 || step_rc=$?
+}
+ran_args() { cat "$TMP/macos-args/rt/args" 2>/dev/null || echo none; }
+# Only a pull request whose 'changes' succeeded and said runner_tests=false leaves the runner stages out.
+# event|result of 'changes'|runner_tests|arguments to test.sh|description
+skipped="scripts --skip-runner-tests"
+while IFS='|' read -r e r v want desc; do
+  [ "$want" != skipped ] || want="$skipped"
+  run_tests "$TMP/macos-args" scripts "$e" "$r" "$v" 0 -eo pipefail
+  got="$(ran_args)"
+  if [ "$step_rc" -eq 0 ] && [ "$got" = "$want" ]; then ok "'Run tests': $desc"; else bad "'Run tests': $desc (wanted '$want', got '$got', exit $step_rc)"; fi
+done <<'TABLE'
+pull_request|success|false|skipped|a PR that touches nothing the runner stages read leaves them out
+pull_request|success|true|scripts|a PR that touches what they read runs them
+pull_request|success||scripts|a missing runner_tests verdict runs them
+pull_request|success|False|scripts|an unexpected spelling of false runs them
+pull_request|success|no|scripts|an unexpected verdict runs them
+pull_request|success|false true|scripts|a verdict with more than the word false runs them
+pull_request|failure|false|scripts|a failed 'changes' runs them even with a stale verdict
+pull_request|failure||scripts|a failed 'changes' with no verdict runs them
+pull_request|cancelled|false|scripts|a cancelled 'changes' runs them
+pull_request|skipped|false|scripts|a skipped 'changes' runs them
+push|success|false|scripts|a push to main runs them
+schedule|success|false|scripts|the nightly run runs them
+workflow_dispatch|success|false|scripts|a manual run runs them
+|||scripts|no inputs at all run them
+TABLE
+# Over every group and input: the Swift tests' job is never given the option.
+args_wrong=""
+for group in unit scripts; do
+  for e in pull_request push schedule; do
+    for r in success failure cancelled skipped ''; do
+      for v in true false ''; do
+        want="$group"
+        [ "$group" = scripts ] && [ "$e" = pull_request ] && [ "$r" = success ] && [ "$v" = false ] && want="$skipped"
+        run_tests "$TMP/macos-args" "$group" "$e" "$r" "$v" 0 -eo pipefail
+        got="$(ran_args)"
+        [ "$step_rc:$got" = "0:$want" ] || args_wrong="$args_wrong $group/$e/${r:-empty}/${v:-empty}=$step_rc:$got"
+      done
+    done
+  done
 done
-# Why `shell: bash` matters: without pipefail the same line would pass over a failing script.
-rc=0
-(cd "$TMP/macos-3" && RUNNER_TEMP="$TMP/macos-3/rt" bash --noprofile --norc -e -c "$test_cmd") >/dev/null 2>&1 || rc=$?
-if [ "$rc" -eq 0 ]; then ok "control: without pipefail the failure would be hidden (hence shell: bash)"; else bad "control: expected a hidden failure without pipefail"; fi
+if [ -z "$args_wrong" ]; then ok "'Run tests': each part runs its group, and only an unrelated PR's scripts part leaves stages out"; else bad "'Run tests' is wrong for:$args_wrong"; fi
+for group in unit scripts; do
+  for exit_code in 0 3; do
+    work="$TMP/macos-$group-$exit_code"
+    run_tests "$work" "$group" pull_request success true "$exit_code" -eo pipefail
+    if [ "$exit_code" -eq 0 ]; then
+      if [ "$step_rc" -eq 0 ] && grep -q 'Test run with' "$work/rt/test.log"; then ok "passing tests ($group): step passes and the log is written"; else bad "passing tests ($group): exit $step_rc"; fi
+    else
+      if [ "$step_rc" -ne 0 ] && grep -q 'recorded an issue' "$work/rt/test.log"; then ok "failing tests ($group): step fails and the log is written"; else bad "failing tests ($group): exit $step_rc"; fi
+    fi
+  done
+done
+# Why `shell: bash` matters: without pipefail the same script would pass over a failing test.sh.
+run_tests "$TMP/macos-no-pipefail" unit pull_request success false 3 -e
+if [ "$step_rc" -eq 0 ]; then ok "control: without pipefail the failure would be hidden (hence shell: bash)"; else bad "control: expected a hidden failure without pipefail"; fi
 
 # The failure summary step.
 extract_run "$MACOS" "Failure summary" > "$TMP/summary.sh"
@@ -748,22 +1004,19 @@ upload="$(step_block "$MACOS" "Upload logs")"
 check "artifact upload is pinned by a full commit SHA with a version comment" grep -Eq 'uses: actions/upload-artifact@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$upload"
 check "artifact upload covers the test log and the release-build log" bash -c "
   grep -q 'runner.temp }}/test.log' <<<\"\$1\" && grep -q 'runner.temp }}/release-build.log' <<<\"\$1\"" _ "$upload"
-check "artifact name includes the run attempt" grep -Fq 'github.run_attempt' <<<"$upload"
+artifact_name="$(sed -n 's/^          name: //p' <<<"$upload")"
+# artifact_for GROUP ATTEMPT
+artifact_for() { sed -e "s/\${{ matrix.group }}/$1/" -e "s/\${{ github.run_attempt }}/$2/" <<<"$artifact_name"; }
+artifact_names="$(for group in $matrix_groups; do artifact_for "$group" 1; artifact_for "$group" 2; done)"
+check "the artifact name differs for every part and run attempt" test "$(sort -u <<<"$artifact_names" | grep -c .)" -eq 4
+check_not "no expression is left in an artifact name" grep -Fq '${{' <<<"$artifact_names"
 
 # The nightly failure report: its shape, then its script run against a fake `gh`.
-# job_block <workflow file> <job id>: the job's own lines, up to the next job.
-job_block() {
-  awk -v want="  $2:" '
-    $0 == want { found = 1; print; next }
-    found && /^  [A-Za-z0-9_-]+:/ { exit }
-    found { print }
-  ' "$1"
-}
 NR_STEP="Open, update or close the nightly issue"
 nr_job="$(job_block "$MACOS" nightly-report)"
 test_job="$(job_block "$MACOS" test)"
 check "nightly-report job exists" grep -qx '  nightly-report:' "$MACOS"
-check "nightly-report needs the test job" grep -qxE '    needs: \[test\]|    needs: test' <<<"$nr_job"
+check "nightly-report needs the macOS jobs, not the required job" grep -qx '    needs: \[parts\]' <<<"$nr_job"
 check "nightly-report runs always, on the schedule event only" bash -c "
   line=\$(grep -x '    if: .*' <<<\"\$1\") && [[ \$line == *'always()'* ]] && [[ \$line == *\"github.event_name == 'schedule'\"* ]]" _ "$nr_job"
 check "nightly-report runs on ubuntu-latest, so a macOS shortage never blocks it" grep -qx '    runs-on: ubuntu-latest' <<<"$nr_job"
@@ -773,9 +1026,13 @@ if [ "$nr_perms" = "actions: read issues: write " ]; then ok "nightly-report per
 check "workflow-level permissions are exactly contents: read" bash -c "[ \"\$(awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$MACOS')\" = '  contents: read' ]"
 check_not "no write scope at the workflow level" bash -c "awk '/^permissions:/ { p = 1; next } p && /^  / { print; next } p { exit }' '$MACOS' | grep -q write"
 check_not "the test job gets no permissions block of its own" grep -q '^    permissions:' <<<"$test_job"
+check_not "the parts job gets no permissions block of its own" grep -q '^    permissions:' <<<"$parts_job"
 check_not "nightly-report uses no action and no checkout" grep -Eq 'uses:|checkout' <<<"$nr_job"
 check "nightly-report GH_TOKEN is the workflow's github.token" grep -qx '          GH_TOKEN: ${{ github.token }}' <<<"$nr_job"
-check "nightly-report passes the test result through env" grep -qx '          TEST_RESULT: ${{ needs.test.result }}' <<<"$nr_job"
+check "nightly-report passes the macOS jobs' result through env" \
+  grep -qx '          TEST_RESULT: ${{ needs.parts.result }}' <<<"$nr_job"
+check_not "nightly-report does not read the required job's result, which makes cancelled a failure" \
+  grep -Fq 'needs.test' <<<"$nr_job"
 check_not "nightly-report sets no shell override (a Linux step runs bash -e; the script sets pipefail itself)" grep -q '^        shell:' <<<"$nr_job"
 check "the test job keeps its name" grep -qx '    name: Swift and hook tests' <<<"$test_job"
 
@@ -865,9 +1122,10 @@ mk_list() {
   printf ']\n' >> "$f"
 }
 # Fixtures for `gh api repos/.../actions/runs/ID/jobs`. The first is the shape of the real payload of
-# run 50285545488 (trimmed to the fields the filter reads); the rest vary it.
+# run 50285545488 (trimmed to the fields the filter reads), under a part's name and followed by the gate
+# that fails with it; the rest vary it.
 cat > "$NR_FX/jobs-real.json" <<'JSON'
-{"total_count":1,"jobs":[{"id":155102422306,"run_id":50285545488,"workflow_name":"macOS tests","head_branch":"main","status":"completed","conclusion":"failure","name":"Swift and hook tests","steps":[
+{"total_count":1,"jobs":[{"id":155102422306,"run_id":50285545488,"workflow_name":"macOS tests","head_branch":"main","status":"completed","conclusion":"failure","name":"Swift tests","steps":[
 {"name":"Set up job","status":"completed","conclusion":"success","number":1},
 {"name":"Toolchain versions","status":"completed","conclusion":"success","number":2},
 {"name":"Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1","status":"completed","conclusion":"success","number":3},
@@ -877,32 +1135,43 @@ cat > "$NR_FX/jobs-real.json" <<'JSON'
 {"name":"Upload logs","status":"completed","conclusion":"success","number":7},
 {"name":"Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1","status":"completed","conclusion":"success","number":14},
 {"name":"Complete job","status":"completed","conclusion":"success","number":15}],
-"labels":["macos-26"],"runner_name":"GitHub Actions 1000004043"}]}
+"labels":["macos-26"],"runner_name":"GitHub Actions 1000004043"},
+{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":[
+{"name":"Set up job","conclusion":"success"},{"name":"Every macOS job passed","conclusion":"failure"}]}]}
 JSON
 cat > "$NR_FX/jobs-nosteps.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":[]}]}
+{"jobs":[{"name":"Swift tests","status":"completed","conclusion":"failure","steps":[]}]}
 JSON
 cat > "$NR_FX/jobs-nullsteps.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":null}]}
+{"jobs":[{"name":"Swift tests","status":"completed","conclusion":"failure","steps":null}]}
 JSON
 cat > "$NR_FX/jobs-timedout.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"timed_out","steps":[
+{"jobs":[{"name":"Swift tests","status":"completed","conclusion":"timed_out","steps":[
 {"name":"Set up job","conclusion":"success"},{"name":"Run tests","conclusion":"timed_out"},{"name":"Upload logs","conclusion":"success"}]}]}
 JSON
 cat > "$NR_FX/jobs-cancelled.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"cancelled","steps":[
+{"jobs":[{"name":"Swift tests","status":"completed","conclusion":"cancelled","steps":[
 {"name":"Set up job","conclusion":"success"},{"name":"Run tests","conclusion":"cancelled"},{"name":"Failure summary","conclusion":"skipped"}]}]}
 JSON
 cat > "$NR_FX/jobs-success.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"success","steps":[{"name":"Run tests","conclusion":"success"}]}]}
+{"jobs":[{"name":"Swift tests","status":"completed","conclusion":"success","steps":[{"name":"Run tests","conclusion":"success"}]}]}
 JSON
 cat > "$NR_FX/jobs-inprogress.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","status":"completed","conclusion":"failure","steps":[{"name":"Run tests","conclusion":"failure"}]},
+{"jobs":[{"name":"Swift tests","status":"completed","conclusion":"failure","steps":[{"name":"Run tests","conclusion":"failure"}]},
 {"name":"Nightly failure report","status":"in_progress","conclusion":null,"steps":[{"name":"Open, update or close the nightly issue","status":"in_progress","conclusion":null}]}]}
 JSON
 cat > "$NR_FX/jobs-two.json" <<'JSON'
-{"jobs":[{"name":"Swift and hook tests","conclusion":"failure","steps":[
+{"jobs":[{"name":"Swift tests","conclusion":"failure","steps":[
 {"name":"Run tests","conclusion":"failure"},{"name":"Release build has no warnings","conclusion":"failure"}]}]}
+JSON
+cat > "$NR_FX/jobs-parts.json" <<'JSON'
+{"jobs":[{"name":"Swift tests","conclusion":"cancelled","steps":[]},
+{"name":"Hook, script and release checks","conclusion":"failure","steps":[{"name":"Run tests","conclusion":"failure"}]},
+{"name":"Swift and hook tests","conclusion":"failure","steps":[{"name":"Every macOS job passed","conclusion":"failure"}]}]}
+JSON
+cat > "$NR_FX/jobs-gate-only.json" <<'JSON'
+{"jobs":[{"name":"Swift tests","conclusion":"success","steps":[{"name":"Run tests","conclusion":"success"}]},
+{"name":"Swift and hook tests","conclusion":"failure","steps":[{"name":"Every macOS job passed","conclusion":"failure"}]}]}
 JSON
 printf 'this is not json\n' > "$NR_FX/jobs-garbage.json"
 mk_list "$NR_FX/list-none.json"
@@ -914,9 +1183,11 @@ nr_report_tests() {
   check "new issue has the exact title" grep -qxF "  ARG $NR_TITLE" "$NR_LOG"
   check "new issue body has the run URL, the short commit and the failing step" bash -c "
     grep -qxF 'Run: $NR_URL' '$NR_LOG.body' && grep -qxF 'Commit: 0123456' '$NR_LOG.body' \
-      && grep -qxF -- '- Swift and hook tests / Run tests' '$NR_LOG.body'"
-  check "the body names the exact logs artifact of this run attempt, kept 14 days" bash -c "
-    grep -qF 'artifact ci-logs-attempt-2 of the run' '$NR_LOG.body' && grep -qF 'kept 14 days' '$NR_LOG.body'"
+      && grep -qxF -- '- Swift tests / Run tests' '$NR_LOG.body'"
+  check "the body names the logs artifacts of this run attempt as the upload step spells them" \
+    grep -qF "artifacts $(artifact_for GROUP 2) of the run, where GROUP is unit or scripts" "$NR_LOG.body"
+  check "the body says how long the logs are kept" grep -qF 'kept 14 days' "$NR_LOG.body"
+  check_not "the gate is not listed beside the part that failed" grep -qF -e '- Swift and hook tests' "$NR_LOG.body"
   check "the jobs lookup is for this run" grep -qxF "  ARG repos/example/bellhop/actions/runs/777/jobs" "$NR_LOG"
   check "the issue list is open issues with author, no search" bash -c "
     grep -qxF '  ARG --state' '$NR_LOG' && grep -qxF '  ARG open' '$NR_LOG' && grep -qxF '  ARG number,title,author' '$NR_LOG' && ! grep -qF -e '--search' '$NR_LOG'"
@@ -931,7 +1202,7 @@ nr_report_tests() {
   nr_expect "failure with an open bot issue comments on it and creates nothing" 0 1 0
   check "the comment goes to that issue's number and carries the run URL and failing step" bash -c "
     awk '/^CALL issue comment/ { c = 1; next } c && /^CALL/ { exit } c' '$NR_LOG' | grep -qxF '  ARG 42' && grep -qxF 'Run: $NR_URL' '$NR_LOG.body' \
-      && grep -qxF -- '- Swift and hook tests / Run tests' '$NR_LOG.body'"
+      && grep -qxF -- '- Swift tests / Run tests' '$NR_LOG.body'"
   for bot in app/github-actions 'github-actions[bot]' github-actions; do
     mk_list "$NR_FX/l2.json" "$(list_item 42 "$bot" true "$NR_TITLE")"
     run_nightly failure "$NR_FX/l2.json" "$api"
@@ -988,20 +1259,25 @@ nr_report_tests() {
 
   # The failing-step filter, over each shape of jobs payload.
   run_nightly failure "$f" "$NR_FX/jobs-nosteps.json"
-  check "a failed job with no steps is named '<job> / unknown'" body_has "- Swift and hook tests / unknown"
+  check "a failed job with no steps is named '<job> / unknown'" body_has "- Swift tests / unknown"
   run_nightly failure "$f" "$NR_FX/jobs-nullsteps.json"
-  check "a failed job with null steps is named '<job> / unknown'" body_has "- Swift and hook tests / unknown"
+  check "a failed job with null steps is named '<job> / unknown'" body_has "- Swift tests / unknown"
   run_nightly failure "$f" "$NR_FX/jobs-timedout.json"
-  check "a timed-out job and step is reported" body_has "- Swift and hook tests / Run tests"
+  check "a timed-out job and step is reported" body_has "- Swift tests / Run tests"
   check_not "  and its successful steps are not" grep -qF -e 'Set up job' -e 'Upload logs' "$NR_LOG.body"
   run_nightly failure "$f" "$NR_FX/jobs-cancelled.json"
-  check "a cancelled job and step is reported" body_has "- Swift and hook tests / Run tests"
+  check "a cancelled job and step is reported" body_has "- Swift tests / Run tests"
   check_not "  and its skipped steps are not" grep -qF 'Failure summary' "$NR_LOG.body"
   run_nightly failure "$f" "$NR_FX/jobs-two.json"
   check "every failed step is listed" bash -c "
-    grep -qxF -- '- Swift and hook tests / Run tests' '$NR_LOG.body' && grep -qxF -- '- Swift and hook tests / Release build has no warnings' '$NR_LOG.body'"
+    grep -qxF -- '- Swift tests / Run tests' '$NR_LOG.body' && grep -qxF -- '- Swift tests / Release build has no warnings' '$NR_LOG.body'"
+  run_nightly failure "$f" "$NR_FX/jobs-parts.json"
+  check "each part that did not pass is listed, and nothing else" test "$(grep '^- ' "$NR_LOG.body")" = \
+    $'- Swift tests / unknown\n- Hook, script and release checks / Run tests'
+  run_nightly failure "$f" "$NR_FX/jobs-gate-only.json"
+  check "with only the gate failed, the failing step is 'unknown'" test "$(grep '^- ' "$NR_LOG.body")" = '- unknown'
   run_nightly failure "$f" "$NR_FX/jobs-inprogress.json"
-  check "the report job itself (null conclusion) is not listed" body_has "- Swift and hook tests / Run tests"
+  check "the report job itself (null conclusion) is not listed" body_has "- Swift tests / Run tests"
   check_not "  nor named at all" grep -qF 'Nightly failure report' "$NR_LOG.body"
   run_nightly failure "$f" "$NR_FX/jobs-success.json"
   nr_expect "a failed result with only successful jobs in the payload still opens the issue" 1 0 0
