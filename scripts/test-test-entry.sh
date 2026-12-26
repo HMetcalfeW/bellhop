@@ -955,10 +955,10 @@ check "--filter with mac is a usage error" test "$code" -eq 2
 check "--filter with mac runs nothing" test "$(stage_count)" -eq 0
 run portable --filter Foo
 check "--filter with portable is a usage error" test "$code" -eq 2
+check "--filter with portable runs nothing" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
 run scripts --filter Foo
 check "--filter with scripts is a usage error" test "$code" -eq 2
 check "--filter with scripts runs nothing" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
-check "a usage error runs nothing" test "$(stage_count)" -eq 0
 for group in all portable unit hook; do
   run "$group" --skip-runner-tests
   check "--skip-runner-tests with $group is a usage error" test "$code" -eq 2

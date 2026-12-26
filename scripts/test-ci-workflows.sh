@@ -443,6 +443,11 @@ fi
 check "re-run workflow triggers on workflow_run of 'macOS tests', completed" \
   bash -c "grep -q '^  workflow_run:' '$RERUN' && grep -q 'workflows: \[\"macOS tests\"\]' '$RERUN' && grep -q 'types: \[completed\]' '$RERUN'"
 check "'macOS tests' is the name of the workflow it watches" grep -qx 'name: macOS tests' "$MACOS"
+# The re-run script is run here on its own, so only this line shows which runs ever reach it: a failed
+# run on attempt 1 or 2. It is pinned as text because gha_if evaluates no ordering comparison.
+check "the re-run job starts only for a failed run on attempt 1 or 2" \
+  grep -qxF "    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3" \
+  <<<"$(job_block "$RERUN" rerun)"
 check_not "re-run workflow has no pull_request trigger" grep -Eq '^  pull_request(_target)?:' "$RERUN"
 check_not "re-run workflow checks nothing out" grep -Eq 'actions/checkout|git (clone|fetch|checkout)' "$RERUN"
 check_not "re-run workflow uses no action at all" grep -Eq '^ *- *uses:|^ *uses:' "$RERUN"
