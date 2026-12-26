@@ -68,7 +68,8 @@ appear. Connecting your first agent here also turns on **Open at Login**. You ca
   notification app.
 - [Follows pull requests](docs/guide.md#pull-requests): see each session's pull request and whether
   its checks passed.
-- [Tracks usage](docs/guide.md#usage-and-costs): see how much of each agent's allowance is left.
+- [Tracks usage](docs/guide.md#usage-and-costs): see how much of each agent's allowance is left, and
+  how much of your Mac each agent is using.
 
 | Shortcut                    | What it does                                  |
 |-----------------------------|-----------------------------------------------|

@@ -360,7 +360,24 @@ To stop all of this, turn off **Settings → General → Show pull requests (use
 ## Usage and costs
 
 The bottom of the island shows how much of each agent's allowance is left and which window it belongs
-to, such as `Codex 64% 5h`. Click it to see every window and when it resets.
+to, such as `Codex 64% 5h`. Click it to see every window and when it resets, and how busy your Mac is.
+With nothing turned on in **Settings → Usage & Costs**, it says **Usage · Mac resources**.
+
+### This Mac
+
+The top of the Usage page shows how much of your Mac's CPU, memory and startup disk is in use, then a
+row for each agent. The numbers update every two seconds while the page is open, and Bellhop doesn't save
+them.
+
+- **CPU** and **Memory** are shares of the whole Mac. They count the agent and the tools it started.
+  Memory is an estimate.
+- **Disk I/O** is the agent's share of what all the agents read and wrote. It doesn't show how busy your
+  disk is. **Idle** means none of them read or wrote anything.
+- **—** means Bellhop has no reading yet, or can't get one.
+- **Not detected** means Bellhop found no such agent running. It can miss one started through a wrapper, and
+  tools that run only for a moment.
+
+### Allowances
 
 Turn each agent on or off in **Settings → Usage & Costs**. Until a first reading arrives you see
 **Waiting for usage**, and old readings show their age.
