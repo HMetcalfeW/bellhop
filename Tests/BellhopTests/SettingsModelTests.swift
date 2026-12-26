@@ -291,6 +291,98 @@ private final class Rig {
         #expect(rig.model.status.text.isEmpty)
     }
 
+    @Test func aSoundChangeThatCannotBeSavedIsSaidOnItsPagesUntilASaveSucceeds() {
+        var full = false
+        let rig = Rig(writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        let notSaved = SettingsStatus(text: "Sound changes aren’t saved and will be lost when you quit. Change any sound to retry.",
+                                      isError: true)
+        rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
+        rig.model.perform(.toggleEnabled)
+        #expect(rig.model.status.text.isEmpty, "a save that works says nothing")
+
+        full = true
+        rig.model.perform(.toggleEnabled)
+        #expect(rig.store.settings.enabled, "applied all the same")
+        #expect(rig.model.status == notSaved)
+        rig.model.perform(.toggleEnabled)
+        #expect(rig.model.status.text.isEmpty, "put back, there is nothing to lose")
+        rig.model.perform(.toggleEnabled)
+        #expect(rig.model.status == notSaved)
+        rig.model.dragVolume(.began, 0.6)
+        rig.model.dragVolume(.ended, 0.6)
+        #expect(rig.store.settings.volume == 0.6)
+        #expect(rig.model.status == notSaved)
+        rig.model.perform(.editSlot(codexFinished))
+        #expect(rig.model.status == notSaved)
+        rig.model.perform(.back)
+        rig.model.perform(.back)
+        #expect(rig.model.route == .root)
+        #expect(rig.model.status.text.isEmpty, "only the sound pages say it")
+
+        full = false
+        rig.model.perform(.openPage(.sounds))
+        #expect(rig.model.status == notSaved)
+        rig.model.perform(.toggleEnabled)
+        #expect(rig.model.status.text.isEmpty)
+    }
+
+    @Test func aPickThatCannotBeSavedIsSaidOnThePicker() {
+        var full = false
+        let rig = Rig(writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        rig.openPicker()
+        full = true
+        rig.model.perform(.choose(.builtin("system/Glass")))
+        #expect(rig.store.settings.choice(bucket: "codex", moment: .finished) == .builtin("system/Glass"))
+        #expect(rig.model.status == SettingsStatus(text: SettingsRows.soundsNotSaved, isError: true))
+    }
+
+    @Test func theUnsavedChangeComesBeforeWhyASoundWasSilent() {
+        var full = false
+        let rig = Rig(writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
+        full = true
+        rig.model.perform(.toggleEnabled)
+        let silent = SilentSound(moment: .finished, reason: .disabled)
+        rig.store.lastSilentSound = silent
+        #expect(rig.model.status == SettingsStatus(text: "\(SettingsRows.soundsNotSaved)\n\(silent.message)", isError: true))
+    }
+
+    @Test func theSilentAlertGivesWayWhenThereIsAlsoAnUnsavedChangeAndANotice() throws {
+        var full = false
+        let rig = Rig(writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
+        let result = SoundCheckResult(volume: 1, outcome: .submitted(usingFallback: false))
+        rig.player.checkResult = result
+        let silent = SilentSound(moment: .finished, reason: .cooldown)
+        rig.store.lastSilentSound = silent
+        rig.model.perform(.playSlot(codexFinished))
+        let notice = result.message(for: .finished)
+        #expect(rig.model.status == SettingsStatus(text: "\(silent.message)\n\(notice)", isError: false),
+                "with nothing unsaved both show")
+
+        full = true
+        rig.model.dragVolume(.began, 0.6)
+        rig.model.dragVolume(.ended, 0.6)
+        rig.model.perform(.playSlot(codexFinished))
+        rig.store.lastSilentSound = silent
+        #expect(rig.model.status == SettingsStatus(text: "\(SettingsRows.soundsNotSaved)\n\(notice)", isError: true))
+    }
+
     @Test func environmentKeyDefaultsToNil() {
         #expect(EnvironmentValues().settingsModel == nil)
     }
@@ -2419,7 +2511,7 @@ private final class Rig {
 
     @Test func everyDemoStateBuildsItsModel() {
         let states = SettingsDemoState.allCases
-        #expect(states.count == 29)
+        #expect(states.count == 30)
         #expect(Set(states.map(\.fileName)).count == states.count)
         for state in states {
             let m = SettingsModel.demo(state)
@@ -2438,6 +2530,14 @@ private final class Rig {
         #expect(SettingsModel.demo(.mainOff).row(for: SoundSlot(bucket: "other", moment: .attention)).missing)
         let zero = SettingsModel.demo(.mainZero)
         #expect(zero.settings.enabled && zero.displayVolumePercent == 0)
+    }
+
+    @Test func theNotSavedDemoShowsTheFailedSaveOnTheSoundsPage() {
+        let model = SettingsModel.demo(.mainNotSaved)
+        #expect(model.route == .main)
+        #expect(model.status == SettingsStatus(text: "\(SettingsRows.soundsNotSaved)\nLast silent alert · Finished · Repeat alert skipped",
+                                               isError: true))
+        #expect(SettingsModel.demo(.main).status.text.isEmpty)
     }
 
     @Test func soundCheckDemoShowsBothResultsAndHoversThePlayAction() {

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 import Testing
 @testable import Bellhop
 
@@ -69,7 +70,7 @@ private func textBlock(_ json: String) -> [String: Any] { ["type": "text", "text
 
 private func classify(_ http: FakeHTTP, model: String = "claude-haiku-5-5", key: String? = fakeKey(),
                       _ request: SmartRequest = titleRequest) async -> Result<String, SmartFailure> {
-    await ClaudeClassifier(model: model, key: { key }, http: http).classify(request)
+    await ClaudeClassifier(model: model, key: key, http: http).classify(request)
 }
 
 // MARK: - Claude request
@@ -137,23 +138,14 @@ struct SmartClaudeRequestTests {
         #expect(http.requests.isEmpty)
     }
 
-    @Test func theKeyIsReadWhenTheRequestIsBuiltNotWhenTheClassifierIsMade() async {
-        let box = Box<String?>(nil)
-        let http = FakeHTTP(json: message(content: [textBlock(#"{"title":"Fix it"}"#)]))
-        let classifier = ClaudeClassifier(key: { box.value }, http: http)
-        #expect(await classifier.classify(titleRequest) == .failure(.keyRejected))
-        box.value = fakeKey()
-        #expect(await classifier.classify(titleRequest) == .success("Fix it"))
+    @Test(arguments: [(errSecUserCanceled, SmartFailure.keyAccessDenied), (errSecAuthFailed, .keyAccessDenied),
+                      (errSecInteractionNotAllowed, .keyUnreadable), (errSecNotAvailable, .keyUnreadable)])
+    func theKeychainStatusSaysWhetherALaterReadCanWork(_ status: OSStatus, _ failure: SmartFailure) {
+        #expect(SmartFailure.keyRead(KeychainError.status(status)) == failure)
     }
-}
 
-private final class Box<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: T
-    init(_ value: T) { stored = value }
-    var value: T {
-        get { lock.withLock { stored } }
-        set { lock.withLock { stored = newValue } }
+    @Test func anErrorThatIsNotTheKeychainsIsAnUnreadableKey() {
+        #expect(SmartFailure.keyRead(FixtureFailure.refused) == .keyUnreadable)
     }
 }
 
@@ -227,9 +219,9 @@ struct SmartClaudeReplyTests {
     }
 
     @Test func onlyTheUnrecoverableFailuresAreHardStops() {
-        let hard: [SmartFailure] = [.keyRejected, .modelNotFound, .modelRejected, .commandMissing]
+        let hard: [SmartFailure] = [.keyRejected, .keyAccessDenied, .modelNotFound, .modelRejected, .commandMissing]
         let soft: [SmartFailure] = [.rateLimited, .server, .timedOut, .transport, .badReply, .refused, .truncated,
-                                    .commandFailed, .tooMuchOutput, .commandError("x")]
+                                    .commandFailed, .tooMuchOutput, .keyUnreadable, .commandError("x")]
         for failure in hard { #expect(failure.isHardStop, "\(failure)") }
         for failure in soft { #expect(!failure.isHardStop, "\(failure)") }
     }

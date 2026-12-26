@@ -16,7 +16,7 @@ struct SmartClassifierConfig {
     let model: String
     let commandPath: String?
     let commandModel: String
-    let key: @MainActor () -> String?
+    let key: String?
     let http: SmartHTTP
     let onDeviceModel: OnDeviceModel
 }
@@ -141,6 +141,8 @@ final class SmartTextService {
         let key: String
         let request: SmartRequest
         let epoch: Int
+        /// The session whose title attempt is taken when this job is sent.
+        let attempt: String?
         let complete: (String) -> Void
     }
 
@@ -153,6 +155,8 @@ final class SmartTextService {
     private var hardStop: SmartFailure?
     private var consecutiveFailures = 0
     private var pausedUntil: Date?
+    /// What the pause is reported as: the failure that tripped the breaker names it.
+    private var pausedProblem = SmartProblem.notResponding
 
     /// A Custom Command that keeps failing one task while it answers the other: that task stops and the
     /// other goes on. It ends when the file at the same path changes, when a setting changes, or at a restart.
@@ -272,7 +276,7 @@ final class SmartTextService {
 
     private var problem: SmartProblem? {
         if let hardStop { return Self.problem(for: hardStop) }
-        if let pausedUntil, clock() < pausedUntil { return .notResponding }
+        if let pausedUntil, clock() < pausedUntil { return pausedProblem }
         return nil
     }
 
@@ -281,6 +285,8 @@ final class SmartTextService {
         case .keyRejected: .keyRejected
         case .modelNotFound: .modelNotFound
         case .modelRejected: .modelRejected
+        case .keyUnreadable: .keyUnreadable
+        case .keyAccessDenied: .keyAccessDenied
         default: .notResponding
         }
     }
@@ -367,6 +373,7 @@ final class SmartTextService {
         taskRuns = [:]
         waiting.removeAll()
         test = .idle
+        if modelList == .keyUnavailable { modelList = .notLoaded }
         if modelList == .notLoaded { modelListAskedAt = nil }
         refreshCommandStatus()
         if prefs.provider == .off { clearEverything() }
@@ -466,9 +473,23 @@ final class SmartTextService {
         if prefs.provider == .claudeAPI { settingsChanged() } else { onChange?() }
     }
 
-    private func storedKey() -> String? {
-        guard let data = (try? secrets.load()) ?? nil else { return nil }
-        return String(data: data, encoding: .utf8)
+    /// The one Keychain read; nil is no key. After a refusal only a click reads again, so macOS's prompt
+    /// never comes back by itself.
+    private func readKey(byClick: Bool = false) -> Result<String?, SmartFailure> {
+        if !byClick, hardStop == .keyAccessDenied { return .failure(.keyAccessDenied) }
+        do {
+            let data = try secrets.load()
+            // The Keychain answers, so what an earlier failed read left no longer holds.
+            if hardStop == .keyAccessDenied { hardStop = nil }
+            if modelList == .keyUnavailable { modelList = .notLoaded }
+            onChange?()
+            return .success(data.flatMap { String(data: $0, encoding: .utf8) })
+        } catch {
+            let failure = SmartFailure.keyRead(error)
+            // A refusal stops requests here, before anything else can read.
+            if failure.isHardStop { record(failure) }
+            return .failure(failure)
+        }
     }
 
     // MARK: Live events
@@ -550,10 +571,14 @@ final class SmartTextService {
 
     private func firstTitle(_ session: AgentSession) {
         // A provider that is not ready sends nothing, so it does not use up an attempt; nor does a skip.
-        guard canSend(.title), titleAttempts[session.id, default: 0] < Self.maxTitleAttempts,
+        guard canSend(.title), canTitle(session.id),
               let request = titleRequest(session, current: nil) else { return }
-        titleAttempts[session.id, default: 0] += 1
-        askTitle(request, for: session.id)
+        askTitle(request, for: session.id, attempt: session.id)
+    }
+
+    /// A title can only be shown on a session still in the store, and each one gets a few tries at it.
+    private func canTitle(_ id: String) -> Bool {
+        store.sessions[id] != nil && titleAttempts[id, default: 0] < Self.maxTitleAttempts
     }
 
     private func titleRequest(_ session: AgentSession, current: String?) -> SmartRequest? {
@@ -561,8 +586,8 @@ final class SmartTextService {
                                latestPrompt: session.lastPrompt, currentTitle: current)
     }
 
-    private func askTitle(_ request: SmartRequest, for id: String) {
-        ask(request, key: "\(id)|title") { [weak self] text in self?.applyTitle(text, to: id) }
+    private func askTitle(_ request: SmartRequest, for id: String, attempt: String? = nil) {
+        ask(request, key: "\(id)|title", attempt: attempt) { [weak self] text in self?.applyTitle(text, to: id) }
     }
 
     private func applyTitle(_ text: String, to id: String) {
@@ -593,7 +618,8 @@ final class SmartTextService {
     // MARK: Asking
 
     /// A cached result is applied at once; anything else waits for a free slot.
-    private func ask(_ request: SmartRequest, key: String, complete: @escaping (String) -> Void) {
+    private func ask(_ request: SmartRequest, key: String, attempt: String? = nil,
+                     complete: @escaping (String) -> Void) {
         // Before the cache: a line another provider wrote must not appear under one that does not write them.
         guard Self.handles(prefs.provider, request.task) else { return }
         if let cached = cache.value(for: request.cacheKey) {
@@ -603,7 +629,7 @@ final class SmartTextService {
         guard canSend(request.task) else { return }
         waiting.removeAll { $0.key == key }
         if waiting.count >= Self.maxWaiting { waiting.removeFirst() }
-        waiting.append(Job(key: key, request: request, epoch: epoch, complete: complete))
+        waiting.append(Job(key: key, request: request, epoch: epoch, attempt: attempt, complete: complete))
         pump()
     }
 
@@ -632,18 +658,37 @@ final class SmartTextService {
     private func pump() {
         while runningCount < Self.concurrency(for: prefs.provider), !waiting.isEmpty {
             let job = waiting.removeFirst()
-            guard job.epoch == epoch, canSend(job.request.task), requestsToday < Self.dailyCap,
-                  let classifier = makeClassifier(classifierConfig()) else { continue }
+            guard job.epoch == epoch, canSend(job.request.task), requestsToday < Self.dailyCap else { continue }
             runningCount += 1
             // The version of the command this request runs: a file edited meanwhile makes its result stale.
             let command = commandStamp()
             track { [self] in
                 defer { releaseSlot() }
-                guard job.epoch == epoch, countRequest() else { return }
-                let result = await classifier.classify(job.request)
+                // Requests that ended since this one was started may have stopped the Claude API, so it is
+                // looked at again before the key is read. A job started but not sent has taken no attempt yet.
+                guard job.epoch == epoch,
+                      prefs.provider != .claudeAPI || canSend(job.request.task) && requestsToday < Self.dailyCap,
+                      job.attempt.map(canTitle) ?? true,
+                      let result = await send(job.request, attempt: job.attempt) else { return }
                 finish(job, result, command: command)
             }
         }
+    }
+
+    /// Reads the key, counts, then sends, with nothing awaited between the read and the send, so a key that
+    /// cannot be read costs nothing. Nil when nothing was sent and there is nothing to record.
+    private func send(_ request: SmartRequest, attempt: String? = nil, byClick: Bool = false) async
+        -> Result<String, SmartFailure>? {
+        var key: String?
+        if prefs.provider == .claudeAPI {
+            switch readKey(byClick: byClick) {
+            case .success(let stored): key = stored
+            case .failure(let failure): return .failure(failure)
+            }
+        }
+        guard let classifier = makeClassifier(classifierConfig(key: key)), countRequest() else { return nil }
+        if let attempt { titleAttempts[attempt, default: 0] += 1 }
+        return await classifier.classify(request)
     }
 
     /// Takes one request from today's allowance; false at the cap, where the request is skipped.
@@ -690,19 +735,27 @@ final class SmartTextService {
     /// per-task counts too: they must not outlive the failures that made them.
     private func record(_ failure: SmartFailure, for task: SmartTask? = nil, command: CommandStamp? = nil) {
         if failure.isHardStop {
-            hardStop = failure
-            taskRuns = [:]
-            waiting.removeAll()
-            if failure == .commandMissing { refreshCommandStatus() }
+            setHardStop(failure)
             return
         }
         consecutiveFailures += 1
         if let task, let command { countCommandFailure(failure, task, command: command) }
         guard consecutiveFailures >= Self.breakerFailures else { return }
         pausedUntil = clock().addingTimeInterval(Self.breakerPause)
+        pausedProblem = Self.problem(for: failure)
         consecutiveFailures = 0
         taskRuns = [:]
         waiting.removeAll()
+    }
+
+    /// A refusal is not replaced by the reply to a request already sent: the key would be read again, and
+    /// macOS would ask again.
+    private func setHardStop(_ failure: SmartFailure) {
+        guard hardStop != .keyAccessDenied else { return }
+        hardStop = failure
+        taskRuns = [:]
+        waiting.removeAll()
+        if failure == .commandMissing { refreshCommandStatus() }
     }
 
     /// Counts a failure of the command against its task. A failure from a version of the command that is no
@@ -763,14 +816,10 @@ final class SmartTextService {
         pump()
     }
 
-    private func classifierConfig() -> SmartClassifierConfig {
-        let before = epoch
-        return SmartClassifierConfig(
+    private func classifierConfig(key: String?) -> SmartClassifierConfig {
+        SmartClassifierConfig(
             provider: prefs.provider, model: prefs.model, commandPath: prefs.commandPath, commandModel: prefs.commandModel,
-            key: { [weak self] in
-                guard let self, self.epoch == before else { return nil }
-                return self.storedKey()
-            }, http: http, onDeviceModel: onDeviceModel)
+            key: key, http: http, onDeviceModel: onDeviceModel)
     }
 
     private func track(_ body: @escaping @MainActor () async -> Void) {
@@ -789,8 +838,7 @@ final class SmartTextService {
     func sendTest() async -> SmartTestState {
         if prefs.provider == .onDevice { refreshOnDevice() }
         releaseRefusalIfCommandChanged()
-        let state = settingsState
-        guard test != .running, state.isReady, let classifier = makeClassifier(classifierConfig()) else { return test }
+        guard test != .running, settingsState.isReady else { return test }
         test = .running
         onChange?()
         let before = epoch
@@ -798,13 +846,14 @@ final class SmartTextService {
         defer { releaseSlot() }
         // A test that a settings change voided while it waited was never sent, so it uses none of today's cap.
         guard before == epoch else { return test }
-        guard countRequest() else {
+        let started = clock()
+        // The cap first: at the cap the key is not read.
+        guard requestsToday < Self.dailyCap,
+              let result = await send(SmartText.testRequest, byClick: true) else {
             test = .failed(reason: SmartCopy.problemText(.dailyLimit))
             onChange?()
             return test
         }
-        let started = clock()
-        let result = await classifier.classify(SmartText.testRequest)
         guard before == epoch else { return test }
         switch result {
         case .failure(let failure):
@@ -840,8 +889,18 @@ final class SmartTextService {
     /// `GET /v1/models` with the user's key, only while Claude API is the source and not more than
     /// once in ten minutes unless `force`. It sends no session data and does not count toward today.
     func loadModels(force: Bool = false) async {
-        guard prefs.provider == .claudeAPI, settingsState.isReady, let key = storedKey() else { return }
+        guard prefs.provider == .claudeAPI, settingsState.isReady else { return }
         if !force, let asked = modelListAskedAt, clock().timeIntervalSince(asked) < Self.modelListInterval { return }
+        let key: String
+        switch readKey() {
+        case .success(let stored?): key = stored
+        case .success(nil): return
+        case .failure:
+            // Nothing was asked of the API, so the ten-minute wait does not start.
+            modelList = .keyUnavailable
+            onChange?()
+            return
+        }
         modelListAskedAt = clock()
         let before = epoch
         let result = await ClaudeModels.list(key: key, http: http)
@@ -851,7 +910,7 @@ final class SmartTextService {
             modelList = .loaded(models)
         case .failure(let failure):
             modelList = .failed
-            if failure == .keyRejected { hardStop = .keyRejected }
+            if failure == .keyRejected { setHardStop(failure) }
         }
         onChange?()
     }

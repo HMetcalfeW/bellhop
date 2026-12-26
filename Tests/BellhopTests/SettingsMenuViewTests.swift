@@ -1755,6 +1755,55 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.system.openAtLogin)
     }
 
+    private func click(_ title: String, _ rig: Rig) throws {
+        let item = try #require(rig.controller.makeMenu().item(withTitle: title))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+    }
+
+    @Test func theMenusOpenOnHoverMovesTheOpenGeneralPage() throws {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.general)
+        #expect(rig.model.systemState.openOnHover)
+        try click("Open on Hover", rig)
+        #expect(!rig.prefs.hover)
+        #expect(!rig.model.systemState.openOnHover)
+        #expect(try #require(rig.controller.makeMenu().item(withTitle: "Open on Hover")).state == .off)
+        try click("Open on Hover", rig)
+        #expect(rig.prefs.hover && rig.model.systemState.openOnHover)
+        #expect(try #require(rig.controller.makeMenu().item(withTitle: "Open on Hover")).state == .on)
+    }
+
+    @Test func aStaleMenuLeavesOpenOnHoverAlone() throws {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.general)
+        let item = try #require(rig.controller.makeMenu().item(withTitle: "Open on Hover"))
+        item.tag -= 1
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.prefs.hover && rig.model.systemState.openOnHover)
+    }
+
+    @Test func theMenusSoundSwitchReportsAFailedSaveOnTheOpenSoundsPage() throws {
+        let rig = Rig()
+        var full = false
+        let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                       legacySound: { true }, writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        rig.controller.soundStore = store
+        rig.controller.wireSettings()
+        rig.gear()
+        rig.go(.sounds)
+        try click("Play Sounds", rig)
+        #expect(!store.settings.enabled && rig.model.status.text.isEmpty)
+        full = true
+        try click("Play Sounds", rig)
+        #expect(store.settings.enabled)
+        #expect(rig.model.status == SettingsStatus(text: SettingsRows.soundsNotSaved, isError: true))
+    }
+
     @Test func theExternalSignalsSwitchAppliesTheStoredPreferenceToTheListener() {
         let rig = Rig()
         rig.prefs.externalSignals = true
