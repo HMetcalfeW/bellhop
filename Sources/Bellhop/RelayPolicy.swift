@@ -154,19 +154,20 @@ enum ApprovalPolicy {
                isDirectory: isDirectory).verdict
     }
 
-    /// `evaluate`, with the name of the project folder it screened when the request is eligible.
-    /// That name is the one checked for secrets and counted in the size, so it is the only one
-    /// the phone may be shown; the cwd is never looked up a second time for it.
+    /// `evaluate`, with the project folder's name and the title as the phone is shown them when the request is
+    /// eligible. Both were checked for secrets and counted in the size, so they are the only ones the phone may
+    /// be shown; neither is read a second time for it.
     static func screen(
         request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
         home: String = NSHomeDirectory(),
         resolve: @escaping (String) -> String? = resolvePath,
         isDirectory: @escaping (String) -> Bool = isExistingDirectory
-    ) -> (verdict: Eligibility, place: String?) {
+    ) -> (verdict: Eligibility, place: String?, title: String?) {
         var paths: ProjectPaths?
         let verdict = judge(request, config, away, home, resolve, isDirectory, paths: &paths)
-        guard case .eligible = verdict, let paths else { return (verdict, nil) }
-        return (verdict, paths.folder)
+        guard case .eligible = verdict, let paths else { return (verdict, nil, nil) }
+        let written = heading(request, folder: paths.folder)
+        return (verdict, written.place, written.title)
     }
 
     private static func judge(
@@ -190,7 +191,7 @@ enum ApprovalPolicy {
         case .failure(let reason): return .no(reason)
         case .success(let t): target = t
         }
-        return finish(category, target.show, request, paths)
+        return finish(category, target, request, paths)
     }
 
     /// Pairing, pause, per-agent switch, away and permission mode.
@@ -225,27 +226,40 @@ enum ApprovalPolicy {
         return ["bash", "shell", "exec", "command", "terminal", "stdin", "pty", "cmd"].contains { name.contains($0) }
     }
 
-    /// No redaction hit, and the detail must fit whole.
-    private static func finish(_ category: ApprovalCategory, _ show: String,
+    /// The detail must fit whole, with no redaction hit.
+    private static func finish(_ category: ApprovalCategory, _ target: ToolTarget,
                                _ request: ApprovalRequest, _ paths: ProjectPaths) -> Eligibility {
         let folder = paths.folder
-        for text in [show, request.title, folder] where Redactor.scrub(text).hits > 0 {
-            return .no(.secret)
-        }
+        let show = target.text.shown()
+        // The size test goes first, which also bounds what the secret rules are run over.
         guard detailBytes(category, show, request, folder: folder) <= RequestDetail.maxPlaintext else {
             return .no(.tooLarge)
+        }
+        // The rules read each text as the request holds it, never as it is marked for the phone, and once more
+        // with hidden characters taken out: one can split a token or a keyword so that no rule matches it.
+        for text in [target.text.raw, request.title, folder] + target.alsoRead
+        where Redactor.scrub(text).hits > 0 || Redactor.scrub(Redactor.prepared(text)).hits > 0 {
+            return .no(.secret)
         }
         return .eligible(category, show)
     }
 
+    static let maxTitle = 40
+
+    /// The title and the folder's name as the phone shows them.
+    static func heading(_ request: ApprovalRequest, folder: String) -> (title: String, place: String) {
+        (marked(String(request.title.prefix(maxTitle))), marked(folder))
+    }
+
     /// Size of the encrypted request plaintext with its fixed-width fields at their real widths: `rid`
-    /// is 22 base64url characters, `digest` 64 hex, `exp` ten digits, the title at most 40. `.max`
-    /// when it is over `RequestDetail.maxPlaintext`.
+    /// is 22 base64url characters, `digest` 64 hex, `exp` ten digits, the title and folder as written.
+    /// `.max` when it is over `RequestDetail.maxPlaintext`.
     static func detailBytes(_ category: ApprovalCategory, _ show: String,
                             _ request: ApprovalRequest, folder: String) -> Int {
+        let written = heading(request, folder: folder)
         let detail = RequestDetail(
             rid: String(repeating: "A", count: 22), sid: request.sessionId, agent: request.agent,
-            title: String(request.title.prefix(40)), place: folder, tool: request.toolName,
+            title: written.title, place: written.place, tool: request.toolName,
             cat: category.rawValue, show: show, digest: String(repeating: "0", count: 64), exp: 1_796_472_000)
         return (try? detail.plaintext().count) ?? .max
     }
@@ -933,10 +947,87 @@ enum ProtectedPaths {
     }
 }
 
+// MARK: - Text for the phone
+
+/// One line by the allowlist and look-alike check of the Mac's card, with an escape written `‹U+XXXX›`. A
+/// newline or tab is an escape here, and so is a typed `‹`, so no text passes for a mark. The card's
+/// ASCII-only mode is for commands, and the phone takes none.
+private func marked(_ line: String) -> String {
+    ApprovalDetail.units(line, asciiOnly: false).map { unit in
+        switch unit {
+        case .text(let text): text
+        case .escape(let code): "‹\(ApprovalDetail.chipLabel(code))›"
+        }
+    }.joined()
+}
+
+/// `text` split at every `separator`, over unicode scalars: Swift reads `\r\n` as one Character.
+private func pieces(of text: String, at separator: Unicode.Scalar) -> [String] {
+    text.unicodeScalars.split(separator: separator, omittingEmptySubsequences: false)
+        .map { String(String.UnicodeScalarView($0)) }
+}
+
+/// Text for the phone: `raw` is it as the request holds it, which the secret rules read, and `shown` is it
+/// as the phone draws it. A value goes in only as `\(line:)`, `\(quoted:)` or `\(json:)`, so that none goes
+/// in unmarked.
+struct PhoneText: ExpressibleByStringInterpolation {
+    /// `own` is Bellhop's; the others are the request's.
+    private enum Kind { case own, line, quoted, json }
+    private var parts: [(kind: Kind, value: String)] = []
+    var raw: String { parts.map(\.value).joined() }
+    var isEmpty: Bool { parts.isEmpty }
+
+    init(stringLiteral text: String) {
+        if !text.isEmpty { parts = [(.own, text)] }
+    }
+
+    init(stringInterpolation: StringInterpolation) { self = stringInterpolation.text }
+
+    static func += (text: inout PhoneText, more: PhoneText) { text.parts += more.parts }
+
+    func shown() -> String {
+        func each(_ text: String, at separator: Unicode.Scalar, _ written: (String) -> String) -> String {
+            pieces(of: text, at: separator).map(written).joined(separator: String(separator))
+        }
+        return parts.map { part in
+            switch part.kind {
+            case .own: part.value
+            case .line: marked(part.value)
+            case .json: each(part.value, at: "\n", marked)
+            // Every line of free text starts `> `, so a line that does not is Bellhop's.
+            case .quoted: each(part.value, at: "\n") { "> " + each($0, at: "\t", marked) }
+            }
+        }.joined()
+    }
+
+    struct StringInterpolation: StringInterpolationProtocol {
+        fileprivate var text: PhoneText = ""
+
+        init(literalCapacity: Int, interpolationCount: Int) {}
+
+        mutating func appendLiteral(_ literal: String) { text += PhoneText(stringLiteral: literal) }
+
+        mutating func appendInterpolation(_ part: PhoneText) { text += part }
+
+        /// A value that belongs on one line, so a newline or a tab in it is marked too.
+        mutating func appendInterpolation(line value: String) { text.parts.append((.line, value)) }
+
+        /// Free text, which must begin a line: each of its lines is quoted, and its tabs stay.
+        mutating func appendInterpolation(quoted value: String) { text.parts.append((.quoted, value)) }
+
+        /// JSON over several lines. Its newlines are its layout, as JSON escapes those of its strings.
+        mutating func appendInterpolation(json value: String) { text.parts.append((.json, value)) }
+    }
+}
+
 // MARK: - What the tool wants to touch
 
 struct ToolTarget {
-    var show: String
+    var text: PhoneText
+    /// What the secret rules read besides `text`: the strings `text` writes as JSON, unescaped, because an
+    /// escape (`\n`, `\"`) can hide a token or a `password` value from them; and, where the call's field lines
+    /// part an edit's header from its text, the two without them, for a rule that matches across the parting.
+    var alsoRead: [String] = []
 
     static func extract(tool: String, category: ApprovalCategory, input: [String: Any],
                         paths: ProjectPaths) -> Result<ToolTarget, IneligibleReason> {
@@ -944,7 +1035,7 @@ struct ToolTarget {
         case .edit: return edit(tool, input, paths)
         case .read: return read(tool, input, paths)
         case .net:
-            return .success(ToolTarget(show: tool + "\n" + canonical(input)))
+            return .success(ToolTarget(text: "\(line: tool)\n\(json: canonical(input))", alsoRead: [plainText(input)]))
         }
     }
 
@@ -965,6 +1056,51 @@ struct ToolTarget {
         }
     }
 
+    // MARK: every other field
+
+    /// A line, `key: value`, for each field of `input` whose key is not in `shown`, so that none is
+    /// left out without saying so. Each line starts with a newline. Nil when a value cannot be
+    /// written as JSON.
+    private static func otherLines(_ input: [String: Any], shown: Set<String>,
+                                   alsoRead: inout [String]) -> PhoneText? {
+        var lines: PhoneText = ""
+        for key in input.keys.sorted() where !shown.contains(key) {
+            guard let value = input[key], let json = oneLineJSON(value),
+                  let name = isPlainKey(key) ? key : oneLineJSON(key) else { return nil }
+            lines += "\n\(line: name): \(line: json)"
+            alsoRead.append("\(key): \(plainText(value))")
+        }
+        return lines
+    }
+
+    /// Any other key is written as a JSON string, so it cannot start a line or pass for another key.
+    private static func isPlainKey(_ key: String) -> Bool {
+        !key.isEmpty && key.unicodeScalars.allSatisfy {
+            $0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains($0) || $0 == "_" || $0 == "-")
+        }
+    }
+
+    /// `value` as JSON on one line, or nil when it cannot be written as JSON.
+    private static func oneLineJSON(_ value: Any) -> String? {
+        // `data(withJSONObject:)` raises an exception, which `try?` does not catch, for a value JSON
+        // cannot hold. The validity test takes only a container, hence the array.
+        guard JSONSerialization.isValidJSONObject([value]),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// `value` with its strings as they are, for the secret rules.
+    private static func plainText(_ value: Any) -> String {
+        switch value {
+        case let object as [String: Any]:
+            object.keys.sorted().map { "\($0): \(plainText(object[$0] ?? ""))" }.joined(separator: "\n")
+        case let list as [Any]: list.map(plainText).joined(separator: "\n")
+        default: "\(value)"
+        }
+    }
+
     // MARK: edit
 
     private static func edit(_ tool: String, _ input: [String: Any], _ paths: ProjectPaths)
@@ -976,45 +1112,85 @@ struct ToolTarget {
         case .failure(let reason): return .failure(reason)
         case .success(let p): path = p
         }
-        guard let body = editBody(tool, input) else { return .failure(.malformed) }
-        return .success(ToolTarget(show: "\(tool) \(path)\n\(body)"))
+        var alsoRead: [String] = []
+        guard let body = editBody(tool, input, alsoRead: &alsoRead),
+              let others = otherLines(input, shown: body.shown.union([key]), alsoRead: &alsoRead)
+        else { return .failure(.malformed) }
+        return .success(assembled(header: "\(line: tool) \(line: path)\(body.header)", fields: others,
+                                  text: body.text, alsoRead: alsoRead))
     }
 
-    private static func editBody(_ tool: String, _ input: [String: Any]) -> String? {
+    /// The header, the field lines, then the text.
+    private static func assembled(header: PhoneText, fields: PhoneText, text: PhoneText,
+                                  alsoRead: [String]) -> ToolTarget {
+        let whole: PhoneText = "\(header)\(fields)\(text)"
+        let unparted: PhoneText = "\(header)\(text)"
+        // A rule can match across what field lines part (`-u`, then `user:password`).
+        return ToolTarget(text: whole, alsoRead: whole.raw == unparted.raw ? alsoRead : alsoRead + [unparted.raw])
+    }
+
+    private struct EditBody {
+        /// What the header says after the path.
+        var header: PhoneText = ""
+        /// Everything below the call's field lines, from its first newline.
+        var text: PhoneText
+        /// The keys of the input that this accounts for.
+        var shown: Set<String>
+    }
+
+    private static let notebookModes: Set<String> = ["replace", "insert", "delete"]
+
+    private static func editBody(_ tool: String, _ input: [String: Any], alsoRead: inout [String]) -> EditBody? {
         switch tool {
         case "Write":
-            return input["content"] as? String
+            return (input["content"] as? String).map { EditBody(text: "\n\(quoted: $0)", shown: ["content"]) }
         case "Edit":
-            return replacement(input)
+            return replacement(input).map { EditBody(text: "\n\($0)", shown: replacementKeys) }
         case "MultiEdit":
             guard let edits = input["edits"] as? [[String: Any]], !edits.isEmpty else { return nil }
-            var parts: [String] = []
+            var text: PhoneText = ""
             for edit in edits {
-                guard let part = replacement(edit) else { return nil }
-                parts.append(part)
+                guard let part = replacement(edit),
+                      let others = otherLines(edit, shown: replacementKeys, alsoRead: &alsoRead) else { return nil }
+                // Without a line of their own above them, an edit's fields would read as the call's.
+                if !others.isEmpty { text += "\n--- edit\(others)" }
+                text += "\n\(part)"
             }
-            return parts.joined(separator: "\n")
+            return EditBody(text: text, shown: ["edits"])
         case "NotebookEdit":
             guard let source = input["new_source"] as? String else { return nil }
-            return "\(input["edit_mode"] as? String ?? "replace") cell \(input["cell_id"] as? String ?? "?")\n\(source)"
+            let mode = input["edit_mode"] as? String, cell = input["cell_id"] as? String
+            // The header writes both with nothing around them, so another word for the mode, or a cell named
+            // like the placeholder, could make two requests read alike.
+            guard mode.map(notebookModes.contains) ?? true, cell != "?" else { return nil }
+            // Only a string is written here; any other value gets a line of its own.
+            var shown: Set<String> = ["new_source"]
+            if mode != nil { shown.insert("edit_mode") }
+            if cell != nil { shown.insert("cell_id") }
+            return EditBody(header: "\n\(line: mode ?? "replace") cell \(line: cell ?? "?")",
+                            text: "\n\(quoted: source)", shown: shown)
         default:
             return nil
         }
     }
 
+    private static let replacementKeys: Set<String> = ["old_string", "new_string", "replace_all"]
+
     /// One replacement as the phone shows it. `replace_all` changes what the edit does, so it is
     /// part of the text; a value that is not a true JSON boolean (including integers `0`/`1`) is malformed.
-    private static func replacement(_ edit: [String: Any]) -> String? {
+    private static func replacement(_ edit: [String: Any]) -> PhoneText? {
         guard let old = edit["old_string"] as? String, let new = edit["new_string"] as? String else { return nil }
         var all = false
         if let flag = edit["replace_all"] {
             guard let number = flag as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
             all = number.boolValue
         }
-        return "--- replace\(all ? " (every occurrence)" : "")\n\(old)\n--- with\n\(new)"
+        let every: PhoneText = all ? " (every occurrence)" : ""
+        return "--- replace\(every)\n\(quoted: old)\n--- with\n\(quoted: new)"
     }
 
     private static let patchKeys = ["command", "input", "patch"]
+    private static let patchDirectoryKeys = ["workdir", "cwd"]
     private static let patchHeaders = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
     private static let patchMarkers: Set<String> = ["*** Begin Patch", "*** End Patch", "*** End of File"]
 
@@ -1030,7 +1206,7 @@ struct ToolTarget {
         guard present.count == 1, let text = patchText(present[0]) else { return .failure(.malformed) }
         // Targets are resolved against the working directory the patch will run in. It may be named,
         // but only as the session's own directory: any other would need its own project check.
-        for key in ["workdir", "cwd"] {
+        for key in patchDirectoryKeys {
             guard let value = input[key] else { continue }
             guard let dir = value as? String, !dir.isEmpty else { return .failure(.malformed) }
             guard plainDirectory(dir), let named = paths.normalize(dir, base: paths.root), let real = paths.resolve(named),
@@ -1056,7 +1232,12 @@ struct ToolTarget {
             case .success(let p): shown.append(p)
             }
         }
-        return .success(ToolTarget(show: "apply_patch \(shown.joined(separator: ", "))\n\(text)"))
+        // The directory keys add no line: each was checked above to be the project folder.
+        var alsoRead: [String] = []
+        guard let others = otherLines(input, shown: Set(patchKeys + patchDirectoryKeys), alsoRead: &alsoRead)
+        else { return .failure(.malformed) }
+        return .success(assembled(header: "apply_patch \(line: shown.joined(separator: ", "))", fields: others,
+                                  text: "\n\(quoted: text)", alsoRead: alsoRead))
     }
 
     private static func patchText(_ value: Any) -> String? {
@@ -1085,7 +1266,7 @@ struct ToolTarget {
         if tool == "Read" {
             switch resolved(input["file_path"] as? String, paths) {
             case .failure(let reason): return .failure(reason)
-            case .success(let p): return .success(ToolTarget(show: "Read \(p)"))
+            case .success(let p): return readTarget("Read \(line: p)", input, shown: ["file_path"])
             }
         }
         guard let pattern = input["pattern"] as? String, !pattern.isEmpty else { return .failure(.malformed) }
@@ -1093,7 +1274,7 @@ struct ToolTarget {
         // would end it early in a C string, so what is shown is not what runs.
         if tool == "Grep", pattern.containsNUL { return .failure(.malformed) }
         if tool == "Glob", let reason = patternRefusal(pattern) { return .failure(reason) }
-        var extras = ""
+        var extras: PhoneText = ""
         var grepGlob: String?
         if tool == "Grep" {
             for key in ["glob", "type"] {
@@ -1105,7 +1286,7 @@ struct ToolTarget {
                     if ProtectedPaths.globRefused(text) { return .failure(.protectedPath) }
                     grepGlob = text
                 }
-                extras += "\n\(key): \(text)"
+                extras += "\n\(line: key): \(line: text)"
             }
         }
         // The default search is the project as written, so its protected names count as well as the
@@ -1133,7 +1314,16 @@ struct ToolTarget {
            prefixLeadsIntoNodeModules(selector, grep: tool == "Grep", base: base, paths) {
             return .failure(.protectedPath)
         }
-        return .success(ToolTarget(show: "\(tool) \(pattern)\nin \(base)\(extras)"))
+        let shown: Set<String> = tool == "Grep" ? ["pattern", "path", "glob", "type"] : ["pattern", "path"]
+        return readTarget("\(line: tool) \(line: pattern)\nin \(line: base)\(extras)", input, shown: shown)
+    }
+
+    /// A read's text followed by the lines for its other fields.
+    private static func readTarget(_ text: PhoneText, _ input: [String: Any], shown: Set<String>)
+        -> Result<ToolTarget, IneligibleReason> {
+        var alsoRead: [String] = []
+        guard let others = otherLines(input, shown: shown, alsoRead: &alsoRead) else { return .failure(.malformed) }
+        return .success(ToolTarget(text: "\(text)\(others)", alsoRead: alsoRead))
     }
 
     /// A glob whose literal directory goes through a `node_modules` below the search path only once

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // MARK: - Fixtures
 
@@ -89,7 +90,7 @@ struct ApprovalGateTests {
         let result = edit("src/main.swift")
         guard case .eligible(.edit, let show) = result else { Issue.record("got \(result)"); return }
         #expect(show.contains("Edit /Users/tester/work/proj/src/main.swift"))
-        #expect(show.contains("--- replace\na\n--- with\nb"))
+        #expect(show.contains("--- replace\n> a\n--- with\n> b"))
     }
 
     @Test("a Read inside the project is eligible")
@@ -201,16 +202,16 @@ struct ApprovalGateTests {
             return text
         }
         let one = show(["file_path": "a.swift", "old_string": "a", "new_string": "b"])
-        #expect(one?.contains("--- replace\na") == true && one?.contains("every occurrence") == false)
+        #expect(one?.contains("--- replace\n> a") == true && one?.contains("every occurrence") == false)
         let off = show(["file_path": "a.swift", "old_string": "a", "new_string": "b", "replace_all": false])
         #expect(off == one)
         let all = show(["file_path": "a.swift", "old_string": "a", "new_string": "b", "replace_all": true])
-        #expect(all?.contains("--- replace (every occurrence)\na\n--- with\nb") == true)
+        #expect(all?.contains("--- replace (every occurrence)\n> a\n--- with\n> b") == true)
         let multi = show(["file_path": "a.swift", "edits": [
             ["old_string": "x", "new_string": "y", "replace_all": true], ["old_string": "p", "new_string": "q"],
         ]], tool: "MultiEdit")
-        #expect(multi?.contains("--- replace (every occurrence)\nx") == true)
-        #expect(multi?.contains("--- replace\np") == true)
+        #expect(multi?.contains("--- replace (every occurrence)\n> x") == true)
+        #expect(multi?.contains("--- replace\n> p") == true)
         #expect(evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b",
                                            "replace_all": "yes"])) == .no(.malformed))
         #expect(evaluate(request("MultiEdit", ["file_path": "a.swift", "edits": [
@@ -629,6 +630,651 @@ struct ApprovalDetailTests {
     }
 }
 
+// MARK: - Fields nothing else shows
+
+struct ApprovalExtraFieldTests {
+    private let root = "/Users/tester/work/proj"
+    private let patch = "*** Begin Patch\n*** Update File: a.txt\n*** End Patch"
+
+    private func verdict(_ tool: String, _ input: [String: Any]) -> Eligibility {
+        evaluate(request(tool, input, agent: tool == "apply_patch" ? "codex" : "claude"))
+    }
+
+    private func show(_ tool: String, _ input: [String: Any]) -> String? {
+        guard case .eligible(_, let text) = verdict(tool, input) else { return nil }
+        return text
+    }
+
+    /// One eligible call of each tool that takes its own text, and of a MultiEdit.
+    private var calls: [(tool: String, input: [String: Any])] {
+        [("Read", ["file_path": "a.txt"]),
+         ("Glob", ["pattern": "**/*.swift"]),
+         ("Grep", ["pattern": "TODO"]),
+         ("Write", ["file_path": "a.txt", "content": "hello"]),
+         ("Edit", ["file_path": "a.txt", "old_string": "a", "new_string": "b"]),
+         ("MultiEdit", ["file_path": "a.txt", "edits": [["old_string": "a", "new_string": "b"]]]),
+         ("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": "print(1)"]),
+         ("apply_patch", ["command": patch])]
+    }
+
+    /// The same calls with `extra` added: to each call's input, and inside a MultiEdit's one edit.
+    private func calls(adding extra: [String: Any]) -> [(tool: String, input: [String: Any])] {
+        func adding(to input: [String: Any]) -> [String: Any] { input.merging(extra) { _, new in new } }
+        let inEdit: [String: Any] = ["file_path": "a.txt",
+                                     "edits": [adding(to: ["old_string": "a", "new_string": "b"])]]
+        return calls.map { ($0.tool, adding(to: $0.input)) } + [("MultiEdit", inEdit)]
+    }
+
+    @Test("a field nothing else shows gets its own line, above any free text; without it there is none", arguments: [
+        (ToolCase("Read", #"{"file_path":"a.txt"}"#), #""offset":10"#,
+         "Read /Users/tester/work/proj/a.txt",
+         "Read /Users/tester/work/proj/a.txt\noffset: 10"),
+        (ToolCase("Glob", #"{"pattern":"**/*.swift","path":"src"}"#), #""limit":5"#,
+         "Glob **/*.swift\nin /Users/tester/work/proj/src",
+         "Glob **/*.swift\nin /Users/tester/work/proj/src\nlimit: 5"),
+        (ToolCase("Grep", #"{"pattern":"TODO","glob":"*.swift","type":"swift"}"#), #""-i":true"#,
+         "Grep TODO\nin /Users/tester/work/proj\nglob: *.swift\ntype: swift",
+         "Grep TODO\nin /Users/tester/work/proj\nglob: *.swift\ntype: swift\n-i: true"),
+        (ToolCase("Write", #"{"file_path":"a.txt","content":"hello"}"#), #""mode":"append""#,
+         "Write /Users/tester/work/proj/a.txt\n> hello",
+         "Write /Users/tester/work/proj/a.txt\nmode: \"append\"\n> hello"),
+        (ToolCase("Edit", #"{"file_path":"a.txt","old_string":"a","new_string":"b","replace_all":false}"#),
+         #""dry_run":false"#,
+         "Edit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b",
+         "Edit /Users/tester/work/proj/a.txt\ndry_run: false\n--- replace\n> a\n--- with\n> b"),
+        (ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"a","new_string":"b"}]}"#),
+         #""atomic":false"#,
+         "MultiEdit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b",
+         "MultiEdit /Users/tester/work/proj/a.txt\natomic: false\n--- replace\n> a\n--- with\n> b"),
+        (ToolCase("NotebookEdit", #"{"notebook_path":"n.ipynb","new_source":"print(1)","cell_id":"c1","edit_mode":"insert"}"#),
+         #""cell_type":"markdown""#,
+         "NotebookEdit /Users/tester/work/proj/n.ipynb\ninsert cell c1\n> print(1)",
+         "NotebookEdit /Users/tester/work/proj/n.ipynb\ninsert cell c1\ncell_type: \"markdown\"\n> print(1)"),
+        (ToolCase("apply_patch", #"{"command":"*** Begin Patch\n*** Update File: a.txt\n*** End Patch"}"#),
+         #""justification":"tidy""#,
+         "apply_patch /Users/tester/work/proj/a.txt\n> *** Begin Patch\n> *** Update File: a.txt\n> *** End Patch",
+         "apply_patch /Users/tester/work/proj/a.txt\njustification: \"tidy\"\n> *** Begin Patch\n> *** Update File: a.txt\n> *** End Patch"),
+    ])
+    func everyField(_ call: ToolCase, _ extra: String, _ bare: String, _ full: String) {
+        #expect(show(call.tool, call.input) == bare)
+        let added = ToolCase(call.tool, "{\(extra)}").input
+        #expect(!added.isEmpty)
+        #expect(show(call.tool, call.input.merging(added) { _, new in new }) == full)
+    }
+
+    @Test("an extra field of one MultiEdit edit is under `--- edit` above that edit; the call's own go above all")
+    func multiEditExtras() {
+        func multi(first: [String: Any] = [:], second: [String: Any] = [:], call: [String: Any] = [:]) -> String? {
+            let edits: [[String: Any]] = [
+                ["old_string": "a", "new_string": "b"].merging(first) { _, new in new },
+                ["old_string": "c", "new_string": "d"].merging(second) { _, new in new },
+            ]
+            return show("MultiEdit", ["file_path": "a.txt", "edits": edits].merging(call) { _, new in new })
+        }
+        let head = "MultiEdit \(root)/a.txt"
+        let one = "\n--- replace\n> a\n--- with\n> b", two = "\n--- replace\n> c\n--- with\n> d"
+        let own = "\n--- edit\nline: 3"
+        #expect(multi() == head + one + two)
+        #expect(multi(first: ["line": 3]) == head + own + one + two)
+        #expect(multi(second: ["line": 3]) == head + one + own + two)
+        #expect(multi(call: ["line": 3]) == head + "\nline: 3" + one + two)
+        #expect(multi(first: ["line": 3], call: ["line": 3]) == head + "\nline: 3" + own + one + two)
+        #expect(multi(first: ["file_path": "b.txt"], second: ["edits": [1]])
+                == head + "\n--- edit\nfile_path: \"b.txt\"" + one + "\n--- edit\nedits: [1]" + two)
+    }
+
+    @Test("neither a key nor a value can start a line of its own", arguments: [
+        "\n", "\r", "\r\n", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}",
+    ])
+    func noFakeLine(_ lineBreak: String) throws {
+        let text = try #require(show("Read", ["file_path": "a.txt",
+                                              "a\(lineBreak)--- with": "5\(lineBreak)--- replace"]))
+        let lines = text.components(separatedBy: .newlines)
+        #expect(lines.count == 2, "\(text.debugDescription)")
+        #expect(lines.last?.hasPrefix("\"a") == true && lines.last?.hasSuffix("--- replace\"") == true)
+    }
+
+    @Test("a key that is not plain is written as a JSON string, and what JSON leaves as it is gets marked")
+    func oddKeysAndValues() {
+        func line(_ key: String, _ value: Any) -> String? {
+            show("Read", ["file_path": "a.txt", key: value])?.components(separatedBy: "\n").last
+        }
+        #expect(line("head_limit-2", 1) == "head_limit-2: 1")
+        #expect(line("-n", "a/b \"c\"") == #"-n: "a/b \"c\"""#)
+        #expect(line("a: b", 1) == #""a: b": 1"#)
+        #expect(line("", 1) == #""": 1"#)
+        #expect(line("a\nb", "c\nd") == #""a\nb": "c\nd""#)
+        // A Cyrillic letter that looks like `i` makes its word pass for ASCII, so the whole word is codes.
+        let word = ["0022", "006C", "0456", "006D", "0069", "0074", "0022"].map(chip).joined()
+        #expect(line("l\u{456}mit", 1) == "\(word): 1")
+        #expect(line("x", "a\u{202E}b\u{200B}c\u{7F}d\u{2028}e")
+                == "x: \"a\(chip("202E"))b\(chip("200B"))c\(chip("007F"))d\(chip("2028"))e\"")
+        #expect(line("x", "\u{E0041}") == "x: \"\(chip("E0041"))\"")
+        #expect(line("x\u{2066}", 1) == "\"x\(chip("2066"))\": 1")
+        #expect(line("x", "café") == "x: \"café\"")
+    }
+
+    @Test("a nested value is written whole with sorted keys, and the lines are in key order")
+    func nestedValues() {
+        let input = ToolCase("Grep", #"""
+            {"pattern":"x","path":"a.txt","output_mode":"content","-A":2,"multiline":true,
+             "options":{"z":[1,"p/q\nr",false,null],"a":{}}}
+            """#).input
+        #expect(show("Grep", input) == "Grep x\nin \(root)/a.txt\n-A: 2\nmultiline: true\n"
+                + #"options: {"a":{},"z":[1,"p/q\nr",false,null]}"# + "\noutput_mode: \"content\"")
+    }
+
+    @Test("a NotebookEdit cell_id or edit_mode that the header does not show gets its own line")
+    func notebookHeader() {
+        #expect(show("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": "x",
+                                      "cell_id": 7, "edit_mode": ["delete"]])
+                == "NotebookEdit \(root)/n.ipynb\nreplace cell ?\ncell_id: 7\nedit_mode: [\"delete\"]\n> x")
+    }
+
+    @Test("a NotebookEdit header writes the tool's own modes, and any other word or a `?` cell is refused")
+    func notebookHeaderWords() {
+        func input(_ extra: [String: Any]) -> [String: Any] {
+            ["notebook_path": "n.ipynb", "new_source": "x"].merging(extra) { _, new in new }
+        }
+        for mode in ["replace", "insert", "delete"] {
+            #expect(show("NotebookEdit", input(["edit_mode": mode, "cell_id": "c1"]))
+                    == "NotebookEdit \(root)/n.ipynb\n\(mode) cell c1\n> x", "\(mode)")
+        }
+        for mode in ["", "Replace", "replace cell a", "--- edit", "> x", "password:"] {
+            #expect(verdict("NotebookEdit", input(["edit_mode": mode])) == .no(.malformed), "\(mode)")
+        }
+        #expect(verdict("NotebookEdit", input(["cell_id": "?"])) == .no(.malformed))
+        #expect(show("NotebookEdit", input(["cell_id": "??"])) != nil)
+    }
+
+    @Test("apply_patch's working directory adds no line: it was checked to be the project folder")
+    func patchDirectory() {
+        let bare = "apply_patch \(root)/a.txt\n" + quoted(patch)
+        for key in ["workdir", "cwd"] {
+            #expect(show("apply_patch", ["command": patch, key: root]) == bare, "\(key)")
+        }
+    }
+
+    @Test("an extra field that takes a request over the size limit makes it Mac-only")
+    func overTheLimit() {
+        for call in calls { #expect(show(call.tool, call.input) != nil, "\(call.tool)") }
+        for call in calls(adding: ["note": String(repeating: "x", count: 3_000)]) {
+            #expect(verdict(call.tool, call.input) == .no(.tooLarge), "\(call.tool)")
+        }
+    }
+
+    @Test("a secret in an extra field keeps the request on the Mac, however JSON would write it")
+    func secretInExtraField() {
+        let key = "sk-" + String(repeating: "a1b2", count: 6)
+        let extras: [[String: Any]] = [
+            ["note": key],
+            ["password": "hunter2"],
+            // Written as JSON, each of these no longer matches its rule.
+            ["note": "first line\n\(key)"],
+            ["note": "id\tAKIA" + String(repeating: "Q", count: 16)],
+            ["note": #"{"password": "hunter2"}"#],
+            ["note": "--password\nhunter2"],
+            ["env": ["A": ["x\n\(key)"]]],
+            ["env": [["x\n\(key)": 1]]],
+            ["x\n\(key)": true],
+        ]
+        for call in calls { #expect(show(call.tool, call.input) != nil, "\(call.tool)") }
+        for extra in extras {
+            for call in calls(adding: extra) {
+                #expect(verdict(call.tool, call.input) == .no(.secret), "\(call.tool) \(extra)")
+            }
+        }
+    }
+
+    @Test("an extra field that cannot be written as JSON makes the request malformed")
+    func unwritable() {
+        let values: [Any] = [Double.nan, Double.infinity, Date(timeIntervalSince1970: 0), Data(),
+                             ["a": Double.nan] as [String: Any]]
+        for value in values {
+            for call in calls(adding: ["extra": value]) {
+                #expect(verdict(call.tool, call.input) == .no(.malformed), "\(call.tool) \(value)")
+            }
+        }
+    }
+
+    @Test("a refusal that stands without the extra field keeps its reason")
+    func existingRefusalsComeFirst() {
+        let extra: [String: Any] = ["a": Double.nan, "b": "sk-" + String(repeating: "a1b2", count: 6)]
+        func refusal(_ tool: String, _ input: [String: Any]) -> Eligibility {
+            verdict(tool, input.merging(extra) { _, new in new })
+        }
+        #expect(refusal("Read", ["file_path": ".ssh/config"]) == .no(.protectedPath))
+        #expect(refusal("Write", ["file_path": "/etc/hosts", "content": "x"]) == .no(.outsideProject))
+        #expect(refusal("Grep", ["pattern": "x", "glob": ".env"]) == .no(.protectedPath))
+        #expect(refusal("apply_patch", ["command": patch, "workdir": "/tmp"]) == .no(.outsideProject))
+    }
+}
+
+// MARK: - What the phone draws
+
+/// A character the phone is shown by its code.
+private func chip(_ code: String) -> String { "\u{2039}U+\(code)\u{203A}" }
+
+/// Free text as the phone is shown it: every line of it after `> `.
+private func quoted(_ text: String) -> String {
+    text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
+}
+
+struct ApprovalShowTests {
+    private let root = "/Users/tester/work/proj"
+
+    private func verdict(_ tool: String, _ input: [String: Any], cwd: String = project,
+                         title: String = "Fix the build") -> Eligibility {
+        evaluate(request(tool, input, cwd: cwd, agent: tool == "apply_patch" ? "codex" : "claude", title: title),
+                 config(net: true))
+    }
+
+    private func show(_ tool: String, _ input: [String: Any]) -> String? {
+        guard case .eligible(_, let text) = verdict(tool, input) else { return nil }
+        return text
+    }
+
+    /// `value` in each place a request carries text, one call per place.
+    private func placements(_ value: String) -> [(place: String, tool: String, input: [String: Any])] {
+        let edit: [String: Any] = ["old_string": "a", "new_string": "b"]
+        return [
+            ("content", "Write", ["file_path": "a.txt", "content": value]),
+            ("old_string", "Edit", ["file_path": "a.txt", "old_string": value, "new_string": "b"]),
+            ("new_string", "Edit", ["file_path": "a.txt", "old_string": "a", "new_string": value]),
+            ("second edit", "MultiEdit",
+             ["file_path": "a.txt", "edits": [edit, ["old_string": "c", "new_string": value]]]),
+            ("new_source", "NotebookEdit", ["notebook_path": "n.ipynb", "new_source": value]),
+            ("cell_id", "NotebookEdit", ["notebook_path": "n.ipynb", "new_source": "x", "cell_id": value]),
+            ("patch", "apply_patch",
+             ["command": "*** Begin Patch\n*** Update File: a.txt\n+\(value)\n*** End Patch"]),
+            ("file_path", "Read", ["file_path": value]),
+            ("pattern", "Glob", ["pattern": value]),
+            ("pattern", "Grep", ["pattern": value]),
+            ("glob", "Grep", ["pattern": "x", "glob": value]),
+            ("type", "Grep", ["pattern": "x", "type": value]),
+            ("url", "WebFetch", ["url": "https://x.test/?q=\(value)"]),
+            ("prompt", "WebFetch", ["url": "https://x.test/", "prompt": value]),
+            ("query", "WebSearch", ["query": value]),
+            ("extra value", "Read", ["file_path": "a.txt", "note": value]),
+            ("extra key", "Read", ["file_path": "a.txt", value: 1]),
+        ]
+    }
+
+    @Test("each tool's text is laid out with every line of free text after `> `", arguments: [
+        (ToolCase("Write", #"{"file_path":"a.txt","content":"\tcaf\u00e9 e\u0301 \u65e5\nlimit: 5\n"}"#),
+         "Write /Users/tester/work/proj/a.txt\n> \tcaf\u{E9} e\u{301} \u{65E5}\n> limit: 5\n> "),
+        (ToolCase("Edit", #"{"file_path":"a.txt","old_string":"\told","new_string":"\tnew\n","replace_all":true}"#),
+         "Edit /Users/tester/work/proj/a.txt\n--- replace (every occurrence)\n> \told\n--- with\n> \tnew\n> "),
+        (ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d","replace_all":true}]}"#),
+         "MultiEdit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b\n--- replace (every occurrence)\n> c\n--- with\n> d"),
+        (ToolCase("NotebookEdit", #"{"notebook_path":"n.ipynb","new_source":"x\n\ty"}"#),
+         "NotebookEdit /Users/tester/work/proj/n.ipynb\nreplace cell ?\n> x\n> \ty"),
+        (ToolCase("apply_patch", #"{"command":["*** Begin Patch","*** Update File: a.txt","@@","-\told","+\tnew","*** End Patch"]}"#),
+         "apply_patch /Users/tester/work/proj/a.txt\n> *** Begin Patch\n> *** Update File: a.txt\n> @@\n> -\told\n> +\tnew\n> *** End Patch"),
+        (ToolCase("Read", #"{"file_path":"src/caf\u00e9.swift"}"#),
+         "Read /Users/tester/work/proj/src/caf\u{E9}.swift"),
+        (ToolCase("Glob", #"{"pattern":"src/**/*.swift"}"#),
+         "Glob src/**/*.swift\nin /Users/tester/work/proj"),
+        (ToolCase("Grep", #"{"pattern":"a\\s+b","path":"src","glob":"*.swift","type":"swift"}"#),
+         "Grep a\\s+b\nin /Users/tester/work/proj/src\nglob: *.swift\ntype: swift"),
+        (ToolCase("WebFetch", #"{"url":"https://x.test/a/b","prompt":"two\nlines\tand \"caf\u00e9\""}"#),
+         "WebFetch\n{\n  \"prompt\" : \"two\\nlines\\tand \\\"caf\u{E9}\\\"\",\n  \"url\" : \"https://x.test/a/b\"\n}"),
+        (ToolCase("WebSearch", #"{"query":"swift","allowed_domains":["a.test","b.test"]}"#),
+         "WebSearch\n{\n  \"allowed_domains\" : [\n    \"a.test\",\n    \"b.test\"\n  ],\n  \"query\" : \"swift\"\n}"),
+    ])
+    func layout(_ call: ToolCase, _ expected: String) throws {
+        let text = try #require(show(call.tool, call.input))
+        // By bytes: `==` on strings takes two spellings of one letter for the same text.
+        #expect(Array(text.utf8) == Array(expected.utf8), "\(text.debugDescription)")
+    }
+
+    @Test("blank lines, line ends, empty strings and a text that starts `> ` are all quoted line by line", arguments: [
+        ("", "> "),
+        ("a", "> a"),
+        ("a\n", "> a\n> "),
+        ("\n\n", "> \n> \n> "),
+        ("a\n\nb", "> a\n> \n> b"),
+        ("a\r\nb\r\n", "> a\u{2039}U+000D\u{203A}\n> b\u{2039}U+000D\u{203A}\n> "),
+        ("\r", "> \u{2039}U+000D\u{203A}"),
+        ("> a\n>b", "> > a\n> >b"),
+    ])
+    func lineByLine(_ text: String, _ drawn: String) {
+        #expect(show("Write", ["file_path": "a.txt", "content": text]) == "Write \(root)/a.txt\n\(drawn)")
+        #expect(show("Edit", ["file_path": "a.txt", "old_string": text, "new_string": text])
+                == "Edit \(root)/a.txt\n--- replace\n\(drawn)\n--- with\n\(drawn)")
+        #expect(show("MultiEdit", ["file_path": "a.txt", "edits": [["old_string": text, "new_string": "b"]]])
+                == "MultiEdit \(root)/a.txt\n--- replace\n\(drawn)\n--- with\n> b")
+        #expect(show("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": text])
+                == "NotebookEdit \(root)/n.ipynb\nreplace cell ?\n\(drawn)")
+        #expect(show("apply_patch", ["command": "*** Update File: a.txt\n\(text)"])
+                == "apply_patch \(root)/a.txt\n> *** Update File: a.txt\n\(drawn)")
+    }
+
+    @Test("free text that imitates one of Bellhop's lines is quoted, wherever it is in the text", arguments: [
+        "limit: 5", "\"a b\": 1", "--- content", "--- source", "--- patch", "--- edit", "--- replace",
+        "--- replace (every occurrence)", "--- with", "Write /etc/hosts", "Edit /etc/hosts", "MultiEdit /etc/hosts",
+        "NotebookEdit /etc/hosts", "apply_patch /etc/hosts", "replace cell ?", "in /etc", "glob: *",
+    ])
+    func textThatImitatesBellhop(_ line: String) {
+        for text in ["\(line)\nb\nc", "a\n\(line)\nc", "a\nb\n\(line)"] {
+            let drawn = quoted(text)
+            #expect(show("Write", ["file_path": "a.txt", "content": text]) == "Write \(root)/a.txt\n\(drawn)")
+            #expect(show("Edit", ["file_path": "a.txt", "old_string": text, "new_string": "b"])
+                    == "Edit \(root)/a.txt\n--- replace\n\(drawn)\n--- with\n> b")
+            #expect(show("Edit", ["file_path": "a.txt", "old_string": "a", "new_string": text])
+                    == "Edit \(root)/a.txt\n--- replace\n> a\n--- with\n\(drawn)")
+            let edit = ["old_string": text, "new_string": text]
+            let block = "\n--- replace\n\(drawn)\n--- with\n\(drawn)"
+            #expect(show("MultiEdit", ["file_path": "a.txt", "edits": [edit, edit]])
+                    == "MultiEdit \(root)/a.txt\(block)\(block)")
+            #expect(show("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": text])
+                    == "NotebookEdit \(root)/n.ipynb\nreplace cell ?\n\(drawn)")
+            #expect(show("apply_patch", ["command": "*** Update File: a.txt\n\(text)"])
+                    == "apply_patch \(root)/a.txt\n> *** Update File: a.txt\n\(drawn)")
+        }
+    }
+
+    @Test("two requests that differ in where their lines come from read differently", arguments: [
+        (ToolCase("Write", #"{"file_path":"a.txt","content":"hello","limit":5}"#),
+         ToolCase("Write", #"{"file_path":"a.txt","content":"limit: 5\n--- content\nhello"}"#),
+         "Write /Users/tester/work/proj/a.txt\nlimit: 5\n> hello",
+         "Write /Users/tester/work/proj/a.txt\n> limit: 5\n> --- content\n> hello"),
+        (ToolCase("NotebookEdit", #"{"notebook_path":"n.ipynb","new_source":"x","limit":5}"#),
+         ToolCase("NotebookEdit", #"{"notebook_path":"n.ipynb","new_source":"limit: 5\n--- source\nx"}"#),
+         "NotebookEdit /Users/tester/work/proj/n.ipynb\nreplace cell ?\nlimit: 5\n> x",
+         "NotebookEdit /Users/tester/work/proj/n.ipynb\nreplace cell ?\n> limit: 5\n> --- source\n> x"),
+        (ToolCase("apply_patch", #"{"command":"*** Update File: a.txt","limit":5}"#),
+         ToolCase("apply_patch", #"{"command":"limit: 5\n--- patch\n*** Update File: a.txt"}"#),
+         "apply_patch /Users/tester/work/proj/a.txt\nlimit: 5\n> *** Update File: a.txt",
+         "apply_patch /Users/tester/work/proj/a.txt\n> limit: 5\n> --- patch\n> *** Update File: a.txt"),
+        (ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d","line":3}]}"#),
+         ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"a","new_string":"b\nline: 3"},{"old_string":"c","new_string":"d"}]}"#),
+         "MultiEdit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b\n--- edit\nline: 3\n--- replace\n> c\n--- with\n> d",
+         "MultiEdit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b\n> line: 3\n--- replace\n> c\n--- with\n> d"),
+        (ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}"#),
+         ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"a","new_string":"b\n--- replace\nc\n--- with\nd"}]}"#),
+         "MultiEdit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b\n--- replace\n> c\n--- with\n> d",
+         "MultiEdit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b\n> --- replace\n> c\n> --- with\n> d"),
+        (ToolCase("Edit", #"{"file_path":"a.txt","old_string":"a\n--- with\nb","new_string":"c"}"#),
+         ToolCase("Edit", #"{"file_path":"a.txt","old_string":"a","new_string":"b\n--- with\nc"}"#),
+         "Edit /Users/tester/work/proj/a.txt\n--- replace\n> a\n> --- with\n> b\n--- with\n> c",
+         "Edit /Users/tester/work/proj/a.txt\n--- replace\n> a\n--- with\n> b\n> --- with\n> c"),
+    ])
+    func imitation(_ first: ToolCase, _ second: ToolCase, _ drawnFirst: String, _ drawnSecond: String) {
+        #expect(show(first.tool, first.input) == drawnFirst)
+        #expect(show(second.tool, second.input) == drawnSecond)
+    }
+
+    /// What the phone is shown for `value` in each kind of place: the text that holds it, or the title or
+    /// folder name it was screened with.
+    private func written(_ value: String) -> (free: String?, field: String?, path: String?, pattern: String?,
+                                              url: String?, title: String?, place: String?) {
+        func screen(cwd: String = project, title: String = "Fix the build") -> (place: String?, title: String?) {
+            let req = request("Read", ["file_path": "a.txt"], cwd: cwd, title: title)
+            let screened = ApprovalPolicy.screen(request: req, config: config(), away: true, home: home,
+                                                 resolve: fakeResolve(), isDirectory: { _ in true })
+            return (screened.place, screened.title)
+        }
+        return (show("Write", ["file_path": "a.txt", "content": value]),
+                show("Read", ["file_path": "a.txt", "note": value]),
+                show("Read", ["file_path": value]),
+                show("Glob", ["pattern": value]),
+                show("WebFetch", ["url": "https://x.test/\(value)"]),
+                screen(title: value).title,
+                screen(cwd: "/Users/tester/work/\(value)").place)
+    }
+
+    private func expectWritten(_ value: String, as drawn: String, _ location: SourceLocation = #_sourceLocation) {
+        let got = written(value)
+        #expect(got.free == "Write \(root)/a.txt\n> \(drawn)", sourceLocation: location)
+        #expect(got.field == "Read \(root)/a.txt\nnote: \"\(drawn)\"", sourceLocation: location)
+        #expect(got.path == "Read \(root)/\(drawn)", sourceLocation: location)
+        #expect(got.pattern == "Glob \(drawn)\nin \(root)", sourceLocation: location)
+        #expect(got.url == "WebFetch\n{\n  \"url\" : \"https://x.test/\(drawn)\"\n}", sourceLocation: location)
+        #expect(got.title == drawn, sourceLocation: location)
+        #expect(got.place == drawn, sourceLocation: location)
+    }
+
+    @Test("a character the Mac's card escapes is written with its code, in every value of a request", arguments: [
+        ("\u{34F}", "034F"), ("\u{115F}", "115F"), ("\u{3164}", "3164"), ("\u{FFA0}", "FFA0"),
+        ("\u{2800}", "2800"), ("\u{FE0F}", "FE0F"), ("\u{E0100}", "E0100"), ("\u{180B}", "180B"),
+        ("\u{A0}", "00A0"), ("\u{2003}", "2003"), ("\u{3000}", "3000"), ("\u{E000}", "E000"),
+        ("\u{202E}", "202E"), ("\u{FFF9}", "FFF9"), ("\u{435}", "0435"), ("\u{5E9}", "05E9"),
+        ("\u{1F600}", "1F600"), ("\u{2019}", "2019"),
+    ])
+    func escapedEverywhere(_ character: String, _ code: String) {
+        expectWritten("a \(character) b", as: "a \(chip(code)) b")
+    }
+
+    @Test("a typed mark is itself written with codes, so it cannot pass for one")
+    func typedMark() {
+        expectWritten("a \u{2039}U+202E\u{203A} b", as: "a \(chip("2039"))U+202E\(chip("203A")) b")
+    }
+
+    @Test("plain ASCII, an accented letter and Japanese text are written as they are")
+    func drawnAsItself() {
+        let value = "a ~ caf\u{E9} \u{65E5}\u{672C}\u{8A9E} b"
+        expectWritten(value, as: value)
+    }
+
+    @Test("a `command` patch and a `query` search show the letters outside ASCII, save what can pass for ASCII")
+    func commandAndQueryKeys() {
+        // The Cyrillic р and е pass for `p` and `e`, and its а makes the whole of `pаy` pass for ASCII.
+        let value = "caf\u{E9} p\u{430}y \u{6771}\u{4EAC} \u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}"
+        let drawn = "caf\u{E9} \(chip("0070"))\(chip("0430"))\(chip("0079")) \u{6771}\u{4EAC} "
+            + "\u{41F}\(chip("0440"))\u{438}\u{432}\(chip("0435"))\u{442}"
+        let patch = "*** Update File: a.txt\n+\(value)"
+        #expect(show("apply_patch", ["command": patch])
+                == "apply_patch \(root)/a.txt\n> *** Update File: a.txt\n> +\(drawn)")
+        #expect(show("WebSearch", ["query": value]) == "WebSearch\n{\n  \"query\" : \"\(drawn)\"\n}")
+        for (tool, input) in [("apply_patch", ["command": patch]), ("WebSearch", ["query": value])] {
+            let req = request(tool, input, cwd: "/Users/tester/work/\(value)", title: value)
+            let screened = ApprovalPolicy.screen(request: req, config: config(net: true), away: true, home: home,
+                                                 resolve: fakeResolve(), isDirectory: { _ in true })
+            #expect(screened.title == drawn && screened.place == drawn, "\(tool)")
+        }
+    }
+
+    @Test("the title is cut to 40 characters and then written, and the size counts what is written")
+    func titleAndFolderAsWritten() {
+        func screened(_ title: String) -> String? {
+            ApprovalPolicy.screen(request: request("Read", ["file_path": "a.txt"], title: title), config: config(),
+                                  away: true, home: home, resolve: fakeResolve(), isDirectory: { _ in true }).title
+        }
+        let start = String(repeating: "t", count: 39)
+        #expect(screened(start + "\u{202E}tail") == start + chip("202E"))
+        let marked = String(repeating: "\u{200B}", count: 40), plain = String(repeating: "t", count: 40)
+        func bytes(_ title: String, _ folder: String) -> Int {
+            ApprovalPolicy.detailBytes(.edit, "x", request("Write", nil, title: title), folder: folder)
+        }
+        let growth = chip("200B").utf8.count - 1
+        #expect(bytes(marked, "proj") - bytes(plain, "proj") == 40 * growth)
+        #expect(bytes(plain, "p\u{200B}") - bytes(plain, "pr") == growth)
+    }
+
+    @Test("the size is tested before the secret rules")
+    func sizeBeforeSecrets() {
+        let key = "sk-" + String(repeating: "a1b2", count: 6)
+        #expect(verdict("Write", ["file_path": "a.txt", "content": key]) == .no(.secret))
+        #expect(verdict("Write", ["file_path": "a.txt", "content": key + String(repeating: " x", count: 2_000)])
+                == .no(.tooLarge))
+    }
+
+    @Test("a hidden character does not carry a split secret past the rules", arguments: [
+        "\u{AD}", "\u{200B}", "\u{200D}", "\u{202E}", "\u{2066}", "\u{FEFF}", "\u{E0041}",
+    ])
+    func splitSecret(_ hidden: String) {
+        let split = "sk-a1b2a1b2" + hidden + "a1b2a1b2a1b2a1b2"
+        #expect(Redactor.scrub(split).hits == 0, "the rules alone must not see it")
+        for call in placements(split) {
+            #expect(verdict(call.tool, call.input) == .no(.secret), "\(call.tool) \(call.place)")
+        }
+        for call in placements("zero" + hidden + "width") {
+            #expect(show(call.tool, call.input) != nil, "\(call.tool) \(call.place)")
+        }
+    }
+
+    @Test("a title or folder name with a split keyword keeps the request on the Mac")
+    func splitKeywordAroundTheText() {
+        let input: [String: Any] = ["file_path": "a.txt"]
+        let split = "pass\u{200B}word=hunter2x"
+        #expect(Redactor.scrub(split).hits == 0, "the rules alone must not see it")
+        #expect(verdict("Read", input, title: split) == .no(.secret))
+        #expect(verdict("Read", input, cwd: "/Users/tester/work/\(split)") == .no(.secret))
+        #expect(verdict("Read", input, title: "pass\u{200B}ing tests") != .no(.secret))
+        #expect(verdict("Read", input, cwd: "/Users/tester/work/pro\u{200B}j") != .no(.secret))
+    }
+
+    @Test("a secret that JSON escaping hides in a net request keeps it on the Mac")
+    func secretInEscapedNetString() {
+        let key = "sk-" + String(repeating: "a1b2", count: 6)
+        let inputs: [[String: Any]] = [
+            ["prompt": "first line\n\(key)"],
+            ["prompt": "id\tAKIA" + String(repeating: "Q", count: 16)],
+            ["prompt": #"{"password": "hunter2"}"#],
+            ["query": "--password\nhunter2"],
+            ["options": ["a": ["x\n\(key)"]]],
+            ["x\n\(key)": true],
+        ]
+        for input in inputs {
+            #expect(verdict("WebFetch", input) == .no(.secret), "\(input)")
+            #expect(verdict("WebSearch", input) == .no(.secret), "\(input)")
+        }
+        #expect(show("WebFetch", ["url": "https://x.test/", "prompt": "first line\nsecond"]) != nil)
+        #expect(show("WebSearch", ["query": #"{"user": "hunter2"}"#]) != nil)
+    }
+
+    @Test("field lines do not part a header from the text a rule reads together with it", arguments: [
+        (ToolCase("Write", #"{"file_path":"a -u","content":"bob:pw12345"}"#), "hello"),
+        (ToolCase("NotebookEdit", #"{"notebook_path":"n.ipynb","cell_id":"-u","new_source":"bob:pw12345"}"#), "hello"),
+        (ToolCase("apply_patch", #"{"command":"bob:pw12345\n*** Update File: a -u"}"#), "hello"),
+    ])
+    func secretAcrossHeaderAndText(_ call: ToolCase, _ extra: String) {
+        #expect(verdict(call.tool, call.input) == .no(.secret))
+        #expect(verdict(call.tool, call.input.merging(["limit": extra]) { _, new in new }) == .no(.secret))
+        let harmless = call.json.replacingOccurrences(of: "bob:pw12345", with: "bob")
+        let input = ToolCase(call.tool, harmless).input.merging(["limit": extra]) { _, new in new }
+        #expect(show(call.tool, input) != nil, "\(harmless)")
+    }
+
+    @Test("a hidden character is written with its code", arguments: [
+        ("\u{0}", "0000"), ("\u{7}", "0007"), ("\u{B}", "000B"), ("\u{C}", "000C"), ("\r", "000D"),
+        ("\u{1B}", "001B"), ("\u{7F}", "007F"), ("\u{85}", "0085"), ("\u{AD}", "00AD"), ("\u{61C}", "061C"),
+        ("\u{200B}", "200B"), ("\u{200F}", "200F"), ("\u{2028}", "2028"), ("\u{2029}", "2029"),
+        ("\u{202A}", "202A"), ("\u{202E}", "202E"), ("\u{2066}", "2066"), ("\u{2069}", "2069"),
+        ("\u{FEFF}", "FEFF"), ("\u{E0041}", "E0041"),
+    ])
+    func everyHiddenCharacter(_ hidden: String, _ code: String) {
+        #expect(show("Write", ["file_path": "a.txt", "content": "a\(hidden)b"])
+                == "Write \(root)/a.txt\n> a\(chip(code))b")
+    }
+
+    @Test("free text keeps its newlines and tabs, and marks a carriage return and a direction override")
+    func freeText() {
+        let value = "\tone\r\ntwo \u{202E}owt\n"
+        let drawn = "> \tone\(chip("000D"))\n> two \(chip("202E"))owt\n> "
+        let pair: [String: Any] = ["old_string": value, "new_string": value]
+        let replaced = "\n--- replace\n\(drawn)\n--- with\n\(drawn)"
+        #expect(show("Write", ["file_path": "a.txt", "content": value]) == "Write \(root)/a.txt\n\(drawn)")
+        #expect(show("Edit", pair.merging(["file_path": "a.txt"]) { _, new in new })
+                == "Edit \(root)/a.txt\(replaced)")
+        #expect(show("MultiEdit", ["file_path": "a.txt", "edits": [pair, pair]])
+                == "MultiEdit \(root)/a.txt\(replaced)\(replaced)")
+        #expect(show("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": value])
+                == "NotebookEdit \(root)/n.ipynb\nreplace cell ?\n\(drawn)")
+        let cr = chip("000D")
+        #expect(show("apply_patch", ["command": "*** Begin Patch\r\n*** Update File: a.txt\r\n+\(value)*** End Patch"])
+                == "apply_patch \(root)/a.txt\n> *** Begin Patch\(cr)\n> *** Update File: a.txt\(cr)\n"
+                + "> +\tone\(cr)\n> two \(chip("202E"))owt\n> *** End Patch")
+    }
+
+    @Test("a one-line value cannot break or reorder its line: a newline or tab there is marked too")
+    func oneLineValues() {
+        let value = "a\n\t\u{202E}b"
+        let drawn = "a\(chip("000A"))\(chip("0009"))\(chip("202E"))b"
+        func check(_ tool: String, _ input: [String: Any], _ expected: String,
+                   _ location: SourceLocation = #_sourceLocation) {
+            #expect(show(tool, input) == expected, sourceLocation: location)
+        }
+        check("Read", ["file_path": value], "Read \(root)/\(drawn)")
+        check("Write", ["file_path": value, "content": "x"], "Write \(root)/\(drawn)\n> x")
+        check("Edit", ["file_path": value, "old_string": "a", "new_string": "b"],
+              "Edit \(root)/\(drawn)\n--- replace\n> a\n--- with\n> b")
+        check("MultiEdit", ["file_path": value, "edits": [["old_string": "a", "new_string": "b"]]],
+              "MultiEdit \(root)/\(drawn)\n--- replace\n> a\n--- with\n> b")
+        check("NotebookEdit", ["notebook_path": value, "new_source": "x"],
+              "NotebookEdit \(root)/\(drawn)\nreplace cell ?\n> x")
+        check("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": "x", "cell_id": value],
+              "NotebookEdit \(root)/n.ipynb\nreplace cell \(drawn)\n> x")
+        check("Glob", ["pattern": value], "Glob \(drawn)\nin \(root)")
+        check("Glob", ["pattern": "*", "path": value], "Glob *\nin \(root)/\(drawn)")
+        check("Grep", ["pattern": value, "path": value], "Grep \(drawn)\nin \(root)/\(drawn)")
+        check("Grep", ["pattern": "x", "glob": value, "type": value],
+              "Grep x\nin \(root)\nglob: \(drawn)\ntype: \(drawn)")
+    }
+
+    @Test("an apply_patch target is marked in the header and in the patch")
+    func patchTarget() {
+        for (hidden, code) in [("\u{202E}", "202E"), ("\u{2028}", "2028")] {
+            let drawn = "a\(chip(code))b"
+            #expect(show("apply_patch", ["command": "*** Update File: a\(hidden)b"])
+                    == "apply_patch \(root)/\(drawn)\n> *** Update File: \(drawn)", "\(code)")
+        }
+    }
+
+    @Test("a net request keeps the lines of its JSON and marks what JSON leaves as it is")
+    func netMarks() {
+        let input: [String: Any] = ["url": "https://x.test/\u{202E}gpj.exe", "prompt": "a\nb\u{7F}\u{200B}"]
+        let json = "{\n  \"prompt\" : \"a\\nb\(chip("007F"))\(chip("200B"))\",\n"
+            + "  \"url\" : \"https://x.test/\(chip("202E"))gpj.exe\"\n}"
+        #expect(show("WebFetch", input) == "WebFetch\n" + json)
+        #expect(show("WebSearch", ["query": "a\u{2066}b"])
+                == "WebSearch\n{\n  \"query\" : \"a\(chip("2066"))b\"\n}")
+    }
+
+    @Test("the size limit counts the marked text: the same bytes in visible characters still fit")
+    func marksCountToTheSize() {
+        let visible = String(repeating: "\u{4E00}", count: 300)
+        let hidden = String(repeating: "\u{200B}", count: 300)
+        #expect(visible.utf8.count == hidden.utf8.count)
+        for call in placements(visible) {
+            #expect(show(call.tool, call.input) != nil, "\(call.tool) \(call.place)")
+        }
+        for call in placements(hidden) {
+            #expect(verdict(call.tool, call.input) == .no(.tooLarge), "\(call.tool) \(call.place)")
+        }
+    }
+
+    @Test("the largest request that fits is the one measured as the phone draws it")
+    func markedBoundary() {
+        func input(_ count: Int) -> [String: Any] {
+            ["file_path": "a.txt", "content": String(repeating: "\u{200B}", count: count)]
+        }
+        var lo = 0, hi = 800
+        while lo < hi {  // find the largest content that still fits
+            let mid = (lo + hi + 1) / 2
+            if show("Write", input(mid)) != nil { lo = mid } else { hi = mid - 1 }
+        }
+        let drawn = "Write \(root)/a.txt\n> " + String(repeating: chip("200B"), count: lo)
+        #expect(show("Write", input(lo)) == drawn)
+        #expect(ApprovalPolicy.detailBytes(.edit, drawn, request("Write", nil), folder: "proj")
+                <= RequestDetail.maxPlaintext)
+        #expect(verdict("Write", input(lo + 1)) == .no(.tooLarge))
+        #expect(lo > 100 && lo < 250)
+    }
+
+    @Test("what decides eligibility reads the values as they are, not as they are marked")
+    func checksReadRawValues() {
+        #expect(verdict("Grep", ["pattern": "a\u{0}"]) == .no(.malformed))
+        #expect(verdict("Glob", ["pattern": "a\u{0}"]) == .no(.malformed))
+        #expect(verdict("Grep", ["pattern": "x", "glob": "a\u{0}"]) == .no(.malformed))
+        #expect(verdict("Grep", ["pattern": "x", "type": "a\u{0}"]) == .no(.malformed))
+        #expect(verdict("apply_patch", ["command": "*** Update File: a\u{7}b"]) == .no(.malformed))
+        #expect(show("Read", ["file_path": "a\u{0}"]) == nil)
+        #expect(show("Write", ["file_path": "a\u{0}", "content": "x"]) == nil)
+    }
+}
+
 // MARK: - Project containment and protected paths
 
 struct ApprovalPathTests {
@@ -658,7 +1304,7 @@ struct ApprovalPathTests {
 
     @Test("~ is the home directory, not the project")
     func tilde() {
-        #expect(edit("~/work/proj/a.swift") == .eligible(.edit, "Edit /Users/tester/work/proj/a.swift\n--- replace\na\n--- with\nb"))
+        #expect(edit("~/work/proj/a.swift") == .eligible(.edit, "Edit /Users/tester/work/proj/a.swift\n--- replace\n> a\n--- with\n> b"))
     }
 
     @Test("a symlink inside the project that points out is refused")
@@ -2244,18 +2890,18 @@ struct ApprovalPathTests {
         // The raw spelling cannot be looked up; its plain form resolves to the project.
         let raw = "/Users/tester/work//alias"
         let links = [raw: "", "/Users/tester/work/alias": project]
-        func screen(cwd: String) -> (verdict: Eligibility, place: String?) {
+        func screen(cwd: String) -> (verdict: Eligibility, place: String?, title: String?) {
             let req = request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b"], cwd: cwd)
             return ApprovalPolicy.screen(request: req, config: config(), away: true, home: home,
                                          resolve: fakeResolve(links), isDirectory: { _ in true })
         }
         let aliased = screen(cwd: raw)
         #expect(isEligible(aliased.verdict))
-        #expect(aliased.place == "proj")
+        #expect(aliased.place == "proj" && aliased.title == "Fix the build")
         #expect(screen(cwd: project).place == "proj")
         let refused = screen(cwd: "\(project)/src/..")
         #expect(refused.verdict == .no(.badCwd))
-        #expect(refused.place == nil)
+        #expect(refused.place == nil && refused.title == nil)
         #expect(screen(cwd: project).verdict == evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a",
                                                                            "new_string": "b"])))
     }

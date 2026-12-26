@@ -230,17 +230,58 @@ exactly these fields, `v` 1 and `t` `req`:
 | `rid` | Request id: 16 random bytes, base64url (22 characters). |
 | `sid` | The agent's session id. |
 | `agent` | `Claude` or `Codex`. |
-| `title` | The session's authored or resolved title, cut to 40 characters. Empty when there is none or it trips the Mac's secret scrubber. |
-| `where` | The project folder's name. |
+| `title` | The session's authored or resolved title, cut to 40 characters and then written as `show` writes a one-line value, so escapes can make it longer. Empty when there is none or it trips the Mac's secret scrubber. |
+| `where` | The project folder's name, written the same way. |
 | `tool` | The tool's name. |
 | `cat` | `edit`, `read` or `net`. A page refuses any other value. |
-| `show` | The complete decision-relevant text: the tool, what it targets (a resolved path, a pattern, a URL) and, for an edit, the whole new text. |
+| `show` | The complete decision-relevant text: the tool, what it targets (a resolved path, a pattern, a URL) and, for an edit, the whole new text. Its layout is below. |
 | `digest` | SHA-256, lowercase hex, of the tool input re-serialised with sorted keys and unescaped slashes. |
 | `exp` | The Mac's expiry as Unix seconds, an integer. The phone's countdown is cosmetic: see Verifying a reply. |
 
+The Mac writes `show` like this:
+
+- The first line is the tool and what it targets. For `net` it is the tool alone.
+- A `NotebookEdit` has a second line, `<mode> cell <id>`, where the mode is `replace`, `insert` or
+  `delete`. An `edit_mode` that is missing or not a string reads `replace`, and a `cell_id` that is
+  missing or not a string reads `?`; a value that is not a string also has a field line. A request with
+  any other mode word, or a cell named `?`, cannot be approved from the phone.
+- A `Glob` or `Grep` has a second line, `in <folder>`: what it searches, as a resolved path, which is
+  the project folder when the request names none. A `Grep` then has `glob: <value>` and
+  `type: <value>` where the request has them, written as one-line values, not JSON.
+- **Free text is quoted.** Every line of free text (content, source, patch, old and new strings) starts
+  with `> `, blank lines included. Lines split on U+000A alone. A line that does not start with `> ` is
+  the Mac's own, so no text of a request passes for one.
+- An `Edit` is `--- replace` (or `--- replace (every occurrence)`), the old string, `--- with` and the
+  new string. A `MultiEdit` has one such block for each edit.
+- For `edit` and `read`, an input field that the rest of the text does not cover has a line of its
+  own, `key: <value as JSON>`. An empty key, or one with anything but ASCII letters, digits, `_` and
+  `-`, is written as a JSON string. An `apply_patch` working directory, which must be the project
+  folder, adds none.
+- In an edit the call's field lines come before the free text. A `MultiEdit` edit with fields of its
+  own has their lines above its block, under a line `--- edit`, so they are not read as the call's. In
+  a read the field lines are last.
+- For `net`, the whole input is written as indented JSON.
+- **Characters** are judged by the allowlist and the look-alike check of the Mac's approval card.
+  Written as they are: printable ASCII, the letters and digits the card draws from the Latin, Greek,
+  Cyrillic, kana, Han and Hangul blocks, and up to two combining marks (U+0300 to U+036F) above or
+  below a letter or digit. Written as a code, `‹U+202E›` (U+2039, `U+`, at least four uppercase hex
+  digits, U+203A): every other character, `‹` included; a character outside ASCII that could pass for
+  ASCII; and a whole word (the text between spaces) when those of its characters that would be written
+  as they are include one outside ASCII and together could pass for ASCII. The rule covers every value
+  of the request in `show`: free text (where U+000A ends a line and tabs stay), one-line values such as
+  a path or a pattern (where newlines and tabs are codes too) and the JSON of a field line or of `net`
+  (whose layout newlines stay). `title` and `where` are written as one-line values.
+
+The page splits `show` on U+000A and draws each line as a block of its own, its characters unchanged.
+A wrapped row is indented, so none starts where a line starts, and a quoted line has a bar down its
+left side.
+
 Show all or nothing: a user must never approve text they were not shown. If the plaintext would
 exceed 2,600 bytes, or its text trips the Mac's secret scrubber, the Mac does not send the request
-and it cannot be approved from the phone.
+and it cannot be approved from the phone. The size is tested first. The scrubber's rules read the text
+of `show`, the title and the folder's name before anything is quoted or written as a code, and the
+strings written as JSON also unescaped. Each is read as it is, and again with format characters taken
+out, control characters and line breaks turned into spaces, and runs of space closed up.
 
 `ct` is never sent. It is the SHA-256, lowercase hex, of the exact plaintext bytes above. The Mac
 computes it when it seals and keeps it in its pending table; the page computes it from the bytes it

@@ -131,15 +131,34 @@ private final class ChangingResolver: @unchecked Sendable {
         #expect(resolver.lookups == 1)
     }
 
-    @Test func thePhoneIsShownExactlyThePlaceTheCheckReturned() async throws {
-        // A place no lookup of the cwd could give: the phone shows it only if the coordinator passes
-        // on what the check returned instead of deriving the folder again.
+    @Test func thePhoneIsShownExactlyThePlaceAndTitleTheCheckReturned() async throws {
+        // A place and title no lookup could give: the phone shows them only if the coordinator passes
+        // on what the check returned instead of deriving them again.
         let relabelled = try ApprovalRig(check: { request, config, away in
             let checked = ApprovalCoordinator.systemCheck(request, config, away)
-            return ApprovalCoordinator.Checked(verdict: checked.verdict, place: "screened-folder")
+            return ApprovalCoordinator.Checked(verdict: checked.verdict, place: "screened-folder",
+                                               title: "screened-title")
         })
+        relabelled.log.titles["session-1"] = "Quarterly plan"
         let (_, opened) = try await relabelled.request()
         #expect(opened.detail.place == "screened-folder")
+        #expect(opened.detail.title == "screened-title")
+    }
+
+    @Test func aTitleThatChangesDuringTheCheckDoesNotReachThePhone() async throws {
+        let gate = CheckGate()
+        defer { gate.open() }
+        let rig = try ApprovalRig(check: gate.check)
+        rig.log.titles["session-1"] = "Screened \u{202E}title"
+        _ = rig.send(rig.editLine())
+        await gate.waitUntilEntered()
+        // Never screened: this one trips the scrubber.
+        rig.log.titles["session-1"] = "password: hunter2"
+        gate.open()
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        rig.transport.emitOpen()
+        try #require(await approvalEventually { !rig.details().isEmpty })
+        #expect(rig.details().map(\.detail.title) == ["Screened \u{2039}U+202E\u{203A}title"])
     }
 
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {

@@ -136,6 +136,19 @@ p { margin: 0 0 12px; }
   overflow-wrap: anywhere;
 }
 
+/* A wrapped row is indented, so none starts where a line of the text starts. */
+.show .line {
+  display: block;
+  min-height: 1.45em;
+  padding-left: 2ch;
+  text-indent: -2ch;
+}
+
+.show .quoted {
+  padding-left: calc(2ch + 8px);
+  border-left: 3px solid var(--muted);
+}
+
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
 
 .forget { margin-top: 28px; display: flex; flex-direction: column; }
