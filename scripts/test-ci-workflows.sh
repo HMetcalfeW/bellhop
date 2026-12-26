@@ -167,6 +167,10 @@ case "$1 $2" in
         cat "$FAKE_GH_FIX/ann-$id.json" ;;
       *) echo "fake gh: unexpected endpoint $endpoint" >&2; exit 99 ;;
     esac ;;
+  "api repos/"*"/actions/workflows/"*"/runs?event=push&branch=main&per_page=20")
+    id="${2#*/workflows/}"; id="${id%%/*}"
+    [ -f "$FAKE_GH_FIX/runs-$id.json" ] || { echo "gh: HTTP 502" >&2; exit 1; }
+    cat "$FAKE_GH_FIX/runs-$id.json" ;;
   "api repos/"*)
     # A single pull request: repos/<owner>/<repo>/pulls/<n>
     n="${2##*/pulls/}"
@@ -200,6 +204,10 @@ REPO_ID=1234567
 FOREIGN_ID=7654321
 # The base repository ids of PRS, by index. "auto" means every PR targets this repository.
 BASES=auto
+# The triggering run's event and number, and its workflow's id (the run list fixture's name).
+RUN_EVENT=pull_request
+RUN_NUMBER=100
+WORKFLOW_ID=555
 # Every run goes through each interpreter and locale below, and must behave identically. macOS's
 # /bin/bash is 3.2, where a bracket range like [0-9a-f] is collated by the locale and can accept
 # uppercase letters under en_US.UTF-8. Only a Mac has both versions, so the 3.2 leg runs in a local
@@ -243,6 +251,7 @@ run_rerun() {
       PATH="$BIN:$PATH" LC_ALL="$loc" FAKE_GH_LOG="$TMP/gh.log" FAKE_GH_FIX="$FIX" \
         GH_TOKEN=unused GH_REPO=HMetcalfeW/bellhop \
         RUN_ID="$1" RUN_ATTEMPT="$2" RUN_CONCLUSION="$3" HEAD_SHA="$SHA" PR_NUMBERS="$PRS" PR_BASE_REPO_IDS="$bases" REPO_ID="$REPO_ID" \
+        RUN_EVENT="$RUN_EVENT" RUN_NUMBER="$RUN_NUMBER" WORKFLOW_ID="$WORKFLOW_ID" \
         "$sh" "$TMP/rerun.sh" >"$TMP/rerun.out.next" 2>&1 || rc=$?
       calls="$(cat "$TMP/gh.log")"
       sig="$rc|$calls"
@@ -381,6 +390,75 @@ for bad_attempt in "1; touch $CANARY" "x" "" "1.5"; do
   fi
 done
 
+# Push runs: re-run only the newest, because a re-run of an older one would arrive last in the shared
+# concurrency group and cancel a newer commit's pending run.
+PRS='[]'; SHA="$HEAD_A"; RUN_EVENT=push
+# run_list NUMBER...: the push run list, newest first, as the API returns it.
+run_list() {
+  local n body=""
+  for n in "$@"; do body="$body${body:+,}{\"run_number\":$n,\"event\":\"push\",\"head_branch\":\"main\"}"; done
+  echo "{\"total_count\":$#,\"workflow_runs\":[$body]}" > "$FIX/runs-$WORKFLOW_ID.json"
+}
+run_list 100 99
+expect_rerun    "the newest push run that lost its runner is re-run" 48102795418 1
+if grep -qx 'api repos/HMetcalfeW/bellhop/actions/workflows/555/runs?event=push&branch=main&per_page=20' <<<"$CALLS"; then
+  ok "the push rule lists this workflow's push runs on main"
+else
+  bad "no push run list: $CALLS"
+fi
+run_list 101 100 99
+expect_no_rerun "an older push run with a newer one is not re-run" 48102795418 1 failure
+if grep -q '::notice::A newer push run' "$TMP/rerun.out"; then ok "the older push run is reported with a notice"; else bad "no notice: $(cat "$TMP/rerun.out")"; fi
+run_list 99 100 101
+expect_no_rerun "a newer push run is found wherever it is in the list" 48102795418 1 failure
+# expect_lookup_failure DESCRIPTION: the step fails and nothing is re-run.
+expect_lookup_failure() {
+  run_rerun 48102795418 1 failure
+  if [ "$RC" -ne 0 ] && ! grep -q '^run rerun' <<<"$CALLS" && grep -q '/runs?event=push' <<<"$CALLS" \
+     && grep -q '::error::' "$TMP/rerun.out"; then
+    ok "$1"
+  else
+    bad "$1 (exit $RC, calls: $CALLS, output: $(cat "$TMP/rerun.out"))"
+  fi
+}
+rm "$FIX/runs-$WORKFLOW_ID.json"
+expect_lookup_failure "a failed push run lookup fails the step and re-runs nothing"
+for bad_list in '' 'not json' '[]' '{}' '{"message":"Not Found"}' '{"workflow_runs":null}' '{"workflow_runs":{}}' \
+  '{"workflow_runs":[]}' '{"workflow_runs":[1]}' '{"workflow_runs":[{}]}' '{"workflow_runs":[{"run_number":"101"}]}' \
+  '{"workflow_runs":[{"run_number":100},{"run_number":null}]}' '{"workflow_runs":[{"run_number":100.5}]}' \
+  '{"workflow_runs":[{"run_number":99}]}' '{"workflow_runs":[{"run_number":100}]}{"workflow_runs":[{"run_number":100}]}'; do
+  printf '%s' "$bad_list" > "$FIX/runs-$WORKFLOW_ID.json"
+  expect_lookup_failure "a malformed or stale push run list fails closed: '$bad_list'"
+done
+# Other events never list runs, even when a newer push run exists.
+run_list 101 100
+for event in pull_request schedule; do
+  RUN_EVENT="$event"
+  expect_rerun "a $event run is re-run whatever push runs exist" 48102795418 1
+  if ! grep -q '/runs?event=push' <<<"$CALLS"; then ok "a $event run lists no push runs"; else bad "$event run listed push runs: $CALLS"; fi
+done
+RUN_EVENT=push
+expect_no_rerun "a superseded push run with no runner loss is left alone" 48094183612 1 failure
+if ! grep -q '/runs?event=push' <<<"$CALLS"; then ok "no run list unless the run would be re-run"; else bad "listed runs for a real failure: $CALLS"; fi
+# The new values are validated like the others.
+for bad_event in '' 'Push' 'push; touch '"$CANARY" '$(touch '"$CANARY"')' 'workflow_dispatch' 'push pull_request' '*'; do
+  RUN_EVENT="$bad_event"
+  run_rerun 48102795418 1 failure
+  if [ "$RC" -ne 0 ] && [ -z "$CALLS" ] && [ ! -e "$CANARY" ]; then ok "bad run event is rejected: '${bad_event%%$CANARY*}'"; else bad "bad run event accepted: '$bad_event' (exit $RC, calls: $CALLS)"; fi
+done
+RUN_EVENT=push
+for bad_number in '' 'x' '1 2' '-5' '1.5' "1; touch $CANARY"; do
+  RUN_NUMBER="$bad_number"
+  run_rerun 48102795418 1 failure
+  if [ "$RC" -ne 0 ] && [ -z "$CALLS" ] && [ ! -e "$CANARY" ]; then ok "bad run number is rejected: '${bad_number%%$CANARY*}'"; else bad "bad run number accepted: '$bad_number' (exit $RC, calls: $CALLS)"; fi
+  RUN_NUMBER=100
+  WORKFLOW_ID="$bad_number"
+  run_rerun 48102795418 1 failure
+  if [ "$RC" -ne 0 ] && [ -z "$CALLS" ] && [ ! -e "$CANARY" ]; then ok "bad workflow id is rejected: '${bad_number%%$CANARY*}'"; else bad "bad workflow id accepted: '$bad_number' (exit $RC, calls: $CALLS)"; fi
+  WORKFLOW_ID=555
+done
+RUN_EVENT=pull_request
+
 # An API failure must be visible, and must not re-run anything.
 run_rerun 999 1 failure
 if [ "$RC" -ne 0 ] && ! grep -q '^run rerun' <<<"$CALLS"; then
@@ -410,13 +488,17 @@ if [ "$perms" = "actions: write checks: read pull-requests: read " ]; then ok "r
 check_not "re-run job sets no wider permissions of its own" bash -c "sed -n '/^jobs:/,\$p' '$RERUN' | grep -q 'permissions:'"
 # The only event data in the workflow are the fields below, passed through env (never branch names or titles).
 fields="$(grep -o 'github\.event\.[A-Za-z_.]*' "$RERUN" | sed 's/\.$//' | sort -u | tr '\n' ' ')"
-if [ "$fields" = "github.event.workflow_run.conclusion github.event.workflow_run.head_sha github.event.workflow_run.id github.event.workflow_run.pull_requests github.event.workflow_run.run_attempt " ]; then
-  ok "re-run workflow reads only workflow_run id, run_attempt, conclusion, head_sha and PR numbers"
+if [ "$fields" = "github.event.workflow_run.conclusion github.event.workflow_run.event github.event.workflow_run.head_sha github.event.workflow_run.id github.event.workflow_run.pull_requests github.event.workflow_run.run_attempt github.event.workflow_run.run_number github.event.workflow_run.workflow_id " ]; then
+  ok "re-run workflow reads only workflow_run ids and numbers, event, conclusion, head_sha and PR numbers"
 else
   bad "re-run workflow reads other event fields: $fields"
 fi
 check "the PR numbers are taken as numbers only, not as names" grep -Fq 'pull_requests.*.number' "$RERUN"
 check "only PRs that target this repository are counted" bash -c "grep -Fq 'pull_requests.*.base.repo.id' '$RERUN' && grep -Fq 'github.repository_id' '$RERUN'"
+rerun_step="$(step_block "$RERUN" "$RERUN_STEP")"
+check "the run event is passed through env" grep -qxF '          RUN_EVENT: ${{ github.event.workflow_run.event }}' <<<"$rerun_step"
+check "the run number is passed through env" grep -qxF '          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}' <<<"$rerun_step"
+check "the workflow id is passed through env" grep -qxF '          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}' <<<"$rerun_step"
 check_not "re-run uses no --failed flag" grep -Fq -e '--failed' "$TMP/rerun.sh"
 check_not "no event field is interpolated into a run block" bash -c "
   awk '/^ +run:/ { r = 1 } r && /\\\$\\{\\{/ { print; bad = 1 } END { exit !bad }' '$RERUN'"
@@ -485,6 +567,46 @@ check "job timeout is 60 minutes" grep -qx '    timeout-minutes: 60' "$MACOS"
 check "triggers include push and the nightly schedule" \
   bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
+# Evaluate the real concurrency expressions. As with the suite job's `if:`, they are translated to
+# Python (whose and/or return an operand, as && and || do) and an unknown name fails the run.
+conc_block="$(awk '/^concurrency:/ { c = 1; next } c && /^[^ #]/ { exit } c' "$MACOS")"
+conc_group="$(sed -n 's/^  group: //p' <<<"$conc_block")"
+conc_cancel="$(sed -n 's/^  cancel-in-progress: //p' <<<"$conc_block")"
+# concurrency_of EVENT PR_NUMBER SHA: prints "<group> <cancel-in-progress>".
+concurrency_of() {
+  python3 -I -c '
+import re, sys
+group, cancel, event, pr, sha = sys.argv[1:6]
+names = {"workflow": "macOS tests", "event": event, "pr": int(pr) if pr else None, "sha": sha}
+def value(expr):
+    py = expr.strip().replace("&&", " and ").replace("||", " or ")
+    for old, new in (("github.event_name", "event"), ("github.event.pull_request.number", "pr"),
+                     ("github.workflow", "workflow"), ("github.sha", "sha")):
+        py = py.replace(old, new)
+    left = re.sub(r"\x27[^\x27]*\x27|\b(and|or|true|false|workflow|event|pr|sha)\b|!=|==|[()\s]", "", py)
+    if left:
+        sys.exit("unknown token " + left + " in: " + py)
+    return eval(py, {"__builtins__": {}}, dict(names, true=True, false=False))
+def text(template):
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(value(m.group(1))).replace("True", "true").replace("False", "false"), template)
+print(text(group).replace(" ", "_"), text(cancel))
+' "$conc_group" "$conc_cancel" "$1" "$2" "$3"
+}
+push_a="$(concurrency_of push '' "$(printf 'a%.0s' $(seq 40))" 2>&1 || true)"
+push_b="$(concurrency_of push '' "$(printf 'b%.0s' $(seq 40))" 2>&1 || true)"
+pr_a="$(concurrency_of pull_request 12 "$(printf 'a%.0s' $(seq 40))" 2>&1 || true)"
+pr_b="$(concurrency_of pull_request 12 "$(printf 'b%.0s' $(seq 40))" 2>&1 || true)"
+pr_other="$(concurrency_of pull_request 13 "$(printf 'a%.0s' $(seq 40))" 2>&1 || true)"
+night="$(concurrency_of schedule '' "$(printf 'a%.0s' $(seq 40))" 2>&1 || true)"
+check "pushes of different commits share one group" test "${push_a% *}" = "${push_b% *}"
+check "a push does not cancel the running push run" test "${push_a##* }" = false
+check "two runs of one PR share a group" test "${pr_a% *}" = "${pr_b% *}"
+check "a PR run cancels the one in progress" test "${pr_a##* }" = true
+check "two PRs have different groups" test "${pr_a% *}" != "${pr_other% *}"
+check "a PR's group is not the push group" test "${pr_a% *}" != "${push_a% *}"
+check "the nightly run cancels the one in progress" test "${night##* }" = true
+check "the nightly group is neither the push group nor a PR group" \
+  bash -c '[ "$1" != "$2" ] && [ "$1" != "$3" ]' _ "${night% *}" "${push_a% *}" "${pr_a% *}"
 check "first step prints swift and Xcode versions" bash -c "
   step_first=\$(awk '/^  test:/ { t = 1 } t && /^    steps:/ { s = 1; next } s && /^      - / { print NR; exit }' '$MACOS')
   checkout=\$(awk '/^  test:/ { t = 1 } t && /actions\/checkout@/ { print NR; exit }' '$MACOS')
