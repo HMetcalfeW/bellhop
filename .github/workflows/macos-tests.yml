@@ -87,8 +87,8 @@ jobs:
       # One part's failure says nothing about the others, and each is wanted.
       fail-fast: false
       matrix:
-        # minutes is the limit of the part's "Run tests" step. The longest hosted times are about 18
-        # minutes for the Swift tests, and 6 for the hook and script stages plus 10 for the runner stages.
+        # minutes is the limit of the part's "Run tests" step. The longest hosted times are about 19
+        # minutes for the Swift tests, and 15 for the hook and script stages, runner stages included.
         include:
           - group: unit
             name: Swift tests
@@ -123,7 +123,6 @@ jobs:
           path: ${{ runner.temp }}/swiftpm-cache
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
       - name: Release build has no warnings
-        id: release
         if: matrix.group == 'scripts'
         timeout-minutes: 10
         shell: bash

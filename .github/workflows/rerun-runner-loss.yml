@@ -2,9 +2,10 @@ name: Re-run on runner loss
 
 # A macOS job that is never given a runner ends as a failure after 15 minutes with no steps, no log,
 # and the annotation "The job was not acquired by Runner of type hosted even after multiple
-# attempts". Nothing is wrong with the code, so re-run the run, at most twice (three attempts in
-# total). A job that ran any step, or failed for any other reason, is left alone, and so is a pull
-# request run for a commit that is no longer the PR's head.
+# attempts". Nothing is wrong with the code, so re-run the jobs that did not pass, and those that
+# depend on them, at most twice (three attempts in total). A job that passed is kept, because running
+# it again costs a macOS slot and many minutes. A run with a job that ran steps and really failed is
+# left alone, and so is a pull request run for a commit that is no longer the PR's head.
 #
 # SECURITY. workflow_run runs in the base repository with a write token, even for runs started by
 # fork PRs. So this workflow checks nothing out, runs nothing from the PR, uses no third-party
@@ -16,7 +17,7 @@ on:
     workflows: ["macOS tests"]
     types: [completed]
 
-# Least privilege. actions: write re-runs a run (and reads runs and jobs); checks: read lists a
+# Least privilege. actions: write re-runs jobs (and reads runs and jobs); checks: read lists a
 # check run's annotations; pull-requests: read looks up a PR's current head commit. Every other
 # scope is none.
 permissions:
@@ -56,7 +57,7 @@ jobs:
           MAX_ATTEMPTS=3
           # Jobs that ended badly without running a single step.
           ZERO_STEP_JOBS='.jobs[] | select((.steps // []) | length == 0) | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .id'
-          # Jobs that ran steps and then really failed. Re-running the whole run would retry them too.
+          # Jobs that ran steps and then really failed. `gh run rerun --failed` would retry them too.
           # "Swift and hook tests" only gathers the macOS jobs' result, so it runs steps and fails when
           # one of them lost its runner: it is not a failure of its own.
           REAL_FAILURE_JOBS='.jobs[] | select(.name != "Swift and hook tests") | select((.steps // []) | length > 0) | select(.conclusion == "failure" or .conclusion == "timed_out") | .id'
@@ -149,5 +150,5 @@ jobs:
             fi
           fi
 
-          echo "Run $RUN_ID attempt $RUN_ATTEMPT lost its runner ($lost job(s)); re-running."
-          gh run rerun "$RUN_ID"
+          echo "Run $RUN_ID attempt $RUN_ATTEMPT lost its runner ($lost job(s)); re-running the jobs that did not pass."
+          gh run rerun "$RUN_ID" --failed

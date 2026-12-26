@@ -970,9 +970,9 @@ run mac --skip-runner-tests extra
 check "an argument after --skip-runner-tests is a usage error" test "$code" -eq 2
 check "it runs nothing either" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
 
-# (i) Stage groups. The hosted macOS job runs `mac` and the hosted Linux job runs `portable`; together they
-# must be exactly `all`, with no stage in both and none lost. The portable three are pinned by name here, and
-# test-ci-workflows.sh pins which job runs which group.
+# (i) Stage groups. The hosted macOS jobs run `mac` between them and the hosted Linux job runs `portable`;
+# together the two groups must be exactly `all`, with no stage in both and none lost. The portable three are
+# pinned by name here, and test-ci-workflows.sh pins which job runs which group.
 portable_stages="test-check-banned.sh
 test-ci-changes.sh
 test-ci-workflows.sh"

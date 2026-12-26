@@ -126,7 +126,7 @@ cp "$FIX/ann-4001.json" "$FIX/ann-7002.json"
 echo '[]' > "$FIX/ann-7011.json"
 cp "$FIX/ann-4001.json" "$FIX/ann-7012.json"
 # A job that timed out without a step is lost too (710). A job that ran steps and then timed out
-# is a real failure, so a lost job beside it must not trigger a whole-run re-run (720).
+# is a real failure, so a lost job beside it must not trigger a re-run (720).
 cat > "$FIX/jobs-710.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":7101,"run_id":710,"status":"completed","conclusion":"timed_out","name":"Swift and hook tests","steps":[]}]}
 JSON
@@ -295,7 +295,7 @@ run_rerun() {
 expect_rerun() { # description, run id, attempt
   run_rerun "$2" "$3" failure
   if [ "$RC" -eq 0 ] && [ "$(grep -c '^run rerun ' <<<"$CALLS" || true)" -eq 1 ] \
-     && grep -qx "run rerun $2" <<<"$CALLS"; then
+     && grep -qx "run rerun $2 --failed" <<<"$CALLS"; then
     ok "$1"
   else
     bad "$1 (exit $RC, calls: $CALLS)"
@@ -314,7 +314,7 @@ expect_no_calls() { # description, run id, attempt, conclusion
   if [ -z "$CALLS" ]; then ok "$1: makes no API call"; else bad "$1: made API calls: $CALLS"; fi
 }
 
-expect_rerun    "runner loss (real fixture) is re-run, once, the whole run" 48102795418 1
+expect_rerun    "runner loss (real fixture) is re-run, once, only what did not pass" 48102795418 1
 expect_rerun    "runner loss on attempt 2 is re-run again" 48102795418 2
 expect_no_calls "attempt 3 is never re-run (the bound)" 48102795418 3 failure
 expect_no_calls "attempt 7 is never re-run" 48102795418 7 failure
@@ -322,10 +322,10 @@ expect_no_rerun "a real test failure (real fixture) is not re-run" 48094183612 1
 expect_no_rerun "zero steps without the runner-loss note is not re-run" 300 1 failure
 expect_no_rerun "a job that ran steps is not re-run even if a note has the phrase" 400 1 failure
 expect_no_rerun "a skipped job with the phrase is not re-run" 600 1 failure
-expect_no_rerun "a run with a job that ran and failed is not re-run as a whole (mixed case)" 700 1 failure
+expect_no_rerun "a run with a job that ran and failed is not re-run (mixed case)" 700 1 failure
 if grep -q '::notice::' "$TMP/rerun.out"; then ok "the mixed case is reported with a notice"; else bad "no notice for the mixed case: $(cat "$TMP/rerun.out")"; fi
 expect_rerun    "a zero-step job that timed out, with the runner-loss note, is re-run" 710 1
-expect_no_rerun "a job that ran steps and timed out blocks the whole-run re-run, even beside a lost job" 720 1 failure
+expect_no_rerun "a job that ran steps and timed out blocks the re-run, even beside a lost job" 720 1 failure
 if grep -q '::notice::' "$TMP/rerun.out"; then ok "the timed-out mixed case is reported with a notice"; else bad "no notice for the timed-out mixed case: $(cat "$TMP/rerun.out")"; fi
 expect_rerun    "runner loss on the second page of jobs is found" 701 1
 expect_rerun    "the phrase on the second page of annotations is found" 800 1
@@ -463,7 +463,7 @@ else
 fi
 check "the PR numbers are taken as numbers only, not as names" grep -Fq 'pull_requests.*.number' "$RERUN"
 check "only PRs that target this repository are counted" bash -c "grep -Fq 'pull_requests.*.base.repo.id' '$RERUN' && grep -Fq 'github.repository_id' '$RERUN'"
-check_not "re-run uses no --failed flag" grep -Fq -e '--failed' "$TMP/rerun.sh"
+check "the re-run command takes only the jobs that did not pass (--failed)" grep -qx ' *gh run rerun "$RUN_ID" --failed' "$TMP/rerun.sh"
 check_not "no event field is interpolated into a run block" bash -c "
   awk '/^ +run:/ { r = 1 } r && /\\\$\\{\\{/ { print; bad = 1 } END { exit !bad }' '$RERUN'"
 
@@ -865,10 +865,10 @@ while IFS='|' read -r group longest; do
   minutes="$(sed -n "s/^$group|[^|]*|//p" <<<"$matrix_entries")"
   check "the $group part's limit outlasts its longest run plus the run guard's silence limit" outlasts_guard "$minutes" "$longest"
 done <<'TABLE'
-unit|1080
-scripts|873
+unit|1114
+scripts|884
 TABLE
-check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1080
+check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
 # The job's limit covers each part's step limits, with five minutes for the steps that have none
 # (checkout, cache and logs take about a minute).
 # job_covers_steps PARTS_JOB
