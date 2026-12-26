@@ -122,6 +122,27 @@ import Testing
         #expect(UsageLabel.detail(agy, now: clock) == "Stale · 1h ago")
     }
 
+    @Test func usageReadingsPanelShowsCurrentQuotasAndAllThreeAgentResources() throws {
+        let fixtures = soundTempDir("snapshot-usage")
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        let clock = Snapshot.fixtureDate.addingTimeInterval(75)
+        let panel = Snapshot.usageReadingsPanel(now: clock, support: fixtures)
+        #expect(panel.now == clock)
+        #expect(panel.usage.stripLines(now: clock) == [.claude, .codex, .agy])
+        #expect(UsageSource.allCases.allSatisfy { panel.usage.summary(for: $0, now: clock).status == .fresh })
+
+        let agy = panel.usage.summary(for: .agy, now: clock)
+        #expect(agy.quotaSeenAt == clock.addingTimeInterval(-120))
+        #expect(agy.windows.map(\.minutes) == [300, 10_080])
+        #expect(agy.windows.map(\.remainingPercent) == [48, 74])
+        #expect(agy.windows.map(\.resetsAt) == [clock.addingTimeInterval(10_200), clock.addingTimeInterval(345_600)])
+
+        let agents = try #require(panel.resourceSnapshot?.agents)
+        #expect(agents.map(\.agent) == [.claude, .codex, .agy])
+        #expect(agents.allSatisfy { ($0.cpu ?? 0) > 0 && ($0.memory ?? 0) > 0 && ($0.diskIO ?? 0) > 0 })
+        #expect(agents.compactMap(\.diskIO).reduce(0, +) == 100)
+    }
+
     /// The clock is years before both the fixture date and any real run of this test, so a sample
     /// stamped from either one lands in its future.
     @Test func everySampleTimeComesFromThePassedClock() throws {
