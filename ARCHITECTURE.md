@@ -65,7 +65,7 @@ CPU capacity and RAM. Disk I/O is each agent's share of measured agent reads and
 processes may exit between readings, and missing counters are shown as unavailable. The sampler holds
 only its latest baseline of process identities and counters in memory. Closing Usage stops sampling.
 
-Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
+The app ignores an envelope that has a top-level `schema` field. Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan. Before it removes the tool output, the hook also reads the output of a finished `gh pr create` and, when it holds links of created pull requests, adds `opened_pull_requests`: at most five links and no other text of the command or its output (`OpenedPullRequests`, in `BellhopSupport`; Claude Code's `gitOperation` record is not read). The app keeps them in memory per session, each with when a list proved it closed.
 
 The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
@@ -159,8 +159,9 @@ parsing `.git/HEAD`, not by running `git`.
 
 Terminals Bellhop knows how to focus, by bundle id in `Jumper.swift`: Terminal, iTerm2, WezTerm,
 kitty, Ghostty, Warp, and the editors VS Code, VS Code Insiders, VSCodium, Cursor, Windsurf and Zed.
-Terminal and iTerm2 are focused by tab through AppleScript; WezTerm and kitty by pane through their
-CLIs; the rest come forward as an app.
+Terminal and iTerm2 are focused by tab through AppleScript, and WezTerm by pane through its CLI. kitty's
+CLI can focus a pane only when `KITTY_LISTEN_ON` is in Bellhop's own environment, which it isn't when the
+app is opened from Finder. Otherwise kitty comes forward as an app, like the rest.
 
 ### 3.4 External services
 
@@ -170,7 +171,7 @@ requests (uses GitHub CLI)** turns it off.
 
 | Service | What is sent | When |
 |---|---|---|
-| ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
+| ntfy (`https://ntfy.sh`) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
