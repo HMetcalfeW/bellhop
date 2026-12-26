@@ -127,9 +127,9 @@ Bellhop needs no permission to show your sessions. macOS asks the first time you
 needs one:
 
 - **Automation**, to control Terminal or iTerm2 when you jump to a session or start a task.
-- **Files and folders**, when a session runs in Documents, Desktop, Downloads or an external volume.
-  Bellhop reads the project's `.git/HEAD` to show its branch. If you decline, the row has no branch
-  or pull request.
+- **Files and folders**, when a session runs in Documents, Desktop, Downloads or an external or network
+  volume. Bellhop reads the project's `.git/HEAD` to show its branch. If you decline, the row has no
+  branch or pull request.
 - **Media & Apple Music**, when you open the Apple Music tab to choose a sound.
 
 ### What leaves your Mac

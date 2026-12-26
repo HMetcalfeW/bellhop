@@ -369,13 +369,12 @@ The top of the Usage page shows how much of your Mac's CPU, memory and startup d
 row for each agent. The numbers update every two seconds while the page is open, and Bellhop doesn't save
 them.
 
-- **CPU** and **Memory** are shares of the whole Mac. They count the agent and the tools it started.
-  Memory is an estimate.
+- **CPU** and **Memory** are shares of the whole Mac. They count the agent and the tools it started, but
+  can miss a tool that runs only for a moment. Memory is an estimate.
 - **Disk I/O** is the agent's share of what all the agents read and wrote. It doesn't show how busy your
   disk is. **Idle** means none of them read or wrote anything.
 - **—** means Bellhop has no reading yet, or can't get one.
-- **Not detected** means Bellhop found no such agent running. It can miss one started through a wrapper, and
-  tools that run only for a moment.
+- **Not detected** means Bellhop found no such agent running. It can miss one started through a wrapper.
 
 ### Allowances
 
