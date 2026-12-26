@@ -472,7 +472,8 @@ final class IslandController: NSObject {
     init(store: SessionStore, history: HistoryStore, externalStore: ExternalNoticeStore = ExternalNoticeStore(),
          codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage(),
          phoneNotifications: PhoneNotifications? = nil,
-         appearance: IslandAppearance = IslandAppearance(), privacyDefaults: UserDefaults? = nil) {
+         appearance: IslandAppearance = IslandAppearance(), privacyDefaults: UserDefaults? = nil,
+         makeResourceSample: MacResourceMonitor.Factory? = nil) {
         self.store = store
         self.history = history
         self.externalStore = externalStore
@@ -486,7 +487,8 @@ final class IslandController: NSObject {
         ui.usagePage = { [weak ui] usage, now in
             AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
                                costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
-                               costDetailsHighlighted: ui?.hovered == .usageCostDetails))
+                               costDetailsHighlighted: ui?.hovered == .usageCostDetails,
+                               makeResourceSample: makeResourceSample))
         }
         ui.resolveFinderSelection = { [weak self] query in
             let liveFilter = SessionMatch.liveFilterActive(query)

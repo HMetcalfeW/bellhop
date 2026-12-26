@@ -321,7 +321,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let island = IslandController(store: store, history: history, externalStore: externalStore,
                                       taskUsage: usage, phoneNotifications: phoneNotifications,
-                                      appearance: SettingsServices.appearance(), privacyDefaults: .standard)
+                                      appearance: SettingsServices.appearance(), privacyDefaults: .standard,
+                                      makeResourceSample: {
+                                          let sampler = MacResourceSampler()
+                                          return { await sampler.sample() }
+                                      })
         island.externalPeekViewReady = false
         island.harnessStore = .live()
         approval.attach(to: island)
