@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import Bellhop
 
@@ -126,14 +127,23 @@ private final class FakeTransport: SmartHTTP, @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [URLRequest] = []
     private var respond: (URLRequest) throws -> (Int, Data)
+    private var meanwhile: (@MainActor () async -> Void)?
 
     init(_ respond: @escaping (URLRequest) throws -> (Int, Data) = { _ in (500, Data()) }) { self.respond = respond }
 
     var requests: [URLRequest] { lock.withLock { seen } }
     func use(_ respond: @escaping (URLRequest) throws -> (Int, Data)) { lock.withLock { self.respond = respond } }
+    /// Runs once, while the next request is out and before it is answered.
+    func whileOut(_ action: @escaping @MainActor () async -> Void) { lock.withLock { meanwhile = action } }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let handler = lock.withLock { () -> (URLRequest) throws -> (Int, Data) in seen.append(request); return respond }
+        let (handler, action) = lock.withLock {
+            () -> ((URLRequest) throws -> (Int, Data), (@MainActor () async -> Void)?) in
+            seen.append(request)
+            defer { meanwhile = nil }
+            return (respond, meanwhile)
+        }
+        await action?()
         let (status, body) = try handler(request)
         let response = HTTPURLResponse(url: request.url ?? ClaudeAPI.messagesURL, statusCode: status, httpVersion: nil, headerFields: nil)!
         return (body, response)
@@ -166,6 +176,22 @@ private func claudeReply(_ key: String, _ text: String) -> (Int, Data) {
     return (200, (try? JSONSerialization.data(withJSONObject: body)) ?? Data())
 }
 
+/// The test store behind a lock: while locked a read throws `error`, as a locked Keychain's does.
+private final class LockableSecretStore: SecretStore {
+    private let store: MemorySecretStore
+    var locked = false
+    var error: Error = FixtureFailure.refused
+    private(set) var reads = 0
+    init(_ store: MemorySecretStore) { self.store = store }
+    func load() throws -> Data? {
+        reads += 1
+        if locked { throw error }
+        return try store.load()
+    }
+    func save(_ data: Data) throws { try store.save(data) }
+    func delete() throws { try store.delete() }
+}
+
 private func commandReply(_ text: String) -> SmartCommandOutcome {
     .exited(status: 0, output: Data("{\"text\":\"\(text)\"}".utf8))
 }
@@ -187,6 +213,7 @@ private final class Harness {
     let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     let defaults = TempDefaults()
     let secrets = MemorySecretStore()
+    private(set) lazy var keychain = LockableSecretStore(secrets)
     let classifier = FakeClassifier()
     let transport = FakeTransport()
     let clock = ClockBox()
@@ -231,7 +258,7 @@ private final class Harness {
     private func build(makeClassifier: ((SmartClassifierConfig) -> SmartClassifier?)?) -> SmartTextService {
         let fake = classifier
         let service = SmartTextService(
-            store: store, prefs: prefs, secrets: secrets, http: transport, cacheURL: cacheURL,
+            store: store, prefs: prefs, secrets: keychain, http: transport, cacheURL: cacheURL,
             clock: { [clock] in clock.now }, calendar: calendar,
             clipboard: SmartClipboard(read: { [unowned self] in clipboardText },
                                       clearIfHolding: { [unowned self] text in
@@ -1114,6 +1141,336 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 }
 
+// MARK: - A key that cannot be read
+
+@Suite(.serialized) @MainActor struct SmartServiceKeyReadTests {
+    private func liveHarness(refusing status: OSStatus? = nil) -> Harness {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.keychain.locked = true
+        if let status { h.keychain.error = KeychainError.status(status) }
+        return h
+    }
+
+    private func submit(_ h: Harness, _ id: String) {
+        h.ingest("UserPromptSubmit", session: id, extra: ["prompt": "prompt for session \(id) about the island hover"])
+    }
+
+    private func requests(_ h: Harness, from id: String) -> Int {
+        h.classifier.requests.filter { titleOf($0).contains("session \(id)") }.count
+    }
+
+    /// Three prompts that each reach the classifier and get no title back.
+    private func spendAttempts(_ h: Harness, _ id: String) async {
+        for n in 1...3 { await h.prompt("prompt \(n) for session \(id) about the island hover", session: id) }
+    }
+
+    @Test func aSessionKeepsItsAttemptsAndTheDayItsCountThroughUnreadableReads() async {
+        let h = liveHarness(refusing: errSecInteractionNotAllowed)
+        h.start()
+        for n in 1...3 { await h.prompt("prompt \(n) about the island hover") }
+        #expect(h.keychain.reads == 3, "one read a request")
+        #expect(h.service.settingsState.problem == .keyUnreadable)
+        #expect(h.service.requestsToday == 0)
+        #expect(h.file() == nil, "nothing was counted, so nothing was written")
+        h.keychain.locked = false
+        h.clock.advance(5 * 60 + 1)
+        await h.prompt("prompt four about the island hover")
+        #expect(h.title() == "Speed up island hover")
+        #expect(h.transport.requests.count == 1)
+        #expect(h.service.requestsToday == 1)
+    }
+
+    @Test(arguments: [SmartFailure.transport, .server, .badReply])
+    func aRequestThatWasSentStillUsesUpItsAttemptAndCounts(_ failure: SmartFailure) async {
+        let h = Harness()
+        h.classifier.respond { _ in .fail(failure) }
+        h.start()
+        for n in 1...3 { await h.prompt("prompt \(n) about the island hover") }
+        #expect(h.service.requestsToday == 3)
+        h.clock.advance(5 * 60 + 1)
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        await h.prompt("prompt four about the island hover")
+        #expect(h.classifier.requests.count == 3, "its three attempts are spent")
+        #expect(h.title() == nil)
+    }
+
+    @Test(arguments: [(errSecInteractionNotAllowed, "Couldn’t read Keychain key"),
+                      (errSecUserCanceled, "Keychain access denied"), (errSecAuthFailed, "Keychain access denied")])
+    func aTestThatCannotReadTheKeyCostsNothing(_ status: OSStatus, _ reason: String) async {
+        let h = liveHarness(refusing: status)
+        #expect(await h.service.sendTest() == .failed(reason: reason))
+        #expect(h.keychain.reads == 1)
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.service.requestsToday == 0)
+    }
+
+    @Test(arguments: [errSecUserCanceled, errSecAuthFailed])
+    func aRefusedReadIsNotAskedAgain(_ status: OSStatus) async {
+        let h = liveHarness(refusing: status)
+        h.start()
+        await h.prompt("prompt one about the island hover")
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        h.clock.advance(3600)
+        await h.prompt("prompt two about the island hover")
+        await h.prompt("prompt three about the island hover")
+        #expect(h.keychain.reads == 1)
+        #expect(h.service.requestsToday == 0)
+        #expect(h.transport.requests.isEmpty)
+    }
+
+    @Test func aLockedKeychainIsAskedAgain() async {
+        let h = liveHarness(refusing: errSecInteractionNotAllowed)
+        h.start()
+        await h.prompt("prompt one about the island hover")
+        await h.prompt("prompt two about the island hover")
+        #expect(h.keychain.reads == 2)
+        #expect(h.service.settingsState.problem == nil)
+    }
+
+    @Test(arguments: ["a new key", "another model", "another source", "a passing test"])
+    func aRefusalClearsLikeTheOtherStops(_ change: String) async {
+        let h = liveHarness(refusing: errSecUserCanceled)
+        h.start()
+        await h.prompt("prompt one about the island hover")
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        h.keychain.locked = false
+        switch change {
+        case "a new key":
+            h.clipboardText = fakeKey()
+            #expect(h.service.pasteKey())
+            h.service.select(.claudeAPI)
+        case "another model":
+            h.service.setModel("claude-sonnet-5-5")
+        case "another source":
+            h.service.select(.onDevice)
+            h.service.select(.claudeAPI)
+        default:
+            #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        }
+        await h.service.settled()
+        #expect(h.service.settingsState.problem == nil)
+        await h.prompt("prompt two about the island hover")
+        #expect(h.title() == "Speed up island hover")
+    }
+
+    @Test(arguments: ["two titles", "two titles, then the Model page", "the Model page, then two titles"])
+    func aRefusalIsMetByOneReadHoweverManyWereAboutToRead(_ order: String) async {
+        let h = liveHarness(refusing: errSecUserCanceled)
+        h.start("a")
+        h.start("b")
+        if order.hasPrefix("the Model page") { h.service.startLoadingModels() }
+        submit(h, "a")
+        submit(h, "b")
+        if order.hasSuffix("the Model page") { h.service.startLoadingModels() }
+        await h.service.settled()
+        #expect(h.keychain.reads == 1)
+        #expect(h.service.requestsToday == 0)
+        #expect(h.transport.requests.isEmpty)
+        #expect(await h.service.sendTest() == .failed(reason: "Keychain access denied"))
+        #expect(h.keychain.reads == 2, "a click asks once more")
+    }
+
+    @Test func aKeyAllowedDuringATestThatFailsEndsTheStopAndTheFooter() async {
+        let h = liveHarness(refusing: errSecUserCanceled)
+        h.transport.use { _ in (500, Data()) }
+        await h.service.loadModels()
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelKeyDeniedFooter)
+        h.keychain.locked = false
+        #expect(await h.service.sendTest() == .failed(reason: "Server error"))
+        #expect(h.service.settingsState.problem == nil)
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelFooter)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.title() == "Speed up island hover")
+    }
+
+    @Test func waitingPromptsAndARefusedReadTakeNoAttempt() async {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        for id in ["a", "b"] {
+            h.start(id)
+            submit(h, id)
+        }
+        await h.classifier.waitForRequests(2)
+        h.start("c")
+        for n in 1...3 {
+            h.ingest("UserPromptSubmit", session: "c", extra: ["prompt": "waiting prompt \(n) for session c about the hover"])
+        }
+        h.keychain.locked = true
+        h.keychain.error = KeychainError.status(errSecUserCanceled)
+        h.classifier.releaseOldest(.success(""))
+        h.classifier.releaseOldest(.success(""))
+        await h.service.settled()
+        #expect(h.keychain.reads == 3)
+        #expect(requests(h, from: "c") == 0)
+        #expect(h.service.requestsToday == 2)
+        h.keychain.locked = false
+        h.classifier.respond { _ in .reply("") }
+        h.service.setModel("claude-sonnet-5-5")
+        await spendAttempts(h, "c")
+        await h.prompt("prompt 4 for session c about the island hover", session: "c")
+        #expect(requests(h, from: "c") == 3)
+    }
+
+    @Test func threeUnreadableReadsPauseAndTheJobsNeverSentKeepTheirAttempts() async {
+        let h = Harness()
+        h.keychain.locked = true
+        let ids = ["a", "b", "c", "d", "e"]
+        for id in ids { h.start(id) }
+        for id in ids { submit(h, id) }
+        await h.service.settled()
+        #expect(h.keychain.reads == 3, "the pause stops a job already started as well as one still waiting")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.service.requestsToday == 0)
+        #expect(h.service.settingsState.problem == .keyUnreadable)
+        h.keychain.locked = false
+        h.clock.advance(5 * 60 + 1)
+        h.classifier.respond { _ in .reply("") }
+        for id in ["d", "e"] {
+            await spendAttempts(h, id)
+            #expect(requests(h, from: id) == 3, "\(id)")
+        }
+    }
+
+    @Test func aJobThePauseDroppedTookNoAttempt() async {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        for id in ["a", "b", "c", "d", "e"] {
+            h.start(id)
+            submit(h, id)
+        }
+        // Each failure lets the next one out; the third pauses while e still waits.
+        for sent in 2...4 {
+            await h.classifier.waitForRequests(sent)
+            h.classifier.releaseOldest(.failure(.transport))
+        }
+        h.classifier.releaseOldest(.failure(.transport))
+        await h.service.settled()
+        #expect(requests(h, from: "e") == 0)
+        h.clock.advance(5 * 60 + 1)
+        h.classifier.respond { _ in .reply("") }
+        await spendAttempts(h, "e")
+        #expect(requests(h, from: "e") == 3)
+    }
+
+    @Test func requestsStartedTogetherDoNotTakeAFourthAttempt() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("") }
+        h.start()
+        for n in 1...2 { await h.prompt("prompt \(n) about the island hover") }
+        // Both of these are started before either has been sent.
+        for n in 3...4 { h.ingest("UserPromptSubmit", extra: ["prompt": "prompt \(n) about the island hover"]) }
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 3)
+        #expect(h.service.requestsToday == 3)
+    }
+
+    @Test(arguments: [SmartFailure.keyRejected, .modelNotFound])
+    func aReplyToATitleAlreadySentDoesNotReplaceARefusal(_ late: SmartFailure) async throws {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        h.start("a")
+        h.start("b")
+        submit(h, "a")
+        await h.classifier.waitForRequests(1)
+        h.keychain.locked = true
+        h.keychain.error = KeychainError.status(errSecUserCanceled)
+        submit(h, "b")
+        try await mainActorWait { h.service.runningCount == 1 }
+        h.classifier.releaseOldest(.failure(late))
+        await h.service.settled()
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        let reads = h.keychain.reads
+        await h.service.loadModels()
+        #expect(h.keychain.reads == reads)
+    }
+
+    @Test func aRejectedListAlreadyAskedForDoesNotReplaceARefusal() async {
+        let h = Harness()
+        h.transport.use { _ in (401, Data()) }
+        h.start()
+        h.transport.whileOut {
+            h.keychain.locked = true
+            h.keychain.error = KeychainError.status(errSecUserCanceled)
+            submit(h, "a")
+            await h.service.settled()
+        }
+        await h.service.loadModels()
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        let reads = h.keychain.reads
+        h.clock.advance(3600)
+        await h.service.loadModels()
+        #expect(h.keychain.reads == reads)
+    }
+
+    @Test func aSessionThatEndedWhileItsTitleWaitedSendsNothing() async {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        for id in ["a", "b", "c"] {
+            h.start(id)
+            submit(h, id)
+        }
+        await h.classifier.waitForRequests(2)
+        #expect(h.service.waitingCount == 1)
+        h.ingest("SessionEnd", session: "c")
+        h.service.sessionEnded("c")
+        h.classifier.respond { _ in .reply("") }
+        h.classifier.releaseOldest(.success(""))
+        h.classifier.releaseOldest(.success(""))
+        await h.service.settled()
+        #expect(requests(h, from: "c") == 0)
+        #expect(h.service.requestsToday == 2)
+        h.start("c")
+        await spendAttempts(h, "c")
+        await h.prompt("prompt 4 for session c about the island hover", session: "c")
+        #expect(requests(h, from: "c") == 3)
+    }
+
+    @Test func aGoodReadLeavesARejectedKeyStopped() async {
+        let h = Harness()
+        h.classifier.respond { _ in .fail(.keyRejected) }
+        h.start()
+        await h.prompt("prompt one about the island hover")
+        h.classifier.respond { _ in .fail(.server) }
+        #expect(await h.service.sendTest() == .failed(reason: "Server error"))
+        #expect(h.keychain.reads == 2)
+        #expect(h.service.settingsState.problem == .keyRejected)
+    }
+
+    @Test func aGoodReadDoesNotEndAPause() async {
+        let h = Harness()
+        h.classifier.respond { _ in .fail(.server) }
+        h.transport.use { _ in (200, Data(#"{"data":[]}"#.utf8)) }
+        for id in ["a", "b", "c", "d"] { h.start(id) }
+        for id in ["a", "b", "c"] { await h.prompt("prompt for session \(id) about the island hover", session: id) }
+        await h.service.loadModels()
+        #expect(h.keychain.reads == 4)
+        #expect(h.service.settingsState.problem == .notResponding)
+        await h.prompt("prompt for session d about the island hover", session: "d")
+        #expect(h.classifier.requests.count == 3)
+    }
+
+    @Test func atTheDailyCapTheKeyIsNotRead() async {
+        let h = Harness(seed: { url in
+            let file = SmartTitleFile(titles: [:], usage: .init(day: "1970-1-12", count: 499))
+            try? JSONEncoder().encode(file).write(to: url)
+        })
+        h.classifier.respond { _ in .reply("") }
+        h.start("a")
+        h.start("b")
+        submit(h, "a")
+        submit(h, "b")
+        await h.service.settled()
+        #expect(h.keychain.reads == 1)
+        #expect(h.service.requestsToday == 500)
+        #expect(await h.service.sendTest() == .failed(reason: "Daily limit reached"))
+        #expect(h.keychain.reads == 1)
+    }
+}
+
 // MARK: - The breaker and the hard stops
 
 @Suite(.serialized) @MainActor struct SmartServiceStopTests {
@@ -1171,6 +1528,46 @@ private func titleOf(_ request: SmartRequest) -> String {
         await h.prompt("prompt for session b about the island hover", session: "b")
         #expect(h.classifier.requests.count == 4)
         #expect(h.service.settingsState.problem == nil)
+    }
+
+    @Test func aKeyThatCannotBeReadPausesForFiveMinutesRatherThanStopping() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.keychain.locked = true
+        for id in ["a", "b", "c", "d"] { h.start(id) }
+        for id in ["a", "b"] { await h.prompt("prompt for session \(id) about the island hover", session: id) }
+        #expect(h.service.settingsState.problem == nil, "two failures do not pause")
+        await h.prompt("prompt for session c about the island hover", session: "c")
+        #expect(h.service.settingsState.problem == .keyUnreadable)
+        #expect(h.transport.requests.isEmpty)
+        h.keychain.locked = false
+        h.clock.advance(4 * 60)
+        await h.prompt("prompt for session d about the island hover", session: "d")
+        #expect(h.transport.requests.isEmpty, "still paused")
+        h.clock.advance(61)
+        await h.prompt("a second prompt for session d about the island hover", session: "d")
+        #expect(h.transport.requests.count == 1)
+        #expect(h.title("d") == "Speed up island hover")
+        #expect(h.service.settingsState.problem == nil)
+    }
+
+    @Test func aKeyThatIsGoneIsStillRejectedAndStays() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.secrets.data = nil
+        h.start("a")
+        await h.prompt("prompt one about the island hover", session: "a")
+        #expect(h.service.settingsState.problem == .keyRejected)
+        #expect(h.service.requestsToday == 1, "a missing key is still counted")
+        h.clock.advance(3600)
+        #expect(h.service.settingsState.problem == .keyRejected)
+    }
+
+    @Test func theTestRowSaysTheKeyCouldNotBeRead() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.keychain.locked = true
+        #expect(await h.service.sendTest() == .failed(reason: "Couldn’t read Keychain key"))
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.service.settingsState.problem == nil, "one failure is not a stop")
     }
 
     @Test(arguments: [(SmartFailure.keyRejected, SmartProblem.keyRejected),
@@ -1512,33 +1909,22 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.transport.requests.map(\.httpMethod) == ["POST"])
     }
 
-    @Test func aSupersededClassifierCannotReadTheReplacementKey() async throws {
-        var captured: SmartClassifier?
-        let h = Harness(makeClassifier: { config in
-            let classifier = SmartTextService.liveClassifier(config)
-            if captured == nil {
-                // Hold the first classifier before it can acquire a key.
-                captured = classifier
-                return nil
-            }
-            return classifier
-        })
+    @Test func aRequestOvertakenByANewKeyReadsNothingAndIsNotSent() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
         var readsOnMainThread: [Bool] = []
         h.secrets.onLoad = { readsOnMainThread.append(Thread.isMainThread) }
         h.transport.use { _ in claudeReply("title", "Speed up island hover") }
         h.start()
-        await h.prompt(firstPrompt)
-        let stale = try #require(captured)
-        #expect(readsOnMainThread.isEmpty)
-
+        // Started, not yet run: the key is replaced first.
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
         let replacement = fakeKey() + "x"
         h.clipboardText = replacement
         #expect(h.service.pasteKey())
         h.service.select(.claudeAPI)
-
-        #expect(await stale.classify(SmartText.testRequest) == .failure(.keyRejected))
+        await h.service.settled()
         #expect(readsOnMainThread.isEmpty)
         #expect(h.transport.requests.isEmpty)
+        #expect(h.service.requestsToday == 0)
 
         #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
         #expect(readsOnMainThread == [true])
@@ -1614,6 +2000,101 @@ private func titleOf(_ request: SmartRequest) -> String {
         await h.service.loadModels()
         #expect(h.service.modelList == .failed)
         #expect(h.service.settingsState.problem == .keyRejected)
+        #expect(h.service.status == SmartLine("Key rejected", .error))
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.classifier.requests.isEmpty)
+    }
+
+    @Test func aKeyThatCannotBeReadFailsTheListWithoutRejectingTheKey() async {
+        let h = Harness()
+        h.transport.use { [self] _ in list(["claude-next-1"]) }
+        h.keychain.locked = true
+        h.keychain.error = KeychainError.status(errSecInteractionNotAllowed)
+        let changes = h.changes
+        await h.service.loadModels()
+        #expect(h.service.modelList == .keyUnavailable)
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelKeyUnavailableFooter)
+        #expect(h.changes > changes, "the page hears of it")
+        #expect(h.service.settingsState.problem == nil)
+        #expect(h.transport.requests.isEmpty)
+        // Nothing reached the API, so the next visit asks without waiting ten minutes.
+        h.keychain.locked = false
+        await h.service.loadModels()
+        #expect(h.transport.requests.count == 1)
+        #expect(h.service.settingsState.otherModels.map(\.id) == ["claude-next-1"])
+    }
+
+    @Test(arguments: [errSecUserCanceled, errSecAuthFailed])
+    func aRefusedReadOfTheListStopsUntilTheUserAsks(_ status: OSStatus) async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { [self] _ in list(["claude-next-1"]) }
+        h.keychain.locked = true
+        h.keychain.error = KeychainError.status(status)
+        await h.service.loadModels()
+        #expect(h.service.modelList == .keyUnavailable)
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelKeyDeniedFooter)
+        // Later visits to the page read nothing, however long it has been.
+        let reads = h.keychain.reads
+        h.clock.advance(3600)
+        await h.service.loadModels()
+        await h.service.loadModels()
+        #expect(h.keychain.reads == reads)
+        // Only the click asks: a forced load reads nothing either.
+        await h.service.loadModels(force: true)
+        #expect(h.keychain.reads == reads)
+        #expect(await h.service.sendTest() == .failed(reason: "Keychain access denied"))
+        #expect(h.keychain.reads == reads + 1)
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.service.requestsToday == 0)
+    }
+
+    @Test func aRefusalMetByARequestKeepsTheListFromAsking() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.keychain.locked = true
+        h.keychain.error = KeychainError.status(errSecUserCanceled)
+        h.start()
+        await h.prompt("prompt one about the island hover")
+        let reads = h.keychain.reads
+        await h.service.loadModels()
+        #expect(h.keychain.reads == reads)
+        #expect(h.transport.requests.isEmpty)
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelKeyDeniedFooter)
+    }
+
+    @Test(arguments: [errSecInteractionNotAllowed, errSecUserCanceled])
+    func aChangedModelDropsTheKeyFooter(_ status: OSStatus) async {
+        let h = Harness()
+        h.keychain.locked = true
+        h.keychain.error = KeychainError.status(status)
+        await h.service.loadModels()
+        #expect(SmartCopy.modelFooter(h.service.settingsState) != SmartCopy.modelFooter)
+        h.service.setModel("claude-sonnet-5-5")
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelFooter)
+        #expect(h.keychain.reads == 1)
+    }
+
+    @Test func aModelChosenWhileTheListLoadsAfterAnUnreadableReadAsksForItAgain() async {
+        let h = Harness()
+        h.transport.use { [self] _ in list(["claude-next-1"]) }
+        h.keychain.locked = true
+        await h.service.loadModels()
+        h.keychain.locked = false
+        h.transport.whileOut { h.service.setModel("claude-sonnet-5-5") }
+        await h.service.loadModels()
+        #expect(SmartCopy.modelFooter(h.service.settingsState) == SmartCopy.modelFooter)
+        await h.service.loadModels()
+        #expect(h.transport.requests.count == 2)
+        #expect(h.service.settingsState.otherModels.map(\.id) == ["claude-next-1"])
+    }
+
+    @Test func aKeyThatIsGoneLeavesTheListUnasked() async {
+        let h = Harness()
+        h.secrets.data = nil
+        await h.service.loadModels()
+        #expect(h.service.modelList == .notLoaded)
+        #expect(h.transport.requests.isEmpty)
     }
 
     @Test func nothingIsReadWhileTheSourceIsOffOrCustomOrKeyless() async {
@@ -1899,7 +2380,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         let http = FakeTransport()
         func config(_ provider: SmartProvider, path: String? = nil) -> SmartClassifierConfig {
             SmartClassifierConfig(provider: provider, model: "claude-haiku-5-5", commandPath: path, commandModel: "",
-                                  key: { nil }, http: http, onDeviceModel: FakeSystemModel())
+                                  key: nil, http: http, onDeviceModel: FakeSystemModel())
         }
         #expect(SmartTextService.liveClassifier(config(.off)) == nil)
         #expect(SmartTextService.liveClassifier(config(.onDevice)) is OnDeviceClassifier)

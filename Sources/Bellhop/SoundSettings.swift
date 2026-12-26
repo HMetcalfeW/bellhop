@@ -288,6 +288,11 @@ final class SoundSettingsStore {
     /// A transient result for the current setup, kept outside the saved settings.
     var lastSilentSound: SilentSound?
 
+    /// What a launch would read from the settings file as it was last read or written.
+    private var saved = SoundSettings()
+    /// Something in effect here would be gone at the next launch.
+    var hasUnsavedChanges: Bool { settings != saved }
+
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let removeSavedCopy: ((URL) throws -> Void)?
     @ObservationIgnored private let writeSettings: (Data, URL) throws -> Void
@@ -304,17 +309,21 @@ final class SoundSettingsStore {
         let fm = FileManager.default
         guard fm.fileExists(atPath: file.path) else {
             settings = .initial(legacySound: legacySound())
+            // Here and below a failed write loses nothing: the next launch arrives at the same settings.
+            saved = settings
             write()
             return
         }
         if let data = try? Data(contentsOf: file), let loaded = Self.load(data, from: file) {
             settings = loaded.settings
+            saved = settings
             diskRevision = data
             if loaded.recovered, (try? Data(contentsOf: file)) == data { write() }
             return
         }
         Self.setAside(file)
         settings = .initial(legacySound: legacySound())
+        saved = settings
         write()
     }
 
@@ -394,6 +403,9 @@ final class SoundSettingsStore {
                     next = settings
                     next.removeClip(clip.id)
                     next.version = SoundSettings.currentVersion
+                } else {
+                    // The pending record on disk finishes this deletion at the next launch.
+                    saved = next
                 }
                 settings = next
                 write()
@@ -424,6 +436,7 @@ final class SoundSettingsStore {
         guard data != diskRevision else { return false }
         guard let loaded = Self.load(data, from: file) else { throw SavedClipDeletionError.saveFailed }
         settings = loaded.settings
+        saved = settings
         diskRevision = data
         return true
     }
@@ -543,5 +556,8 @@ final class SoundSettingsStore {
         let data = try encoder.encode(settings)
         try writeSettings(data, file)
         diskRevision = data
+        saved = settings
+        // A launch never reads a deletion as pending: it finishes it or drops it.
+        saved.pendingClipDeletionID = nil
     }
 }

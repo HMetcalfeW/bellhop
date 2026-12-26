@@ -1852,10 +1852,12 @@ extension Snapshot {
 
 /// The Smart Titles pages and the root row, with fixed state: nothing is read from this Mac and nothing is sent.
 enum SmartSettingsDemoState: String, CaseIterable {
-    case off, needsKey = "needs-key", ready, tested, rejected, command, commandMissing = "command-missing"
+    case off, needsKey = "needs-key", ready, tested, rejected, unreadableKey = "key-unreadable", command
+    case commandMissing = "command-missing"
     case commandTestFailed = "command-test-failed"
     case keySaved = "key-saved", commandReplacement = "command-replacement"
     case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
+    case modelKeyUnreadable = "model-key-unreadable", modelKeyDenied = "model-key-denied"
     case modelNotFound = "model-not-found"
     case rootReady = "root-ready", rootRejected = "root-rejected"
     case onDevice = "on-device", onDeviceAIOff = "on-device-ai-off", onDeviceNotReady = "on-device-not-ready"
@@ -1875,7 +1877,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
     var route: SettingsRoute {
         switch self {
-        case .model, .modelList, .modelListFailed, .modelBadID, .modelNotFound: .smartModel
+        case .model, .modelList, .modelListFailed, .modelKeyUnreadable, .modelKeyDenied, .modelBadID, .modelNotFound: .smartModel
         case .sent: .smartSent
         case .rootReady, .rootRejected, .rootOnDeviceNotReady, .rootOnDeviceNotResponding: .root
         default: .smart
@@ -1898,13 +1900,15 @@ enum SmartSettingsDemoState: String, CaseIterable {
         case .off: break
         case .needsKey: s.provider = .claudeAPI
         case .keySaved: s.keyStatus = key
-        case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelBadID:
+        case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelKeyUnreadable, .modelKeyDenied, .modelBadID:
             s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 37
         case .tested:
             s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 38
             s.test = .passed(title: "Speed up island hover", seconds: 0.8)
         case .rejected, .rootRejected:
             s.provider = .claudeAPI; s.keyStatus = key; s.problem = .keyRejected; s.requestsToday = 12
+        case .unreadableKey:
+            s.provider = .claudeAPI; s.keyStatus = key; s.problem = .keyUnreadable; s.requestsToday = 12
         case .command:
             s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.commandModel = "haiku"
             s.requestsToday = 9
@@ -1953,6 +1957,8 @@ enum SmartSettingsDemoState: String, CaseIterable {
                 ClaudeModel(id: "claude-3-7-sonnet-20250219", name: "Claude Sonnet 3.7", created: Date(timeIntervalSince1970: 1_740_000_000)),
             ] + SmartModels.builtIn.map { ClaudeModel(id: $0.id, name: $0.name, created: Date(timeIntervalSince1970: 1_760_000_000)) })
         case .modelListFailed: s.modelList = .failed
+        case .modelKeyUnreadable: s.modelList = .keyUnavailable
+        case .modelKeyDenied: s.modelList = .keyUnavailable; s.problem = .keyAccessDenied
         default: break
         }
         return s

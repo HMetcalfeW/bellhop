@@ -89,9 +89,12 @@ Three failures in a row, on any task, pause requests for five minutes; a success
 passing **Send Test Request** ends the run, and a failed test counts toward it. A key that is
 rejected, a model that is not found or cannot take the request, or a command that is missing or not
 executable stops requests until you fix it: paste a new key, pick another model or command, or pass
-**Send Test Request**. The root row shows what stopped, with a dot (amber needs you, red stopped),
-and "Not responding" while paused. A skipped request is not a failure. A model that is busy, or an
-On-Device model that is rate limited, counts as a failure and meets the same pause.
+**Send Test Request**. So does refusing Bellhop access to its key in Keychain: after that the key is read
+again only by **Send Test Request** or after a settings change. A request that can't read the key, as when
+Keychain is locked, isn't sent and doesn't count toward today. The root row shows what stopped, with a
+dot (amber needs you, red stopped). While paused it says "Not responding", or "Couldn’t read Keychain key"
+when that is the cause. A skipped request is not a failure. A model that is busy, or an On-Device model
+that is rate limited, counts as a failure and meets the same pause.
 
 A Custom Command that handles titles but not turn lines (or the reverse) loses only the task it
 fails. After three runs of that task that exit non-zero or return an `error`, with a request of the
