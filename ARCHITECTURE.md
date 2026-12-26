@@ -57,6 +57,14 @@ Claude Code’s estimated session cost requires a separate opt-in. Bellhop recei
 to the Claude session and keeps it in memory. The quota files still contain only quota windows and
 their observation times.
 
+The Usage page samples Mac resources immediately and every two seconds while open. `MacResourceSampler`
+uses Mach host CPU and VM statistics and `statfs` on the startup data volume. It reads the Mac's
+current-user process table through `ProcessTree`, verifies the executable of candidate agents, and
+attributes each child to its nearest recognized agent. CPU and physical footprint use the Mac's total
+CPU capacity and RAM. Disk I/O is each agent's share of measured agent reads and writes. Short-lived
+processes may exit between readings, and missing counters are shown as unavailable. The sampler holds
+only its latest baseline of process identities and counters in memory. Closing Usage stops sampling.
+
 Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan. Before it removes the tool output, the hook also reads the output of a finished `gh pr create` and, when it holds links of created pull requests, adds `opened_pull_requests`: at most five links and no other text of the command or its output (`OpenedPullRequests`, in `BellhopSupport`; Claude Code's `gitOperation` record is not read). The app keeps them in memory per session, each with when a list proved it closed.
 
@@ -111,7 +119,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | Framework | Used for |
 |---|---|
 | Foundation | Everywhere: files, JSON, `Process`, `URLSession` |
-| Darwin | Unix sockets (`socket`, `bind`, `getpeereid`), `sysctl` process table reads, signals, in both the app and the hook |
+| Darwin | Unix sockets (`socket`, `bind`, `getpeereid`), `sysctl` process table reads, signals, in both the app and the hook. The Usage page also uses Mach host statistics, `statfs`, `proc_pidpath` and `proc_pid_rusage` locally through `MacResourceSampler` |
 | SwiftUI | The island, settings and setup views, theme and motion |
 | AppKit | `NSPanel`, `NSStatusItem`, `NSWorkspace`, `NSScreen`, global event monitors, `NSOpenPanel` |
 | Observation | The `@Observable` models |
