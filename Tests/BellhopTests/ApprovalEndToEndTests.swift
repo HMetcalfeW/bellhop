@@ -1005,6 +1005,28 @@ struct LocalApprovalEndToEndTests {
         #expect(h.answers.decisions.map(\.decision) == [.deny])
     }
 
+    // The parser drops a mark that begins a string, so only the hook can tell that something was lost.
+    @Test(arguments: LocalAgent.allCases)
+    func aNameThatBeginsWithAByteOrderMarkCanOnlyBeDeniedAndIsNeverSentToThePhone(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [agent.bucket: true], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent, tool: "Edit", input: editInput(h))
+        var input = editInput(h)
+        input["\u{FEFF}old_string"] = "other"
+        let run = try h.runHook(arguments: agent.arguments, trace: true,
+                                stdin: h.payload(agent, tool: "Edit", input: input))
+        let card = try await h.card(from: run)
+        try #require(!card.canAllow, "\(h.fallbackReport(run))")
+        #expect(!h.path.localApprovals.decide(card.id, .allow), "allow is refused")
+        // The phone policy runs off the main queue, so its answer comes before "nothing was sent" means anything.
+        _ = await approvalEventually {
+            !h.rig.log.events(.approvalSkipped).isEmpty || !h.rig.transport.streamCalls.isEmpty || run.exited != nil
+        }
+        #expect(h.rig.transport.streamCalls.isEmpty && h.rig.transport.published.isEmpty)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        #expect(await run.result().stdout == denyOutput, "\(h.fallbackReport(run))")
+    }
+
     // MARK: Ends with no decision
 
     @Test(arguments: LocalAgent.allCases)

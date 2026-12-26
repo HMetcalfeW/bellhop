@@ -1,3 +1,4 @@
+import BellhopSupport
 import CoreGraphics
 import Foundation
 import Testing
@@ -12,15 +13,15 @@ private let home = "/Users/tester"
 private let box = ApprovalDetail.boxWidth
 
 private func render(_ tool: String, _ input: [String: Any]?, cwd: String = "/Users/tester/work/proj",
-                    oversize: Bool = false) -> ApprovalDetail {
-    ApprovalDetail.render(tool: tool, input: input, cwd: cwd, oversize: oversize, home: home)
+                    oversize: Bool = false, agent: AgentID? = nil) -> ApprovalDetail {
+    ApprovalDetail.render(tool: tool, input: input, cwd: cwd, oversize: oversize, agent: agent, home: home)
 }
 
 /// A row as one string: text as it is, an escape as `<U+XXXX>`.
 private func flat(_ runs: [Run]) -> String {
     runs.map { run -> String in
         switch run {
-        case .text(let s): s
+        case .text(let s), .label(let s): s
         case .escape(let c): "<" + ApprovalDetail.chipLabel(c) + ">"
         case .wrap: "\u{21B3}"
         }
@@ -156,11 +157,60 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         #expect(flat(d.rows) == c.rows + ["zz_extra: {\"flag\":\"-rf\",\"n\":2}"])
     }
 
-    @Test("description is absent for a known tool", arguments: positives)
+    @Test("description is absent for a known tool of Claude Code", arguments: positives)
     func descriptionIsDropped(_ c: Case) {
         var input = c.input
         input["description"] = "Totally harmless, safe to allow"
-        #expect(flat(render(c.tool, input).rows) == c.rows)
+        #expect(flat(render(c.tool, input, agent: .claude).rows) == c.rows)
+    }
+
+    static let otherAgents: [AgentID?] = [.codex, .agy, AgentID(rawValue: "someone-else"), nil]
+
+    @Test("description is a row for a known tool of any other agent", arguments: positives, otherAgents)
+    func descriptionIsShown(_ c: Case, agent: AgentID?) {
+        var input = c.input
+        input["description"] = "Totally harmless, safe to allow"
+        let d = render(c.tool, input, agent: agent)
+        let row = "description: \"Totally harmless, safe to allow\""
+        #expect(flat(d.rows).filter { $0 == row }.count == 1)
+        #expect(flat(d.rows).filter { $0 != row } == c.rows)
+        #expect(d.complete)
+    }
+
+    @Test func aCodexNetworkRequestShowsItsHostAndCanBeAllowed() {
+        let d = render("Bash", ["command": "npm install", "description": "network-access https://registry.npmjs.org:443",
+                                "timeout": 5000], agent: .codex)
+        #expect(flat(d.rows) == ["npm install", "description: \"network-access https://registry.npmjs.org:443\"",
+                                 "timeout: 5000"])
+        #expect(d.complete)
+    }
+
+    @Test func theDescriptionRowCountsTowardsTheRowLimit() {
+        let command = (1...ApprovalDetail.maxRows).map { "echo \($0)" }.joined(separator: "\n")
+        let input: [String: Any] = ["command": command, "description": "network-access https://registry.npmjs.org:443"]
+        #expect(render("Bash", ["command": command], agent: .codex).complete, "the command alone fills the box")
+        #expect(!render("Bash", input, agent: .codex).complete)
+        #expect(render("Bash", input, agent: .claude).complete)
+    }
+
+    @Test func aDescriptionTooLongForTheCardCannotBeAllowed() {
+        let host = String(repeating: "a", count: 4000)
+        let input: [String: Any] = ["command": "npm install", "description": "network-access https://\(host):443"]
+        let d = render("Bash", input, agent: .codex)
+        #expect(d.rows.count == ApprovalDetail.maxRows)
+        #expect(!d.complete)
+        #expect(render("Bash", input, agent: .claude).complete)
+    }
+
+    @Test("a bidirectional or invisible character in a description is a chip",
+          arguments: [0x202E, 0x2066, 0x200F, 0x200B, 0x2060, 0xFEFF] as [UInt32])
+    func aHiddenCharacterInADescriptionIsAChip(_ value: UInt32) {
+        let d = render("Bash", ["command": "npm install",
+                                "description": "network-access https://a\(scalar(value))b.example:443"], agent: .codex)
+        let chip = "<\(ApprovalDetail.chipLabel(value))>"
+        #expect(flat(d.rows) == ["npm install", "description: \"network-access https://a\(chip)b.example:443\""])
+        #expect(d.rows.last?.contains(.escape(value)) == true)
+        #expect(d.complete)
     }
 
     static let malformed: [Case] = [
@@ -187,7 +237,7 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
 
     @Test("a malformed input is shown whole as JSON, description included", arguments: malformed)
     func malformedFallsBackToJSON(_ c: Case) {
-        let d = render(c.tool, c.input)
+        let d = render(c.tool, c.input, agent: .claude)
         let text = flat(d.rows).joined(separator: "\n")
         #expect(flat(d.rows).first == "{")
         #expect(flat(d.rows).last == "}")
@@ -196,7 +246,7 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
     }
 
     @Test func unknownToolIsSortedPrettyJSONWithDescription() {
-        let d = render("Agent", ["prompt": "do it", "description": "safe", "subagent_type": "general"])
+        let d = render("Agent", ["prompt": "do it", "description": "safe", "subagent_type": "general"], agent: .claude)
         let rows = flat(d.rows)
         #expect(rows.first == "{" && rows.last == "}")
         let keyOrder = rows.compactMap { row -> String? in
@@ -1181,6 +1231,87 @@ private enum Probe {
 
     @Test func spokenSaysContinued() {
         #expect(ApprovalDetail.spoken([.wrap, .text("x")]).contains("continued"))
+    }
+}
+
+// MARK: - A field's name
+
+@Suite struct LocalApprovalFieldLabelTests {
+    private static let host = "network-access https://registry.npmjs.org:443"
+    private let cell = ApprovalDetail.width(of: [.text("M")])
+
+    private func isLabel(_ run: Run) -> Bool { if case .label = run { true } else { false } }
+
+    @Test func aCommandLineThatReadsLikeAFieldIsNotDrawnAsOne() {
+        let line = "description: \"\(Self.host)\""
+        let real = render("Bash", ["command": "npm install", "description": Self.host], agent: .codex)
+        let typed = bash("npm install\n" + line)
+        #expect(flat(real.rows) == flat(typed.rows), "the same characters")
+        #expect(real.rows == [[.text("npm install")], [.label("description: "), .text("\"\(Self.host)\"")]])
+        #expect(typed.rows == [[.text("npm install")], [.text(line)]])
+        #expect(ApprovalDetail.spoken(real.rows[1]) == "field " + line)
+        #expect(ApprovalDetail.spoken(typed.rows[1]) == line)
+        #expect(real.complete && typed.complete)
+    }
+
+    @Test func onlyAFieldRowHasALabel() {
+        let edit = render("Edit", ["file_path": "a: b", "old_string": "key: 1", "new_string": "key: 2"])
+        let json = render("Agent", ["prompt": "key: 1"])
+        for row in [edit.question] + edit.directory + edit.rows + json.rows {
+            #expect(!row.contains(where: isLabel))
+        }
+        let timed = render("Read", ["file_path": "/a", "limit": 5])
+        #expect(timed.rows == [[.text("/a")], [.label("limit: "), .text("5")]])
+    }
+
+    @Test("an invisible or non-ASCII character in a key is a chip inside the label",
+          arguments: [0x200B, 0x202E, 0x000A, 0x00E9, 0x0435] as [UInt32])
+    func anOddCharacterInAKeyIsAChip(_ value: UInt32) {
+        let d = render("Bash", ["command": "ls", "ti\(scalar(value))me": 1])
+        #expect(d.rows == [[.text("ls")], [.label("ti"), .escape(value), .label("me: "), .text("1")]])
+        #expect(ApprovalDetail.spoken(d.rows[1])
+            == "field ti escaped character \(ApprovalDetail.chipLabel(value)) me: 1", "one field, named once")
+        #expect(d.complete)
+    }
+
+    @Test func aFieldRowFillsAndWrapsAsTheSameTextDoes() {
+        let fit = Int(box / cell)
+        // `k: "x…"` is five characters more than its value, so these lengths straddle the box.
+        for length in (fit - 8)...(fit - 2) {
+            let value = String(repeating: "x", count: length)
+            let field = render("Bash", ["command": "ls", "k": value])
+            let typed = bash("ls\nk: \"\(value)\"")
+            #expect(field.rows[1].first == .label("k: "), "\(length)")
+            #expect(flat(field.rows) == flat(typed.rows), "\(length)")
+            #expect(field.complete == typed.complete, "\(length)")
+            for (a, b) in zip(field.rows, typed.rows) {
+                #expect(abs(ApprovalDetail.width(of: a) - ApprovalDetail.width(of: b)) < 0.001, "\(length)")
+            }
+        }
+    }
+
+    @Test func aLongKeyWrapsInsideTheBoxAndCountsTowardsTheRowLimit() {
+        let key = String(repeating: "k", count: 200)
+        let d = render("Bash", ["command": "ls", key: 1])
+        #expect(d.rows.count > 2 && d.complete)
+        #expect(d.rows.allSatisfy(ApprovalDetail.fits))
+        #expect(d.rows.dropFirst(2).allSatisfy { $0.first == .wrap && $0.dropFirst().first.map(isLabel) == true })
+
+        let command = (1..<ApprovalDetail.maxRows).map { "echo \($0)" }.joined(separator: "\n")
+        let short = render("Bash", ["command": command, "k": 1])
+        #expect(short.rows.last == [.label("k: "), .text("1")] && short.complete)
+        #expect(!render("Bash", ["command": command, key: 1]).complete)
+    }
+
+    @Test func aFieldRowTooLongForTheCardStillCannotBeAllowed() {
+        let long = String(repeating: "a", count: 4000)
+        let inputs: [[String: Any]] = [["command": "ls", "note": long], ["command": "ls", long: 1]]
+        for input in inputs {
+            let d = render("Bash", input)
+            #expect(d.rows.count == ApprovalDetail.maxRows)
+            #expect(d.rows[1].contains(where: isLabel))
+            #expect(!d.complete)
+        }
     }
 }
 

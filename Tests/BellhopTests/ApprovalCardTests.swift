@@ -60,6 +60,20 @@ private func lines(_ count: Int) -> String { (0..<count).map { "line \($0 + 1)" 
         }
     }
 
+    @Test func theNotShownFixtureHasNoRowsAndOffersNoAllow() throws {
+        let demo = ApprovalDemo.notShown
+        let approval = demo.display(sessions: demo.store.ordered, at: t0)
+        let open = try #require(approval.open)
+        #expect(open.detail.rows.isEmpty)
+        #expect(!open.detail.complete)
+        #expect(!open.canAllow)
+        #expect(approval.userOpened)
+
+        let shown = ApprovalDemo.codex
+        let whole = try #require(shown.display(sessions: shown.store.ordered, at: t0).open)
+        #expect(!whole.detail.rows.isEmpty && whole.canAllow)
+    }
+
     @Test func aSubagentKeepsItsAttributionAndMatchesItsOwnCard() {
         let session = waiting(agentID: "worker")
         let approval = display(request("r1", session: "a", agentID: "worker"))
@@ -285,6 +299,8 @@ private func lines(_ count: Int) -> String { (0..<count).map { "line \($0 + 1)" 
         ("Edit", ["file_path": "Sources/Bellhop/Motion.swift", "old_string": "a = 0.12", "new_string": "a = 0.08\u{200B}"]),
         ("Edit", ["file_path": "notes.md", "old_string": "na\u{EF}ve \u{2014} caf\u{E9}", "new_string": "\u{65E5}\u{672C}\u{8A9E}"]),
         ("Write", ["file_path": "a.txt", "content": lines(6)]),
+        ("Bash", ["command": "npm install", "description": "network-access https://registry.npmjs.org:443"]),
+        ("Bash", ["command": "ls", "time\u{200B}out": 5000, String(repeating: "key ", count: 30): true]),
     ]
 
     private final class Width { var value: CGFloat = 0 }
@@ -327,6 +343,124 @@ private func lines(_ count: Int) -> String { (0..<count).map { "line \($0 + 1)" 
 
     @Test func theTextColumnGivesTheBoxItsMeasuredWidth() async throws {
         #expect(ApprovalLayout.textColumn - 2 * ApprovalLayout.boxHorizontal == ApprovalDetail.boxWidth)
+    }
+
+    /// The brightest red channel of a row drawn on black, 0 to 255.
+    private func brightest(_ runs: [ApprovalDetail.Run], gradient: Bool, contrast: Bool) throws -> Double {
+        let renderer = ImageRenderer(content: ApprovalRowView(runs: runs)
+            .environment(\.islandGradientActive, gradient)
+            .environment(\.bellhopSnapshotContrast, contrast)
+            .background(Color.black))
+        renderer.scale = 2
+        let image = try #require(renderer.cgImage)
+        // Read as sRGB bytes, so a level here is the theme's white opacity times 255.
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try #require(CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let bytes = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        return Double(stride(from: 0, to: image.width * image.height * 4, by: 4).map { bytes[$0] }.max() ?? 0)
+    }
+
+    /// Flat black, a gradient palette, and Increase Contrast, which also flattens a gradient.
+    @Test(arguments: [(false, false), (true, false), (false, true)])
+    func aFieldsNameIsDrawnGreyerThanRequestText(gradient: Bool, contrast: Bool) throws {
+        let text = try brightest([.text("description: ")], gradient: gradient, contrast: contrast)
+        let label = try brightest([.label("description: ")], gradient: gradient, contrast: contrast)
+        #expect(label > 60, "the name is drawn: \(label)")
+        #expect(text - label >= 40, "name \(label) against request text \(text)")
+    }
+}
+
+// MARK: - What a button is called
+
+@MainActor
+@Suite struct ApprovalCardButtonNameTests {
+    init() { _ = TestEnv.support }
+
+    private static let network: [String: Any] = ["command": "npm install",
+                                                 "description": "network-access https://registry.npmjs.org:443"]
+
+    private func name(_ verb: String, _ request: LocalRequest) -> String {
+        ApprovalCardView.buttonName(verb, request)
+    }
+
+    /// The verb and the question, which every name starts with.
+    private func head(_ verb: String, _ request: LocalRequest) -> String {
+        "\(verb) \(ApprovalCardView.spokenQuestion(request))"
+    }
+
+    @Test(arguments: ["Allow", "Deny"])
+    func aRequestOfOneRowIsNamedByIt(_ verb: String) {
+        let one = request("r1", session: "a")
+        #expect(name(verb, one) == head(verb, one) + ", npm test")
+        let none = request("r2", session: "a", oversize: true)
+        #expect(name(verb, none) == head(verb, none) + ", no details")
+    }
+
+    @Test(arguments: [(2, ", and 1 more line"), (3, ", and 2 more lines"), (20, ", and 19 more lines")])
+    func aLongerRequestSaysHowManyRowsFollow(_ count: Int, _ rest: String) {
+        let long = request("r1", session: "a", input: ["command": lines(count)])
+        #expect(long.detail.rows.count == count)
+        #expect(name("Allow", long) == head("Allow", long) + ", line 1" + rest)
+        #expect(name("Deny", long) == head("Deny", long) + ", line 1" + rest)
+    }
+
+    @Test func aNetworkRequestsNameSaysThereIsMoreThanTheCommand() {
+        let network = request("r1", session: "a", agent: "codex", input: Self.network)
+        #expect(name("Allow", network) == head("Allow", network) + ", npm install, and 1 more line")
+    }
+
+    /// The labels VoiceOver finds on the open card.
+    private func labels(_ request: LocalRequest, armed: Bool, expecting: [String]) async -> Set<String> {
+        let ui = IslandUI()
+        ui.approval = ApprovalDisplay(open: request, userOpened: true, armed: armed)
+        let card = ApprovalCardView(request: request, display: ui.approval, session: nil, labels: RowLabels([]),
+                                    ui: ui, referenceDate: nil)
+            .frame(width: 540, height: 300, alignment: .top)
+            .coordinateSpace(name: IslandSpace.name)
+            .environment(\.bellhopSnapshot, true)
+            .transformEnvironment(\.accessibilityEnabled) { $0 = true }
+        let host = NSHostingView(rootView: card)
+        host.frame = CGRect(x: 0, y: 0, width: 540, height: 300)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+
+        func found() -> Set<String> {
+            var nodes = NSAccessibility.unignoredChildrenForOnlyChild(from: host).compactMap { $0 as? NSObject }
+            var visited: Set<ObjectIdentifier> = []
+            var labels: Set<String> = []
+            while let node = nodes.popLast() {
+                guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+                func value(_ name: String) -> Any? {
+                    let selector = NSSelectorFromString(name)
+                    return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+                }
+                if let label = value("accessibilityLabel") as? String { labels.insert(label) }
+                let children = value("accessibilityChildren") as? [Any] ?? []
+                nodes += NSAccessibility.unignoredChildren(from: children).compactMap { $0 as? NSObject }
+            }
+            return labels
+        }
+        // Main-queue turns until the tree is built. Bounded, so a missing label fails instead of hanging.
+        for _ in 0..<200 where !found().isSuperset(of: expecting) {
+            host.layoutSubtreeIfNeeded()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        return found()
+    }
+
+    @Test(arguments: [true, false])
+    func bothButtonsOfTheCardCarryThoseNames(armed: Bool) async {
+        let network = request("r1", session: "a", agent: "codex", input: Self.network)
+        let expected = ["Deny", "Allow"].map { head($0, network) + ", npm install, and 1 more line" }
+        let found = await labels(network, armed: armed, expecting: expected)
+        for label in expected { #expect(found.contains(label), "\(label) in \(found.sorted())") }
     }
 }
 
@@ -654,13 +788,13 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
 
     private final class IdealWidth { var value: CGFloat = 0 }
 
-    @Test func theTooLongNoticeIsOneRowInTheTextColumn() {
-        let width = NSAttributedString(string: ApprovalCardView.tooLongNotice,
+    @Test func theNotWholeNoticeIsOneRowInTheTextColumn() {
+        let width = NSAttributedString(string: ApprovalCardView.notWholeNotice,
                                        attributes: [.font: NSFont.systemFont(ofSize: ApprovalLayout.noticeSize)]).size().width
         #expect(width <= ApprovalLayout.textColumn - 8, "\(width) against \(ApprovalLayout.textColumn)")
         // The width SwiftUI's own Text asks for, which is what lineLimit(1) would truncate.
         let ideal = IdealWidth()
-        let view = Text(ApprovalCardView.tooLongNotice).font(.system(size: ApprovalLayout.noticeSize)).fixedSize()
+        let view = Text(ApprovalCardView.notWholeNotice).font(.system(size: ApprovalLayout.noticeSize)).fixedSize()
             .background(GeometryReader { proxy in
                 ideal.value = proxy.size.width
                 return Color.clear
@@ -668,16 +802,16 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         _ = ImageRenderer(content: view).cgImage
         #expect(ideal.value > 0)
         #expect(ideal.value <= ApprovalLayout.textColumn - 8, "drawn \(ideal.value) against \(ApprovalLayout.textColumn)")
-        #expect(ApprovalCardView.tooLongNotice.contains("denied"))
-        #expect(ApprovalCardView.tooLongNotice.contains("terminal"))
+        #expect(ApprovalCardView.notWholeNotice.contains("denied"))
+        #expect(ApprovalCardView.notWholeNotice.contains("terminal"))
     }
 
     @Test func voiceOverReadsTheSameNoticeAsTheCardDraws() {
         let whole = request("r1", session: "a")
         let cut = request("r2", session: "a", tool: "Write",
                           input: ["file_path": "f.txt", "content": lines(ApprovalDetail.maxRows + 10)])
-        #expect(!ApprovalCardView.spokenDetail(whole).contains(ApprovalCardView.tooLongNotice))
-        #expect(ApprovalCardView.spokenDetail(cut).hasSuffix(ApprovalCardView.tooLongNotice))
+        #expect(!ApprovalCardView.spokenDetail(whole).contains(ApprovalCardView.notWholeNotice))
+        #expect(ApprovalCardView.spokenDetail(cut).hasSuffix(ApprovalCardView.notWholeNotice))
     }
 
     @Test(arguments: [0, 1, 3])

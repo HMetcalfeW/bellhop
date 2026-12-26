@@ -316,6 +316,10 @@ enum Snapshot {
             Shot(name: $0.fileName, store: $0.store(now: referenceDate), history: noHistory, mode: $0.mode, peek: $0.peek,
                  hover: $0.hover, notices: $0.notices, approval: $0)
         }
+        shots.append(Shot(name: "17-approval-codex-network-gradient",
+                          store: ApprovalDemo.codexNetwork.store(now: referenceDate), history: noHistory,
+                          mode: .expanded, approval: .codexNetwork,
+                          appearance: AppearancePreferences(palette: .dune)))
         shots += SignalDemo.allCases.map {
             Shot(name: $0.fileName, store: inlineStore(now: referenceDate), history: noHistory, mode: $0.mode,
                  referenceDate: referenceDate, signals: $0)
@@ -2097,7 +2101,8 @@ struct StateLegend: View {
 /// is read from this Mac, and no shot shows a real request.
 enum ApprovalDemo: String, CaseIterable {
     case armed, unarmed, hoverOpened = "hover-opened", longCommand = "long-command", tooLong = "too-long"
-    case editEscape = "edit-escape", queue, codex, peek, highlighted
+    case notShown = "not-shown"
+    case editEscape = "edit-escape", queue, codex, codexNetwork = "codex-network", peek, highlighted
     case longTitle = "long-title", realNotch = "real-notch", contrast = "increase-contrast"
     case notification = "notification", notificationReview = "notification-open", notificationTooLong = "notification-too-long"
     case notificationRealNotch = "notification-open-real-notch", notificationLongTitle = "notification-open-long-title"
@@ -2148,7 +2153,8 @@ enum ApprovalDemo: String, CaseIterable {
             LocalRequest(id: "r\(i)", agent: spec.session.agent, sessionID: spec.session.id, agentID: nil, tool: spec.tool,
                          cwd: spec.session.cwd,
                          detail: ApprovalDetail.render(tool: spec.tool, input: spec.input, cwd: spec.session.cwd,
-                                                       oversize: false, home: Snapshot.demoRoot.path),
+                                                       oversize: spec.input == nil, agent: AgentID(rawValue: spec.session.agent),
+                                                       home: Snapshot.demoRoot.path),
                          offeredAt: -spec.age, inputDigest: spec.input.flatMap(canonicalDigest))
         }
         let queues = ApprovalQueues(requests: requests)
@@ -2213,7 +2219,7 @@ enum ApprovalDemo: String, CaseIterable {
         case .tooLong: [Self.fixtures, Self.notchSession]
         case .editEscape: [Self.motion, Self.notchSession]
         case .queue: [Self.retry, Self.hero.waiting, Self.notchSession.waiting]
-        case .codex: [Self.notchSession.waiting, Self.retry.working]
+        case .codex, .codexNetwork, .notShown: [Self.notchSession.waiting, Self.retry.working]
         case .longTitle: [Self.refactor, Self.notchSession]
         case .notification, .notificationReview, .notificationTooLong, .notificationRealNotch, .notificationLongTitle:
             [notificationFixtureSession, Self.retry]
@@ -2232,6 +2238,8 @@ enum ApprovalDemo: String, CaseIterable {
             [RequestSpec(session: Self.fixtures, tool: "Write",
                          input: ["file_path": "Tests/Fixtures/sessions.json",
                                  "content": (1...30).map { "{ \"session\": \($0) }" }.joined(separator: "\n")], age: 9)]
+        case .notShown:
+            [RequestSpec(session: Self.notchSession, tool: "Bash", input: nil, age: 31)]
         case .editEscape:
             [RequestSpec(session: Self.motion, tool: "Edit",
                          input: ["file_path": "Sources/Bellhop/Motion.swift",
@@ -2245,6 +2253,10 @@ enum ApprovalDemo: String, CaseIterable {
                          input: ["file_path": "src/Hero.tsx", "old_string": "ease: 0.4", "new_string": "ease: 0.6"], age: 4)]
         case .codex:
             [RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31)]
+        case .codexNetwork:
+            [RequestSpec(session: Self.notchSession, tool: "Bash",
+                         input: ["command": "npm install", "description": "network-access https://registry.npmjs.org:443"],
+                         age: 31)]
         case .longTitle:
             [RequestSpec(session: Self.refactor, tool: "Bash", input: ["command": Self.longLine], age: 6)]
         case .notification, .notificationReview, .notificationLongTitle:
