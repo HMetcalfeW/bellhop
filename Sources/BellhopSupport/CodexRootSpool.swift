@@ -73,7 +73,8 @@ public enum CodexRootSpool {
 }
 
 public enum CodexSpool {
-    public enum Failure: Error { case busy }
+    /// `wait` is what the try that found the lock taken was given.
+    public enum Failure: Error { case busy(wait: Duration) }
 
     private static let pendingDirectory = ".codex-pending"
     /// Locked shared by every write, so ids do not wait on each other. A hook or app still running that
@@ -140,7 +141,7 @@ public enum CodexSpool {
                 ($1.time, $1.endsSession ? 1 : 0, $1.file.lastPathComponent)
         }
         var held: Set<String> = []
-        var busy = false
+        var busy: Failure?
         var failure: Error?
         // After one busy id the rest get a single try each, or the waits add up on a queue other work shares.
         var wait = Duration.milliseconds(25)
@@ -155,17 +156,17 @@ public enum CodexSpool {
                     try CodexRootSpool.save(next.envelope, at: target, wait: wait)
                 }
                 try FileManager.default.removeItem(at: next.file)
-            } catch Failure.busy {
+            } catch let Failure.busy(used) {
                 held.insert(next.id.lowercased())
-                busy = true
-                foundBusy(wait)
+                busy = .busy(wait: used)
+                foundBusy(used)
                 wait = .zero
             } catch {
                 held.insert(next.id.lowercased())
                 failure = failure ?? error
             }
         }
-        if busy { throw Failure.busy }
+        if let busy { throw busy }
         if let failure { throw failure }
     }
 
@@ -273,15 +274,16 @@ public enum CodexSpool {
         // Give concurrent hooks a chance to finish their write without using up the time
         // the hook has to forward the event to the running app. One deadline covers both locks.
         let deadline = ContinuousClock.now + wait
-        let folder = try lock(directory.appendingPathComponent(folderLock), LOCK_SH, until: deadline)
-        defer { close(folder) }
-        let slot = try lock(lockFile(for: file), LOCK_EX, until: deadline)
-        defer { close(slot) }
+        let folder = try lock(directory.appendingPathComponent(folderLock), LOCK_SH, until: deadline, wait: wait)
+        defer { unlock(folder) }
+        let slot = try lock(lockFile(for: file), LOCK_EX, until: deadline, wait: wait)
+        defer { unlock(slot) }
         try body()
     }
 
-    /// The caller closes the returned descriptor, which releases the lock.
-    private static func lock(_ file: URL, _ operation: Int32, until deadline: ContinuousClock.Instant) throws -> Int32 {
+    /// The caller passes the returned descriptor to `unlock`.
+    private static func lock(_ file: URL, _ operation: Int32, until deadline: ContinuousClock.Instant,
+                             wait: Duration) throws -> Int32 {
         let descriptor = open(file.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         while flock(descriptor, operation | LOCK_NB) != 0 {
@@ -292,11 +294,17 @@ public enum CodexSpool {
             }
             guard ContinuousClock.now < deadline else {
                 close(descriptor)
-                throw Failure.busy
+                throw Failure.busy(wait: wait)
             }
             usleep(2_000)
         }
         return descriptor
+    }
+
+    /// Closing alone can leave the lock taken: a process being spawned shares the descriptor until it execs.
+    private static func unlock(_ descriptor: Int32) {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
     }
 
     static func write(_ envelope: [String: Any], to file: URL) throws {

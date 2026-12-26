@@ -4,7 +4,8 @@ import Testing
 @testable import Bellhop
 @testable import BellhopSupport
 
-// "foobar" is in lock slot 8, "a" in slot 12, "b" in slot 5 and "c" in slot 18, so no two share a lock.
+// "foobar" is in lock slot 8, "a" in slot 12, "b" in slot 5, "c" in slot 18 and "d" in slot 19, so no two
+// share a lock.
 @Suite struct CodexSpoolTests {
     private struct Folder {
         let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -144,6 +145,41 @@ import Testing
         _ = try Lock(whole)
     }
 
+    /// A process being spawned shares the lock descriptors until it execs. The duplicates stand in for it.
+    @Test(arguments: [false, true])
+    func aSharedDescriptorDoesNotKeepALockTaken(bodyThrows: Bool) throws {
+        struct Stop: Error {}
+        let folder = try Folder()
+        defer { folder.clean() }
+        let locks = [folder.spool.appendingPathComponent(".codex-root-spool.lock"),
+                     CodexSpool.lockFile(for: folder.file("a"))]
+        var shared: [Int32] = []
+        defer { shared.forEach { close($0) } }
+        let write = {
+            try CodexSpool.withLock(for: folder.file("a"), wait: .zero) {
+                shared = locks.flatMap(Self.duplicates(of:))
+                if bodyThrows { throw Stop() }
+            }
+        }
+
+        if bodyThrows { #expect(throws: Stop.self) { try write() } } else { try write() }
+
+        #expect(shared.count == 2)
+        for lock in locks { _ = try Lock(lock) }
+    }
+
+    /// A duplicate of each descriptor this process has open on `file`.
+    private static func duplicates(of file: URL) -> [Int32] {
+        var wanted = stat()
+        guard stat(file.path, &wanted) == 0 else { return [] }
+        // Find them all before duplicating, or the scan reaches its own duplicates.
+        let matches = (0..<getdtablesize()).filter { descriptor in
+            var found = stat()
+            return fstat(descriptor, &found) == 0 && found.st_dev == wanted.st_dev && found.st_ino == wanted.st_ino
+        }
+        return matches.map { dup($0) }
+    }
+
     // MARK: - Recovery
 
     @Test(arguments: [
@@ -235,22 +271,20 @@ import Testing
             try CodexSpool.save(agentEnvelope("PreToolUse", session: "root", agent: "codex", ts: 3,
                                               extra: ["agent_id": "foobar"]), in: folder.spool, home: folder.home)
         }
+        // A root's again, so each kind of save has a try that must not wait.
+        try folder.deferEvent("SessionStart", "d", at: 4)
         let waiting = try folder.pending()
-        try folder.deferEvent("SessionStart", "b", at: 4)
-        let root = try Lock(CodexSpool.lockFile(for: folder.file("a")))
-        let worker = try Lock(CodexSpool.lockFile(for: folder.file("foobar")))
-        defer {
-            root.release()
-            worker.release()
-        }
+        try folder.deferEvent("SessionStart", "b", at: 5)
+        let locks = try ["a", "foobar", "d"].map { try Lock(CodexSpool.lockFile(for: folder.file($0))) }
+        defer { locks.forEach { $0.release() } }
         var waits: [Duration] = []
 
         #expect(throws: CodexSpool.Failure.self) {
             try CodexSpool.recover(in: folder.spool, home: folder.home) { waits.append($0) }
         }
 
-        #expect(waits == [.milliseconds(25), .zero])
-        #expect(folder.timestamp(of: "b") == at(4))
+        #expect(waits == [.milliseconds(25), .zero, .zero])
+        #expect(folder.timestamp(of: "b") == at(5))
         #expect(try folder.pending() == waiting)
     }
 
