@@ -178,6 +178,9 @@ struct ApprovalRowView: View {
         case .text(let text):
             Text(text).font(Self.font).foregroundStyle(color).fixedSize()
                 .frame(width: ApprovalDetail.textWidth(text), alignment: .leading)
+        case .label(let text):
+            Text(text).font(Self.font).foregroundStyle(Theme.approvalFieldName).fixedSize()
+                .frame(width: ApprovalDetail.textWidth(text), alignment: .leading)
         case .escape(let code):
             Text(ApprovalDetail.chipLabel(code))
                 .font(Self.font)
@@ -377,7 +380,7 @@ struct ApprovalCardView: View {
         var display: String {
             runs.map { run in
                 switch run {
-                case .text(let text): text
+                case .text(let text), .label(let text): text
                 case .escape(let code): "‹\(ApprovalDetail.chipLabel(code))›"
                 case .wrap: ApprovalDetail.wrapGlyph
                 }
@@ -467,7 +470,7 @@ struct ApprovalCardView: View {
             detailBox
                 .padding(.top, ApprovalLayout.boxGap)
             if !request.detail.complete {
-                Text(Self.tooLongNotice)
+                Text(Self.notWholeNotice)
                     .font(.system(size: ApprovalLayout.noticeSize))
                     .foregroundStyle(Theme.text2)
                     .lineLimit(1)
@@ -501,7 +504,7 @@ struct ApprovalCardView: View {
 
     /// Why Allow is missing, in plain words and on one row (`ApprovalLayout.noticeSize` in the text
     /// column). VoiceOver says the same words.
-    static let tooLongNotice = "Too long to show in full, so it can only be denied or answered in the terminal"
+    static let notWholeNotice = "Can’t be shown in full, so it can only be denied or answered in the terminal"
 
     var elapsed: Elapsed? { display.since[request.id].map { Elapsed(since: $0, referenceDate: referenceDate) } }
 
@@ -599,17 +602,15 @@ struct ApprovalCardView: View {
 
     @ViewBuilder
     private func buttons(armed: Bool) -> some View {
-        let spoken = Self.spokenQuestion(request)
-        let first = request.detail.rows.first.map(ApprovalDetail.spoken) ?? "no details"
         let deny = IslandTarget.approval(.deny(request.id))
         let allow = IslandTarget.approval(.allow(request.id))
         HStack(spacing: 8) {
             Self.control(ApprovalButton(label: "Deny", key: "⌘D", style: .deny, hot: ui.hovered == deny),
-                         target: deny, armed: armed, label: "Deny \(spoken), \(first)")
+                         target: deny, armed: armed, label: Self.buttonName("Deny", request))
                 .modifier(VoiceOverFocus(focus: $focus, element: .deny, live: !snapshot))
             if request.canAllow {
                 Self.control(ApprovalButton(label: "Allow", key: "⌘↩", style: .allow, hot: ui.hovered == allow),
-                             target: allow, armed: armed, label: "Allow \(spoken), \(first)")
+                             target: allow, armed: armed, label: Self.buttonName("Allow", request))
                     .modifier(VoiceOverFocus(focus: $focus, element: .allow, live: !snapshot))
             }
         }
@@ -641,6 +642,16 @@ struct ApprovalCardView: View {
         return spoken
     }
 
+    /// A button's name for VoiceOver: what it does, the question, the first detail row and how many
+    /// rows follow it, so that a longer request is not taken for its first line.
+    static func buttonName(_ verb: String, _ request: LocalRequest) -> String {
+        let rows = request.detail.rows
+        let first = rows.first.map(ApprovalDetail.spoken) ?? "no details"
+        let rest = rows.count - 1
+        let more = rest > 0 ? ", and \(rest) more \(rest == 1 ? "line" : "lines")" : ""
+        return "\(verb) \(spokenQuestion(request)), \(first)\(more)"
+    }
+
     private var summary: String {
         let directory = request.detail.directory.map(ApprovalDetail.spoken).joined(separator: " ")
         let position = position.map { $0.count > 1 ? "Request \($0.index) of \($0.count) in this session." : "" } ?? ""
@@ -651,7 +662,7 @@ struct ApprovalCardView: View {
 
     static func spokenDetail(_ request: LocalRequest) -> String {
         let rows = request.detail.rows.map(ApprovalDetail.spoken).joined(separator: ". ")
-        return request.detail.complete ? rows : rows + ". " + Self.tooLongNotice
+        return request.detail.complete ? rows : rows + ". " + Self.notWholeNotice
     }
 }
 

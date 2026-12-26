@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import CoreText
 import Foundation
 
@@ -20,6 +21,10 @@ struct ApprovalDetail: Equatable {
         /// Drawn as itself: printable ASCII, left-to-right letters and digits, and up to two
         /// combining marks after one.
         case text(String)
+        /// A field's name, with its colon and space, which the view draws in a Theme grey. It is made
+        /// only from an input's key, so a line of a command that reads like a field does not look like
+        /// one.
+        case label(String)
         /// A scalar that is not drawn as itself; the view draws a chip with its code.
         case escape(UInt32)
         /// The first run of a row that is the rest of a line that did not fit: the view draws
@@ -61,13 +66,19 @@ struct ApprovalDetail: Equatable {
     /// The code a chip shows, and what VoiceOver says after "escaped character".
     static func chipLabel(_ code: UInt32) -> String { String(format: "U+%04X", code) }
 
-    /// A row as VoiceOver reads it: text as it is, each escape as "escaped character U+200B".
+    /// A row as VoiceOver reads it: text as it is, a field's name after "field", each escape as
+    /// "escaped character U+200B".
     static func spoken(_ runs: [Run]) -> String {
-        runs.map { run -> String in
+        var named = false
+        return runs.map { run -> String in
             switch run {
-            case .text(let s): s
-            case .escape(let c): " escaped character \(chipLabel(c)) "
-            case .wrap: " continued "
+            case .text(let s): return s
+            case .label(let s):
+                // An escape splits a name into two runs; it is still one field.
+                defer { named = true }
+                return named ? s : "field " + s
+            case .escape(let c): return " escaped character \(chipLabel(c)) "
+            case .wrap: return " continued "
             }
         }.joined()
     }
@@ -94,7 +105,7 @@ struct ApprovalDetail: Equatable {
     static func width(of runs: [Run]) -> CGFloat {
         runs.reduce(0) { total, run in
             switch run {
-            case .text(let s): total + textWidth(s)
+            case .text(let s), .label(let s): total + textWidth(s)
             case .escape(let c): total + chipWidth(c)
             case .wrap: total + wrapWidth
             }
@@ -111,7 +122,7 @@ struct ApprovalDetail: Equatable {
         var high: CGFloat = 0
         for run in runs {
             switch run {
-            case .text(let s):
+            case .text(let s), .label(let s):
                 let line = CTLineCreateWithAttributedString(attributed(s))
                 let ink = CTLineGetImageBounds(line, nil)
                 if !ink.isNull, !ink.isEmpty {
@@ -152,10 +163,14 @@ struct ApprovalDetail: Equatable {
 
     // MARK: Render
 
-    /// Never throws and never drops a field. Input that is not the known shape of its tool is
-    /// shown as sorted, pretty-printed JSON, and an input that cannot be read at all is not
-    /// allowable. `home` is written `~` at the front of the directory.
-    static func render(tool: String, input: [String: Any]?, cwd: String, oversize: Bool,
+    /// Never throws. One field of a readable input can be left out: for Claude Code, a known
+    /// tool's `description`, which is the agent's own prose and could be written to persuade. For
+    /// every other `agent`, and for nil, it is a row like any other key the tool's shape does not
+    /// use, because Codex names the host of a network request only there. Input that is not the
+    /// known shape of its tool is shown as sorted, pretty-printed JSON, `description` included,
+    /// and an input that cannot be read at all is not allowable. `home` is written `~` at the
+    /// front of the directory.
+    static func render(tool: String, input: [String: Any]?, cwd: String, oversize: Bool, agent: AgentID? = nil,
                        home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> ApprovalDetail {
         var measure = Measurer()
         var overflow = oversize
@@ -173,7 +188,7 @@ struct ApprovalDetail: Equatable {
 
         var detail = Builder(limit: maxRows, asciiOnly: asciiOnly)
         if let input, !oversize {
-            if !fill(&detail, tool: tool, input: input, measure: &measure) { overflow = true }
+            if !fill(&detail, tool: tool, input: input, agent: agent, measure: &measure) { overflow = true }
         }
 
         overflow = overflow || detail.overflow || directoryBuilder.overflow
@@ -349,9 +364,10 @@ struct ApprovalDetail: Equatable {
 
     // MARK: Units, rows and wrapping
 
-    /// What layout places: a cluster of text drawn as itself, or one escape.
+    /// What layout places: a cluster of text drawn as itself (in a field's name or not), or one escape.
     enum Unit: Hashable {
         case text(String)
+        case label(String)
         case escape(UInt32)
     }
 
@@ -364,6 +380,12 @@ struct ApprovalDetail: Equatable {
                     out[out.count - 1] = .text(before + s)
                 } else {
                     out.append(.text(s))
+                }
+            case .label(let s):
+                if case .label(let before)? = out.last {
+                    out[out.count - 1] = .label(before + s)
+                } else {
+                    out.append(.label(s))
                 }
             case .escape(let c):
                 out.append(.escape(c))
@@ -448,7 +470,7 @@ struct ApprovalDetail: Equatable {
             if let known = cache[unit] { return known }
             let w: CGFloat
             switch unit {
-            case .text(let s): w = ApprovalDetail.textWidth(s)
+            case .text(let s), .label(let s): w = ApprovalDetail.textWidth(s)
             case .escape(let c): w = ApprovalDetail.chipWidth(c)
             }
             cache[unit] = w
@@ -469,8 +491,9 @@ struct ApprovalDetail: Equatable {
         }
 
         /// One line of text, wrapped into rows. `prefix` is Bellhop's own ASCII (`+ `, `in `);
-        /// spaces at the end of `text` are chips, so a line cannot end in blank that looks empty.
-        mutating func add(prefix: String = "", _ text: String, measure: inout Measurer) {
+        /// `field` is an input's key, drawn as a label before the text; spaces at the end of `text`
+        /// are chips, so a line cannot end in blank that looks empty.
+        mutating func add(prefix: String = "", field: String? = nil, _ text: String, measure: inout Measurer) {
             if overflow { return }
             var units = ApprovalDetail.units(text, asciiOnly: asciiOnly)
             var end = units.count
@@ -478,7 +501,13 @@ struct ApprovalDetail: Equatable {
                 end -= 1
                 units[end] = .escape(0x20)
             }
-            layout(prefix.unicodeScalars.map { .text(String($0)) } + units, measure: &measure)
+            // The name goes through the same allowlist as the text, so an odd character in it is a chip.
+            let name: [Unit] = field.map { key in
+                ApprovalDetail.units(key + ": ", asciiOnly: asciiOnly).map { unit -> Unit in
+                    if case .text(let s) = unit { .label(s) } else { unit }
+                }
+            } ?? []
+            layout(prefix.unicodeScalars.map { .text(String($0)) } + name + units, measure: &measure)
         }
 
         /// Fills a row until the next cluster would pass the box, by the sum of the clusters'
@@ -513,14 +542,17 @@ struct ApprovalDetail: Equatable {
 
     // MARK: The tools
 
-    /// A piece of text for the detail box. `prefix` starts every line of it.
+    /// A piece of text for the detail box. `prefix` starts every line of it; `field` is the key of a
+    /// field row.
     private struct Piece {
         let prefix: String
+        let field: String?
         let text: String
         let multiline: Bool
 
-        init(_ text: String, prefix: String = "", multiline: Bool = false) {
+        init(_ text: String, prefix: String = "", field: String? = nil, multiline: Bool = false) {
             self.prefix = prefix
+            self.field = field
             self.text = text
             self.multiline = multiline
         }
@@ -533,14 +565,15 @@ struct ApprovalDetail: Equatable {
     }
 
     /// Writes the detail rows; false when the input cannot be shown whole.
-    private static func fill(_ builder: inout Builder, tool: String, input: [String: Any],
+    private static func fill(_ builder: inout Builder, tool: String, input: [String: Any], agent: AgentID?,
                              measure: inout Measurer) -> Bool {
         var pieces: [Piece]
         if let plan = plan(tool: tool, input: input) {
             pieces = plan.pieces
-            for key in input.keys.sorted() where !plan.used.contains(key) && key != "description" {
+            for key in input.keys.sorted()
+            where !plan.used.contains(key) && !(key == "description" && agent == .claude) {
                 guard let json = compactJSON(input[key]) else { return false }
-                pieces.append(Piece("\(key): \(json)"))
+                pieces.append(Piece(json, field: key))
             }
         } else {
             guard let json = prettyJSON(input) else { return false }
@@ -552,7 +585,7 @@ struct ApprovalDetail: Equatable {
                 lines = piece.text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
                     .map { String(String.UnicodeScalarView($0)) }
             }
-            for line in lines { builder.add(prefix: piece.prefix, line, measure: &measure) }
+            for line in lines { builder.add(prefix: piece.prefix, field: piece.field, line, measure: &measure) }
         }
         return true
     }

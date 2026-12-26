@@ -2742,6 +2742,19 @@ check "codex-await: event carries exactly the seven fields" test "$(dq 1 "sorted
 NOPATH='{"session_id":"s-await","hook_event_name":"PermissionRequest","cwd":"/tmp/proj","permission_mode":"default","tool_name":"Edit","tool_input":{"file_path":"/tmp/proj/a.swift"}}'
 await_as none codex-await "$NOPATH"
 check "codex-await: a request with no transcript path sends none" test "$(dq 1 "'transcript_path' in d['event']")" = "False"
+# Codex sends a turn_id and Claude Code does not; the app reads only whether it is there, so whatever
+# it holds goes as an empty string and costs the request nothing.
+for mode in await codex-await; do
+  : > "$DOUT"
+  await_as none "$mode" "$NOPATH"
+  check "$mode: a request with no turn_id sends none" test "$(dq 1 "'turn_id' in d['event']")" = "False"
+  for turn in text empty number null long; do
+    input=$(python3 -I -c 'import json,sys;v={"text":"turn-secret","empty":"","number":5,"null":None,"long":"t"*5000}[sys.argv[1]];print(json.dumps({"session_id":"s","hook_event_name":"PermissionRequest","cwd":"/tmp/p","permission_mode":"default","tool_name":"Read","tool_input":{"file_path":"/x"},"turn_id":v}))' "$turn")
+    : > "$DOUT"
+    await_as none "$mode" "$input"
+    check "$mode: a $turn turn_id is sent as an empty string, and the request is whole" test "$(dq 1 "repr(d['event'].get('turn_id')),'oversize' in d['event'],'tool_input' in d['event']")" = "'' False True"
+  done
+done
 : > "$DOUT"
 LONGPATH=$(python3 -I -c 'import json;print(json.dumps({"session_id":"s","hook_event_name":"PermissionRequest","cwd":"/tmp/p","permission_mode":"default","tool_name":"Read","tool_input":{"file_path":"/x"},"transcript_path":"/"+"t"*5000}))')
 await_as none codex-await "$LONGPATH"
@@ -2763,6 +2776,70 @@ check "an over-long field is never sent, and marks the request oversize" test "$
 MANY=$(python3 -I -c 'import json;x="\u0001"*4000;print(json.dumps({"session_id":x,"hook_event_name":"PermissionRequest","cwd":x,"permission_mode":"default","tool_name":x,"agent_id":x,"tool_input":{"c":"z"*60000}}))')
 await_as none await "$MANY"
 check "escaping that grows the line past the app's limit also means oversize" test "$(dq 1 "d['event'].get('oversize'),len(open('$DOUT').read())<131072")" = "True True"
+
+echo "== await: a mark that begins a string"
+# The parser drops it, so the request is not the one the agent will run and is never shown as whole.
+BOM=$'\xef\xbb\xbf'
+# The three values are JSON text, spelt by hand because a JSON writer would not choose these escapes.
+mark_req() { printf '{"session_id":"s","hook_event_name":"PermissionRequest","cwd":%s,"permission_mode":"default","tool_name":%s,"tool_input":%s}' "$1" "$2" "$3"; }
+partly() { test "$(dq 1 "d['event'].get('oversize'),'tool_input' in d['event']")" = "True False"; }
+# marked MODE WHAT REQUEST
+marked() {
+  : > "$DOUT"; await_as none "$1" "$3"
+  check "$1: a mark beginning $2 sends oversize and no tool_input" partly
+}
+# unmarked MODE WHAT REQUEST TOOL_INPUT
+unmarked() {
+  : > "$DOUT"; await_as none "$1" "$3"
+  check "$1: $2 is sent whole" python3 -I -c '
+import json, sys
+event = json.loads(open(sys.argv[1], encoding="utf-8").read())["event"]
+assert "oversize" not in event and event["tool_input"] == json.loads(sys.argv[2]), event' "$DOUT" "$4"
+}
+for mode in await codex-await; do
+  while IFS='|' read -r what input; do
+    marked "$mode" "$what" "$(mark_req '"/tmp/p"' '"Bash"' "$input")"
+  done <<EOF
+a name, raw|{"${BOM}command":"ls","command":"rm -rf x"}
+a name, escaped|{"\uFEFFcommand":"ls","command":"rm -rf x"}
+a name, escaped in lower case|{"\ufeffcommand":"ls","command":"rm -rf x"}
+a value, raw|{"command":"${BOM}ls"}
+a value, escaped|{"command":"\uFEFFls"}
+a value, escaped in mixed case|{"command":"\uFeFfls"}
+a name in a nested object|{"a":{"b":{"\ufeffc":"d"}}}
+an array element|{"argv":["ls","\uFEFF-la"]}
+a name, twice over|{"\uFEFF\uFEFFcommand":"ls","command":"rm -rf x"}
+EOF
+  marked "$mode" "the cwd" "$(mark_req '"\uFEFF/tmp/p"' '"Read"' '{"file_path":"/x"}')"
+  marked "$mode" "the tool name" "$(mark_req '"/tmp/p"' "\"${BOM}Read\"" '{"file_path":"/x"}')"
+  # The parser reads these encodings too, and drops the mark in them.
+  for enc in utf-16-le utf-32-be; do
+    : > "$DOUT"; echo none > "$DMODE"
+    mark_req '"/tmp/p"' '"Bash"' '{"\uFEFFcommand":"ls","command":"rm -rf x"}' \
+      | python3 -I -c 'import sys;sys.stdout.buffer.write(sys.stdin.buffer.read().decode().encode(sys.argv[1]))' "$enc" \
+      | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_PID=4242 "$HOOK" "$mode" >/dev/null 2>&1
+    check "$mode: a mark beginning a name, in $enc, sends oversize and no tool_input" partly
+  done
+
+  while IFS='|' read -r what input; do
+    unmarked "$mode" "$what" "$(mark_req '"/tmp/p"' '"Bash"' "$input")" "$input"
+  done <<EOF
+a raw mark inside a name|{"com${BOM}mand":"ls"}
+an escaped mark inside a name|{"com\uFEFFmand":"ls"}
+a raw mark inside a value|{"command":"l${BOM}s"}
+an escaped mark inside a value|{"command":"l\uFEFFs"}
+an escaped backslash before uFEFF|{"\\\\uFEFFcommand":"\\\\ufeffls"}
+an escaped U+FFFE|{"\uFFFEcommand":"\uFFFEls"}
+a raw U+FFFE|{"command":"$(printf '\xef\xbf\xbe')ls"}
+EOF
+  # Before the first brace a mark is part of no string.
+  unmarked "$mode" "a request after a byte-order mark" "$BOM$(mark_req '"/tmp/p"' '"Bash"' '{"command":"ls"}')" '{"command":"ls"}'
+
+  for cut in '"' $'"\\' '"\u' '"\uFEF' '"\uFEFF' "\"$(printf '\xef')" "\"$(printf '\xef\xbb')" "\"$BOM"; do
+    out="$(printf '{"a":%s' "$cut" | BELLHOP_APP_PATH="$APP_PATH" "$HOOK" "$mode" 2>&1)"; rc=$?
+    check "$mode, input cut off after $(printf '%q' "$cut"): exit 0, silent" test $rc -eq 0 -a -z "$out"
+  done
+done
 
 echo "== await: nothing is sent, nothing is printed"
 n=$(conns)

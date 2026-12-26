@@ -50,6 +50,7 @@ enum Await {
         alarm(paths.alarmSeconds)
 
         let input = FileHandle.standardInput.readDataToEndOfFile()
+        let partial = mayLoseAMark(input)
         guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
               payload["hook_event_name"] as? String == "PermissionRequest"
         else { exit(0) }
@@ -59,7 +60,7 @@ enum Await {
         else { fail(.initialPeer, environment: env) }
 
         let (pid, tty) = agentProcess(environment: env)
-        guard let line = request(agent: agent, pid: pid, tty: tty, payload: payload),
+        guard let line = request(agent: agent, pid: pid, tty: tty, payload: payload, partial: partial),
               writeAll(fd, line)
         else { fail(.requestWrite, environment: env) }
         guard let reply = readReply(fd) else { fail(.replyRead, environment: env) }
@@ -116,14 +117,30 @@ enum Await {
 
     // MARK: Pure parts
 
-    /// One request line, newline-terminated, or nil when it cannot be built.
-    static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any]) -> Data? {
+    /// Whether parsing `json` may drop a U+FEFF. `JSONSerialization` drops one that begins a string,
+    /// so a name can take another's place and a value can read as one it is not. A quote inside a
+    /// string, followed by a mark, matches too, which only refuses more. The parser also reads UTF-16
+    /// and UTF-32, which this cannot search, and both always hold a zero byte.
+    static func mayLoseAMark(_ json: Data) -> Bool {
+        let afterQuotes = json.split(separator: UInt8(ascii: "\""), omittingEmptySubsequences: false).dropFirst()
+        return json.contains(0) || afterQuotes.contains { text in
+            text.starts(with: [0xEF, 0xBB, 0xBF])
+                || String(decoding: text.prefix(6), as: UTF8.self).lowercased() == #"\ufeff"#
+        }
+    }
+
+    /// One request line, newline-terminated, or nil when it cannot be built. A `partial` payload
+    /// lost something in parsing, so it is sent as an oversize one is.
+    static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any], partial: Bool) -> Data? {
         var event: [String: Any] = [:]
-        var oversize = false
+        var oversize = partial
         for key in eventFields(for: agent) {
             guard let text = payload[key] as? String else { continue }
             if text.count > fieldLimit { oversize = true } else { event[key] = text }
         }
+        // Codex sends a `turn_id` and Claude Code does not, whichever command the hook was run with. The
+        // app reads only whether it is there, so the value is not sent.
+        if payload["turn_id"] != nil { event["turn_id"] = "" }
         if let toolInput = payload["tool_input"] {
             let size = (try? JSONSerialization.data(withJSONObject: toolInput, options: [.fragmentsAllowed]))?.count
             if let size, size <= inputLimit { event["tool_input"] = toolInput } else { oversize = true }
