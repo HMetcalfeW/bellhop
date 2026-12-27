@@ -50,10 +50,11 @@ enum Await {
         alarm(paths.alarmSeconds)
 
         let input = FileHandle.standardInput.readDataToEndOfFile()
-        let partial = mayLoseAMark(input)
-        guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
+        guard let parsed = try? JSONSerialization.jsonObject(with: input),
+              let payload = parsed as? [String: Any],
               payload["hook_event_name"] as? String == "PermissionRequest"
         else { exit(0) }
+        let partial = mayLoseAMark(input) || losesARepeatedName(input, parsed: parsed)
 
         guard let fd = connect(to: paths.decisionSocketPath) else { exit(0) }
         guard let peer = verifiedPeer(fd, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath)
@@ -127,6 +128,35 @@ enum Await {
             text.starts(with: [0xEF, 0xBB, 0xBF])
                 || String(decoding: text.prefix(6), as: UTF8.self).lowercased() == #"\ufeff"#
         }
+    }
+
+    /// Whether parsing `json` into `parsed` dropped a repeated name. `JSONSerialization` keeps the
+    /// first of two and most parsers keep the last, so what is left may not be what runs. Outside
+    /// strings, JSON has one colon for each name.
+    static func losesARepeatedName(_ json: Data, parsed: Any) -> Bool {
+        var colons = 0
+        var inString = false
+        var escaped = false
+        for byte in json {
+            if escaped {
+                escaped = false
+            } else if byte == UInt8(ascii: "\"") {
+                inString.toggle()
+            } else if inString {
+                escaped = byte == UInt8(ascii: "\\")
+            } else if byte == UInt8(ascii: ":") {
+                colons += 1
+            }
+        }
+        return colons != nameCount(parsed)
+    }
+
+    /// Counted on the parser's own objects: a Swift dictionary holds canonically equivalent names,
+    /// such as "K" and U+212A, as one.
+    private static func nameCount(_ value: Any) -> Int {
+        if let object = value as? NSDictionary { return object.allValues.reduce(object.count) { $0 + nameCount($1) } }
+        if let array = value as? NSArray { return array.reduce(0) { $0 + nameCount($1) } }
+        return 0
     }
 
     /// One request line, newline-terminated, or nil when it cannot be built. A `partial` payload

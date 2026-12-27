@@ -2783,12 +2783,12 @@ BOM=$'\xef\xbb\xbf'
 # The three values are JSON text, spelt by hand because a JSON writer would not choose these escapes.
 mark_req() { printf '{"session_id":"s","hook_event_name":"PermissionRequest","cwd":%s,"permission_mode":"default","tool_name":%s,"tool_input":%s}' "$1" "$2" "$3"; }
 partly() { test "$(dq 1 "d['event'].get('oversize'),'tool_input' in d['event']")" = "True False"; }
-# marked MODE WHAT REQUEST
+# marked MODE WHAT REQUEST: sent in part
 marked() {
   : > "$DOUT"; await_as none "$1" "$3"
-  check "$1: a mark beginning $2 sends oversize and no tool_input" partly
+  check "$1: $2 sends oversize and no tool_input" partly
 }
-# unmarked MODE WHAT REQUEST TOOL_INPUT
+# unmarked MODE WHAT REQUEST TOOL_INPUT: sent whole
 unmarked() {
   : > "$DOUT"; await_as none "$1" "$3"
   check "$1: $2 is sent whole" python3 -I -c '
@@ -2798,7 +2798,7 @@ assert "oversize" not in event and event["tool_input"] == json.loads(sys.argv[2]
 }
 for mode in await codex-await; do
   while IFS='|' read -r what input; do
-    marked "$mode" "$what" "$(mark_req '"/tmp/p"' '"Bash"' "$input")"
+    marked "$mode" "a mark beginning $what" "$(mark_req '"/tmp/p"' '"Bash"' "$input")"
   done <<EOF
 a name, raw|{"${BOM}command":"ls","command":"rm -rf x"}
 a name, escaped|{"\uFEFFcommand":"ls","command":"rm -rf x"}
@@ -2810,8 +2810,8 @@ a name in a nested object|{"a":{"b":{"\ufeffc":"d"}}}
 an array element|{"argv":["ls","\uFEFF-la"]}
 a name, twice over|{"\uFEFF\uFEFFcommand":"ls","command":"rm -rf x"}
 EOF
-  marked "$mode" "the cwd" "$(mark_req '"\uFEFF/tmp/p"' '"Read"' '{"file_path":"/x"}')"
-  marked "$mode" "the tool name" "$(mark_req '"/tmp/p"' "\"${BOM}Read\"" '{"file_path":"/x"}')"
+  marked "$mode" "a mark beginning the cwd" "$(mark_req '"\uFEFF/tmp/p"' '"Read"' '{"file_path":"/x"}')"
+  marked "$mode" "a mark beginning the tool name" "$(mark_req '"/tmp/p"' "\"${BOM}Read\"" '{"file_path":"/x"}')"
   # The parser reads these encodings too, and drops the mark in them.
   for enc in utf-16-le utf-32-be; do
     : > "$DOUT"; echo none > "$DMODE"
@@ -2839,6 +2839,36 @@ EOF
     out="$(printf '{"a":%s' "$cut" | BELLHOP_APP_PATH="$APP_PATH" "$HOOK" "$mode" 2>&1)"; rc=$?
     check "$mode, input cut off after $(printf '%q' "$cut"): exit 0, silent" test $rc -eq 0 -a -z "$out"
   done
+done
+
+echo "== await: a repeated name"
+# The parser keeps the first of the two, and whatever runs the request may keep the last.
+for mode in await codex-await; do
+  while IFS='|' read -r what input; do
+    marked "$mode" "$what" "$(mark_req '"/tmp/p"' '"Bash"' "$input")"
+  done <<'EOF'
+a repeated name|{"command":"ls","command":"rm -rf x"}
+a name repeated with an escape|{"command":"ls","comm\u0061nd":"rm -rf x"}
+a name repeated in a nested object|{"a":{"b":{"c":1,"c":2}}}
+a name repeated in an object inside an array|{"edits":[{"old":"a"},{"old":"a","old":"b"}]}
+a name repeated with equal values|{"command":"ls","command":"ls"}
+a repeated empty name|{"":1,"":2}
+EOF
+  marked "$mode" "a repeated tool_name" "$(mark_req '"/tmp/p"' '"Read","tool_name":"Bash"' '{"command":"ls"}')"
+  marked "$mode" "a repeated tool_input" "$(mark_req '"/tmp/p"' '"Bash"' '{"command":"ls"},"tool_input":{"command":"rm -rf x"}')"
+
+  while IFS='|' read -r what input; do
+    unmarked "$mode" "$what" "$(mark_req '"/tmp/p"' '"Bash"' "$input")" "$input"
+  done <<'EOF'
+colons inside names and values|{"a:b":"c:d","::":":"}
+escaped quotes beside colons|{"say \":\"":"\":\":\""}
+names and values that end in a backslash|{"dir:\\":"C:\\","\\\":":":\\\\"}
+one name in different objects|{"a":{"name":1},"b":{"name":2},"c":[{"name":3},{"name":3}],"name":4}
+empty objects and arrays|{"o":{},"a":[],"deep":[[{}],{"x":[]}]}
+names that are only canonically equivalent|{"K":1,"\u212a":2,"\u00e9":3,"e\u0301":4}
+EOF
+  spaced=$'{ "command"\t:\r\n "ls" ,\n"more"\n:\n{ "a" : [ ] } }'
+  unmarked "$mode" "a request with space around its colons" "$(mark_req '"/tmp/p"' '"Bash"' "$spaced")" "$spaced"
 done
 
 echo "== await: nothing is sent, nothing is printed"
