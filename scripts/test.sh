@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
 #   scripts/test.sh                       everything (the same as `all`); what scripts/gate.sh and a local run use
-#   scripts/test.sh mac                   every stage except the three portable ones: what the hosted macOS job runs
+#   scripts/test.sh mac                   every stage except the three portable ones: what runs on macOS
+#   scripts/test.sh mac --skip-runner-tests
+#                                         `mac` without test-entry and hang-guard, which test only this script and
+#                                         scripts/hang-guard.sh; for a pull request that changes nothing they read
+#                                         (scripts/ci-changes.sh decides). Every other run keeps them.
+#   scripts/test.sh scripts [--skip-runner-tests]
+#                                         `mac` without the Swift tests
 #   scripts/test.sh portable              only check-banned, ci-workflows and ci-changes: no swift, nothing macOS-only,
 #                                         so the hosted Linux job "Static checks" runs it
 #   scripts/test.sh unit                  Swift tests only
@@ -12,9 +18,13 @@
 #    ci-workflows, ci-changes, test-entry, hang-guard)
 #
 # `mac` and `portable` together are exactly `all`, with no stage in both: the three portable stages test
-# scripts that behave the same on Linux (and already run there), so the macOS job skips them, while every
+# scripts that behave the same on Linux (and already run there), so the macOS jobs leave them out, while every
 # stage that tests a script run on macOS in production stays in `mac`. A new stage belongs to `mac` unless
-# it is proven on a hosted Linux runner. scripts/test-test-entry.sh pins both lists.
+# it is proven on a hosted Linux runner.
+#
+# `unit` and `scripts` together are exactly `mac`, with no stage in both: the hosted workflow runs one
+# macOS job for each, so a stage of `mac` that is in neither never runs there.
+# scripts/test-test-entry.sh pins these lists.
 #
 # Every script stage, and swift test, runs under scripts/hang-guard.sh as a background job whose
 # output goes through a fifo to tee, so that a signal sent to this script alone is acted on at once.
@@ -38,10 +48,11 @@
 # `FooBar`, against the id Swift Testing prints, `Module.Suite/test()`.
 #
 # The Swift stage also fails unless each pass has a "Test run with N tests" line that says "passed"
-# with N of at least 1, and the two counts add up to at least a floor: BELLHOP_TEST_MIN_TESTS
-# (default 2000, at least 1; the full run is over 3,000). A focused run (--filter) is one process
-# with a floor of 1. A run that prints a failed count fails. This catches the Command Line Tools trap
-# where `swift test` passes having run nothing.
+# with N of at least that pass's floor (see default_floor_a and default_floor_b below).
+# BELLHOP_TEST_MIN_TESTS (at least 1) replaces both with one floor on the sum of the two counts, and
+# each pass then needs only 1. A focused run (--filter) is one process with a floor of 1. A run that
+# prints a failed count fails. This catches the Command Line Tools trap where `swift test` passes
+# having run nothing.
 #
 # Homes: every stage runs under a throwaway HOME, CFFIXED_USER_HOME, BELLHOP_HOME and CODEX_HOME in
 # a temp dir that is removed on exit, so a run never reads the owner's ~/.claude or ~/.codex.
@@ -72,27 +83,46 @@
 # is detached; a removal that still fails prints one warning and never changes the exit status.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage="Usage: scripts/test.sh [all|mac|portable|unit|hook] [--filter PATTERN, unit only]"
+usage="Usage: scripts/test.sh [all|mac|portable|unit|hook|scripts] [--filter PATTERN, unit only] [--skip-runner-tests, mac and scripts only]"
 what="${1:-all}"
 [ $# -eq 0 ] || shift
 filter=()
+skip_runner_tests=0
 if [ "${1:-}" = --filter ]; then
   [ -n "${2:-}" ] && [ "$what" = unit ] || { echo "Usage: scripts/test.sh unit --filter PATTERN" >&2; exit 2; }
   filter=(--filter "$2")
   shift 2
+elif [ "${1:-}" = --skip-runner-tests ]; then
+  # An argument and not a variable, so that nothing inherited can leave stages out of a run.
+  [ "$what" = mac ] || [ "$what" = scripts ] || { echo "Usage: scripts/test.sh mac|scripts --skip-runner-tests" >&2; exit 2; }
+  skip_runner_tests=1
+  shift
 fi
 [ $# -eq 0 ] || { echo "$usage" >&2; exit 2; }
-case "$what" in all|mac|portable|unit|hook) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$what" in all|mac|portable|unit|hook|scripts) ;; *) echo "$usage" >&2; exit 2 ;; esac
 # Which groups of stages this run covers.
 run_swift=0 run_hook=0 run_mac=0 run_portable=0
 case "$what" in all|mac|unit) run_swift=1 ;; esac
-case "$what" in all|mac|hook) run_hook=1 ;; esac
-case "$what" in all|mac) run_mac=1 ;; esac
+case "$what" in all|mac|hook|scripts) run_hook=1 ;; esac
+case "$what" in all|mac|scripts) run_mac=1 ;; esac
 case "$what" in all|portable) run_portable=1 ;; esac
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
 swift_cmd="${BELLHOP_TEST_SWIFT:-swift}"
 stages="${BELLHOP_TEST_STAGE_DIR:-scripts}"
-min_tests="${BELLHOP_TEST_MIN_TESTS:-2000}"
+# The default floors of the two passes of a full run, about 10% under what each runs in CI, so that a
+# pass which loses most of its tests fails even when the other one is large. To choose new ones, take N
+# from the "swift test pass A ran N tests" line (and pass B's) of a recent hosted run on main and round
+# 0.9 * N down.
+default_floor_a=6200
+default_floor_b=560
+floor_a=1
+floor_b=1
+min_tests="${BELLHOP_TEST_MIN_TESTS:-}"
+if [ -z "$min_tests" ]; then
+  floor_a=$default_floor_a
+  floor_b=$default_floor_b
+  min_tests=$((floor_a + floor_b))
+fi
 case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number of at least 1" >&2; exit 2 ;; esac
 [ "$((10#$min_tests))" -ge 1 ] || { echo "BELLHOP_TEST_MIN_TESTS must be a number of at least 1" >&2; exit 2; }
 [ ${#filter[@]} -eq 0 ] || min_tests=1
@@ -255,6 +285,7 @@ fi
 
 failed=()
 summary=()
+left_out=()
 
 record() { # NAME STATUS SECONDS
   echo "== $1: $2 ($3s)"
@@ -273,6 +304,11 @@ skip_stage() { # NAME REASON
   echo "== $1: NOT RUN ($2)"
   summary+=("$(printf '%-8s %5s   %s' 'NOT RUN' - "$1")")
   failed+=("$1")
+}
+leave_out() { # NAME: a stage skipped on request is shown, and is not a failure
+  echo "== $1: SKIPPED (--skip-runner-tests)"
+  summary+=("$(printf '%-8s %5s   %s' SKIPPED - "$1")")
+  left_out+=("$1")
 }
 
 # A message on its own line even when swift's last output had no trailing newline.
@@ -476,7 +512,8 @@ PY
 # One swift test process, streamed to the terminal and kept in a temp file to read the count from.
 # swift_pass SLOT LABEL MIN SHOW_FLOOR SWIFT_TEST_ARGS...: the result goes in the pass_* slot. Returns
 # non-zero, with pass_failure set, when the process failed, printed no passing count line or ran
-# fewer than MIN tests. SHOW_FLOOR=1 puts the floor in the count message, for a run that is one process.
+# fewer than MIN tests. SHOW_FLOOR=1 puts the floor in the count message. Only a focused run (--filter)
+# asks for that: it is one process, and its floor is always 1.
 swift_pass() {
   local i="$1" label="$2" min="$3" show_floor="$4" code count last
   shift 4
@@ -529,9 +566,11 @@ swift_pass() {
   if [ "$count" -lt "$min" ]; then
     pass_failure[i]="$label exited 0 but ran fewer tests than the configured minimum."
     if [ "$show_floor" -eq 1 ]; then
-      note "FAIL: $label ran $count tests, below the floor of $min (BELLHOP_TEST_MIN_TESTS)"
-    else
+      note "FAIL: $label ran $count tests, below the floor of $min"
+    elif [ "$count" -eq 0 ]; then
       note "FAIL: $label ran $count tests: a pass that runs nothing is not a pass"
+    else
+      note "FAIL: $label ran $count tests, below its floor of $min (the default floors in scripts/test.sh)"
     fi
     return 1
   fi
@@ -565,9 +604,9 @@ unit_stage() {
     return "$a"
   fi
   note "swift test pass A: every test except the suites in $blocking_list"
-  swift_pass 0 "swift test pass A" 1 0 --skip "$blocking_regex" || a=1
+  swift_pass 0 "swift test pass A" "$floor_a" 0 --skip "$blocking_regex" || a=1
   note "swift test pass B: only the suites in $blocking_list, one test at a time"
-  swift_pass 1 "swift test pass B" 1 0 --no-parallel --filter "$blocking_regex" || b=1
+  swift_pass 1 "swift test pass B" "$floor_b" 0 --no-parallel --filter "$blocking_regex" || b=1
   if [ "$a" -ne 0 ] || [ "$b" -ne 0 ]; then
     swift_failure="$(join_pass_failures)"
     return 1
@@ -639,8 +678,13 @@ if [ "$run_portable" -eq 1 ]; then
   stage "ci-changes" guarded_stage bash "$stages/test-ci-changes.sh"
 fi
 if [ "$run_mac" -eq 1 ]; then
-  stage "test-entry" guarded_stage bash "$stages/test-test-entry.sh"
-  stage "hang-guard" guarded_stage bash "$stages/test-hang-guard.sh"
+  if [ "$skip_runner_tests" -eq 1 ]; then
+    leave_out "test-entry"
+    leave_out "hang-guard"
+  else
+    stage "test-entry" guarded_stage bash "$stages/test-test-entry.sh"
+    stage "hang-guard" guarded_stage bash "$stages/test-hang-guard.sh"
+  fi
 fi
 
 echo
@@ -655,4 +699,10 @@ if [ ${#failed[@]} -gt 0 ]; then
   fi
   exit 1
 fi
-echo "all stages passed"
+if [ ${#left_out[@]} -gt 0 ]; then
+  names=""
+  for n in "${left_out[@]}"; do names="${names:+$names, }$n"; done
+  echo "all stages that ran passed; skipped: $names"
+else
+  echo "all stages passed"
+fi
