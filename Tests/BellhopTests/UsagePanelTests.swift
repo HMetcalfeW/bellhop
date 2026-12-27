@@ -165,6 +165,71 @@ import Testing
         #expect(label == "Usage. Claude. No reading yet. From the status line or an enabled idle check. Codex. 0% remaining. 5h.")
     }
 
+    @MainActor @Test func resourcesOnlyFooterRendersTheSameBandAsAQuotaFooter() {
+        let usage = testUsage(claude: .absent, codex: false, agy: .absent)
+        func height(opensUsage: Bool) -> CGFloat {
+            NSHostingView(rootView: UsageStrip(usage: usage, now: now, opensUsage: opensUsage)
+                .frame(width: Metrics.expandedWidth)).fittingSize.height
+        }
+        #expect(UsageStrip.accessibilityLabel([], now: now) == "Usage. Mac resources.")
+        #expect(UsageStrip.accessibilityLabel([], now: now, hasCosts: true) == "Usage.")
+        #expect(height(opensUsage: false) == UsageStrip.height(lines: 0))
+        #expect(height(opensUsage: true) == UsageStrip.height(lines: 0, opensUsage: true))
+        usage.showCodex = true
+        #expect(height(opensUsage: true) == UsageStrip.height(lines: 1))
+    }
+
+    @MainActor @Test func resourcesOnlyPanelOmitsProviderRowsOnlyWhenEveryProviderAndCostsAreOff() throws {
+        let support = soundTempDir("resources-only-panel")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .absent, agyStatus: .absent, showCodex: false)
+        func height() -> CGFloat {
+            NSHostingView(rootView: UsagePanel(usage: usage, now: now)
+                .frame(width: Metrics.expandedWidth)).fittingSize.height
+        }
+        let resourcesOnly = height()
+        #expect(resourcesOnly > 0)
+        usage.showCodex = true
+        #expect(height() - resourcesOnly > 100)
+        usage.showCodex = false
+        try #require(usage.setShowClaudeCost(true))
+        #expect(height() - resourcesOnly > 100)
+    }
+
+    @Test func settingsHelpNamesProviderUsageAndTheDirectSettingsPage() throws {
+        let state = SystemSettingsState(claudeUsage: .absent)
+        let page = try #require(SystemRows.rootRows(state).first { $0.kind == .usageAndCosts })
+        #expect(page.title == "Usage & Costs")
+        #expect(SystemRows.usageRows(state).contains { $0.action == .toggleClaudeUsage && $0.enabled && !$0.on })
+        #expect(UsagePanelLabel.settingsHelp(showsProviderRows: false) ==
+                "Turn on provider usage in Settings → \(page.title).")
+        #expect(UsagePanelLabel.settingsHelp(showsProviderRows: true) ==
+                "Manage provider usage and costs in Settings → \(page.title).")
+    }
+
+    @Test func quotaHeadingFollowsVisiblePercentages() throws {
+        let support = soundTempDir("quota-heading")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .absent,
+                              agyStatus: .absent, showCodex: true)
+        func heading(at date: Date) -> String? {
+            let providers = UsageSource.allCases.map { usage.providerDetail(for: $0, now: date) }
+            return UsagePanelLabel.quotaHeading(providers, now: date)
+        }
+
+        #expect(heading(at: now) == nil)
+        let spent = try window(300, used: 100, resetsIn: 7200)
+        usage.record(UsageReading(windows: [spent], seenAt: now), for: .codex)
+        #expect(heading(at: now) == "Quota remaining")
+        #expect(heading(at: now.addingTimeInterval(3600)) == "Quota remaining")
+        #expect(heading(at: now.addingTimeInterval(7200)) == nil)
+
+        usage.showCodex = false
+        #expect(heading(at: now) == nil)
+        try #require(usage.setShowClaudeCost(true))
+        #expect(heading(at: now) == nil)
+    }
+
     @Test func aNewerRateLimitReportSupersedesAnOlderAllowance() throws {
         let usage = testUsage()
         let active = try window(300, used: 70, resetsIn: 1800)

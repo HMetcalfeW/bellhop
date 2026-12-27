@@ -47,13 +47,14 @@ struct UsageStrip: View {
     var highlighted = false
     @Environment(\.islandGradientActive) private var gradientActive
 
-    static func height(lines: Int, hasCostEntry: Bool = false) -> CGFloat { lines == 0 && !hasCostEntry ? 0 : height }
+    static func height(lines: Int, opensUsage: Bool = false) -> CGFloat { lines == 0 && !opensUsage ? 0 : height }
 
     static func windows(_ summary: UsageSummary, now: Date) -> [UsageLabel.Window] {
         summary.windows.prefix(2).map { UsageLabel.window($0, now: now) }
     }
 
-    static func accessibilityLabel(_ details: [UsageProviderDetail], now: Date) -> String {
+    static func accessibilityLabel(_ details: [UsageProviderDetail], now: Date, hasCosts: Bool = false) -> String {
+        if details.isEmpty && !hasCosts { return "Usage. Mac resources." }
         let providers = details.compactMap { detail -> String? in
             guard let summary = detail.summary else { return nil }
             let reading = UsageStripReading(summary, source: detail.source, now: now)
@@ -64,13 +65,14 @@ struct UsageStrip: View {
 
     var body: some View {
         let details = usage.stripLines(now: now).map { usage.providerDetail(for: $0, now: now) }
-        let height = Self.height(lines: details.count, hasCostEntry: opensUsage && usage.showClaudeCost)
+        let hasCosts = usage.showClaudeCost
+        let height = Self.height(lines: details.count, opensUsage: opensUsage)
         if height > 0 {
             Group {
                 if opensUsage {
                     strip(details)
                         .islandTarget(.openUsage)
-                        .accessibilityLabel(Self.accessibilityLabel(details, now: now))
+                        .accessibilityLabel(Self.accessibilityLabel(details, now: now, hasCosts: hasCosts))
                         .accessibilityHint("Opens Usage")
                 } else {
                     strip(details)
@@ -84,8 +86,13 @@ struct UsageStrip: View {
     private func strip(_ details: [UsageProviderDetail]) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let allWaiting = details.allSatisfy { $0.summary?.status == .missing }
+        let title = if details.isEmpty && !usage.showClaudeCost {
+            "Usage · Mac resources"
+        } else {
+            allWaiting ? "Usage" : "Remaining"
+        }
         return HStack(spacing: 12) {
-            Text(allWaiting ? "Usage" : "Remaining")
+            Text(title)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.text2)
                 .fixedSize()
@@ -206,25 +213,44 @@ struct UsagePanel: View {
     var sessions: [AgentSession] = []
     var costDetailsExpanded = false
     var costDetailsHighlighted = false
+    var resourceSnapshot: MacResourceReading?
+    var makeResourceSample: MacResourceMonitor.Factory?
 
     var body: some View {
+        let providers = UsageSource.allCases.map { usage.providerDetail(for: $0, now: now) }
+        let showsProviderRows = usage.showClaudeCost || providers.contains { $0.enablement != .off }
+        let quotaHeading = UsagePanelLabel.quotaHeading(providers, now: now)
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(UsageSource.allCases, id: \.self) { source in
-                UsageProviderRow(detail: usage.providerDetail(for: source, now: now), now: now,
-                                 account: usage.accountDetails(for: source, now: now))
-                Hairline(leading: 0, trailing: 0)
+            MacResourcesView(fixture: resourceSnapshot, makeSample: makeResourceSample)
+            Hairline(leading: 0, trailing: 0)
+            if showsProviderRows {
+                if let quotaHeading {
+                    Text(quotaHeading)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.text1)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.top, 8)
+                }
+                ForEach(providers, id: \.source) { detail in
+                    let followsHeading = quotaHeading != nil && detail.source == providers.first?.source
+                    UsageProviderRow(detail: detail, now: now, account: usage.accountDetails(for: detail.source, now: now))
+                        .padding(.top, followsHeading ? 8 : 12)
+                        .padding(.bottom, 12)
+                    Hairline(leading: 0, trailing: 0)
+                }
             }
             if let costs = usage.sessionCostSummary(for: sessions) {
                 SessionCostsSection(costs: costs, now: now, expanded: costDetailsExpanded, highlighted: costDetailsHighlighted)
                 Hairline(leading: 0, trailing: 0)
             }
-            Text("Manage under Usage & Costs in Settings")
+            Text(UsagePanelLabel.settingsHelp(showsProviderRows: showsProviderRows))
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
                 .padding(.vertical, 10)
         }
         .padding(.horizontal, UsageStrip.horizontalInset + 4)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -351,7 +377,6 @@ private struct UsageProviderRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 12)
     }
 
     private var provider: some View {
@@ -488,6 +513,19 @@ private struct UsageWindowCell: View {
 }
 
 enum UsagePanelLabel {
+    static func quotaHeading(_ providers: [UsageProviderDetail], now: Date) -> String? {
+        let showsPercent = providers.contains { detail in
+            detail.reading?.windows.contains { detail.state(of: $0, now: now) != .reset } == true
+        }
+        return showsPercent ? "Quota remaining" : nil
+    }
+
+    static func settingsHelp(showsProviderRows: Bool) -> String {
+        let page = SystemRows.usageTitle
+        if showsProviderRows { return "Manage provider usage and costs in Settings → \(page)." }
+        return "Turn on provider usage in Settings → \(page)."
+    }
+
     struct Account {
         let display: String
         let accessibility: String

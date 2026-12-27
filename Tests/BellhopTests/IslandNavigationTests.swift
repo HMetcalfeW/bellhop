@@ -277,26 +277,29 @@ import Testing
 
     @Test func usageRequiresAWorkingDetailPageAndAnOpenerThatFits() throws {
         let controller = makeController()
-        let usagePage = try #require(controller.ui.usagePage)
-        controller.ui.usagePage = nil
+        let ui = controller.ui
+        let usagePage = try #require(ui.usagePage)
+        controller.taskUsage.showCodex = false
+        let opener = TargetFrame(target: .openUsage, rect: CGRect(x: 10, y: 300, width: 500, height: 32))
+        ui.targets = [opener]
+        ui.usagePage = nil
         controller.perform(.openUsage)
-        #expect(controller.ui.destination == .glance)
+        #expect(ui.destination == .glance)
 
-        controller.ui.usagePage = usagePage
+        ui.usagePage = usagePage
+        ui.targets = []
         controller.perform(.openUsage)
-        #expect(controller.ui.destination == .glance)
+        #expect(ui.destination == .glance)
 
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         controller.wallClock = { now }
-        controller.taskUsage.showCodex = true
-        controller.ui.targets = [TargetFrame(target: .openUsage, rect: CGRect(x: 10, y: 300, width: 500, height: 32))]
-        let ui = controller.ui
-        #expect(!controller.taskUsage.showClaudeCost && controller.taskUsage.readings.isEmpty)
+        ui.targets = [opener]
+        #expect(!controller.taskUsage.showClaudeCost && controller.taskUsage.stripLines(now: now).isEmpty)
         ui.approval = ApprovalDemo.realNotch.display(sessions: controller.store.ordered, at: now)
         ui.jumpRecovery = JumpRecovery(sessionID: "d1", issue: .automationDenied)
         let normal = Metrics.glanceLayout(ui, now: now)
         #expect(normal.pinnedHeight == Metrics.approvalHeight(ui) + Metrics.jumpRecoveryHeight)
-        #expect(normal.usageHeight == UsageStrip.height(lines: 1))
+        #expect(normal.usageHeight == UsageStrip.height(lines: 0, opensUsage: true))
 
         ui.availableSettingsHeight = normal.pinnedHeight + Metrics.footer + 1
         let capped = Metrics.glanceLayout(ui, now: now)
@@ -400,7 +403,7 @@ import Testing
         #expect(usage.sessionCostSummary(for: controller.store.ordered) == nil)
         controller.handle(.close)
         #expect(ui.destination == .glance)
-        #expect(ui.navigationFocus?.focus == .heading)
+        #expect(ui.navigationFocus?.focus == .target(.openUsage))
     }
 
     @Test func externalConsentRevocationUpdatesAnOpenSettingsPage() async throws {
