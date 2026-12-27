@@ -624,6 +624,30 @@ test("drawRequest puts every field in its own element and draws show line by lin
   assert.equal(block.textContent, undefined);
 });
 
+test("relay.css keeps runs of spaces in a request's fields and text, and wraps them in the page", () => {
+  const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+  const rules = [...read("./relay.css").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, selectors, body]) => ({
+      selectors: selectors.split(",").map((s) => s.trim()),
+      spacing: [...body.matchAll(/(?:^|;)\s*white-space\s*:\s*([^;]+)/g)].map((m) => m[1].trim()),
+      anywhere: /overflow-wrap\s*:\s*anywhere/.test(body),
+    }));
+  for (const selector of [".show", "#req-title", "#req-where", "#req-tool"]) {
+    const own = rules.filter((r) => r.selectors.includes(selector));
+    // `pre-wrap` first, for a browser without `break-spaces`: the later declaration wins.
+    assert.deepEqual(own.flatMap((r) => r.spacing), ["pre-wrap", "break-spaces"], selector);
+    assert.ok(own.some((r) => r.anywhere), selector);
+  }
+  // The text of `.show` is in its lines, so a rule on them would override the block's.
+  const lines = rules.filter((r) => r.selectors.some((s) => s.startsWith(".show ")));
+  assert.ok(lines.length > 0);
+  assert.deepEqual(lines.flatMap((r) => r.spacing), []);
+  // The rules reach nothing unless the page still has these elements.
+  const html = read("./index.html");
+  for (const id of ["req-title", "req-where", "req-tool"]) assert.ok(html.includes(`id="${id}"`), id);
+  assert.match(html.match(/<[^>]+\bid="req-show"[^>]*>/)?.[0] ?? "", /\bclass="show"/);
+});
+
 // ---------- data topic wire format ----------
 
 test("sortData takes a request only as the bare box; a wrapper is ignored", async () => {

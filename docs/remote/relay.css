@@ -132,7 +132,13 @@ p { margin: 0 0 12px; }
   background: var(--card);
   color: var(--fg);
   font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* The request's own text keeps its runs of spaces. `pre-wrap` alone, the fallback, lets those at
+   the end of a row hang past the edge, where they cannot be counted. */
+.show, #req-title, #req-where, #req-tool {
   white-space: pre-wrap;
+  white-space: break-spaces;
   overflow-wrap: anywhere;
 }
 
