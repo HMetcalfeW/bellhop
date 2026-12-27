@@ -1287,6 +1287,39 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.title() == "Speed up island hover")
     }
 
+    @Test func aPassingTestKeepsARefusalMetWhileItWasOut() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start()
+        h.transport.whileOut {
+            h.keychain.locked = true
+            h.keychain.error = KeychainError.status(errSecUserCanceled)
+            await h.prompt("prompt one about the island hover")
+        }
+        #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(h.service.settingsState.problem == .keyAccessDenied)
+        #expect(h.keychain.reads == 2, "the test's read and the title's")
+        await h.prompt("prompt two about the island hover")
+        #expect(h.keychain.reads == 2, "only a click reads again")
+        #expect(h.transport.requests.count == 1)
+    }
+
+    @Test func aPassingTestClearsAnotherStopMetWhileItWasOut() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start()
+        h.transport.whileOut {
+            h.transport.use { _ in (404, Data()) }
+            await h.prompt("prompt one about the island hover")
+            #expect(h.service.settingsState.problem == .modelNotFound)
+        }
+        #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(h.service.settingsState.problem == nil)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        await h.prompt("prompt two about the island hover")
+        #expect(h.title() == "Speed up island hover")
+    }
+
     @Test func waitingPromptsAndARefusedReadTakeNoAttempt() async {
         let h = Harness()
         h.classifier.respond { _ in .hold }
@@ -1557,9 +1590,39 @@ private func titleOf(_ request: SmartRequest) -> String {
         h.start("a")
         await h.prompt("prompt one about the island hover", session: "a")
         #expect(h.service.settingsState.problem == .keyRejected)
-        #expect(h.service.requestsToday == 1, "a missing key is still counted")
+        #expect(h.service.requestsToday == 0, "a missing key is not counted")
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.file() == nil, "nothing was counted, so nothing was written")
         h.clock.advance(3600)
         #expect(h.service.settingsState.problem == .keyRejected)
+    }
+
+    @Test(arguments: [nil, "", "two words", "line\r\nbreak"])
+    func aKeyThatCannotBeSentCostsNoAttempt(_ stored: String?) async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in claudeReply("title", "") }
+        h.secrets.data = stored.map { Data($0.utf8) }
+        h.start()
+        await h.prompt("prompt one about the island hover")
+        #expect(h.service.settingsState.problem == .keyRejected)
+        #expect(h.service.requestsToday == 0)
+        #expect(h.transport.requests.isEmpty)
+        h.clipboardText = fakeKey()
+        #expect(h.service.pasteKey())
+        h.service.select(.claudeAPI)
+        for n in 2...5 { await h.prompt("prompt \(n) about the island hover") }
+        #expect(h.transport.requests.count == 3, "all three attempts were still there")
+        #expect(h.service.requestsToday == 3)
+    }
+
+    @Test(arguments: [nil, "", "two words", "line\r\nbreak"])
+    func aTestWithAKeyThatCannotBeSentSaysSoAndCostsNothing(_ stored: String?) async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.secrets.data = stored.map { Data($0.utf8) }
+        #expect(await h.service.sendTest() == .failed(reason: "Key rejected"))
+        #expect(h.service.settingsState.problem == .keyRejected)
+        #expect(h.service.requestsToday == 0)
+        #expect(h.transport.requests.isEmpty)
     }
 
     @Test func theTestRowSaysTheKeyCouldNotBeRead() async {

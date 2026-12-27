@@ -676,13 +676,16 @@ final class SmartTextService {
     }
 
     /// Reads the key, counts, then sends, with nothing awaited between the read and the send, so a key that
-    /// cannot be read costs nothing. Nil when nothing was sent and there is nothing to record.
+    /// is missing, cannot go in a header or cannot be read costs nothing. Nil when nothing was sent and
+    /// there is nothing to record.
     private func send(_ request: SmartRequest, attempt: String? = nil, byClick: Bool = false) async
         -> Result<String, SmartFailure>? {
         var key: String?
         if prefs.provider == .claudeAPI {
             switch readKey(byClick: byClick) {
-            case .success(let stored): key = stored
+            case .success(let stored):
+                guard let stored, ClaudeAPI.isHeaderSafe(stored) else { return .failure(.keyRejected) }
+                key = stored
             case .failure(let failure): return .failure(failure)
             }
         }
@@ -833,7 +836,7 @@ final class SmartTextService {
     // MARK: Send Test Request
 
     /// Runs the canned title request through the chosen provider. It counts toward today, and a
-    /// pass clears a hard stop and the breaker.
+    /// pass clears the breaker and any hard stop but a Keychain refusal.
     @discardableResult
     func sendTest() async -> SmartTestState {
         if prefs.provider == .onDevice { refreshOnDevice() }
@@ -862,7 +865,8 @@ final class SmartTextService {
         case .success(let raw):
             switch SmartText.check(raw, for: .title) {
             case .success(let title):
-                hardStop = nil
+                // This test's own read cleared any earlier refusal, so one here is newer: only a click may read again.
+                if hardStop != .keyAccessDenied { hardStop = nil }
                 consecutiveFailures = 0
                 pausedUntil = nil
                 taskRuns = [:]
