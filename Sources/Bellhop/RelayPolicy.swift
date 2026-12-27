@@ -955,7 +955,7 @@ enum ProtectedPaths {
 private func marked(_ line: String) -> String {
     ApprovalDetail.units(line, asciiOnly: false).map { unit in
         switch unit {
-        case .text(let text): text
+        case .text(let text), .label(let text): text
         case .escape(let code): "‹\(ApprovalDetail.chipLabel(code))›"
         }
     }.joined()

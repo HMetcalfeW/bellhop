@@ -1005,6 +1005,31 @@ struct LocalApprovalEndToEndTests {
         #expect(h.answers.decisions.map(\.decision) == [.deny])
     }
 
+    // The parser drops a mark that begins a string, and one of two equal names, so only the hook can
+    // tell that something was lost.
+    @Test(arguments: LocalAgent.allCases, [false, true])
+    func aNameLostInParsingCanOnlyBeDeniedAndIsNeverSentToThePhone(_ agent: LocalAgent, repeated: Bool) async throws {
+        let h = try Harness(approval: [agent.bucket: true], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent, tool: "Edit", input: editInput(h))
+        var input = editInput(h)
+        // A dictionary holds a name once, so a repeat goes in under another name and is renamed in the bytes.
+        input[repeated ? "repeat" : "\u{FEFF}old_string"] = "other"
+        let payload = String(decoding: try h.payload(agent, tool: "Edit", input: input), as: UTF8.self)
+            .replacingOccurrences(of: #""repeat":"#, with: #""old_string":"#)
+        let run = try h.runHook(arguments: agent.arguments, trace: true, stdin: Data(payload.utf8))
+        let card = try await h.card(from: run)
+        try #require(!card.canAllow, "\(h.fallbackReport(run))")
+        #expect(!h.path.localApprovals.decide(card.id, .allow), "allow is refused")
+        // The phone policy runs off the main queue, so its answer comes before "nothing was sent" means anything.
+        _ = await approvalEventually {
+            !h.rig.log.events(.approvalSkipped).isEmpty || !h.rig.transport.streamCalls.isEmpty || run.exited != nil
+        }
+        #expect(h.rig.transport.streamCalls.isEmpty && h.rig.transport.published.isEmpty)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        #expect(await run.result().stdout == denyOutput, "\(h.fallbackReport(run))")
+    }
+
     // MARK: Ends with no decision
 
     @Test(arguments: LocalAgent.allCases)
