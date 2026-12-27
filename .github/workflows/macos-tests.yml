@@ -111,7 +111,11 @@ jobs:
         timeout-minutes: 40
         shell: bash
         env:
-          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache
+          # No index store (only editors read it) and no debug info, so the test build compiles
+          # faster. The cost: a crash backtrace in the log has function names but no file and line.
+          # Swift Testing failures keep theirs. scripts/test.sh passes these to every swift call, the
+          # hook build included: a call without them would rebuild.
+          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache --disable-index-store -debug-info-format none
         run: scripts/test.sh mac 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build has no warnings
         timeout-minutes: 10

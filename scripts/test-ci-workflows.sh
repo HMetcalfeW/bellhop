@@ -666,10 +666,12 @@ check "the toolchain step prints the runner's CPU count and memory" \
   grep -Fq 'sysctl -n hw.ncpu hw.memsize' <<<"$(step_block "$MACOS" "Toolchain versions")"
 check "the toolchain step tolerates a runner without performance levels" \
   grep -Fq 'sysctl -n hw.perflevel0.physicalcpu || true' <<<"$(step_block "$MACOS" "Toolchain versions")"
-check "'Run tests' passes the same directory as --cache-path" \
-  grep -Fqx '          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache' <<<"$(step_block "$MACOS" "Run tests")"
+check "'Run tests' passes the same directory as --cache-path, with no index store and no debug info" \
+  grep -Fqx '          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache --disable-index-store -debug-info-format none' <<<"$(step_block "$MACOS" "Run tests")"
 check "the release build passes --cache-path with the same directory" \
   grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
+check_not "the release build keeps the index store and debug info, as what ships is built" \
+  grep -Eq -e '--disable-index-store|-debug-info-format' <<<"$(step_block "$MACOS" "Release build has no warnings")"
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' has its 40 minute limit" grep -qx '        timeout-minutes: 40' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the

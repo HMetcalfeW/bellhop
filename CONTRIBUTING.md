@@ -54,6 +54,8 @@ scripts (`scripts/test.sh portable`: check-banned, ci-workflows and ci-changes, 
 Linux), and requires a zero-warning release build. A bare `scripts/test.sh` runs both groups. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
+The hosted test build has no debug info, to compile faster, so a crash backtrace in its log names functions
+but no file or line. Swift Testing failures keep both; a local run keeps debug info.
 
 The Swift tests run as two `swift test` processes: pass A, everything except the suites listed in
 `scripts/blocking-test-suites.txt`, in parallel; pass B, those suites, one test at a time. Suites that
