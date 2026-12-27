@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
 #   scripts/test.sh                       everything (the same as `all`); what scripts/gate.sh and a local run use
-#   scripts/test.sh mac                   every stage except the three portable ones: what the hosted macOS job runs
+#   scripts/test.sh mac                   every stage except the three portable ones: what runs on macOS
 #   scripts/test.sh mac --skip-runner-tests
 #                                         `mac` without test-entry and hang-guard, which test only this script and
 #                                         scripts/hang-guard.sh; for a pull request that changes nothing they read
 #                                         (scripts/ci-changes.sh decides). Every other run keeps them.
+#   scripts/test.sh scripts [--skip-runner-tests]
+#                                         `mac` without the Swift tests
 #   scripts/test.sh portable              only check-banned, ci-workflows and ci-changes: no swift, nothing macOS-only,
 #                                         so the hosted Linux job "Static checks" runs it
 #   scripts/test.sh unit                  Swift tests only
@@ -16,9 +18,13 @@
 #    ci-workflows, ci-changes, test-entry, hang-guard)
 #
 # `mac` and `portable` together are exactly `all`, with no stage in both: the three portable stages test
-# scripts that behave the same on Linux (and already run there), so the macOS job skips them, while every
+# scripts that behave the same on Linux (and already run there), so the macOS jobs leave them out, while every
 # stage that tests a script run on macOS in production stays in `mac`. A new stage belongs to `mac` unless
-# it is proven on a hosted Linux runner. scripts/test-test-entry.sh pins both lists.
+# it is proven on a hosted Linux runner.
+#
+# `unit` and `scripts` together are exactly `mac`, with no stage in both: the hosted workflow runs one
+# macOS job for each, so a stage of `mac` that is in neither never runs there.
+# scripts/test-test-entry.sh pins these lists.
 #
 # Every script stage, and swift test, runs under scripts/hang-guard.sh as a background job whose
 # output goes through a fifo to tee, so that a signal sent to this script alone is acted on at once.
@@ -77,7 +83,7 @@
 # is detached; a removal that still fails prints one warning and never changes the exit status.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage="Usage: scripts/test.sh [all|mac|portable|unit|hook] [--filter PATTERN, unit only] [--skip-runner-tests, mac only]"
+usage="Usage: scripts/test.sh [all|mac|portable|unit|hook|scripts] [--filter PATTERN, unit only] [--skip-runner-tests, mac and scripts only]"
 what="${1:-all}"
 [ $# -eq 0 ] || shift
 filter=()
@@ -88,17 +94,17 @@ if [ "${1:-}" = --filter ]; then
   shift 2
 elif [ "${1:-}" = --skip-runner-tests ]; then
   # An argument and not a variable, so that nothing inherited can leave stages out of a run.
-  [ "$what" = mac ] || { echo "Usage: scripts/test.sh mac --skip-runner-tests" >&2; exit 2; }
+  [ "$what" = mac ] || [ "$what" = scripts ] || { echo "Usage: scripts/test.sh mac|scripts --skip-runner-tests" >&2; exit 2; }
   skip_runner_tests=1
   shift
 fi
 [ $# -eq 0 ] || { echo "$usage" >&2; exit 2; }
-case "$what" in all|mac|portable|unit|hook) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$what" in all|mac|portable|unit|hook|scripts) ;; *) echo "$usage" >&2; exit 2 ;; esac
 # Which groups of stages this run covers.
 run_swift=0 run_hook=0 run_mac=0 run_portable=0
 case "$what" in all|mac|unit) run_swift=1 ;; esac
-case "$what" in all|mac|hook) run_hook=1 ;; esac
-case "$what" in all|mac) run_mac=1 ;; esac
+case "$what" in all|mac|hook|scripts) run_hook=1 ;; esac
+case "$what" in all|mac|scripts) run_mac=1 ;; esac
 case "$what" in all|portable) run_portable=1 ;; esac
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
 swift_cmd="${BELLHOP_TEST_SWIFT:-swift}"
