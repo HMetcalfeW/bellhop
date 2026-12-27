@@ -946,8 +946,84 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
     return (probe, opened, local)
 }
 
+/// A waiter's line whose `tool_input` is the JSON text as written, with `FILE` standing for a file
+/// in the project. No Swift dictionary can hold two canonically equivalent names.
+@MainActor
+private func writtenLine(_ rig: ApprovalRig, tool: String, input: String, sid: String = "session-1") -> Data {
+    let line = ApprovalLines.waiter(tool: tool, input: ["HERE": 0], cwd: rig.project, sid: sid)
+    let written = input.replacingOccurrences(of: "FILE", with: rig.project + "/a.txt")
+    return Data(String(decoding: line, as: UTF8.self).replacingOccurrences(of: #"{"HERE":0}"#, with: written).utf8)
+}
+
+/// An `Edit` of `a.txt`, which the phone would take, with `extra` pairs added.
+private func writtenEdit(_ extra: String) -> String {
+    #"{"file_path":"FILE","old_string":"hello","new_string":"bye",\#(extra)}"#
+}
+
 @MainActor
 @Suite struct ApprovalCoordinatorLocalTests {
+    // MARK: a lost name
+
+    /// Kelvin sign against "K", and one accented letter against two scalars for it.
+    private nonisolated static let lostNames: [(name: String, tool: String, input: String, skipped: String)] = [
+        ("an MCP tool", "mcp__x__y", #"{"projectKey":"a","project\u212Aey":"b"}"#, "unsupported_tool"),
+        ("an extra pair on Bash", "Bash", #"{"command":"ls","projectKey":"a","project\u212Aey":"b"}"#,
+         "shell_not_remote"),
+        ("the top of an Edit", "Edit", writtenEdit(#""projectKey":1,"project\u212Aey":2"#), "oversize"),
+        ("an object inside an Edit", "Edit", writtenEdit(#""meta":{"caf\u00E9":1,"cafe\u0301":2}"#), "oversize"),
+        ("an array inside a MultiEdit", "MultiEdit",
+         #"{"file_path":"FILE","edits":[{"old_string":"hello","new_string":"bye","projectKey":1,"project\u212Aey":2}]}"#,
+         "oversize"),
+    ]
+
+    @Test(arguments: lostNames.map(\.name))
+    func aRequestThatLostANameCanOnlyBeDeniedAndIsNeverSent(_ name: String) async throws {
+        let lost = try #require(Self.lostNames.first { $0.name == name })
+        let rig = try bothChannels()
+        let probe = rig.send(writtenLine(rig, tool: lost.tool, input: lost.input))
+        try #require(await approvalEventually {
+            !rig.log.events(.approvalSkipped).isEmpty || !rig.transport.streamCalls.isEmpty
+        })
+        #expect(rig.log.reasons(.approvalSkipped) == [lost.skipped])
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
+
+        let offered = try #require(rig.coordinator.localRequests.first)
+        #expect(!offered.canAllow)
+        #expect(offered.inputDigest == nil)
+        #expect(offered.detail.rows.isEmpty, "neither name's value is shown as if it were the request")
+        #expect(ApprovalCardView.spokenDetail(offered).hasSuffix(ApprovalCardView.notWholeNotice))
+        #expect(!rig.coordinator.decideLocally(offered.id, .allow))
+        #expect(probe.finishes.isEmpty)
+        #expect(rig.coordinator.decideLocally(offered.id, .deny))
+        #expect(probe.finishes == [.deny])
+    }
+
+    /// One name that no other is equivalent to, and names that only look alike.
+    private nonisolated static let keptNames = [
+        #""project\u212Aey":1"#,
+        #""time":1,"tim\u0435":2"#,
+        #""meta":[{"project\u212Aey":1,"caf\u00E9":2}]"#,
+    ]
+
+    @Test(arguments: keptNames)
+    func aRequestWhoseNamesAllSurviveStaysAllowableAndEligible(_ pairs: String) async throws {
+        let rig = try bothChannels()
+        let shell = rig.send(writtenLine(rig, tool: "Bash", input: #"{"command":"ls",\#(pairs)}"#))
+        try #require(await approvalEventually { !rig.log.events(.approvalSkipped).isEmpty })
+        let offered = try #require(rig.coordinator.localRequests.first)
+        #expect(offered.canAllow)
+        #expect(offered.inputDigest != nil)
+        #expect(rig.coordinator.decideLocally(offered.id, .allow))
+        #expect(shell.finishes == [.allow])
+
+        _ = rig.send(writtenLine(rig, tool: "Edit", input: writtenEdit(pairs), sid: "session-2"))
+        try #require(await approvalEventually {
+            rig.log.events(.approvalSkipped).count > 1 || !rig.transport.streamCalls.isEmpty
+        })
+        #expect(rig.log.reasons(.approvalSkipped) == ["shell_not_remote"])
+        #expect(!rig.transport.streamCalls.isEmpty)
+    }
+
     // MARK: local only, no pairing
 
     @Test(arguments: [ReplyDecision.allow, .deny])
@@ -980,6 +1056,43 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
         #expect(rig.log.events(.localDecision).count == 1)
         #expect(decided.decision == decision.rawValue && decided.ms == 2000 && decided.rid == offered.id)
         #expect(decided.agent == "claude" && decided.tool == "Bash" && decided.sid == "session-")
+    }
+
+    /// Codex names the host of a network request only in `description`; Claude Code's is the agent's prose.
+    @Test func aDescriptionIsARowForACodexRequestAndLeftOutForClaudeCode() throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let input: [String: Any] = ["command": "npm install",
+                                    "description": "network-access https://registry.npmjs.org:443"]
+        for agent in ["codex", "claude"] {
+            _ = rig.send(ApprovalLines.waiter(tool: "Bash", input: input, cwd: rig.project, agent: agent))
+        }
+        let codex = try #require(rig.coordinator.localRequests.first { $0.agent == "codex" })
+        let claude = try #require(rig.coordinator.localRequests.first { $0.agent == "claude" })
+        #expect(codex.detail.rows.map(ApprovalDetail.spoken)
+            == ["npm install", "field description: \"network-access https://registry.npmjs.org:443\""])
+        #expect(claude.detail.rows.map(ApprovalDetail.spoken) == ["npm install"])
+        #expect(codex.canAllow && claude.canAllow)
+    }
+
+    /// A Codex session running hooks imported from Claude Code asks as `claude`; only its `turn_id`
+    /// says whose request it is.
+    @Test(arguments: [("a text", "turn-1" as Any), ("an empty string", "" as Any), ("a number", 5 as Any),
+                      ("null", NSNull() as Any)])
+    func aClaudeLabelledRequestWithATurnIDShowsItsDescription(_ name: String, _ turn: Any) throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        var event: [String: Any] = [
+            "session_id": "session-1", "cwd": rig.project, "permission_mode": "default", "tool_name": "Bash",
+            "tool_input": ["command": "npm install", "description": "network-access https://registry.npmjs.org:443"]]
+        _ = rig.send(ApprovalLines.waiter(["v": 1, "agent": "claude", "pid": 1, "tty": "", "event": event]))
+        event["turn_id"] = turn
+        _ = rig.send(ApprovalLines.waiter(["v": 1, "agent": "claude", "pid": 1, "tty": "", "event": event]))
+        let offered = rig.coordinator.localRequests
+        try #require(offered.count == 2, "\(name): both requests are offered")
+        #expect(offered[0].detail.rows.map(ApprovalDetail.spoken) == ["npm install"], "\(name): without it")
+        #expect(offered[1].detail.rows.map(ApprovalDetail.spoken)
+            == ["npm install", "field description: \"network-access https://registry.npmjs.org:443\""], "\(name)")
+        #expect(offered.allSatisfy { $0.agent == "claude" && $0.canAllow }, "\(name): nothing else changes")
+        #expect(offered[0].inputDigest == offered[1].inputDigest, "\(name)")
     }
 
     @Test(arguments: [("a rollout path", "/h/.codex/sessions/rollout-1.jsonl" as Any, "/h/.codex/sessions/rollout-1.jsonl" as String?),

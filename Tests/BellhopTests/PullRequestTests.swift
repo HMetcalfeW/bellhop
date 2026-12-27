@@ -1029,7 +1029,7 @@ private final class FakeGH {
     @Test func theLifetimeOutlastsAReplacementThatGhNeverAnswers() {
         #expect(PullRequestWatcher.checksLifetime >= PullRequestWatcher.interval
             + SessionStore.housekeepingInterval + GitHubCLI.timeout + GitHubCLI.killGrace)
-        #expect(PullRequestWatcher.checksLifetime < 150, "the README's bound, with a sweep to spare")
+        #expect(PullRequestWatcher.checksLifetime < 150, "the user guide's bound, with a sweep to spare")
     }
 
     @Test func aVerdictStaysWhileItsReplacementIsOnTheWayAndTheAnswerReplacesIt() {
