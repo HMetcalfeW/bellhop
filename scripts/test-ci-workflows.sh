@@ -917,7 +917,7 @@ make_merge docs/TODO.md
 cp -R "$pr" "$broken"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$broken/scripts/ci-changes.sh"
 decide_in "$broken" pull_request
-check "Decide: a failing ci-changes.sh fails the step with no output, so the suite job runs" bash -c "[ '$decide_rc' != 0 ] && [ -z '$decide_out' ]"
+check "Decide: a failing ci-changes.sh fails the step with no output, so the suite jobs run" bash -c "[ '$decide_rc' != 0 ] && [ -z '$decide_out' ]"
 
 
 step_if() { sed -n 's/^        if: //p' <<<"$1" | sed 's/^\${{ \(.*\) }}$/\1/'; }
@@ -1453,7 +1453,7 @@ check "lint checkout does not persist credentials" grep -qx '          persist-c
 check "lint downloads are verified with sha256sum -c" bash -c "[ \"\$(grep -c 'sha256sum -c' '$LINT')\" -eq 2 ]"
 check "lint runs actionlint and check-banned" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT'"
 # The tests of the checks are the `portable` group of scripts/test.sh (check-banned, ci-workflows, ci-changes),
-# run once here and left out of the macOS job. Calling a stage script directly as well would run it twice.
+# run once here and left out of the macOS jobs. Calling a stage script directly as well would run it twice.
 check "lint 'Tests of the checks' runs exactly scripts/test.sh portable" \
   bash -c "[ \"\$(sed -n 's/^        run: //p' <<<\"\$1\")\" = 'scripts/test.sh portable' ]" _ "$(step_block "$LINT" "Tests of the checks")"
 check_not "lint does not also call a portable stage script directly" \
@@ -1463,8 +1463,8 @@ check_not "lint does not also call a portable stage script directly" \
 lint_test_calls="$(grep -vE '^[[:space:]]*#' "$LINT" | grep -E 'scripts/test\.sh' || true)"
 check "lint has exactly one run of scripts/test.sh, and it is 'portable'" \
   bash -c "[ \"\$(grep -c . <<<\"\$1\")\" -eq 1 ] && grep -Eq '^ *run: scripts/test\\.sh portable *\$' <<<\"\$1\"" _ "$lint_test_calls"
-# The macOS job runs the `mac` group only; a direct call of a portable stage script would run it a
-# second time. A tripwire for the usual spellings, not a proof: it treats only line start, `run:`, `bash`/`sh`,
+# The macOS jobs run the `unit` and `scripts` groups only; a direct call of a portable stage script would run it
+# a second time. A tripwire for the usual spellings, not a proof: it treats only line start, `run:`, `bash`/`sh`,
 # `./` and after `;`, `&` or `|` as command positions, so a call after `if`, `then`, `env VAR=` or `time`
 # passes. That is acceptable because a missed call only runs a stage twice and changes no result.
 check_not "macOS workflow does not call a portable stage script directly" \
