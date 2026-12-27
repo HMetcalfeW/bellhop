@@ -5098,7 +5098,7 @@ final class IslandController: NSObject {
         item(connections, #selector(menuOpenConnections(_:)))
         menu.addItem(.separator())
         item("Play Sounds", #selector(menuSound(_:)), on: soundStore.settings.enabled)
-        item("Open on Hover", #selector(menuHover(_:)), on: Prefs.hoverOpen)
+        item("Open on Hover", #selector(menuHover(_:)), on: general.hoverOpen())
         item("Open at Login", #selector(menuLogin(_:)), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
         item("Quit Bellhop", #selector(menuQuit(_:)), enabled: !isRestoringUpdate)
@@ -5306,7 +5306,9 @@ final class IslandController: NSObject {
 
     @objc private func menuHover(_ item: NSMenuItem) {
         guard detailedMenuActionIsCurrent(item) else { return }
-        Prefs.hoverOpen.toggle()
+        let on = !general.hoverOpen()
+        general.setHoverOpen(on)
+        settingsModel?.updateSystem { $0.openOnHover = on }
     }
 
     @objc private func menuLogin(_ item: NSMenuItem) {

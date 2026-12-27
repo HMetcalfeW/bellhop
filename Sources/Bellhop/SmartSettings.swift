@@ -183,7 +183,7 @@ enum SmartCommandStatus: Equatable {
 
 /// Why requests stopped, as the service reports it.
 enum SmartProblem: Equatable {
-    case keyRejected, modelNotFound, modelRejected, notResponding, dailyLimit
+    case keyRejected, keyUnreadable, keyAccessDenied, modelNotFound, modelRejected, notResponding, dailyLimit
 }
 
 enum SmartTestState: Equatable {
@@ -197,6 +197,8 @@ enum SmartModelListState: Equatable {
     case notLoaded
     case loaded([ClaudeModel])
     case failed
+    /// The Keychain did not give the key up, so the API was not asked.
+    case keyUnavailable
 }
 
 struct SmartSettingsState: Equatable {
@@ -384,6 +386,8 @@ enum SmartCopy {
     static let otherModelsHeader = "Other models"
     static let modelFooter = "Costs are rough, at list prices. Other models are billed at their own rates, which Bellhop doesn't know."
     static let modelListFailedFooter = "Couldn't load the models for your key. The three above still work, or enter a model ID."
+    static let modelKeyUnavailableFooter = "Bellhop couldn't read your API key from Keychain. Claude models won't work until it can."
+    static let modelKeyDeniedFooter = "Bellhop was refused access to your API key. To try again, use Send Test Request."
     static let noKeyOnClipboard = "No key on the clipboard"
     static let sentHeader = "Text used by Smart Titles"
     static let neverSentHeader = "Never sent"
@@ -450,6 +454,8 @@ enum SmartCopy {
     static func problemText(_ problem: SmartProblem) -> String {
         switch problem {
         case .keyRejected: return "Key rejected"
+        case .keyUnreadable: return "Couldn’t read Keychain key"
+        case .keyAccessDenied: return "Keychain access denied"
         case .modelNotFound: return "Model not found"
         case .modelRejected: return "Model can't take this request"
         case .notResponding: return "Not responding"
@@ -572,7 +578,9 @@ enum SmartCopy {
         guard case .stored(let hint) = state.keyStatus else {
             return selected ? SmartLine("Needs an API key", .warning) : SmartLine("No API key")
         }
-        if selected, state.problem == .keyRejected { return SmartLine("Key rejected", .error) }
+        if selected, let problem = state.problem, [.keyRejected, .keyUnreadable, .keyAccessDenied].contains(problem) {
+            return SmartLine(problemText(problem), .error)
+        }
         return SmartLine(selected && state.keyUse == .allowed ? "Key ends in \(hint)" : "Key saved · ends in \(hint)")
     }
 
@@ -653,6 +661,8 @@ enum SmartCopy {
         if provider == .onDevice, failure == .server { return "Model assets unavailable" }
         switch failure {
         case .keyRejected: return "Key rejected"
+        case .keyUnreadable: return problemText(.keyUnreadable)
+        case .keyAccessDenied: return problemText(.keyAccessDenied)
         case .modelNotFound: return "Model not found"
         case .modelRejected: return "Model can't take this request"
         case .rateLimited: return "Rate limited"
@@ -703,7 +713,13 @@ enum SmartCopy {
     }
 
     static func modelFooter(_ state: SmartSettingsState) -> String {
-        state.modelList == .failed ? modelListFailedFooter : modelFooter
+        // A refusal met by a title request stops the list too, so it is said here as well.
+        if state.problem == .keyAccessDenied { return modelKeyDeniedFooter }
+        switch state.modelList {
+        case .keyUnavailable: return modelKeyUnavailableFooter
+        case .failed: return modelListFailedFooter
+        case .notLoaded, .loaded: return modelFooter
+        }
     }
 }
 
