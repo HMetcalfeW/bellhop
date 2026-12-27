@@ -343,7 +343,8 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(CGFloat(px.width) == Metrics.expandedWidth + 2 * ear, "\(state)")
     }
 
-    @Test(arguments: [SmartSettingsDemoState.off, .ready, .tested, .command, .model, .modelList, .modelListFailed, .sent])
+    @Test(arguments: [SmartSettingsDemoState.off, .ready, .tested, .command, .model, .modelList, .modelListFailed,
+                      .modelKeyUnreadable, .modelKeyDenied, .sent])
     func aPageWithNothingWrongHasNoHueAtAll(state: SmartSettingsDemoState) async throws {
         let px = try render(state.makeModel(), hover: state.hover)
         let found = await px.scan { shot in
@@ -352,7 +353,8 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
     }
 
-    @Test(arguments: [SmartSettingsDemoState.needsKey, .rejected, .commandMissing, .modelBadID, .modelNotFound, .commandTestFailed])
+    @Test(arguments: [SmartSettingsDemoState.needsKey, .rejected, .unreadableKey, .commandMissing, .modelBadID, .modelNotFound,
+                      .commandTestFailed])
     func aProblemHasOnlyItsDotAsHue(state: SmartSettingsDemoState) async throws {
         let px = try render(state.makeModel(), hover: state.hover)
         let found = await px.scan { shot in

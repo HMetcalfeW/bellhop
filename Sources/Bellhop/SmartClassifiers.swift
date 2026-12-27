@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 // The two providers behind smart titles: the Claude API and a command the user chose. A
 // classifier returns the model's text as it came off the wire; the caller applies
@@ -9,14 +10,26 @@ import Foundation
 enum SmartFailure: Error, Equatable {
     case keyRejected, modelNotFound, modelRejected, rateLimited, server, timedOut, transport,
          badReply, refused, truncated, commandMissing, commandFailed, tooMuchOutput
+    /// The Keychain did not give the key up, as when it is locked. A later read can work, so no hard stop.
+    case keyUnreadable
+    /// The read was refused. Asking again could bring macOS's prompt back, so it stops.
+    case keyAccessDenied
     /// The command's own `error` string, cut to 60 characters. For the Test row only; never stored.
     case commandError(String)
 
     /// Repeating the request cannot help; cleared by a new key, model or command, or a passing test.
     var isHardStop: Bool {
         switch self {
-        case .keyRejected, .modelNotFound, .modelRejected, .commandMissing: return true
+        case .keyRejected, .keyAccessDenied, .modelNotFound, .modelRejected, .commandMissing: return true
         default: return false
+        }
+    }
+
+    /// What a Keychain read that threw means.
+    static func keyRead(_ error: Error) -> SmartFailure {
+        switch error as? KeychainError {
+        case .status(errSecUserCanceled)?, .status(errSecAuthFailed)?: return .keyAccessDenied
+        default: return .keyUnreadable
         }
     }
 }
@@ -71,11 +84,11 @@ enum ClaudeAPI {
 
 struct ClaudeClassifier: SmartClassifier {
     let model: String
-    let key: @MainActor () -> String?
+    let key: String?
     let http: SmartHTTP
     let timeout: TimeInterval
 
-    init(model: String = ClaudeAPI.defaultModel, key: @escaping @MainActor () -> String?, http: SmartHTTP,
+    init(model: String = ClaudeAPI.defaultModel, key: String?, http: SmartHTTP,
          timeout: TimeInterval = ClaudeAPI.requestTimeout) {
         self.model = model
         self.key = key
@@ -88,7 +101,7 @@ struct ClaudeClassifier: SmartClassifier {
                                     timeoutInterval: timeout)
         urlRequest.httpMethod = "POST"
         urlRequest.httpBody = Self.body(model: model, request: request)
-        guard let secret = await key(), ClaudeAPI.isHeaderSafe(secret) else { return .failure(.keyRejected) }
+        guard let secret = key, ClaudeAPI.isHeaderSafe(secret) else { return .failure(.keyRejected) }
         for (name, value) in ClaudeAPI.headers(key: secret) { urlRequest.setValue(value, forHTTPHeaderField: name) }
         do {
             let (data, response) = try await http.send(urlRequest)

@@ -274,6 +274,8 @@ struct SmartSettingsCopyTests {
         #expect(root(state(.claudeAPI, key: true, model: "claude-next-6")) == SmartLine("claude-next-6"))
         #expect(root(state(.claudeAPI, problem: .keyRejected)) == SmartLine("Needs a key", .warning))
         let problems: [(SmartProblem, String)] = [(.keyRejected, "Key rejected"), (.modelNotFound, "Model not found"),
+                                                  (.keyUnreadable, "Couldn’t read Keychain key"),
+                                                  (.keyAccessDenied, "Keychain access denied"),
                                                   (.modelRejected, "Model can't take this request"),
                                                   (.notResponding, "Not responding"), (.dailyLimit, "Daily limit reached")]
         for (problem, text) in problems {
@@ -327,6 +329,12 @@ struct SmartSettingsCopyTests {
         #expect(claude(state(.off, key: true))?.activation?.action == .select(.claudeAPI))
         #expect(claude(state(.claudeAPI, key: true, problem: .keyRejected))?.detail == SmartLine("Key rejected", .error))
         #expect(claude(state(.claudeAPI, key: true, problem: .modelNotFound))?.detail == SmartLine("Key ends in 3kQA"))
+        #expect(claude(state(.claudeAPI, key: true, problem: .keyUnreadable))?.detail
+                == SmartLine("Couldn’t read Keychain key", .error))
+        #expect(claude(state(.off, key: true, problem: .keyUnreadable))?.detail == SmartLine("Key saved · ends in 3kQA"))
+        #expect(claude(state(.claudeAPI, key: true, problem: .keyAccessDenied))?.detail
+                == SmartLine("Keychain access denied", .error))
+        #expect(claude(state(.off, key: true, problem: .keyAccessDenied))?.detail == SmartLine("Key saved · ends in 3kQA"))
         var pasted = state(.claudeAPI)
         pasted.clipboardHadNoKey = true
         #expect(claude(pasted)?.detail == SmartLine("No key on the clipboard", .warning))
@@ -402,7 +410,8 @@ struct SmartSettingsCopyTests {
 
     @Test func everyFailureHasAShortReason() {
         let failures: [SmartFailure] = [.keyRejected, .modelNotFound, .modelRejected, .rateLimited, .server, .timedOut, .transport,
-                                        .badReply, .refused, .truncated, .commandMissing, .commandFailed, .tooMuchOutput]
+                                        .badReply, .refused, .truncated, .commandMissing, .commandFailed, .tooMuchOutput,
+                                        .keyUnreadable, .keyAccessDenied]
         let reasons = failures.map { SmartCopy.reason(for: $0, timeout: 20) }
         #expect(Set(reasons).count == failures.count)
         #expect(reasons.allSatisfy { !$0.isEmpty && $0.count <= 40 })
@@ -410,6 +419,8 @@ struct SmartSettingsCopyTests {
         #expect(SmartCopy.reason(for: .timedOut, timeout: 10) == "Timed out after 10 s")
         #expect(SmartCopy.reason(for: .badReply, timeout: 10) == "Reply was not JSON")
         #expect(SmartCopy.reason(for: .keyRejected, timeout: 10) == "Key rejected")
+        #expect(SmartCopy.reason(for: .keyUnreadable, timeout: 10) == "Couldn’t read Keychain key")
+        #expect(SmartCopy.reason(for: .keyAccessDenied, timeout: 10) == "Keychain access denied")
         #expect(SmartCopy.reason(for: .modelNotFound, timeout: 10) == "Model not found")
         #expect(SmartCopy.reason(for: .truncated, timeout: 10) == "Reply was cut off")
         #expect(SmartCopy.reason(for: .commandError(String(repeating: "e", count: 90)), timeout: 20).count == 60)
@@ -476,6 +487,23 @@ struct SmartSettingsCopyTests {
         #expect(SmartCopy.modelFooter(value) == SmartCopy.modelFooter)
         value.modelList = .failed
         #expect(SmartCopy.modelFooter(value) == "Couldn't load the models for your key. The three above still work, or enter a model ID.")
+    }
+
+    @Test func aKeyThatCouldNotBeReadHasItsOwnModelFooter() {
+        let footer = "Bellhop couldn't read your API key from Keychain. Claude models won't work until it can."
+        let denied = "Bellhop was refused access to your API key. To try again, use Send Test Request."
+        var value = state(.claudeAPI, key: true)
+        value.modelList = .keyUnavailable
+        #expect(SmartCopy.modelFooter(value) == footer)
+        // A list loaded earlier does not hide a refusal met since.
+        var refused = state(.claudeAPI, key: true, problem: .keyAccessDenied)
+        refused.modelList = .loaded([])
+        #expect(SmartCopy.modelFooter(refused) == denied)
+        // A locked Keychain met by a title request says nothing about the list.
+        #expect(SmartCopy.modelFooter(state(.claudeAPI, key: true, problem: .keyUnreadable)) == SmartCopy.modelFooter)
+        #expect(SmartCopy.modelFooter(SmartSettingsDemoState.modelKeyUnreadable.state) == footer)
+        #expect(SmartCopy.modelFooter(SmartSettingsDemoState.modelKeyDenied.state) == denied)
+        #expect(SmartCopy.modelFooter(SmartSettingsDemoState.modelListFailed.state) == SmartCopy.modelListFailedFooter)
     }
 
     @Test func whatGetsSentListsTheLastMessageAndWhatNeverLeaves() {

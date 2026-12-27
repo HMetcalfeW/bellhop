@@ -179,6 +179,25 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(firstInk > 80 && secondInk > 80)
     }
 
+    @Test func theUnsavedLineAndTheSilentAlertEachFitOneLineOfTheFoot() async throws {
+        let lines = SettingsModel.demo(.mainNotSaved).status.text.split(separator: "\n").map(String.init)
+        #expect(lines.count == 2)
+        for line in lines {
+            let width = (line as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+            #expect(width <= Metrics.expandedWidth - 2 * SettingsGrid.pad, "\(line)")
+        }
+
+        let px = try shot(.mainNotSaved, scale: 2)
+        let bounds = SettingsView.bodySize(notch: pxNotch)
+        let lineHeight = SettingsMetrics.statusHeight / 2
+        let first = CGRect(x: Metrics.ear(.expanded) + 18,
+                           y: bounds.height - SettingsMetrics.pageFoot - SettingsMetrics.statusHeight,
+                           width: 320, height: lineHeight)
+        let second = first.offsetBy(dx: 0, dy: lineHeight)
+        let (firstInk, secondInk) = await px.scan { ($0.brightest(in: first), $0.brightest(in: second)) }
+        #expect(firstInk > 80 && secondInk > 80)
+    }
+
     @Test(arguments: [true, false])
     func keyboardFocusShowsThePlayGlyphOnlyForAnAssignedSound(assigned: Bool) async throws {
         let model = SettingsModel.demo(route: .main)
