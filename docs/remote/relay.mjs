@@ -445,6 +445,32 @@ export function parseRequest(plaintext) {
   return r;
 }
 
+// The lines of a request's `show`, split on U+000A alone. The Mac starts every line of a request's
+// free text with "> ", so a line without it is the Mac's own.
+export function showLines(show) {
+  return show.split("\n").map((text) => ({ text, quoted: text.startsWith("> ") }));
+}
+
+// Each line is a block of its own, so the style can tell a line from a wrapped row.
+export function drawShow(block, show) {
+  block.replaceChildren(...showLines(show).map(({ text, quoted }) => {
+    const line = block.ownerDocument.createElement("span");
+    line.className = quoted ? "line quoted" : "line";
+    line.textContent = text;
+    return line;
+  }));
+}
+
+// Each field of a request goes into its own element of the request view; `$` finds one by id.
+export function drawRequest(req, $) {
+  $("req-agent").textContent = req.agent;
+  $("req-title").textContent = req.title;
+  $("req-where").textContent = req.where;
+  $("req-category").textContent = categoryLabel(req.cat);
+  $("req-tool").textContent = req.tool;
+  drawShow($("req-show"), req.show);
+}
+
 // ---------- ntfy ----------
 
 function ntfyHeaders(token) {
@@ -856,13 +882,8 @@ function boot() {
   function showRequest(pairing, req, pairings) {
     clearTimers();
     show("request");
-    text("req-agent", req.agent);
-    text("req-title", req.title);
-    text("req-where", req.where);
-    text("req-category", categoryLabel(req.cat));
-    text("req-tool", req.tool);
+    drawRequest(req, $);
     const block = $("req-show");
-    block.textContent = req.show;
     block.scrollTop = 0;
     text("req-result", "");
     text("req-hint", "Scroll to the end to read it all.");

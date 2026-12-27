@@ -8,6 +8,8 @@ import { readFileSync } from "node:fs";
 import {
   ackMac,
   deriveAll,
+  drawRequest,
+  drawShow,
   exportPublicKey,
   fromBase64url,
   generateSigningKey,
@@ -27,6 +29,7 @@ import {
   sealBox,
   sealHello,
   sha256Hex,
+  showLines,
   showNtfySteps,
   sortData,
   signReply,
@@ -551,6 +554,98 @@ test("parseRequest accepts a complete request and rejects the rest", () => {
   for (const b of bad) assert.throws(() => parseRequest(JSON.stringify(b)), JSON.stringify(b));
   assert.throws(() => parseRequest("null"));
   assert.throws(() => parseRequest("not json"));
+});
+
+test("showLines splits on line feeds and flags the quoted lines", () => {
+  const show = 'Write /p/a.txt\nmode: "x"\n> --- edit\n> \n> > nested\n>no space\n > indented';
+  assert.deepEqual(showLines(show), [
+    { text: "Write /p/a.txt", quoted: false },
+    { text: 'mode: "x"', quoted: false },
+    { text: "> --- edit", quoted: true },
+    { text: "> ", quoted: true },
+    { text: "> > nested", quoted: true },
+    { text: ">no space", quoted: false },
+    { text: " > indented", quoted: false },
+  ]);
+});
+
+test("showLines breaks a line at no other character and keeps every one", () => {
+  for (const c of ["\r", "\u2028", "\u2029", "\u0085", "\u000b", "\u000c"]) {
+    const show = `> a${c}--- with`;
+    assert.deepEqual(showLines(show), [{ text: show, quoted: true }], `U+${c.codePointAt(0).toString(16)}`);
+  }
+  assert.deepEqual(showLines("> a\r\n> b"), [{ text: "> a\r", quoted: true }, { text: "> b", quoted: true }]);
+});
+
+test("showLines takes a show with no quoting, and blank lines", () => {
+  const unquoted = "Edit /p/a.txt\n--- replace\na\n--- with\nb";
+  assert.deepEqual(showLines(unquoted).map((l) => l.quoted), [false, false, false, false, false]);
+  assert.equal(showLines(unquoted).map((l) => l.text).join("\n"), unquoted);
+  assert.deepEqual(showLines("a\n\nb\n").map((l) => l.text), ["a", "", "b", ""]);
+});
+
+// An element as far as drawing uses one: it makes children and takes text or children.
+const fakeElement = () => ({
+  ownerDocument: { createElement: (tag) => ({ tag }) },
+  replaceChildren(...children) { this.children = children; },
+});
+
+test("drawShow draws one element per line, as text", () => {
+  const block = fakeElement();
+  drawShow(block, "Write /p/a.txt\n> <b>bold</b>  \t\n> ");
+  assert.deepEqual(block.children, [
+    { tag: "span", className: "line", textContent: "Write /p/a.txt" },
+    { tag: "span", className: "line quoted", textContent: "> <b>bold</b>  \t" },
+    { tag: "span", className: "line quoted", textContent: "> " },
+  ]);
+});
+
+test("drawRequest puts every field in its own element and draws show line by line", () => {
+  const elements = {};
+  const $ = (id) => (elements[id] ??= fakeElement());
+  drawRequest({
+    agent: "Codex", title: "<b>Fix</b>", where: "proj", cat: "read", tool: "Grep",
+    show: "Grep x\nin /p\n> <i>y</i>",
+  }, $);
+  const { "req-show": block, ...fields } = elements;
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(fields).map(([id, element]) => [id, element.textContent])),
+    {
+      "req-agent": "Codex", "req-title": "<b>Fix</b>", "req-where": "proj",
+      "req-category": "Reads a file in the project", "req-tool": "Grep",
+    },
+  );
+  assert.deepEqual(block.children, [
+    { tag: "span", className: "line", textContent: "Grep x" },
+    { tag: "span", className: "line", textContent: "in /p" },
+    { tag: "span", className: "line quoted", textContent: "> <i>y</i>" },
+  ]);
+  // The request's text is drawn only as lines, never set on the block as one string.
+  assert.equal(block.textContent, undefined);
+});
+
+test("relay.css keeps runs of spaces in a request's fields and text, and wraps them in the page", () => {
+  const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+  const rules = [...read("./relay.css").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, selectors, body]) => ({
+      selectors: selectors.split(",").map((s) => s.trim()),
+      spacing: [...body.matchAll(/(?:^|;)\s*white-space\s*:\s*([^;]+)/g)].map((m) => m[1].trim()),
+      anywhere: /overflow-wrap\s*:\s*anywhere/.test(body),
+    }));
+  for (const selector of [".show", "#req-title", "#req-where", "#req-tool"]) {
+    const own = rules.filter((r) => r.selectors.includes(selector));
+    // Not `break-spaces`: it gives a long run rows of its own, which can push text out of view.
+    assert.deepEqual(own.flatMap((r) => r.spacing), ["pre-wrap"], selector);
+    assert.ok(own.some((r) => r.anywhere), selector);
+  }
+  // The text of `.show` is in its lines, so a rule on them would override the block's.
+  const lines = rules.filter((r) => r.selectors.some((s) => /^\.show |\.(line|quoted)(?![\w-])/.test(s)));
+  assert.ok(lines.length > 0);
+  assert.deepEqual(lines.flatMap((r) => r.spacing), []);
+  // The rules reach nothing unless the page still has these elements.
+  const html = read("./index.html");
+  for (const id of ["req-title", "req-where", "req-tool"]) assert.ok(html.includes(`id="${id}"`), id);
+  assert.match(html.match(/<[^>]+\bid="req-show"[^>]*>/)?.[0] ?? "", /\bclass="show"/);
 });
 
 // ---------- data topic wire format ----------
