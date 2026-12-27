@@ -634,12 +634,12 @@ test("relay.css keeps runs of spaces in a request's fields and text, and wraps t
     }));
   for (const selector of [".show", "#req-title", "#req-where", "#req-tool"]) {
     const own = rules.filter((r) => r.selectors.includes(selector));
-    // `pre-wrap` first, for a browser without `break-spaces`: the later declaration wins.
-    assert.deepEqual(own.flatMap((r) => r.spacing), ["pre-wrap", "break-spaces"], selector);
+    // Not `break-spaces`: it gives a long run rows of its own, which can push text out of view.
+    assert.deepEqual(own.flatMap((r) => r.spacing), ["pre-wrap"], selector);
     assert.ok(own.some((r) => r.anywhere), selector);
   }
   // The text of `.show` is in its lines, so a rule on them would override the block's.
-  const lines = rules.filter((r) => r.selectors.some((s) => s.startsWith(".show ")));
+  const lines = rules.filter((r) => r.selectors.some((s) => /^\.show |\.(line|quoted)(?![\w-])/.test(s)));
   assert.ok(lines.length > 0);
   assert.deepEqual(lines.flatMap((r) => r.spacing), []);
   // The rules reach nothing unless the page still has these elements.

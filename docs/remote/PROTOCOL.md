@@ -277,8 +277,8 @@ The Mac writes `show` like this:
   line. In free text each space and tab of the run of blanks that ends a line is `‹U+0020›` or `‹U+0009›`,
   so a line of only blanks is all codes. The Mac's own spaces, such as the one in `> ` on an empty line,
   stay. Every other blank is sent as it is: other tabs in free text are drawn as tabs, so a tab can look
-  like a run of spaces. Where a row wraps at a run of spaces, the page may not show how many there are:
-  those left at the end of the row look like any empty space, so one space and two can look the same.
+  like a run of spaces. Where a row wraps at a run of spaces or tabs, the page does not show how many there
+  are, however long the run: they hang past the edge, so that they cannot push text out of view.
 
 The page splits `show` on U+000A and draws each line as a block of its own, its characters unchanged.
 A wrapped row is indented, so none starts where a line starts, and a quoted line has a bar down its
