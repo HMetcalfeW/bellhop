@@ -141,6 +141,9 @@ enum Theme {
     static let glanceTitle = TextLevel(normal: text1.normal, increased: text1.increased, gradient: 0.90)
     static let glanceActivity = TextLevel(normal: text2.normal, increased: text2.increased, gradient: 0.75)
     static let glanceMetadata = TextLevel(normal: text3.normal, increased: text3.increased, gradient: 0.70)
+    /// A field's name on the approval card. On a gradient `text2` is too close to the request's own
+    /// text to tell the two apart.
+    static let approvalFieldName = TextLevel(normal: text2.normal, increased: text2.increased, gradient: text3.gradient)
     /// Never text: the peek fuse, waveform bars outside the clip window.
     static let text4 = TextLevel(normal: 0.28, increased: 0.46, gradient: nil)
     static let islandDestinationTitle = Font.system(size: 12, weight: .semibold)
