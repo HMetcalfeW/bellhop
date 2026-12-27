@@ -204,9 +204,9 @@ Disconnecting an agent also turns its switch off.
 
 ### Answer a request
 
-The card shows the tool, the folder and the command or change. For most tools it leaves out the
-description an agent writes for its own request. The buttons work once the card has been fully visible
-and still for one second.
+The card shows the tool, the folder and the command or change. A Codex card also shows the description
+sent with the request. A Claude Code card leaves the description out for most tools. The buttons work
+once the card has been fully visible and still for one second.
 
 - Click **Allow** or **Deny**.
 - Or use the keyboard: after the island opens, move the pointer onto the card or select it with **↓**
@@ -226,8 +226,9 @@ shows and the others wait below it. A peek shows **Review in Bellhop**, which op
   held a key down. **Esc** closes the island and answers nothing.
 - It never changes a request, saves an "always allow" rule or interrupts an agent. It sends allow or
   deny and nothing else.
-- If a command or change doesn't fit on the card in full, it doesn't offer **Allow**. You can deny the
-  request or answer it in the terminal.
+- If Bellhop can't show the whole request, for example because it doesn't fit on the card or uses the same
+  field name twice, the card doesn't offer **Allow**. You can deny the request or answer it in the
+  terminal.
 - Characters that could hide something, such as invisible or right-to-left ones, appear as a small
   chip with their code.
 
