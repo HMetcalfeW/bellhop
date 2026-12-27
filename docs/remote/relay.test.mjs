@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import {
   ackMac,
   deriveAll,
+  drawRequest,
   drawShow,
   exportPublicKey,
   fromBase64url,
@@ -583,17 +584,44 @@ test("showLines takes a show with no quoting, and blank lines", () => {
   assert.deepEqual(showLines("a\n\nb\n").map((l) => l.text), ["a", "", "b", ""]);
 });
 
+// An element as far as drawing uses one: it makes children and takes text or children.
+const fakeElement = () => ({
+  ownerDocument: { createElement: (tag) => ({ tag }) },
+  replaceChildren(...children) { this.children = children; },
+});
+
 test("drawShow draws one element per line, as text", () => {
-  const block = {
-    ownerDocument: { createElement: (tag) => ({ tag }) },
-    replaceChildren(...children) { this.children = children; },
-  };
+  const block = fakeElement();
   drawShow(block, "Write /p/a.txt\n> <b>bold</b>  \t\n> ");
   assert.deepEqual(block.children, [
     { tag: "span", className: "line", textContent: "Write /p/a.txt" },
     { tag: "span", className: "line quoted", textContent: "> <b>bold</b>  \t" },
     { tag: "span", className: "line quoted", textContent: "> " },
   ]);
+});
+
+test("drawRequest puts every field in its own element and draws show line by line", () => {
+  const elements = {};
+  const $ = (id) => (elements[id] ??= fakeElement());
+  drawRequest({
+    agent: "Codex", title: "<b>Fix</b>", where: "proj", cat: "read", tool: "Grep",
+    show: "Grep x\nin /p\n> <i>y</i>",
+  }, $);
+  const { "req-show": block, ...fields } = elements;
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(fields).map(([id, element]) => [id, element.textContent])),
+    {
+      "req-agent": "Codex", "req-title": "<b>Fix</b>", "req-where": "proj",
+      "req-category": "Reads a file in the project", "req-tool": "Grep",
+    },
+  );
+  assert.deepEqual(block.children, [
+    { tag: "span", className: "line", textContent: "Grep x" },
+    { tag: "span", className: "line", textContent: "in /p" },
+    { tag: "span", className: "line quoted", textContent: "> <i>y</i>" },
+  ]);
+  // The request's text is drawn only as lines, never set on the block as one string.
+  assert.equal(block.textContent, undefined);
 });
 
 // ---------- data topic wire format ----------

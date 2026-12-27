@@ -230,8 +230,8 @@ exactly these fields, `v` 1 and `t` `req`:
 | `rid` | Request id: 16 random bytes, base64url (22 characters). |
 | `sid` | The agent's session id. |
 | `agent` | `Claude` or `Codex`. |
-| `title` | The session's authored or resolved title, cut to 40 characters and then written as `show` writes a one-line value, so escapes can make it longer. Empty when there is none or it trips the Mac's secret scrubber. |
-| `where` | The project folder's name, written the same way. |
+| `title` | The session's authored or resolved title, cut to 40 characters, its trailing spaces dropped, and then written as `show` writes a one-line value, so escapes can make it longer. Empty when there is none or it trips the Mac's secret scrubber. |
+| `where` | The project folder's name, written as `show` writes a one-line value. |
 | `tool` | The tool's name. |
 | `cat` | `edit`, `read` or `net`. A page refuses any other value. |
 | `show` | The complete decision-relevant text: the tool, what it targets (a resolved path, a pattern, a URL) and, for an edit, the whole new text. Its layout is below. |
@@ -266,11 +266,18 @@ The Mac writes `show` like this:
   Cyrillic, kana, Han and Hangul blocks, and up to two combining marks (U+0300 to U+036F) above or
   below a letter or digit. Written as a code, `‹U+202E›` (U+2039, `U+`, at least four uppercase hex
   digits, U+203A): every other character, `‹` included; a character outside ASCII that could pass for
-  ASCII; and a whole word (the text between spaces) when those of its characters that would be written
-  as they are include one outside ASCII and together could pass for ASCII. The rule covers every value
+  ASCII; and a whole word (the text between spaces, and in free text between spaces or tabs) when those of
+  its characters that would be written as they are include one outside ASCII and together could pass for
+  ASCII. The rule covers every value
   of the request in `show`: free text (where U+000A ends a line and tabs stay), one-line values such as
   a path or a pattern (where newlines and tabs are codes too) and the JSON of a field line or of `net`
   (whose layout newlines stay). `title` and `where` are written as one-line values.
+- **A blank that ends a line** would be drawn as nothing, so it is a code too. A one-line value's own
+  trailing spaces are each `‹U+0020›` wherever the value stands, even with the Mac's text after it on the
+  line. In free text each space and tab of the run of blanks that ends a line is `‹U+0020›` or `‹U+0009›`,
+  so a line of only blanks is all codes. The Mac's own spaces, such as the one in `> ` on an empty line,
+  stay. Every other blank is sent as it is: other tabs in free text are drawn as tabs, so a tab can look
+  like a run of spaces.
 
 The page splits `show` on U+000A and draws each line as a block of its own, its characters unchanged.
 A wrapped row is indented, so none starts where a line starts, and a quoted line has a bar down its
@@ -280,8 +287,11 @@ Show all or nothing: a user must never approve text they were not shown. If the 
 exceed 2,600 bytes, or its text trips the Mac's secret scrubber, the Mac does not send the request
 and it cannot be approved from the phone. The size is tested first. The scrubber's rules read the text
 of `show`, the title and the folder's name before anything is quoted or written as a code, and the
-strings written as JSON also unescaped. Each is read as it is, and again with format characters taken
-out, control characters and line breaks turned into spaces, and runs of space closed up.
+strings written as JSON also unescaped. Where the call's field lines stand between an edit's header and
+its text, they also read the two without those lines. Each of these is read three ways: as it is; with
+format characters taken out, control characters and line breaks turned into spaces, and runs of space
+closed up; and that way again with every default-ignorable code point taken out first, since some of
+those, such as U+034F, U+3164 and the variation selectors, are not format characters.
 
 `ct` is never sent. It is the SHA-256, lowercase hex, of the exact plaintext bytes above. The Mac
 computes it when it seals and keeps it in its pending table; the page computes it from the bytes it

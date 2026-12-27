@@ -1273,6 +1273,144 @@ struct ApprovalShowTests {
         #expect(show("Read", ["file_path": "a\u{0}"]) == nil)
         #expect(show("Write", ["file_path": "a\u{0}", "content": "x"]) == nil)
     }
+
+    // MARK: Blanks that end a line
+
+    @Test("a space that ends a one-line value is written as a code, wherever the value stands")
+    func spaceEndingAValue() {
+        let space = chip("0020")
+        func check(_ tool: String, _ input: [String: Any], _ expected: String,
+                   _ location: SourceLocation = #_sourceLocation) {
+            #expect(show(tool, input) == expected, sourceLocation: location)
+        }
+        check("Write", ["file_path": "a.txt ", "content": "x"], "Write \(root)/a.txt\(space)\n> x")
+        check("Write", ["file_path": "a.txt", "content": "x"], "Write \(root)/a.txt\n> x")
+        check("Read", ["file_path": "a.txt  "], "Read \(root)/a.txt\(space)\(space)")
+        check("Read", ["file_path": " my  notes.txt"], "Read \(root)/ my  notes.txt")
+        check("Grep", ["pattern": "TODO "], "Grep TODO\(space)\nin \(root)")
+        check("Grep", ["pattern": "  a  b "], "Grep   a  b\(space)\nin \(root)")
+        check("Grep", ["pattern": " "], "Grep \(space)\nin \(root)")
+        check("Grep", ["pattern": "a \t"], "Grep a \(chip("0009"))\nin \(root)")
+        check("Grep", ["pattern": "x", "path": "src ", "glob": "*.swift ", "type": "swift "],
+              "Grep x\nin \(root)/src\(space)\nglob: *.swift\(space)\ntype: swift\(space)")
+        check("Glob", ["pattern": "*.swift "], "Glob *.swift\(space)\nin \(root)")
+        check("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": "x", "cell_id": "c1 "],
+              "NotebookEdit \(root)/n.ipynb\nreplace cell c1\(space)\n> x")
+        check("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": "x", "cell_id": "c 1"],
+              "NotebookEdit \(root)/n.ipynb\nreplace cell c 1\n> x")
+        // A JSON string ends in its quote, so its spaces need no code.
+        check("Read", ["file_path": "a.txt", "note": "a "], "Read \(root)/a.txt\nnote: \"a \"")
+        check("WebSearch", ["query": "a "], "WebSearch\n{\n  \"query\" : \"a \"\n}")
+        #expect(verdict("Glob", ["pattern": "*"], cwd: "/Users/tester/work/proj ")
+                == .eligible(.read, "Glob *\nin /Users/tester/work/proj\(space)"))
+    }
+
+    @Test("each apply_patch path shows its own trailing space, before the comma too")
+    func patchPathEndingInASpace() {
+        let patch = "*** Update File: link\n*** Update File: b.txt"
+        let got = evaluate(request("apply_patch", ["command": patch], agent: "codex"),
+                           links: ["\(root)/link": "\(root)/a "])
+        #expect(got == .eligible(.edit, "apply_patch \(root)/a\(chip("0020")), \(root)/b.txt\n"
+                                 + "> *** Update File: link\n> *** Update File: b.txt"))
+    }
+
+    @Test("in free text the blanks that end a line are written as codes, and every other blank stays", arguments: [
+        ("a ", "> a\(chip("0020"))"),
+        ("a   ", "> a\(chip("0020"))\(chip("0020"))\(chip("0020"))"),
+        ("a\t", "> a\(chip("0009"))"),
+        ("a \t ", "> a\(chip("0020"))\(chip("0009"))\(chip("0020"))"),
+        ("a \nb\t\n", "> a\(chip("0020"))\n> b\(chip("0009"))\n> "),
+        ("   ", "> \(chip("0020"))\(chip("0020"))\(chip("0020"))"),
+        ("\t\n \n\nx", "> \(chip("0009"))\n> \(chip("0020"))\n> \n> x"),
+        ("a \tb", "> a \tb"),
+        ("\t\ta  b\tc", "> \t\ta  b\tc"),
+        ("  a \t b ", "> " + "  a \t b\(chip("0020"))"),
+        ("a \r", "> a \(chip("000D"))"),
+        ("a\r ", "> a\(chip("000D"))\(chip("0020"))"),
+    ])
+    func blanksEndingALine(_ text: String, _ drawn: String) {
+        #expect(show("Write", ["file_path": "a.txt", "content": text]) == "Write \(root)/a.txt\n\(drawn)")
+        #expect(show("Edit", ["file_path": "a.txt", "old_string": text, "new_string": text])
+                == "Edit \(root)/a.txt\n--- replace\n\(drawn)\n--- with\n\(drawn)")
+        #expect(show("MultiEdit", ["file_path": "a.txt", "edits": [["old_string": text, "new_string": "b"]]])
+                == "MultiEdit \(root)/a.txt\n--- replace\n\(drawn)\n--- with\n> b")
+        #expect(show("NotebookEdit", ["notebook_path": "n.ipynb", "new_source": text])
+                == "NotebookEdit \(root)/n.ipynb\nreplace cell ?\n\(drawn)")
+        #expect(show("apply_patch", ["command": "*** Update File: a.txt\n\(text)"])
+                == "apply_patch \(root)/a.txt\n> *** Update File: a.txt\n\(drawn)")
+    }
+
+    @Test("the size limit counts the codes of trailing blanks")
+    func trailingBlanksCountToTheSize() {
+        let blanks = String(repeating: " \t", count: 150)
+        #expect(ApprovalPolicy.detailBytes(.edit, "Write \(root)/a.txt\n> \(blanks)", request("Write", nil),
+                                           folder: "proj") <= RequestDetail.maxPlaintext, "unmarked, it would fit")
+        #expect(verdict("Write", ["file_path": "a.txt", "content": blanks]) == .no(.tooLarge))
+        #expect(show("Write", ["file_path": "a.txt", "content": blanks + "x"])
+                == "Write \(root)/a.txt\n> \(blanks)x")
+        let spaces = String(repeating: " ", count: 300)
+        #expect(verdict("Grep", ["pattern": spaces]) == .no(.tooLarge))
+        #expect(show("Grep", ["pattern": spaces + "x"]) == "Grep \(spaces)x\nin \(root)")
+    }
+
+    @Test("the title's trailing spaces are dropped, and a folder name's are written as codes")
+    func endsOfTitleAndFolder() {
+        func screened(title: String = "t", cwd: String = project) -> (place: String?, title: String?) {
+            let req = request("Read", ["file_path": "a.txt"], cwd: cwd, title: title)
+            let out = ApprovalPolicy.screen(request: req, config: config(), away: true, home: home,
+                                            resolve: fakeResolve(), isDirectory: { _ in true })
+            return (out.place, out.title)
+        }
+        let start = String(repeating: "t", count: 38)
+        #expect(screened(title: start + "t tail").title == start + "t")  // cut right after a space
+        #expect(screened(title: start + "  tail").title == start)        // and after two
+        #expect(screened(title: "Fix the build  ").title == "Fix the build")
+        #expect(screened(title: "   ").title == "")
+        #expect(screened(title: " Fix  the build").title == " Fix  the build")
+        #expect(screened(title: "a\t ").title == "a\(chip("0009"))")
+        #expect(screened(cwd: "/Users/tester/work/proj ").place == "proj\(chip("0020"))")
+        #expect(screened(cwd: "/Users/tester/work/my proj").place == "my proj")
+        func bytes(_ title: String) -> Int {
+            ApprovalPolicy.detailBytes(.read, "x", request("Read", nil, title: title), folder: "proj")
+        }
+        #expect(bytes("t   ") == bytes("t"))
+    }
+
+    // MARK: Characters that draw nothing
+
+    @Test("a default-ignorable character that is no format character does not carry a split secret past the rules",
+          arguments: ["\u{34F}", "\u{3164}", "\u{FE0F}"])
+    func splitByAnIgnorable(_ hidden: String) {
+        let split = "sk-a1b2a1b2" + hidden + "a1b2a1b2a1b2a1b2"
+        #expect(Redactor.scrub(split).hits == 0, "the text as it is must not show it")
+        #expect(Redactor.scrub(Redactor.prepared(split)).hits == 0, "nor the prepared text")
+        for call in placements(split) {
+            #expect(verdict(call.tool, call.input) == .no(.secret), "\(call.tool) \(call.place)")
+        }
+        // Behind JSON's `\n`, only the unescaped string starts a token.
+        #expect(verdict("WebFetch", ["url": "https://x.test/", "prompt": "first\n" + split]) == .no(.secret))
+        #expect(verdict("Read", ["file_path": "a.txt", "note": "first\n" + split]) == .no(.secret))
+        // A WebFetch writes neither the title nor the folder, so only their own readings can see them.
+        let fetch: [String: Any] = ["url": "https://x.test/"]
+        #expect(verdict("WebFetch", fetch, title: split) == .no(.secret))
+        #expect(verdict("WebFetch", fetch, cwd: "/Users/tester/work/\(split)") == .no(.secret))
+        #expect(verdict("WebFetch", fetch, title: "pass\(hidden)word=hunter2x") == .no(.secret))
+        for call in placements("zero" + hidden + "width") {
+            #expect(show(call.tool, call.input) != nil, "\(call.tool) \(call.place)")
+        }
+        #expect(verdict("WebFetch", fetch, cwd: "/Users/tester/work/pro\(hidden)j",
+                        title: "pass\(hidden)ing tests") != .no(.secret))
+    }
+
+    @Test("ordinary text with emoji and variation selectors is still eligible")
+    func emojiStaysEligible() {
+        let value = "ok \u{2764}\u{FE0F} \u{1F469}\u{200D}\u{1F4BB} 1\u{FE0F}\u{20E3}"
+        for call in placements(value) {
+            #expect(show(call.tool, call.input) != nil, "\(call.tool) \(call.place)")
+        }
+        let got = verdict("WebFetch", ["url": "https://x.test/"], cwd: "/Users/tester/work/\(value)", title: value)
+        guard case .eligible = got else { Issue.record("\(got)"); return }
+    }
 }
 
 // MARK: - Project containment and protected paths

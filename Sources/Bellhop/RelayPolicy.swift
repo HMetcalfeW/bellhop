@@ -235,20 +235,31 @@ enum ApprovalPolicy {
         guard detailBytes(category, show, request, folder: folder) <= RequestDetail.maxPlaintext else {
             return .no(.tooLarge)
         }
-        // The rules read each text as the request holds it, never as it is marked for the phone, and once more
-        // with hidden characters taken out: one can split a token or a keyword so that no rule matches it.
-        for text in [target.text.raw, request.title, folder] + target.alsoRead
-        where Redactor.scrub(text).hits > 0 || Redactor.scrub(Redactor.prepared(text)).hits > 0 {
+        // The rules read each text as the request holds it, never as it is marked for the phone.
+        for text in [target.text.raw, request.title, folder] + target.alsoRead where holdsSecret(text) {
             return .no(.secret)
         }
         return .eligible(category, show)
     }
 
+    /// True when a secret rule matches `text` in any of three readings: as it is; as `Redactor.prepared` gives
+    /// it (format characters out, control characters and line breaks turned into spaces, runs of space closed
+    /// up); and as `prepared` gives it once every default-ignorable scalar is out. A hidden character can split
+    /// a token or a keyword so that no rule matches it, and `prepared` keeps those that are not format
+    /// characters (U+034F, U+3164, a variation selector).
+    private static func holdsSecret(_ text: String) -> Bool {
+        let visible = String(text.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint })
+        return [text, Redactor.prepared(text), Redactor.prepared(visible)].contains { Redactor.scrub($0).hits > 0 }
+    }
+
     static let maxTitle = 40
 
-    /// The title and the folder's name as the phone shows them.
+    /// The title and the folder's name as the phone shows them. A space at the end of the title says nothing
+    /// (the cut can leave one), so it goes; one that ends the folder's name is part of the name.
     static func heading(_ request: ApprovalRequest, folder: String) -> (title: String, place: String) {
-        (marked(String(request.title.prefix(maxTitle))), marked(folder))
+        var title = String(request.title.prefix(maxTitle)).unicodeScalars
+        while title.last == " " { title.removeLast() }
+        return (marked(String(title)), markedToEnd(folder))
     }
 
     /// Size of the encrypted request plaintext with its fixed-width fields at their real widths: `rid`
@@ -949,6 +960,10 @@ enum ProtectedPaths {
 
 // MARK: - Text for the phone
 
+private func chip(_ code: UInt32) -> String {
+    "‹\(ApprovalDetail.chipLabel(code))›"
+}
+
 /// One line by the allowlist and look-alike check of the Mac's card, with an escape written `‹U+XXXX›`. A
 /// newline or tab is an escape here, and so is a typed `‹`, so no text passes for a mark. The card's
 /// ASCII-only mode is for commands, and the phone takes none.
@@ -956,9 +971,26 @@ private func marked(_ line: String) -> String {
     ApprovalDetail.units(line, asciiOnly: false).map { unit in
         switch unit {
         case .text(let text), .label(let text): text
-        case .escape(let code): "‹\(ApprovalDetail.chipLabel(code))›"
+        case .escape(let code): chip(code)
         }
     }.joined()
+}
+
+/// `text` with the run of `blanks` at its end written as codes, and what comes before as `written` gives it. A
+/// blank that ends a line is drawn as nothing, so the text would read like one without it.
+private func codingEnd(_ text: String, _ blanks: Set<Unicode.Scalar>, _ written: (String) -> String) -> String {
+    let scalars = Array(text.unicodeScalars)
+    var end = scalars.count
+    while end > 0, blanks.contains(scalars[end - 1]) { end -= 1 }
+    var head = String.UnicodeScalarView()
+    head.append(contentsOf: scalars[..<end])
+    return written(String(head)) + scalars[end...].map { chip($0.value) }.joined()
+}
+
+/// A value that belongs on one line. Its own trailing spaces are codes wherever it stands, since Bellhop's text
+/// may follow it on the line.
+private func markedToEnd(_ value: String) -> String {
+    codingEnd(value, [" "], marked)
 }
 
 /// `text` split at every `separator`, over unicode scalars: Swift reads `\r\n` as one Character.
@@ -992,10 +1024,13 @@ struct PhoneText: ExpressibleByStringInterpolation {
         return parts.map { part in
             switch part.kind {
             case .own: part.value
-            case .line: marked(part.value)
+            case .line: markedToEnd(part.value)
+            // No line of JSON ends in a blank: a string ends in its quote and an empty line holds nothing.
             case .json: each(part.value, at: "\n", marked)
             // Every line of free text starts `> `, so a line that does not is Bellhop's.
-            case .quoted: each(part.value, at: "\n") { "> " + each($0, at: "\t", marked) }
+            case .quoted: each(part.value, at: "\n") { line in
+                "> " + codingEnd(line, [" ", "\t"]) { each($0, at: "\t", marked) }
+            }
             }
         }.joined()
     }
@@ -1236,8 +1271,13 @@ struct ToolTarget {
         var alsoRead: [String] = []
         guard let others = otherLines(input, shown: Set(patchKeys + patchDirectoryKeys), alsoRead: &alsoRead)
         else { return .failure(.malformed) }
-        return .success(assembled(header: "apply_patch \(line: shown.joined(separator: ", "))", fields: others,
-                                  text: "\n\(quoted: text)", alsoRead: alsoRead))
+        // Each path is a value of its own, so one that ends in a space shows it before the comma.
+        var header: PhoneText = "apply_patch "
+        for (index, path) in shown.enumerated() {
+            if index > 0 { header += ", " }
+            header += "\(line: path)"
+        }
+        return .success(assembled(header: header, fields: others, text: "\n\(quoted: text)", alsoRead: alsoRead))
     }
 
     private static func patchText(_ value: Any) -> String? {
