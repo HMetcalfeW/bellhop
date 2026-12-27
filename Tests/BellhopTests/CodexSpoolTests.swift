@@ -168,16 +168,37 @@ import Testing
         for lock in locks { _ = try Lock(lock) }
     }
 
-    /// A duplicate of each descriptor this process has open on `file`.
-    private static func duplicates(of file: URL) -> [Int32] {
+    @Test(arguments: [false, true])
+    func aBusyLockLeavesNoDescriptorOpen(slotIsBusy: Bool) throws {
+        let folder = try Folder()
+        defer { folder.clean() }
+        let locks = [folder.spool.appendingPathComponent(".codex-root-spool.lock"),
+                     CodexSpool.lockFile(for: folder.file("a"))]
+        let held = try Lock(locks[slotIsBusy ? 1 : 0])
+        defer { held.release() }
+
+        #expect(throws: CodexSpool.Failure.self) {
+            try CodexSpool.withLock(for: folder.file("a"), wait: .zero) {}
+        }
+
+        #expect(folder.exists(locks[0]))
+        // The one left is the test's own, on the lock it holds.
+        #expect(locks.flatMap(Self.descriptors(on:)).count == 1)
+    }
+
+    private static func descriptors(on file: URL) -> [Int32] {
         var wanted = stat()
         guard stat(file.path, &wanted) == 0 else { return [] }
-        // Find them all before duplicating, or the scan reaches its own duplicates.
-        let matches = (0..<getdtablesize()).filter { descriptor in
+        return (0..<getdtablesize()).filter { descriptor in
             var found = stat()
             return fstat(descriptor, &found) == 0 && found.st_dev == wanted.st_dev && found.st_ino == wanted.st_ino
         }
-        return matches.map { dup($0) }
+    }
+
+    /// A duplicate of each descriptor this process has open on `file`.
+    private static func duplicates(of file: URL) -> [Int32] {
+        // The scan is over before the first duplicate, or it would reach its own.
+        descriptors(on: file).map { dup($0) }
     }
 
     // MARK: - Recovery
@@ -479,6 +500,24 @@ import Testing
         app.jobs.drain()
         #expect(try app.folder.pending().count == 1)
         lock.release()
+        app.clock.now += 60
+        app.deliver()
+        app.jobs.drain()
+        #expect(try app.folder.pending().isEmpty)
+    }
+
+    @Test func aSweepThatFailsDoesNotStopTheNext() throws {
+        let app = try App()
+        defer { app.folder.clean() }
+        app.load()
+        try app.deferEvent("a")
+        // A folder where the spool file belongs makes this id's save fail.
+        try FileManager.default.createDirectory(at: app.folder.file("a").appendingPathComponent("in-the-way"),
+                                                withIntermediateDirectories: true)
+        app.deliver()
+        app.jobs.drain()
+        #expect(try app.folder.pending().count == 1)
+        try FileManager.default.removeItem(at: app.folder.file("a"))
         app.clock.now += 60
         app.deliver()
         app.jobs.drain()
