@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.decide.outputs.code }}
+      runner_tests: ${{ steps.decide.outputs.runner_tests }}
     steps:
       - name: Check out the merge commit
         if: github.event_name == 'pull_request'
@@ -63,6 +64,8 @@ jobs:
             exit 0
           fi
           # A failure here fails the job with no output, and the suite job runs on a failed `changes`.
+          # The script also writes runner_tests. The early exits above write none, which runs every
+          # stage: only the word false leaves any out.
           scripts/ci-changes.sh --diff 'HEAD^1' HEAD | tee -a "$GITHUB_OUTPUT"
 
   test:
@@ -103,16 +106,27 @@ jobs:
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
       - name: Run tests
         # `mac` is every stage except the three Linux-portable ones, which "Static checks" runs
-        # (`scripts/test.sh portable`). A hang fails this step and the log is kept. A full run takes
-        # roughly 25-28 minutes on a slow hosted runner, and the run guard stops a stage after 300 s
-        # of silence and names what hung. The limit covers both, so the guard's report reaches the
-        # log before this limit cuts it off. bash runs with pipefail, so the step still fails when
-        # scripts/test.sh does, even though its output goes through tee.
-        timeout-minutes: 40
+        # (`scripts/test.sh portable`). A pull request that changes nothing the test-entry and
+        # hang-guard stages read leaves those two out as well; a push to main, the nightly run and a
+        # `changes` job that did not succeed or did not say runner_tests=false run them.
+        # A hang fails this step and the log is kept. With every stage the step has taken a median of
+        # 31 minutes and at most 36, and the run guard stops a stage after 300 s of silence and names
+        # what hung. The limit covers both, so the guard's report reaches the log before this limit
+        # cuts it off. bash runs with pipefail, so the step still fails when scripts/test.sh does,
+        # even though its output goes through tee.
+        timeout-minutes: 45
         shell: bash
         env:
           BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache
-        run: scripts/test.sh mac 2>&1 | tee "$RUNNER_TEMP/test.log"
+          CHANGES_EVENT: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_RUNNER_TESTS: ${{ needs.changes.outputs.runner_tests }}
+        run: |
+          skip=()
+          if [ "$CHANGES_EVENT" = pull_request ] && [ "$CHANGES_RESULT" = success ] && [ "$CHANGES_RUNNER_TESTS" = false ]; then
+            skip=(--skip-runner-tests)
+          fi
+          scripts/test.sh mac ${skip[@]+"${skip[@]}"} 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build has no warnings
         timeout-minutes: 10
         shell: bash
