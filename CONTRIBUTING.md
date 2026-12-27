@@ -313,7 +313,7 @@ In the test account, install A (`90.0.0`) in its Applications folder. Before lau
    offer B again and wait for a click.
 5. Update to B again. In the disposable account, damage a resource in the saved copy of A.
    Confirm Bellhop refuses to restore it and B still runs. Practice the
-   [manual recovery steps](README.md#restore-the-previous-version) using the original
+   [manual recovery steps](docs/install.md#restore-the-previous-version) using the original
    signed ZIP for A. Check the installed version and hooks after reopening A.
 6. Append a byte to the served ZIP for B and check again. Choose
    **Update & Restart** when B is offered. Confirm the server receives the ZIP request, Bellhop
