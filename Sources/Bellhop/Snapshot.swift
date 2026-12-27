@@ -102,8 +102,10 @@ enum Snapshot {
                 if let demo = shot.usage {
                     ui.newTaskModel = NewTaskModel()
                     ui.taskUsage = demoUsage(demo, now: referenceDate)
-                    if demo == .waiting {
-                        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now)) }
+                    if demo == .waiting || demo == .none {
+                        ui.usagePage = { usage, now in
+                            AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: resources))
+                        }
                     }
                 }
                 if shot.newTask {
@@ -465,9 +467,10 @@ enum Snapshot {
 
     // MARK: Demo data
 
-    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
-    /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
-    /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
+    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `.none`: all
+    /// provider switches are off. The expanded island still offers Mac resources.
+    /// `threeLines`: Antigravity's status line is installed too. `agyOnly`: it is the only line.
+    /// `staleAgy`: all three, Antigravity last read an hour ago.
     /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
     enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
@@ -517,8 +520,26 @@ enum Snapshot {
         return usage
     }
 
+    private static let resources = MacResourceReading(cpu: 21.4, memory: 62.8, diskUsed: 47, agents: [
+        AgentResourceReading(agent: .claude, cpu: 3.2, memory: 1.6, diskIO: 78.5),
+        AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 21.5),
+    ])
+
+    @MainActor static func usageReadingsPanel(now: Date, support: URL = demoRoot) -> UsagePanel {
+        let usage = demoUsage(.threeLines, now: now, support: support)
+        if let agy = usage.readings[.agy],
+           let fiveHour = LimitWindow(minutes: 300, used: 52, reset: now.timeIntervalSince1970 + 10_200) {
+            usage.record(UsageReading(windows: [fiveHour] + agy.windows, seenAt: agy.seenAt), for: .agy)
+        }
+        let sample = MacResourceReading(cpu: 24.9, memory: 64.1, diskUsed: 47, agents: [
+            AgentResourceReading(agent: .claude, cpu: 3.2, memory: 1.6, diskIO: 59),
+            AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 26),
+            AgentResourceReading(agent: .agy, cpu: 1.4, memory: 1.1, diskIO: 15),
+        ])
+        return UsagePanel(usage: usage, now: now, resourceSnapshot: sample)
+    }
+
     @MainActor private static func writeUsagePanelShots(_ out: URL, now: Date) {
-        let readings = demoUsage(.staleAgy, now: now)
         let statuses = demoUsage(.waitingAgy, now: now)
         statuses.receiveClaude(name: "StopFailure", error: "rate_limit", at: now.addingTimeInterval(-60))
         let waitingProviders = demoUsage(.waiting, now: now)
@@ -547,8 +568,11 @@ enum Snapshot {
                 write(view, out.appendingPathComponent("14-usage-panel-\(palette.rawValue)-\(name).png"))
             }
         }
-        for (name, usage) in [("readings", readings), ("statuses", statuses), ("waiting", waitingProviders)] {
-            writePanel(name, panel: UsagePanel(usage: usage, now: now), palettes: [.classic, .dune, .focus])
+        let usagePalettes: [AppearancePreferences.Palette] = [.classic, .dune, .focus]
+        writePanel("readings", panel: usageReadingsPanel(now: now), palettes: usagePalettes)
+        for (name, usage) in [("statuses", statuses), ("waiting", waitingProviders)] {
+            writePanel(name, panel: UsagePanel(usage: usage, now: now, resourceSnapshot: resources),
+                       palettes: usagePalettes)
         }
 
         let support = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID())", isDirectory: true)
@@ -573,7 +597,8 @@ enum Snapshot {
             detailUsage.refreshUsageWhileIdle = true
             detailUsage.receive(["kind": AgyPlanReading.kind, "agent": "agy", "plan": "Google AI Ultra",
                                  "ts": now.timeIntervalSince1970])
-            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now), palettes: [.classic])
+            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now, resourceSnapshot: resources),
+                       palettes: [.classic])
         }
         var clock = now.addingTimeInterval(-300)
         let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
@@ -594,9 +619,11 @@ enum Snapshot {
         var codex = AgentSession(id: "codex-no-estimate", at: now)
         codex.agent = "codex"
         let waiting = AgentSession(id: "claude-no-estimate", at: now)
-        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions), palettes: [.classic, .dune, .focus])
+        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions, resourceSnapshot: resources),
+                   palettes: [.classic, .dune, .focus])
         writePanel("partial-costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions + [codex, waiting],
-                                                    costDetailsExpanded: true), palettes: [.classic, .dune, .focus])
+                                                    costDetailsExpanded: true, resourceSnapshot: resources),
+                   palettes: [.classic, .dune, .focus])
 
         let store = inlineStore(now: now)
         for session in sessions + [codex, waiting] {
@@ -611,7 +638,8 @@ enum Snapshot {
         ui.appearance.preferences = AppearancePreferences(palette: .dune)
         ui.taskUsage = usage
         ui.usagePage = { usage, now in
-            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered, costDetailsExpanded: true))
+            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered, costDetailsExpanded: true,
+                               resourceSnapshot: resources))
         }
         func writeRoute(_ name: String) {
             let height = Metrics.bodySize(.expanded, ui, store.ordered, [], now: now).height + 60
@@ -631,6 +659,12 @@ enum Snapshot {
         ui.hovered = nil
         ui.navigation = IslandNavigation(destination: .usage)
         writeRoute("constrained")
+        ui.taskUsage = demoUsage(.none, now: now)
+        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: resources)) }
+        writeRoute("resources")
+        let unavailable = MacResourceReading(cpu: nil, memory: 62.8, diskUsed: 47, agents: nil)
+        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: unavailable)) }
+        writeRoute("resources-unavailable")
     }
 
     static func appearanceStore(now: Date) -> SessionStore {
@@ -811,7 +845,9 @@ enum Snapshot {
                 ui.appearance.preferences = AppearancePreferences(palette: returnPalette)
                 ui.newTaskModel = NewTaskModel()
                 ui.taskUsage = Self.demoCost(now: now, support: support)
-                ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered)) }
+                ui.usagePage = { usage, now in
+                    AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered, resourceSnapshot: Snapshot.resources))
+                }
                 if let notch = ApprovalDemo.realNotch.notch { ui.notch = notch }
                 receive(Array(notices.dropFirst()), minutesAgo: 53)
                 populateBrief(ui, sessions: sessions, external: external, now: now)
@@ -1081,7 +1117,9 @@ enum Snapshot {
             ui.notch = CGSize(width: 200, height: 37)
             ui.showsJumpHints = true
             ui.taskUsage = usage
-            ui.usagePage = { usage, date in AnyView(UsagePanel(usage: usage, now: date, sessions: sessions)) }
+            ui.usagePage = { usage, date in
+                AnyView(UsagePanel(usage: usage, now: date, sessions: sessions, resourceSnapshot: resources))
+            }
             if finder {
                 ui.finderOpen = true
                 ui.finderQuery = "accessibility-lab"
