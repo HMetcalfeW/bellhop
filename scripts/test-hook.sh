@@ -2812,13 +2812,14 @@ a name, twice over|{"\uFEFF\uFEFFcommand":"ls","command":"rm -rf x"}
 EOF
   marked "$mode" "a mark beginning the cwd" "$(mark_req '"\uFEFF/tmp/p"' '"Read"' '{"file_path":"/x"}')"
   marked "$mode" "a mark beginning the tool name" "$(mark_req '"/tmp/p"' "\"${BOM}Read\"" '{"file_path":"/x"}')"
-  # The parser reads these encodings too, and drops the mark in them.
+  # The parser reads these encodings too, and drops the mark in them. The mark begins a value: before a
+  # name it could leave a repeated name, which another check catches.
   for enc in utf-16-le utf-32-be; do
     : > "$DOUT"; echo none > "$DMODE"
-    mark_req '"/tmp/p"' '"Bash"' '{"\uFEFFcommand":"ls","command":"rm -rf x"}' \
+    mark_req '"/tmp/p"' '"Bash"' '{"command":"\uFEFFls"}' \
       | python3 -I -c 'import sys;sys.stdout.buffer.write(sys.stdin.buffer.read().decode().encode(sys.argv[1]))' "$enc" \
       | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_PID=4242 "$HOOK" "$mode" >/dev/null 2>&1
-    check "$mode: a mark beginning a name, in $enc, sends oversize and no tool_input" partly
+    check "$mode: a mark beginning a value, in $enc, sends oversize and no tool_input" partly
   done
 
   while IFS='|' read -r what input; do
