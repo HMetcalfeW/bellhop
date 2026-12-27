@@ -481,6 +481,7 @@ final class SmartTextService {
             let data = try secrets.load()
             // The Keychain answers, so what an earlier failed read left no longer holds.
             if hardStop == .keyAccessDenied { hardStop = nil }
+            if pausedProblem == .keyUnreadable { pausedUntil = nil }
             if modelList == .keyUnavailable { modelList = .notLoaded }
             onChange?()
             return .success(data.flatMap { String(data: $0, encoding: .utf8) })

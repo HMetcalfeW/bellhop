@@ -93,9 +93,10 @@ executable stops requests until you fix it: paste a new key, pick another model 
 again only by **Send Test Request**, after a settings change or after Bellhop restarts. A request that can't
 read the key, as when Keychain is locked, or finds no usable key there, isn't sent and doesn't count toward
 today. The root row shows what stopped, with a dot (amber needs you, red stopped). While paused it says
-"Not responding", or "Couldn’t read Keychain key" when that is the cause. A skipped request is not a
-failure. A model that is busy, or an On-Device model that is rate limited, counts as a failure and meets
-the same pause.
+"Not responding", or "Couldn’t read Keychain key" when that is the cause. A pause for an unreadable key
+ends early, as soon as Bellhop can read the key, for example when a test or the Model page reads it. A
+skipped request is not a failure. A model that is busy, or an On-Device model that is rate limited, counts
+as a failure and meets the same pause.
 
 A Custom Command that handles titles but not turn lines (or the reverse) loses only the task it
 fails. After three runs of that task that exit non-zero or return an `error`, with a request of the

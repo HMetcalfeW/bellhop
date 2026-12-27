@@ -1486,6 +1486,64 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.classifier.requests.count == 3)
     }
 
+    /// Three prompts in a row that cannot read the key start the pause.
+    private func pauseOnAnUnreadableKey(_ h: Harness) async {
+        h.keychain.locked = true
+        for id in ["a", "b", "c"] {
+            h.start(id)
+            await h.prompt("prompt for session \(id) about the island hover", session: id)
+        }
+        #expect(h.service.settingsState.problem == .keyUnreadable)
+    }
+
+    @Test func aModelListReadEndsThePauseOfAnUnreadableKey() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        h.transport.use { _ in (200, Data(#"{"data":[]}"#.utf8)) }
+        await pauseOnAnUnreadableKey(h)
+        h.keychain.locked = false
+        await h.service.loadModels()
+        #expect(h.service.settingsState.problem == nil)
+        #expect(h.transport.requests.count == 1, "the list only: no earlier prompt is sent again")
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start("d")
+        await h.prompt("prompt for session d about the island hover", session: "d")
+        #expect(h.transport.requests.count == 2)
+        #expect(h.title("d") == "Speed up island hover")
+    }
+
+    @Test func aFailedTestThatReadTheKeyEndsThePauseOfAnUnreadableKey() async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        await pauseOnAnUnreadableKey(h)
+        h.keychain.locked = false
+        #expect(await h.service.sendTest() == .failed(reason: "Server error"))
+        #expect(h.service.settingsState.problem == nil)
+        h.transport.use { _ in claudeReply("title", "Speed up island hover") }
+        h.start("d")
+        await h.prompt("prompt for session d about the island hover", session: "d")
+        #expect(h.transport.requests.count == 2, "the test and the new prompt")
+        #expect(h.title("d") == "Speed up island hover")
+    }
+
+    @Test(arguments: ["a model list load", "a test"])
+    func aReadThatStillFailsLeavesThePauseOfAnUnreadableKey(_ reader: String) async {
+        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
+        await pauseOnAnUnreadableKey(h)
+        let reads = h.keychain.reads
+        if reader == "a test" {
+            #expect(await h.service.sendTest() == .failed(reason: "Couldn’t read Keychain key"))
+        } else {
+            await h.service.loadModels()
+        }
+        #expect(h.keychain.reads == reads + 1)
+        #expect(h.service.settingsState.problem == .keyUnreadable)
+        // A prompt reads nothing while paused, so a key that has become readable goes unnoticed.
+        h.keychain.locked = false
+        h.start("d")
+        await h.prompt("prompt for session d about the island hover", session: "d")
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.service.settingsState.problem == .keyUnreadable)
+    }
+
     @Test func atTheDailyCapTheKeyIsNotRead() async {
         let h = Harness(seed: { url in
             let file = SmartTitleFile(titles: [:], usage: .init(day: "1970-1-12", count: 499))
