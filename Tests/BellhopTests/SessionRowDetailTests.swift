@@ -331,6 +331,57 @@ import BellhopSupport
         #expect(names.contains { $0.contains("Subagent worker · Bash request in Codex") }, "\(names)")
     }
 
+    /// The raw phase stays `.attention` behind the failure, so height and drawing can disagree.
+    @MainActor @Test(arguments: [true, false])
+    func aFailedRowReservesTheActionLineOnlyWhereItDrawsIt(inPeek: Bool) async throws {
+        let session = try failedBehindAWorkerPermission()
+        let detail = try #require(session.attention?.detail)
+
+        let draws = try await accessibleNames(of: session, inPeek: inPeek).contains { $0.contains(detail) }
+
+        #expect(draws != inPeek)
+        #expect(Metrics.rowHeight(session, peek: inPeek) == (inPeek ? Metrics.rowBase : Metrics.rowAttention))
+        let ui = IslandUI()
+        ui.peekID = session.id
+        #expect(Metrics.bodySize(.peek, ui, [session], []).height == ui.notch.height + Metrics.rowBase + 10)
+        // The open list draws no action line for any request.
+        var answered = session
+        answered.replaceCodexSubagents(session.subagents, requests: [], questions: [],
+                                       possiblyStaleWorkerIDs: [], at: at(10))
+        #expect(SessionRowLayout(session, detail: .standard).height
+                == SessionRowLayout(answered, detail: .standard).height)
+    }
+
+    @MainActor @Test func anOrdinaryRequestKeepsItsRowAndPeekHeights() {
+        var session = AgentSession(id: "s", at: at(1))
+        session.agent = "codex"
+        session.apply("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "git fetch"]], at: at(2))
+
+        #expect(Metrics.rowHeight(session) == Metrics.rowAttention)
+        let ui = IslandUI()
+        ui.peekID = session.id
+        #expect(Metrics.bodySize(.peek, ui, [session], []).height == ui.notch.height + Metrics.decisionPeekRow + 10)
+    }
+
+    @MainActor private func failedBehindAWorkerPermission() throws -> AgentSession {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let request = workerGitFetch("worker")
+        let events: [(String, [String: Any])] = [
+            ("SessionStart", [:]), ("PreToolUse", request),
+            ("StopFailure", ["turn_id": "turn", "error": "Rate limited",
+                             "transcript_path": "/tmp/rollout-10101010-1010-1010-1010-101010101010.jsonl"]),
+            ("PermissionRequest", request),
+        ]
+        for (index, event) in events.enumerated() {
+            store.ingest(agentEnvelope(event.0, session: "s", agent: "codex", ts: Double(index + 1), extra: event.1))
+        }
+        let session = try #require(store.sessions["s"])
+        try #require(session.isFailedBehindWorkerPermission)
+        return session
+    }
+
     private func workerGitFetch(_ worker: String) -> [String: Any] {
         ["agent_id": worker, "turn_id": "turn", "tool_name": "Bash",
          "tool_input": ["command": "git fetch", "sandbox_permissions": "require_escalated"]]

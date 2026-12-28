@@ -302,6 +302,95 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.controller.soundStore.lastSilentSound == nil)
     }
 
+    /// The failure is announced while the request is open, or before the request opens.
+    @Test(arguments: [true, false], [true, false])
+    func aClearedWorkerRequestDoesNotAnnounceItsFailureAgain(failedFirst: Bool, peekStillUp: Bool) throws {
+        var rig = Rig()
+        var closes: [DispatchWorkItem] = []
+        rig.controller.scheduleClose = { _, work in closes.append(work) }
+        if failedFirst {
+            rig.openFailureWithAWorkerPermission()
+        } else {
+            rig.openWorkerReview()
+            rig.later()
+            rig.store.ingest(agentEnvelope("StopFailure", session: "s", agent: "codex", ts: 1.5,
+                                           extra: ["error": "rate limited"]))
+        }
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        try #require(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+        if !peekStillUp { rig.controller.set(.collapsed, opener: .click) }
+        let before = rig.played
+        try #require(before.filter { $0 == "Sosumi" }.count == 1)
+        let ui = rig.controller.ui
+        let (since, generation, scheduled) = (ui.peekSince, ui.peekGeneration, closes.count)
+        let height = Metrics.bodySize(.peek, ui, rig.store.ordered, []).height
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
+
+        let session = try #require(rig.store.sessions["s"])
+        try #require(session.phase == .error)
+        #expect(rig.played == before)
+        #expect(rig.controller.soundStore.lastSilentSound == nil, "nothing asked for a second sound and was refused")
+        #expect(closes.count == scheduled)
+        guard peekStillUp else {
+            #expect(ui.mode == .collapsed)
+            return
+        }
+        #expect(ui.mode == .peek && ui.peekID == "s")
+        #expect(ui.peekSince == since && ui.peekGeneration == generation)
+        // The plain row and its error line, at the height the peek already had.
+        #expect(DecisionPeekContent(session, localWaiting: []) == nil)
+        #expect(RowText.peekBand(session, count: 1) == .init(text: "Failed", phase: .error))
+        #expect(RowText.requestBehindFailure(session) == nil)
+        #expect(RowText.activity(session).text == "rate limited")
+        #expect(Metrics.bodySize(.peek, ui, rig.store.ordered, []).height == height)
+        // The close scheduled when the peek was presented still ends it.
+        closes.last?.perform()
+        #expect(ui.mode == .collapsed)
+    }
+
+    @Test func aClearedWorkerRequestWithNoFailureClosesItsPeek() throws {
+        var rig = Rig()
+        rig.openWorkerReview()
+        try #require(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
+
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func aFailureAfterTheAnnouncedOneStillSounds() {
+        var rig = Rig()
+        rig.openFailureWithAWorkerPermission()
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
+        rig.later()
+        let before = rig.played
+        rig.send("UserPromptSubmit", agent: "codex", ["prompt": "again"])
+        rig.send("StopFailure", agent: "codex", ["turn_id": "next", "error": "rate limited"])
+        #expect(rig.played == before + ["Sosumi"])
+    }
+
+    /// A second failure under the same open request says nothing until the request clears.
+    @Test func aFailureNotYetAnnouncedSoundsWhenTheRequestClears() throws {
+        var rig = Rig()
+        rig.openFailureWithAWorkerPermission()
+        rig.later()
+        let before = rig.played
+        // A resumed main thread has a rollout of another name, whose failure leaves worker requests open.
+        rig.send("StopFailure", agent: "codex",
+                 ["turn_id": "turn", "error": "rate limited",
+                  "transcript_path": "/tmp/rollout-10101010-1010-1010-1010-101010101010.jsonl"])
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        try #require(rig.played == before)
+
+        rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
+
+        #expect(rig.played == before + ["Sosumi"])
+    }
+
     @Test func anotherWorkerPermissionIsNotAnEscalation() {
         var rig = Rig()
         rig.openWorkerReview()

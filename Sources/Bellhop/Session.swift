@@ -472,7 +472,7 @@ struct AgentSession: Identifiable, Equatable {
     var updatedAt: Date
     var phaseSince: Date
     private var workerReviewEscalatedAt: Date?
-    private var failedAt: Date?
+    private(set) var failedAt: Date?
 
     var peekAlertSince: Date {
         guard phase == .attention, !hasOnlyCodexWorkerPermissions, !possiblyStaleApprovalForDisplay,

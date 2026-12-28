@@ -406,6 +406,8 @@ final class IslandController: NSObject {
     private var voiceOverOnCard = false
     /// When each waiting request first showed.
     private var approvalSeen: [String: Date] = [:]
+    /// When each session's last announced failure happened.
+    private var announcedFailures: [String: Date] = [:]
     /// When each alert-eligible external notice arrived for peek series freshness.
     private(set) var externalPeekArrivalTimes: [ExternalNoticeKey: Date] = [:]
     private var externalStoreEpoch = 0
@@ -833,7 +835,9 @@ final class IslandController: NSObject {
         store.onWorkerReviewEscalation = { [weak self] session in
             guard let self else { return }
             // The raw phase stays `.attention`, so `transition` never hears this.
-            self.sounds.play(agent: session.agent, moment: session.phaseForDisplay == .error ? .error : .attention)
+            let failed = session.phaseForDisplay == .error
+            if failed { self.announcedFailures[session.id] = session.failedAt }
+            self.sounds.play(agent: session.agent, moment: failed ? .error : .attention)
             self.presentSessionAlert(session, urgent: true)
         }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
@@ -1985,12 +1989,16 @@ final class IslandController: NSObject {
 
     func transition(_ s: AgentSession, from old: Phase) {
         let new = s.phase
+        // A request that stayed open over a failure brings the same failure back when it clears.
+        // That failure still stands, so a peek of this session runs its own time.
+        if new == .error, s.failedAt != nil, announcedFailures[s.id] == s.failedAt { return }
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
             // Whatever we were announcing has been dealt with.
             reconcilePeek(after: s.id)
             return
         }
+        if new == .error { announcedFailures[s.id] = s.failedAt }
         if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
         presentSessionAlert(s, urgent: new == .attention || new == .error)
     }
@@ -2089,6 +2097,7 @@ final class IslandController: NSObject {
     func sessionRemoved(_ id: String) {
         if ui.permissionReview?.sessionID == id { set(.collapsed) }
         holdFilteredSelection(of: id)
+        announcedFailures[id] = nil
         ui.sessionDetails.removeValue(forKey: id)
         if ui.returnBrief.inspection?.id == id { returnToBriefing() }
         if ui.hovered?.sessionDetailsID == id {

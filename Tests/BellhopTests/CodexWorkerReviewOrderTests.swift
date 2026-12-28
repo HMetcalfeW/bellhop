@@ -458,6 +458,12 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         #expect(rig.jumps.value == ["asker", hasCard ? "review" : "asker"])
     }
 
+    /// These tests are about the open island's rows, so no peek comes first.
+    private func silenceAlerts(_ rig: IslandAimTests.Rig) {
+        rig.store.onTransition = nil
+        rig.store.onWorkerReviewEscalation = nil
+    }
+
     /// The rows from the top of the open island.
     private func drawnRows(_ rig: IslandAimTests.Rig) -> [TargetFrame] {
         rig.ui.targets.filter { if case .jump = $0.target { true } else { false } }
@@ -471,11 +477,13 @@ func workerReviewCard(_ session: String) -> LocalRequest {
     @Test(arguments: [true, false])
     func theDrawnRowsAndTheKeysShareOneOrderWithALiveWorkerCard(hasCard: Bool) async throws {
         let (rig, sessions) = try await controller(card: hasCard ? "review-b" : nil)
+        silenceAlerts(rig)
         sessions.pendingReview("review-a")
         sessions.failure("failed")
         sessions.pendingReview("review-b")
         for id in ["review-a", "failed", "review-b"] { sessions.markForFollowUp(id) }
         rig.controller.approvalsChanged()
+        try #require(rig.ui.mode == .collapsed)
         rig.controller.set(.expanded, opener: .click)
         try await rig.settleHops("three rows") { drawnRows(rig).count == 3 }
         try await rig.settleStable()
@@ -491,10 +499,12 @@ func workerReviewCard(_ session: String) -> LocalRequest {
 
     @Test func theRowsStayUnderThePointerWhenALiveWorkerCardGoes() async throws {
         let (rig, sessions) = try await controller(card: "review-b")
+        silenceAlerts(rig)
         sessions.pendingReview("review-a")
         sessions.failure("failed")
         sessions.pendingReview("review-b")
         rig.controller.approvalsChanged()
+        try #require(rig.ui.mode == .collapsed)
         rig.controller.set(.expanded, opener: .click)
         try await rig.settleHops("three rows") { drawnRows(rig).count == 3 }
         try await rig.settleStable()

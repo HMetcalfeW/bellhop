@@ -484,7 +484,9 @@ enum Metrics {
                           frozen: FrozenOrder? = nil) -> CGFloat {
         if !peek, let height = frozen?.heights[s.id] { return height }
         let extra = labels.map { RowMeasure.plan(s, labels: $0, peek: peek).placement == .below } == true ? metaLine : 0
-        if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention + extra }
+        // A failure shown over a worker's open request is peeked as the plain row, with no action line.
+        let plainPeek = peek && s.isFailedBehindWorkerPermission
+        if !plainPeek, s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention + extra }
         return (!peek && hasChildren(s) ? rowBase + childLine : rowBase) + extra
     }
 
