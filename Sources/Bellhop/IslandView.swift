@@ -1076,7 +1076,7 @@ struct CollapsedView: View {
 
                     HStack(spacing: IslandBellSummary.wingSpacing) {
                         if let status = bell.status {
-                            StateWord(text: status.rawValue, phase: status.phase, dot: status == .failed)
+                            StateWord(text: status.collapsedLabel, phase: status.phase, dot: status == .failed)
                                 .fixedSize(horizontal: true, vertical: false)
                                 .accessibilityElement(children: .ignore)
                                 .accessibilityLabel(status.rawValue)

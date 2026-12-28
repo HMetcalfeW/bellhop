@@ -367,6 +367,33 @@ import Testing
         #expect(localMenu.tooltip == "Bellhop: 1 needs you")
     }
 
+    @Test func collapsedPendingReviewWithTenSessionsIsNoWiderThanWorking() throws {
+        let working = (0..<10).map { index in
+            var session = AgentSession(id: "working-\(index)", at: now)
+            session.setPhase(.working, at: now)
+            return session
+        }
+        var reviewing = working
+        reviewing[0] = try permissionSession()
+
+        let workingStatus = try #require(IslandBellSummary(working, localWaiting: [], now: now).status)
+        #expect(workingStatus == .working)
+        #expect(workingStatus.collapsedLabel == "Working")
+
+        let summary = IslandBellSummary(reviewing, localWaiting: [], now: now)
+        #expect(summary.sessionCount == 10 && summary.waitingCount == 0)
+        #expect(summary.sessionLabel == "10 sessions")
+        let reviewStatus = try #require(summary.status)
+        #expect(reviewStatus == .pendingReview)
+        #expect(reviewStatus.collapsedLabel == "Pending")
+        #expect(reviewStatus.rawValue == "Pending review")
+
+        let ui = IslandUI()
+        let workingWidth = Metrics.bodySize(.collapsed, ui, working, [], now: now).width
+        let reviewingWidth = Metrics.bodySize(.collapsed, ui, reviewing, [], now: now).width
+        #expect(reviewingWidth <= workingWidth)
+    }
+
     @Test func collapsedAndMenuBarCountAHumanPromptBesideAPendingReview() throws {
         let pending = try permissionSession()
         var direct = AgentSession(id: "terminal", at: now)

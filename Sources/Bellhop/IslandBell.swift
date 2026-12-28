@@ -20,6 +20,8 @@ struct IslandBellSummary: Equatable {
         case stale = "Stale"
         case working = "Working"
 
+        var collapsedLabel: String { self == .pendingReview ? "Pending" : rawValue }
+
         var phase: Phase {
             switch self {
             case .check: .attention
@@ -91,7 +93,7 @@ struct IslandBellSummary: Equatable {
         var right: [CGFloat] = []
         if let status {
             // StateWord puts a 6 pt dot and a 6 pt gap before the failure label.
-            right.append(RowMeasure.width(status.rawValue, Self.stateFont) + (status == .failed ? 12 : 0))
+            right.append(RowMeasure.width(status.collapsedLabel, Self.stateFont) + (status == .failed ? 12 : 0))
         }
         if waitingCount > 0 {
             right.append(DecisionBell.glyphWidth + DecisionBell.countSpacing
