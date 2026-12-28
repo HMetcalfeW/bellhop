@@ -49,6 +49,15 @@ enum Snapshot {
         @MainActor func island(ui: IslandUI, external: ExternalNoticeStore? = nil) -> IslandView {
             IslandView(store: store, history: history, externalStore: external, ui: ui, referenceDate: referenceDate)
         }
+
+        @MainActor func prepareUsage(_ ui: IslandUI, support: URL = Snapshot.demoRoot) {
+            guard let usage else { return }
+            ui.newTaskModel = NewTaskModel()
+            ui.taskUsage = Snapshot.demoUsage(usage, now: referenceDate, support: support)
+            ui.usagePage = { usage, now, _ in
+                AnyView(UsagePanel(usage: usage, now: now))
+            }
+        }
     }
 
     static func run(dir: String, localIcons: Bool = CommandLine.arguments.contains("--local-icons"),
@@ -99,15 +108,7 @@ enum Snapshot {
                     ui.newTaskModel = NewTaskModel()
                 }
                 shot.questions?.prepare(ui, store: shot.store, now: referenceDate)
-                if let demo = shot.usage {
-                    ui.newTaskModel = NewTaskModel()
-                    ui.taskUsage = demoUsage(demo, now: referenceDate)
-                    if demo == .waiting || demo == .none {
-                        ui.usagePage = { usage, now in
-                            AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: resources))
-                        }
-                    }
-                }
+                shot.prepareUsage(ui)
                 if shot.newTask {
                     ui.newTaskOpen = true
                     ui.newTaskModel = .demo(shot.newTaskState)
@@ -160,6 +161,7 @@ enum Snapshot {
             writeSessionDetailShots(out, now: referenceDate)
             writeGlanceShots(out, now: referenceDate, support: signalSupport.appendingPathComponent("glance"))
             writeUsagePanelShots(out, now: referenceDate)
+            writeStorageShots(out, now: referenceDate)
             writeAppearanceShots(out, now: referenceDate)
             print("Wrote snapshots to \(out.path)")
         }
@@ -472,7 +474,7 @@ enum Snapshot {
     // MARK: Demo data
 
     /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `.none`: all
-    /// provider switches are off. The expanded island still offers Mac resources.
+    /// provider switches are off. The expanded island still offers This Mac.
     /// `threeLines`: Antigravity's status line is installed too. `agyOnly`: it is the only line.
     /// `staleAgy`: all three, Antigravity last read an hour ago.
     /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
@@ -529,18 +531,19 @@ enum Snapshot {
         AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 21.5),
     ])
 
+    static let macOverviewReading = MacResourceReading(cpu: 24.9, memory: 64.1, diskUsed: 47, agents: [
+        AgentResourceReading(agent: .claude, cpu: 3.2, memory: 1.6, diskIO: 59),
+        AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 26),
+        AgentResourceReading(agent: .agy, cpu: 1.4, memory: 1.1, diskIO: 15),
+    ])
+
     @MainActor static func usageReadingsPanel(now: Date, support: URL = demoRoot) -> UsagePanel {
         let usage = demoUsage(.threeLines, now: now, support: support)
         if let agy = usage.readings[.agy],
            let fiveHour = LimitWindow(minutes: 300, used: 52, reset: now.timeIntervalSince1970 + 10_200) {
             usage.record(UsageReading(windows: [fiveHour] + agy.windows, seenAt: agy.seenAt), for: .agy)
         }
-        let sample = MacResourceReading(cpu: 24.9, memory: 64.1, diskUsed: 47, agents: [
-            AgentResourceReading(agent: .claude, cpu: 3.2, memory: 1.6, diskIO: 59),
-            AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 26),
-            AgentResourceReading(agent: .agy, cpu: 1.4, memory: 1.1, diskIO: 15),
-        ])
-        return UsagePanel(usage: usage, now: now, resourceSnapshot: sample)
+        return UsagePanel(usage: usage, now: now)
     }
 
     @MainActor private static func writeUsagePanelShots(_ out: URL, now: Date) {
@@ -575,8 +578,7 @@ enum Snapshot {
         let usagePalettes: [AppearancePreferences.Palette] = [.classic, .dune, .focus]
         writePanel("readings", panel: usageReadingsPanel(now: now), palettes: usagePalettes)
         for (name, usage) in [("statuses", statuses), ("waiting", waitingProviders)] {
-            writePanel(name, panel: UsagePanel(usage: usage, now: now, resourceSnapshot: resources),
-                       palettes: usagePalettes)
+            writePanel(name, panel: UsagePanel(usage: usage, now: now), palettes: usagePalettes)
         }
 
         let support = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID())", isDirectory: true)
@@ -601,8 +603,7 @@ enum Snapshot {
             detailUsage.refreshUsageWhileIdle = true
             detailUsage.receive(["kind": AgyPlanReading.kind, "agent": "agy", "plan": "Google AI Ultra",
                                  "ts": now.timeIntervalSince1970])
-            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now, resourceSnapshot: resources),
-                       palettes: [.classic])
+            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now), palettes: [.classic])
         }
         var clock = now.addingTimeInterval(-300)
         let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
@@ -623,10 +624,10 @@ enum Snapshot {
         var codex = AgentSession(id: "codex-no-estimate", at: now)
         codex.agent = "codex"
         let waiting = AgentSession(id: "claude-no-estimate", at: now)
-        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions, resourceSnapshot: resources),
+        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions),
                    palettes: [.classic, .dune, .focus])
         writePanel("partial-costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions + [codex, waiting],
-                                                    costDetailsExpanded: true, resourceSnapshot: resources),
+                                                    costDetailsExpanded: true),
                    palettes: [.classic, .dune, .focus])
 
         let store = inlineStore(now: now)
@@ -641,9 +642,9 @@ enum Snapshot {
         ui.availableSettingsHeight = 350
         ui.appearance.preferences = AppearancePreferences(palette: .dune)
         ui.taskUsage = usage
-        ui.usagePage = { usage, now in
-            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered, costDetailsExpanded: true,
-                               resourceSnapshot: resources))
+        ui.usagePage = { [weak ui] usage, now, _ in
+            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
+                               costDetailsExpanded: ui?.usageCostDetailsExpanded == true))
         }
         func writeRoute(_ name: String) {
             let height = Metrics.bodySize(.expanded, ui, store.ordered, [], now: now).height + 60
@@ -662,13 +663,127 @@ enum Snapshot {
         writeRoute("footer")
         ui.hovered = nil
         ui.navigation = IslandNavigation(destination: .usage)
+        ui.usageCostDetailsExpanded = true
         writeRoute("constrained")
+        ui.usageCostDetailsExpanded = false
+        ui.availableSettingsHeight = .infinity
+        let plan = usageReadingsPanel(now: now)
+        ui.taskUsage = plan.usage
+        ui.usagePage = { usage, now, _ in AnyView(UsagePanel(usage: usage, now: now)) }
+        writeRoute("plan")
+        ui.navigation = IslandNavigation(destination: .macResources)
         ui.taskUsage = demoUsage(.none, now: now)
-        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: resources)) }
+        ui.usagePage = { usage, now, _ in
+            AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: macOverviewReading, showsMacResources: true))
+        }
         writeRoute("resources")
+        ui.availableSettingsHeight = 233
+        writeRoute("resources-short")
+        ui.availableSettingsHeight = .infinity
         let unavailable = MacResourceReading(cpu: nil, memory: 62.8, diskUsed: 47, agents: nil)
-        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: unavailable)) }
+        ui.usagePage = { usage, now, _ in
+            AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: unavailable, showsMacResources: true))
+        }
         writeRoute("resources-unavailable")
+    }
+
+    @MainActor static func storageShotUI(usage: TaskUsage, content: StorageWatchContent, reading: MacResourceReading,
+                                         concern: MacUsageConcern?, sort: StorageSort, onGlance: Bool, now: Date) -> IslandUI {
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.taskUsage = usage
+        ui.usageConcernFixture = concern
+        if !onGlance {
+            ui.navigation = IslandNavigation(destination: .macResources)
+            ui.usageStorageExpanded = true
+            ui.usageStorageSort = sort
+            ui.usageStorageConcern = concern?.opensStorage == true ? concern : nil
+            ui.usageStorageEvidence = concern == .folderGrowth ? content.growthEvidence(now: now) : nil
+        }
+        ui.usagePage = { [weak ui] usage, date, destination in
+            AnyView(UsagePanel(usage: usage, now: date, resourceSnapshot: reading, storage: content,
+                               storageExpanded: ui?.usageStorageExpanded == true, storageSort: ui?.usageStorageSort ?? .size,
+                               storageConcern: ui?.usageStorageConcern, storageEvidence: ui?.usageStorageEvidence,
+                               concern: ui?.usageConcern(now: date), showsMacResources: destination == .macResources))
+        }
+        return ui
+    }
+
+    @MainActor private static func writeStorageShots(_ out: URL, now: Date) {
+        let demo = ApprovalDemo.realNotch
+        let notch = demo.notch ?? CGSize(width: 200, height: 37)
+        let store = demo.store(now: now)
+        let history = HistoryStore(preview: [])
+        let usage = demoUsage(.threeLines, now: now)
+        let exampleHome = URL(fileURLWithPath: "/Users/demo", isDirectory: true)
+        let workspace = exampleHome.appendingPathComponent("Workspace/Animation", isDirectory: true)
+        let archive = exampleHome.appendingPathComponent("Archive/Animation", isDirectory: true)
+        let caches = exampleHome.appendingPathComponent("Library/Caches", isDirectory: true)
+        let render = caches.appendingPathComponent("Frame Preview Cache", isDirectory: true)
+        let long = workspace.appendingPathComponent("Animation source archives from the winter editorial review", isDirectory: true)
+        let gib: Int64 = 1_024 * 1_024 * 1_024
+        let readings = [
+            StorageRow(url: caches, bytes: 41 * gib, change: -gib),
+            StorageRow(url: render, bytes: 14 * gib, change: 7 * gib),
+            StorageRow(url: workspace, bytes: 28 * gib, change: 4 * gib),
+            StorageRow(url: archive, bytes: 13 * gib, change: -2 * gib),
+            StorageRow(url: workspace.appendingPathComponent("Proxies", isDirectory: true), bytes: 12 * gib, change: gib),
+            StorageRow(url: archive.appendingPathComponent("Proxies", isDirectory: true), bytes: 8 * gib, change: gib),
+            StorageRow(url: long, bytes: 9 * gib, change: 3 * gib),
+        ]
+        let report = StorageReport(checkedAt: now.addingTimeInterval(-3_600), rows: readings, incomplete: false,
+                                   previousCheckedAt: now.addingTimeInterval(-90_000))
+        let growth = StorageWatchContent(enabled: true, roots: [caches, workspace, archive], caches: caches, report: report)
+        var short = growth
+        short.report = StorageReport(checkedAt: report.checkedAt, rows: readings, incomplete: false,
+                                     previousCheckedAt: report.checkedAt.addingTimeInterval(-66_600))
+        let measured = [StorageRow(url: render, bytes: 14 * gib, change: nil), readings[2], readings[4]]
+        let incomplete = StorageReport(checkedAt: report.checkedAt, rows: measured, incomplete: true,
+                                       previousCheckedAt: report.previousCheckedAt)
+        let partial = StorageWatchContent(enabled: true, roots: growth.roots, caches: caches, report: incomplete)
+        let pressureReading = MacResourceReading(cpu: 21.4, memory: 62.8, diskUsed: 96.2, agents: resources.agents)
+        let pressure = MacUsageConcern.resource(.disk(freeBytes: 4 * gib))
+        let unavailable = MacResourceReading(cpu: nil, memory: 62.8, diskUsed: nil, agents: nil)
+
+        func capture(_ name: String, content: StorageWatchContent, mac: MacResourceReading,
+                     concern: MacUsageConcern? = nil, sort: StorageSort = .size,
+                     onGlance: Bool = false, availableHeight: CGFloat = .infinity,
+                     palette: AppearancePreferences.Palette = .classic) {
+            let ui = storageShotUI(usage: usage, content: content, reading: mac, concern: concern,
+                                   sort: sort, onGlance: onGlance, now: now)
+            ui.notch = notch
+            ui.appearance.preferences = AppearancePreferences(palette: palette)
+            ui.availableSettingsHeight = availableHeight
+            let height = Metrics.bodySize(.expanded, ui, store.ordered, [], now: now).height + 60
+            let view = ZStack(alignment: .top) {
+                Backdrop(notch: notch).frame(width: 760, height: height)
+                IslandView(store: store, history: history, ui: ui, referenceDate: now)
+                    .frame(width: 760, height: height, alignment: .top)
+            }
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.locale, Locale(identifier: "en_US"))
+            .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
+            write(view, out.appendingPathComponent("14-usage-storage-\(name).png"))
+        }
+
+        capture("opt-in", content: .off, mac: resources)
+        capture("growth", content: growth, mac: resources, concern: .folderGrowth, sort: .growth, palette: .dune)
+        capture("short", content: short, mac: resources, concern: .folderGrowth, sort: .growth, availableHeight: 233)
+        capture("partial", content: partial, mac: unavailable)
+        capture("pressure", content: growth, mac: pressureReading, concern: pressure, onGlance: true)
+        capture("growth-footer", content: growth, mac: resources, concern: .folderGrowth, onGlance: true)
+        capture("memory-pressure-footer", content: growth, mac: resources, concern: .resource(.memory), onGlance: true)
+        capture("pressure-detail", content: growth, mac: pressureReading, concern: pressure, palette: .dune)
+        let stableNames = ["Audio", "Exports", "Footage", "Proxies", "Reference", "Renders"]
+        let stableChildren = stableNames.map {
+            StorageRow(url: workspace.appendingPathComponent($0, isDirectory: true), bytes: gib, change: 0)
+        }
+        let grownFolder = StorageRow(url: workspace, bytes: 28 * gib, change: 7 * gib)
+        let directGrowth = StorageReport(checkedAt: report.checkedAt, rows: [grownFolder] + stableChildren,
+                                         incomplete: false, previousCheckedAt: report.previousCheckedAt)
+        capture("more", content: StorageWatchContent(enabled: true, roots: [workspace], caches: caches, report: directGrowth),
+                mac: resources, concern: .folderGrowth, sort: .growth)
     }
 
     static func appearanceStore(now: Date) -> SessionStore {
@@ -849,8 +964,8 @@ enum Snapshot {
                 ui.appearance.preferences = AppearancePreferences(palette: returnPalette)
                 ui.newTaskModel = NewTaskModel()
                 ui.taskUsage = Self.demoCost(now: now, support: support)
-                ui.usagePage = { usage, now in
-                    AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered, resourceSnapshot: Snapshot.resources))
+                ui.usagePage = { usage, now, _ in
+                    AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered))
                 }
                 if let notch = ApprovalDemo.realNotch.notch { ui.notch = notch }
                 receive(Array(notices.dropFirst()), minutesAgo: 53)
@@ -1121,8 +1236,8 @@ enum Snapshot {
             ui.notch = CGSize(width: 200, height: 37)
             ui.showsJumpHints = true
             ui.taskUsage = usage
-            ui.usagePage = { usage, date in
-                AnyView(UsagePanel(usage: usage, now: date, sessions: sessions, resourceSnapshot: resources))
+            ui.usagePage = { usage, date, _ in
+                AnyView(UsagePanel(usage: usage, now: date, sessions: sessions))
             }
             if finder {
                 ui.finderOpen = true

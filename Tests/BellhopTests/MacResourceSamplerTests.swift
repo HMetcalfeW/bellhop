@@ -7,6 +7,34 @@ import Testing
 @Suite struct MacResourceSamplerTests {
     private typealias Sampler = MacResourceSampler
 
+    @Test func convertsAvailableBlocksToBytesAndUsesLargerValidCapacity() throws {
+        let capacity = Sampler.DiskCapacity(total: 1_000, available: 250)
+        let blockSize: UInt64 = 4_096
+        let fallback = try #require(capacity.diskSpace(blockSize: blockSize, importantAvailable: nil))
+        #expect(fallback.totalBytes == 4_096_000)
+        #expect(fallback.freeBytes == 1_024_000)
+        #expect(capacity.diskSpace(blockSize: blockSize, importantAvailable: 2_000_000)?.freeBytes == 2_000_000)
+        #expect(capacity.diskSpace(blockSize: blockSize, importantAvailable: 500_000)?.freeBytes == fallback.freeBytes)
+        #expect(capacity.diskSpace(blockSize: blockSize, importantAvailable: 0)?.freeBytes == fallback.freeBytes)
+        #expect(capacity.diskSpace(blockSize: blockSize, importantAvailable: -1)?.freeBytes == fallback.freeBytes)
+        #expect(capacity.diskSpace(blockSize: blockSize, importantAvailable: 4_096_001)?.freeBytes == fallback.freeBytes)
+        #expect(capacity.used == 75)
+    }
+
+    @Test func reportsZeroWhenNoCapacityIsAvailable() {
+        let capacity = Sampler.DiskCapacity(total: 1_000, available: 0)
+        #expect(capacity.diskSpace(blockSize: 4_096, importantAvailable: nil)?.freeBytes == 0)
+        #expect(capacity.diskSpace(blockSize: 4_096, importantAvailable: 0)?.freeBytes == 0)
+    }
+
+    @Test func rejectsInvalidOrOverflowingDiskBlockCounts() {
+        #expect(Sampler.DiskCapacity(total: 0, available: 0).diskSpace(blockSize: 1, importantAvailable: nil) == nil)
+        #expect(Sampler.DiskCapacity(total: 1, available: 0).diskSpace(blockSize: 0, importantAvailable: nil) == nil)
+        #expect(Sampler.DiskCapacity(total: 1, available: 2).diskSpace(blockSize: 4_096, importantAvailable: 0) == nil)
+        #expect(Sampler.DiskCapacity(total: .max, available: 1).diskSpace(blockSize: 2, importantAvailable: nil) == nil)
+        #expect(Sampler.DiskCapacity(total: .max, available: 1).diskSpace(blockSize: 1, importantAvailable: nil) == nil)
+    }
+
     private static let claude = process(10, name: "2.1.350")
     private static let codex = process(11, name: "codex")
     private static let agy = process(12, name: "antigravity")

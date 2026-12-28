@@ -74,6 +74,7 @@ struct SettingsRootPage: View {
                 }
             }
         }
+        .environment(\.bellhopScrollRegion, .subMode)
     }
 }
 
@@ -471,29 +472,8 @@ struct SettingsGeneralPage: View {
                     .accessibilityLabel("Show pull requests")
             }
             switchRow("Show external signals", on: state.showExternalSignals,
-                      action: .toggleExternalSignals, place: .middle)
-            usageDisclosure(state)
+                      action: .toggleExternalSignals, place: .last)
         }
-    }
-
-    private func usageDisclosure(_ state: SystemSettingsState) -> some View {
-        let action = SettingsAction.openUsageAndCosts
-        let summary = SystemRows.usageSummary(state)
-        let hot = ui.isHot(action) || model.keyFocus == action
-        return SettingsRow(place: .last, hot: hot) {
-            Text(SystemRows.usageTitle).font(.system(size: 13)).foregroundStyle(Theme.text1)
-            Spacer(minLength: 12)
-            if summary.needsAttention {
-                SettingsDot(color: SettingsTint.dot(.red)).padding(.trailing, 6).accessibilityHidden(true)
-            }
-            Text(summary.text).font(.system(size: 13)).foregroundStyle(Theme.text2)
-            SettingsChevron().padding(.leading, 8).accessibilityHidden(true)
-        }
-        .contentShape(Rectangle())
-        .accessibilityLabel(SystemRows.usageTitle)
-        .accessibilityValue(summary.text)
-        .settingsTarget(action)
-        .modifier(MovesVoiceOverHere(enabled: model.restoresUsageDisclosure))
     }
 
     private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace) -> some View {

@@ -57,13 +57,40 @@ Claude Code’s estimated session cost requires a separate opt-in. Bellhop recei
 to the Claude session and keeps it in memory. The quota files still contain only quota windows and
 their observation times.
 
-The Usage page samples Mac resources immediately and every two seconds while open. `MacResourceSampler`
+Separate controls in the expanded island open **Plan Usage** and **This Mac**. The left control
+shows provider readings and opens limits, reset times, opt-in plan and credit details, and cost
+estimates. The session brief's cost link also opens Plan Usage. The right control opens system
+and agent activity or, for a disk space or folder growth warning, Storage.
+
+**This Mac** samples resources immediately and every two seconds while open. `MacResourceSampler`
 uses Mach host CPU and VM statistics and `statfs` on the startup data volume. It reads the Mac's
 current-user process table through `ProcessTree`, verifies the executable of candidate agents, and
 attributes each child to its nearest recognized agent. CPU and physical footprint use the Mac's total
 CPU capacity and RAM. Disk I/O is each agent's share of measured agent reads and writes. Short-lived
 processes may exit between readings, and missing counters are shown as unavailable. The sampler holds
-only its latest baseline of process identities and counters in memory. Closing Usage stops sampling.
+only its latest baseline of process identities and counters in memory. Leaving the resource readout
+stops foreground sampling.
+
+**This Mac → Storage → Monitor This Mac** is off by default. App launch restores consent through
+`StorageWatch`. When enabled, `ResourceWatch` checks host CPU, system memory pressure and available
+startup disk space without reading the process table. Sustained concerns appear on **This Mac**,
+alongside the provider readings. Both watches pause on sleep, resume on wake and stop on quit or
+opt-out. The foreground resource readout works without background consent.
+
+`StorageScanner` estimates allocated bytes by reading directory and file metadata under explicitly
+chosen local folder roots. It bounds each walk, skips symlinks, submounts and special files, and
+keeps complete root and immediate-child measurements, with up to 32 of the largest children per root.
+A partial check can still compare folders measured under roots that were complete on both days.
+Automatic checks run at most once per day while awake, idle and on known external power. They
+use CoreGraphics for idle time and IOKit Power Sources for power. Check Now runs on request.
+`StorageHistory` uses serial utility I/O to atomically record the version, consent, watched directories and pinned identities,
+last attempt and up to two daily samples in private `StorageWatch.json` under Bellhop’s Application
+Support directory. Turning monitoring off immediately stops both watches and clears the watched
+folders and history. A private revocation marker can keep monitoring off when the old history file
+cannot be removed. Quit waits up to five seconds for pending opt-outs or folder removals, and
+cancels quitting if the revocation is still unconfirmed. Storage offers a retry when saved history
+cannot be cleared.
+No folder names, usage history or resource concerns go to the relay, logs or any external service.
 
 The app ignores an envelope that has a top-level `schema` field. Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan. Before it removes the tool output, the hook also reads the output of a finished `gh pr create` and, when it holds links of created pull requests, adds `opened_pull_requests`: at most five links and no other text of the command or its output (`OpenedPullRequests`, in `BellhopSupport`; Claude Code's `gitOperation` record is not read). The app keeps them in memory per session, each with when a list proved it closed.
@@ -119,9 +146,11 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | Framework | Used for |
 |---|---|
 | Foundation | Everywhere: files, JSON, `Process`, `URLSession` |
-| Darwin | Unix sockets (`socket`, `bind`, `getpeereid`), `sysctl` process table reads, signals, in both the app and the hook. The Usage page also uses Mach host statistics, `statfs`, `proc_pidpath` and `proc_pid_rusage` locally through `MacResourceSampler` |
+| Darwin | Unix sockets (`socket`, `bind`, `getpeereid`), `sysctl` process table reads, signals, in both the app and the hook. The This Mac page also uses Mach host statistics, `statfs`, `proc_pidpath` and `proc_pid_rusage` locally through `MacResourceSampler` |
 | SwiftUI | The island, settings and setup views, theme and motion |
 | AppKit | `NSPanel`, `NSStatusItem`, `NSWorkspace`, `NSScreen`, global event monitors, `NSOpenPanel` |
+| IOKit.ps | Reads the power source type for the idle Storage check |
+| Dispatch | Schedules background host samples and receives macOS memory-pressure notifications |
 | Observation | The `@Observable` models |
 | CoreGraphics | Geometry and colour, display-sleep and idle checks (`SystemPresence.swift`), QR image rendering |
 | CoreImage | The pairing QR code (`CIFilterBuiltins`) and snapshot rendering |
@@ -175,7 +204,7 @@ requests (uses GitHub CLI)** turns it off.
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
-| Claude, Codex and Antigravity providers through their installed CLIs | Read-only quota checks. The CLIs handle authentication and any provider requests. Bellhop retains only quota windows and observation times in memory | Off by default. Requires **Settings → General → Usage & Costs → Refresh usage while idle** and each provider’s usage setting. Claude and Antigravity also require Bellhop’s status line. `IdleUsageReader.swift`, `TaskUsage.swift` |
+| Claude, Codex and Antigravity providers through their installed CLIs | Read-only quota checks. The CLIs handle authentication and any provider requests. Bellhop retains only quota windows and observation times in memory | Off by default. Requires **Settings → Usage & Costs → Refresh usage while idle** and each provider’s usage setting. Claude and Antigravity also require Bellhop’s status line. `IdleUsageReader.swift`, `TaskUsage.swift` |
 | GitHub Releases, through Sparkle | The signed appcast request and, after acceptance, the release archive request | Release builds check daily by default and on demand when no offer is pending. A pending offer holds the Sparkle session until accepted or the app quits. Users can disable scheduled checks in About. Restore uses a local copy. |
 
 **Feedback or Report an Issue** in About opens the repository's fixed GitHub issue chooser

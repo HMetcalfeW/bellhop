@@ -498,8 +498,7 @@ private func gateAllows(_ agent: String) -> Bool {
             state.claudeUsage = .installed
             state.agyUsage = .installed
             rig.apply(state)
-            rig.visit(.general)
-            rig.model.perform(.openUsageAndCosts)
+            rig.visit(.usageAndCosts)
             let row = try #require(rig.usageRow)
             let expected = try #require(variant.unavailable(.usage))
             #expect(row == UsageRow(agent: future, title: "Show Future usage", on: false, enabled: false, action: nil,

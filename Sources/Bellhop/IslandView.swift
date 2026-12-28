@@ -49,6 +49,7 @@ struct JumpRecovery {
 struct IslandScrollRequest: Equatable {
     let target: IslandTarget
     var detailsHeight: CGFloat? = nil
+    var alignAtTop = false
     let id = UUID()
 }
 
@@ -76,8 +77,21 @@ final class IslandUI {
         return visible
     }
     var navigationFocus: IslandFocusRequest?
-    var usagePage: ((TaskUsage, Date) -> AnyView)?
+    var usagePage: (@MainActor (TaskUsage, Date, IslandDestination) -> AnyView)?
     var usageCostDetailsExpanded = false
+    var usageMonitoring: MacUsageMonitoring?
+    var usageConcernFixture: MacUsageConcern?
+    var usageStorageExpanded = false
+    var usageStorageSort: StorageSort = .size
+    var usageSubfolderLimit = StorageWatchContent.subfolderBatchSize
+    var usageStorageConcern: MacUsageConcern?
+    var usageStorageEvidence: StorageTarget?
+    var usageResourceDetailsExpanded = false
+    var usageStorageChooser: UUID?
+
+    @MainActor func usageConcern(now: Date) -> MacUsageConcern? {
+        usageConcernFixture ?? usageMonitoring?.concern(now: now)
+    }
     var usagePageScroll: UsagePageScroll?
     var hovering = false
     var hovered: IslandTarget?
@@ -216,7 +230,7 @@ final class IslandUI {
     @ObservationIgnored var scrollRegions: [ScrollRegion: CGRect] = [:]
     @ObservationIgnored var listRegion: CGRect? {
         get {
-            if settingsOpen || finderOpen || destination == .usage {
+            if settingsOpen || finderOpen || destination.isUsageDetail {
                 return scrollRegions[.subMode] ?? scrollRegions[.sessions]
             }
             return scrollRegions[.sessions] ?? scrollRegions[.subMode]
@@ -414,6 +428,24 @@ enum Metrics {
     static func detailHeight(_ preferred: CGFloat, _ ui: IslandUI) -> CGFloat {
         let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
         return max(0, min(preferred, ui.availableSettingsHeight - recovery - footer))
+    }
+
+    static func usageDetailHeight(_ ui: IslandUI, now: Date) -> CGFloat {
+        if ui.destination == .macResources {
+            let expanded = ui.usageStorageExpanded || ui.usageResourceDetailsExpanded
+            return detailHeight(expanded ? usagePageHeight : 250, ui)
+        }
+        guard !ui.usageCostDetailsExpanded, let usage = ui.taskUsage else { return detailHeight(usagePageHeight, ui) }
+        let providers = UsageSource.allCases.filter { usage.providerDetail(for: $0, now: now).enablement != .off }
+        let preferred: CGFloat
+        switch providers.count {
+        case 0: preferred = usage.showClaudeCost ? 190 : 100
+        case 1 where !usage.showClaudeCost: preferred = 140
+        case 2 where !usage.showClaudeCost: preferred = 200
+        case 3 where !usage.showClaudeCost: preferred = 270
+        default: preferred = usagePageHeight
+        }
+        return detailHeight(preferred, ui)
     }
 
     static let rowBase: CGFloat = 58
@@ -668,8 +700,8 @@ enum Metrics {
                 let hasQuestions = ss.contains { !$0.questionRequests.isEmpty }
                 return CGSize(width: QuestionFocusLayout.width(ui),
                               height: n.height + QuestionFocusLayout.height(ui, hasQuestions: hasQuestions) + footer)
-            case .usage:
-                return CGSize(width: expandedWidth, height: n.height + detailHeight(usagePageHeight, ui) + recovery + footer)
+            case .usage, .macResources:
+                return CGSize(width: expandedWidth, height: n.height + usageDetailHeight(ui, now: now) + recovery + footer)
             case .glance, .signals:
                 let approval = ApprovalListPresentation(ui, sessions: ss)
                 let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
@@ -908,7 +940,7 @@ struct IslandView: View {
         switch ui.destination {
         case .glance, .finder, .signals: return ui.returningFromPermissionReview ? .identity : destinationTransition
         case .settings: return destinationTransition
-        case .newTask, .usage, .questions: return .reveal
+        case .newTask, .usage, .macResources, .questions: return .reveal
         }
     }
 
@@ -951,14 +983,19 @@ struct IslandView: View {
                     editorRecovery(canRetry: canRetry)
                 }
                 .transition(reveal)
-            case .usage:
+            case .usage, .macResources:
                 if let usage = ui.taskUsage, let page = ui.usagePage {
+                    let destination = ui.destination
+                    let title = destination == .macResources ? "This Mac" : "Plan Usage"
+                    let height = Metrics.usageDetailHeight(ui, now: now)
                     VStack(spacing: 0) {
-                        IslandDestinationHeader(title: "Usage", destination: .usage, ui: ui)
-                        IslandList(ui: ui, height: Metrics.detailHeight(Metrics.usagePageHeight, ui), scrollRegion: .subMode,
-                                   usagePageScroll: ui.usagePageScroll) {
-                            page(usage, now)
+                        IslandDestinationHeader(title: title, destination: destination, ui: ui)
+                        IslandList(ui: ui, height: height, scrollRegion: .subMode, usagePageScroll: ui.usagePageScroll) {
+                            // A departing list can still render during its removal transition.
+                            page(usage, now, destination)
+                                .environment(\.usageViewportHeight, height)
                         }
+                        .id(destination)
                         editorRecovery(canRetry: canRetry)
                         Color.clear.frame(height: Metrics.footer)
                     }
@@ -1577,7 +1614,9 @@ struct ExpandedView: View {
                 ReturnBriefCostRow(costs: costs, subtotal: subtotal, hot: ui.hovered == .returnBriefCost)
             }
             if !ui.finderOpen, layout.usageHeight > 0, let usage = ui.taskUsage {
-                UsageStrip(usage: usage, now: now, opensUsage: ui.usagePage != nil, highlighted: ui.hovered == .openUsage)
+                UsageStrip(usage: usage, now: now, opensUsage: ui.usagePage != nil,
+                           highlighted: ui.hovered == .openUsage, concern: ui.usageConcern(now: now),
+                           macHighlighted: ui.hovered == .openMacResources)
             }
             Color.clear.frame(height: ui.finderOpen ? Metrics.footer : layout.footerHeight)
         }
@@ -1680,7 +1719,7 @@ struct IslandList<Content: View>: View {
     private var readyScrollRequest: IslandScrollRequest? {
         guard let request = ui.scrollRequest, request.id != handledScrollRequest else { return nil }
         // SwiftUI reports the expanded rows before the AppKit clip view reaches its new height.
-        if usesAgentLayout(request.target), let height {
+        if request.alignAtTop || usesAgentLayout(request.target), let height {
             guard let viewportHeight, abs(viewportHeight - height) < 1 else { return nil }
         }
         return request
@@ -1734,7 +1773,7 @@ struct IslandList<Content: View>: View {
                             if let rect, let region = ui.listRegion, region.contains(rect) { return }
                             proxy.scrollTo(request.target, anchor: .center)
                         } else {
-                            proxy.scrollTo(request.target)
+                            proxy.scrollTo(request.target.scrollID, anchor: request.alignAtTop ? .top : nil)
                         }
                     }
                     .onChange(of: ui.finderQuery) {

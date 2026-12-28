@@ -122,11 +122,26 @@ enum SettingsServices {
     }
 
     static func chooseFolder(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
+        chooseDirectory(above: island, message: "Choose a folder for the new task", completion: completion)
+    }
+
+    static func chooseStorageFolder(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
+        chooseDirectory(above: island, message: "Choose one folder to monitor on this Mac",
+                        forStorage: true, completion: completion)
+    }
+
+    private static func chooseDirectory(above island: NSWindow?, message: String, forStorage: Bool = false,
+                                        completion: @escaping (URL?) -> Void) {
         let chooser = NSOpenPanel()
         chooser.allowsMultipleSelection = false
         chooser.canChooseFiles = false
         chooser.canChooseDirectories = true
-        chooser.message = "Choose a folder for the new task"
+        chooser.message = message
+        if forStorage {
+            chooser.resolvesAliases = false
+            chooser.canCreateDirectories = false
+            chooser.prompt = "Choose"
+        }
         choose(chooser, above: island, completion: completion)
     }
 

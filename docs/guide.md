@@ -360,22 +360,11 @@ To stop all of this, turn off **Settings → General → Show pull requests (use
 
 ## Usage and costs
 
-The bottom of the island shows how much of each agent's allowance is left and which window it belongs
-to, such as `Codex 64% 5h`. Click it to see every window and when it resets, and how busy your Mac is.
-With nothing turned on in **Settings → Usage & Costs**, it says **Usage · Mac resources**.
-
-### This Mac
-
-The top of the Usage page shows how much of your Mac's CPU, memory and startup disk is in use, then a
-row for each agent. The numbers update every two seconds while the page is open, and Bellhop doesn't save
-them.
-
-- **CPU** and **Memory** are shares of the whole Mac. They count the agent and the tools it started, but
-  can miss a tool that runs only for a moment. Memory is an estimate.
-- **Disk I/O** is the agent's share of what all the agents read and wrote. It doesn't show how busy your
-  disk is. **Idle** means none of them read or wrote anything.
-- **—** means Bellhop has no reading yet, or can't get one.
-- **Not detected** means Bellhop found no such agent running. It can miss one started through a wrapper.
+The open island has two controls at the bottom. Click the provider readings on the left, such as
+`Codex 64% 5h`, to open **Plan Usage**. It shows each allowance window and when it resets, plus any
+plans, credits or estimated costs you've turned on. When all providers are off, the control only
+appears if there's a setup problem or a cost to show. Click **This Mac** on the right to see system
+and agent activity.
 
 ### Allowances
 
@@ -402,6 +391,33 @@ Three more switches start off:
   [can differ from your bill](https://code.claude.com/docs/en/statusline).
 
 Costs, plans and credits stay in memory on your Mac and never go to your phone.
+
+### This Mac
+
+**This Mac** shows CPU, memory and startup disk use, followed by a row for each agent. The
+numbers update every two seconds while the page is open and Bellhop keeps them in memory.
+
+- **CPU** and **Memory** are shares of the whole Mac. They count the agent and the tools it started, but
+  can miss a tool that runs only for a moment. Memory is an estimate.
+- **Disk I/O** is the agent's share of what all the agents read and wrote. **Idle** means none of
+  them read or wrote anything.
+- **—** means Bellhop has no reading yet, or can't get one.
+- **Not detected** means Bellhop found no such agent running. It can miss one started through a wrapper.
+
+### Storage
+
+Open **This Mac → Storage** and turn on **Monitor This Mac** to check CPU use, memory pressure and
+free disk space in the background. Warnings appear on the **This Mac** control while the provider
+readings stay visible. Click a **Disk space low** or **Folder growth** warning to open Storage.
+
+Use **Choose Folder…** or **Add Caches** to watch folders. Bellhop checks their sizes daily while your
+Mac is idle and plugged in. Adding or removing a watched folder clears the size readings for the
+whole list. Click **Check Now** to measure the folders again at any time. Storage shows sizes and
+changes between the dates shown. If Bellhop can’t fully measure a watched folder, it skips size
+comparisons for that folder and its subfolders. **Most growth** includes the elapsed time between
+those checks, which can vary. Click a measured folder to show it in Finder.
+
+The watch list and recent size readings stay on your Mac. Turning monitoring off clears both.
 
 ## Doorman signals
 

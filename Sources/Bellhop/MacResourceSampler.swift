@@ -66,6 +66,21 @@ actor MacResourceSampler {
             guard available <= total else { return nil }
             return MacResourceSampler.percent(Double(total - available), of: Double(total))
         }
+
+        func diskSpace(blockSize: UInt64, importantAvailable: Int64?) -> DiskSpace? {
+            guard total > 0, available <= total, blockSize > 0 else { return nil }
+            let (totalBytes, overflow) = total.multipliedReportingOverflow(by: blockSize)
+            guard !overflow, let totalBytes = Int64(exactly: totalBytes) else { return nil }
+            // Valid available blocks are bounded by the total, whose conversion succeeded.
+            let availableBytes = Int64(available * blockSize)
+            let importantBytes = importantAvailable.flatMap { (0...totalBytes).contains($0) ? $0 : nil }
+            // Important-usage capacity can count purgeable space, but may underreport free blocks.
+            return DiskSpace(totalBytes: totalBytes, freeBytes: max(availableBytes, importantBytes ?? availableBytes))
+        }
+    }
+
+    struct DiskSpace: Sendable {
+        let totalBytes, freeBytes: Int64
     }
 
     struct Host: Sendable {
@@ -317,6 +332,8 @@ actor MacResourceSampler {
 }
 
 extension MacResourceSampler.Sources {
+    private static let dataVolume = "/System/Volumes/Data"
+
     static func live() -> Self {
         let origin = ContinuousClock.now
         let ownPID = getpid()
@@ -363,7 +380,18 @@ extension MacResourceSampler.Sources {
         let system = ProcessInfo.processInfo
         return MacResourceSampler.Host(ticks: readHostTicks(host), pages: readMemoryPages(host),
                                        physicalBytes: system.physicalMemory, activeCores: system.activeProcessorCount,
-                                       disk: readDiskCapacity())
+                                       disk: readDiskCapacity()?.capacity)
+    }
+
+    static func readPressureSample() -> (ticks: MacResourceSampler.HostTicks?, disk: MacResourceSampler.DiskSpace?) {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        let ticks = readHostTicks(host)
+        guard let (capacity, blockSize) = readDiskCapacity() else { return (ticks, nil) }
+        let values = try? URL(fileURLWithPath: dataVolume, isDirectory: true)
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        let disk = capacity.diskSpace(blockSize: blockSize, importantAvailable: values?.volumeAvailableCapacityForImportantUsage)
+        return (ticks, disk)
     }
 
     private static func readHostTicks(_ host: host_t) -> MacResourceSampler.HostTicks? {
@@ -400,12 +428,11 @@ extension MacResourceSampler.Sources {
                                               pageBytes: UInt64(pageSize))
     }
 
-    private static func readDiskCapacity() -> MacResourceSampler.DiskCapacity? {
+    private static func readDiskCapacity() -> (capacity: MacResourceSampler.DiskCapacity, blockSize: UInt64)? {
         var space = statfs()
-        let dataVolume = "/System/Volumes/Data"
         guard statfs(dataVolume, &space) == 0 else { return nil }
         let mountedOn = withUnsafeBytes(of: space.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        guard mountedOn == dataVolume, space.f_bsize > 0 else { return nil }
-        return MacResourceSampler.DiskCapacity(total: space.f_blocks, available: space.f_bavail)
+        guard mountedOn == dataVolume, space.f_flags & UInt32(MNT_LOCAL) != 0, space.f_bsize > 0 else { return nil }
+        return (.init(total: space.f_blocks, available: space.f_bavail), UInt64(space.f_bsize))
     }
 }

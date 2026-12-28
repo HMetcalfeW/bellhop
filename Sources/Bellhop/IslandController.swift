@@ -293,8 +293,10 @@ final class IslandController: NSObject {
     /// What the Agents page reads Claude Code's and Codex's settings through. Inert until `App` installs the
     /// live one; set it before `wireSettings()`, which builds the page's model around it.
     var harnessStore: HarnessSettingsStore = .inert
-    /// Shows a settings file in Finder. The Agents model has checked the path; tests replace this.
+    var chooseStorageFolder: (NSWindow?, @escaping (URL?) -> Void) -> Void = SettingsServices.chooseStorageFolder
+    /// Shows a validated folder or file in Finder. Tests replace this.
     var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    @MainActor var announceStorageCheck: (String) -> Void = { AccessibilityNotification.Announcement($0).post() }
 
     /// The local approval requests and the only ways to answer them. The default has no requests and
     /// refuses every decision.
@@ -435,6 +437,9 @@ final class IslandController: NSObject {
     private var lastPointer: CGPoint?
     private var lastPointerOnScreen: CGPoint?
     private var restoredKeyboardSelection: IslandBack?
+    private(set) var storageAddition: Task<Void, Never>?
+    private(set) var storageReveal: Task<Void, Never>?
+    private var manualStorageCheck: (id: UUID, generation: UUID, previousDate: Date?)?
     /// The target under the pointer at the last sample, and when rows last moved under a pointer
     /// that stood still. A click on a session's row soon after is aimed at the row that was there.
     private var targetUnderPointer: IslandTarget?
@@ -473,7 +478,7 @@ final class IslandController: NSObject {
          codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage(),
          phoneNotifications: PhoneNotifications? = nil,
          appearance: IslandAppearance = IslandAppearance(), privacyDefaults: UserDefaults? = nil,
-         makeResourceSample: MacResourceMonitor.Factory? = nil) {
+         makeResourceSample: MacResourceMonitor.Factory? = nil, usageMonitoring: MacUsageMonitoring? = nil) {
         self.store = store
         self.history = history
         self.externalStore = externalStore
@@ -484,11 +489,21 @@ final class IslandController: NSObject {
         self.privacyDefaults = privacyDefaults
         super.init()
         ui.privacy = IslandPrivacy(defaults: privacyDefaults)
-        ui.usagePage = { [weak ui] usage, now in
-            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
-                               costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
-                               costDetailsHighlighted: ui?.hovered == .usageCostDetails,
-                               makeResourceSample: makeResourceSample))
+        ui.usageMonitoring = usageMonitoring
+        ui.usagePage = { [weak self, weak ui] usage, now, destination in
+            if let ui, destination == .macResources {
+                return AnyView(UsagePanel(usage: usage, now: now, makeResourceSample: makeResourceSample,
+                                          storage: ui.usageMonitoring?.content, storageExpanded: ui.usageStorageExpanded,
+                                          storageSort: ui.usageStorageSort, storageSubfolderLimit: ui.usageSubfolderLimit,
+                                          storageChoosing: ui.usageStorageChooser != nil, storageConcern: ui.usageStorageConcern,
+                                          storageEvidence: ui.usageStorageEvidence, resourceDetailsExpanded: ui.usageResourceDetailsExpanded,
+                                          concern: ui.usageConcern(now: now), highlighted: ui.hovered,
+                                          storageCheckFinished: { [weak self] in self?.finishManualStorageCheck() },
+                                          showsMacResources: true))
+            }
+            return AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
+                                      costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
+                                      costDetailsHighlighted: ui?.hovered == .usageCostDetails))
         }
         ui.resolveFinderSelection = { [weak self] query in
             let liveFilter = SessionMatch.liveFilterActive(query)
@@ -611,6 +626,7 @@ final class IslandController: NSObject {
         ui.onTargetsChanged = { [weak self] in
             DispatchQueue.main.async {
                 self?.refreshPointer()
+                self?.reconcileUsageSelection()
                 self?.syncJumpHints()
                 self?.syncArming()
             }
@@ -1111,6 +1127,9 @@ final class IslandController: NSObject {
             if t.target.isSignalTarget, externalActionsBlocked() { continue }
             if t.target.isReturnBriefTarget, !isVisibleBriefTarget(t.target) { continue }
             if t.target.isQuestionReaderTarget, ui.destination != .questions || externalActionsBlocked() { continue }
+            if (t.target == .openUsage || t.target == .openMacResources), !usageOpeners.contains(t.target) { continue }
+            if t.target.isUsageControl, ui.destination != .macResources { continue }
+            if t.target == .usageCostDetails, ui.destination != .usage { continue }
             if shown == .expanded,
                let sr = t.scrollRegion,
                let r = ui.scrollRegions[sr],
@@ -1228,6 +1247,7 @@ final class IslandController: NSObject {
             return
         }
         if let review = ui.permissionReview, !ApprovalNotificationReview.contains(t, request: review) { return }
+        if ui.usageStorageChooser != nil, ui.destination == .macResources, ui.permissionReview == nil { return }
         if t.isSignalTarget, externalActionsBlocked() { return }
         if t.isReturnBriefTarget, !isVisibleBriefTarget(t) { return }
         if t.inList, ui.destination == .signals || listViewShowing && !returnBriefPresentation.isEmpty { return }
@@ -1295,10 +1315,15 @@ final class IslandController: NSObject {
             openQuestions()
         case .question(let action):
             performQuestionAction(action)
-        case .openUsage:
-            openUsage()
+        case .openUsage, .openMacResources:
+            openUsageDestination(from: t)
         case .usageCostDetails:
-            if usageCostDetailsAvailable { ui.usageCostDetailsExpanded.toggle() }
+            guard usageCostDetailsAvailable else { return }
+            let height = frameSize.height
+            ui.usageCostDetailsExpanded.toggle()
+            frameChanged(from: height)
+        case .usage(let action):
+            MainActor.assumeIsolated { performUsage(action) }
         case .navigationBack(let destination):
             navigateBack(from: destination)
         case .dismiss(let id):
@@ -1353,7 +1378,7 @@ final class IslandController: NSObject {
         case .returnBriefAllQuestions:
             openQuestions(from: t, selecting: questionQueue.ids.first)
         case .returnBriefCost:
-            openUsage(from: t)
+            openUsageDestination(from: t)
         case .backToReturnBrief:
             returnToBriefing()
         case .dismissReturnBrief:
@@ -1753,6 +1778,10 @@ final class IslandController: NSObject {
         cancelQuestionJump()
         ui.questionRecovery = nil
         ui.questionPageScroll = nil
+        ui.usagePageScroll = nil
+        ui.usageStorageChooser = nil
+        cancelStorageValidation()
+        manualStorageCheck = nil
         ui.keyHighlighted = false
         leaveHeld = false
         ui.frozen = nil
@@ -3578,13 +3607,13 @@ final class IslandController: NSObject {
     }
 
     private var leaveCloseMayStart: Bool {
-        if ui.finderOpen || (ui.newTaskOpen && newTaskModel.holdsOpen) { return false }
+        if ui.usageStorageChooser != nil || ui.finderOpen || (ui.newTaskOpen && newTaskModel.holdsOpen) { return false }
         return !leaveHeld && SettingsServices.leaveCloseMayStart(
             settingsOpen: ui.settingsOpen, holds: SettingsHolds(settingsModel), pointerInside: false)
     }
 
     private var outsideClickCloses: Bool {
-        if ui.newTaskOpen && newTaskModel.choosing { return false }
+        if ui.usageStorageChooser != nil || (ui.newTaskOpen && newTaskModel.choosing) { return false }
         return SettingsServices.outsideClickCloses(settingsOpen: ui.settingsOpen, holds: SettingsHolds(settingsModel))
     }
 
@@ -4050,12 +4079,15 @@ final class IslandController: NSObject {
     }
 
     private func clearDestinationFocus() {
+        cancelStorageValidation()
+        manualStorageCheck = nil
         ui.navigationFocus = nil
         restoredKeyboardSelection = nil
         ui.keyHighlighted = false
         ui.hovered = nil
         ui.scrollRequest = nil
         ui.questionPageScroll = nil
+        ui.usagePageScroll = nil
         voiceOverOnCard = false
         syncApprovalFocus()
     }
@@ -4068,9 +4100,156 @@ final class IslandController: NSObject {
         return targets
     }
 
-    private var usageDestinationAvailable: Bool {
-        (listViewShowing || ui.destination == .signals) && ui.usagePage != nil
-            && Metrics.glanceLayout(ui, now: wallClock()).usageHeight > 0
+    private var usageOpeners: [IslandTarget] {
+        guard ui.mode == .expanded, !ui.privacy.masksDetails, ui.permissionReview == nil,
+              ui.destination == .glance || ui.destination == .signals,
+              ui.usagePage != nil, let usage = ui.taskUsage else { return [] }
+        let now = wallClock()
+        guard Metrics.glanceLayout(ui, now: now).usageHeight > 0 else { return [] }
+        return UsageStrip.showsPlan(usage, now: now) ? [.openUsage, .openMacResources] : [.openMacResources]
+    }
+
+    private var usageControlsAvailable: Bool {
+        ui.mode == .expanded && ui.destination == .macResources && !ui.privacy.masksDetails
+            && ui.permissionReview == nil && ui.usageStorageChooser == nil && ui.usageMonitoring != nil
+    }
+
+    @MainActor private var usageActions: [UsageAction] {
+        guard usageControlsAvailable, let monitoring = ui.usageMonitoring else { return [] }
+        return monitoring.content.targets(expanded: ui.usageStorageExpanded, sort: ui.usageStorageSort,
+                                          evidence: ui.usageStorageEvidence, subfolderLimit: ui.usageSubfolderLimit)
+            + [.resourceDetails]
+    }
+
+    @MainActor func reconcileUsageSelection() {
+        guard usageControlsAvailable, ui.keyHighlighted,
+              let target = ui.hovered, case .usage(let action) = target else { return }
+        let actions = usageActions
+        guard !actions.contains(action) else { return }
+        let replacement = actions.first { candidate in
+            switch (action, candidate) {
+            case (.revealFolder(let previous), .revealFolder(let current)):
+                return previous.generation == current.generation && previous.url == current.url
+            case (.setMonitoring, .setMonitoring):
+                return true
+            default:
+                return false
+            }
+        }
+        guard let replacement else {
+            ui.hovered = nil
+            ui.keyHighlighted = false
+            return
+        }
+        // Wait for the replacement row to be mounted before it can take the old selection.
+        let current = IslandTarget.usage(replacement)
+        guard ui.targets.contains(where: { $0.target == current }) else { return }
+        selectWithKeyboard(current)
+    }
+
+    @MainActor private func performUsage(_ action: UsageAction) {
+        let target = IslandTarget.usage(action)
+        guard usageActions.contains(action), let monitoring = ui.usageMonitoring,
+              ui.targets.contains(where: { $0.target == target }) else { return }
+        switch action {
+        case .resourceDetails:
+            let height = frameSize.height
+            ui.usageResourceDetailsExpanded.toggle()
+            frameChanged(from: height)
+        case .storage:
+            let height = frameSize.height
+            ui.usageStorageExpanded.toggle()
+            if !ui.usageStorageExpanded {
+                ui.usageSubfolderLimit = StorageWatchContent.subfolderBatchSize
+                cancelStorageValidation()
+                manualStorageCheck = nil
+            }
+            frameChanged(from: height)
+        case let .setMonitoring(enabled):
+            monitoring.setEnabled(enabled)
+            if !enabled { ui.usageSubfolderLimit = StorageWatchContent.subfolderBatchSize }
+            // The switch is absent during a clear, while the disclosure stays mounted.
+            moveUsageSelection(from: target, to: enabled ? monitoring.content.monitoringAction : .storage)
+        case .retryStorageClear:
+            monitoring.setEnabled(false)
+            moveUsageSelection(from: target, to: .storage)
+        case .chooseFolder:
+            cancelStorageValidation()
+            let choice = UUID()
+            let generation = monitoring.content.generation
+            ui.usageStorageChooser = choice
+            holdsChanged()
+            chooseStorageFolder(panel) { [weak self] url in
+                guard let self, self.ui.usageStorageChooser == choice else { return }
+                self.ui.usageStorageChooser = nil
+                if self.usageControlsAvailable, self.ui.usageStorageExpanded, let url,
+                   monitoring.content.enabled, monitoring.content.generation == generation {
+                    self.validateStorageAddition(monitoring, generation: generation, url: url)
+                }
+                self.holdsChanged()
+            }
+        case .addCaches:
+            validateStorageAddition(monitoring, generation: monitoring.content.generation)
+            moveUsageSelection(from: target, to: .chooseFolder)
+        case .checkNow:
+            let before = monitoring.content
+            guard before.canCheckNow, let id = monitoring.refresh() else { return }
+            manualStorageCheck = (id, before.generation, before.report?.checkedAt)
+        case let .sortStorage(sort):
+            if ui.usageStorageSort != sort {
+                ui.usageSubfolderLimit = StorageWatchContent.subfolderBatchSize
+            }
+            ui.usageStorageSort = sort
+        case let .showMoreSubfolders(folder):
+            ui.usageSubfolderLimit += StorageWatchContent.subfolderBatchSize
+            moveUsageSelection(from: target, to: .revealFolder(folder))
+        case let .removeFolder(folder):
+            monitoring.remove(folder)
+            if !monitoring.content.roots.contains(folder.url) { moveUsageSelection(from: target, to: .chooseFolder) }
+        case let .revealFolder(folder):
+            storageReveal?.cancel()
+            storageReveal = Task { @MainActor [weak self] in
+                guard let url = await monitoring.reveal(folder, accepting: {
+                    guard let self else { return false }
+                    return self.ui.usageMonitoring === monitoring && !self.ui.occluded
+                        && self.usageActions.contains(action) && self.ui.targets.contains(where: { $0.target == target })
+                }) else { return }
+                self?.revealInFinder(url)
+            }
+        }
+    }
+
+    private func cancelStorageValidation() {
+        storageAddition?.cancel()
+        storageReveal?.cancel()
+    }
+
+    @MainActor private func validateStorageAddition(_ monitoring: MacUsageMonitoring, generation: UUID, url: URL? = nil) {
+        storageAddition?.cancel()
+        storageAddition = Task { @MainActor [weak self] in
+            guard monitoring.content.generation == generation else { return }
+            let rejection = if let url { await monitoring.add(url) } else { await monitoring.addCaches() }
+            guard let rejection, !Task.isCancelled, let self,
+                  self.ui.usageMonitoring === monitoring, self.usageControlsAvailable,
+                  self.ui.usageStorageExpanded, !self.ui.occluded,
+                  monitoring.content.generation == generation else { return }
+            self.announceStorageCheck(rejection)
+        }
+    }
+
+    @MainActor func finishManualStorageCheck() {
+        guard ui.destination == .macResources, let request = manualStorageCheck, let content = ui.usageMonitoring?.content,
+              !content.scanning, content.finishedScanID != nil else { return }
+        manualStorageCheck = nil
+        guard usageControlsAvailable, ui.usageStorageExpanded, !ui.occluded,
+              content.generation == request.generation,
+              let message = content.checkOutcome(scanID: request.id, previousDate: request.previousDate)
+        else { return }
+        announceStorageCheck(message)
+    }
+
+    private func moveUsageSelection(from old: IslandTarget, to next: UsageAction) {
+        if ui.keyHighlighted, ui.hovered == old { selectWithKeyboard(.usage(next)) }
     }
 
     private var usageCostDetailsAvailable: Bool {
@@ -4079,18 +4258,37 @@ final class IslandController: NSObject {
             && taskUsage.sessionCostSummary(for: store.ordered)?.contributions.isEmpty == false
     }
 
-    private func openUsage(from target: IslandTarget = .openUsage) {
-        guard usageDestinationAvailable, ui.targets.contains(where: { $0.target == target }) else { return }
+    private func openUsageDestination(from target: IslandTarget) {
+        guard ui.usagePage != nil, ui.targets.contains(where: { $0.target == target }) else { return }
+        guard target == .returnBriefCost ? isVisibleBriefTarget(target) : usageOpeners.contains(target) else { return }
+        let destination: IslandDestination = target == .openMacResources ? .macResources : .usage
         let height = frameSize.height
         promoteToClickOpened()
         withAnimation(Motion.open) {
-            ui.usageCostDetailsExpanded = false
-            ui.usagePageScroll = nil
-            beginDestination(.usage, opener: target)
+            guard beginDestination(destination, opener: target) else { return }
+            if destination == .macResources {
+                let date = wallClock()
+                MainActor.assumeIsolated { prepareMacResources(at: date) }
+            } else {
+                ui.usageCostDetailsExpanded = false
+            }
             syncJumpHints()
         }
         syncArming()
         frameChanged(from: height)
+    }
+
+    @MainActor private func prepareMacResources(at date: Date) {
+        let concern = ui.usageConcern(now: date)
+        ui.usageResourceDetailsExpanded = false
+        ui.usageStorageExpanded = concern?.opensStorage == true
+        ui.usageStorageSort = concern == .folderGrowth ? .growth : .size
+        ui.usageSubfolderLimit = StorageWatchContent.subfolderBatchSize
+        ui.usageStorageConcern = ui.usageStorageExpanded ? concern : nil
+        ui.usageStorageEvidence = concern == .folderGrowth ? ui.usageMonitoring?.content.growthEvidence(now: date) : nil
+        if ui.usageStorageExpanded {
+            ui.scrollRequest = IslandScrollRequest(target: .usage(.storage), alignAtTop: true)
+        }
     }
 
     private func navigateBack(from destination: IslandDestination) {
@@ -4115,10 +4313,11 @@ final class IslandController: NSObject {
         case .newTask: setNewTaskOpen(false)
         case .settings:
             if let model = settingsModel { settingsBack(model) }
-        case .usage:
+        case .usage, .macResources:
+            if destination == .macResources { ui.usageStorageChooser = nil }
             let height = frameSize.height
             withAnimation(Motion.open) {
-                endDestination(.usage)
+                endDestination(destination)
                 syncJumpHints()
             }
             syncArming()
@@ -4138,6 +4337,11 @@ final class IslandController: NSObject {
         if ui.destination == .usage {
             return [.navigationBack(.usage)] + (usageCostDetailsAvailable ? [.usageCostDetails] : []) + recoveryKeys
         }
+        if ui.destination == .macResources {
+            guard ui.usageStorageChooser == nil else { return [] }
+            let controls = MainActor.assumeIsolated { usageActions.map(IslandTarget.usage) }
+            return [.navigationBack(.macResources)] + controls + recoveryKeys
+        }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.visibleNotices.targets  // above the list, so first
         let approval = ApprovalListPresentation(ui, sessions: sessions)
@@ -4148,14 +4352,14 @@ final class IslandController: NSObject {
         }
         let pins = pinnedSignals
         if ui.destination == .signals {
-            return [.navigationBack(.signals)] + rows + pins.targets + recoveryKeys + (usageDestinationAvailable ? [.openUsage] : [])
+            return [.navigationBack(.signals)] + rows + pins.targets + recoveryKeys + usageOpeners
         }
         if listViewShowing, !ui.briefInspectionShowing, pins.count > 0 { rows.insert(.openSignals, at: 0) }
         if isVisibleBriefTarget(.backToReturnBrief) { rows.insert(.backToReturnBrief, at: 0) }
         let brief = returnBriefPresentation
         if listViewShowing, !brief.isEmpty {
             return rows + brief.targets + recoveryKeys + (briefCostAvailable(brief) ? [.returnBriefCost] : [])
-                + (usageDestinationAvailable ? [.openUsage] : [])
+                + usageOpeners
         }
         let groups = Metrics.listGroups(Metrics.groups(sessions, frozen: ui.frozen), represented: approval.represented,
                                         frozen: ui.frozen, agentTree: ui.agentTree, sessionDetails: ui.sessionDetails)
@@ -4179,8 +4383,7 @@ final class IslandController: NSObject {
             rows += recent.rows.map { .resume($0.id) }
             if recent.more { rows.append(.showMore) }
         }
-        if usageDestinationAvailable { return rows + recoveryKeys + [.openUsage] }
-        return rows + recoveryKeys
+        return rows + recoveryKeys + usageOpeners
     }
 
     private var recoveryKeys: [IslandTarget] {
@@ -4193,7 +4396,8 @@ final class IslandController: NSObject {
     func key(keyCode: Int, characters: String?, modifiers: NSEvent.ModifierFlags = [], isRepeat: Bool = false) {
         // An island that never took key (a hover open) takes no keys, in settings or out of them.
         if let panel, !panel.keyAllowed { return }
-        if ui.mode == .expanded, ui.destination == .usage,
+        if ui.mode == .expanded, ui.destination.isUsageDetail, !ui.privacy.masksDetails,
+           ui.usageStorageChooser == nil, ui.permissionReview == nil,
            modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
            let direction = KeyPolicy.pageDirection(keyCode: keyCode) {
             ui.navigationFocus?.cancel()
@@ -4254,7 +4458,7 @@ final class IslandController: NSObject {
             handleNewTaskKey(action)
             return
         }
-        if ui.destination == .usage {
+        if ui.destination.isUsageDetail, ui.permissionReview == nil {
             handleUsageKey(action)
             return
         }
@@ -4334,13 +4538,19 @@ final class IslandController: NSObject {
     }
 
     private func handleUsageKey(_ action: KeyAction) {
+        guard ui.usageStorageChooser == nil, ui.permissionReview == nil else { return }
         let rows = keyRows()
         switch action {
-        case .close: navigateBack(from: .usage)
+        case .close: navigateBack(from: ui.destination)
         case .move(let delta), .tab(let delta):
             if let next = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) { selectWithKeyboard(next) }
         case .activate, .space:
-            if ui.keyHighlighted, let target = ui.hovered, rows.contains(target) { perform(target) }
+            guard ui.keyHighlighted, let target = ui.hovered, rows.contains(target) else { return }
+            if target.fallbackScrollRegion == .subMode, let region = ui.scrollRegions[.subMode],
+               !ui.targets.contains(where: { $0.target == target && $0.scrollRegion == .subMode && region.intersects($0.rect) }) {
+                return
+            }
+            perform(target)
         default: break
         }
     }
@@ -4931,6 +5141,7 @@ final class IslandController: NSObject {
                 return approvalsChanged()
             }
             reviewedPermissions[request.id] = request
+            ui.usageStorageChooser = nil
             ui.permissionReview = request
             ui.hovered = nil
             ui.keyHighlighted = false
