@@ -86,6 +86,7 @@ struct SessionReadout: Identifiable, Equatable {
 
     static func detailLines(for session: AgentSession, leadingQuestion: QuestionIndex.Entry? = nil) -> [DetailLine] {
         var lines: [DetailLine] = []
+        let phase = session.phaseForDisplay
         if let question = leadingQuestion, question.sessionID == session.id {
             // Attention.options describes only the first question in its own request.
             if question.id.position == 0, let attention = session.questionAttention(for: question.id.requestID),
@@ -96,10 +97,10 @@ struct SessionReadout: Identifiable, Equatable {
                 let label = attention.isPermission ? "Separate permission" : "Separate request"
                 lines.append(requestLine(attention, label: label) ?? DetailLine(label: label, text: "Review in session"))
             }
-        } else if session.phase == .attention, let attention = session.attention, let line = requestLine(attention) {
+        } else if phase == .attention, let attention = session.attentionForDisplay.attention, let line = requestLine(attention) {
             lines.append(line)
         }
-        if session.phase == .yourTurn || session.phase == .error,
+        if phase == .yourTurn || phase == .error,
            let result = safeLine(session.lastMessage, limit: 512) {
             lines.append(DetailLine(label: "Result", text: plainActivity(result)))
         }
@@ -126,7 +127,7 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     static func staleRequestAccessibilityDetails(for session: AgentSession) -> String? {
-        guard session.possiblyStaleApproval, let attention = session.attention else { return nil }
+        guard session.possiblyStaleApprovalForDisplay, let attention = session.attention else { return nil }
         if let notice = attention.restartDetailsNotice { return notice }
         guard attention.kind == .question else { return nil }
         return requestLine(attention)?.text
@@ -172,10 +173,11 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     private static func state(for session: AgentSession, freshness: Freshness) -> State {
-        switch session.phase {
+        switch session.phaseForDisplay {
         case .attention:
-            guard let attention = session.attention else { return .needsYou }
-            let source: Request.Source = session.attentionFrom.map { id in
+            let shown = session.attentionForDisplay
+            guard let attention = shown.attention else { return .needsYou }
+            let source: Request.Source = shown.from.map { id in
                 .subagent(name: safeLine(session.subagents.first { $0.id == id }?.type))
             } ?? .main
             let preview: String?

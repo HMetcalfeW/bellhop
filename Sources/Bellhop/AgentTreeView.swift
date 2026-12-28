@@ -37,15 +37,16 @@ struct AgentTreeLayout {
         let isOpen: Bool
         let isWaiting: Bool
         let isPossiblyStale: Bool
+        var isPendingReview = false
         var detailIdentity: String? = nil
 
         var id: String { node.id }
         var parentID: String? { parent?.id }
         var name: String { AgentTreeLayout.label(node.agent, harness: harness) }
         var fullName: String { AgentTreeLayout.fullLabel(node.agent, harness: harness) }
-        var state: String { isWaiting ? "Waiting" : "Working" }
+        var state: String { isPendingReview ? RowText.pendingReview : (isWaiting ? "Waiting" : "Working") }
         var stateText: String { isPossiblyStale ? "\(state) · \(RowText.possiblyStale)" : state }
-        var phase: Phase { isWaiting ? .attention : .working }
+        var phase: Phase { isPendingReview ? .idle : (isWaiting ? .attention : .working) }
         var startedAt: Date? { node.agent.startedAt == .distantPast ? nil : node.agent.startedAt }
         var target: IslandTarget { .agentNode(session: sessionID, agent: id) }
 
@@ -88,21 +89,35 @@ struct AgentTreeLayout {
     private let frozenHeight: CGFloat?
     private let indentationStep: CGFloat
 
-    init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil) {
+    /// Pass `showsPendingReview` only where no live approval card covers the session.
+    init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil,
+         showsPendingReview: Bool = false) {
         sessionID = session.id
         let agents = session.subagents.filter(\.holds)
         let waitingIDs = session.waitingSubagentIDs
         let waiting = agents.filter { waitingIDs.contains($0.id) }
         let waitingCount = waiting.count
         let workingCount = agents.count - waitingCount
-        let staleCount = waiting.count { session.possiblyStaleWorkerIDs.contains($0.id) }
-        let stale = staleCount > 0 ? " (\(staleCount) possibly stale)" : ""
-        if waitingCount == 0 {
+        let unconfirmed = showsPendingReview ? session.permissionOnlyCodexWorkerIDs : []
+        let reviews = waiting.filter { unconfirmed.contains($0.id) }
+        func stale(_ group: [Subagent]) -> String {
+            let count = group.count { session.possiblyStaleWorkerIDs.contains($0.id) }
+            return count > 0 ? " (\(count) possibly stale)" : ""
+        }
+        if !reviews.isEmpty {
+            let others = waiting.filter { !unconfirmed.contains($0.id) }
+            let parts = [
+                "\(RowText.agentCount(reviews.count)) pending review\(stale(reviews))",
+                others.isEmpty ? nil : "\(others.count) waiting\(stale(others))",
+                workingCount > 0 ? "\(workingCount) working" : nil,
+            ]
+            summaryText = parts.compactMap { $0 }.joined(separator: " · ")
+        } else if waitingCount == 0 {
             summaryText = "\(RowText.agentCount(workingCount)) working"
         } else if workingCount == 0 {
-            summaryText = "\(RowText.agentCount(waitingCount)) waiting\(stale)"
+            summaryText = "\(RowText.agentCount(waitingCount)) waiting\(stale(waiting))"
         } else {
-            summaryText = "\(waitingCount) waiting\(stale) · \(workingCount) working"
+            summaryText = "\(waitingCount) waiting\(stale(waiting)) · \(workingCount) working"
         }
         frozenHeight = frozen?.treeHeights[session.id]
         shows = !agents.isEmpty && (frozenHeight ?? Self.summaryHeight) >= Self.summaryHeight
@@ -110,7 +125,8 @@ struct AgentTreeLayout {
         isOpen = details != nil && shows
         var running = session
         running.subagents = agents
-        let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? []) : []
+        let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? [],
+                                                unconfirmed: unconfirmed) : []
         let fitted: [Row]
         if let frozenHeight {
             let held = frozen?.treeRows[session.id] ?? []
@@ -232,15 +248,18 @@ struct AgentTreeLayout {
         Metrics.textInset + 16 + CGFloat(row.depth) * indentationStep
     }
 
-    private static func visibleRows(_ nodes: [SubagentNode], session: AgentSession, details: Set<String>) -> [Row] {
+    private static func visibleRows(_ nodes: [SubagentNode], session: AgentSession, details: Set<String>,
+                                    unconfirmed: Set<String>) -> [Row] {
         var rows: [Row] = []
         let waiting = session.waitingSubagentIDs
         func append(_ nodes: [SubagentNode], depth: Int, parent: Subagent?) {
             for node in nodes {
+                let isWaiting = waiting.contains(node.id)
+                let isPossiblyStale = session.possiblyStaleWorkerIDs.contains(node.id)
                 rows.append(Row(node: node, sessionID: session.id, depth: depth, parent: parent,
                                 harness: session.agent, isOpen: details.contains(node.id),
-                                isWaiting: waiting.contains(node.id),
-                                isPossiblyStale: session.possiblyStaleWorkerIDs.contains(node.id)))
+                                isWaiting: isWaiting, isPossiblyStale: isPossiblyStale,
+                                isPendingReview: isWaiting && unconfirmed.contains(node.id)))
                 append(node.children, depth: depth + 1, parent: node.agent)
             }
         }

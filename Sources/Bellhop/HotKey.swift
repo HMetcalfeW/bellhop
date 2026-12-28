@@ -98,21 +98,41 @@ enum KeyPolicy {
     }
 }
 
-/// `SessionStore.ordered` sorts waiting sessions by start time and ID.
+/// Takes turns among the waiting sessions. A new request limits the choice to requests. Failing that, a new
+/// unconfirmed worker permission limits it to those, but not the one visited last, or asking again would bring it
+/// straight back. A session is new until visited for its current wait, and again if its review becomes a request.
+/// New ones go first, then the one visited longest ago; the one visited last gives way to any other in the choice.
 struct WaitingSessionCycle {
-    private var previous: (startedAt: Date, id: String)?
+    // Not a place in the list, which would skip sessions when one moves. A wait is told apart by its
+    // alert time, so a session that asks again or escalates is new. A live card moves no time, hence `review`.
+    private var visits: [String: (wait: Date, review: Bool, press: Int)] = [:]
+    private var presses = 0
 
-    mutating func next(in ordered: [AgentSession]) -> AgentSession? {
+    mutating func next(in ordered: [AgentSession], localWaiting: Set<String>) -> AgentSession? {
         let waiting = ordered.filter { $0.phase == .attention }
-        let next: AgentSession?
-        if let previous, let index = waiting.firstIndex(where: { $0.id == previous.id }) {
-            next = index + 1 < waiting.count ? waiting[index + 1] : waiting.first
-        } else if let previous {
-            next = waiting.first { ($0.startedAt, $0.id) > previous } ?? waiting.first
-        } else {
-            next = waiting.first
+        let ids = Set(waiting.map(\.id))
+        visits = visits.filter { ids.contains($0.key) }
+        func isReview(_ session: AgentSession) -> Bool {
+            RowText.isUnconfirmedWorkerPermission(session, localWaiting: localWaiting)
         }
-        if let next { previous = (next.startedAt, next.id) }
+        // A request left as a review stays visited, even where its alert time falls back.
+        for session in waiting where isReview(session) {
+            guard let visit = visits[session.id], !visit.review, session.peekAlertSince <= visit.wait else { continue }
+            visits[session.id] = (session.peekAlertSince, true, visit.press)
+        }
+        func isNew(_ session: AgentSession) -> Bool {
+            guard let visit = visits[session.id] else { return true }
+            return visit.wait != session.peekAlertSince || visit.review && !isReview(session)
+        }
+        func age(_ session: AgentSession) -> (Int, Int) { (isNew(session) ? 0 : 1, visits[session.id]?.press ?? 0) }
+        let tiers = [waiting.filter { !isReview($0) },
+                     waiting.filter { isReview($0) && visits[$0.id]?.press != presses }]
+        let group = tiers.first { $0.contains(where: isNew) } ?? waiting
+        let others = group.filter { visits[$0.id]?.press != presses }
+        // `min` keeps the first of equals, which is list order.
+        guard let next = (others.isEmpty ? group : others).min(by: { age($0) < age($1) }) else { return nil }
+        presses += 1
+        visits[next.id] = (next.peekAlertSince, isReview(next), presses)
         return next
     }
 }

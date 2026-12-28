@@ -28,7 +28,7 @@ package struct CodexWorkerAttention {
     mutating func record(_ name: String, event: [String: Any], at time: Date) {
         switch name {
         case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
-            let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
+            let tool = AttentionTool(event, isRequest: name == "PermissionRequest", codexWorker: true)
             let blocking = tool.name == "AskUserQuestion" || tool.name == "ExitPlanMode"
             let attention: WorkerAttentionKind? = blocking ? .blocking : (tool.isRequest ? .permission : nil)
             _ = requests.apply(name, tool: tool, attention: attention, from: nil,

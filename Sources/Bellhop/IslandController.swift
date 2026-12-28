@@ -408,6 +408,8 @@ final class IslandController: NSObject {
     private var voiceOverOnCard = false
     /// When each waiting request first showed.
     private var approvalSeen: [String: Date] = [:]
+    /// When each session's last announced failure happened.
+    private var announcedFailures: [String: Date] = [:]
     /// When each alert-eligible external notice arrived for peek series freshness.
     private(set) var externalPeekArrivalTimes: [ExternalNoticeKey: Date] = [:]
     private var externalStoreEpoch = 0
@@ -501,7 +503,7 @@ final class IslandController: NSObject {
                                           storageCheckFinished: { [weak self] in self?.finishManualStorageCheck() },
                                           showsMacResources: true))
             }
-            return AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
+            return AnyView(UsagePanel(usage: usage, now: now, sessions: ui?.ordered(store) ?? [],
                                       costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
                                       costDetailsHighlighted: ui?.hovered == .usageCostDetails))
         }
@@ -510,7 +512,7 @@ final class IslandController: NSObject {
             self?.restoredKeyboardSelection = nil
             self?.ui.keyHighlighted = liveFilter
             guard liveFilter else { return nil }
-            return SessionMatch.find(query, live: store.ordered, history: []).first?.target
+            return SessionMatch.find(query, live: self?.ui.ordered(store) ?? [], history: []).first?.target
         }
         // The closures read `runHooks` when they run: tests replace it after `init`.
         setHookDriver(CommandHookDriver(.claude, run: { [weak self] command, done in self?.runHooks(command, done) }),
@@ -846,6 +848,14 @@ final class IslandController: NSObject {
             }
             self.transition(session, from: old)
         }
+        store.onWorkerReviewEscalation = { [weak self] session in
+            guard let self else { return }
+            // The raw phase stays `.attention`, so `transition` never hears this.
+            let failed = session.phaseForDisplay == .error
+            if failed { self.announcedFailures[session.id] = session.failedAt }
+            self.sounds.play(agent: session.agent, moment: failed ? .error : .attention)
+            self.presentSessionAlert(session, urgent: true)
+        }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
         store.onReceipt = { [weak self] in
             guard let self else { return }
@@ -1025,6 +1035,7 @@ final class IslandController: NSObject {
             statusItem.update(.countsOnly(summary))
         } else {
             statusItem.update(StatusItemContent.make(sessions ?? store.ordered, now: wallClock(),
+                                                     localWaiting: ui.approval.waiting,
                                                      signalCount: pinnedSignals.indicatorCount,
                                                      pendingUpdate: ui.notices.pendingUpdate))
         }
@@ -1067,7 +1078,7 @@ final class IslandController: NSObject {
             frameSize = Metrics.frameSize(shown, ui, Array(store.sessions.values), [])
             return
         }
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         let signalSnapshot = externalStore.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         let effective = Metrics.effectiveMode(mode, peekSubject: ui.peekSubject, sessions, externalNotices: signalSnapshot.notices)
@@ -1082,7 +1093,7 @@ final class IslandController: NSObject {
         guard host != nil else { return }
         let expected = ui.privacy.masksDetails
             ? Metrics.mode(ui, [])
-            : Metrics.mode(ui, store.ordered, externalNotices: externalStore.activeNoticesSnapshot())
+            : Metrics.mode(ui, ui.ordered(store), externalNotices: externalStore.activeNoticesSnapshot())
         guard mode == expected else { return }
         frameSize = size
         shown = mode
@@ -1491,8 +1502,9 @@ final class IslandController: NSObject {
             return
         }
         if ui.hovering, ui.frozen == nil {
-            ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree,
-                                    detail: ui.appearance.preferences.detail, now: wallClock())
+            ui.frozen = FrozenOrder(Metrics.groups(ui.ordered(store)), agentTree: ui.agentTree,
+                                    detail: ui.appearance.preferences.detail, now: wallClock(),
+                                    localWaiting: ui.approval.waiting)
         }
     }
 
@@ -1977,9 +1989,9 @@ final class IslandController: NSObject {
     func preferredPeekSubject() -> PeekSubject? {
         guard !ui.privacy.masksDetails else { return nil }
         return PeekPolicy.selectSubject(
-            sessions: store.ordered,
+            sessions: store.ordered(localWaiting: ui.approval.waiting),
             externalNotices: externalPeekViewReady && !externalActionsBlocked() ? externalStore.activeNoticesSnapshot() : [],
-            approvalBlocking: isApprovalBlockingExternalNavigation(nil)
+            approvalBlocking: isApprovalBlockingExternalNavigation(nil), localWaiting: ui.approval.waiting
         )
     }
 
@@ -1994,7 +2006,7 @@ final class IslandController: NSObject {
     private func currentPeekPriority() -> PeekPriority? {
         switch ui.peekSubject {
         case .session(let id):
-            return store.sessions[id].map { PeekPriority.of(sessionPhase: $0.phase) }
+            return store.sessions[id].map { PeekPriority.of(session: $0, localWaiting: ui.approval.waiting) }
         case .external(let key):
             return activeExternalNotice(source: key.source, id: key.id).map {
                 PeekPriority.of(externalUrgency: $0.urgency)
@@ -2006,42 +2018,69 @@ final class IslandController: NSObject {
 
     func transition(_ s: AgentSession, from old: Phase) {
         let new = s.phase
+        // A request that stayed open over a failure brings the same failure back when it clears.
+        // That failure still stands, so a peek of this session runs its own time, unless a more
+        // urgent alert joined it while the request was open.
+        if new == .error, s.failedAt != nil, announcedFailures[s.id] == s.failedAt {
+            if !ui.privacy.masksDetails, !isApprovalBlockingExternalNavigation(nil),
+               ui.mode == .peek, ui.peekSubject == .session(s.id) {
+                handOverPeek(from: s, at: now)
+            }
+            return
+        }
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
             // Whatever we were announcing has been dealt with.
             reconcilePeek(after: s.id)
             return
         }
-        if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
+        // A worker's permission over a failure keeps the Failed heading, so it sounds as that failure.
+        let shown = s.phaseForDisplay
+        if shown == .error { announcedFailures[s.id] = s.failedAt }
+        if let moment = SoundMoment(phase: shown, from: old) { sounds.play(agent: s.agent, moment: moment) }
+        presentSessionAlert(s, urgent: new == .attention || new == .error)
+    }
+
+    private func presentSessionAlert(_ s: AgentSession, urgent: Bool) {
         guard !ui.privacy.masksDetails else { return }
         if isApprovalBlockingExternalNavigation(nil) {
             reconcileApprovalPeekSuppression()
             return
         }
         if ui.peekSubject?.externalKey != nil { reconcileApprovalPeekSuppression() }
-        let urgent = new == .attention || new == .error
         if ui.mode == .expanded, recoveryPresentation != .passive || !urgent { return }
 
         let t = now
         if ui.mode == .peek, ui.peekSubject == .session(s.id) {
             // The old alert has changed; announce its new phase afresh, preferring any
             // higher-priority fresh alert over an error or completion.
-            let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered, since: ui.peekSince)
-            let nextSessionPriority = PeekPriority.of(sessionPhase: nextSession.phase)
-            if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.phaseSince, excluding: nil),
-               PeekPriority.of(externalUrgency: ext.urgency) < nextSessionPriority {
-                presentExternalPeek(ext, at: t)
-            } else {
-                presentPeek(nextSession, at: t)
-            }
+            if !handOverPeek(from: s, at: t) { presentPeek(s, at: t) }
             return
         }
-        let incomingPriority = PeekPriority.of(sessionPhase: new)
+        let incomingPriority = PeekPriority.of(session: s, localWaiting: ui.approval.waiting)
         if ui.mode == .peek, let currentPriority = currentPeekPriority(),
            !PeekPolicy.replaces(current: currentPriority, incoming: incomingPriority, coalescing: peekClock.coalesces(at: t)) {
             return
         }
         presentPeek(s, at: t)
+    }
+
+    /// Moves a peek of `s` to a more urgent alert that is fresh for the series. False if there is none.
+    @discardableResult
+    private func handOverPeek(from s: AgentSession, at t: TimeInterval) -> Bool {
+        let localWaiting = ui.approval.waiting
+        let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered(localWaiting: localWaiting),
+                                                since: ui.peekSince, localWaiting: localWaiting)
+        let nextSessionPriority = PeekPriority.of(session: nextSession, localWaiting: localWaiting)
+        if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.peekAlertSince, excluding: nil),
+           PeekPriority.of(externalUrgency: ext.urgency) < nextSessionPriority {
+            presentExternalPeek(ext, at: t)
+        } else if nextSession.id != s.id {
+            presentPeek(nextSession, at: t)
+        } else {
+            return false
+        }
+        return true
     }
 
     /// Handles an admitted, newly alerted external signal on `@MainActor`.
@@ -2105,6 +2144,7 @@ final class IslandController: NSObject {
     func sessionRemoved(_ id: String) {
         if ui.permissionReview?.sessionID == id { set(.collapsed) }
         holdFilteredSelection(of: id)
+        announcedFailures[id] = nil
         ui.sessionDetails.removeValue(forKey: id)
         if ui.returnBrief.inspection?.id == id { returnToBriefing() }
         if ui.hovered?.sessionDetailsID == id {
@@ -2161,7 +2201,7 @@ final class IslandController: NSObject {
     private func presentNextFreshAlert(excludingSessionID: String?, excludingExternal: ExternalNoticeKey?) -> Bool {
         guard let since = ui.peekSince else { return false }
         let freshSessions = PeekPolicy.freshAlerts(
-            in: store.ordered,
+            in: store.ordered(localWaiting: ui.approval.waiting),
             since: since,
             excluding: excludingSessionID ?? ""
         )
@@ -2169,7 +2209,7 @@ final class IslandController: NSObject {
         guard let winner = PeekPolicy.selectSubject(
             sessions: freshSessions,
             externalNotices: freshExternals,
-            approvalBlocking: isApprovalBlockingExternalNavigation(nil)
+            approvalBlocking: isApprovalBlockingExternalNavigation(nil), localWaiting: ui.approval.waiting
         ) else {
             return false
         }
@@ -2215,7 +2255,7 @@ final class IslandController: NSObject {
             reconcileApprovalPeekSuppression()
             return
         }
-        presentPeekSubject(.session(s.id), duration: PeekClock.duration(for: s.phase), since: s.phaseSince, at: t)
+        presentPeekSubject(.session(s.id), duration: PeekClock.duration(for: s.phase), since: s.peekAlertSince, at: t)
     }
 
     private func presentExternalPeek(_ item: StoredExternalNotice, arrivedAt: Date? = nil, at t: TimeInterval) {
@@ -2757,8 +2797,9 @@ final class IslandController: NSObject {
     }
 
     private func matchingSessions(forNormalizedWorktree targetWorktree: String) -> [AgentSession] {
-        let orderedInIsland = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
-        let sessionsToScan = orderedInIsland.isEmpty ? store.ordered : orderedInIsland
+        let ordered = ui.ordered(store)
+        let orderedInIsland = Metrics.groups(ordered, frozen: ui.frozen).flatMap(\.sessions)
+        let sessionsToScan = orderedInIsland.isEmpty ? ordered : orderedInIsland
         return sessionsToScan.filter { session in
             Self.sessionMatchesNormalizedWorktree(session, targetWorktree: targetWorktree)
         }
@@ -3710,7 +3751,7 @@ final class IslandController: NSObject {
 
     func jumpToNextWaitingSession() {
         guard !ui.privacy.masksDetails else { return }
-        guard let target = waitingCycle.next(in: store.ordered) else { return }
+        guard let target = waitingCycle.next(in: ui.ordered(store), localWaiting: ui.approval.waiting) else { return }
         if ui.destination == .questions {
             // An ordinary waiting jump has its own recovery controls in Glance.
             navigateBack(from: .questions)
@@ -4329,7 +4370,7 @@ final class IslandController: NSObject {
     func keyRows(includeSessionDetails: Bool = false) -> [IslandTarget] {
         if ui.privacy.masksDetails { return ui.mode == .expanded ? [.restoreIslandDetails] : [] }
         if let review = ui.permissionReview { return ApprovalNotificationReview.keyRows(review) }
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         if ui.destination == .questions { return questionKeyTargets() }
         if ui.finderOpen {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
@@ -4529,7 +4570,7 @@ final class IslandController: NSObject {
             }
         case .jumpIndex(let i):
             if listViewShowing, returnBriefPresentation.isEmpty {
-                let sessions = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
+                let sessions = Metrics.groups(ui.ordered(store), frozen: ui.frozen).flatMap(\.sessions)
                 if sessions.indices.contains(i) { perform(.jump(sessions[i].id)) }
             }
         case .remove:
@@ -4571,7 +4612,7 @@ final class IslandController: NSObject {
             if ui.keyHighlighted, ui.hovered == .sessionDetails(id) { selectWithKeyboard(.jump(id)) }
             return
         }
-        let question = Metrics.leadingQuestion(store.ordered, frozen: ui.frozen)
+        let question = Metrics.leadingQuestion(ui.ordered(store), frozen: ui.frozen)
         let layout = SessionDetailLayout(session: session, now: wallClock(), leadingQuestion: question)
         ui.sessionDetails[id] = layout
         ui.scrollRequest = IslandScrollRequest(target: .sessionDetails(id), detailsHeight: layout.height)
@@ -4589,7 +4630,7 @@ final class IslandController: NSObject {
     }
 
     private func representsSessionInApproval(_ id: String) -> Bool {
-        ApprovalListPresentation(ui, sessions: store.ordered).represented.contains(id)
+        ApprovalListPresentation(ui, sessions: ui.ordered(store)).represented.contains(id)
     }
 
     /// Only a line the list draws can be acted on: a frozen tree leaves out what it has no room for.
@@ -4991,7 +5032,7 @@ final class IslandController: NSObject {
         display.since = approvalSeen
         guard display != ui.approval else { return syncArming() }
 
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         let before = Metrics.approvalHeight(ui)
         let represented = ApprovalListPresentation(ui, sessions: sessions).represented
         let height = frameSize.height

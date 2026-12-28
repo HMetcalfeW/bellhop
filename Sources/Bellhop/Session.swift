@@ -325,6 +325,61 @@ struct AgentSession: Identifiable, Equatable {
             && codexSubagentRequests.isEmpty
     }
 
+    /// The only requests are ambiguous worker permissions, including possibly stale ones. A worker's open
+    /// question or plan is on its request, which then is not only a permission.
+    var hasOnlyCodexWorkerPermissions: Bool {
+        isCodexSession && phase == .attention && basePhase != .error && pendingAttention.isEmpty
+            && !codexSubagentRequests.isEmpty && codexSubagentRequests.allSatisfy(\.isOnlyPermission)
+    }
+
+    /// Workers whose own open requests are all ambiguous permissions, whatever else the session is waiting on.
+    var permissionOnlyCodexWorkerIDs: Set<String> {
+        guard isCodexSession else { return [] }
+        return Set(codexSubagentRequests.filter(\.isOnlyPermission).map(\.id))
+            .subtracting(codexWorkerQuestions.compactMap(\.workerID))
+            .subtracting(pendingAttention.compactMap(\.agentID))
+    }
+
+    /// The newest worker request is still tracked above. The Mac gives known prompts precedence over ambiguous permissions.
+    var attentionForDisplay: (attention: Attention?, from: String?) {
+        guard isCodexSession, pendingAttention.isEmpty, codexSubagentRequest?.attention.isPermission == true else {
+            return (attention, attentionFrom)
+        }
+        let prompts = codexSubagentRequests.compactMap { request -> (CodexSubagents.Prompt, String)? in
+            let prompt = request.attention.isPermission ? request.nonPermissionPrompt
+                : .init(attention: request.attention, time: request.time)
+            return prompt.map { ($0, request.id) }
+        }
+        if let (prompt, workerID) = prompts.max(by: { ($0.0.time, $0.1) < ($1.0.time, $1.1) }) {
+            return (prompt.attention, workerID)
+        }
+        if let question = codexWorkerQuestions.min(by: { $0.at < $1.at }) {
+            return (.init(kind: .question, title: "Question", detail: question.wording?.first?.text), question.workerID)
+        }
+        return basePhase == .error ? (nil, nil) : (attention, attentionFrom)
+    }
+
+    var phaseForDisplay: Phase {
+        if phase == .attention, basePhase == .error, codexSubagentRequest?.attention.isPermission == true,
+           attentionForDisplay.attention == nil { return .error }
+        return phase
+    }
+
+    /// The main turn failed and all that is still open is worker permissions, so the failure is shown.
+    var isFailedBehindWorkerPermission: Bool { phase == .attention && phaseForDisplay == .error }
+
+    /// The newest of those permissions was asked after that failure.
+    var hasRequestSinceFailure: Bool {
+        guard isFailedBehindWorkerPermission, let failedAt, let request = codexSubagentRequest else { return false }
+        return request.time > failedAt
+    }
+
+    var possiblyStaleApprovalForDisplay: Bool {
+        guard possiblyStaleApproval else { return false }
+        let shown = attentionForDisplay
+        return shown.attention == attention && shown.from == attentionFrom
+    }
+
     var openQuestions: OpenQuestions? {
         let index = QuestionIndex(sessions: [self])
         guard let first = index.entries.first else { return nil }
@@ -416,6 +471,26 @@ struct AgentSession: Identifiable, Equatable {
     private(set) var lastSessionStartAt = Date.distantPast
     var updatedAt: Date
     var phaseSince: Date
+    private var workerReviewEscalatedAt: Date?
+    private(set) var failedAt: Date?
+
+    var peekAlertSince: Date {
+        guard phase == .attention, !hasOnlyCodexWorkerPermissions, !possiblyStaleApprovalForDisplay,
+              let workerReviewEscalatedAt else { return phaseSince }
+        return max(phaseSince, workerReviewEscalatedAt)
+    }
+
+    /// A new human-facing Mac alert can replace a pending review, or a failure shown over worker
+    /// permissions, without changing the hook phase.
+    mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
+        guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
+        let prompts = attentionForDisplay.attention != nil
+        guard previous.hasOnlyCodexWorkerPermissions && (prompts || phaseForDisplay == .error)
+                || previous.isFailedBehindWorkerPermission && prompts
+        else { return false }
+        workerReviewEscalatedAt = time
+        return true
+    }
 
     init(id: String, at ts: Date, followingEnd: Date? = nil) {
         self.id = id
@@ -581,6 +656,7 @@ extension AgentSession {
         if shown != phase {
             phase = shown
             phaseSince = ts
+            workerReviewEscalatedAt = nil
         }
     }
 
@@ -962,6 +1038,7 @@ extension AgentSession {
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
             lastMessage = Self.clean(err)
             lastMessageTail = nil
+            failedAt = ts
             setPhase(.error, at: ts)
 
         case "Interrupt":
@@ -1068,7 +1145,7 @@ extension AgentSession {
         let before = pendingAttention
         if let saved {
             let latestTool = name == "PermissionRequest" || name == "PreToolUse"
-                ? AttentionTool(event, isRequest: name == "PermissionRequest") : nil
+                ? AttentionTool(event, isRequest: name == "PermissionRequest", codexWorker: true) : nil
             saved.restore(into: &toolRequests, after: cutoff, latestTool: latestTool) { tool, hasInput in
                 let input = hasInput ? event["tool_input"] as? [String: Any] : nil
                 var attention = Self.blockingAttention(tool.name, input ?? [:], event: event)
@@ -1099,6 +1176,12 @@ extension AgentSession {
         }
     }
 
+    func nonPermissionWorkerPrompt(since start: Date, after end: Date) -> CodexSubagents.Prompt? {
+        pendingAttention.last { !$0.attention.isPermission && $0.at >= start && $0.at > end }.map {
+            .init(attention: $0.attention, time: $0.at)
+        }
+    }
+
     struct WorkerApprovalKey: Hashable {
         let time: Date
         var tool: AttentionTool
@@ -1122,7 +1205,8 @@ extension AgentSession {
 
     private mutating func applyToolAttention(_ name: String, _ event: [String: Any],
                                              from agentID: String?, at ts: Date, isWorkerState: Bool = false) -> Bool {
-        let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
+        let tool = AttentionTool(event, isRequest: name == "PermissionRequest",
+                                 codexWorker: isWorkerState || isCodexWorker(agentID, event))
         let input = event["tool_input"] as? [String: Any] ?? [:]
         let blocking = Self.blockingAttention(tool.name, input, event: event)
         if name == "PermissionRequest", blocking == nil, !isCodexSession, !isWorkerState,

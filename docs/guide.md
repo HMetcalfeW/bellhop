@@ -37,13 +37,14 @@ from Spotlight or Finder.
 - On the right, a bell with the number of sessions waiting for you. When none are waiting, you see
   one word instead:
 
-| Word    | Meaning                                                       |
-|---------|---------------------------------------------------------------|
-| Working | An agent is busy                                              |
-| Ready   | An agent finished, or a new session is waiting for a prompt   |
-| Failed  | A session hit an error. This can also appear beside the bell  |
-| Stale   | No working session has reported for five minutes              |
-| Check   | Open the island to see what a session needs                   |
+| Word           | Meaning                                                       |
+|----------------|---------------------------------------------------------------|
+| Working        | An agent is busy                                              |
+| Ready          | An agent finished, or a new session is waiting for a prompt   |
+| Failed         | A session hit an error. This can also appear beside the bell  |
+| Stale          | No working session has reported for five minutes              |
+| Check          | Open the island to see what a session needs                   |
+| Pending review | A Codex subagent asked for permission. Codex may handle it    |
 
 The counts disappear when every session is new or finished more than 15 minutes ago. A
 [grey ring](screens/16-collapsed-notice-sessions.png) means Bellhop has a notice for you. A ring with
@@ -65,14 +66,18 @@ pointer is over the island.
 Each session has a coloured dot. The colours depend on the [palette](#appearance) you choose. Classic is
 the default.
 
-| State     | Classic | Focus | Gradients         | Meaning                                                     |
-|-----------|---------|-------|-------------------|-------------------------------------------------------------|
-| Needs you | Amber   | Amber | Amber             | It asked a question, or wants a permission or plan approved |
-| Your turn | Green   | Grey  | Tinted to match   | It finished and is waiting for your next prompt             |
-| Working   | Blue    | Grey  | Tinted to match   | It is thinking, running tools or waiting on subagents       |
-| Stale     | Grey    | Grey  | Tinted to match   | No news for five minutes. It may still be working           |
-| Error     | Red     | Red   | Red               | The turn failed                                             |
-| Ready     | Grey    | Grey  | Tinted to match   | It is new and waiting for its first prompt                  |
+| State          | Classic | Focus | Gradients         | Meaning                                                               |
+|----------------|---------|-------|-------------------|-----------------------------------------------------------------------|
+| Needs you      | Amber   | Amber | Amber             | It asked a question, or wants a permission or plan approved           |
+| Pending review | Grey    | Grey  | Tinted to match   | A Codex subagent asked for permission, and Codex may handle it itself |
+| Your turn      | Green   | Grey  | Tinted to match   | It finished and is waiting for your next prompt                       |
+| Working        | Blue    | Grey  | Tinted to match   | It is thinking, running tools or waiting on subagents                 |
+| Stale          | Grey    | Grey  | Tinted to match   | No news for five minutes. It may still be working                     |
+| Error          | Red     | Red   | Red               | The turn failed                                                       |
+| Ready          | Grey    | Grey  | Tinted to match   | It is new and waiting for its first prompt                            |
+
+A pending review doesn't count as needing you. When nothing else needs you, the top of the open island
+says **1 pending** instead. Open the session to check whether Codex is waiting for you.
 
 **Unknown** means Bellhop can see the session but not what it's doing. **Possibly stale** on a request
 means the Codex subagent that asked has been quiet for 30 minutes, so the request may no longer be open.
@@ -111,10 +116,13 @@ macOS asks once for permission to control Terminal or iTerm2.
 
 These work from anywhere, with no Accessibility permission:
 
-| Shortcut             | What it does                                                          |
-|----------------------|-----------------------------------------------------------------------|
-| **Control-Option-B** | Open or close the island                                              |
-| **Control-Option-J** | Go to the first session waiting for you. Press again for the next one |
+| Shortcut             | What it does                                            |
+|----------------------|---------------------------------------------------------|
+| **Control-Option-B** | Open or close the island                                |
+| **Control-Option-J** | Go to the next waiting session. New requests come first |
+
+**Control-Option-J** goes to new requests first, then to new pending reviews. When you've seen
+everything new, it goes round the sessions still waiting, starting with the one you visited longest ago.
 
 You can change the second shortcut to **Control-Option-Shift-J** or turn it off in
 **Settings → General → Jump to next waiting session**. If another app already uses a shortcut, Settings
@@ -238,7 +246,8 @@ as usual.
 ### Good to know
 
 - **Codex hides its own prompt** while a request waits in Bellhop, for up to two minutes. Then the
-  prompt comes back in Codex, unanswered.
+  prompt comes back in Codex, unanswered. If a subagent asked, Bellhop then shows **Pending review**,
+  because Codex may pass the request to another agent instead of asking you.
 - **A Claude Code card can stay after you've answered in the terminal.** If you allow a long command in the
   terminal, the card stays until the command ends or five minutes pass. Clicking **Deny** then doesn't stop
   the command. **Answer in Terminal** clears the card.
@@ -310,6 +319,8 @@ yourself, then click **Enable alerts** on the Mac. The server is `https://ntfy.s
 - **Only when I'm away** is on at first. Bellhop then sends an alert only if your Mac has been idle for
   three minutes, is locked or its display is asleep. You can change the three minutes. Alerts from while
   you were at the Mac aren't sent later. Test alerts ignore this setting.
+- A [pending review](#sessions) still sends the usual alert to the phone, and there is no second alert if
+  it then becomes a question for you.
 - Bellhop limits how many alerts it sends. When many come close together you get fewer alerts, and on a
   very busy day some are dropped.
 - **Pause phone alerts** stops everything, tests included, and keeps your choices.
@@ -542,7 +553,8 @@ window. **Anything you typed but didn't send is lost.**
 
 Before a presentation or screen share, right-click the island and choose **Share Counts Only**, or press
 **Command-Shift-P** with the island open. Bellhop then shows only how many sessions are waiting and hides
-titles, questions, requests and signals. On a Mac without a notch, right-click the menu bar icon.
+titles, questions, requests and signals. The count includes pending reviews, because nothing else in this
+mode would show them. On a Mac without a notch, right-click the menu bar icon.
 
 It stays on when you restart Bellhop. To turn it off, open the island and click **Restore Details**. The
 island closes, and your sessions are back when you open it again.
@@ -559,7 +571,8 @@ or resume Antigravity sessions, list their subagents or change their settings.
 ## Known limits
 
 - After you approve a permission prompt in the terminal, the session says **Needs you** until that tool
-  finishes. Claude Code doesn't tell Bellhop when you approve.
+  finishes. Claude Code doesn't tell Bellhop when you approve. When a Codex subagent asked, the session
+  says **Pending review** instead.
 - Bellhop only sees sessions on this Mac.
 - After you rebuild Bellhop from source, macOS may ask for Automation permission again. A
   [local signing identity](../CONTRIBUTING.md#stable-code-signing) prevents that.

@@ -6,7 +6,7 @@ enum WaitingSessions {
     static func ids(in sessions: [AgentSession], localWaiting: Set<String>) -> Set<String> {
         Set(sessions.lazy.filter { session in
             localWaiting.contains(session.id)
-                || (session.phase == .attention && (!session.possiblyStaleApproval || session.openQuestions != nil))
+                || (session.phaseForDisplay == .attention && (!session.possiblyStaleApprovalForDisplay || session.openQuestions != nil))
         }.map(\.id))
     }
 }
@@ -15,6 +15,7 @@ struct IslandBellSummary: Equatable {
     enum Status: String {
         case check = "Check"
         case failed = "Failed"
+        case pendingReview = "Pending review"
         case ready = "Ready"
         case stale = "Stale"
         case working = "Working"
@@ -23,6 +24,7 @@ struct IslandBellSummary: Equatable {
             switch self {
             case .check: .attention
             case .failed: .error
+            case .pendingReview: .idle
             case .ready: .yourTurn
             case .stale, .working: .working
             }
@@ -34,10 +36,11 @@ struct IslandBellSummary: Equatable {
     let status: Status?
 
     init(_ sessions: [AgentSession], localWaiting: Set<String>, now: Date) {
-        waitingCount = WaitingSessions.ids(in: sessions, localWaiting: localWaiting).count
+        let pending = RowText.pendingWorkerReviewIDs(in: sessions, localWaiting: localWaiting)
+        waitingCount = WaitingSessions.ids(in: sessions, localWaiting: localWaiting).subtracting(pending).count
         let lit = !RowText.isQuiet(sessions, now: now) || waitingCount > 0
         sessionCount = lit ? Set(sessions.lazy.map(\.id)).count : 0
-        if lit && sessions.contains(where: { $0.phase == .error }) {
+        if lit && sessions.contains(where: { $0.phaseForDisplay == .error }) {
             status = .failed
         } else if lit && waitingCount == 0 {
             status = Self.routineStatus(sessions, now: now)
@@ -47,9 +50,16 @@ struct IslandBellSummary: Equatable {
     }
 
     private static func routineStatus(_ sessions: [AgentSession], now: Date) -> Status? {
-        let phase = sessions.min(by: { $0.phase.rank < $1.phase.rank })?.phase
+        // A stale worker permission says nothing about the other sessions, so it names the state only alone.
+        let others = sessions.filter { !($0.hasOnlyCodexWorkerPermissions && $0.possiblyStaleApproval) }
+        if others.isEmpty { return sessions.isEmpty ? nil : .stale }
+        let phase = others.map(\.phaseForDisplay).min { $0.rank < $1.rank }
         switch phase {
-        case .attention: return .check
+        case .attention:
+            if others.contains(where: { $0.phaseForDisplay == .attention && !$0.hasOnlyCodexWorkerPermissions }) {
+                return .check
+            }
+            return .pendingReview
         case .error: return .failed
         case .yourTurn, .idle: return .ready
         case .working:
@@ -100,6 +110,7 @@ struct IslandBellSummary: Equatable {
 
 struct DecisionPeekContent: Equatable {
     let kind: String
+    let phase: Phase
     let asker: String
     let request: String
     let destination: String
@@ -108,9 +119,11 @@ struct DecisionPeekContent: Equatable {
 
     init?(_ session: AgentSession, localWaiting: Set<String>, permission: LocalRequest? = nil) {
         let local = localWaiting.contains(session.id)
-        guard session.phase == .attention || (local && session.phase != .error) else { return nil }
+        let phaseForPeek = local ? session.phase : session.phaseForDisplay
+        guard phaseForPeek == .attention || (local && phaseForPeek != .error) else { return nil }
         if let permission, permission.sessionID == session.id, Self.showsPermission(for: session) {
             kind = "Permission"
+            phase = .attention
             let requester = ApprovalCardView.requester(permission, session: session)
             asker = requester.map { "\($0.display) · \(session.harnessLabel)" } ?? session.harnessLabel
             request = ApprovalDetail.spoken(permission.detail.question)
@@ -121,14 +134,28 @@ struct DecisionPeekContent: Equatable {
         }
         target = local ? .reviewPeek(session.id) : .jump(session.id)
 
-        let attention = session.attention
-        kind = switch attention?.kind {
-        case .question: "Question"
-        case .permission: "Permission"
-        case .plan: "Plan review"
-        case .input, nil: local ? "Permission" : "Needs you"
+        let workerReview = session.hasOnlyCodexWorkerPermissions && !local
+        phase = workerReview ? .idle : .attention
+        let shown = local ? (attention: session.attention, from: session.attentionFrom) : session.attentionForDisplay
+        let attention = shown.attention
+        if workerReview {
+            kind = "Pending review"
+            request = RowText.workerReviewRequest(session)
+        } else {
+            kind = switch attention?.kind {
+            case .question: "Question"
+            case .permission: "Permission"
+            case .plan: "Plan review"
+            case .input, nil: local ? "Permission" : "Needs you"
+            }
+            request = switch attention?.kind {
+            case .question, .plan:
+                attention?.restartDetailsNotice ?? attention?.detail ?? attention?.title ?? "Waiting for you"
+            case .permission, .input, nil:
+                attention?.restartDetailsNotice ?? attention?.title ?? (local ? "Approval requested" : "Waiting for you")
+            }
         }
-        if let childID = session.attentionFrom {
+        if let childID = shown.from {
             let child = session.subagents.first(where: { $0.id == childID })
             let name = child.map { session.agent == CodexHistory.agent ? $0.displayLabel : $0.type }
             asker = "\(name.flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent") · \(session.harnessLabel)"
@@ -136,13 +163,7 @@ struct DecisionPeekContent: Equatable {
             asker = session.harnessLabel
         }
 
-        request = switch attention?.kind {
-        case .question, .plan:
-            attention?.restartDetailsNotice ?? attention?.detail ?? attention?.title ?? "Waiting for you"
-        case .permission, .input, nil:
-            attention?.restartDetailsNotice ?? attention?.title ?? (local ? "Approval requested" : "Waiting for you")
-        }
-        var spoken = [request]
+        var spoken = workerReview ? [kind, request] : [request]
         if let attention, attention.kind == .question, attention.restartDetailsNotice == nil, !attention.options.isEmpty {
             spoken.append(RowText.optionHintsText(attention.options))
         }
@@ -154,9 +175,9 @@ struct DecisionPeekContent: Equatable {
         if local {
             destination = attention == nil || attention?.kind == .permission ? "Review in Bellhop" : "Open in Bellhop"
         } else if session.agent == CodexHistory.agent && session.origin == .vscode {
-            destination = "Answer in VS Code"
+            destination = workerReview ? "Open VS Code" : "Answer in VS Code"
         } else if session.hasTerminal || session.tuiBound {
-            destination = "Answer in terminal"
+            destination = workerReview ? "Open terminal" : "Answer in terminal"
         } else {
             destination = "Open session"
         }
@@ -175,7 +196,7 @@ struct DecisionPeekRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            HarnessMark(phase: .attention, agent: session.agent, size: 28)
+            HarnessMark(phase: content.phase, agent: session.agent, size: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))

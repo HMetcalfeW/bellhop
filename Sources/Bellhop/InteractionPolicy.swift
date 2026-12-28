@@ -247,11 +247,12 @@ enum PeekSubject: Hashable, Sendable {
 /// An active approval suppresses all peeks before this ordering runs.
 enum PeekPriority: Int, Comparable, Sendable {
     case sessionAttention = 0
-    case sessionError = 1
-    case externalUrgent = 2
-    case sessionYourTurn = 3
-    case externalDone = 4
-    case sessionPassive = 5
+    case sessionError
+    case sessionPendingReview
+    case externalUrgent
+    case sessionYourTurn
+    case externalDone
+    case sessionPassive
 
     static func < (lhs: PeekPriority, rhs: PeekPriority) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -266,6 +267,12 @@ enum PeekPriority: Int, Comparable, Sendable {
         }
     }
 
+    static func of(session: AgentSession, localWaiting: Set<String>) -> PeekPriority {
+        if localWaiting.contains(session.id) { return of(sessionPhase: session.phase) }
+        if session.hasOnlyCodexWorkerPermissions { return .sessionPendingReview }
+        return of(sessionPhase: session.phaseForDisplay)
+    }
+
     static func of(externalUrgency urgency: ExternalNoticeUrgency) -> PeekPriority {
         switch urgency {
         case .attention, .error: .externalUrgent
@@ -275,7 +282,7 @@ enum PeekPriority: Int, Comparable, Sendable {
 
     var isUrgent: Bool {
         switch self {
-        case .sessionAttention, .sessionError, .externalUrgent:
+        case .sessionAttention, .sessionError, .sessionPendingReview, .externalUrgent:
             true
         case .sessionYourTurn, .externalDone, .sessionPassive:
             false
@@ -302,22 +309,23 @@ enum PeekPolicy {
     static func selectSubject(
         sessions: [AgentSession],
         externalNotices: [StoredExternalNotice],
-        approvalBlocking: Bool
+        approvalBlocking: Bool,
+        localWaiting: Set<String> = []
     ) -> PeekSubject? {
         guard !approvalBlocking else { return nil }
-        if let attention = sessions.first(where: { $0.phase == .attention }) {
-            return .session(attention.id)
+        let session = sessions.min {
+            PeekPriority.of(session: $0, localWaiting: localWaiting) < PeekPriority.of(session: $1, localWaiting: localWaiting)
         }
-        if let error = sessions.first(where: { $0.phase == .error }) {
-            return .session(error.id)
+        if let session, PeekPriority.of(session: session, localWaiting: localWaiting) < .externalUrgent {
+            return .session(session.id)
         }
         if let urgentExternal = externalNotices.first(where: {
             ($0.urgency == .attention || $0.urgency == .error) && $0.behavior?.alertEligible == true
         }) {
             return .external(source: urgentExternal.source, id: urgentExternal.id)
         }
-        if let yourTurn = sessions.first(where: { $0.phase == .yourTurn }) {
-            return .session(yourTurn.id)
+        if let session, session.phaseForDisplay == .yourTurn {
+            return .session(session.id)
         }
         if let doneExternal = externalNotices.first(where: {
             $0.urgency == .done && $0.behavior?.alertEligible == true
@@ -330,10 +338,14 @@ enum PeekPolicy {
     /// What a peek on a changed alert becomes: a more urgent alert that is fresh for the series
     /// (began at or after `since`, which defaults to the changed alert's own start), else the
     /// changed alert itself. A stale alert never comes back this way.
-    static func replacement(for incoming: AgentSession, sessions: [AgentSession], since: Date? = nil) -> AgentSession {
-        freshAlerts(in: sessions, since: since ?? incoming.phaseSince, excluding: incoming.id)
-            .filter { $0.phase.rank < incoming.phase.rank }
-            .min { $0.phase.rank < $1.phase.rank } ?? incoming
+    static func replacement(for incoming: AgentSession, sessions: [AgentSession], since: Date? = nil,
+                            localWaiting: Set<String> = []) -> AgentSession {
+        let priority = PeekPriority.of(session: incoming, localWaiting: localWaiting)
+        return freshAlerts(in: sessions, since: since ?? incoming.peekAlertSince, excluding: incoming.id)
+            .filter { PeekPriority.of(session: $0, localWaiting: localWaiting) < priority }
+            .min {
+                PeekPriority.of(session: $0, localWaiting: localWaiting) < PeekPriority.of(session: $1, localWaiting: localWaiting)
+            } ?? incoming
     }
 
     /// What the peek shows at its right. A live approval waiter comes first: its card still needs the
@@ -342,7 +354,7 @@ enum PeekPolicy {
 
     static func trailing(for session: AgentSession, waiting: Bool, count: Int) -> Trailing {
         if waiting { return .clickToAnswer }
-        if session.possiblyStaleApproval { return .possiblyStale }
+        if session.possiblyStaleApprovalForDisplay { return .possiblyStale }
         return count <= 1 ? .elapsed : .nothing
     }
 
@@ -369,14 +381,33 @@ enum PeekPolicy {
     static func isAlert(_ s: AgentSession) -> Bool { s.phase == .attention || s.phase == .error }
 
     /// The alerts other than `id` that are fresh for the series, most urgent first when `sessions`
-    /// is in `SessionStore.ordered` order.
+    /// is in `SessionStore`'s order.
     static func freshAlerts(in sessions: [AgentSession], since: Date, excluding id: String) -> [AgentSession] {
-        sessions.filter { $0.id != id && isAlert($0) && $0.phaseSince >= since }
+        sessions.filter { $0.id != id && isAlert($0) && $0.peekAlertSince >= since }
     }
 
     /// The header's count for a peek on `shown`: itself and the fresh alerts beside it.
     static func peekCount(shown: AgentSession, since: Date?, in sessions: [AgentSession]) -> Int {
         guard isAlert(shown) else { return 1 }
-        return attentionCount([shown] + freshAlerts(in: sessions, since: since ?? shown.phaseSince, excluding: shown.id))
+        return attentionCount([shown] + freshAlerts(in: sessions, since: since ?? shown.peekAlertSince, excluding: shown.id))
+    }
+
+    static func peekDecisionIDs(shown: AgentSession, since: Date?, in sessions: [AgentSession],
+                                localWaiting: Set<String>) -> Set<String> {
+        let fresh = [shown] + freshAlerts(in: sessions, since: since ?? shown.peekAlertSince, excluding: shown.id)
+        let pending = RowText.pendingWorkerReviewIDs(in: fresh, localWaiting: localWaiting)
+        return WaitingSessions.ids(in: fresh, localWaiting: localWaiting).subtracting(pending)
+    }
+
+    /// The peek's bell: a `nil` count draws it bare.
+    struct Bell: Equatable { let count: Int? }
+
+    /// Only a shown session that is itself waiting carries a bell, so another session's prompt is
+    /// never read as this one's.
+    static func peekBell(shown: AgentSession, since: Date?, in sessions: [AgentSession],
+                         localWaiting: Set<String>) -> Bell? {
+        let waiting = peekDecisionIDs(shown: shown, since: since, in: sessions, localWaiting: localWaiting)
+        guard waiting.contains(shown.id) else { return nil }
+        return Bell(count: waiting.count > 1 ? waiting.count : nil)
     }
 }

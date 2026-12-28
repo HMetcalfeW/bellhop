@@ -297,15 +297,15 @@ import Testing
 
         let waiting = try #require(shots.first { $0.name == "15-codex-agents-waiting" })
         let session = try #require(waiting.store.sessions["tree"])
-        let tree = AgentTreeLayout(session: session, disclosure: try #require(waiting.tree))
-        #expect(tree.summaryText == "1 waiting · 5 working")
-        #expect(tree.rows.filter { $0.state == "Waiting" }.map(\.id) == ["tests"])
+        let tree = AgentTreeLayout(session: session, disclosure: try #require(waiting.tree), showsPendingReview: true)
+        #expect(tree.summaryText == "1 agent pending review · 5 working")
+        #expect(tree.rows.filter { $0.state == "Pending review" }.map(\.id) == ["tests"])
         #expect(RowText.activity(session).text == "test-coverage asks: Allow Bash?")
 
         let closed = try #require(shots.first { $0.name == "15-codex-agents-waiting-closed" })
         let closedSession = try #require(closed.store.sessions["tree"])
-        let closedTree = AgentTreeLayout(session: closedSession, disclosure: .init())
-        #expect(closedTree.summaryText == "1 waiting · 5 working")
+        let closedTree = AgentTreeLayout(session: closedSession, disclosure: .init(), showsPendingReview: true)
+        #expect(closedTree.summaryText == "1 agent pending review · 5 working")
         #expect(closedTree.rows.isEmpty)
 
         let stale = try #require(shots.first { $0.name == "15-codex-agents-possibly-stale" })
@@ -313,13 +313,14 @@ import Testing
         let freshness = SessionReadout.freshness(at: staleSession.updatedAt, now: clock)
         #expect(RowText.sessionAge(freshness) == "31m")
         #expect(staleSession.possiblyStaleApproval && staleSession.attentionFrom == "ux")
-        let staleTree = AgentTreeLayout(session: staleSession, disclosure: try #require(stale.tree))
-        #expect(staleTree.summaryText == "1 waiting (1 possibly stale) · 5 working")
+        let staleTree = AgentTreeLayout(session: staleSession, disclosure: try #require(stale.tree),
+                                        showsPendingReview: true)
+        #expect(staleTree.summaryText == "1 agent pending review (1 possibly stale) · 5 working")
         let staleWorker = try #require(staleTree.rows.first { $0.id == "ux" })
         #expect(staleWorker.name == "interface-accessibility-and-keyboard-navigation-review")
         let staleWorkerStarted = try #require(staleWorker.startedAt)
         #expect(Elapsed.format(clock.timeIntervalSince(staleWorkerStarted)) == "30m")
-        #expect(staleWorker.stateText == "Waiting · Possibly stale")
+        #expect(staleWorker.stateText == "Pending review · Possibly stale")
         #expect(staleWorker.isOpen)
     }
 

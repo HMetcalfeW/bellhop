@@ -52,6 +52,8 @@ final class SessionStore {
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
+    /// A live Mac peek alert when a pending worker review gives way to a confirmed prompt or failure.
+    @ObservationIgnored var onWorkerReviewEscalation: ((AgentSession) -> Void)?
     /// Called at the end of a live event (never during replay) with the session as it now stands and the
     /// hook event's name. Smart text is the only user.
     @ObservationIgnored var onLiveEvent: ((AgentSession, _ hookEvent: String) -> Void)?
@@ -262,9 +264,13 @@ final class SessionStore {
         sessions.values.reduce(0) { $0 + $1.runningSubagentCount }
     }
 
-    var ordered: [AgentSession] {
+    var ordered: [AgentSession] { ordered(localWaiting: []) }
+
+    /// Most urgent first. A live approval card in `localWaiting` makes its session a real request.
+    func ordered(localWaiting: Set<String>) -> [AgentSession] {
         sessions.values.sorted {
-            ($0.phase.rank, $0.startedAt, $0.id) < ($1.phase.rank, $1.startedAt, $1.id)
+            ($0.urgency(localWaiting: localWaiting), $0.startedAt, $0.id)
+                < ($1.urgency(localWaiting: localWaiting), $1.startedAt, $1.id)
         }
     }
 
@@ -850,11 +856,14 @@ final class SessionStore {
                 guard ts > (codexWorkerCutoffs[id] ?? .distantPast) else { return }
                 let previous = sessions[id]
                 let old = previous?.phase ?? .idle
+                let alert = !replay && accepted && !restored.contains(id)
+                let escalated = alert && session.noteWorkerReviewEscalation(from: previous, at: ts)
                 sessions[id] = session
                 if !replay, accepted {
                     recordBriefActivity(for: session, replacing: previous, at: ts, receipt: receipt)
                     recordHookReceipt(envelope, fromWorker: true)
-                    if old != session.phase, !restored.contains(id) { onTransition?(session, old) }
+                    if alert, old != session.phase { onTransition?(session, old) }
+                    if escalated { onWorkerReviewEscalation?(session) }
                 }
                 return
             }
@@ -941,8 +950,13 @@ final class SessionStore {
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, applied != .ignored, !recoveredAttention, !restored.contains(id), old != s.phase {
-                onTransition?(s, old)
+            if !replay, applied != .ignored, !recoveredAttention, !restored.contains(id) {
+                if old != s.phase {
+                    onTransition?(s, old)
+                } else if var current = sessions[id], current.noteWorkerReviewEscalation(from: previous, at: ts) {
+                    sessions[id] = current
+                    onWorkerReviewEscalation?(current)
+                }
             }
             return
         }
@@ -1000,6 +1014,7 @@ final class SessionStore {
             bumpRoutingRevision(for: id)
         }
         let addedCodexRoot = s.agent == "codex" && sessions[id]?.agent != "codex"
+        let escalated = !replay && !recoveredAttention && s.noteWorkerReviewEscalation(from: previous, at: ts)
         sessions[id] = s
         if addedCodexRoot { syncCodexSubagents(at: ts) }
         let outcome: Bool? = switch (name, s.basePhase) {
@@ -1027,6 +1042,7 @@ final class SessionStore {
                         includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
         if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+        if escalated { onWorkerReviewEscalation?(s) }
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
         if !replay { onLiveEvent?(s, name) }
@@ -1510,10 +1526,11 @@ final class SessionStore {
                 !session.subagents.elementsEqual(previous.subagents, by: {
                 $0.startedAt == $1.startedAt
             }) else { continue }
+            let alert = id == rootID && !restored.contains(id)
+            let escalated = alert && session.noteWorkerReviewEscalation(from: previous, at: time)
             sessions[id] = session
-            if id == rootID, !restored.contains(id), previous.phase != session.phase {
-                onTransition?(session, previous.phase)
-            }
+            if alert, previous.phase != session.phase { onTransition?(session, previous.phase) }
+            if escalated { onWorkerReviewEscalation?(session) }
         }
     }
 
@@ -2886,5 +2903,19 @@ enum Git {
         guard line.count == 40 || line.count == 64, line.allSatisfy(\.isHexDigit), line.allSatisfy(\.isASCII)
         else { return nil }
         return .detached(String(line.prefix(7)))
+    }
+}
+
+private extension AgentSession {
+    /// A worker permission nobody may need to answer goes behind everything that needs the person.
+    func urgency(localWaiting: Set<String>) -> Int {
+        if RowText.isUnconfirmedWorkerPermission(self, localWaiting: localWaiting) { return 2 }
+        return switch phaseForDisplay {
+        case .attention: 0
+        case .error: localWaiting.contains(id) ? 0 : 1
+        case .yourTurn: 3
+        case .working: 4
+        case .idle: 5
+        }
     }
 }

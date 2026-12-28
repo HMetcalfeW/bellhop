@@ -55,7 +55,10 @@ struct IslandPrivacySummary: Equatable {
     let pendingCount: Int
 
     init(_ sessions: [AgentSession], localWaiting: Set<String>) {
-        pendingCount = WaitingSessions.ids(in: sessions, localWaiting: localWaiting).union(localWaiting).count
+        // A count has no row to show a failure, so the request still open behind one is pending too.
+        let behindFailure = sessions.filter { $0.isFailedBehindWorkerPermission && !$0.possiblyStaleApproval }
+        pendingCount = WaitingSessions.ids(in: sessions, localWaiting: localWaiting)
+            .union(behindFailure.map(\.id)).union(localWaiting).count
     }
 
     var label: String { "\(pendingCount) pending \(pendingCount == 1 ? "session" : "sessions")" }

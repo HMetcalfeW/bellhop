@@ -2,16 +2,24 @@ import BellhopSupport
 import Foundation
 
 struct CodexSubagents {
+    struct Prompt: Equatable {
+        let attention: Attention
+        let time: Date
+    }
+
     struct Request: Equatable {
         let id: String
         let time: Date
         let attention: Attention
         let briefIdentity: UUID
         var possiblyStale = false
+        var nonPermissionPrompt: Prompt? = nil
+
+        var isOnlyPermission: Bool { attention.isPermission && nonPermissionPrompt == nil }
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.id == rhs.id && lhs.time == rhs.time && lhs.attention == rhs.attention &&
-                lhs.possiblyStale == rhs.possiblyStale
+                lhs.possiblyStale == rhs.possiblyStale && lhs.nonPermissionPrompt == rhs.nonPermissionPrompt
         }
     }
 
@@ -169,8 +177,10 @@ struct CodexSubagents {
 
     func requests(for children: [Subagent], since time: Date, after end: Date, asOf observed: Date) -> [Request] {
         children.compactMap { child in
-            guard var request = request(for: child.id), request.time >= time, request.time > end else { return nil }
-            if let entry = entries[child.id], let key = entry.attention.latestWorkerAttention?.key,
+            guard let entry = entries[child.id], var request = request(for: child.id),
+                  request.time >= time, request.time > end else { return nil }
+            request.nonPermissionPrompt = entry.attention.nonPermissionWorkerPrompt(since: time, after: end)
+            if let key = entry.attention.latestWorkerAttention?.key,
                entry.transferredApprovals.contains(key) {
                 request.possiblyStale = approvalIsInactive(for: child.id, asOf: observed)
             }

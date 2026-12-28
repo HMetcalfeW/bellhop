@@ -19,14 +19,27 @@ struct StatusItemContent: Equatable {
 
     /// Idle with no sessions, or when every session is quiet (the island's own rule); otherwise the
     /// island's wing dots and count.
-    static func make(_ sessions: [AgentSession], now: Date, signalCount: Int = 0,
+    static func make(_ sessions: [AgentSession], now: Date, localWaiting: Set<String> = [], signalCount: Int = 0,
                      pendingUpdate: UpdateOffer? = nil) -> StatusItemContent {
         var content = StatusItemContent(signalCount: signalCount, pendingVersion: pendingUpdate?.version)
         var parts: [String] = []
         if !sessions.isEmpty, !RowText.isQuiet(sessions, now: now) {
-            content.dots = RowText.wingDots(sessions)
-            content.count = RowText.wingCount(sessions)
-            if let label = RowText.headerRight(sessions)?.text { parts.append(label) }
+            let pending = RowText.pendingWorkerReviewIDs(in: sessions, localWaiting: localWaiting)
+            let stale = Set(sessions.lazy.filter {
+                $0.hasOnlyCodexWorkerPermissions && $0.possiblyStaleApproval && !localWaiting.contains($0.id)
+            }.map(\.id))
+            let workerReviews = pending.union(stale)
+            let otherSessions = sessions.filter { !workerReviews.contains($0.id) }
+            content.dots = RowText.wingDots(otherSessions)
+            let availableDots = RowText.wingDotLimit - content.dots.count
+            content.dots += Array(repeating: .idle, count: min(workerReviews.count, availableDots))
+            content.count = RowText.wingCount(otherSessions)
+            let header = RowText.headerRight(otherSessions)
+            if !pending.isEmpty && header?.phase != .attention && header?.phase != .error {
+                parts.append("\(pending.count) pending")
+            } else if let header {
+                parts.append(header.text)
+            }
         }
         if signalCount > 0 { parts.append("\(signalCount) signal\(signalCount == 1 ? "" : "s")") }
         if let pendingUpdate { parts.append("Update \(pendingUpdate.version) available") }

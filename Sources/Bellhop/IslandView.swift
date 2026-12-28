@@ -221,6 +221,9 @@ final class IslandUI {
     /// The approval card and its stubs. The controller is the only writer.
     var approval = ApprovalDisplay()
 
+    /// A live card moves its session up, so rows are drawn, numbered, frozen and stepped through in this order.
+    func ordered(_ store: SessionStore) -> [AgentSession] { store.ordered(localWaiting: approval.waiting) }
+
     /// Hit-testing inputs. Not observed: they change on every layout pass.
     @ObservationIgnored var targets: [TargetFrame] = [] {
         didSet { if oldValue != targets { onTargetsChanged?() } }
@@ -328,7 +331,7 @@ struct FrozenOrder: Equatable {
     var treeRows: [String: Set<String>] = [:]
 
     init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init(),
-         detail: AppearancePreferences.Detail = .standard, now: Date = .now) {
+         detail: AppearancePreferences.Detail = .standard, now: Date = .now, localWaiting: Set<String> = []) {
         self.detail = detail
         let sessions = groups.flatMap(\.sessions)
         leadingQuestionID = Metrics.leadingQuestion(sessions)?.id
@@ -340,8 +343,11 @@ struct FrozenOrder: Equatable {
             for s in g.sessions {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
-                sessionFits[s.id] = SessionRowLayout(s, readout: readouts[s.id], detail: detail, section: g.title,
-                                                    promotesQuestion: s.id == leadingQuestionSessionID).fit
+                sessionFits[s.id] = SessionRowLayout(
+                    s, readout: readouts[s.id], detail: detail,
+                    section: RowText.captionSection(g, localWaiting: localWaiting),
+                    promotesQuestion: s.id == leadingQuestionSessionID,
+                    pendingWorkerReview: RowText.isPendingWorkerReview(s, localWaiting: localWaiting)).fit
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 let tree = AgentTreeLayout(session: s, disclosure: agentTree)
                 treeHeights[s.id] = tree.height
@@ -360,7 +366,7 @@ struct GlanceRows {
     let leadingQuestion: QuestionIndex.Entry?
 
     init(_ sessions: [AgentSession], detail: AppearancePreferences.Detail, frozen: FrozenOrder?, now: Date,
-         sessionDetails: [String: SessionDetailLayout] = [:]) {
+         sessionDetails: [String: SessionDetailLayout] = [:], localWaiting: Set<String> = []) {
         groups = Metrics.groups(sessions, frozen: frozen)
         leadingQuestion = Metrics.leadingQuestion(sessions, frozen: frozen)
         let measured = SessionReadout.make(sessions, now: now, home: NSHomeDirectory())
@@ -368,11 +374,13 @@ struct GlanceRows {
         self.readouts = readouts
         let leadingID = leadingQuestion?.sessionID
         layouts = Dictionary(uniqueKeysWithValues: groups.flatMap { group in
-            group.sessions.compactMap { session -> (String, SessionRowLayout)? in
+            let section = RowText.captionSection(group, localWaiting: localWaiting)
+            return group.sessions.compactMap { session -> (String, SessionRowLayout)? in
                 guard let readout = readouts[session.id] else { return nil }
-                return (session.id, SessionRowLayout(session, readout: readout, detail: detail, section: group.title,
-                                                     frozen: frozen, promotesQuestion: leadingID == session.id,
-                                                     detailsOpen: sessionDetails[session.id] != nil))
+                return (session.id, SessionRowLayout(
+                    session, readout: readout, detail: detail, section: section, frozen: frozen,
+                    promotesQuestion: leadingID == session.id, detailsOpen: sessionDetails[session.id] != nil,
+                    pendingWorkerReview: RowText.isPendingWorkerReview(session, localWaiting: localWaiting)))
             }
         })
     }
@@ -508,7 +516,9 @@ enum Metrics {
                           frozen: FrozenOrder? = nil) -> CGFloat {
         if !peek, let height = frozen?.heights[s.id] { return height }
         let extra = labels.map { RowMeasure.plan(s, labels: $0, peek: peek).placement == .below } == true ? metaLine : 0
-        if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention + extra }
+        // A failure shown over a worker's open request is peeked as the plain row, with no action line.
+        let plainPeek = peek && s.isFailedBehindWorkerPermission
+        if !plainPeek, s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention + extra }
         return (!peek && hasChildren(s) ? rowBase + childLine : rowBase) + extra
     }
 
@@ -704,6 +714,8 @@ enum Metrics {
                 return CGSize(width: expandedWidth, height: n.height + usageDetailHeight(ui, now: now) + recovery + footer)
             case .glance, .signals:
                 let approval = ApprovalListPresentation(ui, sessions: ss)
+                let rows = rows ?? GlanceRows(ss, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now,
+                                              sessionDetails: ui.sessionDetails, localWaiting: ui.approval.waiting)
                 let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
                                       historyExpanded: ui.historyExpanded, frozen: ui.frozen,
                                       setup: ui.setup, agentTree: ui.agentTree,
@@ -859,7 +871,7 @@ struct IslandView: View {
     }
 
     private func island(now: Date) -> some View {
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         let measuredDetails = ui.measuredSessionDetails(in: sessions, now: now)
         let invalidBriefInspection = ui.returnBrief.inspection.map { store.sessionContext(for: $0.id) != $0.context } ?? false
         MainActor.assumeIsolated { _ = externalStore?.notices }
@@ -870,7 +882,7 @@ struct IslandView: View {
         let brief = ReturnBriefPresentation.make(ui, store: store, snapshot: signalSnapshot)
         let showsRows = mode == .expanded && ui.permissionReview == nil && (ui.destination == .glance || ui.destination == .signals)
         let rows = showsRows ? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now,
-                                         sessionDetails: ui.sessionDetails) : nil
+                                         sessionDetails: ui.sessionDetails, localWaiting: ui.approval.waiting) : nil
         let size = Metrics.bodySize(mode, ui, sessions, hist, now: now, signals: signals, brief: brief, rows: rows)
         let frame = CGSize(width: size.width + 2 * Metrics.ear(mode), height: size.height)
         let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
@@ -1327,24 +1339,23 @@ struct PeekView: View {
     var body: some View {
         let s = session
         let decision = DecisionPeekContent(s, localWaiting: ui.approval.waiting, permission: ui.permissionNotification)
-        let fresh = [s] + PeekPolicy.freshAlerts(in: sessions, since: ui.peekSince ?? s.phaseSince, excluding: s.id)
-        let waiting = WaitingSessions.ids(in: fresh, localWaiting: ui.approval.waiting)
+        let bell = PeekPolicy.peekBell(shown: s, since: ui.peekSince, in: sessions, localWaiting: ui.approval.waiting)
         let band = RowText.peekBand(s, count: 1)
         let side = max(0, (Metrics.peekWidth - ui.cameraHousing.width) / 2 - 20)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    if waiting.contains(s.id) { DecisionBell(count: waiting.count > 1 ? waiting.count : nil) }
-                    StateWord(text: s.phase == .error ? "Failed" : decision?.kind ?? band.text,
-                              phase: s.phase, dot: s.phase == .error)
+                    if let bell { DecisionBell(count: bell.count) }
+                    StateWord(text: decision?.kind ?? band.text, phase: decision?.phase ?? band.phase,
+                              dot: decision == nil && band.phase == .error)
                 }
                 .frame(width: side, alignment: .leading)
                 Spacer(minLength: ui.cameraHousing.width)
                 Group {
-                    if s.possiblyStaleApproval && !ui.approval.waiting.contains(s.id) {
+                    if s.possiblyStaleApprovalForDisplay && !ui.approval.waiting.contains(s.id) {
                         PossiblyStaleLabel().accessibilityHidden(true)
                     } else {
-                        Elapsed(since: s.phaseSince, referenceDate: referenceDate)
+                        Elapsed(since: s.peekAlertSince, referenceDate: referenceDate)
                     }
                 }
                 .frame(width: side, alignment: .trailing)
@@ -1568,7 +1579,7 @@ struct ExpandedView: View {
         let approvalDisplay = ui.approval
         let approval = ApprovalListPresentation(ui, sessions: sessions)
         let rows = measuredRows ?? GlanceRows(sessions, detail: ui.appearance.preferences.detail, frozen: ui.frozen, now: now,
-                                              sessionDetails: ui.sessionDetails)
+                                              sessionDetails: ui.sessionDetails, localWaiting: ui.approval.waiting)
         let jumpOrder = rows.groups.flatMap { $0.sessions.map(\.id) }
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen,
@@ -1644,7 +1655,7 @@ struct ExpandedView: View {
             ForEach(groups) { g in
                 VStack(spacing: 0) {
                     if Metrics.showsListHeading(g, represented: represented, questionSection: questionControl?.sectionID) {
-                        SectionHeader(counts: RowText.sectionCounts(g, readouts: readouts),
+                        SectionHeader(counts: RowText.sectionCounts(g, readouts: readouts, localWaiting: ui.approval.waiting),
                                       questionCount: ui.approval.open == nil && questionControl?.sectionID == g.id
                                         ? questionControl?.count ?? 0 : 0,
                                       questionsHot: ui.hovered == .findQuestions)
@@ -1652,14 +1663,17 @@ struct ExpandedView: View {
                     let firstRow = g.sessions.first { !represented.contains($0.id) }?.id
                     VStack(spacing: 0) {
                         ForEach(g.sessions) { s in
-                            let tree = AgentTreeLayout(session: s, disclosure: ui.agentTree, frozen: ui.frozen)
+                            let tree = AgentTreeLayout(session: s, disclosure: ui.agentTree, frozen: ui.frozen,
+                                                       showsPendingReview: !ui.approval.waiting.contains(s.id))
                             if let readout = readouts[s.id] {
                                 if let layout = visibleLayouts[s.id] {
                                     let question = leadingQuestion?.sessionID == s.id ? leadingQuestion : nil
                                     SessionListRow(session: s, readout: readout, ui: ui,
                                                    layout: layout, order: ranks[s.id] ?? 0, leadingQuestion: question,
                                                    showsDivider: s.id != firstRow, projectTag: projectTags[s.id],
-                                                   showsAgentSummary: tree.shows)
+                                                   showsAgentSummary: tree.shows,
+                                                   unconfirmedWorkerPermission: RowText.isUnconfirmedWorkerPermission(
+                                                       s, localWaiting: ui.approval.waiting))
                                 }
                                 if let layout = ui.sessionDetails[s.id] {
                                     SessionDetailsView(readout: readout, layout: layout, now: date,
@@ -2098,9 +2112,10 @@ struct SessionRow: View {
         let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
                                 spokenText: plan.spokenText, keepsEnd: keepsEnd)
         let readout = inPeek ? SessionReadout.make([s], now: referenceDate ?? Date(), home: NSHomeDirectory()).first : nil
-        let activity = readout.flatMap { RowText.sessionActivity(s, readout: $0, detail: .standard) } ?? RowText.activity(s)
+        let activity = (inPeek ? RowText.requestBehindFailure(s) : nil)
+            ?? readout.flatMap { RowText.sessionActivity(s, readout: $0, detail: .standard) } ?? RowText.activity(s)
         HStack(alignment: .top, spacing: 12) {
-            HarnessMark(phase: s.phase, agent: s.agent)
+            HarnessMark(phase: s.phaseForDisplay, agent: s.agent)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 0) {

@@ -4,9 +4,12 @@ import Foundation
 /// rules are testable without building a view.
 enum RowText {
     static let possiblyStale = "Possibly stale"
+    static let pendingReview = "Pending review"
 
-    static func sessionStatus(_ readout: SessionReadout, possiblyStaleApproval: Bool) -> String {
+    static func sessionStatus(_ readout: SessionReadout, possiblyStaleApproval: Bool,
+                              pendingWorkerReview: Bool = false) -> String {
         if possiblyStaleApproval { return possiblyStale }
+        if pendingWorkerReview { return pendingReview }
         switch readout.state {
         case .request(let request):
             return switch request.kind {
@@ -36,13 +39,19 @@ enum RowText {
 
     static func showsGlanceStatus(_ caption: String, section: String?) -> Bool {
         guard caption == section else { return true }
-        return caption != "Working" && caption != "Your turn"
+        return caption != "Working" && caption != "Your turn" && caption != pendingReview
+    }
+
+    /// The heading a row's caption can repeat: a group of nothing but pending reviews is headed as one.
+    static func captionSection(_ group: SessionGroup, localWaiting: Set<String>) -> String {
+        group.sessions.allSatisfy { isPendingWorkerReview($0, localWaiting: localWaiting) } ? pendingReview : group.title
     }
 
     static func sessionActivity(
         _ session: AgentSession, readout: SessionReadout, detail: AppearancePreferences.Detail,
-        showsAgentSummary: Bool = false
+        showsAgentSummary: Bool = false, unconfirmedWorkerPermission: Bool = false
     ) -> Activity? {
+        if unconfirmedWorkerPermission { return glanceActivity(workerReviewActivity(session)) }
         switch readout.state {
         case .request, .needsYou, .failed:
             return glanceActivity(activity(session))
@@ -85,6 +94,40 @@ enum RowText {
         activity.style = source.style == .dim ? .dim : .normal
         activity.text = SessionReadout.plainActivity(source.text)
         return activity
+    }
+
+    /// Worker permissions nobody may ever need to answer, drawn neutrally whether pending or possibly stale.
+    static func isUnconfirmedWorkerPermission(_ session: AgentSession, localWaiting: Set<String>) -> Bool {
+        session.hasOnlyCodexWorkerPermissions && !localWaiting.contains(session.id)
+    }
+
+    /// Unconfirmed and still fresh: what the counts call a pending review.
+    static func isPendingWorkerReview(_ session: AgentSession, localWaiting: Set<String>) -> Bool {
+        isUnconfirmedWorkerPermission(session, localWaiting: localWaiting) && !session.possiblyStaleApproval
+    }
+
+    static func pendingWorkerReviewIDs(in sessions: [AgentSession], localWaiting: Set<String>) -> Set<String> {
+        Set(sessions.lazy.filter { isPendingWorkerReview($0, localWaiting: localWaiting) }.map(\.id))
+    }
+
+    /// The request a failure's peek names, if it came after the failure. The list row keeps the error.
+    static func requestBehindFailure(_ session: AgentSession) -> Activity? {
+        session.hasRequestSinceFailure ? glanceActivity(workerReviewActivity(session)) : nil
+    }
+
+    private static func workerReviewActivity(_ session: AgentSession) -> Activity {
+        let worker = session.subagents.first { $0.id == session.attentionFrom }?.displayLabel ?? "Subagent"
+        return Activity(text: "\(worker) · \(workerReviewRequest(session))")
+    }
+
+    static func workerReviewRequest(_ session: AgentSession) -> String {
+        // The permission title names the requested tool even if the worker has since reported a different tool.
+        guard let title = session.attention?.title, title.hasPrefix("Allow "), title.hasSuffix("?"),
+              title.count > "Allow ?".count else {
+            return "Permission request in Codex"
+        }
+        let tool = title.dropFirst("Allow ".count).dropLast()
+        return "\(tool) request in Codex"
     }
 
     static func sessionAge(_ freshness: SessionReadout.Freshness) -> String? {
@@ -142,14 +185,16 @@ enum RowText {
     }
 
     static func activity(_ s: AgentSession) -> Activity {
-        switch s.phase {
+        switch s.phaseForDisplay {
         case .attention:
-            let a = s.attention ?? Attention(kind: .input, title: "Waiting for you")
+            let shown = s.attentionForDisplay
+            let a = shown.attention ?? Attention(kind: .input, title: "Waiting for you")
             let agentText = a.kind == .question ? (a.detail ?? a.title) : a.title
             // Only a question or an input request is ever paraphrased: never a permission or a plan.
-            let summary = a.kind == .question || a.kind == .input ? s.attentionSummary : nil
+            let summary = (a.kind == .question || a.kind == .input) && shown.attention == s.attention
+                ? s.attentionSummary : nil
             var prefix = ""
-            if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }) {
+            if let id = shown.from, let sub = s.subagents.first(where: { $0.id == id }) {
                 let label = s.agent == CodexHistory.agent ? sub.displayLabel : sub.type
                 if !label.isEmpty { prefix = "\(label) asks: " }
             }
@@ -312,21 +357,28 @@ enum RowText {
     /// "2 need you" in the needs-you palette, else "1 working", else nothing.
     static func headerRight(_ sessions: [AgentSession], localWaiting: Set<String>? = nil, now: Date? = nil,
                             compact: Bool = false) -> HeaderCount? {
+        let pending: Set<String>
         let attention: Int
         let need: Int
         if let localWaiting {
-            let waiting = WaitingSessions.ids(in: sessions, localWaiting: localWaiting)
+            pending = pendingWorkerReviewIDs(in: sessions, localWaiting: localWaiting)
+            let waiting = WaitingSessions.ids(in: sessions, localWaiting: localWaiting).subtracting(pending)
             attention = waiting.count
-            need = waiting.union(sessions.lazy.filter { $0.phase == .error }.map(\.id)).count
+            need = waiting.union(sessions.lazy.filter { $0.phaseForDisplay == .error }.map(\.id)).count
         } else {
-            attention = sessions.filter { $0.phase == .attention }.count
-            need = attention + sessions.filter { $0.phase == .error }.count
+            pending = []
+            attention = sessions.filter { $0.phaseForDisplay == .attention }.count
+            need = attention + sessions.filter { $0.phaseForDisplay == .error }.count
         }
         if need > 0 {
             let text = compact ? String(need) : "\(need) need\(need == 1 ? "s" : "") you"
             let phase: Phase = attention > 0 ? .attention : .error
             let symbol = phase == .attention ? "bell" : "exclamationmark.circle"
             return HeaderCount(text: text, phase: phase, symbol: compact ? symbol : nil)
+        }
+        if !pending.isEmpty {
+            let text = compact ? String(pending.count) : "\(pending.count) pending"
+            return HeaderCount(text: text, phase: .idle, symbol: compact ? "hourglass" : nil)
         }
         let working = sessions.filter { session in
             guard session.phase == .working else { return false }
@@ -341,6 +393,7 @@ enum RowText {
 
     /// The peek's band beside the camera: "Question", or "2 need you" when several folded in.
     static func peekBand(_ s: AgentSession, count: Int) -> HeaderCount {
+        if s.phaseForDisplay == .error { return HeaderCount(text: "Failed", phase: .error) }
         if count > 1 { return HeaderCount(text: "\(count) need you", phase: s.phase) }
         let label = s.pillLabel
         return HeaderCount(text: label.prefix(1).uppercased() + label.dropFirst(), phase: s.phase)
@@ -359,18 +412,25 @@ enum RowText {
         let count: Int?
     }
 
-    static func sectionCounts(_ group: SessionGroup, readouts: [String: SessionReadout] = [:]) -> [SectionCount] {
+    static func sectionCounts(_ group: SessionGroup, readouts: [String: SessionReadout] = [:],
+                              localWaiting: Set<String> = []) -> [SectionCount] {
         var totals: [String: Int] = [:]
         for session in group.sessions {
             let title: String
-            if let readout = readouts[session.id], readout.state == .unknown {
+            if isPendingWorkerReview(session, localWaiting: localWaiting) {
+                title = "Pending review"
+            } else if session.phaseForDisplay == .attention, session.attentionForDisplay.attention?.isPermission == true,
+                      session.possiblyStaleApproval, !localWaiting.contains(session.id),
+                      session.openQuestions == nil, session.briefRequests.isEmpty {
+                title = "Stale"
+            } else if let readout = readouts[session.id], readout.state == .unknown {
                 title = readout.freshness.isStale ? "Stale" : "Unknown"
             } else {
-                title = session.phase == .idle ? "Ready" : sectionTitle(session.phase)
+                title = session.phaseForDisplay == .idle ? "Ready" : sectionTitle(session.phaseForDisplay)
             }
             totals[title, default: 0] += 1
         }
-        let labels = ["Needs you", "Your turn", "Ready", "Working", "Stale", "Unknown"]
+        let labels = ["Needs you", "Pending review", "Your turn", "Ready", "Working", "Stale", "Unknown"]
         let order = [group.title] + labels.filter { $0 != group.title }
         return order.compactMap { title in totals[title].map { SectionCount(title: title, count: $0) } }
     }
@@ -590,10 +650,9 @@ enum RowText {
 
     /// One dot per live session, in rank order, at most four.
     static func wingDots(_ sessions: [AgentSession]) -> [Phase] {
-        sessions.enumerated()
-            .sorted { $0.element.phase.rank != $1.element.phase.rank ? $0.element.phase.rank < $1.element.phase.rank : $0.offset < $1.offset }
-            .prefix(wingDotLimit)
-            .map(\.element.phase)
+        Array(sessions.map(\.phaseForDisplay)
+            .sorted { $0.rank < $1.rank }
+            .prefix(wingDotLimit))
     }
 
     struct WingCount: Equatable {
@@ -605,8 +664,8 @@ enum RowText {
 
     /// The most urgent class: needs you or error, else your turn, else working.
     static func wingCount(_ sessions: [AgentSession]) -> WingCount? {
-        let attention = sessions.filter { $0.phase == .attention }.count
-        let errors = sessions.filter { $0.phase == .error }.count
+        let attention = sessions.filter { $0.phaseForDisplay == .attention }.count
+        let errors = sessions.filter { $0.phaseForDisplay == .error }.count
         if attention + errors > 0 {
             return WingCount(count: attention + errors, phase: attention > 0 ? .attention : .error, pulses: true)
         }
