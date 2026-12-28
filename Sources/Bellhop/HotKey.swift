@@ -98,22 +98,20 @@ enum KeyPolicy {
     }
 }
 
-/// `SessionStore.ordered` sorts waiting sessions by start time and ID.
+/// Goes through the waiting sessions of `SessionStore.ordered`, each once per round.
 struct WaitingSessionCycle {
-    private var previous: (startedAt: Date, id: String)?
+    // Not a place in the list, which would skip sessions when one moves. A visit is for one wait, told
+    // apart by its alert time, so a session that asks again or escalates counts as unvisited.
+    private var visited: [String: Date] = [:]
 
     mutating func next(in ordered: [AgentSession]) -> AgentSession? {
         let waiting = ordered.filter { $0.phase == .attention }
-        let next: AgentSession?
-        if let previous, let index = waiting.firstIndex(where: { $0.id == previous.id }) {
-            next = index + 1 < waiting.count ? waiting[index + 1] : waiting.first
-        } else if let previous {
-            next = waiting.first { ($0.startedAt, $0.id) > previous } ?? waiting.first
-        } else {
-            next = waiting.first
+        if let next = waiting.first(where: { visited[$0.id] != $0.peekAlertSince }) {
+            visited[next.id] = next.peekAlertSince
+            return next
         }
-        if let next { previous = (next.startedAt, next.id) }
-        return next
+        visited = waiting.first.map { [$0.id: $0.peekAlertSince] } ?? [:]
+        return waiting.first
     }
 }
 

@@ -43,20 +43,23 @@ struct IslandBellSummary: Equatable {
         if lit && sessions.contains(where: { $0.phaseForDisplay == .error }) {
             status = .failed
         } else if lit && waitingCount == 0 {
-            status = Self.routineStatus(sessions, pending: pending, now: now)
+            status = Self.routineStatus(sessions, now: now)
         } else {
             status = nil
         }
     }
 
-    private static func routineStatus(_ sessions: [AgentSession], pending: Set<String>, now: Date) -> Status? {
-        let phase = sessions.map(\.phaseForDisplay).min { $0.rank < $1.rank }
+    private static func routineStatus(_ sessions: [AgentSession], now: Date) -> Status? {
+        // A stale worker permission says nothing about the other sessions, so it names the state only alone.
+        let others = sessions.filter { !($0.hasOnlyCodexWorkerPermissions && $0.possiblyStaleApproval) }
+        if others.isEmpty { return sessions.isEmpty ? nil : .stale }
+        let phase = others.map(\.phaseForDisplay).min { $0.rank < $1.rank }
         switch phase {
         case .attention:
-            if sessions.contains(where: { $0.phaseForDisplay == .attention && !$0.hasOnlyCodexWorkerPermissions }) {
+            if others.contains(where: { $0.phaseForDisplay == .attention && !$0.hasOnlyCodexWorkerPermissions }) {
                 return .check
             }
-            return pending.isEmpty ? .stale : .pendingReview
+            return .pendingReview
         case .error: return .failed
         case .yourTurn, .idle: return .ready
         case .working:

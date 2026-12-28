@@ -444,6 +444,21 @@ import Testing
         #expect(waiting() == [])
     }
 
+    /// Only a worker's escalated request is matched to a completion that reports the command alone.
+    @Test func anEscalatedRequestFromTheMainSessionOutlastsItsCommandOnlyCompletion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        store.ingest(h.event("SessionStart", 0, worker: nil))
+        store.ingest(h.event("PreToolUse", 1, worker: nil, tool: shell("own")))
+        store.ingest(h.event("PermissionRequest", 2, worker: nil, tool: shell(nil, escalated: true)))
+        store.ingest(h.event("PostToolUse", 3, worker: nil, tool: shell("own")))
+        #expect(store.sessions["root"]?.attention?.title == "Allow Bash?")
+        store.ingest(h.event("Stop", 4, worker: nil))
+        #expect(store.sessions["root"]?.attention == nil)
+    }
+
     @Test func workerStateSavedWithoutTheNewerKeysStillLoadsItsRequest() throws {
         let h = try Harness()
         defer { h.clean() }

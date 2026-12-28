@@ -316,6 +316,8 @@ yourself, then click **Enable alerts** on the Mac. The server is `https://ntfy.s
 - **Only when I'm away** is on at first. Bellhop then sends an alert only if your Mac has been idle for
   three minutes, is locked or its display is asleep. You can change the three minutes. Alerts from while
   you were at the Mac aren't sent later. Test alerts ignore this setting.
+- A [pending review](#sessions) still sends the usual alert to the phone, and there is no second alert if
+  it then becomes a question for you.
 - Bellhop limits how many alerts it sends. When many come close together you get fewer alerts, and on a
   very busy day some are dropped.
 - **Pause phone alerts** stops everything, tests included, and keeps your choices.
@@ -532,7 +534,8 @@ window. **Anything you typed but didn't send is lost.**
 
 Before a presentation or screen share, right-click the island and choose **Share Counts Only**, or press
 **Command-Shift-P** with the island open. Bellhop then shows only how many sessions are waiting and hides
-titles, questions, requests and signals. On a Mac without a notch, right-click the menu bar icon.
+titles, questions, requests and signals. The count includes pending reviews, because nothing else in this
+mode would show them. On a Mac without a notch, right-click the menu bar icon.
 
 It stays on when you restart Bellhop. To turn it off, open the island and click **Restore Details**. The
 island closes, and your sessions are back when you open it again.
@@ -549,7 +552,8 @@ or resume Antigravity sessions, list their subagents or change their settings.
 ## Known limits
 
 - After you approve a permission prompt in the terminal, the session says **Needs you** until that tool
-  finishes. Claude Code doesn't tell Bellhop when you approve.
+  finishes. Claude Code doesn't tell Bellhop when you approve. When a Codex subagent asked, the session
+  says **Pending review** instead.
 - Bellhop only sees sessions on this Mac.
 - After you rebuild Bellhop from source, macOS may ask for Automation permission again. A
   [local signing identity](../CONTRIBUTING.md#stable-code-signing) prevents that.

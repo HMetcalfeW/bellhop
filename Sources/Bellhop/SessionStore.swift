@@ -264,9 +264,13 @@ final class SessionStore {
         sessions.values.reduce(0) { $0 + $1.runningSubagentCount }
     }
 
-    var ordered: [AgentSession] {
+    var ordered: [AgentSession] { ordered(localWaiting: []) }
+
+    /// Most urgent first. A live approval card in `localWaiting` makes its session a real request.
+    func ordered(localWaiting: Set<String>) -> [AgentSession] {
         sessions.values.sorted {
-            ($0.phase.rank, $0.startedAt, $0.id) < ($1.phase.rank, $1.startedAt, $1.id)
+            ($0.urgency(localWaiting: localWaiting), $0.startedAt, $0.id)
+                < ($1.urgency(localWaiting: localWaiting), $1.startedAt, $1.id)
         }
     }
 
@@ -2899,5 +2903,19 @@ enum Git {
         guard line.count == 40 || line.count == 64, line.allSatisfy(\.isHexDigit), line.allSatisfy(\.isASCII)
         else { return nil }
         return .detached(String(line.prefix(7)))
+    }
+}
+
+private extension AgentSession {
+    /// A worker permission nobody may need to answer goes behind everything that needs the person.
+    func urgency(localWaiting: Set<String>) -> Int {
+        if RowText.isUnconfirmedWorkerPermission(self, localWaiting: localWaiting) { return 2 }
+        return switch phaseForDisplay {
+        case .attention: 0
+        case .error: localWaiting.contains(id) ? 0 : 1
+        case .yourTurn: 3
+        case .working: 4
+        case .idle: 5
+        }
     }
 }

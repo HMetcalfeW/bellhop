@@ -380,6 +380,33 @@ import Testing
         #expect(menu.tooltip == "Bellhop: 1 needs you")
     }
 
+    enum Beside: CaseIterable { case nothing, working, finished, pendingReview }
+
+    @Test(arguments: Beside.allCases)
+    func aStaleWorkerPermissionLeavesTheCollapsedWordToTheOtherSessions(beside: Beside) throws {
+        var sessions = [try stalePermissionSession()]
+        var other = AgentSession(id: "other", at: now)
+        switch beside {
+        case .nothing: break
+        case .working: other.setPhase(.working, at: now)
+        case .finished: other.setPhase(.yourTurn, at: now)
+        case .pendingReview:
+            other = try codexRoot([("PermissionRequest", "reviewed", escalation)])
+            try #require(RowText.isPendingWorkerReview(other, localWaiting: []))
+        }
+        if beside != .nothing { sessions.append(other) }
+        let (word, header): (IslandBellSummary.Status, String?) = switch beside {
+        case .nothing: (.stale, nil)
+        case .working: (.working, "1 working")
+        case .finished: (.ready, nil)
+        case .pendingReview: (.pendingReview, "1 pending")
+        }
+        let summary = IslandBellSummary(sessions, localWaiting: [], now: now)
+        #expect(summary.status == word && summary.waitingCount == 0)
+        #expect(RowText.headerRight(sessions, localWaiting: [], now: now)?.text == header)
+        #expect(StatusItemContent.make(sessions, now: now).tooltip == header.map { "Bellhop: \($0)" } ?? "Bellhop")
+    }
+
     @Test func aPeekCarriesABellOnlyWhenTheShownSessionIsWaiting() throws {
         let first = directPermission("first")
         let second = directPermission("second")

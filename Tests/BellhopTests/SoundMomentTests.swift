@@ -317,7 +317,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
 
     @Test(arguments: [nil, "w2"] as [String?])
     func aReplayedEscalationIsSilent(asker: String?) {
-        var rig = Rig()
+        let rig = Rig()
         rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let events: [(String, [String: Any])] = [
             ("SessionStart", [:]), ("PermissionRequest", workerAsks("w1")),
@@ -334,7 +334,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
     }
 
     @Test func aRestoredPendingReviewIsSilentUntilALiveEscalation() throws {
-        var rig = Rig()
+        let rig = Rig()
         let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let spool = home.appendingPathComponent("spool")

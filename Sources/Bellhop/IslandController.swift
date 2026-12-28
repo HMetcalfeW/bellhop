@@ -1956,7 +1956,7 @@ final class IslandController: NSObject {
     func preferredPeekSubject() -> PeekSubject? {
         guard !ui.privacy.masksDetails else { return nil }
         return PeekPolicy.selectSubject(
-            sessions: store.ordered,
+            sessions: store.ordered(localWaiting: ui.approval.waiting),
             externalNotices: externalPeekViewReady && !externalActionsBlocked() ? externalStore.activeNoticesSnapshot() : [],
             approvalBlocking: isApprovalBlockingExternalNavigation(nil), localWaiting: ui.approval.waiting
         )
@@ -2009,8 +2009,8 @@ final class IslandController: NSObject {
             // The old alert has changed; announce its new phase afresh, preferring any
             // higher-priority fresh alert over an error or completion.
             let localWaiting = ui.approval.waiting
-            let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered, since: ui.peekSince,
-                                                    localWaiting: localWaiting)
+            let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered(localWaiting: localWaiting),
+                                                    since: ui.peekSince, localWaiting: localWaiting)
             let nextSessionPriority = PeekPriority.of(session: nextSession, localWaiting: localWaiting)
             if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.peekAlertSince, excluding: nil),
                PeekPriority.of(externalUrgency: ext.urgency) < nextSessionPriority {
@@ -2145,7 +2145,7 @@ final class IslandController: NSObject {
     private func presentNextFreshAlert(excludingSessionID: String?, excludingExternal: ExternalNoticeKey?) -> Bool {
         guard let since = ui.peekSince else { return false }
         let freshSessions = PeekPolicy.freshAlerts(
-            in: store.ordered,
+            in: store.ordered(localWaiting: ui.approval.waiting),
             since: since,
             excluding: excludingSessionID ?? ""
         )
@@ -3694,7 +3694,7 @@ final class IslandController: NSObject {
 
     func jumpToNextWaitingSession() {
         guard !ui.privacy.masksDetails else { return }
-        guard let target = waitingCycle.next(in: store.ordered) else { return }
+        guard let target = waitingCycle.next(in: store.ordered(localWaiting: ui.approval.waiting)) else { return }
         if ui.destination == .questions {
             // An ordinary waiting jump has its own recovery controls in Glance.
             navigateBack(from: .questions)

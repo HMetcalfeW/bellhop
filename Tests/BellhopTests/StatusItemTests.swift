@@ -194,6 +194,20 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(image.size.width > StatusItemImage.liveWidth(busy))
     }
 
+    @Test func aWorkerPermissionWithALiveCardIsNotCalledPendingInTheMenuBar() async {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        rig.c.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        ingestPendingReview(rig.c.store, "review", ts: Date().timeIntervalSince(t0))
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(rig.items.first?.contents.last?.tooltip == "Bellhop: 1 pending")
+
+        let card = workerReviewCard("review")
+        rig.c.approvals = LocalApprovals(requests: { [card] })
+        rig.c.approvalsChanged()
+        #expect(rig.items.first?.contents.last?.tooltip == "Bellhop: 1 needs you")
+        #expect(rig.items.first?.contents.last?.dots == [.attention])
+    }
+
     // MARK: Presentation follows the screens
 
     @Test func aNotchDisplayAddsNoMenuBarItem() {

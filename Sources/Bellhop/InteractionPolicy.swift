@@ -381,7 +381,7 @@ enum PeekPolicy {
     static func isAlert(_ s: AgentSession) -> Bool { s.phase == .attention || s.phase == .error }
 
     /// The alerts other than `id` that are fresh for the series, most urgent first when `sessions`
-    /// is in `SessionStore.ordered` order.
+    /// is in `SessionStore`'s order.
     static func freshAlerts(in sessions: [AgentSession], since: Date, excluding id: String) -> [AgentSession] {
         sessions.filter { $0.id != id && isAlert($0) && $0.peekAlertSince >= since }
     }
