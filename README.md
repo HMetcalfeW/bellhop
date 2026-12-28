@@ -74,7 +74,7 @@ appear. Connecting your first agent here also turns on **Open at Login**. You ca
 | Shortcut                    | What it does                                  |
 |-----------------------------|-----------------------------------------------|
 | Control-Option-B            | Open or close the island from anywhere        |
-| Control-Option-J            | Go to the next session waiting for you        |
+| Control-Option-J            | Go to the next waiting session                |
 | ↑ and ↓, then Return        | Choose a session and go to it                 |
 | Command-F, with island open | Find a session                                |
 

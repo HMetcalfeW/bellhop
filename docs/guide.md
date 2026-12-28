@@ -116,10 +116,13 @@ macOS asks once for permission to control Terminal or iTerm2.
 
 These work from anywhere, with no Accessibility permission:
 
-| Shortcut             | What it does                                                          |
-|----------------------|-----------------------------------------------------------------------|
-| **Control-Option-B** | Open or close the island                                              |
-| **Control-Option-J** | Go to the first session waiting for you. Press again for the next one |
+| Shortcut             | What it does                                            |
+|----------------------|---------------------------------------------------------|
+| **Control-Option-B** | Open or close the island                                |
+| **Control-Option-J** | Go to the next waiting session. New requests come first |
+
+**Control-Option-J** goes to new requests first, then to new pending reviews. When you've seen
+everything new, it goes round the sessions still waiting, starting with the one you visited longest ago.
 
 You can change the second shortcut to **Control-Option-Shift-J** or turn it off in
 **Settings → General → Jump to next waiting session**. If another app already uses a shortcut, Settings

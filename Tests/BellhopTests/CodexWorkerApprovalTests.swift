@@ -586,6 +586,44 @@ import Testing
         }
     }
 
+    enum SameCommandStart: CaseIterable {
+        case anotherCall, ownCallDeliveredLate, ownCallReportedAgain
+    }
+
+    enum PathOnlyDelivery: CaseIterable {
+        case live, restarted, unreadRollout
+    }
+
+    /// A worker with no `agent_id` is known by its rollout path, whether or not the rollout can be read.
+    @Test(arguments: SameCommandStart.allCases, PathOnlyDelivery.allCases)
+    func aPathOnlyWorkersEscalationIsNotKeptByAnotherCallOfItsCommand(start: SameCommandStart,
+                                                                      delivery: PathOnlyDelivery) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = "11111111-1111-1111-1111-111111111111"
+        let path = try delivery == .unreadRollout ? codexWorkerThread : h.rollout(for: worker).path
+        let waiter = delivery == .unreadRollout ? path : worker
+        let live = h.restart()
+        func deliver(_ name: String, _ offset: Double, _ tool: [String: Any]) throws {
+            var fields = tool
+            fields["transcript_path"] = path
+            let envelope = h.event(name, offset, worker: nil, tool: fields)
+            delivery == .restarted ? try h.save(envelope) : live.ingest(envelope)
+        }
+        func waiting() -> Set<String>? {
+            (delivery == .restarted ? h.restart() : live).sessions["root"]?.waitingSubagentIDs
+        }
+        let call = shell(start == .anotherCall ? "later" : "own")
+
+        if start == .ownCallReportedAgain { try deliver("PreToolUse", 1, call) }
+        try deliver("PermissionRequest", 2, shell(nil, escalated: true))
+        #expect(waiting() == [waiter])
+        try deliver("PreToolUse", start == .ownCallDeliveredLate ? 1 : 3, call)
+        #expect(waiting() == (start == .anotherCall ? [] : [waiter]))
+        try deliver("PostToolUse", 4, call)
+        #expect(waiting() == [])
+    }
+
     /// Only a worker's escalated request is matched to a completion that reports the command alone.
     @Test func anEscalatedRequestFromTheMainSessionOutlastsItsCommandOnlyCompletion() throws {
         let h = try Harness()

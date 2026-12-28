@@ -375,12 +375,15 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         pending.removeAll { $0.agentID == nil && $0.tool == nil && $0.attention.isPermission && $0.at < ts }
     }
 
-    /// A later start on the same Codex thread proves it moved past its prior permission.
+    /// A later start on the same Codex thread proves it moved past its prior permission, even with the same
+    /// input, unless it repeats the start of a call the request already counts as a possible owner.
     private mutating func clearAnsweredRequests(movedOnBy tool: AttentionTool, from agentID: String?,
                                                 thread: String, at ts: Date) {
         pending.removeAll { request in
             request.agentID == agentID && request.thread == thread && request.at < ts
-                && request.attention.isPermission && !Self.isSameCall(request, as: tool)
+                && request.attention.isPermission
+                && (!Self.isSameCall(request, as: tool) || request.possibleToolIDs == nil
+                    && request.tool?.couldBelongToCall(startedAt: ts, requestedAt: request.at) == false)
         }
     }
 
