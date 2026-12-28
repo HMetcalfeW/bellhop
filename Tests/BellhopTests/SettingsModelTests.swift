@@ -2591,11 +2591,50 @@ private final class Rig {
         #expect(d.columns(60).contains { $0 > 0 })
     }
 
-    @Test func theDemoWritesOnlyUnderTheTemporaryDirectory() {
-        let m = SettingsModel.demo(route: .main)
-        let tmp = TestEnv.foundationTemporaryDirectory.path
-        #expect(m.store.clipsDir.path.hasPrefix(tmp))
-        #expect(m.tones.sections.allSatisfy { $0.root.url.path.hasPrefix(tmp) })
+    @Test func demoFilesArePrivateAndDisposingOneDemoLeavesItsNeighborIntact() throws {
+        let fm = FileManager.default
+        var model: SettingsModel? = SettingsModel.demo(route: .main)
+        let directory = try #require(model?.store.clipsDir.deletingLastPathComponent())
+        let neighbor = SettingsModel.demo(route: .main)
+        let neighborDirectory = neighbor.store.clipsDir.deletingLastPathComponent()
+
+        let parent = TestEnv.temporaryDirectory.resolvingSymlinksInPath().path
+        #expect(directory.deletingLastPathComponent().resolvingSymlinksInPath().path == parent)
+        #expect(neighborDirectory.deletingLastPathComponent().resolvingSymlinksInPath().path == parent)
+        #expect(directory != neighborDirectory)
+        #expect(try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int == 0o700)
+        let sections = try #require(model?.tones.sections)
+        #expect(sections.allSatisfy { $0.root.url.path.hasPrefix(directory.path + "/") })
+        let tone = try #require(model?.tones.tone("system/Glass"))
+        #expect(tone.url.path.hasPrefix(directory.path + "/"))
+        #expect(fm.fileExists(atPath: tone.url.path))
+        #expect(fm.fileExists(atPath: directory.appendingPathComponent("Sounds/demo-file.m4a").path))
+        #expect(model?.row(for: codexFinished).missing == false)
+
+        model = nil
+        #expect(!fm.fileExists(atPath: directory.path))
+        withExtendedLifetime(neighbor) {
+            #expect(fm.fileExists(atPath: neighborDirectory.appendingPathComponent("Sounds/demo-file.m4a").path))
+        }
+    }
+
+    @Test func aRetainedDemoStoreKeepsItsFilesUntilItIsReleased() throws {
+        var model: SettingsModel? = SettingsModel.demo(route: .main)
+        let modelWasReleased = { [weak model] in model == nil }
+        var store = model?.store
+        let directory = try #require(store?.clipsDir.deletingLastPathComponent())
+        let settingsFile = directory.appendingPathComponent("sound-settings.json")
+
+        model = nil
+        #expect(modelWasReleased())
+        store?.update { $0.volume = 0.4 }
+        let saved = try withExtendedLifetime(store) {
+            try JSONDecoder().decode(SoundSettings.self, from: Data(contentsOf: settingsFile))
+        }
+        #expect(saved.volume == 0.4)
+
+        store = nil
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
 }
 
