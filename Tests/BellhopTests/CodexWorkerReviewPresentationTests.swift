@@ -367,31 +367,47 @@ import Testing
         #expect(localMenu.tooltip == "Bellhop: 1 needs you")
     }
 
-    @Test func collapsedPendingReviewWithTenSessionsIsNoWiderThanWorking() throws {
-        let working = (0..<10).map { index in
+    @Test(arguments: [1, 10])
+    func collapsedRoutineStatesStayAt264Points(count: Int) throws {
+        let working = (0..<count).map { index in
             var session = AgentSession(id: "working-\(index)", at: now)
             session.setPhase(.working, at: now)
             return session
         }
+        let ready = working.map { session in
+            var finished = session
+            finished.setPhase(.yourTurn, at: now)
+            return finished
+        }
         var reviewing = working
         reviewing[0] = try permissionSession()
 
-        let workingStatus = try #require(IslandBellSummary(working, localWaiting: [], now: now).status)
-        #expect(workingStatus == .working)
-        #expect(workingStatus.collapsedLabel == "Working")
-
-        let summary = IslandBellSummary(reviewing, localWaiting: [], now: now)
-        #expect(summary.sessionCount == 10 && summary.waitingCount == 0)
-        #expect(summary.sessionLabel == "10 sessions")
-        let reviewStatus = try #require(summary.status)
-        #expect(reviewStatus == .pendingReview)
-        #expect(reviewStatus.collapsedLabel == "Pending")
-        #expect(reviewStatus.rawValue == "Pending review")
-
         let ui = IslandUI()
-        let workingWidth = Metrics.bodySize(.collapsed, ui, working, [], now: now).width
-        let reviewingWidth = Metrics.bodySize(.collapsed, ui, reviewing, [], now: now).width
-        #expect(reviewingWidth <= workingWidth)
+        ui.notch = CGSize(width: 200, height: 37)
+        let states: [([AgentSession], IslandBellSummary.Status, Date)] = [
+            (working, .working, now),
+            (ready, .ready, now),
+            (working, .stale, now.addingTimeInterval(SessionReadout.staleAfter)),
+            (reviewing, .pendingReview, now),
+        ]
+        for (sessions, status, date) in states {
+            let summary = IslandBellSummary(sessions, localWaiting: [], now: date)
+            #expect(summary.status == status)
+            #expect(summary.sessionCount == count && summary.waitingCount == 0)
+            #expect(summary.sessionLabel == (count == 1 ? "1 session" : "10 sessions"))
+            #expect(summary.wingWidth(notice: false) == 32)
+            #expect(Metrics.bodySize(.collapsed, ui, sessions, [], now: date) == CGSize(width: 264, height: 37))
+        }
+        #expect(IslandBellSummary(reviewing, localWaiting: [], now: now).status?.rawValue == "Pending review")
+    }
+
+    @Test func collapsedWorkerFixtureShowsTenSessionsAndNoDecisionBell() throws {
+        let shot = try Snapshot.workerPermissionReviewShot(now: now, collapsed: true)
+        let summary = IslandBellSummary(shot.store.ordered, localWaiting: [], now: now)
+        #expect(shot.mode == .collapsed)
+        #expect(summary.sessionCount == 10 && summary.waitingCount == 0)
+        #expect(summary.status == .pendingReview)
+        #expect(summary.wingWidth(notice: false) == 32)
     }
 
     @Test func collapsedAndMenuBarCountAHumanPromptBesideAPendingReview() throws {

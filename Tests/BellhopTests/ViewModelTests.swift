@@ -677,7 +677,7 @@ import Testing
         s.phaseSince = at(0)
         let old = at(60 * 60)
         #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: old).width == 200)
-        #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: at(5 * 60)).width >= 200 + 2 * Metrics.wing)
+        #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: at(5 * 60)).width == 264)
         #expect(Metrics.bodySize(.collapsed, ui, [], [], now: old).width == 200)
     }
 
