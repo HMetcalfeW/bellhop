@@ -197,7 +197,7 @@ import Testing
         }
         await watch.addRoot(second)
         await gate.finish()
-        await pending.value
+        #expect(await pending.value == nil)
         #expect(watch.roots == [second])
         #expect(watch.issue == nil)
         await watch.waitForPersistence()
@@ -520,6 +520,87 @@ import Testing
         #expect(!restarted.needsClearRetry)
     }
 
+    enum EnableObstruction: CaseIterable { case file, symlink, pendingDirectory }
+
+    @Test(arguments: EnableObstruction.allCases, [false, true])
+    func failedEnableWithoutSavedConsentAllowsQuit(_ obstruction: EnableObstruction, _ afterOptOut: Bool) async throws {
+        try await assertUncommittedEnableAllowsQuit(obstruction, afterOptOut: afterOptOut, rapidOptOut: false)
+    }
+
+    @Test(arguments: EnableObstruction.allCases, [false, true])
+    func rapidOptOutWithoutSavedConsentAllowsQuit(_ obstruction: EnableObstruction, _ afterOptOut: Bool) async throws {
+        try await assertUncommittedEnableAllowsQuit(obstruction, afterOptOut: afterOptOut, rapidOptOut: true)
+    }
+
+    private func assertUncommittedEnableAllowsQuit(_ obstruction: EnableObstruction, afterOptOut: Bool,
+                                                  rapidOptOut: Bool) async throws {
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let storage = Clock().watch(fixture)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home)
+        let unrelated = StorageHistoryStore(support: fixture.base.appendingPathComponent("Unrelated"))
+        if afterOptOut {
+            monitoring.start()
+            monitoring.setEnabled(true)
+            await storage.waitForPersistence()
+            monitoring.setEnabled(false)
+            try #require(await quitAfterConsent(using: monitoring))
+            try FileManager.default.removeItem(at: fixture.support)
+        }
+        switch obstruction {
+        case .file:
+            try Data().write(to: fixture.support)
+        case .symlink:
+            try unrelated.save(StorageHistory(enabled: true))
+            try FileManager.default.createSymbolicLink(at: fixture.support, withDestinationURL: unrelated.support)
+        case .pendingDirectory:
+            try FileManager.default.createDirectory(at: fixture.support.appendingPathComponent("StorageWatch.json.pending"),
+                                                    withIntermediateDirectories: true)
+        }
+        monitoring.start()
+        defer { monitoring.stop() }
+        monitoring.setEnabled(true)
+        if rapidOptOut { monitoring.setEnabled(false) }
+        await storage.waitForPersistence()
+
+        #expect(!storage.enabled)
+        #expect(storage.issue == (rapidOptOut ? nil : "Couldn’t save storage monitoring to this Mac. Try again."))
+        #expect(!storage.needsClearRetry)
+        let outcome = AppDelegate.storageTerminationReply(monitoring: monitoring, reply: { _ in
+            Issue.record("Quit should be immediate after an uncommitted enable")
+        }, showBlockedQuit: { _ in
+            Issue.record("An uncommitted enable should not produce a quit warning")
+        })
+        #expect(outcome == .terminateNow)
+        if obstruction == .symlink { #expect(try unrelated.load(home: fixture.home).enabled) }
+        await storage.waitForPersistence()
+    }
+
+    @Test(arguments: [false, true])
+    func failedEnableWithInaccessibleHistoryStillBlocksQuit(rapidOptOut: Bool) async throws {
+        guard geteuid() != 0 else { return }
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let store = StorageHistoryStore(support: fixture.support)
+        try store.save(StorageHistory(enabled: true))
+        try #require(chmod(fixture.support.path, 0o000) == 0)
+        defer { _ = chmod(fixture.support.path, 0o700) }
+        let storage = Clock().watch(fixture)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home)
+        monitoring.start()
+        defer { monitoring.stop() }
+        monitoring.setEnabled(true)
+        if rapidOptOut { monitoring.setEnabled(false) }
+        await storage.waitForPersistence()
+        #expect(!storage.enabled)
+        #expect(storage.revocationUnconfirmed)
+        #expect(await !quitAfterConsent(using: monitoring))
+        try #require(chmod(fixture.support.path, 0o700) == 0)
+        #expect(try store.load(home: fixture.home).enabled)
+        #expect(await quitAfterConsent(using: monitoring))
+        #expect(try store.load(home: fixture.home) == StorageHistory())
+    }
+
     @Test(arguments: [true, false]) func failedOptInOrRemovalCancelsHostMonitoring(_ failOptIn: Bool) async throws {
         let fixture = try StorageTestFolders()
         defer { fixture.remove() }
@@ -641,17 +722,25 @@ import Testing
         #expect(try store.load(home: fixture.home) == StorageHistory(enabled: !optOut))
     }
 
-    @Test(arguments: [true, false]) func anOldGuardCannotVetoConsentInAReplacementDirectory(_ hasReplacement: Bool) async throws {
+    @Test(arguments: [true, false], [true, false])
+    func anOldGuardCannotVetoConsentInAReplacementDirectory(_ hasReplacement: Bool, _ restoreWithoutRoots: Bool) async throws {
         guard !hasReplacement || geteuid() != 0 else { return }
         let fixture = try StorageTestFolders()
         defer { fixture.remove() }
         let root = try fixture.directory("Root")
-        let storage = Clock().watch(fixture)
+        let original = Clock().watch(fixture)
+        original.start()
+        original.setEnabled(true)
+        if !restoreWithoutRoots { await original.addRoot(root) }
+        await original.waitForPersistence()
+        let storage = restoreWithoutRoots ? Clock().watch(fixture) : original
+        if restoreWithoutRoots {
+            original.stop()
+            storage.start()
+            try #require(storage.enabled)
+            #expect(storage.roots.isEmpty)
+        }
         let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: root)
-        monitoring.start()
-        monitoring.setEnabled(true)
-        await monitoring.add(root)
-        await storage.waitForPersistence()
 
         let moved = fixture.base.appendingPathComponent("MovedSupport")
         let current = StorageHistoryStore(support: fixture.support)
@@ -670,6 +759,34 @@ import Testing
         #expect(storage.revocationUnconfirmed == hasReplacement)
         #expect(try current.load(home: fixture.home).enabled == hasReplacement)
         #expect(try StorageHistoryStore(support: moved).load(home: fixture.home) == StorageHistory())
+    }
+
+    @Test func aRestoredDirectoryWithoutAGuardCannotBeForgottenWhenItMoves() async throws {
+        guard geteuid() != 0 else { return }
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let store = StorageHistoryStore(support: fixture.support)
+        try store.save(StorageHistory(enabled: true))
+        let original = fixture.base.appendingPathComponent("MovedSupport")
+        try #require(chmod(fixture.support.path, 0o500) == 0)
+        defer {
+            _ = chmod(original.path, 0o700)
+            _ = chmod(fixture.support.path, 0o700)
+        }
+        let storage = Clock().watch(fixture)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home)
+        monitoring.start()
+        defer { monitoring.stop() }
+        try #require(storage.enabled)
+        try FileManager.default.moveItem(at: fixture.support, to: original)
+        monitoring.setEnabled(false)
+        #expect(await !quitAfterConsent(using: monitoring))
+        #expect(storage.revocationUnconfirmed)
+        #expect(try StorageHistoryStore(support: original).load(home: fixture.home).enabled)
+        try FileManager.default.moveItem(at: original, to: fixture.support)
+        try #require(chmod(fixture.support.path, 0o700) == 0)
+        #expect(await quitAfterConsent(using: monitoring))
+        #expect(try store.load(home: fixture.home) == StorageHistory())
     }
 
     private func quitAfterConsent(using monitoring: MacUsageMonitoring) async -> Bool {

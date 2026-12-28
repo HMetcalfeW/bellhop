@@ -105,6 +105,8 @@ struct StorageHistory: Codable, Equatable, Sendable {
 }
 
 struct StorageHistoryStore: Sendable {
+    struct UnsupportedSupportPath: Error {}
+
     private static let filename = "StorageWatch.json"
     private static let pending = "StorageWatch.json.pending"
     private static let revocation = "StorageWatch.revoked"
@@ -115,15 +117,18 @@ struct StorageHistoryStore: Sendable {
         try restore(home: home).history
     }
 
-    func restore(home: URL) throws -> (history: StorageHistory, needsClearRetry: Bool, comparisonInvalidated: Bool) {
-        guard let dir = try openSupport(create: false) else { return (StorageHistory(), false, false) }
+    func restore(home: URL, retainingGuard: Bool = false) throws
+        -> (history: StorageHistory, needsClearRetry: Bool, comparisonInvalidated: Bool, marker: RevocationGuard?) {
+        guard let dir = try openSupport(create: false) else { return (StorageHistory(), false, false, nil) }
         defer { close(dir) }
         var marker = stat()
         if fstatat(dir, Self.revocation, &marker, AT_SYMLINK_NOFOLLOW) == 0 {
             guard Self.privateGuardFile(marker) else { throw CocoaError(.fileReadCorruptFile) }
             if marker.st_size != 0 {
                 let stored = try? load(home: home, from: dir)
-                return (StorageHistory(), stored?.enabled != false, false)
+                let needsClear = stored?.enabled != false
+                let guardFile = retainingGuard && needsClear ? try retainGuard(in: dir) : nil
+                return (StorageHistory(), needsClear, false, guardFile)
             }
         } else if errno != ENOENT {
             throw CocoaError(.fileReadUnknown)
@@ -133,7 +138,8 @@ struct StorageHistoryStore: Sendable {
         var pending = stat()
         let pendingIsAbsent = fstatat(dir, Self.pending, &pending, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
         let comparisonInvalidated = !pendingIsAbsent || faccessat(dir, ".", W_OK | X_OK, AT_EACCESS) != 0
-        return (history, false, comparisonInvalidated)
+        let guardFile = retainingGuard && history.enabled ? try retainGuard(in: dir) : nil
+        return (history, false, comparisonInvalidated, guardFile)
     }
 
     private func load(home: URL, from dir: Int32) throws -> StorageHistory {
@@ -202,7 +208,7 @@ struct StorageHistoryStore: Sendable {
 
     // Keep this descriptor open while enabled. Directory permissions can block unlink and rename
     // while the already-open private file can still durably veto the old consent record.
-    final class RevocationGuard {
+    final class RevocationGuard: Sendable {
         private let directory: Int32
         private let file: Int32
 
@@ -212,8 +218,17 @@ struct StorageHistoryStore: Sendable {
         }
 
         deinit {
-            close(file)
+            if file >= 0 { close(file) }
             close(directory)
+        }
+
+        func openingMissingGuard() -> RevocationGuard {
+            guard file < 0, let opened = try? StorageHistoryStore.openGuardFile(in: directory, create: true) else {
+                return self
+            }
+            let copy = fcntl(directory, F_DUPFD_CLOEXEC, 0)
+            guard copy >= 0 else { close(opened); return self }
+            return RevocationGuard(directory: copy, file: opened)
         }
 
         func revoke() -> Bool {
@@ -258,18 +273,32 @@ struct StorageHistoryStore: Sendable {
 
     func openGuard(replacingInvalid: Bool = false) throws -> RevocationGuard {
         guard let dir = try openSupport(create: true) else { throw CocoaError(.fileWriteUnknown) }
-        if replacingInvalid {
-            do { try removeInvalidGuard(in: dir) }
-            catch { close(dir); throw error }
-        }
-        let file = openat(dir, Self.revocation, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-        var info = stat()
-        guard file >= 0, fstat(file, &info) == 0, Self.privateGuardFile(info), fsync(dir) == 0 else {
-            if file >= 0 { close(file) }
+        do {
+            if replacingInvalid { try removeInvalidGuard(in: dir) }
+            return RevocationGuard(directory: dir, file: try Self.openGuardFile(in: dir, create: true))
+        } catch {
             close(dir)
+            throw error
+        }
+    }
+
+    private func retainGuard(in dir: Int32) throws -> RevocationGuard {
+        // Keep the directory that held the restored consent even when its guard cannot be opened.
+        let copy = fcntl(dir, F_DUPFD_CLOEXEC, 0)
+        guard copy >= 0 else { throw CocoaError(.fileReadUnknown) }
+        let file = (try? Self.openGuardFile(in: dir, create: false)) ?? -1
+        return RevocationGuard(directory: copy, file: file)
+    }
+
+    private static func openGuardFile(in dir: Int32, create: Bool) throws -> Int32 {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (create ? O_CREAT : 0)
+        let file = openat(dir, revocation, flags, 0o600)
+        var info = stat()
+        guard file >= 0, fstat(file, &info) == 0, privateGuardFile(info), !create || fsync(dir) == 0 else {
+            if file >= 0 { close(file) }
             throw CocoaError(.fileWriteUnknown)
         }
-        return RevocationGuard(directory: dir, file: file)
+        return file
     }
 
     private func removeInvalidGuard(in dir: Int32) throws {
@@ -291,6 +320,7 @@ struct StorageHistoryStore: Sendable {
         guard let path = StoragePath.local(support), path != "/" else { throw CocoaError(.fileNoSuchFile) }
         let existing = StoragePath.openDirectory(path)
         if existing >= 0 { return existing }
+        if errno == ENOTDIR || errno == ELOOP { throw UnsupportedSupportPath() }
         guard errno == ENOENT else { throw CocoaError(.fileReadUnknown) }
         guard create else { return nil }
         let parent = StoragePath.openDirectory(StoragePath.parent(path))

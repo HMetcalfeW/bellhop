@@ -74,6 +74,7 @@ final class StorageWatch {
     @ObservationIgnored private var comparisonInvalidated = false
     @ObservationIgnored private var started = false
     @ObservationIgnored private var loaded = false
+    @ObservationIgnored private var savedConsentMayExist = true
     @ObservationIgnored private var restoreTask: Task<Void, Never>?
     @ObservationIgnored private var persistenceTask: Task<Void, Never>?
     @ObservationIgnored private var persistenceRevision = UUID()
@@ -105,11 +106,16 @@ final class StorageWatch {
         if !loaded {
             loaded = true
             do {
-                let saved = try store.restore(home: home)
+                let saved = try store.restore(home: home, retainingGuard: true)
+                if let marker = saved.marker {
+                    enqueuePersistence { watch in await watch.writer.adoptRestoredGuard(marker) }
+                }
                 comparisonInvalidated = saved.comparisonInvalidated
+                savedConsentMayExist = saved.history.enabled || saved.needsClearRetry
                 history = saved.history
                 if saved.needsClearRetry { applyClearResult(.guarded) }
             } catch {
+                if error is StorageHistoryStore.UnsupportedSupportPath { savedConsentMayExist = false }
                 issue = "Couldn’t read saved storage monitoring. Turn it on to start again."
             }
         }
@@ -121,10 +127,8 @@ final class StorageWatch {
         let saved = history
         let home = home
         let scope = scope
-        let writer = writer
         isRestoring = true
         let work = Task.detached(priority: .utility) {
-            await writer.prepareGuard()
             let available = StorageScanner().availableRoots(saved.roots, home: home)
             let unavailable = Set(saved.roots.filter { !available.contains($0) }.map(\.path))
             let staleChildren = saved.samples.last?.rows.filter {
@@ -206,13 +210,15 @@ final class StorageWatch {
         }
     }
 
-    func addRoot(_ url: URL) async {
-        guard !Task.isCancelled, enabled else { return }
+    @discardableResult
+    func addRoot(_ url: URL) async -> String? {
+        guard !Task.isCancelled, enabled else { return nil }
         let request = UUID()
         latestAddition = request
         guard history.roots.count < StorageSelection.maximumCount else {
-            issue = "Remove a folder before choosing another."
-            return
+            let message = "Remove a folder before choosing another."
+            issue = message
+            return message
         }
         let scope = scope
         let home = home
@@ -224,15 +230,17 @@ final class StorageWatch {
         } onCancel: {
             work.cancel()
         }
-        guard !Task.isCancelled, self.scope == scope, latestAddition == request else { return }
+        guard !Task.isCancelled, self.scope == scope, latestAddition == request else { return nil }
         guard let root = result else {
-            issue = "Choose a local folder outside the folders already selected."
-            return
+            let message = "Choose a readable local folder that doesn’t overlap a watched folder. For Home, choose a subfolder."
+            issue = message
+            return message
         }
         var next = history
         next.roots.append(root)
         next.samples.removeAll()
         changeChoices(to: next, adding: root)
+        return nil
     }
 
     func removeRoot(_ url: URL) {
@@ -370,9 +378,17 @@ final class StorageWatch {
             guard watch.consent == consent else { return }
             do {
                 try await watch.writer.save(next, enabling: enabling)
+                if enabling { watch.savedConsentMayExist = true }
             } catch {
+                let uncommittedEnable = error is Writer.UncommittedEnable
+                // A superseded enable may still have committed before the queued clear.
+                if enabling, !uncommittedEnable { watch.savedConsentMayExist = true }
                 guard watch.consent == consent else { return }
-                if let adding,
+                if enabling, uncommittedEnable, !watch.savedConsentMayExist,
+                   await watch.writer.confirmedDisabled(home: watch.home), watch.consent == consent {
+                    watch.discardConsent()
+                    watch.issue = Self.saveIssue
+                } else if let adding,
                    let saved = await watch.writer.savedHistory(home: watch.home), watch.consent == consent,
                    saved.enabled, !saved.roots.contains(adding), saved.roots.allSatisfy(watch.history.roots.contains) {
                     watch.restoreAfterFailedAddition(saved)
@@ -401,6 +417,17 @@ final class StorageWatch {
     private func revoke(saveIssue: String? = nil) {
         guard !isClearing else { return }
         isClearing = true
+        discardConsent()
+        issue = nil
+        enqueuePersistence { watch in
+            let result = await watch.writer.clear(home: watch.home, savedConsentMayExist: watch.savedConsentMayExist)
+            watch.applyClearResult(result)
+            if result == .cleared, let saveIssue { watch.issue = saveIssue }
+            watch.isClearing = false
+        }
+    }
+
+    private func discardConsent() {
         consent = UUID()
         scope = UUID()
         stopPolling()
@@ -409,16 +436,10 @@ final class StorageWatch {
         comparisonInvalidated = false
         history = StorageHistory()
         displayed = nil
-        issue = nil
-        enqueuePersistence { watch in
-            let result = await watch.writer.clear()
-            watch.applyClearResult(result)
-            if result == .cleared, let saveIssue { watch.issue = saveIssue }
-            watch.isClearing = false
-        }
     }
 
     private func applyClearResult(_ result: Writer.ClearResult) {
+        savedConsentMayExist = result != .cleared
         needsClearRetry = result != .cleared
         revocationUnconfirmed = result == .unconfirmed
         switch result {
@@ -570,23 +591,45 @@ final class StorageWatch {
 
     private actor Writer {
         enum ClearResult { case cleared, guarded, unconfirmed }
+        struct UncommittedEnable: Error {}
 
         private let store: StorageHistoryStore
         private var marker: StorageHistoryStore.RevocationGuard?
 
         init(store: StorageHistoryStore) { self.store = store }
 
-        func prepareGuard() {
-            if marker == nil { marker = try? store.openGuard() }
+        func adoptRestoredGuard(_ marker: StorageHistoryStore.RevocationGuard) {
+            self.marker = marker.openingMissingGuard()
         }
 
         func save(_ history: StorageHistory, enabling: Bool = false, permit: ScanPermit? = nil) throws {
-            if marker == nil || (enabling && marker?.matches(store) != true) {
-                marker = try store.openGuard(replacingInvalid: enabling)
+            var mayHaveCommitted = false
+            do {
+                if marker == nil || (enabling && marker?.matches(store) != true) {
+                    marker = try store.openGuard(replacingInvalid: enabling)
+                }
+                guard let marker, marker.matches(store) else { throw CocoaError(.fileWriteUnknown) }
+                try store.save(history) {
+                    guard permit?.mayWrite != false else { return false }
+                    mayHaveCommitted = true
+                    return true
+                }
+                if enabling { try marker.permit() }
+            } catch {
+                if enabling, !mayHaveCommitted { throw UncommittedEnable() }
+                throw error
             }
-            guard let marker, marker.matches(store) else { throw CocoaError(.fileWriteUnknown) }
-            try store.save(history, mayCommit: { permit?.mayWrite != false })
-            if enabling { try marker.permit() }
+        }
+
+        func confirmedDisabled(home: URL) -> Bool {
+            do {
+                let saved = try store.restore(home: home)
+                return !saved.history.enabled && !saved.needsClearRetry
+            } catch is StorageHistoryStore.UnsupportedSupportPath {
+                return true
+            } catch {
+                return false
+            }
         }
 
         func savedHistory(home: URL) -> StorageHistory? {
@@ -594,7 +637,11 @@ final class StorageWatch {
             return try? store.load(home: home)
         }
 
-        func clear() -> ClearResult {
+        func clear(home: URL, savedConsentMayExist: Bool) -> ClearResult {
+            if !savedConsentMayExist, confirmedDisabled(home: home) {
+                marker = nil
+                return .cleared
+            }
             let sameSupport = marker?.sharesSupport(with: store) != false
             let guarded = marker?.revoke() == true
             let clearedCurrent: Bool

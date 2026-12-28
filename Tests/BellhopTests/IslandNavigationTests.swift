@@ -583,11 +583,119 @@ import Testing
         case newChooser, back, collapseStorage, closeIsland
     }
 
-    @Test(arguments: StorageAdditionInterruption.allCases)
-    func pendingAdditionCannotOutliveAnInterruption(_ interruption: StorageAdditionInterruption) async throws {
+    @Test func rejectedStorageFolderAnnouncesOnceForEachChoice() async throws {
         let fixture = try StorageTestFolders()
         defer { fixture.remove() }
-        let caches = try fixture.directory("Caches")
+        let folder = try fixture.directory("Work")
+        let caches = fixture.home.appendingPathComponent("UnavailableCaches")
+        let storage = StorageWatch(support: fixture.support, home: fixture.home, dependencies: .init(
+            eligible: { false }, polls: false))
+        let monitoring = MacUsageMonitoring(storage: storage, resources: ResourceWatch { _ in {} }, caches: caches)
+        monitoring.start()
+        defer { monitoring.stop() }
+        monitoring.setEnabled(true)
+
+        let controller = makeController(support: fixture.support, usageMonitoring: monitoring)
+        var announcements: [String] = []
+        controller.announceStorageCheck = { announcements.append($0) }
+        var finish: ((URL?) -> Void)?
+        controller.chooseStorageFolder = { _, completion in finish = completion }
+        let box = CGRect(x: 15, y: 120, width: 210, height: 28)
+        func perform(_ target: IslandTarget) {
+            controller.ui.targets = [TargetFrame(target: target, rect: box)]
+            controller.perform(target)
+        }
+        func choose(_ url: URL?) async throws {
+            finish = nil
+            perform(.usage(.chooseFolder))
+            let reply = try #require(finish)
+            reply(url)
+            await controller.storageAddition?.value
+        }
+        perform(.openMacResources)
+        perform(.usage(.storage))
+
+        try await choose(nil)
+        #expect(announcements.isEmpty)
+
+        await monitoring.add(fixture.home)
+        let issue = try #require(monitoring.content.issue)
+        #expect(issue.contains("For Home, choose a subfolder."))
+        #expect(!issue.contains(fixture.home.path))
+        #expect(announcements.isEmpty)
+
+        try await choose(fixture.home)
+        #expect(announcements == [issue])
+        #expect(monitoring.content.roots.isEmpty)
+
+        try await choose(fixture.home)
+        #expect(announcements == [issue, issue])
+        #expect(monitoring.content.roots.isEmpty)
+
+        try await choose(folder)
+        #expect(announcements == [issue, issue])
+        #expect(monitoring.content.issue == nil)
+        #expect(monitoring.content.roots == [folder])
+
+        perform(.usage(.addCaches))
+        await controller.storageAddition?.value
+        #expect(announcements == [issue, issue, issue])
+        #expect(monitoring.content.roots == [folder])
+    }
+
+    enum StorageAdditionVisibility: CaseIterable {
+        case occluded, countsOnly, differentMonitoring
+    }
+
+    @Test(arguments: StorageAdditionVisibility.allCases)
+    func storageRejectionStaysSilentWhenItsPageIsHidden(_ visibility: StorageAdditionVisibility) async throws {
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let caches = fixture.home.appendingPathComponent("UnavailableCaches")
+        let gate = StorageWatchTests.PinGate()
+        let storage = StorageWatch(support: fixture.support, home: fixture.home, dependencies: .init(
+            eligible: { false }, polls: false, pin: { await gate.pin($0, home: $1, excluding: $2) }))
+        let monitoring = MacUsageMonitoring(storage: storage, resources: ResourceWatch { _ in {} }, caches: caches)
+        monitoring.start()
+        defer { monitoring.stop() }
+        monitoring.setEnabled(true)
+
+        let controller = makeController(support: fixture.support, usageMonitoring: monitoring)
+        var announcements: [String] = []
+        controller.announceStorageCheck = { announcements.append($0) }
+        let box = CGRect(x: 15, y: 120, width: 210, height: 28)
+        func perform(_ target: IslandTarget) {
+            controller.ui.targets = [TargetFrame(target: target, rect: box)]
+            controller.perform(target)
+        }
+        perform(.openMacResources)
+        perform(.usage(.storage))
+        await gate.pauseNext()
+        perform(.usage(.addCaches))
+        let pending = try #require(controller.storageAddition)
+        await gate.waitForPin()
+
+        switch visibility {
+        case .occluded:
+            controller.ui.occluded = true
+        case .countsOnly:
+            controller.ui.privacy = .countsOnly
+        case .differentMonitoring:
+            let otherStorage = StorageWatch(support: fixture.support, home: fixture.home)
+            controller.ui.usageMonitoring = MacUsageMonitoring(storage: otherStorage, resources: ResourceWatch { _ in {} },
+                                                                caches: caches)
+        }
+        await gate.finish()
+        await pending.value
+        #expect(monitoring.content.issue != nil)
+        #expect(announcements.isEmpty)
+    }
+
+    @Test(arguments: StorageAdditionInterruption.allCases, [true, false])
+    func pendingAdditionCannotOutliveAnInterruption(_ interruption: StorageAdditionInterruption, valid: Bool) async throws {
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let caches = valid ? try fixture.directory("Caches") : fixture.home.appendingPathComponent("UnavailableCaches")
         let folder = try fixture.directory("Work")
         let gate = StorageWatchTests.PinGate()
         let storage = StorageWatch(support: fixture.support, home: fixture.home, dependencies: .init(
@@ -598,6 +706,8 @@ import Testing
         monitoring.setEnabled(true)
 
         let controller = makeController(support: fixture.support, usageMonitoring: monitoring)
+        var announcements: [String] = []
+        controller.announceStorageCheck = { announcements.append($0) }
         var finish: ((URL?) -> Void)?
         controller.chooseStorageFolder = { _, completion in finish = completion }
         let box = CGRect(x: 15, y: 120, width: 210, height: 28)
@@ -632,6 +742,8 @@ import Testing
         await gate.finish()
         await pending.value
         #expect(monitoring.content.roots.isEmpty)
+        #expect(monitoring.content.issue == nil)
+        #expect(announcements.isEmpty)
 
         switch interruption {
         case .newChooser:
@@ -649,7 +761,115 @@ import Testing
         choose(folder)
         await controller.storageAddition?.value
         #expect(monitoring.content.roots == [folder])
+        #expect(announcements.isEmpty)
         await storage.waitForPersistence()
+    }
+
+    enum StorageClearFocusMovement: CaseIterable { case none, keyboard, pointer }
+
+    @Test(arguments: [false, true], StorageClearFocusMovement.allCases)
+    func storageClearKeepsKeyboardFocusThroughLayoutChanges(fails: Bool, movement: StorageClearFocusMovement) async throws {
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let storage = StorageWatch(support: fixture.support, home: fixture.home, dependencies: .init(polls: false))
+        let monitoring = MacUsageMonitoring(storage: storage, resources: ResourceWatch { _ in {} },
+                                            caches: fixture.home.appendingPathComponent("Library/Caches"))
+        monitoring.start()
+        defer { monitoring.stop() }
+        monitoring.setEnabled(true)
+        await storage.waitForPersistence()
+        try #require(monitoring.content.enabled)
+
+        let controller = makeController(support: fixture.support, usageMonitoring: monitoring)
+        let ui = controller.ui
+        var pointer = CGPoint(x: -5_000, y: -5_000)
+        controller.pointerLocation = { pointer }
+        if movement == .pointer {
+            let panel = IslandPanel(frame: CGRect(x: 0, y: 0, width: 560, height: 400))
+            panel.ordersFront = false
+            controller.layoutScreens = { [] }
+            controller.buildWindow(using: panel)
+        }
+        let disclosure = IslandTarget.usage(.storage)
+        let details = IslandTarget.usage(.resourceDetails)
+        let back = IslandTarget.navigationBack(.macResources)
+        let disable = IslandTarget.usage(.setMonitoring(false))
+        let retry = IslandTarget.usage(.retryStorageClear)
+        let enable = IslandTarget.usage(.setMonitoring(true))
+        func mount(_ targets: [IslandTarget]) {
+            let center = controller.islandPanel?.contentView?.bounds.midX ?? 120
+            ui.targets = targets.enumerated().map { index, target in
+                TargetFrame(target: target, rect: CGRect(x: center - 60, y: 40 + 32 * CGFloat(index), width: 120, height: 28))
+            }
+            ui.scrollRegions = [:]
+        }
+        mount([.openMacResources])
+        controller.perform(.openMacResources)
+        mount([disclosure])
+        controller.perform(disclosure)
+
+        // Both clearing and the fallback write fail when the pending file is a directory.
+        let pending = fixture.support.appendingPathComponent("StorageWatch.json.pending")
+        if fails { try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: false) }
+
+        func clear(using action: IslandTarget, next: IslandTarget) async throws {
+            mount([back, disclosure, action, details])
+            if movement == .pointer {
+                pointer = CGPoint(x: -5_000, y: -5_000)
+                controller.refreshPointer()
+            }
+            ui.hovered = disclosure
+            controller.handle(.tab(1))
+            try #require(ui.keyHighlighted && ui.hovered == action)
+            controller.handle(.activate)
+
+            // Reconcile before yielding the main actor to the persistence task.
+            try #require(monitoring.content.clearing)
+            #expect(controller.keyRows() == [back, disclosure, details])
+            controller.perform(action)  // The outgoing frame may still be mounted.
+            mount([back, disclosure, details])
+            controller.reconcileUsageSelection()
+            #expect(ui.keyHighlighted && ui.hovered == disclosure)
+            #expect(ui.scrollRequest?.target == disclosure)
+
+            switch movement {
+            case .none:
+                break
+            case .keyboard:
+                controller.handle(.tab(-1))
+                #expect(ui.keyHighlighted && ui.hovered == back)
+            case .pointer:
+                let panel = try #require(controller.islandPanel)
+                let host = try #require(panel.contentView)
+                let frame = try #require(ui.targets.first { $0.target == details })
+                let local = CGPoint(x: frame.rect.midX, y: host.isFlipped ? frame.rect.midY : host.bounds.height - frame.rect.midY)
+                pointer = panel.convertPoint(toScreen: host.convert(local, to: nil))
+                controller.refreshPointer()
+                #expect(!ui.keyHighlighted && ui.hovered == details)
+            }
+            await storage.waitForPersistence()
+            #expect(!monitoring.content.clearing && !monitoring.content.enabled)
+            #expect(controller.keyRows().contains(next))
+            mount([back, disclosure, details])
+            controller.perform(next)  // The next control cannot activate before it mounts.
+            #expect(!monitoring.content.clearing && !monitoring.content.enabled)
+            mount([back, disclosure, next, details])
+            if movement == .pointer { controller.refreshPointer() }
+            controller.reconcileUsageSelection()
+            switch movement {
+            case .none: #expect(ui.keyHighlighted && ui.hovered == disclosure)
+            case .keyboard: #expect(ui.keyHighlighted && ui.hovered == back)
+            case .pointer: #expect(!ui.keyHighlighted && ui.hovered == next)
+            }
+        }
+
+        try await clear(using: disable, next: fails ? retry : enable)
+        if fails {
+            try #require(monitoring.content.needsClearRetry)
+            try FileManager.default.removeItem(at: pending)
+            try await clear(using: retry, next: enable)
+        }
+        #expect(!monitoring.content.needsClearRetry)
     }
 
     @Test func usageFolderChooserKeepsActionsAndStaleSelectionsInTheirOwnPage() async throws {

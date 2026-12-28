@@ -411,9 +411,11 @@ free disk space in the background. Warnings appear on the **This Mac** control w
 readings stay visible. Click a **Disk space low** or **Folder growth** warning to open Storage.
 
 Use **Choose Folder…** or **Add Caches** to watch folders. Bellhop checks their sizes daily while your
-Mac is idle and plugged in. Click **Check Now** to measure them on demand. Storage shows sizes and
-changes between the dates shown. **Most growth** includes the elapsed time between those checks,
-which can vary. Click a measured folder to show it in Finder.
+Mac is idle and plugged in. Adding or removing a watched folder clears the size readings for the
+whole list. Click **Check Now** to measure the folders again at any time. Storage shows sizes and
+changes between the dates shown. If Bellhop can’t fully measure a watched folder, it skips size
+comparisons for that folder and its subfolders. **Most growth** includes the elapsed time between
+those checks, which can vary. Click a measured folder to show it in Finder.
 
 The watch list and recent size readings stay on your Mac. Turning monitoring off clears both.
 

@@ -426,17 +426,29 @@ struct StorageWatchContent: Equatable {
 /// Owns the shared consent for the two independently scheduled monitors.
 @MainActor @Observable
 final class MacUsageMonitoring {
+    typealias QuitTaskScheduler = @MainActor (Duration?, @escaping @MainActor () async -> Void) -> Task<Void, Never>
+
     private let storage: StorageWatch
     private let resources: ResourceWatch
     private let caches: URL
+    private let scheduleQuitTask: QuitTaskScheduler
     private var generation = UUID()
     @ObservationIgnored private var started = false
     @ObservationIgnored private var pendingQuit: UUID?
 
-    init(storage: StorageWatch, resources: ResourceWatch, caches: URL) {
+    init(storage: StorageWatch, resources: ResourceWatch, caches: URL,
+         scheduleQuitTask: @escaping QuitTaskScheduler = { delay, operation in
+             Task { @MainActor in
+                 if let delay {
+                     do { try await Task.sleep(for: delay) } catch { return }
+                 }
+                 await operation()
+             }
+         }) {
         self.storage = storage
         self.resources = resources
         self.caches = caches
+        self.scheduleQuitTask = scheduleQuitTask
         storage.choicesChanged = { [weak self] in
             guard let self else { return }
             self.generation = UUID()
@@ -476,11 +488,10 @@ final class MacUsageMonitoring {
         guard storage.needsConsentWaitOnQuit() else { return false }
         let request = UUID()
         pendingQuit = request
-        let timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        let timeout = scheduleQuitTask(.seconds(5)) { [weak self] in
             self?.finishQuit(request, allow: false, reply: reply)
         }
-        Task { [weak self, storage] in
+        _ = scheduleQuitTask(nil) { [weak self, storage] in
             await storage.waitForPersistence()
             timeout.cancel()
             guard let self else { return }
@@ -502,9 +513,11 @@ final class MacUsageMonitoring {
 
     func setEnabled(_ enabled: Bool) { storage.setEnabled(enabled) }
 
-    func add(_ url: URL) async { await storage.addRoot(url) }
+    @discardableResult
+    func add(_ url: URL) async -> String? { await storage.addRoot(url) }
 
-    func addCaches() async { await add(caches) }
+    @discardableResult
+    func addCaches() async -> String? { await add(caches) }
 
     func remove(_ target: StorageTarget) {
         guard storage.enabled, target.generation == generation, storage.roots.contains(target.url) else { return }

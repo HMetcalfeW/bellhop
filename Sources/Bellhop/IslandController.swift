@@ -4168,11 +4168,11 @@ final class IslandController: NSObject {
         case let .setMonitoring(enabled):
             monitoring.setEnabled(enabled)
             if !enabled { ui.usageSubfolderLimit = StorageWatchContent.subfolderBatchSize }
-            if ui.keyHighlighted, ui.hovered == target {
-                selectWithKeyboard(.usage(monitoring.content.monitoringAction))
-            }
+            // The switch is absent during a clear, while the disclosure stays mounted.
+            moveUsageSelection(from: target, to: enabled ? monitoring.content.monitoringAction : .storage)
         case .retryStorageClear:
             monitoring.setEnabled(false)
+            moveUsageSelection(from: target, to: .storage)
         case .chooseFolder:
             cancelStorageValidation()
             let choice = UUID()
@@ -4226,9 +4226,14 @@ final class IslandController: NSObject {
 
     @MainActor private func validateStorageAddition(_ monitoring: MacUsageMonitoring, generation: UUID, url: URL? = nil) {
         storageAddition?.cancel()
-        storageAddition = Task { @MainActor in
+        storageAddition = Task { @MainActor [weak self] in
             guard monitoring.content.generation == generation else { return }
-            if let url { await monitoring.add(url) } else { await monitoring.addCaches() }
+            let rejection = if let url { await monitoring.add(url) } else { await monitoring.addCaches() }
+            guard let rejection, !Task.isCancelled, let self,
+                  self.ui.usageMonitoring === monitoring, self.usageControlsAvailable,
+                  self.ui.usageStorageExpanded, !self.ui.occluded,
+                  monitoring.content.generation == generation else { return }
+            self.announceStorageCheck(rejection)
         }
     }
 
