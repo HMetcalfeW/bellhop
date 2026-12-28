@@ -23,6 +23,14 @@ enum UsageStripReading: Equatable {
         }
     }
 
+    var compactStatus: String {
+        switch self {
+        case .waiting: "Waiting"
+        case .limit(_, false): "Rate limit"
+        default: status
+        }
+    }
+
     var accessibilityValue: String {
         switch self {
         case let .quota(window):
@@ -45,6 +53,8 @@ struct UsageStrip: View {
     let now: Date
     var opensUsage = false
     var highlighted = false
+    var concern: MacUsageConcern?
+    var macHighlighted = false
     @Environment(\.islandGradientActive) private var gradientActive
 
     static func height(lines: Int, opensUsage: Bool = false) -> CGFloat { lines == 0 && !opensUsage ? 0 : height }
@@ -53,65 +63,134 @@ struct UsageStrip: View {
         summary.windows.prefix(2).map { UsageLabel.window($0, now: now) }
     }
 
+    static func showsPlan(_ usage: TaskUsage, now: Date) -> Bool {
+        usage.showClaudeCost || !UsagePanel.providers(usage, now: now).isEmpty
+    }
+
     static func accessibilityLabel(_ details: [UsageProviderDetail], now: Date, hasCosts: Bool = false) -> String {
-        if details.isEmpty && !hasCosts { return "Usage. Mac resources." }
-        let providers = details.compactMap { detail -> String? in
-            guard let summary = detail.summary else { return nil }
-            let reading = UsageStripReading(summary, source: detail.source, now: now)
-            return "\(detail.source.name). \(reading.accessibilityValue)"
+        let providers = details.map { detail in
+            let value = detail.summary.map { UsageStripReading($0, source: detail.source, now: now).accessibilityValue }
+                ?? "\(UsagePanelLabel.enablement(detail.enablement))."
+            return "\(detail.source.name). \(value)"
         }
-        return (["Usage."] + providers).joined(separator: " ")
+        let costs = hasCosts ? ["Claude Code estimated API cost."] : []
+        return (["Plan Usage."] + providers + costs).joined(separator: " ")
+    }
+
+    static func macAccessibilityLabel(_ concern: MacUsageConcern?) -> String {
+        concern.map { "This Mac. \($0.accessibilityLabel)" } ?? "This Mac"
     }
 
     var body: some View {
-        let details = usage.stripLines(now: now).map { usage.providerDetail(for: $0, now: now) }
-        let hasCosts = usage.showClaudeCost
-        let height = Self.height(lines: details.count, opensUsage: opensUsage)
-        if height > 0 {
-            Group {
-                if opensUsage {
-                    strip(details)
+        if opensUsage {
+            let details = UsagePanel.providers(usage, now: now)
+            let showsPlan = !details.isEmpty || usage.showClaudeCost
+            HStack(spacing: 8) {
+                if showsPlan {
+                    plan(details)
                         .islandTarget(.openUsage)
-                        .accessibilityLabel(Self.accessibilityLabel(details, now: now, hasCosts: hasCosts))
-                        .accessibilityHint("Opens Usage")
-                } else {
-                    strip(details)
+                        .accessibilityLabel(Self.accessibilityLabel(details, now: now, hasCosts: usage.showClaudeCost))
+                        .accessibilityHint("Opens Plan Usage")
                 }
+                mac(compact: showsPlan)
             }
             .padding(.horizontal, Self.horizontalInset)
-            .frame(height: height)
+            .frame(height: Self.height)
+        } else {
+            let details = usage.stripLines(now: now).map { usage.providerDetail(for: $0, now: now) }
+            if !details.isEmpty {
+                passiveSummary(details)
+                    .padding(.horizontal, Self.horizontalInset)
+                    .frame(height: Self.height)
+            }
         }
     }
 
-    private func strip(_ details: [UsageProviderDetail]) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let allWaiting = details.allSatisfy { $0.summary?.status == .missing }
-        let title = if details.isEmpty && !usage.showClaudeCost {
-            "Usage · Mac resources"
-        } else {
-            allWaiting ? "Usage" : "Remaining"
+    private func plan(_ details: [UsageProviderDetail]) -> some View {
+        let hasQuota = details.contains { $0.summary?.tightestWindow != nil && $0.summary?.limitReportedAt == nil }
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Plan Usage")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                if hasQuota {
+                    Text("Remaining")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.text2)
+                }
+            }
+            .fixedSize()
+            if details.isEmpty {
+                Text("Estimated API cost")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                Spacer(minLength: 0)
+            } else {
+                providers(details, compact: true)
+            }
+            chevron
         }
-        return HStack(spacing: 12) {
-            Text(title)
+        .padding(.horizontal, 10)
+        .frame(height: 38)
+        .background { backing(hot: highlighted) }
+    }
+
+    private func mac(compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "laptopcomputer")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.text2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("This Mac")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                if let concern {
+                    Text(concern.title)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.text2)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            chevron
+        }
+        .padding(.horizontal, 9)
+        .frame(width: compact ? 140 : nil, height: 38)
+        .background { backing(hot: macHighlighted) }
+        .islandTarget(.openMacResources)
+        .accessibilityLabel(Self.macAccessibilityLabel(concern))
+    }
+
+    private func passiveSummary(_ details: [UsageProviderDetail]) -> some View {
+        HStack(spacing: 12) {
+            Text(details.allSatisfy { $0.summary?.status == .missing } ? "Usage" : "Remaining")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.text2)
                 .fixedSize()
-            if details.isEmpty { Spacer(minLength: 0) } else { providers(details) }
-            if opensUsage {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.text2)
-                    .accessibilityHidden(true)
-            }
+            providers(details)
         }
         .padding(.horizontal, 12)
         .frame(height: 38)
-        .background(HoverFill(hot: highlighted && opensUsage, radius: 10))
-        .background { shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised) }
-        .overlay { shape.strokeBorder(Theme.hairline) }
+        .background { backing(hot: false) }
     }
 
-    private func providers(_ details: [UsageProviderDetail]) -> some View {
+    private var chevron: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Theme.text2)
+            .accessibilityHidden(true)
+    }
+
+    private func backing(hot: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return shape.fill(gradientActive ? Theme.islandGradientUsageBacking : Theme.fillRaised)
+            .overlay { HoverFill(hot: hot, radius: 10) }
+            .overlay { shape.strokeBorder(Theme.hairline) }
+    }
+
+    private func providers(_ details: [UsageProviderDetail], compact: Bool = false) -> some View {
         // Fit the whole row so a longer provider can use space left by its neighbors.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 0) {
@@ -120,9 +199,9 @@ struct UsageStrip: View {
                     Spacer(minLength: detail.source == details.last?.source ? 0 : 12)
                 }
             }
-            HStack(spacing: 12) {
+            HStack(spacing: compact ? 8 : 12) {
                 ForEach(details, id: \.source) { detail in
-                    UsageStripItem(detail: detail, now: now, stacked: true)
+                    UsageStripItem(detail: detail, now: now, stacked: true, compact: compact)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -135,6 +214,7 @@ private struct UsageStripItem: View {
     let detail: UsageProviderDetail
     let now: Date
     let stacked: Bool
+    var compact = false
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var timeZone
 
@@ -147,6 +227,17 @@ private struct UsageStripItem: View {
             } else {
                 item(reading)
             }
+        } else {
+            VStack(alignment: .leading, spacing: 1) {
+                name
+                Text(UsagePanelLabel.enablement(detail.enablement, compact: true))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(detail.source.name)
+            .accessibilityValue(UsagePanelLabel.enablement(detail.enablement))
         }
     }
 
@@ -183,7 +274,7 @@ private struct UsageStripItem: View {
                 Text(UsageLabel.percent(window)).fontWeight(.semibold).monospacedDigit().foregroundStyle(Theme.text1)
                     .fixedSize()
             }
-            Text(reading.status).foregroundStyle(Theme.text2)
+            Text(compact ? reading.compactStatus : reading.status).foregroundStyle(Theme.text2)
         }
         .font(.system(size: 11))
     }
@@ -207,6 +298,15 @@ struct UsageRing: View {
     }
 }
 
+private struct UsageViewportHeightKey: EnvironmentKey { static let defaultValue = CGFloat.infinity }
+
+extension EnvironmentValues {
+    var usageViewportHeight: CGFloat {
+        get { self[UsageViewportHeightKey.self] }
+        set { self[UsageViewportHeightKey.self] = newValue }
+    }
+}
+
 struct UsagePanel: View {
     let usage: TaskUsage
     let now: Date
@@ -215,24 +315,62 @@ struct UsagePanel: View {
     var costDetailsHighlighted = false
     var resourceSnapshot: MacResourceReading?
     var makeResourceSample: MacResourceMonitor.Factory?
+    var storage: StorageWatchContent? = .off
+    var storageExpanded = false
+    var storageSort: StorageSort = .size
+    var storageSubfolderLimit = StorageWatchContent.subfolderBatchSize
+    var storageChoosing = false
+    var storageConcern: MacUsageConcern?
+    var storageEvidence: StorageTarget?
+    var resourceDetailsExpanded = false
+    var concern: MacUsageConcern?
+    var highlighted: IslandTarget?
+    var storageCheckFinished: (() -> Void)?
+    var showsMacResources = false
+    @Environment(\.usageViewportHeight) private var viewportHeight
+
+    static func providers(_ usage: TaskUsage, now: Date) -> [UsageProviderDetail] {
+        UsageSource.allCases.map { usage.providerDetail(for: $0, now: now) }.filter { $0.enablement != .off }
+    }
 
     var body: some View {
-        let providers = UsageSource.allCases.map { usage.providerDetail(for: $0, now: now) }
-        let showsProviderRows = usage.showClaudeCost || providers.contains { $0.enablement != .off }
-        let quotaHeading = UsagePanelLabel.quotaHeading(providers, now: now)
-        VStack(alignment: .leading, spacing: 0) {
-            MacResourcesView(fixture: resourceSnapshot, makeSample: makeResourceSample)
-            Hairline(leading: 0, trailing: 0)
-            if showsProviderRows {
-                if let quotaHeading {
-                    Text(quotaHeading)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.text1)
-                        .accessibilityAddTraits(.isHeader)
-                        .padding(.top, 8)
-                }
+        Group {
+            if showsMacResources { mac } else { plan }
+        }
+        .padding(.horizontal, UsageStrip.horizontalInset + 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var mac: some View {
+        let storageFirst = storageConcern?.opensStorage == true
+        let compact = viewportHeight < 248 && !storageExpanded && !storageFirst
+        return MacResourcesView(fixture: resourceSnapshot, makeSample: makeResourceSample,
+                                storage: storage.map {
+                                    StorageWatchView(content: $0, expanded: storageExpanded, sort: storageSort,
+                                                     subfolderLimit: storageSubfolderLimit,
+                                                     choosing: storageChoosing, evidence: storageEvidence,
+                                                     concern: storageConcern, highlighted: highlighted)
+                                }, storageFirst: storageFirst,
+                                concern: storageConcern == nil ? concern : nil, detailsExpanded: resourceDetailsExpanded,
+                                hasDetailsControl: storage != nil, highlighted: highlighted, compact: compact)
+            .onChange(of: storage) { _, current in
+                if current?.scanning == false { storageCheckFinished?() }
+            }
+    }
+
+    private var plan: some View {
+        let providers = Self.providers(usage, now: now)
+        let quotaHeading = UsagePanelLabel.quotaHeading(providers, now: now) ?? "Provider quotas"
+        return VStack(alignment: .leading, spacing: 0) {
+            if !providers.isEmpty {
+                Text(quotaHeading)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.top, 12)
                 ForEach(providers, id: \.source) { detail in
-                    let followsHeading = quotaHeading != nil && detail.source == providers.first?.source
+                    let followsHeading = detail.source == providers.first?.source
                     UsageProviderRow(detail: detail, now: now, account: usage.accountDetails(for: detail.source, now: now))
                         .padding(.top, followsHeading ? 8 : 12)
                         .padding(.bottom, 12)
@@ -242,15 +380,18 @@ struct UsagePanel: View {
             if let costs = usage.sessionCostSummary(for: sessions) {
                 SessionCostsSection(costs: costs, now: now, expanded: costDetailsExpanded, highlighted: costDetailsHighlighted)
                 Hairline(leading: 0, trailing: 0)
+            } else if usage.showClaudeCost {
+                Text("Estimated API cost unavailable")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+                    .padding(.vertical, 12)
+                Hairline(leading: 0, trailing: 0)
             }
-            Text(UsagePanelLabel.settingsHelp(showsProviderRows: showsProviderRows))
+            Text(UsagePanelLabel.settingsHelp(showsProviderRows: !providers.isEmpty || usage.showClaudeCost))
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
                 .padding(.vertical, 10)
         }
-        .padding(.horizontal, UsageStrip.horizontalInset + 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -405,8 +546,6 @@ private struct UsageProviderRow: View {
                 }
                 windows(reading.windows)
             }
-        } else if detail.enablement == .off, detail.source == .agy {
-            note("Antigravity CLI hooks are required to show usage.")
         } else if detail.summary?.reportedLimit == true {
             note("No allowance windows reported")
         } else if detail.summary?.status == .missing {
@@ -428,19 +567,13 @@ private struct UsageProviderRow: View {
     }
 
     private var status: String {
-        switch detail.enablement {
-        case .on:
-            guard let summary = detail.summary, summary.status != .missing else { return UsageLabel.waitingTitle }
-            if let report = summary.limitReportedAt {
-                let title = UsageLabel.rateLimitTitle(isStale: summary.status == .stale)
-                return "\(title)\n\(UsageLabel.ageSince(report, now: now))"
-            }
-            return UsageLabel.detail(summary, now: now, compact: true)
-        case .off: return "Usage off"
-        case .checking: return "Status line not checked"
-        case .customStatusLine: return "Uses a custom status line"
-        case .unavailable: return "Usage unavailable"
+        guard let summary = detail.summary else { return UsagePanelLabel.enablement(detail.enablement) }
+        guard summary.status != .missing else { return UsageLabel.waitingTitle }
+        if let report = summary.limitReportedAt {
+            let title = UsageLabel.rateLimitTitle(isStale: summary.status == .stale)
+            return "\(title)\n\(UsageLabel.ageSince(report, now: now))"
         }
+        return UsageLabel.detail(summary, now: now, compact: true)
     }
 
     private func note(_ text: String) -> some View {
@@ -513,6 +646,16 @@ private struct UsageWindowCell: View {
 }
 
 enum UsagePanelLabel {
+    static func enablement(_ state: UsageProviderDetail.Enablement, compact: Bool = false) -> String {
+        switch state {
+        case .on: "Usage on"
+        case .off: "Usage off"
+        case .checking: compact ? "Checking…" : "Status line not checked"
+        case .customStatusLine: compact ? "Custom setup" : "Uses a custom status line"
+        case .unavailable: compact ? "Unavailable" : "Usage unavailable"
+        }
+    }
+
     static func quotaHeading(_ providers: [UsageProviderDetail], now: Date) -> String? {
         let showsPercent = providers.contains { detail in
             detail.reading?.windows.contains { detail.state(of: $0, now: now) != .reset } == true

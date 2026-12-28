@@ -1286,8 +1286,8 @@ private final class ExternalControllerRig {
         #expect(controller.ui.navigationFocus?.focus == .target(.openSignals))
     }
 
-    @Test(arguments: [true, false])
-    func backFromSignalsUsageSkipsSignalsWhenApprovalIsWaiting(approvalWaiting: Bool) throws {
+    @Test(arguments: [true, false], [IslandDestination.usage, .macResources])
+    func backFromSignalsDetailsSkipsSignalsWhenApprovalIsWaiting(approvalWaiting: Bool, destination: IslandDestination) throws {
         let rig = ExternalControllerRig()
         let controller = rig.controller
         rig.addDirectClaudeSession("waiting")
@@ -1301,10 +1301,11 @@ private final class ExternalControllerRig {
 
         controller.perform(.openSignals)
         try #require(controller.ui.destination == .signals)
-        try #require(controller.keyRows().contains(.openUsage))
-        controller.ui.targets = [TargetFrame(target: .openUsage, rect: CGRect(x: 10, y: 100, width: 500, height: 32))]
-        controller.perform(.openUsage)
-        try #require(controller.ui.destination == .usage)
+        let opener: IslandTarget = destination == .usage ? .openUsage : .openMacResources
+        try #require(controller.keyRows().suffix(2).elementsEqual([.openUsage, .openMacResources]))
+        controller.ui.targets = [TargetFrame(target: opener, rect: CGRect(x: 10, y: 100, width: 500, height: 32))]
+        controller.perform(opener)
+        try #require(controller.ui.destination == destination)
 
         let request = LocalRequest(
             id: "incoming", agent: "claude", sessionID: "waiting", agentID: nil, tool: "Bash", cwd: "/tmp",
@@ -1315,7 +1316,7 @@ private final class ExternalControllerRig {
             controller.approvals.requests = { [request] }
             controller.approvalsChanged()
             #expect(controller.ui.approval.open?.id == request.id)
-            #expect(controller.ui.destination == .usage)
+            #expect(controller.ui.destination == destination)
         }
 
         controller.handle(.close)
@@ -1328,8 +1329,8 @@ private final class ExternalControllerRig {
             #expect(rig.handBacks.isEmpty)
         } else {
             #expect(controller.ui.destination == .signals)
-            #expect(controller.ui.hovered == .openUsage && controller.ui.keyHighlighted)
-            #expect(controller.ui.navigationFocus?.focus == .target(.openUsage))
+            #expect(controller.ui.hovered == opener && controller.ui.keyHighlighted)
+            #expect(controller.ui.navigationFocus?.focus == .target(opener))
         }
     }
 

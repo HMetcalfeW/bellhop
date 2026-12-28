@@ -6,7 +6,7 @@ import Testing
 @testable import Bellhop
 @testable import BellhopSupport
 
-// Usage display lives in Settings → General → Usage & Costs: "Show Claude usage" installs or removes Claude Code's
+// Usage display lives in Settings → Usage & Costs: "Show Claude usage" installs or removes Claude Code's
 // status line, "Show Codex usage" is a display preference, and the island's strip draws only the
 // agents that are switched on and have a reading. Nothing here touches ~/.claude or ~/.codex: the
 // hook is a fake script that keeps its state in a temp directory and returns the real exit codes
@@ -463,8 +463,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
             $0.agyUsage = agy
             $0.hooks[.agy] = agyHooks
         }
-        model.perform(.openPage(.general))
-        model.perform(.openUsageAndCosts)
+        model.perform(.openPage(.usageAndCosts))
         log.list = []
         return model
     }
@@ -604,13 +603,10 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     @Test func usageActionsRequireTheUsagePage() {
         let log = Log()
         let model = usage(log, claude: .installed)
-        for route in [SettingsRoute.general, .root, .about] {
-            if route == .about {
-                model.perform(.openPage(.about))
-            } else {
-                model.perform(.back)
-            }
-            #expect(model.route == route)
+        model.perform(.back)
+        for page in [nil, RootRowKind.general, .about] {
+            if let page { model.perform(.openPage(page)) }
+            #expect(model.route == (page?.route ?? .root))
             for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle,
                            .toggleAgyUsage, .toggleClaudeCost, .toggleProviderDetails] {
                 model.perform(action)
@@ -619,6 +615,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
             #expect(model.systemState.showCodexUsage && !model.systemState.claudeUsageBusy)
             #expect(!model.systemState.refreshUsageWhileIdle && !model.systemState.showClaudeCost
                     && !model.systemState.showProviderDetails)
+            if page != nil { model.perform(.back) }
         }
     }
 
@@ -775,23 +772,29 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(model.systemState.claudeUsageBusy && !model.systemState.showCodexUsage)
     }
 
-    @Test func closingGeneralClearsTheVoiceOverRestoreRequest() {
+    @Test func reopeningSettingsClearsTheUsageVoiceOverRestoreRequest() {
         let model = usage(Log())
         model.perform(.back)
-        #expect(model.route == .general)
-        #expect(model.restoresUsageDisclosure)
-        #expect(model.reveal == .openUsageAndCosts)
+        #expect(model.route == .root)
+        #expect(model.returnedRootRow == .usageAndCosts)
+        #expect(model.reveal == .openPage(.usageAndCosts))
         #expect(model.keyFocus == nil)
 
         model.islandClosed()
         model.perform(.open)
         #expect(model.route == .root)
-        #expect(!model.restoresUsageDisclosure)
+        #expect(model.returnedRootRow == nil && model.reveal == nil)
+    }
 
-        model.perform(.openPage(.general))
-        model.perform(.openUsageAndCosts)
-        model.perform(.back)
-        #expect(model.restoresUsageDisclosure)
+    @Test func staleUsageSwitchesDoNothingAfterSettingsCloses() {
+        let log = Log()
+        let model = usage(log, claude: .installed, agy: .installed, agyHooks: .installed)
+        let actions = model.keyRows
+        #expect(actions.count == 6)
+
+        model.islandClosed()
+        for action in actions { model.perform(action) }
+        #expect(log.list.isEmpty)
     }
 
     @Test(arguments: [TaskUsage.ClaudeStatus.absent, .installed])
@@ -825,13 +828,15 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         model.updateSystem { $0.hooks[.agy] = .notInstalled }
         #expect(model.pageHeight == twoProviders)
         #expect(SystemRows.usageRows(model.systemState).allSatisfy { $0.agent != .agy })
-        #expect(!SystemRows.usageSummary(model.systemState).needsAttention)
+        #expect(SystemRows.usageRootRow(model.systemState).dot == nil)
 
         model.perform(.back)
+        #expect(model.route == .root)
+        model.perform(.openPage(.general))
         #expect(model.pageHeight == SettingsLayout.general)
         model.updateSystem { $0.hooks[.agy] = .installed }
         #expect(model.pageHeight == SettingsLayout.general)
-        #expect(SystemRows.usageSummary(model.systemState).needsAttention, "the returning row keeps its error")
+        #expect(SystemRows.usageRootRow(model.systemState).dot == .red, "the returning row keeps its error")
     }
 
     /// A later agent declares no usage and is listed dimmed, with an explanation in its row.
@@ -917,18 +922,19 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(log.list == [.setShowClaudeCost(true), .setShowClaudeCost(false)])
     }
 
-    @Test func theGeneralSummaryFollowsEnabledProvidersAndKeepsPermissionErrorsVisible() {
+    @Test func theRootUsageRowFollowsEnabledProvidersAndKeepsPermissionErrorsVisible() {
         let model = usage(Log(), claude: nil, codex: false, agy: .absent, agyHooks: .installed)
-        #expect(SystemRows.usageSummary(model.systemState).text == "Off")
+        func row() -> RootRow { SystemRows.usageRootRow(model.systemState) }
+        #expect(row().value == "Off · Estimates off" && row().dot == nil)
         model.perform(.toggleCodexUsage)
-        #expect(SystemRows.usageSummary(model.systemState).text == "1 agent")
+        #expect(row().value == "1 agent · Estimates off" && row().dot == nil)
         model.updateSystem { $0.claudeUsage = .installed; $0.agyUsage = .installed; $0.showClaudeCost = true }
         model.perform(.back)
-        #expect(SystemRows.usageSummary(model.systemState).text == "3 agents")
+        #expect(row().value == "3 agents · Estimates on" && row().dot == nil)
         model.updateSystem { $0.claudeCostError = "Permission denied" }
-        #expect(SystemRows.usageSummary(model.systemState).text == "3 agents · Needs attention")
+        #expect(row().accessibilityValue == "3 agents · Estimates on · Needs attention" && row().dot == .red)
         model.updateSystem { $0.claudeUsage = .unavailable }
-        #expect(SystemRows.usageSummary(model.systemState).text == "2 agents · Needs attention")
+        #expect(row().accessibilityValue == "2 agents · Estimates on · Needs attention" && row().dot == .red)
     }
 
     @Test func theAgyErrorWordsNameWhatWentWrong() {
@@ -995,8 +1001,7 @@ extension UsageHookProcessTests {
             guard openSettings else { return }
             c.wireSettings()
             c.perform(.settings(.open))
-            c.perform(.settings(.openPage(.general)))
-            c.perform(.settings(.openUsageAndCosts))
+            c.perform(.settings(.openPage(.usageAndCosts)))
         }
     }
 
@@ -1099,7 +1104,7 @@ extension UsageHookProcessTests {
         #expect(!rig.model.system.showClaudeCost && !UsageConsent.claudeCost.isEnabled(in: directory))
         #expect(rig.model.system.claudeCostError == nil)
         #expect(rig.model.system.claudeUsageOn == (state == "locked-on"))
-        #expect(SystemRows.usageSummary(rig.model.systemState).needsAttention == (state == "locked-on"))
+        #expect((SystemRows.usageRootRow(rig.model.systemState).dot == .red) == (state == "locked-on"))
     }
 
     @Test func externalClaudeUninstallClearsTheCostWarningAfterFailedRevocation() async throws {
@@ -1141,7 +1146,7 @@ extension UsageHookProcessTests {
         #expect(await read(rig.usage) == .absent)
         #expect(!rig.model.system.showClaudeCost)
         #expect(rig.model.system.claudeCostError == nil)
-        #expect(!SystemRows.usageSummary(rig.model.systemState).needsAttention)
+        #expect(SystemRows.usageRootRow(rig.model.systemState).dot == nil)
     }
 
     @Test func theCodexSwitchStoresThePreferenceAndTheStripFollowsAtOnce() async {
@@ -1209,8 +1214,8 @@ extension UsageHookProcessTests {
         rig.controller.perform(.settings(.toggleProviderDetails))
         #expect(rig.model.systemState.showProviderDetails)
         #expect(rig.model.systemState.providerDetailsError == SystemRows.providerDetailsRevokeError)
-        let failureSummary = SystemRows.usageSummary(rig.model.systemState)
-        #expect(failureSummary.needsAttention && failureSummary.text.contains("Needs attention"))
+        let failedRow = SystemRows.usageRootRow(rig.model.systemState)
+        #expect(failedRow.dot == .red && failedRow.accessibilityValue.contains("Needs attention"))
         #expect(UsageConsent.providerDetails.isEnabled(in: directory))
         #expect(TaskUsage(codexRoot: support, support: support).showProviderDetails == rig.usage.showProviderDetails)
         #expect(rig.usage.accountDetails(for: .agy, now: rig.clock.now()) == nil)
@@ -1227,8 +1232,8 @@ extension UsageHookProcessTests {
         }
         #expect(!rig.model.systemState.showProviderDetails)
         #expect(rig.model.systemState.providerDetailsError == nil)
-        let retriedSummary = SystemRows.usageSummary(rig.model.systemState)
-        #expect(!retriedSummary.needsAttention && !retriedSummary.text.contains("Needs attention"))
+        let retriedRow = SystemRows.usageRootRow(rig.model.systemState)
+        #expect(retriedRow.dot == nil && !retriedRow.accessibilityValue.contains("Needs attention"))
         #expect(!TaskUsage(codexRoot: support, support: support).showProviderDetails)
     }
 
@@ -1246,7 +1251,7 @@ extension UsageHookProcessTests {
         rig.usage.onProviderDetailsConsent?(false)
         #expect(!rig.model.systemState.showProviderDetails)
         #expect(rig.model.systemState.providerDetailsError == SystemRows.providerDetailsSaveError)
-        #expect(SystemRows.usageSummary(rig.model.systemState).needsAttention)
+        #expect(SystemRows.usageRootRow(rig.model.systemState).dot == .red)
     }
 
     // MARK: Readings are cached before the first expand

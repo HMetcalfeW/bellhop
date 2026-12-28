@@ -162,7 +162,7 @@ import Testing
         usage.record(UsageReading(windows: [spent], seenAt: now), for: .codex)
         let details = usage.stripLines(now: now).map { usage.providerDetail(for: $0, now: now) }
         let label = UsageStrip.accessibilityLabel(details, now: now)
-        #expect(label == "Usage. Claude. No reading yet. From the status line or an enabled idle check. Codex. 0% remaining. 5h.")
+        #expect(label == "Plan Usage. Claude. No reading yet. From the status line or an enabled idle check. Codex. 0% remaining. 5h.")
     }
 
     @MainActor @Test func resourcesOnlyFooterRendersTheSameBandAsAQuotaFooter() {
@@ -171,15 +171,24 @@ import Testing
             NSHostingView(rootView: UsageStrip(usage: usage, now: now, opensUsage: opensUsage)
                 .frame(width: Metrics.expandedWidth)).fittingSize.height
         }
-        #expect(UsageStrip.accessibilityLabel([], now: now) == "Usage. Mac resources.")
-        #expect(UsageStrip.accessibilityLabel([], now: now, hasCosts: true) == "Usage.")
+        #expect(UsageStrip.macAccessibilityLabel(nil) == "This Mac")
+        #expect(UsageStrip.accessibilityLabel([], now: now, hasCosts: true) == "Plan Usage. Claude Code estimated API cost.")
         #expect(height(opensUsage: false) == UsageStrip.height(lines: 0))
         #expect(height(opensUsage: true) == UsageStrip.height(lines: 0, opensUsage: true))
         usage.showCodex = true
         #expect(height(opensUsage: true) == UsageStrip.height(lines: 1))
     }
 
-    @MainActor @Test func resourcesOnlyPanelOmitsProviderRowsOnlyWhenEveryProviderAndCostsAreOff() throws {
+    @Test(arguments: [TaskUsage.ClaudeStatus.custom, .unavailable, .installed, nil])
+    func planAvailabilityIncludesProvidersThatNeedAttention(status: TaskUsage.ClaudeStatus?) {
+        let usage = testUsage(claude: status, codex: false, agy: .absent)
+        #expect(UsageStrip.showsPlan(usage, now: now))
+        let providers = UsagePanel.providers(usage, now: now)
+        #expect(providers.map(\.source) == [.claude])
+        #expect(UsageStrip.accessibilityLabel(providers, now: now).hasPrefix("Plan Usage. Claude."))
+    }
+
+    @MainActor @Test func planAvailabilitySeparatesQuotaAndCostFromMacResources() throws {
         let support = soundTempDir("resources-only-panel")
         defer { try? FileManager.default.removeItem(at: support) }
         let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .absent, agyStatus: .absent, showCodex: false)
@@ -187,13 +196,40 @@ import Testing
             NSHostingView(rootView: UsagePanel(usage: usage, now: now)
                 .frame(width: Metrics.expandedWidth)).fittingSize.height
         }
-        let resourcesOnly = height()
-        #expect(resourcesOnly > 0)
+        let emptyPlan = height()
+        #expect(!UsageStrip.showsPlan(usage, now: now))
         usage.showCodex = true
-        #expect(height() - resourcesOnly > 100)
+        #expect(UsageStrip.showsPlan(usage, now: now))
+        #expect(height() > emptyPlan)
         usage.showCodex = false
         try #require(usage.setShowClaudeCost(true))
-        #expect(height() - resourcesOnly > 100)
+        #expect(UsageStrip.showsPlan(usage, now: now))
+        #expect(UsagePanel.providers(usage, now: now).isEmpty)
+        #expect(usage.sessionCostSummary(for: []) != nil)
+        #expect(height() > emptyPlan)
+    }
+
+    @MainActor @Test func savedCostOptInShowsAnUnavailableRowWhenConsentWatchFails() throws {
+        let support = soundTempDir("unavailable-cost-panel")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let directory = support.appendingPathComponent("usage", isDirectory: true)
+        try #require(UsageConsent.claudeCost.setEnabled(true, in: directory))
+        let usage = TaskUsage(codexRoot: support, support: support, claudeStatus: .absent, agyStatus: .absent,
+                              showCodex: false, openConsentWatch: { _ in -1 })
+        func height() -> CGFloat {
+            NSHostingView(rootView: UsagePanel(usage: usage, now: now)
+                .frame(width: Metrics.expandedWidth)).fittingSize.height
+        }
+
+        #expect(usage.showClaudeCost)
+        #expect(UsageStrip.showsPlan(usage, now: now))
+        #expect(UsagePanel.providers(usage, now: now).isEmpty)
+        #expect(usage.sessionCostSummary(for: []) == nil)
+        let unavailable = height()
+
+        try #require(usage.setShowClaudeCost(false))
+        #expect(!UsageStrip.showsPlan(usage, now: now))
+        #expect(unavailable - height() >= 24, "the unavailable row takes space above settings help")
     }
 
     @Test func settingsHelpNamesProviderUsageAndTheDirectSettingsPage() throws {
@@ -343,6 +379,74 @@ import Testing
         #expect(try !render([short, weekly, unknownReset]).isEqual(to: threeWindows))
     }
 
+    @MainActor @Test func compactIslandShowsTheFirstProvidersResetTimesAboveTheScrollEdge() async throws {
+        let usage = testUsage()
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.notch = CGSize(width: 200, height: 37)
+        ui.navigation = IslandNavigation(destination: .usage)
+        ui.taskUsage = usage
+        ui.usagePage = { usage, date, _ in AnyView(UsagePanel(usage: usage, now: date)) }
+        let store = Snapshot.demoStore()
+        let timeZone = try #require(TimeZone(secondsFromGMT: 0))
+
+        func draw(availableHeight: CGFloat, resetIn seconds: Double) async throws -> (Shot, CGRect) {
+            for source in UsageSource.allCases {
+                let reset = source == .claude ? seconds : 1800
+                let windows = [try self.window(300, used: 78, resetsIn: reset),
+                               try self.window(10_080, used: 39, resetsIn: reset + 86_400)]
+                usage.record(UsageReading(windows: windows, seenAt: now), for: source)
+            }
+            ui.availableSettingsHeight = availableHeight
+            ui.targets = []
+            ui.scrollRegions = [:]
+            let size = Metrics.bodySize(.expanded, ui, store.ordered, [], now: now)
+            let host = NSHostingView(rootView: IslandView(store: store, history: HistoryStore(preview: []),
+                                                         ui: ui, referenceDate: now)
+                .frame(width: size.width, height: size.height)
+                .transaction { $0.disablesAnimations = true }
+                .environment(\.islandRimFrame, .quietRail)
+                .environment(\.locale, Locale(identifier: "en_US"))
+                .environment(\.timeZone, timeZone))
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentView = host
+            defer { withExtendedLifetime(window) {} }
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return ui.scrollRegions[.subMode] != nil
+            }
+            let viewport = try #require(ui.scrollRegions[.subMode])
+            #expect(!ui.targets.contains { $0.target == .usage(.resourceDetails) || $0.target == .usage(.storage) })
+            #expect(viewport.height == Metrics.usageDetailHeight(ui, now: now))
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let scale = bitmap.pixelsWide / Int(host.bounds.width)
+            return (Shot(try #require(bitmap.cgImage), scale: scale), viewport)
+        }
+
+        // Changing only the reset dates leaves every other label and meter intact.
+        func changedResetRows(availableHeight: CGFloat) async throws -> (rows: [Int], viewport: CGRect) {
+            let (before, viewport) = try await draw(availableHeight: availableHeight, resetIn: 1800)
+            let (after, _) = try await draw(availableHeight: availableHeight, resetIn: 7200)
+            let columns = Int(before.width / before.scale) / 3 ..< Int(before.width / before.scale) - 24
+            let rows = (Int(viewport.minY)..<Int(viewport.maxY)).filter { y in
+                columns.contains { x in
+                    abs(before.at(CGFloat(x), CGFloat(y)).r - after.at(CGFloat(x), CGFloat(y)).r) > 20
+                }
+            }
+            return (rows, viewport)
+        }
+
+        let standard = try await changedResetRows(availableHeight: .infinity)
+        let compact = try await changedResetRows(availableHeight: 233)
+        try #require(!standard.rows.isEmpty)
+        #expect(compact.rows.count == standard.rows.count)
+        let lastResetRow = try #require(compact.rows.last)
+        #expect(Int(compact.viewport.maxY) - lastResetRow >= 8)
+    }
+
     @MainActor @Test(arguments: [false, true])
     func threeProvidersFitOnOneLine(antigravityWaiting: Bool) throws {
         let usage = testUsage()
@@ -383,6 +487,20 @@ import Testing
         let arc = try #require(levels.max())
         #expect(track > 0.35)
         #expect(arc - track > 0.15)
+    }
+
+    @Test func macConcernHasItsOwnAccessibilityLabelAlongsideAllQuotaReadings() throws {
+        let usage = testUsage()
+        for (source, used) in [(UsageSource.claude, 78.0), (.codex, 36.0), (.agy, 26.0)] {
+            let reading = UsageReading(windows: [try window(300, used: used, resetsIn: 1_800)], seenAt: now)
+            usage.record(reading, for: source)
+        }
+        let details = UsagePanel.providers(usage, now: now)
+        #expect(UsageStrip.accessibilityLabel(details, now: now) ==
+                "Plan Usage. Claude. 22% remaining. 5h. Codex. 64% remaining. 5h. Antigravity. 74% remaining. 5h.")
+        #expect(UsageStrip.macAccessibilityLabel(.resource(.disk(freeBytes: 2_000))) ==
+                "This Mac. Disk space low. Review storage.")
+        #expect(UsageStrip.macAccessibilityLabel(.folderGrowth) == "This Mac. Folder growth. Review storage.")
     }
 
     @MainActor private func footerBitmap(_ usage: TaskUsage, width: CGFloat = 556) throws -> NSBitmapImageRep {

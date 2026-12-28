@@ -22,7 +22,9 @@ enum IslandTarget: Hashable {
     case findQuestions
     case question(QuestionFocusAction)
     case openUsage
+    case openMacResources
     case usageCostDetails
+    case usage(UsageAction)
     case navigationBack(IslandDestination)
     case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
@@ -49,6 +51,11 @@ enum IslandTarget: Hashable {
     /// The card's own stop in the keyboard order, and the pointer's target over its body. Performing
     /// it does nothing: Return, Space and Delete on a highlighted card decide nothing.
     case approvalCard
+
+    var scrollID: Self {
+        if case let .usage(action) = self { return .usage(action.scrollID) }
+        return self
+    }
 
     var isJumpRecoveryAction: Bool {
         self == .retryJump || self == .resumeClosedSession || self == .automationSettings || self == .dismissJumpRecovery
@@ -140,6 +147,12 @@ enum IslandTarget: Hashable {
     /// A click aimed at the previous row must never act on one that shifted under the pointer.
     var requiresRowAim: Bool {
         namesSession || isSignalTarget || isReturnBriefTarget || isUpdateNoticeInstall || isQuestionReaderTarget
+            || isUsageControl || self == .openUsage || self == .openMacResources
+    }
+
+    var isUsageControl: Bool {
+        if case .usage = self { return true }
+        return false
     }
 
     var isQuestionReaderTarget: Bool {
@@ -170,8 +183,9 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode,
-             .usageCostDetails: true
-        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
+             .usageCostDetails, .usage: true
+        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .openMacResources, .navigationBack,
+             .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .externalNotice, .openSignals, .signalsDisclosure, .returnBriefSession, .returnBriefSignal,
              .returnBriefQuestion, .returnBriefAllQuestions, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss: false
@@ -190,11 +204,12 @@ enum IslandTarget: Hashable {
             inList ? .questions : nil
         case .externalNotice, .returnBriefSession, .returnBriefSignal, .returnBriefQuestion, .returnBriefAllQuestions:
             .externalSignals
-        case .usageCostDetails:
+        case .usageCostDetails, .usage:
             .subMode
         case .settings(let action):
             action.inList ? .subMode : nil
-        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .navigationBack, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
+        case .open, .shareIslandCounts, .restoreIslandDetails, .reviewPeek, .find, .openUsage, .openMacResources, .navigationBack,
+             .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery,
              .newTask, .notice, .openSignals, .signalsDisclosure, .returnBriefCost, .backToReturnBrief, .dismissReturnBrief,
              .approval, .approvalCard, .approvalSessionDetails, .approvalSessionDismiss:
             nil

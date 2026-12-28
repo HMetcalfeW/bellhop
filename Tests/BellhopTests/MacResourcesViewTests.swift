@@ -33,10 +33,14 @@ import Testing
         #expect(rows.map { $0.metrics.map { $0.display(locale: locale) } } ==
                 [["0%", "—", "100%"], ["<0.1%", "1.8%", "—"], ["—", "—", "—"]])
         #expect(rows.map { $0.spoken(locale: locale) } == [
-            "CPU, 0%. Estimated memory footprint, no current reading. Disk input and output, 100%.",
+            "CPU, 0%. Estimated memory footprint, no current reading. Disk input and output, share of bytes read and written across measured agents, 100%.",
             "CPU, less than 0.1%. Estimated memory footprint, 1.8%. Disk input and output, no current reading.",
             "Not detected.",
         ])
+    }
+
+    @Test func agentActivityHelpExplainsTheDiskIOByteShare() {
+        #expect(MacResourcesView.activityHelp.hasSuffix("Disk I/O is a share of bytes read and written across measured agents."))
     }
 
     @Test func idleDiskIsDistinctFromZeroShareAndUnavailable() throws {
@@ -90,6 +94,30 @@ import Testing
                 .environment(\.locale, locale)).fittingSize.height
         }
         #expect(heights.allSatisfy { $0 > 0 && $0 == heights.first })
+    }
+
+    @Test func planAndMacPagesRenderOnlyTheirOwnReadings() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support,
+                              claudeStatus: .absent, agyStatus: .absent, showCodex: true)
+        func render(mac: Bool, reading: MacResourceReading) throws -> Shot {
+            let view = UsagePanel(usage: usage, now: now, resourceSnapshot: reading, showsMacResources: mac)
+                .frame(width: Metrics.expandedWidth)
+                .background(Color.black)
+                .environment(\.colorScheme, .dark)
+                .environment(\.bellhopSnapshot, true)
+            return Shot(try #require(Snapshot.render(view, scale: 1)))
+        }
+
+        let plan = try render(mac: false, reading: populated)
+        let mac = try render(mac: true, reading: populated)
+        #expect(try render(mac: false, reading: unavailable).isEqual(to: plan))
+        #expect(try !render(mac: true, reading: unavailable).isEqual(to: mac))
+
+        let window = try #require(LimitWindow(minutes: 300, used: 36, reset: now.timeIntervalSince1970 + 1_800))
+        usage.record(UsageReading(windows: [window], seenAt: now), for: .codex)
+        #expect(try !render(mac: false, reading: populated).isEqual(to: plan))
+        #expect(try render(mac: true, reading: populated).isEqual(to: mac))
     }
 
     @Test func readsImmediatelyAndOnlyTakesAnotherReadingAfterThePause() async {

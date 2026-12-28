@@ -8,6 +8,9 @@ enum IslandDestination: Hashable {
     case settings
     case newTask
     case usage
+    case macResources
+
+    var isUsageDetail: Bool { self == .usage || self == .macResources }
 }
 
 struct IslandNavigation {

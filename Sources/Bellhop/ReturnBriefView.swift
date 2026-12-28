@@ -149,7 +149,7 @@ struct ReturnBriefCostRow: View {
         .frame(height: ReturnBriefPresentation.costHeight)
         .background(HoverFill(hot: hot))
         .islandTarget(.returnBriefCost)
-        .accessibilityHint("Opens Usage")
+        .accessibilityHint("Opens Plan Usage")
         .padding(.horizontal, 14)
     }
 }

@@ -257,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let externalStore = ExternalNoticeStore()
     private let usage = TaskUsage(showCodex: Prefs.showCodexUsage, refreshUsageWhileIdle: Prefs.refreshUsageWhileIdle,
                                   idleIO: IdleUsageIO(query: IdleUsageReader.read))
+    private var usageMonitoring: MacUsageMonitoring?
     private var server: EventServer?
     private var externalServer: ExternalEventServer?
     private var approval: ApprovalWiring?
@@ -265,6 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pullRequests: PullRequestWatcher?
     private var smartText: SmartTextService?
     private var updateTimer: Timer?
+    @MainActor private var showingStorageQuitAlert = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -319,13 +321,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             clock: clock, socketPath: DecisionServer.socketPath, audit: { audit.log($0) }, socketStatus: .app)
         self.approval = approval
 
+        let usageMonitoring = MainActor.assumeIsolated {
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            return MacUsageMonitoring(storage: StorageWatch(support: Paths.support, home: home),
+                                      resources: ResourceWatch(),
+                                      caches: home.appendingPathComponent("Library/Caches", isDirectory: true))
+        }
+        self.usageMonitoring = usageMonitoring
         let island = IslandController(store: store, history: history, externalStore: externalStore,
                                       taskUsage: usage, phoneNotifications: phoneNotifications,
                                       appearance: SettingsServices.appearance(), privacyDefaults: .standard,
                                       makeResourceSample: {
                                           let sampler = MacResourceSampler()
                                           return { await sampler.sample() }
-                                      })
+                                      }, usageMonitoring: usageMonitoring)
         island.externalPeekViewReady = false
         island.harnessStore = .live()
         approval.attach(to: island)
@@ -373,11 +382,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notifications.addObserver(self, selector: #selector(usageWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
         notifications.addObserver(self, selector: #selector(usageDidWake), name: NSWorkspace.didWakeNotification, object: nil)
         usage.startIdleUsageMonitoring()
+        MainActor.assumeIsolated { usageMonitoring?.start() }
     }
 
-    @objc private func usageWillSleep() { usage.setIdleUsageSleeping(true) }
+    @objc private func usageWillSleep() {
+        usage.setIdleUsageSleeping(true)
+        MainActor.assumeIsolated { usageMonitoring?.setSleeping(true) }
+    }
 
-    @objc private func usageDidWake() { usage.setIdleUsageSleeping(false) }
+    @objc private func usageDidWake() {
+        usage.setIdleUsageSleeping(false)
+        MainActor.assumeIsolated { usageMonitoring?.setSleeping(false) }
+    }
 
     /// Smart titles and summaries: Off until the user picks a provider in Settings. Its key is Bellhop's own
     /// Keychain item, pasted by the user; the only calls are `POST /v1/messages` and `GET /v1/models`, and
@@ -441,8 +457,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyExternalSignalsPreference()
     }
 
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Self.storageTerminationReply(monitoring: usageMonitoring, reply: sender.reply(toApplicationShouldTerminate:),
+                                     showBlockedQuit: { [weak self] message in
+            self?.showStorageQuitAlert(message, in: sender)
+        })
+    }
+
+    @MainActor static func storageTerminationReply(
+        monitoring: MacUsageMonitoring?,
+        reply: @escaping @MainActor (Bool) -> Void,
+        showBlockedQuit: @escaping @MainActor (String) -> Void
+    ) -> NSApplication.TerminateReply {
+        let waiting = monitoring?.deferQuitForConsent { allow in
+            reply(allow)
+            guard !allow else { return }
+            if monitoring?.content.needsClearRetry == true {
+                showBlockedQuit("Bellhop couldn’t confirm that your saved monitoring settings were cleared. "
+                                + "Open This Mac, expand Storage, and choose Try Again.")
+            } else {
+                showBlockedQuit("Bellhop is still saving your Storage settings. "
+                                + "Wait a moment, then try quitting again.")
+            }
+        }
+        return waiting == true ? .terminateLater : .terminateNow
+    }
+
+    @MainActor private func showStorageQuitAlert(_ message: String, in app: NSApplication) {
+        // Let AppKit return to its normal event loop before entering the alert’s modal loop.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.showingStorageQuitAlert else { return }
+            self.showingStorageQuitAlert = true
+            defer { self.showingStorageQuitAlert = false }
+            let alert = NSAlert()
+            alert.messageText = "Bellhop couldn’t quit"
+            alert.informativeText = message
+            app.activate()
+            alert.runModal()
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         usage.stopIdleUsageMonitoring()
+        MainActor.assumeIsolated { usageMonitoring?.stop() }
         server?.stop()
         externalStore.stopHousekeeping()
         externalServer?.stop()
