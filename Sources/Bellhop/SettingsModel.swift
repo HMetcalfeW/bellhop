@@ -1,6 +1,7 @@
 import AVFoundation
 import BellhopSupport
 import CoreGraphics
+import Darwin
 import Foundation
 import Observation
 import SwiftUI
@@ -2366,6 +2367,34 @@ extension EnvironmentValues {
 // MARK: - Demo
 
 extension SettingsModel {
+    private final class DemoFiles {
+        let directory: URL
+
+        init() {
+            // Foundation's temporary directory can bypass the runner's per-run cleanup on macOS.
+            if let temporary = ProcessInfo.processInfo.environment["TMPDIR"], temporary.hasPrefix("/"),
+               let directory = Self.makeDirectory(in: URL(fileURLWithPath: temporary, isDirectory: true)) {
+                self.directory = directory
+                return
+            }
+            guard let directory = Self.makeDirectory(in: FileManager.default.temporaryDirectory) else {
+                preconditionFailure("Could not create a temporary directory for the settings demo")
+            }
+            self.directory = directory
+        }
+
+        private static func makeDirectory(in root: URL) -> URL? {
+            let path = root.appendingPathComponent("bellhop-settings-demo-XXXXXX").path
+            var template = Array(path.utf8CString)
+            return template.withUnsafeMutableBufferPointer { buffer in
+                guard let start = buffer.baseAddress, let created = mkdtemp(start) else { return nil }
+                return URL(fileURLWithPath: String(cString: created), isDirectory: true)
+            }
+        }
+
+        deinit { try? FileManager.default.removeItem(at: directory) }
+    }
+
     private final class SilentPreview: SoundPreviewing {
         let checkResult: SoundCheckResult?
 
@@ -2401,11 +2430,17 @@ extension SettingsModel {
                      writeSettings: ((Data, URL) throws -> Void)? = nil,
                      soundCheckResult: SoundCheckResult? = nil,
                      liveHookAgents: @escaping () -> Set<AgentID> = { [] }) -> SettingsModel {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
+        let files = DemoFiles()
+        let dir = files.directory
         let tones = demoTones(in: dir)
         let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil },
-                                       removeSavedCopy: removeSavedCopy, writeSettings: writeSettings)
+                                       removeSavedCopy: removeSavedCopy, writeSettings: { data, url in
+            // A caller holding onto the demo store can still read and write its fixture.
+            try withExtendedLifetime(files) {
+                if let writeSettings { try writeSettings(data, url) }
+                else { try data.write(to: url, options: .atomic) }
+            }
+        })
         let seeded = demoSettings()
         for clip in seeded.clips { try? Data().write(to: store.clipsDir.appendingPathComponent(clip.file)) }
         store.update { $0 = seeded }
