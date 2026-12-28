@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import Testing
+import BellhopSupport
 @testable import Bellhop
 
 @Suite struct SessionRowDetailTests {
@@ -262,6 +263,100 @@ import Testing
         #expect(says("Expanded, 1 agent waiting\(stale)") == liveCard)
         #expect(says("Permission") == (liveCard && !possiblyStale))
         #expect(says("Pending review") != liveCard)
+    }
+
+    enum AroundAFailure: CaseIterable {
+        case noRequest, requestAfter, requestBefore, secondRequestAfter, requestBeforeAnOrdinaryFailure
+    }
+
+    @MainActor @Test(arguments: [true, false], AroundAFailure.allCases)
+    func thePeekOfAFailureNamesOnlyARequestNewerThanIt(inPeek: Bool, order: AroundAFailure) async throws {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let request = workerGitFetch("worker")
+        // A resumed main thread has a rollout of another name, whose failure leaves worker requests open.
+        let failure: [String: Any] = [
+            "turn_id": "turn", "error": "Rate limited",
+            "transcript_path": "/tmp/rollout-10101010-1010-1010-1010-101010101010.jsonl",
+        ]
+        var events: [(String, [String: Any])] = [("SessionStart", [:]), ("PreToolUse", request)]
+        switch order {
+        case .noRequest: events += [("StopFailure", failure)]
+        case .requestAfter: events += [("StopFailure", failure), ("PermissionRequest", request)]
+        case .requestBefore: events += [("PermissionRequest", request), ("StopFailure", failure)]
+        case .secondRequestAfter:
+            events += [("PermissionRequest", request), ("StopFailure", failure),
+                       ("PermissionRequest", workerGitFetch("second"))]
+        case .requestBeforeAnOrdinaryFailure:
+            events += [("PermissionRequest", request), ("StopFailure", ["turn_id": "turn", "error": "Rate limited"])]
+        }
+        for (index, event) in events.enumerated() {
+            store.ingest(agentEnvelope(event.0, session: "s", agent: "codex", ts: Double(index + 1), extra: event.1))
+        }
+        let session = try #require(store.sessions["s"])
+        try #require(session.phaseForDisplay == .error)
+        let leftOpen: [AroundAFailure] = [.requestAfter, .requestBefore, .secondRequestAfter]
+        try #require(session.isFailedBehindWorkerPermission == leftOpen.contains(order))
+
+        let names = try await accessibleNames(of: session, inPeek: inPeek)
+        func says(_ text: String) -> Bool { names.contains { $0.contains(text) } }
+        let asker: String? = switch order {
+        case .requestAfter: "worker"
+        case .secondRequestAfter: "second"
+        case .noRequest, .requestBefore, .requestBeforeAnOrdinaryFailure: nil
+        }
+        let named = inPeek && asker != nil
+        #expect(says("Bash request in Codex") == named, "\(names)")
+        if named, let asker { #expect(says("Subagent \(asker) · Bash request in Codex"), "\(names)") }
+        #expect(says("Rate limited") != named, "\(names)")
+    }
+
+    @MainActor @Test func thePeekAfterARestartStillNamesARequestNewerThanTheFailure() async throws {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let spool = store.codexHome.appendingPathComponent("spool")
+        let now = Date().timeIntervalSince1970
+        let failure = agentEnvelope("StopFailure", session: "s", agent: "codex", ts: now - 2,
+                                    extra: ["turn_id": "turn", "error": "Rate limited"])
+        try CodexRootSpool.save(failure, at: spool.appendingPathComponent("s.json"))
+        try CodexSpool.save(agentEnvelope("PermissionRequest", session: "s", agent: "codex", ts: now - 1,
+                                          extra: workerGitFetch("worker")), in: spool, home: store.codexHome)
+        store.loadSpool(at: spool)
+        let session = try #require(store.sessions["s"])
+        try #require(session.isFailedBehindWorkerPermission)
+
+        let names = try await accessibleNames(of: session, inPeek: true)
+        #expect(names.contains { $0.contains("Subagent worker · Bash request in Codex") }, "\(names)")
+    }
+
+    private func workerGitFetch(_ worker: String) -> [String: Any] {
+        ["agent_id": worker, "turn_id": "turn", "tool_name": "Bash",
+         "tool_input": ["command": "git fetch", "sandbox_permissions": "require_escalated"]]
+    }
+
+    /// The names a session's row exposes, hosted as the peek or the list draws it.
+    @MainActor private func accessibleNames(of session: AgentSession, inPeek: Bool) async throws -> [String] {
+        try #require(DecisionPeekContent(session, localWaiting: [])?.kind == nil)
+        let ui = IslandUI()
+        ui.mode = inPeek ? .peek : .expanded
+        var frames: [TargetFrame] = []
+        let size = CGSize(width: Metrics.expandedWidth, height: 120)
+        let view = SessionRow(session: session, ui: ui, labels: RowLabels([session]), animateIn: false,
+                              inPeek: inPeek, referenceDate: Snapshot.fixtureDate)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .coordinateSpace(name: IslandSpace.name)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.accessibilityEnabled, true)
+            .onPreferenceChange(TargetFramesKey.self) { frames = $0 }
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await mainActorWait { frames.contains { $0.target == .jump(session.id) } }
+        return withExtendedLifetime(window) { accessibleRowNames(in: host) }
     }
 
     @Test func onlyRoutineStatusMatchingTheHeadingIsQuiet() {

@@ -110,6 +110,11 @@ enum RowText {
         Set(sessions.lazy.filter { isPendingWorkerReview($0, localWaiting: localWaiting) }.map(\.id))
     }
 
+    /// The request a failure's peek names, if it came after the failure. The list row keeps the error.
+    static func requestBehindFailure(_ session: AgentSession) -> Activity? {
+        session.hasRequestSinceFailure ? glanceActivity(workerReviewActivity(session)) : nil
+    }
+
     private static func workerReviewActivity(_ session: AgentSession) -> Activity {
         let worker = session.subagents.first { $0.id == session.attentionFrom }?.displayLabel ?? "Subagent"
         return Activity(text: "\(worker) · \(workerReviewRequest(session))")

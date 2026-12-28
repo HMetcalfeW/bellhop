@@ -207,6 +207,9 @@ final class IslandUI {
     /// The approval card and its stubs. The controller is the only writer.
     var approval = ApprovalDisplay()
 
+    /// A live card moves its session up, so rows are drawn, numbered, frozen and stepped through in this order.
+    func ordered(_ store: SessionStore) -> [AgentSession] { store.ordered(localWaiting: approval.waiting) }
+
     /// Hit-testing inputs. Not observed: they change on every layout pass.
     @ObservationIgnored var targets: [TargetFrame] = [] {
         didSet { if oldValue != targets { onTargetsChanged?() } }
@@ -834,7 +837,7 @@ struct IslandView: View {
     }
 
     private func island(now: Date) -> some View {
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         let measuredDetails = ui.measuredSessionDetails(in: sessions, now: now)
         let invalidBriefInspection = ui.returnBrief.inspection.map { store.sessionContext(for: $0.id) != $0.context } ?? false
         MainActor.assumeIsolated { _ = externalStore?.notices }
@@ -2068,7 +2071,8 @@ struct SessionRow: View {
         let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
                                 spokenText: plan.spokenText, keepsEnd: keepsEnd)
         let readout = inPeek ? SessionReadout.make([s], now: referenceDate ?? Date(), home: NSHomeDirectory()).first : nil
-        let activity = readout.flatMap { RowText.sessionActivity(s, readout: $0, detail: .standard) } ?? RowText.activity(s)
+        let activity = (inPeek ? RowText.requestBehindFailure(s) : nil)
+            ?? readout.flatMap { RowText.sessionActivity(s, readout: $0, detail: .standard) } ?? RowText.activity(s)
         HStack(alignment: .top, spacing: 12) {
             HarnessMark(phase: s.phaseForDisplay, agent: s.agent)
                 .padding(.top, 2)

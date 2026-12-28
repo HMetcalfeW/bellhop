@@ -98,20 +98,33 @@ enum KeyPolicy {
     }
 }
 
-/// Goes through the waiting sessions of `SessionStore.ordered`, each once per round.
+/// Takes turns among the waiting sessions: a new request first, then a new unconfirmed worker permission, then any
+/// already visited. A session is new until it is visited for its current wait. Within each group the one visited
+/// longest ago goes first, and the one visited last gives way to another of its kind, or to any other when nothing
+/// is new.
 struct WaitingSessionCycle {
-    // Not a place in the list, which would skip sessions when one moves. A visit is for one wait, told
-    // apart by its alert time, so a session that asks again or escalates counts as unvisited.
-    private var visited: [String: Date] = [:]
+    // Not a place in the list, which would skip sessions when one moves. A wait is told apart by its
+    // alert time, so a session that asks again or escalates is new.
+    private var visits: [String: (wait: Date, press: Int)] = [:]
+    private var presses = 0
 
-    mutating func next(in ordered: [AgentSession]) -> AgentSession? {
+    mutating func next(in ordered: [AgentSession], localWaiting: Set<String>) -> AgentSession? {
         let waiting = ordered.filter { $0.phase == .attention }
-        if let next = waiting.first(where: { visited[$0.id] != $0.peekAlertSince }) {
-            visited[next.id] = next.peekAlertSince
-            return next
+        let ids = Set(waiting.map(\.id))
+        visits = visits.filter { ids.contains($0.key) }
+        func isNew(_ session: AgentSession) -> Bool { visits[session.id]?.wait != session.peekAlertSince }
+        func isReview(_ session: AgentSession) -> Bool {
+            RowText.isUnconfirmedWorkerPermission(session, localWaiting: localWaiting)
         }
-        visited = waiting.first.map { [$0.id: $0.peekAlertSince] } ?? [:]
-        return waiting.first
+        func age(_ session: AgentSession) -> (Int, Int) { (isNew(session) ? 0 : 1, visits[session.id]?.press ?? 0) }
+        let tiers = [waiting.filter { !isReview($0) }, waiting.filter(isReview)]
+        let group = tiers.first { $0.contains(where: isNew) } ?? waiting
+        let others = group.filter { visits[$0.id]?.press != presses }
+        // `min` keeps the first of equals, which is list order.
+        guard let next = (others.isEmpty ? group : others).min(by: { age($0) < age($1) }) else { return nil }
+        presses += 1
+        visits[next.id] = (next.peekAlertSince, presses)
+        return next
     }
 }
 

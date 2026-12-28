@@ -55,6 +55,15 @@ private struct Rig {
         send("SessionStart", agent: "codex")
         send("PermissionRequest", agent: "codex", workerAsks("w1"))
     }
+
+    /// The main turn failed, then a subagent asked for permission: the row still shows the failure.
+    mutating func openFailureWithAWorkerPermission() {
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        send("SessionStart", agent: "codex")
+        send("PreToolUse", agent: "codex", workerAsks("w1"))
+        send("StopFailure", agent: "codex", ["turn_id": "turn", "error": "rate limited"])
+        send("PermissionRequest", agent: "codex", workerAsks("w1"))
+    }
 }
 
 private func workerAsks(_ id: String) -> [String: Any] {
@@ -303,6 +312,43 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.controller.soundStore.lastSilentSound == nil)
     }
 
+    @Test(arguments: [nil, "w2"] as [String?])
+    func aFailureWithAWorkerPermissionThatBecomesAPromptPlaysNeedsYouOnce(asker: String?) throws {
+        var rig = Rig()
+        rig.openFailureWithAWorkerPermission()
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        let before = rig.played
+        rig.later()
+        let question = asker.map(workerQuestion) ?? askQuestion
+        rig.send("PermissionRequest", agent: "codex", question)
+        #expect(rig.store.sessions["s"]?.phaseForDisplay == .attention)
+        #expect(rig.played == before + ["Ping"])
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", question)
+        #expect(rig.played == before + ["Ping"], "a repeated prompt is not a new escalation")
+    }
+
+    @Test func aWorkerPermissionWhileTheSessionStaysFailedIsSilent() throws {
+        var rig = Rig()
+        rig.openFailureWithAWorkerPermission()
+        let before = rig.played
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w2"))
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        #expect(rig.played == before)
+    }
+
+    @Test func aFailureThatGoesBackToAPendingReviewIsSilent() throws {
+        var rig = Rig()
+        rig.openFailureWithAWorkerPermission()
+        let before = rig.played
+        rig.later()
+        rig.send("PreToolUse", agent: "codex",
+                 ["turn_id": "next", "tool_name": "Bash", "tool_input": ["command": "ls"]])
+        try #require(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
+        #expect(rig.played == before)
+    }
+
     @Test(arguments: [false, true])
     func anEscalationSoundsButDoesNotPeekWhileDetailsAreHidden(hidden: Bool) {
         var rig = Rig()
@@ -315,12 +361,15 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.controller.ui.mode == (hidden ? .collapsed : .peek))
     }
 
-    @Test(arguments: [nil, "w2"] as [String?])
-    func aReplayedEscalationIsSilent(asker: String?) {
+    @Test(arguments: [nil, "w2"] as [String?], [false, true])
+    func aReplayedEscalationIsSilent(asker: String?, afterAFailure: Bool) {
         let rig = Rig()
         rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let events: [(String, [String: Any])] = [
-            ("SessionStart", [:]), ("PermissionRequest", workerAsks("w1")),
+        let failure: [(String, [String: Any])] = [
+            ("PreToolUse", workerAsks("w1")), ("StopFailure", ["turn_id": "turn", "error": "rate limited"]),
+        ]
+        let events: [(String, [String: Any])] = [("SessionStart", [:])] + (afterAFailure ? failure : []) + [
+            ("PermissionRequest", workerAsks("w1")),
             ("PermissionRequest", asker.map(workerQuestion) ?? askQuestion),
         ]
         for (index, event) in events.enumerated() {

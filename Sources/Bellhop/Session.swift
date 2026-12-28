@@ -325,11 +325,11 @@ struct AgentSession: Identifiable, Equatable {
             && codexSubagentRequests.isEmpty
     }
 
-    /// The only requests are ambiguous worker permissions, including possibly stale ones.
+    /// The only requests are ambiguous worker permissions, including possibly stale ones. A worker's open
+    /// question or plan is on its request, which then is not only a permission.
     var hasOnlyCodexWorkerPermissions: Bool {
         isCodexSession && phase == .attention && basePhase != .error && pendingAttention.isEmpty
-            && codexWorkerQuestions.isEmpty && !codexSubagentRequests.isEmpty
-            && codexSubagentRequests.allSatisfy(\.isOnlyPermission)
+            && !codexSubagentRequests.isEmpty && codexSubagentRequests.allSatisfy(\.isOnlyPermission)
     }
 
     /// Workers whose own open requests are all ambiguous permissions, whatever else the session is waiting on.
@@ -363,6 +363,15 @@ struct AgentSession: Identifiable, Equatable {
         if phase == .attention, basePhase == .error, codexSubagentRequest?.attention.isPermission == true,
            attentionForDisplay.attention == nil { return .error }
         return phase
+    }
+
+    /// The main turn failed and all that is still open is worker permissions, so the failure is shown.
+    var isFailedBehindWorkerPermission: Bool { phase == .attention && phaseForDisplay == .error }
+
+    /// The newest of those permissions was asked after that failure.
+    var hasRequestSinceFailure: Bool {
+        guard isFailedBehindWorkerPermission, let failedAt, let request = codexSubagentRequest else { return false }
+        return request.time > failedAt
     }
 
     var possiblyStaleApprovalForDisplay: Bool {
@@ -463,6 +472,7 @@ struct AgentSession: Identifiable, Equatable {
     var updatedAt: Date
     var phaseSince: Date
     private var workerReviewEscalatedAt: Date?
+    private var failedAt: Date?
 
     var peekAlertSince: Date {
         guard phase == .attention, !hasOnlyCodexWorkerPermissions, !possiblyStaleApprovalForDisplay,
@@ -470,11 +480,13 @@ struct AgentSession: Identifiable, Equatable {
         return max(phaseSince, workerReviewEscalatedAt)
     }
 
-    /// A new human-facing Mac alert can replace a pending review without changing the hook phase.
+    /// A new human-facing Mac alert can replace a pending review, or a failure shown over worker
+    /// permissions, without changing the hook phase.
     mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
-        guard previous?.hasOnlyCodexWorkerPermissions == true, phase == .attention,
-              !hasOnlyCodexWorkerPermissions,
-              phaseForDisplay == .error || (attentionForDisplay.attention != nil && !possiblyStaleApprovalForDisplay)
+        guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
+        let prompts = attentionForDisplay.attention != nil && !possiblyStaleApprovalForDisplay
+        guard previous.hasOnlyCodexWorkerPermissions && (prompts || phaseForDisplay == .error)
+                || previous.isFailedBehindWorkerPermission && prompts
         else { return false }
         workerReviewEscalatedAt = time
         return true
@@ -1026,6 +1038,7 @@ extension AgentSession {
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
             lastMessage = Self.clean(err)
             lastMessageTail = nil
+            failedAt = ts
             setPhase(.error, at: ts)
 
         case "Interrupt":

@@ -485,7 +485,7 @@ final class IslandController: NSObject {
         super.init()
         ui.privacy = IslandPrivacy(defaults: privacyDefaults)
         ui.usagePage = { [weak ui] usage, now in
-            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered,
+            AnyView(UsagePanel(usage: usage, now: now, sessions: ui?.ordered(store) ?? [],
                                costDetailsExpanded: ui?.usageCostDetailsExpanded == true,
                                costDetailsHighlighted: ui?.hovered == .usageCostDetails,
                                makeResourceSample: makeResourceSample))
@@ -495,7 +495,7 @@ final class IslandController: NSObject {
             self?.restoredKeyboardSelection = nil
             self?.ui.keyHighlighted = liveFilter
             guard liveFilter else { return nil }
-            return SessionMatch.find(query, live: store.ordered, history: []).first?.target
+            return SessionMatch.find(query, live: self?.ui.ordered(store) ?? [], history: []).first?.target
         }
         // The closures read `runHooks` when they run: tests replace it after `init`.
         setHookDriver(CommandHookDriver(.claude, run: { [weak self] command, done in self?.runHooks(command, done) }),
@@ -1058,7 +1058,7 @@ final class IslandController: NSObject {
             frameSize = Metrics.frameSize(shown, ui, Array(store.sessions.values), [])
             return
         }
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         let signalSnapshot = externalStore.activeSnapshot()
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         let effective = Metrics.effectiveMode(mode, peekSubject: ui.peekSubject, sessions, externalNotices: signalSnapshot.notices)
@@ -1073,7 +1073,7 @@ final class IslandController: NSObject {
         guard host != nil else { return }
         let expected = ui.privacy.masksDetails
             ? Metrics.mode(ui, [])
-            : Metrics.mode(ui, store.ordered, externalNotices: externalStore.activeNoticesSnapshot())
+            : Metrics.mode(ui, ui.ordered(store), externalNotices: externalStore.activeNoticesSnapshot())
         guard mode == expected else { return }
         frameSize = size
         shown = mode
@@ -1473,7 +1473,7 @@ final class IslandController: NSObject {
             return
         }
         if ui.hovering, ui.frozen == nil {
-            ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree,
+            ui.frozen = FrozenOrder(Metrics.groups(ui.ordered(store)), agentTree: ui.agentTree,
                                     detail: ui.appearance.preferences.detail, now: wallClock(),
                                     localWaiting: ui.approval.waiting)
         }
@@ -2741,8 +2741,9 @@ final class IslandController: NSObject {
     }
 
     private func matchingSessions(forNormalizedWorktree targetWorktree: String) -> [AgentSession] {
-        let orderedInIsland = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
-        let sessionsToScan = orderedInIsland.isEmpty ? store.ordered : orderedInIsland
+        let ordered = ui.ordered(store)
+        let orderedInIsland = Metrics.groups(ordered, frozen: ui.frozen).flatMap(\.sessions)
+        let sessionsToScan = orderedInIsland.isEmpty ? ordered : orderedInIsland
         return sessionsToScan.filter { session in
             Self.sessionMatchesNormalizedWorktree(session, targetWorktree: targetWorktree)
         }
@@ -3694,7 +3695,7 @@ final class IslandController: NSObject {
 
     func jumpToNextWaitingSession() {
         guard !ui.privacy.masksDetails else { return }
-        guard let target = waitingCycle.next(in: store.ordered(localWaiting: ui.approval.waiting)) else { return }
+        guard let target = waitingCycle.next(in: ui.ordered(store), localWaiting: ui.approval.waiting) else { return }
         if ui.destination == .questions {
             // An ordinary waiting jump has its own recovery controls in Glance.
             navigateBack(from: .questions)
@@ -4143,7 +4144,7 @@ final class IslandController: NSObject {
     func keyRows(includeSessionDetails: Bool = false) -> [IslandTarget] {
         if ui.privacy.masksDetails { return ui.mode == .expanded ? [.restoreIslandDetails] : [] }
         if let review = ui.permissionReview { return ApprovalNotificationReview.keyRows(review) }
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         if ui.destination == .questions { return questionKeyTargets() }
         if ui.finderOpen {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
@@ -4338,7 +4339,7 @@ final class IslandController: NSObject {
             }
         case .jumpIndex(let i):
             if listViewShowing, returnBriefPresentation.isEmpty {
-                let sessions = Metrics.groups(store.ordered, frozen: ui.frozen).flatMap(\.sessions)
+                let sessions = Metrics.groups(ui.ordered(store), frozen: ui.frozen).flatMap(\.sessions)
                 if sessions.indices.contains(i) { perform(.jump(sessions[i].id)) }
             }
         case .remove:
@@ -4374,7 +4375,7 @@ final class IslandController: NSObject {
             if ui.keyHighlighted, ui.hovered == .sessionDetails(id) { selectWithKeyboard(.jump(id)) }
             return
         }
-        let question = Metrics.leadingQuestion(store.ordered, frozen: ui.frozen)
+        let question = Metrics.leadingQuestion(ui.ordered(store), frozen: ui.frozen)
         let layout = SessionDetailLayout(session: session, now: wallClock(), leadingQuestion: question)
         ui.sessionDetails[id] = layout
         ui.scrollRequest = IslandScrollRequest(target: .sessionDetails(id), detailsHeight: layout.height)
@@ -4392,7 +4393,7 @@ final class IslandController: NSObject {
     }
 
     private func representsSessionInApproval(_ id: String) -> Bool {
-        ApprovalListPresentation(ui, sessions: store.ordered).represented.contains(id)
+        ApprovalListPresentation(ui, sessions: ui.ordered(store)).represented.contains(id)
     }
 
     /// Only a line the list draws can be acted on: a frozen tree leaves out what it has no room for.
@@ -4794,7 +4795,7 @@ final class IslandController: NSObject {
         display.since = approvalSeen
         guard display != ui.approval else { return syncArming() }
 
-        let sessions = store.ordered
+        let sessions = ui.ordered(store)
         let before = Metrics.approvalHeight(ui)
         let represented = ApprovalListPresentation(ui, sessions: sessions).represented
         let height = frameSize.height

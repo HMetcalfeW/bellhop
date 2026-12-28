@@ -56,8 +56,26 @@ func workerReviewCard(_ session: String) -> LocalRequest {
             send("PermissionRequest", id, ["tool_name": "Bash", "tool_input": ["command": command]])
         }
 
-        func answer(_ id: String) {
-            send("PostToolUse", id, ["tool_name": "Bash", "tool_input": ["command": "ls"]])
+        func answer(_ id: String, _ command: String = "ls") {
+            send("PostToolUse", id, ["tool_name": "Bash", "tool_input": ["command": command]])
+        }
+
+        private func workerCommand(_ id: String) -> [String: Any] {
+            ["agent_id": "\(id)-worker", "turn_id": "turn", "tool_name": "Bash",
+             "tool_input": ["command": "git fetch", "sandbox_permissions": "require_escalated"]]
+        }
+
+        func workerCommandRan(_ id: String) { send("PostToolUse", id, agent: "codex", workerCommand(id)) }
+
+        func workerAsks(_ id: String) { send("PermissionRequest", id, agent: "codex", workerCommand(id)) }
+
+        func mainTurnFails(_ id: String) {
+            send("StopFailure", id, agent: "codex", ["turn_id": "turn", "error": "Rate limited"])
+        }
+
+        func markForFollowUp(_ id: String) {
+            guard let context = store.sessionContext(for: id) else { return }
+            store.setFollowUp(true, for: id, context: context)
         }
 
         func anotherWorkerAsks(_ id: String) {
@@ -82,16 +100,15 @@ func workerReviewCard(_ session: String) -> LocalRequest {
             send("SessionStart", id, agent: "codex")
             send("PreToolUse", id, agent: "codex",
                  ["agent_id": "\(id)-worker", "turn_id": "turn", "tool_name": "Bash", "tool_input": ["command": "ls"]])
-            send("StopFailure", id, agent: "codex", ["turn_id": "turn", "error": "Rate limited"])
-            send("PermissionRequest", id, agent: "codex",
-                 ["agent_id": "\(id)-worker", "turn_id": "turn", "tool_name": "Bash",
-                  "tool_input": ["command": "git fetch", "sandbox_permissions": "require_escalated"]])
+            mainTurnFails(id)
+            workerAsks(id)
         }
 
         /// A worker that asks before Codex has named its parent and is then found to be `root`'s, which is
         /// how a review in the parent's row can go stale.
-        func transferredReview(to root: String, drain: () -> Void) throws {
-            send("SessionStart", root, agent: "codex")
+        func transferredReview(to root: String, mainTurnFailed: Bool = false, drain: () -> Void) throws {
+            startedCodex(root)
+            if mainTurnFailed { mainTurnFails(root) }
             drain()
             let worker = "20202020-2020-2020-2020-202020202020"
             let folder = store.codexHome.appendingPathComponent("sessions")
@@ -119,6 +136,8 @@ func workerReviewCard(_ session: String) -> LocalRequest {
 
         func started(_ id: String) { send("SessionStart", id) }
 
+        func startedCodex(_ id: String) { send("SessionStart", id, agent: "codex") }
+
         func end(_ id: String) { send("SessionEnd", id) }
 
         /// A Codex session asking from its main thread and from a subagent at once.
@@ -141,7 +160,7 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         }
 
         func presses(_ cycle: inout WaitingSessionCycle, _ count: Int) -> [String] {
-            (0..<count).compactMap { _ in cycle.next(in: store.ordered)?.id }
+            (0..<count).compactMap { _ in cycle.next(in: store.ordered, localWaiting: [])?.id }
         }
     }
 
@@ -206,7 +225,7 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         #expect(rig.ids == ["direct", "root"])
     }
 
-    @Test func theShortcutTakesRequestsFirstAndReachesEachWaitingSessionOncePerRound() {
+    @Test func theShortcutTakesRequestsFirstAndReachesEachWaitingSessionInTurn() {
         let rig = Sessions()
         rig.pendingReview("review-a")
         rig.failure("failed")
@@ -226,7 +245,7 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         #expect(rig.presses(&cycle, 3) == ["review-a", "review-b", "review-a"])
     }
 
-    @Test func theRoundCarriesOnWhenThePreviousSessionHasGone() {
+    @Test func theShortcutCarriesOnWhenThePreviousSessionHasGone() {
         let rig = Sessions()
         rig.pendingReview("review")
         rig.request("first")
@@ -237,7 +256,7 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         #expect(rig.presses(&cycle, 3) == ["review", "first", "review"])
     }
 
-    @Test func aSessionThatDropsToAPendingReviewDoesNotCarryTheRoundPastARequest() throws {
+    @Test func aSessionThatDropsToAPendingReviewDoesNotCarryTheShortcutPastARequest() throws {
         let rig = Sessions()
         rig.requestBesideAWorkerPermission("a")
         rig.request("b")
@@ -247,7 +266,7 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         rig.answerMainRequest("a")
         try #require(rig.isPendingReview("a"))
         #expect(rig.ids == ["b", "a", "c"])
-        #expect(rig.presses(&cycle, 3) == ["b", "c", "b"])
+        #expect(rig.presses(&cycle, 3) == ["b", "c", "a"])
     }
 
     @Test func aSessionThatAsksAgainIsTakenBeforeAPendingReviewNotYetVisited() throws {
@@ -274,7 +293,7 @@ func workerReviewCard(_ session: String) -> LocalRequest {
     }
 
     @Test(arguments: [false, true])
-    func aSecondPermissionInTheSameWaitDoesNotPullTheRoundBack(fromWorker: Bool) throws {
+    func aSecondPermissionInTheSameWaitDoesNotPullTheShortcutBack(fromWorker: Bool) throws {
         let rig = Sessions()
         if fromWorker { rig.pendingReview("a") } else { rig.request("a") }
         rig.pendingReview("b")
@@ -284,6 +303,119 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         if fromWorker { rig.anotherWorkerAsks("a") } else { rig.ask("a", "swift test") }
         try #require(rig.store.sessions["a"] != before)
         #expect(rig.presses(&cycle, 2) == ["b", "a"])
+    }
+
+    @Test func theShortcutTakesUnchangedWaitsInTurn() {
+        let rig = Sessions()
+        rig.request("a")
+        rig.request("b")
+        rig.pendingReview("c")
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 6) == ["a", "b", "c", "a", "b", "c"])
+    }
+
+    @Test(arguments: [(["b"], ["a", "b", "a", "b", "a"]), (["b", "d"], ["a", "b", "d", "a", "b", "a", "d"])])
+    func aSessionThatKeepsAskingDoesNotHoldTheShortcutFromTheOthers(others: [String], expected: [String]) throws {
+        let rig = Sessions()
+        rig.request("a")
+        others.forEach { rig.request($0) }
+        var cycle = WaitingSessionCycle()
+        var command = "ls"
+        var visits = rig.presses(&cycle, 1)
+        for press in 1..<expected.count {
+            rig.answer("a", command)
+            try #require(rig.store.sessions["a"]?.phase == .working)
+            command = "swift test \(press)"
+            rig.ask("a", command)
+            visits += rig.presses(&cycle, 1)
+        }
+        #expect(visits == expected)
+    }
+
+    @Test func aPendingReviewThatKeepsAskingTakesTurnsWithTheOther() throws {
+        let rig = Sessions()
+        rig.pendingReview("a")
+        rig.pendingReview("b")
+        var cycle = WaitingSessionCycle()
+        var visits = rig.presses(&cycle, 1)
+        for _ in 1..<4 {
+            rig.workerCommandRan("a")
+            rig.workerAsks("a")
+            try #require(rig.isPendingReview("a"))
+            visits += rig.presses(&cycle, 1)
+        }
+        #expect(visits == ["a", "b", "a", "b"])
+    }
+
+    /// A session that stopped waiting is forgotten, so it comes back as one never visited.
+    @Test func aSessionThatReturnsComesBeforeOneVisitedSinceItsLastVisit() {
+        let rig = Sessions()
+        rig.request("asker")
+        rig.request("returner")
+        rig.request("other")
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 2) == ["asker", "returner"])
+        rig.answer("returner")
+        #expect(rig.presses(&cycle, 1) == ["other"])
+        rig.answer("asker")
+        rig.ask("asker", "swift test")
+        rig.ask("returner", "swift build")
+        #expect(rig.presses(&cycle, 1) == ["returner"])
+    }
+
+    @Test func aPendingReviewThatAsksAgainWaitsForOneNotYetVisited() throws {
+        let rig = Sessions()
+        rig.pendingReview("a")
+        rig.pendingReview("b")
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 1) == ["a"])
+        rig.workerCommandRan("a")
+        try #require(rig.store.sessions["a"]?.phase != .attention)
+        rig.workerAsks("a")
+        try #require(rig.isPendingReview("a"))
+        #expect(rig.presses(&cycle, 2) == ["b", "a"])
+    }
+
+    @Test func shareCountsOnlyCountsAFailedSessionWithAWorkerPermissionOpen() throws {
+        let rig = Sessions()
+        rig.permissionAfterAFailure("failed")
+        rig.failure("plain")
+        let failed = try #require(rig.store.sessions["failed"])
+        try #require(failed.phase == .attention && failed.phaseForDisplay == .error)
+        #expect(IslandPrivacySummary(rig.store.ordered, localWaiting: []).pendingCount == 1)
+    }
+
+    @Test func shareCountsOnlyLeavesOutAStalePermissionBehindAFailure() throws {
+        var jobs: [() -> Void] = []
+        let rig = Sessions(SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { jobs.append($0) }))
+        rig.store.codexSpoolDirectory = rig.store.codexHome.appendingPathComponent("spool")
+        try rig.transferredReview(to: "root", mainTurnFailed: true) { while !jobs.isEmpty { jobs.removeFirst()() } }
+        let later = Date().addingTimeInterval(AgentSession.subagentExpiry + 60)
+        rig.store.clock = { later }
+        rig.store.prune(now: later, alive: { _ in false })
+        let failed = try #require(rig.store.sessions["root"])
+        try #require(failed.isFailedBehindWorkerPermission && failed.possiblyStaleApproval)
+        #expect(IslandPrivacySummary(rig.store.ordered, localWaiting: []).pendingCount == 0)
+    }
+
+    @Test func aFailedRowWithALiveWorkerCardSortsAsARequest() throws {
+        let rig = Sessions()
+        rig.permissionAfterAFailure("failed")
+        rig.request("direct")
+        let failed = try #require(rig.store.sessions["failed"])
+        try #require(failed.phaseForDisplay == .error)
+        #expect(rig.store.ordered(localWaiting: ["failed"]).map(\.id) == ["failed", "direct"])
+        #expect(rig.ids == ["direct", "failed"])
+    }
+
+    @Test func aWorkersOpenQuestionKeepsItsLaterPermissionFromBeingAPendingReview() throws {
+        let rig = Sessions()
+        rig.startedCodex("a")
+        rig.workerQuestion("a")
+        rig.workerAsks("a")
+        let session = try #require(rig.store.sessions["a"])
+        try #require(session.openQuestions != nil && session.attention?.kind == .permission)
+        #expect(!session.hasOnlyCodexWorkerPermissions)
     }
 
     private func turn() async {
@@ -309,6 +441,82 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         rig.controller.jumpToNextWaitingSession()
         await turn()
         #expect(rig.jumps.value == [hasCard ? "review-b" : "review-a"])
+    }
+
+    @Test(arguments: [true, false])
+    func theShortcutTakesALiveWorkerCardNotYetVisitedBeforeARequestAskingAgain(hasCard: Bool) async throws {
+        let (rig, sessions) = try await controller(card: hasCard ? "review" : nil)
+        sessions.request("asker")
+        sessions.pendingReview("review")
+        rig.controller.approvalsChanged()
+        rig.controller.jumpToNextWaitingSession()
+        await turn()
+        sessions.answer("asker")
+        sessions.ask("asker", "swift test")
+        rig.controller.jumpToNextWaitingSession()
+        await turn()
+        #expect(rig.jumps.value == ["asker", hasCard ? "review" : "asker"])
+    }
+
+    /// The rows from the top of the open island.
+    private func drawnRows(_ rig: IslandAimTests.Rig) -> [TargetFrame] {
+        rig.ui.targets.filter { if case .jump = $0.target { true } else { false } }
+            .sorted { $0.rect.minY < $1.rect.minY }
+    }
+
+    private func sessionIDs(_ targets: [IslandTarget]) -> [String] {
+        targets.compactMap { if case .jump(let id) = $0 { id } else { nil } }
+    }
+
+    @Test(arguments: [true, false])
+    func theDrawnRowsAndTheKeysShareOneOrderWithALiveWorkerCard(hasCard: Bool) async throws {
+        let (rig, sessions) = try await controller(card: hasCard ? "review-b" : nil)
+        sessions.pendingReview("review-a")
+        sessions.failure("failed")
+        sessions.pendingReview("review-b")
+        for id in ["review-a", "failed", "review-b"] { sessions.markForFollowUp(id) }
+        rig.controller.approvalsChanged()
+        rig.controller.set(.expanded, opener: .click)
+        try await rig.settleHops("three rows") { drawnRows(rig).count == 3 }
+        try await rig.settleStable()
+
+        let expected = hasCard ? ["review-b", "failed", "review-a"] : ["failed", "review-a", "review-b"]
+        #expect(sessionIDs(drawnRows(rig).map(\.target)) == expected)
+        #expect(sessionIDs(rig.controller.keyRows()) == expected)
+        #expect(rig.ui.resolveFinderSelection?("is:follow-up") == .jump(expected[0]))
+        rig.controller.handle(.jumpIndex(0))
+        await turn()
+        #expect(rig.jumps.value == [expected[0]])
+    }
+
+    @Test func theRowsStayUnderThePointerWhenALiveWorkerCardGoes() async throws {
+        let (rig, sessions) = try await controller(card: "review-b")
+        sessions.pendingReview("review-a")
+        sessions.failure("failed")
+        sessions.pendingReview("review-b")
+        rig.controller.approvalsChanged()
+        rig.controller.set(.expanded, opener: .click)
+        try await rig.settleHops("three rows") { drawnRows(rig).count == 3 }
+        try await rig.settleStable()
+        let held = ["review-b", "failed", "review-a"]
+        #expect(sessionIDs(drawnRows(rig).map(\.target)) == held)
+        let first = try #require(drawnRows(rig).first).rect
+        rig.point(first.midX, first.midY)
+        try #require(rig.ui.frozen != nil)
+
+        rig.controller.approvals.handBack("review-b")
+        rig.controller.approvalsChanged()
+        try #require(rig.ui.approval.waiting.isEmpty)
+        try await rig.settleStable()
+        #expect(sessionIDs(drawnRows(rig).map(\.target)) == held)
+        #expect(sessionIDs(rig.controller.keyRows()) == held)
+
+        let top = try #require(drawnRows(rig).first)
+        rig.point(top.rect.midX, top.rect.midY)
+        rig.clock.value += 5
+        rig.click(top.rect.midX, top.rect.midY, at: rig.clock.value)
+        await turn()
+        #expect(top.target == .jump("review-b") && rig.jumps.value == ["review-b"])
     }
 
     @Test(arguments: [true, false])
