@@ -37,13 +37,14 @@ from Spotlight or Finder.
 - On the right, a bell with the number of sessions waiting for you. When none are waiting, you see
   one word instead:
 
-| Word    | Meaning                                                       |
-|---------|---------------------------------------------------------------|
-| Working | An agent is busy                                              |
-| Ready   | An agent finished, or a new session is waiting for a prompt   |
-| Failed  | A session hit an error. This can also appear beside the bell  |
-| Stale   | No working session has reported for five minutes              |
-| Check   | Open the island to see what a session needs                   |
+| Word           | Meaning                                                       |
+|----------------|---------------------------------------------------------------|
+| Working        | An agent is busy                                              |
+| Ready          | An agent finished, or a new session is waiting for a prompt   |
+| Failed         | A session hit an error. This can also appear beside the bell  |
+| Stale          | No working session has reported for five minutes              |
+| Check          | Open the island to see what a session needs                   |
+| Pending review | A Codex subagent asked for permission. Codex may handle it    |
 
 The counts disappear when every session is new or finished more than 15 minutes ago. A
 [grey ring](screens/16-collapsed-notice-sessions.png) means Bellhop has a notice for you. A ring with
@@ -65,14 +66,18 @@ pointer is over the island.
 Each session has a coloured dot. The colours depend on the [palette](#appearance) you choose. Classic is
 the default.
 
-| State     | Classic | Focus | Gradients         | Meaning                                                     |
-|-----------|---------|-------|-------------------|-------------------------------------------------------------|
-| Needs you | Amber   | Amber | Amber             | It asked a question, or wants a permission or plan approved |
-| Your turn | Green   | Grey  | Tinted to match   | It finished and is waiting for your next prompt             |
-| Working   | Blue    | Grey  | Tinted to match   | It is thinking, running tools or waiting on subagents       |
-| Stale     | Grey    | Grey  | Tinted to match   | No news for five minutes. It may still be working           |
-| Error     | Red     | Red   | Red               | The turn failed                                             |
-| Ready     | Grey    | Grey  | Tinted to match   | It is new and waiting for its first prompt                  |
+| State          | Classic | Focus | Gradients         | Meaning                                                               |
+|----------------|---------|-------|-------------------|-----------------------------------------------------------------------|
+| Needs you      | Amber   | Amber | Amber             | It asked a question, or wants a permission or plan approved           |
+| Pending review | Grey    | Grey  | Tinted to match   | A Codex subagent asked for permission, and Codex may handle it itself |
+| Your turn      | Green   | Grey  | Tinted to match   | It finished and is waiting for your next prompt                       |
+| Working        | Blue    | Grey  | Tinted to match   | It is thinking, running tools or waiting on subagents                 |
+| Stale          | Grey    | Grey  | Tinted to match   | No news for five minutes. It may still be working                     |
+| Error          | Red     | Red   | Red               | The turn failed                                                       |
+| Ready          | Grey    | Grey  | Tinted to match   | It is new and waiting for its first prompt                            |
+
+A pending review doesn't count as needing you. When nothing else needs you, the top of the open island
+says **1 pending** instead. Open the session to check whether Codex is waiting for you.
 
 **Unknown** means Bellhop can see the session but not what it's doing. **Possibly stale** on a request
 means the Codex subagent that asked has been quiet for 30 minutes, so the request may no longer be open.
@@ -238,7 +243,8 @@ as usual.
 ### Good to know
 
 - **Codex hides its own prompt** while a request waits in Bellhop, for up to two minutes. Then the
-  prompt comes back in Codex, unanswered.
+  prompt comes back in Codex, unanswered. If a subagent asked, Bellhop then shows **Pending review**,
+  because Codex may pass the request to another agent instead of asking you.
 - **A Claude Code card can stay after you've answered in the terminal.** If you allow a long command in the
   terminal, the card stays until the command ends or five minutes pass. Clicking **Deny** then doesn't stop
   the command. **Answer in Terminal** clears the card.

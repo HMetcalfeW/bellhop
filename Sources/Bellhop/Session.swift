@@ -329,7 +329,15 @@ struct AgentSession: Identifiable, Equatable {
     var hasOnlyCodexWorkerPermissions: Bool {
         isCodexSession && phase == .attention && basePhase != .error && pendingAttention.isEmpty
             && codexWorkerQuestions.isEmpty && !codexSubagentRequests.isEmpty
-            && codexSubagentRequests.allSatisfy { $0.attention.isPermission && $0.nonPermissionPrompt == nil }
+            && codexSubagentRequests.allSatisfy(\.isOnlyPermission)
+    }
+
+    /// Workers whose own open requests are all ambiguous permissions, whatever else the session is waiting on.
+    var permissionOnlyCodexWorkerIDs: Set<String> {
+        guard isCodexSession else { return [] }
+        return Set(codexSubagentRequests.filter(\.isOnlyPermission).map(\.id))
+            .subtracting(codexWorkerQuestions.compactMap(\.workerID))
+            .subtracting(pendingAttention.compactMap(\.agentID))
     }
 
     /// The newest worker request is still tracked above. The Mac gives known prompts precedence over ambiguous permissions.

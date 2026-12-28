@@ -64,6 +64,7 @@ package struct AttentionTool: Hashable, Codable {
 
     var isAnonymousWorkerEscalation: Bool { id == nil && escalatedBashDigest != nil }
 
+    /// An unseen start still counts as an owner: a lost start must not leave a finished request on screen.
     func couldBelongToCall(startedAt: Date?, requestedAt: Date) -> Bool {
         guard isAnonymousWorkerEscalation, let startedAt else { return true }
         return startedAt <= requestedAt

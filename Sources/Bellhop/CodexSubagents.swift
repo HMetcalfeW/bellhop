@@ -15,6 +15,8 @@ struct CodexSubagents {
         var possiblyStale = false
         var nonPermissionPrompt: Prompt? = nil
 
+        var isOnlyPermission: Bool { attention.isPermission && nonPermissionPrompt == nil }
+
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.id == rhs.id && lhs.time == rhs.time && lhs.attention == rhs.attention &&
                 lhs.possiblyStale == rhs.possiblyStale && lhs.nonPermissionPrompt == rhs.nonPermissionPrompt

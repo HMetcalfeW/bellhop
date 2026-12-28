@@ -20,16 +20,18 @@ import Testing
         #expect(group.sessions.map(\.id) == [session.id])
         #expect(RowText.sectionCounts(group) == [.init(title: "Pending review", count: 1)])
         let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
-        let layout = SessionRowLayout(session, readout: readout, detail: .brief, section: group.title)
         let pending = RowText.isPendingWorkerReview(session, localWaiting: [])
-        #expect(layout.caption == "Permission")
-        #expect(RowText.sessionActivity(session, readout: readout, detail: .brief, pendingWorkerReview: pending)?.text
+        let layout = SessionRowLayout(session, readout: readout, detail: .brief, section: group.title,
+                                      pendingWorkerReview: pending)
+        #expect(layout.caption == "Pending review" && layout.showsCaption)
+        #expect(RowText.sessionActivity(session, readout: readout, detail: .brief,
+                                        unconfirmedWorkerPermission: pending)?.text
                 == "review-release-branch · Bash request in Codex")
         #expect(RowText.activity(session).text == "review-release-branch asks: Allow Bash?")
 
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession(session.id)
-        let tree = AgentTreeLayout(session: session, disclosure: disclosure, pendingWorkerReview: pending)
+        let tree = AgentTreeLayout(session: session, disclosure: disclosure, showsPendingReview: true)
         #expect(tree.summaryText == "1 agent pending review")
         #expect(tree.rows.map(\.stateText) == ["Pending review"])
         #expect(tree.rows.map(\.target) == [.agentNode(session: session.id, agent: worker)])
@@ -43,8 +45,12 @@ import Testing
         #expect(!pending)
         #expect(RowText.headerRight([session], localWaiting: waiting, now: now)?.text == "1 needs you")
         #expect(RowText.sectionCounts(group, localWaiting: waiting) == [.init(title: "Needs you", count: 1)])
-        #expect(AgentTreeLayout(session: session, disclosure: .init(), pendingWorkerReview: pending).summaryText
-                == "1 agent waiting")
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        let tree = AgentTreeLayout(session: session, disclosure: disclosure,
+                                   showsPendingReview: !waiting.contains(session.id))
+        #expect(tree.summaryText == "1 agent waiting")
+        #expect(tree.rows.map(\.stateText) == ["Waiting"])
     }
 
     @Test func mixedRowsCountOnlyTheHumanPromptOrError() throws {
@@ -372,6 +378,212 @@ import Testing
         #expect(menu.dots == [.attention, .idle])
         #expect(menu.count == .init(count: 1, phase: .attention, pulses: true))
         #expect(menu.tooltip == "Bellhop: 1 needs you")
+    }
+
+    @Test func aPeekCarriesABellOnlyWhenTheShownSessionIsWaiting() throws {
+        let first = directPermission("first")
+        let second = directPermission("second")
+        #expect(PeekPolicy.peekBell(shown: first, since: nil, in: [first], localWaiting: []) == .init(count: nil))
+        #expect(PeekPolicy.peekBell(shown: first, since: nil, in: [first, second], localWaiting: []) == .init(count: 2))
+
+        let pending = try permissionSession()
+        #expect(PeekPolicy.peekBell(shown: pending, since: nil, in: [pending], localWaiting: [pending.id])
+                == .init(count: nil))
+    }
+
+    @Test(arguments: [Phase.working, .yourTurn, .error])
+    func aPeekForASessionThatIsNotWaitingNeverBorrowsAnotherSessionsBell(phase: Phase) {
+        var shown = AgentSession(id: "shown", at: now)
+        shown.setPhase(phase, at: now)
+        let other = directPermission("other")
+        #expect(PeekPolicy.peekDecisionIDs(shown: shown, since: nil, in: [shown, other], localWaiting: []) == [other.id])
+        #expect(PeekPolicy.peekBell(shown: shown, since: nil, in: [shown, other], localWaiting: []) == nil)
+    }
+
+    @Test func aPendingReviewPeekNeverBorrowsAnotherSessionsBell() throws {
+        let pending = try permissionSession()
+        let other = directPermission("other")
+        #expect(PeekPolicy.peekBell(shown: pending, since: nil, in: [pending, other], localWaiting: []) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func aPendingReviewCaptionIsShownUnlessItsHeadingSaysTheSame(besideAPrompt: Bool) throws {
+        let pending = try permissionSession()
+        let sessions = besideAPrompt ? [pending, directPermission("terminal")] : [pending]
+        let rows = GlanceRows(sessions, detail: .standard, frozen: nil, now: now)
+        let layout = try #require(rows.layouts[pending.id])
+        #expect(layout.caption == "Pending review")
+        #expect(layout.showsCaption == besideAPrompt)
+
+        let local = GlanceRows(sessions, detail: .standard, frozen: nil, now: now, localWaiting: [pending.id])
+        let card = try #require(local.layouts[pending.id])
+        #expect(card.caption == "Permission" && card.showsCaption)
+    }
+
+    /// A caption takes title width, so a frozen list has to leave out the same one the live rows do.
+    @Test func aFrozenListMeasuresAPendingReviewTitleAsTheLiveRowsDo() throws {
+        var session = try permissionSession()
+        for length in 1...24 {
+            session.title = String(repeating: "release ", count: length)
+            let group = Metrics.groups([session])
+            let frozen = FrozenOrder(group, detail: .standard, now: now)
+            let live = GlanceRows([session], detail: .standard, frozen: nil, now: now)
+            #expect(frozen.sessionFits[session.id] == live.layouts[session.id]?.fit, "\(length) words")
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func eachWorkerIsPendingReviewOnItsOwnRequests(showsPendingReview: Bool) throws {
+        let session = try codexRoot([
+            ("PreToolUse", "one", bash), ("PreToolUse", "two", bash), ("PreToolUse", "three", bash),
+            ("PermissionRequest", "asker", question), ("PermissionRequest", "asker", escalation),
+            ("PermissionRequest", "reviewed", escalation),
+        ])
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        let tree = AgentTreeLayout(session: session, disclosure: disclosure, showsPendingReview: showsPendingReview)
+        let states = Dictionary(uniqueKeysWithValues: tree.rows.map { ($0.id, $0.stateText) })
+        #expect(states["reviewed"] == (showsPendingReview ? "Pending review" : "Waiting"))
+        #expect(states["asker"] == "Waiting")
+        #expect(states["one"] == "Working")
+        #expect(tree.summaryText == (showsPendingReview ? "1 agent pending review · 1 waiting · 3 working"
+                                                        : "2 waiting · 3 working"))
+        #expect(RowText.headerRight([session], localWaiting: [], now: now)?.text == "1 needs you")
+        #expect(IslandBellSummary([session], localWaiting: [], now: now).waitingCount == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func aPermissionAfterARootFailureShowsUnderTheFailedRow(asks: Bool) throws {
+        var events: [(String, String?, [String: Any])] = [
+            ("PreToolUse", "reviewed", bash), ("StopFailure", nil, ["error": "Rate limited"]),
+        ]
+        if asks { events.append(("PermissionRequest", "reviewed", escalation)) }
+        let session = try codexRoot(events)
+        let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
+        #expect(readout.state == .failed)
+        let tree = AgentTreeLayout(session: session, disclosure: .init(), showsPendingReview: true)
+        #expect(tree.shows == asks)
+        #expect(tree.summaryText.contains("pending review") == asks)
+        if asks { #expect(tree.summaryText == "1 agent pending review") }
+    }
+
+    @Test func aStaleWorkerPermissionReadsAsNeutrallyAsAPendingOne() throws {
+        let session = try stalePermissionSession()
+        let unconfirmed = RowText.isUnconfirmedWorkerPermission(session, localWaiting: [])
+        #expect(unconfirmed && !RowText.isPendingWorkerReview(session, localWaiting: []))
+        let readout = try #require(SessionReadout.make([session], now: now, home: "/").first)
+        let rows = GlanceRows([session], detail: .standard, frozen: nil, now: now)
+        let layout = try #require(rows.layouts[session.id])
+        #expect(layout.caption == "Possibly stale")
+        let row = SessionListRow(session: session, readout: readout, ui: IslandUI(), layout: layout,
+                                 unconfirmedWorkerPermission: unconfirmed)
+        #expect(row.markPhase == .idle)
+        #expect(RowText.sessionActivity(session, readout: readout, detail: .standard,
+                                        unconfirmedWorkerPermission: unconfirmed)?.text
+                == "review-release-branch · Bash request in Codex")
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(session.id)
+        let tree = AgentTreeLayout(session: session, disclosure: disclosure, showsPendingReview: true)
+        #expect(tree.rows.map(\.stateText) == ["Pending review · Possibly stale"])
+        #expect(tree.rows.map(\.phase) == [.idle])
+        #expect(tree.summaryText == "1 agent pending review (1 possibly stale)")
+        let answerable = AgentTreeLayout(session: session, disclosure: disclosure)
+        #expect(answerable.summaryText == "1 agent waiting (1 possibly stale)")
+        #expect(answerable.rows.map(\.stateText) == ["Waiting · Possibly stale"])
+        #expect(answerable.rows.map(\.phase) == [.attention])
+    }
+
+    @Test func aStaleRequestThatIsNotOnlyAWorkerPermissionStillReadsAsAPrompt() throws {
+        var direct = directPermission("terminal")
+        direct.possiblyStaleDetachedApproval = true
+        #expect(!RowText.isUnconfirmedWorkerPermission(direct, localWaiting: []))
+        let readout = try #require(SessionReadout.make([direct], now: now, home: "/").first)
+        let row = SessionListRow(session: direct, readout: readout, ui: IslandUI(),
+                                 layout: SessionRowLayout(direct, readout: readout, detail: .standard))
+        #expect(row.markPhase == .attention)
+
+        var asking = try permissionSession()
+        let worker = try #require(asking.subagents.first)
+        let request = CodexSubagents.Request(id: worker.id, time: now,
+                                             attention: .init(kind: .question, title: "Which fixture?"),
+                                             briefIdentity: UUID(), possiblyStale: true)
+        asking.replaceCodexSubagents([worker], requests: [request], questions: [],
+                                     possiblyStaleWorkerIDs: [worker.id], at: now)
+        #expect(!RowText.isUnconfirmedWorkerPermission(asking, localWaiting: []))
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(asking.id)
+        let tree = AgentTreeLayout(session: asking, disclosure: disclosure, showsPendingReview: true)
+        #expect(tree.summaryText == "1 agent waiting (1 possibly stale)")
+        #expect(tree.rows.map(\.stateText) == ["Waiting · Possibly stale"])
+        #expect(tree.rows.map(\.phase) == [.attention])
+    }
+
+    @Test(arguments: [
+        ("quiet", true, "2 agents pending review (1 possibly stale) · 1 waiting · 3 working"),
+        ("asker", true, "2 agents pending review · 1 waiting (1 possibly stale) · 3 working"),
+        ("quiet", false, "3 waiting (1 possibly stale) · 3 working"),
+    ])
+    func aStaleCountSitsBesideItsOwnGroup(stale: String, showsPendingReview: Bool, summary: String) throws {
+        var session = try codexRoot(["one", "two", "three", "asker", "fresh", "quiet"].map {
+            ("PreToolUse", $0, bash)
+        })
+        let permission = try #require(permissionSession().attention)
+        let requests = ["asker", "fresh", "quiet"].map { id in
+            CodexSubagents.Request(
+                id: id, time: now,
+                attention: id == "asker" ? .init(kind: .question, title: "Which fixture?") : permission,
+                briefIdentity: UUID(), possiblyStale: id == stale)
+        }
+        session.replaceCodexSubagents(session.subagents, requests: requests, questions: [],
+                                      possiblyStaleWorkerIDs: [stale], at: now)
+        let tree = AgentTreeLayout(session: session, disclosure: .init(), showsPendingReview: showsPendingReview)
+        #expect(tree.summaryText == summary)
+    }
+
+    private var bash: [String: Any] {
+        ["tool_name": "Bash", "tool_use_id": "work", "tool_input": ["command": "swift build"]]
+    }
+
+    private var escalation: [String: Any] {
+        ["tool_name": "Bash", "tool_input": ["command": "git fetch", "sandbox_permissions": "require_escalated"]]
+    }
+
+    private var question: [String: Any] {
+        ["tool_name": "AskUserQuestion", "tool_use_id": "ask",
+         "tool_input": ["questions": [["question": "Which fixture?"]]]]
+    }
+
+    /// A live Codex session after `events`, each from the named worker or, with `nil`, the main thread.
+    private func codexRoot(_ events: [(String, String?, [String: Any])]) throws -> AgentSession {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let start = Date().timeIntervalSince(t0)
+        for (index, event) in ([("SessionStart", nil, [:])] + events).enumerated() {
+            var fields = event.2
+            fields["agent_id"] = event.1
+            fields["turn_id"] = "turn"
+            store.ingest(agentEnvelope(event.0, session: "root", agent: "codex", ts: start + Double(index), extra: fields))
+        }
+        return try #require(store.sessions["root"])
+    }
+
+    private func directPermission(_ id: String) -> AgentSession {
+        var session = AgentSession(id: id, at: now)
+        session.agent = "codex"
+        session.apply("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "git status"]], at: now)
+        return session
+    }
+
+    private func stalePermissionSession() throws -> AgentSession {
+        var session = try permissionSession()
+        let worker = try #require(session.subagents.first)
+        let permission = try #require(session.attention)
+        let request = CodexSubagents.Request(id: worker.id, time: now, attention: permission, briefIdentity: UUID(),
+                                             possiblyStale: true)
+        session.replaceCodexSubagents([worker], requests: [request], questions: [],
+                                      possiblyStaleWorkerIDs: [worker.id], at: now)
+        return session
     }
 
     private func permissionSession() throws -> AgentSession {

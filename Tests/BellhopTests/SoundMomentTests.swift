@@ -48,6 +48,22 @@ private struct Rig {
     func later() { clock.t += 60 }
 
     var played: [String] { output.plays.map { $0.url.deletingPathExtension().lastPathComponent } }
+
+    /// A Codex session whose only open request is a worker's permission.
+    mutating func openWorkerReview() {
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        send("SessionStart", agent: "codex")
+        send("PermissionRequest", agent: "codex", workerAsks("w1"))
+    }
+}
+
+private func workerAsks(_ id: String) -> [String: Any] {
+    ["agent_id": id, "turn_id": "turn", "tool_name": "Bash", "tool_use_id": "call-\(id)",
+     "tool_input": ["command": "git fetch"]]
+}
+
+private func workerQuestion(_ id: String) -> [String: Any] {
+    askQuestion.merging(["agent_id": id, "turn_id": "turn", "tool_use_id": "ask-\(id)"]) { _, worker in worker }
 }
 
 private func sub(_ id: String) -> [String: Any] { ["agent_id": id, "agent_type": "Explore"] }
@@ -243,6 +259,97 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         rig.send("PostToolUse", agent: "codex", tool)
         rig.send("Stop", agent: "codex", ["last_assistant_message": "done"])
         #expect(rig.played == ["Ping", "Pop"])
+    }
+
+    // MARK: Codex worker reviews
+
+    /// `nil` asks from the main thread, a name from a second worker.
+    @Test(arguments: [nil, "w2"] as [String?])
+    func aPendingReviewThatBecomesAPromptPlaysNeedsYouOnce(asker: String?) {
+        var rig = Rig()
+        rig.openWorkerReview()
+        #expect(rig.played == ["Ping"])
+        rig.later()
+        let question = asker.map(workerQuestion) ?? askQuestion
+        rig.send("PermissionRequest", agent: "codex", question)
+        #expect(rig.played == ["Ping", "Ping"])
+        #expect(rig.controller.soundStore.lastSilentSound == nil, "nothing asked for a second sound and was refused")
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", question)
+        #expect(rig.played == ["Ping", "Ping"], "a repeated prompt is not a new escalation")
+    }
+
+    /// A failure stamped before the permission leaves the request open, so the session's phase stays put.
+    @Test(arguments: [false, true])
+    func aPendingReviewThatBecomesAFailurePlaysTheErrorSoundOnce(stampedEarlier: Bool) {
+        var rig = Rig()
+        rig.openWorkerReview()
+        rig.later()
+        rig.store.ingest(agentEnvelope("StopFailure", session: "s", agent: "codex", ts: stampedEarlier ? 1.5 : 3,
+                                       extra: ["error": "rate limited"]))
+        #expect(rig.store.sessions["s"]?.phase == (stampedEarlier ? .attention : .error))
+        #expect(rig.store.sessions["s"]?.phaseForDisplay == .error)
+        #expect(rig.played == ["Ping", "Sosumi"])
+        #expect(rig.controller.soundStore.lastSilentSound == nil)
+    }
+
+    @Test func anotherWorkerPermissionIsNotAnEscalation() {
+        var rig = Rig()
+        rig.openWorkerReview()
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w2"))
+        #expect(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
+        #expect(rig.played == ["Ping"])
+        #expect(rig.controller.soundStore.lastSilentSound == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func anEscalationSoundsButDoesNotPeekWhileDetailsAreHidden(hidden: Bool) {
+        var rig = Rig()
+        if hidden { rig.controller.ui.privacy = .countsOnly }
+        rig.openWorkerReview()
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", askQuestion)
+        #expect(rig.played == ["Ping", "Ping"])
+        #expect(rig.controller.ui.mode == (hidden ? .collapsed : .peek))
+    }
+
+    @Test(arguments: [nil, "w2"] as [String?])
+    func aReplayedEscalationIsSilent(asker: String?) {
+        var rig = Rig()
+        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let events: [(String, [String: Any])] = [
+            ("SessionStart", [:]), ("PermissionRequest", workerAsks("w1")),
+            ("PermissionRequest", asker.map(workerQuestion) ?? askQuestion),
+        ]
+        for (index, event) in events.enumerated() {
+            rig.store.ingest(agentEnvelope(event.0, session: "s", agent: "codex", ts: Double(index + 1),
+                                           extra: event.1), replay: true)
+            rig.later()
+        }
+        #expect(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == false)
+        #expect(rig.played.isEmpty)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func aRestoredPendingReviewIsSilentUntilALiveEscalation() throws {
+        var rig = Rig()
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let spool = home.appendingPathComponent("spool")
+        let time = Date().timeIntervalSince(t0)
+        rig.store.codexHome = home
+        for (offset, name, extra) in [(0.0, "SessionStart", [String: Any]()), (1, "PermissionRequest", workerAsks("w1"))] {
+            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: time + offset, extra: extra),
+                                in: spool, home: home)
+        }
+        rig.store.loadSpool(at: spool)
+        #expect(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
+        #expect(rig.played.isEmpty)
+        rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", agent: "codex", ts: time + 2,
+                                       extra: askQuestion))
+        #expect(rig.played == ["Ping"])
     }
 
     // MARK: Lookups and restore

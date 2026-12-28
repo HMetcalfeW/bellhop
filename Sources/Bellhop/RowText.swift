@@ -4,9 +4,12 @@ import Foundation
 /// rules are testable without building a view.
 enum RowText {
     static let possiblyStale = "Possibly stale"
+    static let pendingReview = "Pending review"
 
-    static func sessionStatus(_ readout: SessionReadout, possiblyStaleApproval: Bool) -> String {
+    static func sessionStatus(_ readout: SessionReadout, possiblyStaleApproval: Bool,
+                              pendingWorkerReview: Bool = false) -> String {
         if possiblyStaleApproval { return possiblyStale }
+        if pendingWorkerReview { return pendingReview }
         switch readout.state {
         case .request(let request):
             return switch request.kind {
@@ -36,14 +39,19 @@ enum RowText {
 
     static func showsGlanceStatus(_ caption: String, section: String?) -> Bool {
         guard caption == section else { return true }
-        return caption != "Working" && caption != "Your turn"
+        return caption != "Working" && caption != "Your turn" && caption != pendingReview
+    }
+
+    /// The heading a row's caption can repeat: a group of nothing but pending reviews is headed as one.
+    static func captionSection(_ group: SessionGroup, localWaiting: Set<String>) -> String {
+        group.sessions.allSatisfy { isPendingWorkerReview($0, localWaiting: localWaiting) } ? pendingReview : group.title
     }
 
     static func sessionActivity(
         _ session: AgentSession, readout: SessionReadout, detail: AppearancePreferences.Detail,
-        showsAgentSummary: Bool = false, pendingWorkerReview: Bool = false
+        showsAgentSummary: Bool = false, unconfirmedWorkerPermission: Bool = false
     ) -> Activity? {
-        if pendingWorkerReview { return glanceActivity(workerReviewActivity(session)) }
+        if unconfirmedWorkerPermission { return glanceActivity(workerReviewActivity(session)) }
         switch readout.state {
         case .request, .needsYou, .failed:
             return glanceActivity(activity(session))
@@ -88,8 +96,14 @@ enum RowText {
         return activity
     }
 
+    /// Worker permissions nobody may ever need to answer, drawn neutrally whether pending or possibly stale.
+    static func isUnconfirmedWorkerPermission(_ session: AgentSession, localWaiting: Set<String>) -> Bool {
+        session.hasOnlyCodexWorkerPermissions && !localWaiting.contains(session.id)
+    }
+
+    /// Unconfirmed and still fresh: what the counts call a pending review.
     static func isPendingWorkerReview(_ session: AgentSession, localWaiting: Set<String>) -> Bool {
-        session.hasOnlyCodexWorkerPermissions && !session.possiblyStaleApproval && !localWaiting.contains(session.id)
+        isUnconfirmedWorkerPermission(session, localWaiting: localWaiting) && !session.possiblyStaleApproval
     }
 
     static func pendingWorkerReviewIDs(in sessions: [AgentSession], localWaiting: Set<String>) -> Set<String> {

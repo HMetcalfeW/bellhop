@@ -831,7 +831,10 @@ final class IslandController: NSObject {
             self.transition(session, from: old)
         }
         store.onWorkerReviewEscalation = { [weak self] session in
-            self?.presentSessionAlert(session, urgent: true)
+            guard let self else { return }
+            // The raw phase stays `.attention`, so `transition` never hears this.
+            self.sounds.play(agent: session.agent, moment: session.phaseForDisplay == .error ? .error : .attention)
+            self.presentSessionAlert(session, urgent: true)
         }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
         store.onReceipt = { [weak self] in
@@ -1471,7 +1474,8 @@ final class IslandController: NSObject {
         }
         if ui.hovering, ui.frozen == nil {
             ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree,
-                                    detail: ui.appearance.preferences.detail, now: wallClock())
+                                    detail: ui.appearance.preferences.detail, now: wallClock(),
+                                    localWaiting: ui.approval.waiting)
         }
     }
 

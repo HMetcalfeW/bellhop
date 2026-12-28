@@ -398,4 +398,16 @@ enum PeekPolicy {
         let pending = RowText.pendingWorkerReviewIDs(in: fresh, localWaiting: localWaiting)
         return WaitingSessions.ids(in: fresh, localWaiting: localWaiting).subtracting(pending)
     }
+
+    /// The peek's bell: a `nil` count draws it bare.
+    struct Bell: Equatable { let count: Int? }
+
+    /// Only a shown session that is itself waiting carries a bell, so another session's prompt is
+    /// never read as this one's.
+    static func peekBell(shown: AgentSession, since: Date?, in sessions: [AgentSession],
+                         localWaiting: Set<String>) -> Bell? {
+        let waiting = peekDecisionIDs(shown: shown, since: since, in: sessions, localWaiting: localWaiting)
+        guard waiting.contains(shown.id) else { return nil }
+        return Bell(count: waiting.count > 1 ? waiting.count : nil)
+    }
 }

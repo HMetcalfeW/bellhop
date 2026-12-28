@@ -419,6 +419,59 @@ import Testing
         #expect(controller.ui.mode == .collapsed)
     }
 
+    private func shell(_ id: String?, _ command: String = "git fetch", escalated: Bool = false) -> [String: Any] {
+        var input: [String: Any] = ["command": command]
+        if escalated { input["sandbox_permissions"] = "require_escalated" }
+        var fields: [String: Any] = ["tool_name": "Bash", "tool_input": input]
+        fields["tool_use_id"] = id
+        return fields
+    }
+
+    @Test(arguments: [false, true])
+    func aCompletionWhoseStartWasNeverSeenClearsOnlyItsOwnRequest(restarted: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let live = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        live.codexHome = h.home
+        live.ingest(h.event("SessionStart", 0, worker: nil))
+        func deliver(_ envelope: [String: Any]) throws { restarted ? try h.save(envelope) : live.ingest(envelope) }
+        func waiting() -> Set<String>? { (restarted ? h.restart() : live).sessions["root"]?.waitingSubagentIDs }
+
+        try deliver(h.event("PermissionRequest", 2, tool: shell(nil, escalated: true)))
+        try deliver(h.event("PostToolUse", 3, tool: shell("other", "git status")))
+        #expect(waiting() == ["worker"])
+        try deliver(h.event("PostToolUse", 4, tool: shell("own")))
+        #expect(waiting() == [])
+    }
+
+    @Test func workerStateSavedWithoutTheNewerKeysStillLoadsItsRequest() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("PreToolUse", 1, tool: shell("first")))
+        try h.save(h.event("PermissionRequest", 2, tool: shell(nil, escalated: true)))
+        try h.save(h.event("PermissionRequest", 2.5, tool: shell(nil, escalated: true)))
+        try h.save(h.event("PreToolUse", 3, tool: shell("second", "ls")))
+        try h.save(h.event("PostToolUse", 4, tool: shell("second", "ls")))
+        let file = h.spool.appendingPathComponent("worker.json")
+        let newer: Set<String> = ["escalatedBashDigest", "startedAt", "repeatedAt"]
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        for key in newer { #expect(saved.contains("\"\(key)\""), "the fixture never wrote \(key)") }
+
+        func strip(_ value: Any) -> Any {
+            if let object = value as? [String: Any] { return object.filter { !newer.contains($0.key) }.mapValues(strip) }
+            if let array = value as? [Any] { return array.map(strip) }
+            return value
+        }
+        let older = strip(try JSONSerialization.jsonObject(with: Data(saved.utf8)))
+        try JSONSerialization.data(withJSONObject: older).write(to: file)
+
+        let restored = try #require(h.restart().sessions["root"])
+        #expect(restored.waitingSubagentIDs == ["worker"])
+        #expect(restored.attention?.title == "Allow Bash?")
+        try h.save(h.event("SubagentStop", 5))
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs == [])
+    }
+
     private func ask(_ text: String) -> [String: Any] {
         ["tool_name": "AskUserQuestion", "tool_use_id": "ask-\(text)",
          "tool_input": ["questions": [["question": text]]]]

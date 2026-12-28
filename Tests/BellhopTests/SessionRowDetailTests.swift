@@ -222,6 +222,48 @@ import Testing
         return withExtendedLifetime(window) { accessibleRowNames(in: host) }
     }
 
+    /// The island as it is drawn, so the flags the list hands to its rows are the ones under test.
+    @MainActor @Test(arguments: [false, true], [false, true])
+    func theListSpeaksAWorkerPermissionAsAPromptOnlyWhenItsCardIsLive(possiblyStale: Bool, liveCard: Bool) async throws {
+        let now = Snapshot.fixtureDate
+        var session = try #require(Snapshot.workerPermissionReviewShot(now: now).store.ordered.first)
+        if possiblyStale {
+            let worker = try #require(session.subagents.first)
+            let request = CodexSubagents.Request(id: worker.id, time: now, attention: try #require(session.attention),
+                                                 briefIdentity: UUID(), possiblyStale: true)
+            session.replaceCodexSubagents([worker], requests: [request], questions: [],
+                                          possiblyStaleWorkerIDs: [worker.id], at: now)
+        }
+        let ui = IslandUI()
+        ui.mode = .expanded
+        ui.agentTree.toggleSession(session.id)
+        if liveCard { ui.approval.waiting = [session.id] }
+        let size = Metrics.bodySize(.expanded, ui, [session], [], now: now)
+        var frames: [TargetFrame] = []
+        let view = ExpandedView(sessions: [session], history: [], ui: ui, now: now, referenceDate: now)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .coordinateSpace(name: IslandSpace.name)
+            .environment(\.bellhopSnapshot, true)
+            .environment(\.accessibilityEnabled, true)
+            .onPreferenceChange(TargetFramesKey.self) { frames = $0 }
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await mainActorWait { frames.contains { $0.target == .jump(session.id) } }
+        let names = withExtendedLifetime(window) { accessibleRowNames(in: host) }
+        func says(_ text: String) -> Bool { names.contains { $0.contains(text) } }
+
+        #expect(says("review-release-branch asks: Allow Bash?") == liveCard)
+        #expect(says("review-release-branch · Bash request in Codex") != liveCard)
+        let stale = possiblyStale ? " (1 possibly stale)" : ""
+        #expect(says("Expanded, 1 agent pending review\(stale)") != liveCard)
+        #expect(says("Expanded, 1 agent waiting\(stale)") == liveCard)
+        #expect(says("Permission") == (liveCard && !possiblyStale))
+        #expect(says("Pending review") != liveCard)
+    }
+
     @Test func onlyRoutineStatusMatchingTheHeadingIsQuiet() {
         #expect(!RowText.showsGlanceStatus("Working", section: "Working"))
         #expect(!RowText.showsGlanceStatus("Your turn", section: "Your turn"))
