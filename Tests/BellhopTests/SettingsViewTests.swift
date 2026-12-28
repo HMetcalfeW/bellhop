@@ -100,7 +100,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .editSlot, .playSlot,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
          .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-         .toggleProviderDetails, .openUsageAndCosts, .openWaitingShortcut,
+         .toggleProviderDetails, .openWaitingShortcut,
          .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
          .requestRestore, .cancelRestore, .confirmRestore:
         true
@@ -333,7 +333,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
 
     @Test func generalAndUsageControlsUseTheScrollingViewport() {
         let rows: [SettingsAction] = [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-                                     .toggleExternalSignals, .openUsageAndCosts, .toggleClaudeUsage, .toggleClaudeCost,
+                                     .toggleExternalSignals, .openPage(.usageAndCosts), .toggleClaudeUsage, .toggleClaudeCost,
                                      .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails,
                                      .openWaitingShortcut]
         for row in rows {
@@ -543,19 +543,20 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         }, ready: Self.hasBack)
     }
 
-    @Test func theUsageDisclosureAndBackStayReachableOnAShortDisplay() async throws {
-        let model = SettingsModel.demo(.general)
+    @Test func usageOpensFromTheScrollingRootAndBackRevealsItsRow() async throws {
+        let model = SettingsModel.demo(.root)
         model.updateSystem {
             $0.claudeUsage = nil
             $0.showClaudeCost = false
         }
-        let disclosure = SettingsAction.openUsageAndCosts
+        let disclosure = SettingsAction.openPage(.usageAndCosts)
+        let about = IslandTarget.settings(.openPage(.about))
         _ = try await controller(for: model, availableHeight: 148, whileMounted: { c, host in
             #expect(!Self.visible(.settings(disclosure), in: c.ui))
-            model.highlight(.openWaitingShortcut)
+            model.highlight(.openPage(.about))
             try await mainActorWait {
                 host.layoutSubtreeIfNeeded()
-                return Self.visible(.settings(.openWaitingShortcut), in: c.ui)
+                return Self.visible(about, in: c.ui)
             }
             let viewport = try #require(c.ui.listRegion)
             let header = CGRect(x: viewport.minX, y: viewport.minY - pxNotch.height,
@@ -576,7 +577,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             c.settingsAction = { model.perform($0) }
             let row = try #require(c.ui.targets.first { $0.target == .settings(disclosure) })
             #expect(row.scrollRegion == .subMode)
-            #expect(row.rect.height == SettingsMetrics.rowHeight)
+            #expect(row.rect.height == SettingsMetrics.playRowHeight)
             let entry = try #require(c.hit(CGPoint(x: row.rect.midX, y: row.rect.midY)))
             #expect(entry == .settings(disclosure))
             c.perform(entry)
@@ -585,23 +586,41 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
                 host.layoutSubtreeIfNeeded()
                 return Self.visible(.settings(.toggleCodexUsage), in: c.ui)
             }
-            let refresh = try #require(c.ui.targets.first { $0.target == .settings(.toggleRefreshUsageWhileIdle) })
-            let outside = CGPoint(x: refresh.rect.midX, y: refresh.rect.midY)
-            #expect(refresh.scrollRegion == .subMode)
+            let details = try #require(c.ui.targets.first { $0.target == .settings(.toggleProviderDetails) })
+            let outside = CGPoint(x: details.rect.midX, y: details.rect.midY)
+            #expect(details.scrollRegion == .subMode)
             #expect(c.ui.listRegion?.contains(outside) == false)
-            #expect(c.hit(outside) != refresh.target)
+            #expect(c.hit(outside) != details.target)
             #expect(frame(of: .toggleClaudeUsage, in: c) == nil, "a checking switch has no target")
             #expect(frame(of: .toggleClaudeCost, in: c) == nil, "cost is unavailable before Claude usage")
             let back = try #require(frame(of: .back, in: c))
             let backAction = try #require(c.hit(CGPoint(x: back.midX, y: back.midY)))
             try #require(backAction == .settings(.back))
             c.perform(backAction)
-            try #require(model.route == .general && model.keyFocus == disclosure)
+            try #require(model.route == .root && model.keyFocus == disclosure)
             try await mainActorWait {
                 host.layoutSubtreeIfNeeded()
                 return Self.visible(.settings(disclosure), in: c.ui)
             }
-            #expect(model.restoresUsageDisclosure)
+            #expect(model.returnedRootRow == .usageAndCosts)
+        }, ready: Self.hasList)
+    }
+
+    @Test func generalScrollsToTheWaitingShortcutWithoutAUsageTarget() async throws {
+        let model = SettingsModel.demo(.general)
+        model.updateSystem { $0.providerDetailsError = SystemRows.providerDetailsRevokeError }
+        let shortcut = IslandTarget.settings(.openWaitingShortcut)
+        _ = try await controller(for: model, availableHeight: 148, whileMounted: { c, host in
+            #expect(!Self.visible(shortcut, in: c.ui))
+            model.highlight(.openWaitingShortcut)
+            try await mainActorWait {
+                host.layoutSubtreeIfNeeded()
+                return Self.visible(shortcut, in: c.ui)
+            }
+            let listTargets = c.ui.targets.filter { $0.scrollRegion == .subMode }
+            #expect(Set(listTargets.map(\.target)) == Set(model.keyRows.map(IslandTarget.settings)))
+            let row = try #require(listTargets.first { $0.target == shortcut })
+            #expect(c.hit(CGPoint(x: row.rect.midX, y: row.rect.midY)) == shortcut)
         }, ready: Self.hasList)
     }
 

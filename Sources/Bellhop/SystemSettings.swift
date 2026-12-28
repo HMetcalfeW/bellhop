@@ -306,7 +306,6 @@ enum SystemRows {
                          palette: AppearancePreferences.Palette = .classic) -> [RootRow] {
         let hooks = hooksSummary(state)
         let sounds = state.soundsOn ? (state.soundsAtZero ? "Muted" : "\(state.soundVolumePercent)%") : "Off"
-        let usage = usageSummary(state, showCostStatus: true)
         let about = if case .install = state.updateIntent { "Update available" } else { state.version }
         return [
             RootRow(kind: .appearance, title: "Appearance", symbol: "circle.lefthalf.filled", tile: .neutral,
@@ -322,8 +321,7 @@ enum SystemRows {
                     value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
                     value: nil, dot: nil),
-            RootRow(kind: .usageAndCosts, title: usageTitle, symbol: "chart.bar.xaxis", tile: .neutral,
-                    value: usage.text, dot: usage.needsAttention ? .red : nil),
+            usageRootRow(state),
             RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
                     value: about, dot: nil),
         ]
@@ -715,16 +713,15 @@ enum SystemRows {
         }
     }
 
-    static func usageSummary(_ state: SystemSettingsState, showCostStatus: Bool = false) -> (text: String, needsAttention: Bool) {
+    static func usageRootRow(_ state: SystemSettingsState) -> RootRow {
         let rows = usageRows(state)
         let count = rows.count(where: \.on)
         let usage = count == 0 ? "Off" : count == 1 ? "1 agent" : "\(count) agents"
         let needsAttention = state.providerDetailsError != nil || rows.contains { $0.error != nil }
             || (claudeCostAvailable(state) && state.claudeCostError != nil)
-        if showCostStatus {
-            return (usage + (state.showClaudeCost ? " · Estimates on" : " · Estimates off"), needsAttention)
-        }
-        return (needsAttention ? usage + " · Needs attention" : usage, needsAttention)
+        let estimates = state.showClaudeCost ? "Estimates on" : "Estimates off"
+        return RootRow(kind: .usageAndCosts, title: usageTitle, symbol: "chart.bar.xaxis", tile: .neutral,
+                       value: "\(usage) · \(estimates)", dot: needsAttention ? .red : nil)
     }
 
     /// An existing opt-in remains revocable even if the registry no longer offers Claude usage.

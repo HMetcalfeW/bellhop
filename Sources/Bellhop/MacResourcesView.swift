@@ -39,6 +39,8 @@ final class MacResourceMonitor {
 }
 
 struct MacResourceDisplay {
+    static let diskIOShare = "share of bytes read and written across measured agents"
+
     struct Metric {
         enum Missing: String {
             case unavailable = "no current reading"
@@ -90,9 +92,11 @@ struct MacResourceDisplay {
 
         var metrics: [Metric] {
             let awaitingInterval: Metric.Missing = isMeasuring ? .measuring : .unavailable
+            let diskLabel = reading?.diskIO == nil
+                ? "Disk input and output" : "Disk input and output, \(MacResourceDisplay.diskIOShare)"
             return [Metric(label: "CPU", value: reading?.cpu, missing: awaitingInterval),
                     Metric(label: "Memory", value: reading?.memory, accessibilityLabel: "Estimated memory footprint"),
-                    Metric(label: "Disk I/O", value: reading?.diskIO, accessibilityLabel: "Disk input and output",
+                    Metric(label: "Disk I/O", value: reading?.diskIO, accessibilityLabel: diskLabel,
                            missing: reading?.diskIOIdle == true ? .idle : awaitingInterval)]
         }
 
@@ -131,39 +135,43 @@ struct MacResourceDisplay {
 }
 
 struct MacResourcesView: View {
+    static let activityHelp = "Agent CPU is a share of total Mac CPU capacity. "
+        + "Agent memory is an estimated share of total RAM. Disk I/O is a \(MacResourceDisplay.diskIOShare)."
     let fixture: MacResourceReading?
     let makeSample: MacResourceMonitor.Factory?
+    var storage: StorageWatchView?
+    var storageFirst = false
+    var concern: MacUsageConcern?
+    var detailsExpanded = false
+    var hasDetailsControl = false
+    var highlighted: IslandTarget?
+    var compact = false
     @State private var monitor = MacResourceMonitor()
     @Environment(\.locale) private var locale
     @Environment(\.bellhopSnapshot) private var snapshot
-    private let metricWidth: CGFloat = 60
+    private let metricWidth: CGFloat = 62
 
     var body: some View {
         let unavailable = MacResourceReading(cpu: nil, memory: nil, diskUsed: nil, agents: nil)
         let display = MacResourceDisplay(reading: fixture ?? (makeSample == nil || snapshot ? unavailable : monitor.reading))
-        VStack(alignment: .leading, spacing: 8) {
-            Text("This Mac")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.text1)
-                .accessibilityAddTraits(.isHeader)
-            HStack(spacing: 18) {
-                ForEach(display.mac, id: \.label) { metric in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(metric.label).foregroundStyle(Theme.text2)
-                        value(metric)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(metric.spoken(locale: locale))
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            if storageFirst, let storage {
+                storage
+                Hairline(leading: 0, trailing: 0).accessibilityHidden(true)
             }
-            agentTable(display)
-            Text("Agent CPU and estimated memory footprints use Mac totals. Disk I/O is a share of measured agent bytes.")
-                .foregroundStyle(Theme.text2)
-                .fixedSize(horizontal: false, vertical: true)
+            summary(display)
+                .padding(.top, compact ? 10 : 13)
+                .padding(.bottom, compact ? 11 : 16)
+            if !storageFirst, let storage {
+                Hairline(leading: 0, trailing: 0).accessibilityHidden(true)
+                storage
+                Hairline(leading: 0, trailing: 0).accessibilityHidden(true)
+            }
+            activity(display)
+                .padding(.top, compact ? 9 : 13)
+                .padding(.bottom, compact ? 8 : 11)
         }
         .font(.system(size: 11))
-        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .task {
             if !snapshot, fixture == nil, let makeSample {
@@ -172,23 +180,118 @@ struct MacResourcesView: View {
         }
     }
 
+    private func summary(_ display: MacResourceDisplay) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 20) {
+                ForEach(display.mac, id: \.label) { metric in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(metric.label)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.text2)
+                        value(metric)
+                            .font(.system(size: 23, weight: .semibold))
+                        track(metric.known.map { $0 / 100 })
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(metric.spoken(locale: locale))
+                }
+            }
+            if let concern, !concern.opensStorage {
+                Text(concern.detail(locale: locale))
+                    .foregroundStyle(Theme.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func track(_ fraction: Double?) -> some View {
+        GeometryReader { proxy in
+            if let fraction {
+                Capsule().fill(Theme.hairline)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(Theme.text2).frame(width: proxy.size.width * fraction)
+                    }
+            }
+        }
+        .frame(height: 2)
+        .accessibilityHidden(true)
+    }
+
+    private func activity(_ display: MacResourceDisplay) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if compact {
+                agentTable(display)
+                if detailsExpanded { activityHelpText }
+            } else {
+                HStack(spacing: 6) {
+                    activityHeading(display)
+                    Spacer(minLength: 0)
+                    if hasDetailsControl { infoControl }
+                }
+                if detailsExpanded { activityHelpText }
+                agentTable(display)
+            }
+        }
+        .help(Self.activityHelp)
+    }
+
+    private func activityHeading(_ display: MacResourceDisplay) -> some View {
+        HStack(spacing: 6) {
+            Text("Agent activity")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityHint(Self.activityHelp)
+            if let status = display.status {
+                Text(status).foregroundStyle(Theme.text2)
+            }
+        }
+    }
+
+    private var activityHelpText: some View {
+        Text(Self.activityHelp)
+            .foregroundStyle(Theme.text2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var infoControl: some View {
+        let target = IslandTarget.usage(.resourceDetails)
+        return Image(systemName: "info.circle")
+            .font(.system(size: 13))
+            .foregroundStyle(Theme.text2)
+            .frame(width: 24, height: 24)
+            .background(HoverFill(hot: highlighted == target || detailsExpanded, radius: 6))
+            .islandTarget(target)
+            .accessibilityLabel("About agent activity")
+            .accessibilityValue(detailsExpanded ? "Expanded" : "Collapsed")
+            .accessibilityHint(Self.activityHelp)
+            .id(target)
+    }
+
     private func agentTable(_ display: MacResourceDisplay) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
-                HStack(spacing: 8) {
+                if compact {
+                    HStack(spacing: 6) {
+                        activityHeading(display)
+                        if hasDetailsControl { infoControl }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
                     Text("Agent").fontWeight(.medium)
-                    if let status = display.status { Text(status) }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityHidden(true)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 ForEach(["CPU", "Memory", "Disk I/O"], id: \.self) { label in
                     Text(label).fontWeight(.medium)
                         .frame(width: metricWidth, alignment: .trailing)
+                        .accessibilityHidden(true)
                 }
             }
             .lineLimit(1)
-            .frame(height: 20)
+            .frame(height: compact ? 24 : 21)
             .foregroundStyle(Theme.text2)
-            .accessibilityHidden(true)
             Hairline(leading: 0, trailing: 0)
                 .accessibilityHidden(true)
             ForEach(display.rows) { row in
@@ -200,12 +303,14 @@ struct MacResourcesView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    ForEach(row.metrics, id: \.label) { metric in
-                        value(metric).frame(width: metricWidth, alignment: .trailing)
+                    if !compact || row.status != .notDetected {
+                        ForEach(row.metrics, id: \.label) { metric in
+                            value(metric).frame(width: metricWidth, alignment: .trailing)
+                        }
                     }
                 }
                 .lineLimit(1)
-                .frame(height: 20)
+                .frame(height: 21)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(row.agent.name)
                 .accessibilityValue(row.spoken(locale: locale))

@@ -122,12 +122,13 @@ import Testing
         #expect(UsageLabel.detail(agy, now: clock) == "Stale · 1h ago")
     }
 
-    @Test func usageReadingsPanelShowsCurrentQuotasAndAllThreeAgentResources() throws {
+    @Test func planFixtureShowsCurrentQuotasForAllThreeProviders() throws {
         let fixtures = soundTempDir("snapshot-usage")
         defer { try? FileManager.default.removeItem(at: fixtures) }
         let clock = Snapshot.fixtureDate.addingTimeInterval(75)
         let panel = Snapshot.usageReadingsPanel(now: clock, support: fixtures)
         #expect(panel.now == clock)
+        #expect(!panel.showsMacResources && panel.resourceSnapshot == nil)
         #expect(panel.usage.stripLines(now: clock) == [.claude, .codex, .agy])
         #expect(UsageSource.allCases.allSatisfy { panel.usage.summary(for: $0, now: clock).status == .fresh })
 
@@ -136,11 +137,31 @@ import Testing
         #expect(agy.windows.map(\.minutes) == [300, 10_080])
         #expect(agy.windows.map(\.remainingPercent) == [48, 74])
         #expect(agy.windows.map(\.resetsAt) == [clock.addingTimeInterval(10_200), clock.addingTimeInterval(345_600)])
+    }
 
-        let agents = try #require(panel.resourceSnapshot?.agents)
+    @Test func macOverviewFixtureShowsResourceReadingsForAllThreeAgents() throws {
+        let agents = try #require(Snapshot.macOverviewReading.agents)
         #expect(agents.map(\.agent) == [.claude, .codex, .agy])
         #expect(agents.allSatisfy { ($0.cpu ?? 0) > 0 && ($0.memory ?? 0) > 0 && ($0.diskIO ?? 0) > 0 })
         #expect(agents.compactMap(\.diskIO).reduce(0, +) == 100)
+    }
+
+    @Test func storageFixtureReservesExpandedSpaceAndHonorsTheShortScreenCap() {
+        let now = Snapshot.fixtureDate
+        let usage = Snapshot.demoUsage(.threeLines, now: now, support: TestEnv.support)
+        let expanded = Snapshot.storageShotUI(usage: usage, content: .off, reading: Snapshot.macOverviewReading,
+                                              concern: .folderGrowth, sort: .growth, onGlance: false, now: now)
+        #expect(expanded.destination == .macResources && expanded.usageStorageExpanded)
+        #expect(expanded.usageStorageSort == .growth)
+        #expect(Metrics.usageDetailHeight(expanded, now: now) == Metrics.usagePageHeight)
+
+        expanded.availableSettingsHeight = 233
+        #expect(Metrics.usageDetailHeight(expanded, now: now) == 233 - Metrics.footer)
+
+        let glance = Snapshot.storageShotUI(usage: usage, content: .off, reading: Snapshot.macOverviewReading,
+                                            concern: .folderGrowth, sort: .growth, onGlance: true, now: now)
+        #expect(glance.destination == .glance && !glance.usageStorageExpanded)
+        #expect(glance.usageConcern(now: now) == .folderGrowth)
     }
 
     /// The clock is years before both the fixture date and any real run of this test, so a sample

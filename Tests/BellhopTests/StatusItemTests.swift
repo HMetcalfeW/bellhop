@@ -285,11 +285,11 @@ private final class FakeStatusItem: StatusItemPresenting {
         let notice = IslandTarget.notice(.restart)
         let summary = IslandTarget.agentTree("root")
         let worker = IslandTarget.agentNode(session: "root", agent: "worker")
-        #expect(controller.keyRows() == [notice, .jump("root"), summary, .openUsage])
+        #expect(controller.keyRows() == [notice, .jump("root"), summary, .openUsage, .openMacResources])
         controller.perform(summary)
-        #expect(controller.keyRows() == [notice, .jump("root"), summary, worker, .openUsage])
+        #expect(controller.keyRows() == [notice, .jump("root"), summary, worker, .openUsage, .openMacResources])
         controller.clearNotice(.restartAfterUpdate)
-        #expect(controller.keyRows() == [.jump("root"), summary, worker, .openUsage])
+        #expect(controller.keyRows() == [.jump("root"), summary, worker, .openUsage, .openMacResources])
         #expect(controller.ui.mode == .expanded)
     }
 

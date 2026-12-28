@@ -41,8 +41,8 @@ enum SettingsRoute: Equatable {
     var depth: Int {
         switch self {
         case .root: 1
-        case .main, .phone, .hooks, .smart, .general, .appearance, .about: 2
-        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent, .usageAndCosts: 3
+        case .main, .phone, .hooks, .smart, .general, .usageAndCosts, .appearance, .about: 2
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         case .agents(let route):
             switch route {
@@ -146,7 +146,6 @@ enum SettingsAction: Hashable {
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests, toggleExternalSignals
     case toggleClaudeUsage, toggleClaudeCost, toggleCodexUsage, toggleAgyUsage, toggleRefreshUsageWhileIdle
     case toggleProviderDetails
-    case openUsageAndCosts
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, openFeedback, quit
     // About's Updates group.
@@ -187,7 +186,7 @@ enum SettingsAction: Hashable {
              .editSlot, .playSlot,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage,
-             .toggleRefreshUsageWhileIdle, .toggleProviderDetails, .openUsageAndCosts, .openWaitingShortcut,
+             .toggleRefreshUsageWhileIdle, .toggleProviderDetails, .openWaitingShortcut,
              .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
              .requestRestore, .cancelRestore, .confirmRestore:
             true
@@ -221,7 +220,7 @@ enum SettingsAction: Hashable {
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-             .toggleProviderDetails, .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .openFeedback, .quit,
+             .toggleProviderDetails, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .openFeedback, .quit,
              .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
             true
         case .agents(let action): action.isRow
@@ -238,7 +237,7 @@ enum SettingsAction: Hashable {
     /// The row opens a page or a list: Right performs it.
     var hasChevron: Bool {
         switch self {
-        case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openUsageAndCosts, .openWaitingShortcut: true
+        case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
         case .smart(.openModel), .smart(.openSent): true
         case .phone(.setup), .phone(.subscription), .phone(.moments): true
         case .agents(let action): action.hasChevron
@@ -293,7 +292,7 @@ enum SettingsLayout {
     static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
     static let generalGroupGap: CGFloat = 16
-    static let general = SettingsMetrics.pageInset + 8 * SettingsMetrics.rowHeight + 2 * generalGroupGap
+    static let general = SettingsMetrics.pageInset + 7 * SettingsMetrics.rowHeight + 2 * generalGroupGap
         + SettingsMetrics.pageFoot
     static let usageDetailRow: CGFloat = 54
     private static let usageGroupHeight = generalGroupGap + SettingsMetrics.rowHeight + footerGap + footerLineHeight

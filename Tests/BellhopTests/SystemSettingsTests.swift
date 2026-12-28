@@ -717,7 +717,6 @@ private let updateFailed = HookState.updateFailed
         let warning = try #require(SystemRows.rootRows(s).first { $0.kind == .usageAndCosts })
         #expect(warning.value == enabled.value && warning.dot == .red)
         #expect(warning.accessibilityValue == "2 agents · Estimates on · Needs attention")
-        #expect(SystemRows.usageSummary(s).text == "2 agents · Needs attention")
     }
 
     @Test func hooksCarriesTheSummaryAndItsDot() throws {

@@ -118,7 +118,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func openingUsageFromTheRootReturnsToTheSameDisclosure() {
+    @Test func returningFromUsageRestoresTheRootRowUntilTheNextNavigation() {
         let log = EffectLog()
         let model = opened(log)
         let row = SettingsAction.openPage(.usageAndCosts)
@@ -128,14 +128,19 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .usageAndCosts)
         model.perform(.back)
         #expect(model.route == .root && model.keyFocus == row && model.reveal == row)
-        #expect(model.returnedRootRow == .usageAndCosts && !model.restoresUsageDisclosure)
+        #expect(model.returnedRootRow == .usageAndCosts)
         #expect(log.list == opening)
 
         model.perform(.openPage(.general))
         #expect(model.returnedRootRow == nil)
-        model.perform(.openUsageAndCosts)
+        model.perform(row)
+        #expect(model.route == .general, "a stale root action cannot open Usage from General")
+        #expect(!model.keyRows.contains(row))
+
         model.perform(.back)
-        #expect(model.route == .general && model.restoresUsageDisclosure)
+        model.islandClosed()
+        model.perform(row)
+        #expect(model.route == .root && !model.isShown, "the closed root cannot accept a stale action")
     }
 
     @Test func backFromTheRootClosesSettings() {
@@ -906,7 +911,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list == before, "no effect is asked for")
         #expect(model.systemState.showPullRequests, "the stored preference is left alone")
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleExternalSignals,
-                                  .openUsageAndCosts, .openWaitingShortcut])
+                                  .openWaitingShortcut])
     }
 
     @Test func theSwitchDoesNothingOffTheGeneralPage() {
@@ -945,7 +950,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func theGeneralPageFitsItsGroups() {
         #expect(SettingsLayout.general < SettingsLayout.full)
-        #expect(SettingsLayout.general == SettingsMetrics.pageInset + 8 * SettingsMetrics.rowHeight
+        #expect(SettingsLayout.general == SettingsMetrics.pageInset + 7 * SettingsMetrics.rowHeight
                 + 2 * SettingsLayout.generalGroupGap + SettingsMetrics.pageFoot)
     }
 
@@ -1094,12 +1099,12 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-                                  .toggleExternalSignals, .openUsageAndCosts, .openWaitingShortcut])
-        model.perform(.openUsageAndCosts)
+                                  .toggleExternalSignals, .openWaitingShortcut])
+        model.perform(.back)
+        model.perform(.openPage(.usageAndCosts))
         #expect(model.keyRows == [.toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
         model.updateSystem { $0.claudeUsage = .absent }
         #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
-        model.perform(.back)
         model.perform(.back)
         model.perform(.openPage(.about))
         #expect(model.keyRows == [.openRepository, .openFeedback, .quit])
@@ -2128,43 +2133,36 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.ui.newTaskOpen && rig.controller.newTaskModel.prompt == "Keep this draft")
     }
 
-    @Test func usageAndCostsFollowsTabOrderAndBackReturnsToTheDisclosure() {
+    @Test func generalTabsFromExternalSignalsToTheWaitingShortcut() {
         let rig = Rig()
         rig.gear()
         rig.go(.general)
-        rig.model.updateSystem { $0.githubCLIFound = false; $0.claudeUsage = nil }
+        rig.model.updateSystem { $0.githubCLIFound = false }
         for action in [SettingsAction.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleExternalSignals,
-                       .openUsageAndCosts] {
+                       .openWaitingShortcut] {
             rig.press(.tab(1))
             #expect(rig.model.keyFocus == action)
         }
         rig.press(.right)
-        #expect(rig.model.route == .usageAndCosts)
-        #expect(rig.model.pageTitle == "Usage & Costs")
-        rig.press(.tab(1))
-        #expect(rig.model.keyFocus == .toggleCodexUsage, "Tab skips the checking provider")
-        rig.press(.tab(1))
-        #expect(rig.model.keyFocus == .toggleRefreshUsageWhileIdle)
-        rig.press(.tab(1))
-        #expect(rig.model.keyFocus == .toggleProviderDetails)
+        #expect(rig.model.route == .waitingShortcut)
         rig.press(.left)
         #expect(rig.model.route == .general)
-        #expect(rig.model.keyFocus == .openUsageAndCosts)
-        #expect(rig.model.reveal == .openUsageAndCosts)
-        rig.press(.tab(1))
-        #expect(rig.model.keyFocus == .openWaitingShortcut)
     }
 
     @Test func usageAndCostsOpensFromTheRootAndLeftReturnsToItsRow() {
         let rig = Rig()
         rig.gear()
         let usage = SettingsAction.openPage(.usageAndCosts)
+        rig.model.updateSystem { $0.claudeUsage = nil }
         rig.press(.move(1), times: 8)
         #expect(rig.model.keyFocus == usage)
         rig.press(.right)
         #expect(rig.model.route == .usageAndCosts && rig.model.direction.forward)
-        rig.press(.tab(1))
-        #expect(rig.model.keyFocus != nil, "the page takes keyboard focus before Back")
+        #expect(rig.model.pageTitle == "Usage & Costs")
+        for action in [SettingsAction.toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails] {
+            rig.press(.tab(1))
+            #expect(rig.model.keyFocus == action, "Tab skips the checking provider")
+        }
         rig.press(.left)
         #expect(rig.model.route == .root && !rig.model.direction.forward)
         #expect(rig.model.keyFocus == usage && rig.model.reveal == usage)

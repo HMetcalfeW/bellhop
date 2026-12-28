@@ -265,12 +265,10 @@ final class SettingsModel {
     private var lightDraft: AppearancePreferences.Light?
     private var appearanceReturnFocus = false
     private var usageReturnFocus = false
-    private var usageOpenedFromRoot = false
     /// An Agents page was opened while the keyboard was in use: Back gives the row that opened it the focus.
     private var agentsReturnFocus = false
     /// The Agents row Back returned to, for VoiceOver to land on.
     private(set) var returnedAgentsRow: AgentsAction?
-    private(set) var restoresUsageDisclosure = false
     private(set) var returnedRootRow: RootRowKind?
     private(set) var customGradientDraft: CustomGradientDraft?
     private(set) var customFieldFocus: CustomGradientStop?
@@ -535,7 +533,7 @@ final class SettingsModel {
              .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
              .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails,
-             .openUsageAndCosts, .openWaitingShortcut, .setWaitingShortcut,
+             .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .openFeedback, .quit,
              .update, .toggleUpdateChecks, .openReleases, .requestRestore, .cancelRestore, .confirmRestore:
             let before = pageHeight
@@ -573,16 +571,8 @@ final class SettingsModel {
                 if step == .back { go(.main) } else { perform(step) }
             case .waitingShortcut: go(.general)
             case .usageAndCosts:
-                let restoreKeyboardFocus = usageReturnFocus || keyFocus != nil
-                if usageOpenedFromRoot {
-                    backToRoot(from: .usageAndCosts, restoringKeyFocus: restoreKeyboardFocus)
-                } else {
-                    go(.general)
-                    reveal = .openUsageAndCosts
-                    if restoreKeyboardFocus { keyFocus = .openUsageAndCosts }
-                }
+                backToRoot(from: .usageAndCosts, restoringKeyFocus: usageReturnFocus || keyFocus != nil)
                 usageReturnFocus = false
-                usageOpenedFromRoot = false
             case .appearance:
                 backToRoot(from: .appearance, restoringKeyFocus: appearanceReturnFocus)
                 appearanceReturnFocus = false
@@ -824,7 +814,7 @@ final class SettingsModel {
         dismissClipDeletion()
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
-        restoresUsageDisclosure = false
+        usageReturnFocus = false
         returnedRootRow = nil
         returnedAgentsRow = nil
         agentsReturnFocus = false
@@ -971,7 +961,6 @@ final class SettingsModel {
         if wasPrivate && !isPrivate { MainActor.assumeIsolated { phone.clearPairing() } }
         if r == .root || r == nil { phone.clearPageFeedback() }
         direction.forward = !isShown || (r?.depth ?? 0) >= (route?.depth ?? 0)
-        restoresUsageDisclosure = route == .usageAndCosts && r == .general
         returnedRootRow = nil
         returnedAgentsRow = nil
         route = r
@@ -1098,12 +1087,9 @@ extension SettingsModel {
         if a.requiresOpenAbout, !isShown || route != .about { return }
         switch a {
         case .openPage(let kind):
-            guard route == .root else { return }
+            guard isShown, route == .root else { return }
             appearanceReturnFocus = kind == .appearance && keyFocus == a
-            if kind == .usageAndCosts {
-                usageOpenedFromRoot = true
-                usageReturnFocus = keyFocus == a
-            }
+            usageReturnFocus = kind == .usageAndCosts && keyFocus == a
             go(kind.route)
             if kind == .agents {
                 agentsReturnFocus = false
@@ -1156,36 +1142,31 @@ extension SettingsModel {
             guard route == .general else { return }
             system.showExternalSignals.toggle()
             effect(.setShowExternalSignals(system.showExternalSignals))
-        case .openUsageAndCosts:
-            guard route == .general else { return }
-            usageOpenedFromRoot = false
-            usageReturnFocus = keyFocus == a
-            go(.usageAndCosts)
         case .toggleClaudeUsage:
             // The switch shows what is installed, so it moves when the answer arrives, not on the click.
-            guard route == .usageAndCosts, keyRows.contains(a), let status = system.claudeUsage else { return }
+            guard isShown, route == .usageAndCosts, keyRows.contains(a), let status = system.claudeUsage else { return }
             system.claudeUsageBusy = true
             system.claudeUsageError = nil
             effect(.setClaudeUsage(status != .installed))
         case .toggleClaudeCost:
-            guard route == .usageAndCosts, keyRows.contains(a) else { return }
+            guard isShown, route == .usageAndCosts, keyRows.contains(a) else { return }
             system.showClaudeCost.toggle()
             effect(.setShowClaudeCost(system.showClaudeCost))
         case .toggleAgyUsage:
-            guard route == .usageAndCosts, keyRows.contains(a), let status = system.agyUsage else { return }
+            guard isShown, route == .usageAndCosts, keyRows.contains(a), let status = system.agyUsage else { return }
             system.agyUsageBusy = true
             system.agyUsageError = nil
             effect(.setAgyUsage(status != .installed))
         case .toggleCodexUsage:
-            guard route == .usageAndCosts, keyRows.contains(a) else { return }
+            guard isShown, route == .usageAndCosts, keyRows.contains(a) else { return }
             system.showCodexUsage.toggle()
             effect(.setShowCodexUsage(system.showCodexUsage))
         case .toggleRefreshUsageWhileIdle:
-            guard route == .usageAndCosts else { return }
+            guard isShown, route == .usageAndCosts else { return }
             system.refreshUsageWhileIdle.toggle()
             effect(.setRefreshUsageWhileIdle(system.refreshUsageWhileIdle))
         case .toggleProviderDetails:
-            guard route == .usageAndCosts else { return }
+            guard isShown, route == .usageAndCosts else { return }
             system.showProviderDetails.toggle()
             effect(.setShowProviderDetails(system.showProviderDetails))
         case .openWaitingShortcut:
@@ -1549,7 +1530,7 @@ extension SettingsModel {
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
                 + (system.githubCLIFound ? [.togglePullRequests] : [])
-                + [.toggleExternalSignals, .openUsageAndCosts, .openWaitingShortcut]
+                + [.toggleExternalSignals, .openWaitingShortcut]
         case .usageAndCosts:
             SystemRows.usageRows(systemState).filter(\.enabled).compactMap(\.action)
                 + [.toggleRefreshUsageWhileIdle, .toggleProviderDetails]
@@ -2752,7 +2733,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     // The restore verifier accepts up to 32 build digits.
     private static let demoLongPrevious = RestoreTarget(version: Snapshot.longUpdateOffer.version, build: String(repeating: "8", count: 32), id: UUID())
 
-    case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
+    case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem", rootUsageAttention = "root-usage-attention"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
@@ -2761,8 +2742,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
          hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted",
          hooksApprovalTrustUnknown = "hooks-approval-trust-unknown", hooksApprovalReload = "hooks-approval-reload",
          hooksOverflow = "hooks-overflow", hooksAntigravityApproval = "hooks-antigravity-approval"
-    case general, generalUsageAttention = "general-usage-attention",
-         generalMissingGitHubCLI = "general-without-github-cli"
+    case general, generalMissingGitHubCLI = "general-without-github-cli"
     case usageOff = "usage-and-costs-off", usageClaudeError = "usage-and-costs-claude-error",
          usageChecking = "usage-and-costs-checking", usageThreeProviders = "usage-and-costs-three-providers",
          usageAgyOff = "usage-and-costs-agy-off", usageAgyError = "usage-and-costs-agy-error"
@@ -2783,12 +2763,12 @@ enum SettingsMenuDemoState: String, CaseIterable {
 
     var route: SettingsRoute {
         switch self {
-        case .root, .rootHover, .rootHooksProblem: .root
+        case .root, .rootHover, .rootHooksProblem, .rootUsageAttention: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
              .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted, .hooksOverflow,
              .hooksApprovalTrustUnknown, .hooksApprovalReload, .hooksAntigravityApproval: .hooks
-        case .general, .generalUsageAttention, .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .general
+        case .general, .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .general
         case .usageOff, .usageClaudeError, .usageChecking, .usageThreeProviders, .usageAgyOff, .usageAgyError,
              .usageProviderDetailsOn, .usageProviderDetailsRevokeFailed: .usageAndCosts
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -2826,17 +2806,17 @@ enum SettingsMenuDemoState: String, CaseIterable {
                 s.hooks[.codex] = HookState(condition: .needsReload)
                 return s
             }()
-        case .general: Self.usageThreeProviders.system
+        case .general:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.showExternalSignals = true; return s }()
         case .generalMissingGitHubCLI:
             { var s = SystemSettingsState.healthy; s.githubCLIFound = false; return s }()
-        case .generalUsageAttention: Self.usageClaudeError.system
         case .usageOff:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .absent
               s.showCodexUsage = false; return s }()
         case .usageChecking:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
         case .generalHotKeyInUse:
-            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true
               s.shortcuts.openIslandAvailable = false; return s }()
         case .waitingShortcutUnavailable:
             { var s = SystemSettingsState.healthy; s.shortcuts.unavailable = .controlOptionShiftJ; return s }()
@@ -2858,7 +2838,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
             { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
               s.agyUsage = .custom
               s.agyUsageError = SystemRows.agyUsageError(status: .custom, installing: true); return s }()
-        case .usageClaudeError:
+        case .rootUsageAttention, .usageClaudeError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
         case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .aboutSource: .healthy
@@ -2888,8 +2868,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general, .generalUsageAttention: .openUsageAndCosts
-        case .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .toggleHoverOpen
+        case .rootUsageAttention: .openPage(.usageAndCosts)
+        case .general, .generalMissingGitHubCLI, .generalLoginError, .generalHotKeyInUse: .toggleHoverOpen
         case .about: .openRepository
         case .aboutUpdateHover: .update(.install(Snapshot.updateOffer))
         default: nil
