@@ -39,8 +39,15 @@ git_in() {
     -c commit.gpgsign=false -c tag.gpgsign=false "$@"
 }
 git_in "$template" init -q
+# A copy of this repository can meet the lock that detached maintenance creates and removes.
+git_in "$template" config maintenance.auto false
 git_in "$template" add -A
-git_in "$template" commit -q -m 'Fixture release source'
+GIT_TRACE="$test_dir/commit.trace" git_in "$template" commit -q -m 'Fixture release source'
+grep -Fq 'built-in: git commit' "$test_dir/commit.trace" &&
+  ! grep -Fq 'maintenance run' "$test_dir/commit.trace" || {
+  echo 'The fixture commit was not traced, or it started git maintenance.' >&2
+  exit 1
+}
 head_sha="$(git_in "$template" rev-parse HEAD)"
 
 # Two tiny thin binaries, so one case can run the script's own lipo calls against the real lipo.

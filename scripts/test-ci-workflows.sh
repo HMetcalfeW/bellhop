@@ -829,11 +829,15 @@ decide_in() {
 }
 pr="$TMP/decide-repo"
 git init -q -b main "$pr"
+# A copy of this repo can meet the lock that detached maintenance creates and removes.
+git -C "$pr" config maintenance.auto false
 mkdir -p "$pr/scripts" "$pr/Sources" "$pr/docs"
 cp "$ROOT/scripts/ci-changes.sh" "$pr/scripts/ci-changes.sh"
 echo a > "$pr/Sources/a.swift"; echo d > "$pr/docs/TODO.md"; echo r > "$pr/README.md"
 git -C "$pr" add -A
-git -C "$pr" commit -q -m base
+GIT_TRACE="$TMP/commit.trace" git -C "$pr" commit -q -m base
+check "the trace recorded the commit in the throwaway repo" grep -Fq 'built-in: git commit' "$TMP/commit.trace"
+check_not "a commit in the throwaway repo starts no maintenance run" grep -Fq 'maintenance run' "$TMP/commit.trace"
 # make_merge FILE: a PR branch that edits FILE, merged into main with a merge commit, as the
 # pull_request checkout is.
 make_merge() {
