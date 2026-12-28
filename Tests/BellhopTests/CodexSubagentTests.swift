@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SwiftUI
 import Testing
 @testable import Bellhop
 @testable import BellhopSupport
@@ -832,6 +833,64 @@ import Testing
         #expect(PeekPolicy.trailing(for: fresh, waiting: false, count: 1) == .elapsed)
         #expect(PeekPolicy.trailing(for: fresh, waiting: false, count: 2) == .nothing)
         #expect(PeekPolicy.spokenStatus(for: fresh, waiting: false) == nil)
+    }
+
+    /// The newest request is a transferred approval gone quiet, and another worker's older plan is what
+    /// the island shows: nothing on screen is stale. Restored, the hidden approval has lost its command.
+    @MainActor @Test(arguments: [false, true])
+    func aStaleApprovalBehindAnotherWorkersPlanLeavesThePlanFresh(restored: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = detachedWorker
+        var observed = at(h.time)
+        h.store.clock = { observed }
+        let permission = ["tool_name": "Bash", "tool_use_id": "bash"]
+        if restored {
+            let spool = try h.ownSpool()
+            let later = ["tool_name": "Write", "tool_use_id": "write"]
+            for (name, offset, tool) in [("PermissionRequest", 4.0, permission), ("PreToolUse", 4.5, later)] {
+                var fields: [String: Any] = tool
+                fields["agent_id"] = id
+                fields["transcript_path"] = h.file(id).path
+                try CodexSpool.save(agentEnvelope(name, session: id, agent: "codex", ts: h.time + offset,
+                                                  extra: fields), in: spool, home: h.home)
+            }
+            h.store.loadSpool(at: spool)
+        }
+        h.event("SessionStart", "root", 0)
+        h.event("PermissionRequest", "root", 1, child: "ordinary",
+                extra: ["tool_name": "Read", "tool_use_id": "read"])
+        h.event("PermissionRequest", "root", 3, child: "ordinary",
+                extra: ["tool_name": "ExitPlanMode", "tool_use_id": "plan", "tool_input": ["plan": "## Fixture"]])
+        if !restored { h.event("PermissionRequest", id, 4, child: id, extra: permission) }
+        h.event("SubagentStart", "root", 5, child: id)
+        let expiry = AgentSession.subagentExpiry + 6
+        h.event("PreToolUse", "root", expiry - 1, child: "ordinary",
+                extra: ["tool_name": "Write", "tool_use_id": "other"])
+        observed = at(h.time + expiry - 1)
+        h.store.prune(now: observed, alive: { _ in false })
+        let fresh = try #require(h.store.sessions["root"])
+        observed = at(h.time + expiry)
+        h.store.prune(now: observed, alive: { _ in false })
+        let root = try #require(h.store.sessions["root"])
+        try #require(!fresh.possiblyStaleApproval && root.possiblyStaleApproval)
+        try #require(root.attentionForDisplay.attention?.kind == .plan)
+        try #require((root.attention?.restartDetailsNotice != nil) == restored)
+
+        #expect(PeekPolicy.trailing(for: root, waiting: false, count: 1) == .elapsed)
+        #expect(root.peekAlertSince == at(h.time + 3))
+        #expect(IslandBellSummary([root], localWaiting: [], now: observed).waitingCount == 1)
+        #expect(SessionRowLayout(root, detail: .standard).caption != RowText.possiblyStale)
+        #expect(SessionReadout.staleRequestAccessibilityDetails(for: root) == nil)
+        let shots = try [fresh, root].map { session in
+            let view = PeekView(session: session, sessions: [session], ui: IslandUI(), referenceDate: observed)
+                .frame(width: Metrics.peekWidth)
+                .background(Color.black)
+                .environment(\.bellhopSnapshot, true)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(ImageRenderer(content: view).cgImage))
+        }
+        #expect(shots[0].isEqual(to: shots[1]))
     }
 
     @Test func ordinaryWorkerApprovalKeepsItsExistingExpiryWithoutStaleLabel() throws {

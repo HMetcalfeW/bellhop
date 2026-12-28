@@ -420,7 +420,7 @@ enum RowText {
             if isPendingWorkerReview(session, localWaiting: localWaiting) {
                 title = "Pending review"
             } else if session.phaseForDisplay == .attention, session.attentionForDisplay.attention?.isPermission == true,
-                      session.possiblyStaleApprovalForDisplay, !localWaiting.contains(session.id),
+                      session.possiblyStaleApproval, !localWaiting.contains(session.id),
                       session.openQuestions == nil, session.briefRequests.isEmpty {
                 title = "Stale"
             } else if let readout = readouts[session.id], readout.state == .unknown {

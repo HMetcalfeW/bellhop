@@ -19,6 +19,18 @@ func workerReviewCard(_ session: String) -> LocalRequest {
                  offeredAt: 0)
 }
 
+/// SplitMix64: a fixed seed gives the same run of asks and presses every time.
+private struct PressDice: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
 @Suite @MainActor struct CodexWorkerReviewOrderTests {
     /// Each session added starts later than the ones before it.
     private final class Sessions {
@@ -68,6 +80,17 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         func workerCommandRan(_ id: String) { send("PostToolUse", id, agent: "codex", workerCommand(id)) }
 
         func workerAsks(_ id: String) { send("PermissionRequest", id, agent: "codex", workerCommand(id)) }
+
+        /// Clears the open request and asks once more, which starts a new wait.
+        func asksAgain(_ id: String) {
+            answer(id)
+            ask(id, "ls")
+        }
+
+        func workerAsksAgain(_ id: String) {
+            workerCommandRan(id)
+            workerAsks(id)
+        }
 
         func mainTurnFails(_ id: String) {
             send("StopFailure", id, agent: "codex", ["turn_id": "turn", "error": "Rate limited"])
@@ -374,6 +397,134 @@ func workerReviewCard(_ session: String) -> LocalRequest {
         rig.workerAsks("a")
         try #require(rig.isPendingReview("a"))
         #expect(rig.presses(&cycle, 2) == ["b", "a"])
+    }
+
+    @Test func aReviewThatAsksAgainBeforeEveryPressTakesTurnsWithAVisitedRequest() throws {
+        let rig = Sessions()
+        rig.request("q")
+        rig.pendingReview("r")
+        var cycle = WaitingSessionCycle()
+        var visits = rig.presses(&cycle, 2)
+        for _ in 0..<3 {
+            let before = try #require(rig.store.sessions["r"]).peekAlertSince
+            rig.workerAsksAgain("r")
+            try #require(rig.isPendingReview("r"))
+            try #require(rig.store.sessions["r"]?.peekAlertSince != before)
+            visits += rig.presses(&cycle, 1)
+        }
+        #expect(visits == ["q", "r", "q", "r", "q"])
+    }
+
+    @Test func aReviewThatKeepsAskingDoesNotHoldTheShortcutFromAVisitedRequest() throws {
+        let rig = Sessions()
+        rig.request("q")
+        rig.pendingReview("r1")
+        rig.pendingReview("r2")
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 3) == ["q", "r1", "r2"])
+        var visits: [String] = []
+        for _ in 0..<5 {
+            rig.workerAsksAgain("r2")
+            try #require(rig.isPendingReview("r2"))
+            visits += rig.presses(&cycle, 1)
+        }
+        #expect(visits == ["q", "r2", "r1", "r2", "q"])
+    }
+
+    @Test func aRequestThatAsksAgainComesBeforeANewReviewUntilItStops() throws {
+        let rig = Sessions()
+        rig.request("asker")
+        rig.pendingReview("review")
+        var cycle = WaitingSessionCycle()
+        var visits = rig.presses(&cycle, 1)
+        for _ in 0..<2 {
+            let before = try #require(rig.store.sessions["asker"]).peekAlertSince
+            rig.asksAgain("asker")
+            try #require(rig.store.sessions["asker"]?.peekAlertSince != before)
+            visits += rig.presses(&cycle, 1)
+        }
+        visits += rig.presses(&cycle, 1)
+        #expect(visits == ["asker", "asker", "asker", "review"])
+    }
+
+    @Test(arguments: [false, true])
+    func theOnlyWaitingSessionIsReturnedEachTimeItAsks(fromWorker: Bool) throws {
+        let rig = Sessions()
+        if fromWorker { rig.pendingReview("a") } else { rig.request("a") }
+        var cycle = WaitingSessionCycle()
+        var visits = rig.presses(&cycle, 2)
+        for _ in 0..<2 {
+            let before = try #require(rig.store.sessions["a"]).peekAlertSince
+            if fromWorker { rig.workerAsksAgain("a") } else { rig.asksAgain("a") }
+            try #require(rig.store.sessions["a"]?.peekAlertSince != before)
+            visits += rig.presses(&cycle, 1)
+        }
+        #expect(visits == ["a", "a", "a", "a"])
+    }
+
+    @Test(arguments: [UInt64(1), 2, 3])
+    func randomAsksAndClearsOnlySendTheShortcutBackForANewRequest(seed: UInt64) throws {
+        let rig = Sessions()
+        var dice = PressDice(state: seed)
+        let requests = ["request-a", "request-b"], reviews = ["review-a", "review-b"]
+        requests.forEach { rig.request($0) }
+        reviews.forEach { rig.pendingReview($0) }
+        var cycle = WaitingSessionCycle()
+        var waiting = Set(requests + reviews)
+        // The wait each session is on, and the one it was visited for.
+        var wait = Dictionary(uniqueKeysWithValues: waiting.map { ($0, 0) }), visited: [String: Int] = [:]
+        var last: String?
+        var keptFromGoingBack = 0, wentBack = 0, newRequestPresses = 0
+        for step in 0..<1_000 {
+            // Half the asks and clears hit the session just visited, which is where the rule is narrowest.
+            let any = try #require((requests + reviews).randomElement(using: &dice))
+            let id = Bool.random(using: &dice) ? last ?? any : any
+            let roll = Int.random(in: 0..<4, using: &dice)
+            if roll >= 2 {
+                let clears = waiting.contains(id)
+                if clears {
+                    if reviews.contains(id) { rig.workerCommandRan(id) } else { rig.answer(id) }
+                    waiting.remove(id)
+                }
+                // A 2 clears a waiting session or asks for an idle one. A 3 always ends on a new wait.
+                if roll == 3 || !clears {
+                    if reviews.contains(id) { rig.workerAsks(id) } else { rig.ask(id, "ls") }
+                    waiting.insert(id)
+                    wait[id, default: 0] += 1
+                }
+                continue
+            }
+            try #require(Set(rig.store.ordered.filter { $0.phase == .attention }.map(\.id)) == waiting)
+            try #require(reviews.allSatisfy { !waiting.contains($0) || rig.isPendingReview($0) })
+            visited = visited.filter { waiting.contains($0.key) }
+            let others = waiting.filter { $0 != last }
+            let new = waiting.filter { visited[$0] != wait[$0] }
+            let aRequestIsNew = requests.contains(where: new.contains)
+            // Only a new request with no other request beside it may be returned to while another session waits.
+            let mayGoBack = last.map { new.contains($0) && requests.contains($0) } == true
+                && !requests.contains(where: others.contains)
+            let next = cycle.next(in: rig.store.ordered, localWaiting: [])?.id
+            if waiting.isEmpty {
+                #expect(next == nil, "step \(step)")
+            } else {
+                let chosen = try #require(next, "step \(step)")
+                #expect(waiting.contains(chosen), "step \(step)")
+                if !others.isEmpty {
+                    #expect((chosen == last) == mayGoBack, "step \(step)")
+                    if mayGoBack { wentBack += 1 }
+                    if let last, new.contains(last), !mayGoBack { keptFromGoingBack += 1 }
+                }
+                if aRequestIsNew {
+                    newRequestPresses += 1
+                    #expect(requests.contains(chosen), "step \(step)")
+                }
+                visited[chosen] = wait[chosen]
+            }
+            last = next
+        }
+        #expect(keptFromGoingBack > 0, "the run never had the last visited ask again")
+        #expect(wentBack > 0, "the run never reached the exception")
+        #expect(newRequestPresses > 0, "the run never had a new request")
     }
 
     @Test func shareCountsOnlyCountsAFailedSessionWithAWorkerPermissionOpen() throws {

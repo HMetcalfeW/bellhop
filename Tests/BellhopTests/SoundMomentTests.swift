@@ -67,6 +67,20 @@ private struct Rig {
         send("PermissionRequest", agent: "codex", workerAsks("w1"))
     }
 
+    /// A Codex session restored from the spool with a worker's permission open. Returns its start.
+    mutating func restoreWorkerReview() throws -> Double {
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let spool = home.appendingPathComponent("spool")
+        let time = Date().timeIntervalSince(t0)
+        store.codexHome = home
+        for (offset, name, extra) in [(0.0, "SessionStart", [String: Any]()), (1, "PermissionRequest", workerAsks("w1"))] {
+            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: time + offset, extra: extra),
+                                in: spool, home: home)
+        }
+        store.loadSpool(at: spool)
+        return time
+    }
+
     /// The main turn failed, then a subagent asked for permission: the row still shows the failure.
     mutating func openFailureWithAWorkerPermission() {
         store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -625,22 +639,77 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
     }
 
     @Test func aRestoredPendingReviewIsSilentUntilALiveEscalation() throws {
-        let rig = Rig()
-        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: home) }
-        let spool = home.appendingPathComponent("spool")
-        let time = Date().timeIntervalSince(t0)
-        rig.store.codexHome = home
-        for (offset, name, extra) in [(0.0, "SessionStart", [String: Any]()), (1, "PermissionRequest", workerAsks("w1"))] {
-            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: time + offset, extra: extra),
-                                in: spool, home: home)
-        }
-        rig.store.loadSpool(at: spool)
+        var rig = Rig()
+        let time = try rig.restoreWorkerReview()
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
         #expect(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
         #expect(rig.played.isEmpty)
         rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", agent: "codex", ts: time + 2,
                                        extra: askQuestion))
         #expect(rig.played == ["Ping"])
+    }
+
+    /// A worker's events never count as hearing from a restored session; a live main-thread one does.
+    @Test(arguments: [false, true])
+    func aRestoredReviewSoundsForAWorkersQuestionOnlyAfterTheMainThreadIsHeard(heard: Bool) throws {
+        var rig = Rig()
+        let time = try rig.restoreWorkerReview()
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        if heard {
+            rig.store.ingest(agentEnvelope("PreToolUse", session: "s", agent: "codex", ts: time + 2,
+                                           extra: ["tool_name": "Read", "tool_input": ["file_path": "/x"]]))
+        }
+        try #require(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
+
+        rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", agent: "codex", ts: time + 3,
+                                       extra: workerQuestion("w2")))
+
+        try #require(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == false)
+        #expect(rig.played == (heard ? ["Ping"] : []))
+    }
+
+    /// The escalation's peek starts when the request became real, so a prompt from during the review
+    /// is not counted as news in it.
+    @Test func anEscalationPeekDoesNotCountAPromptThatCameDuringTheReview() throws {
+        var rig = Rig()
+        rig.openWorkerReview()
+        rig.send("PreToolUse", session: "b", askQuestion)
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w2"))
+
+        let session = try #require(rig.store.sessions["s"])
+        let ui = rig.controller.ui
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        try #require(rig.store.sessions["b"]?.phase == .attention)
+        #expect(ui.peekSince == session.peekAlertSince)
+        #expect(PeekPolicy.peekBell(shown: session, since: ui.peekSince, in: rig.store.ordered, localWaiting: [])
+                == PeekPolicy.Bell(count: nil))
+    }
+
+    /// The main thread's events can be stamped earlier than a worker's, so an escalation time kept
+    /// past its request would date a later one.
+    @Test func aRequestStampedBeforeAFinishedEscalationDatesItsOwnPeek() throws {
+        var rig = Rig()
+        rig.openWorkerReview()
+        for (ts, name, extra) in [(20.0, "PermissionRequest", workerQuestion("w1")),
+                                  (21, "PostToolUse", workerAsks("w1")), (22, "PostToolUse", workerQuestion("w1"))] {
+            rig.store.ingest(agentEnvelope(name, session: "s", agent: "codex", ts: ts, extra: extra))
+        }
+        try #require(rig.store.sessions["s"]?.phase != .attention)
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+
+        rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", agent: "codex", ts: 10, extra: askBash))
+
+        let session = try #require(rig.store.sessions["s"])
+        let ui = rig.controller.ui
+        let asked = at(10)
+        try #require(session.phase == .attention && session.phaseSince == asked)
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        #expect(session.peekAlertSince == asked)
+        #expect(ui.peekSince == asked)
     }
 
     // MARK: Lookups and restore

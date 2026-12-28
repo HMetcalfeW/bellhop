@@ -207,7 +207,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
 
     private mutating func recoverRepeatedEscalation(for tool: AttentionTool, from agentID: String?, startedAt: Date) {
         guard tool.inputDigest != nil, let index = pending.lastIndex(where: { request in
-            request.agentID == agentID && request.at < startedAt && request.repeatedAt.map { startedAt <= $0 } == true
+            request.agentID == agentID && request.repeatedAt.map { startedAt <= $0 } == true
                 && request.tool?.name == tool.name && request.tool?.matchesInput(of: tool) == true
         }), let signature = pending[index].tool, signature.isAnonymousWorkerEscalation,
             let repeatedAt = pending[index].repeatedAt else { return }

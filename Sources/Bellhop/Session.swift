@@ -484,7 +484,7 @@ struct AgentSession: Identifiable, Equatable {
     /// permissions, without changing the hook phase.
     mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
         guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
-        let prompts = attentionForDisplay.attention != nil && !possiblyStaleApprovalForDisplay
+        let prompts = attentionForDisplay.attention != nil
         guard previous.hasOnlyCodexWorkerPermissions && (prompts || phaseForDisplay == .error)
                 || previous.isFailedBehindWorkerPermission && prompts
         else { return false }

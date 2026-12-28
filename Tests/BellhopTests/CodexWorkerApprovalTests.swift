@@ -427,6 +427,15 @@ import Testing
         return fields
     }
 
+    private func orders<Element>(of items: [Element]) -> [[Element]] {
+        guard items.count > 1 else { return [items] }
+        return items.indices.flatMap { index -> [[Element]] in
+            var rest = items
+            let first = rest.remove(at: index)
+            return orders(of: rest).map { [first] + $0 }
+        }
+    }
+
     @Test(arguments: [false, true])
     func aCompletionWhoseStartWasNeverSeenClearsOnlyItsOwnRequest(restarted: Bool) throws {
         let h = try Harness()
@@ -442,6 +451,106 @@ import Testing
         #expect(waiting() == ["worker"])
         try deliver(h.event("PostToolUse", 4, tool: shell("own")))
         #expect(waiting() == [])
+    }
+
+    /// A hook installed twice reports one completion twice, and only the first finds the call's start.
+    @Test(arguments: [false, true])
+    func aRepeatedCompletionStillCannotClearARequestOlderThanItsCall(restarted: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let live = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        live.codexHome = h.home
+        live.ingest(h.event("SessionStart", 0, worker: nil))
+        func deliver(_ envelope: [String: Any]) throws { restarted ? try h.save(envelope) : live.ingest(envelope) }
+        func waiting() -> Set<String>? { (restarted ? h.restart() : live).sessions["root"]?.waitingSubagentIDs }
+
+        try deliver(h.event("PermissionRequest", 2, tool: shell(nil, escalated: true)))
+        try deliver(h.event("PreToolUse", 3, tool: shell("later")))
+        try deliver(h.event("PostToolUse", 4, tool: shell("later")))
+        #expect(waiting() == ["worker"])
+        try deliver(h.event("PostToolUse", 4.5, tool: shell("later")))
+        #expect(waiting() == ["worker"])
+    }
+
+    /// Launch reads the spool, then reads it again once the socket is bound: a call that ran in
+    /// between must leave the older request as it was, not drop it and recover it without its command.
+    @Test func rereadingTheSpoolLeavesARequestOlderThanANewlyFinishedCallAlone() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("PermissionRequest", 2, tool: shell(nil, escalated: true)))
+        let store = h.restart()
+        let before = try #require(store.sessions["root"]).briefRequests
+        #expect(before.count == 1)
+        #expect(store.sessions["root"]?.attention?.detail == "git fetch")
+
+        try h.save(h.event("PreToolUse", 3, tool: shell("later")))
+        try h.save(h.event("PostToolUse", 4, tool: shell("later")))
+        store.loadSpool(at: h.spool)
+
+        #expect(store.sessions["root"]?.attention?.detail == "git fetch")
+        #expect(store.sessions["root"]?.briefRequests == before)
+    }
+
+    /// Hooks are separate processes, so arrival order must not decide which request is shown. Left out are
+    /// the orders where the second request to arrive finds too few known starts to be remembered.
+    @Test(arguments: [false, true])
+    func twoIdenticalEscalatedCallsShowTheSameRequestsWheneverTheirStartsArrive(restarted: Bool) throws {
+        let held = orders(of: ["A", "B", "first", "read", "repeat"]).filter { order in
+            func place(_ name: String) -> Int { order.firstIndex(of: name) ?? order.endIndex }
+            return place("first") < place("repeat")
+                ? min(place("A"), place("B")) < place("repeat")
+                : max(place("A"), place("B")) < place("first")
+        }
+        #expect(held.count == 80)
+        for order in held {
+            let h = try Harness()
+            defer { h.clean() }
+            let live = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+            live.codexHome = h.home
+            live.ingest(h.event("SessionStart", 0, worker: nil))
+            func deliver(_ envelope: [String: Any]) throws { restarted ? try h.save(envelope) : live.ingest(envelope) }
+            func shown() throws -> String {
+                let root = try #require((restarted ? h.restart() : live).sessions["root"])
+                let times = root.briefRequests.map { (($0.at.timeIntervalSince(t0) - h.time) * 10).rounded() / 10 }
+                return "\(root.attentionFrom ?? "-") \(root.attention?.title ?? "-") \(times.sorted())"
+            }
+            let events = [
+                "A": h.event("PreToolUse", 1, tool: shell("A")),
+                "B": h.event("PreToolUse", 2, tool: shell("B")),
+                "first": h.event("PermissionRequest", 3, tool: shell(nil, escalated: true)),
+                "read": h.event("PermissionRequest", 3.5, worker: "other",
+                                tool: ["tool_name": "Read", "tool_use_id": "read"]),
+                "repeat": h.event("PermissionRequest", 4, tool: shell(nil, escalated: true))
+            ]
+            for name in order { try deliver(try #require(events[name])) }
+
+            // Only the newest request of each worker shows, so completing a call uncovers the older one.
+            var states = [try shown()]
+            try deliver(h.event("PostToolUse", 5, tool: shell("A")))
+            states.append(try shown())
+            try deliver(h.event("PostToolUse", 6, tool: shell("B")))
+            states.append(try shown())
+            #expect(states == ["worker Allow Bash? [3.5, 4.0]", "other Allow Read? [3.0, 3.5]",
+                               "other Allow Read? [3.5]"], "\(order)")
+        }
+    }
+
+    @Test(arguments: [1, 2])
+    func oneEscalatedCallsRepeatedRequestStaysOneHoweverItsStartArrives(starts: Int) {
+        let call = AttentionTool(shell("own"))
+        let request = AttentionTool(shell(nil, escalated: true), isRequest: true, codexWorker: true)
+        for order in orders(of: ["first", "repeat"] + Array(repeating: "start", count: starts)) {
+            var requests = ToolAttentionRequests<WorkerAttentionKind>()
+            for step in order {
+                let isStart = step == "start"
+                _ = requests.apply(isStart ? "PreToolUse" : "PermissionRequest", tool: isStart ? call : request,
+                                   attention: isStart ? nil : .permission, from: "worker",
+                                   at: at(isStart ? 1 : step == "first" ? 3 : 4))
+            }
+            #expect(requests.pending.count == 1, "\(order)")
+            _ = requests.apply("PostToolUse", tool: call, attention: nil, from: "worker", at: at(5))
+            #expect(requests.pending.isEmpty, "\(order)")
+        }
     }
 
     /// Only a worker's escalated request is matched to a completion that reports the command alone.
