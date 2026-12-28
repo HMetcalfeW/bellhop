@@ -828,6 +828,9 @@ final class IslandController: NSObject {
             }
             self.transition(session, from: old)
         }
+        store.onWorkerReviewEscalation = { [weak self] session in
+            self?.presentSessionAlert(session, urgent: true)
+        }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
         store.onReceipt = { [weak self] in
             guard let self else { return }
@@ -1007,6 +1010,7 @@ final class IslandController: NSObject {
             statusItem.update(.countsOnly(summary))
         } else {
             statusItem.update(StatusItemContent.make(sessions ?? store.ordered, now: wallClock(),
+                                                     localWaiting: ui.approval.waiting,
                                                      signalCount: pinnedSignals.indicatorCount,
                                                      pendingUpdate: ui.notices.pendingUpdate))
         }
@@ -1948,7 +1952,7 @@ final class IslandController: NSObject {
         return PeekPolicy.selectSubject(
             sessions: store.ordered,
             externalNotices: externalPeekViewReady && !externalActionsBlocked() ? externalStore.activeNoticesSnapshot() : [],
-            approvalBlocking: isApprovalBlockingExternalNavigation(nil)
+            approvalBlocking: isApprovalBlockingExternalNavigation(nil), localWaiting: ui.approval.waiting
         )
     }
 
@@ -1963,7 +1967,7 @@ final class IslandController: NSObject {
     private func currentPeekPriority() -> PeekPriority? {
         switch ui.peekSubject {
         case .session(let id):
-            return store.sessions[id].map { PeekPriority.of(sessionPhase: $0.phase) }
+            return store.sessions[id].map { PeekPriority.of(session: $0, localWaiting: ui.approval.waiting) }
         case .external(let key):
             return activeExternalNotice(source: key.source, id: key.id).map {
                 PeekPriority.of(externalUrgency: $0.urgency)
@@ -1982,22 +1986,27 @@ final class IslandController: NSObject {
             return
         }
         if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
+        presentSessionAlert(s, urgent: new == .attention || new == .error)
+    }
+
+    private func presentSessionAlert(_ s: AgentSession, urgent: Bool) {
         guard !ui.privacy.masksDetails else { return }
         if isApprovalBlockingExternalNavigation(nil) {
             reconcileApprovalPeekSuppression()
             return
         }
         if ui.peekSubject?.externalKey != nil { reconcileApprovalPeekSuppression() }
-        let urgent = new == .attention || new == .error
         if ui.mode == .expanded, recoveryPresentation != .passive || !urgent { return }
 
         let t = now
         if ui.mode == .peek, ui.peekSubject == .session(s.id) {
             // The old alert has changed; announce its new phase afresh, preferring any
             // higher-priority fresh alert over an error or completion.
-            let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered, since: ui.peekSince)
-            let nextSessionPriority = PeekPriority.of(sessionPhase: nextSession.phase)
-            if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.phaseSince, excluding: nil),
+            let localWaiting = ui.approval.waiting
+            let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered, since: ui.peekSince,
+                                                    localWaiting: localWaiting)
+            let nextSessionPriority = PeekPriority.of(session: nextSession, localWaiting: localWaiting)
+            if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.peekAlertSince, excluding: nil),
                PeekPriority.of(externalUrgency: ext.urgency) < nextSessionPriority {
                 presentExternalPeek(ext, at: t)
             } else {
@@ -2005,7 +2014,7 @@ final class IslandController: NSObject {
             }
             return
         }
-        let incomingPriority = PeekPriority.of(sessionPhase: new)
+        let incomingPriority = PeekPriority.of(session: s, localWaiting: ui.approval.waiting)
         if ui.mode == .peek, let currentPriority = currentPeekPriority(),
            !PeekPolicy.replaces(current: currentPriority, incoming: incomingPriority, coalescing: peekClock.coalesces(at: t)) {
             return
@@ -2138,7 +2147,7 @@ final class IslandController: NSObject {
         guard let winner = PeekPolicy.selectSubject(
             sessions: freshSessions,
             externalNotices: freshExternals,
-            approvalBlocking: isApprovalBlockingExternalNavigation(nil)
+            approvalBlocking: isApprovalBlockingExternalNavigation(nil), localWaiting: ui.approval.waiting
         ) else {
             return false
         }
@@ -2184,7 +2193,7 @@ final class IslandController: NSObject {
             reconcileApprovalPeekSuppression()
             return
         }
-        presentPeekSubject(.session(s.id), duration: PeekClock.duration(for: s.phase), since: s.phaseSince, at: t)
+        presentPeekSubject(.session(s.id), duration: PeekClock.duration(for: s.phase), since: s.peekAlertSince, at: t)
     }
 
     private func presentExternalPeek(_ item: StoredExternalNotice, arrivedAt: Date? = nil, at t: TimeInterval) {

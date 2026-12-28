@@ -322,6 +322,17 @@ enum Snapshot {
         }
         shots.append(Shot(name: "19-signals-hidden-during-approval", store: ApprovalDemo.longTitle.store(now: referenceDate),
                           history: noHistory, mode: .expanded, approval: .longTitle, signals: .pinned))
+        let workerReview = try workerPermissionReviewShot(now: referenceDate, placement: realNotch)
+        shots.append(workerReview)
+        var workerPeek = workerReview
+        workerPeek.name += "-peek"
+        workerPeek.mode = .peek
+        workerPeek.peek = workerReview.store.ordered.first?.id
+        shots.append(workerPeek)
+        var workerCollapsed = workerReview
+        workerCollapsed.name += "-collapsed"
+        workerCollapsed.mode = .collapsed
+        shots.append(workerCollapsed)
         for index in shots.indices { shots[index].referenceDate = referenceDate }
         return (shots, full, recent)
     }
@@ -2305,6 +2316,45 @@ enum ApprovalDemo: String, CaseIterable {
 }
 
 extension Snapshot {
+    static func workerPermissionReviewShot(now: Date, placement: IslandPlacement? = nil) throws -> Shot {
+        let store = inlineStore(now: now)
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-worker-\(UUID().uuidString)")
+        let rollouts = home.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: rollouts, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        store.codexHome = home
+        store.codexSpoolDirectory = home.appendingPathComponent("spool")
+        store.detailsLookup = { _, _, _ in TitleLookup.Details(originator: "codex-tui") }
+        defer { store.detailsLookup = nil }
+
+        let root = "b3110000-0000-4000-8000-000000000001"
+        let worker = "b3110000-0000-4000-8000-000000000002"
+        let rollout = rollouts.appendingPathComponent("rollout-\(worker).jsonl")
+        let spawn = ["parent_thread_id": root, "agent_path": "/root/review-release-branch", "agent_role": "default"]
+        var header = try JSONSerialization.data(withJSONObject: [
+            "type": "session_meta",
+            "payload": ["id": worker, "source": ["subagent": ["thread_spawn": spawn]]],
+        ])
+        header.append(10)
+        try header.write(to: rollout)
+
+        func send(_ name: String, age: TimeInterval, fields: [String: Any]) {
+            var event = fields
+            event["session_id"] = root
+            event["hook_event_name"] = name
+            event["cwd"] = demoRoot.appendingPathComponent("Projects/bellhop").path
+            store.ingest(["agent": "codex", "event": event, "ts": now.timeIntervalSince1970 - age], replay: true)
+        }
+        send("SessionStart", age: 90, fields: ["session_title": "Verify the release branch", "model": "gpt-6.2-sol"])
+        send("PermissionRequest", age: 4, fields: [
+            "transcript_path": rollout.path, "tool_name": "Bash", "tool_use_id": "call_check_release",
+            "tool_input": ["command": "git log -1 --oneline origin/main", "sandbox_permissions": "require_escalated",
+                           "description": "Verify the release revision"],
+        ])
+        return Shot(name: "22-codex-worker-pending-review", store: store, history: HistoryStore(preview: []),
+                    mode: .expanded, referenceDate: now, placement: placement)
+    }
+
     static func approvalStatusItemShot(now: Date, privacy: IslandPrivacy) -> Shot {
         let demo = ApprovalDemo.armed
         let name = privacy.masksDetails ? "counts-only-status-item" : "17-approval-status-item"

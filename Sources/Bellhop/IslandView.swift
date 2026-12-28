@@ -1290,24 +1290,26 @@ struct PeekView: View {
     var body: some View {
         let s = session
         let decision = DecisionPeekContent(s, localWaiting: ui.approval.waiting, permission: ui.permissionNotification)
-        let fresh = [s] + PeekPolicy.freshAlerts(in: sessions, since: ui.peekSince ?? s.phaseSince, excluding: s.id)
-        let waiting = WaitingSessions.ids(in: fresh, localWaiting: ui.approval.waiting)
+        let waiting = PeekPolicy.peekDecisionIDs(shown: s, since: ui.peekSince, in: sessions,
+                                               localWaiting: ui.approval.waiting)
         let band = RowText.peekBand(s, count: 1)
         let side = max(0, (Metrics.peekWidth - ui.cameraHousing.width) / 2 - 20)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    if waiting.contains(s.id) { DecisionBell(count: waiting.count > 1 ? waiting.count : nil) }
-                    StateWord(text: s.phase == .error ? "Failed" : decision?.kind ?? band.text,
-                              phase: s.phase, dot: s.phase == .error)
+                    if !waiting.isEmpty {
+                        DecisionBell(count: waiting.count > 1 || !waiting.contains(s.id) ? waiting.count : nil)
+                    }
+                    StateWord(text: decision?.kind ?? band.text, phase: decision?.phase ?? band.phase,
+                              dot: decision == nil && band.phase == .error)
                 }
                 .frame(width: side, alignment: .leading)
                 Spacer(minLength: ui.cameraHousing.width)
                 Group {
-                    if s.possiblyStaleApproval && !ui.approval.waiting.contains(s.id) {
+                    if s.possiblyStaleApprovalForDisplay && !ui.approval.waiting.contains(s.id) {
                         PossiblyStaleLabel().accessibilityHidden(true)
                     } else {
-                        Elapsed(since: s.phaseSince, referenceDate: referenceDate)
+                        Elapsed(since: s.peekAlertSince, referenceDate: referenceDate)
                     }
                 }
                 .frame(width: side, alignment: .trailing)
@@ -1605,7 +1607,7 @@ struct ExpandedView: View {
             ForEach(groups) { g in
                 VStack(spacing: 0) {
                     if Metrics.showsListHeading(g, represented: represented, questionSection: questionControl?.sectionID) {
-                        SectionHeader(counts: RowText.sectionCounts(g, readouts: readouts),
+                        SectionHeader(counts: RowText.sectionCounts(g, readouts: readouts, localWaiting: ui.approval.waiting),
                                       questionCount: ui.approval.open == nil && questionControl?.sectionID == g.id
                                         ? questionControl?.count ?? 0 : 0,
                                       questionsHot: ui.hovered == .findQuestions)
@@ -1613,14 +1615,16 @@ struct ExpandedView: View {
                     let firstRow = g.sessions.first { !represented.contains($0.id) }?.id
                     VStack(spacing: 0) {
                         ForEach(g.sessions) { s in
-                            let tree = AgentTreeLayout(session: s, disclosure: ui.agentTree, frozen: ui.frozen)
+                            let pendingReview = RowText.isPendingWorkerReview(s, localWaiting: ui.approval.waiting)
+                            let tree = AgentTreeLayout(session: s, disclosure: ui.agentTree, frozen: ui.frozen,
+                                                       pendingWorkerReview: pendingReview)
                             if let readout = readouts[s.id] {
                                 if let layout = visibleLayouts[s.id] {
                                     let question = leadingQuestion?.sessionID == s.id ? leadingQuestion : nil
                                     SessionListRow(session: s, readout: readout, ui: ui,
                                                    layout: layout, order: ranks[s.id] ?? 0, leadingQuestion: question,
                                                    showsDivider: s.id != firstRow, projectTag: projectTags[s.id],
-                                                   showsAgentSummary: tree.shows)
+                                                   showsAgentSummary: tree.shows, pendingWorkerReview: pendingReview)
                                 }
                                 if let layout = ui.sessionDetails[s.id] {
                                     SessionDetailsView(readout: readout, layout: layout, now: date,
@@ -2061,7 +2065,7 @@ struct SessionRow: View {
         let readout = inPeek ? SessionReadout.make([s], now: referenceDate ?? Date(), home: NSHomeDirectory()).first : nil
         let activity = readout.flatMap { RowText.sessionActivity(s, readout: $0, detail: .standard) } ?? RowText.activity(s)
         HStack(alignment: .top, spacing: 12) {
-            HarnessMark(phase: s.phase, agent: s.agent)
+            HarnessMark(phase: s.phaseForDisplay, agent: s.agent)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 0) {

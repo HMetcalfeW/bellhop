@@ -42,7 +42,7 @@ struct SessionRowLayout {
          width: CGFloat = Self.width, showsDisclosure: Bool = true, detailsOpen: Bool = false) {
         self.detail = detail
         let readout = readout ?? SessionReadout.make([session], now: session.updatedAt, home: NSHomeDirectory())[0]
-        caption = promotesQuestion ? "Question" : RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApproval)
+        caption = promotesQuestion ? "Question" : RowText.sessionStatus(readout, possiblyStaleApproval: session.possiblyStaleApprovalForDisplay)
         showsCaption = RowText.showsGlanceStatus(caption, section: section ?? frozen?.sections[session.id])
         age = detail == .brief ? nil : RowText.sessionAge(readout.freshness)
         ageWidth = detail == .brief ? 0 : max(Self.minimumAgeWidth, age.map { RowMeasure.width($0, Self.ageFont) } ?? 0)
@@ -203,12 +203,16 @@ struct SessionListRow: View {
     var projectTag: String? = nil
     var previewPreferences: AppearancePreferences? = nil
     var showsAgentSummary = false
+    var pendingWorkerReview = false
     @Environment(\.islandGradientActive) private var gradientActive
     @Environment(\.contrastIncreased) private var increasedContrast
 
     private var detailTarget: IslandTarget { .sessionDetails(session.id) }
     private var hot: Bool { DismissButton.isArmed(hovered: ui.hovered, id: session.id) }
-    private var markPhase: Phase { leadingQuestion == nil ? RowText.sessionMark(readout.state) : .attention }
+    private var markPhase: Phase {
+        if leadingQuestion != nil { return .attention }
+        return pendingWorkerReview ? .idle : RowText.sessionMark(readout.state)
+    }
     private var shortcut: Int? {
         guard ui.mode == .expanded, !ui.editorOpen, ui.showsJumpHints,
               let order, (0..<9).contains(order) else { return nil }
@@ -292,7 +296,8 @@ struct SessionListRow: View {
     private var secondaryLine: some View {
         let project = RowText.sessionProject(readout, tag: projectTag) ?? readout.agent
         let activity = leadingQuestion == nil
-            ? RowText.sessionActivity(session, readout: readout, detail: layout.detail, showsAgentSummary: showsAgentSummary)
+            ? RowText.sessionActivity(session, readout: readout, detail: layout.detail,
+                                      showsAgentSummary: showsAgentSummary, pendingWorkerReview: pendingWorkerReview)
             : nil
         return HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
             if let project {

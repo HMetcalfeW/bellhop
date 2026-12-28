@@ -2375,6 +2375,32 @@ import Testing
         #expect(h.tree.map(\.id) == (completion == "SessionEnd" ? [] : [id]))
     }
 
+    @Test(arguments: [false, true], ["PostToolUse", "PostToolUseFailure"])
+    func verifiedWorkerClearsItsFallbackEscalationOnCommandOnlyCompletion(replay: Bool, completion: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = "12121212-3434-5656-7878-909090909090"
+        let transcript = h.file(id).path
+        let command = "echo fixture-approval"
+        h.event("SessionStart", "root", 0, replay: replay)
+        h.event("PermissionRequest", "root", 1,
+                extra: ["transcript_path": transcript, "tool_name": "Bash",
+                        "tool_input": ["command": command, "description": "Run the fixture?",
+                                       "sandbox_permissions": "require_escalated"]], replay: replay)
+        #expect(h.tree.map(\.id) == [transcript])
+        #expect(h.store.sessions["root"]?.attention?.title == "Allow Bash?")
+
+        try h.rollout(id, parent: "root", nickname: "Ada")
+        h.event("PostToolUse", "root", 2, extra: ["transcript_path": transcript, "tool_name": "Bash",
+                                                 "tool_input": ["command": "echo unrelated-fixture"]], replay: replay)
+        #expect(h.tree.map(\.id) == [id])
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs == [id])
+        h.event(completion, "root", 3, extra: ["transcript_path": transcript, "tool_name": "Bash",
+                                              "tool_input": ["command": command]], replay: replay)
+        #expect(h.store.sessions["root"]?.attention == nil)
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
     @Test(arguments: [false, true], ["Stop", "StopFailure"])
     func rootFailureClearsOnlyOlderVerifiedWorkerApprovals(replay: Bool, boundary: String) throws {
         let h = try Harness()

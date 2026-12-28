@@ -37,15 +37,16 @@ struct AgentTreeLayout {
         let isOpen: Bool
         let isWaiting: Bool
         let isPossiblyStale: Bool
+        var isPendingReview = false
         var detailIdentity: String? = nil
 
         var id: String { node.id }
         var parentID: String? { parent?.id }
         var name: String { AgentTreeLayout.label(node.agent, harness: harness) }
         var fullName: String { AgentTreeLayout.fullLabel(node.agent, harness: harness) }
-        var state: String { isWaiting ? "Waiting" : "Working" }
+        var state: String { isPendingReview ? "Pending review" : (isWaiting ? "Waiting" : "Working") }
         var stateText: String { isPossiblyStale ? "\(state) · \(RowText.possiblyStale)" : state }
-        var phase: Phase { isWaiting ? .attention : .working }
+        var phase: Phase { isPendingReview ? .idle : (isWaiting ? .attention : .working) }
         var startedAt: Date? { node.agent.startedAt == .distantPast ? nil : node.agent.startedAt }
         var target: IslandTarget { .agentNode(session: sessionID, agent: id) }
 
@@ -88,7 +89,8 @@ struct AgentTreeLayout {
     private let frozenHeight: CGFloat?
     private let indentationStep: CGFloat
 
-    init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil) {
+    init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil,
+         pendingWorkerReview: Bool = false) {
         sessionID = session.id
         let agents = session.subagents.filter(\.holds)
         let waitingIDs = session.waitingSubagentIDs
@@ -97,7 +99,15 @@ struct AgentTreeLayout {
         let workingCount = agents.count - waitingCount
         let staleCount = waiting.count { session.possiblyStaleWorkerIDs.contains($0.id) }
         let stale = staleCount > 0 ? " (\(staleCount) possibly stale)" : ""
-        if waitingCount == 0 {
+        let reviewCount = pendingWorkerReview ? waitingCount - staleCount : 0
+        if reviewCount > 0 {
+            let parts = [
+                "\(RowText.agentCount(reviewCount)) pending review",
+                staleCount > 0 ? "\(staleCount) waiting\(stale)" : nil,
+                workingCount > 0 ? "\(workingCount) working" : nil,
+            ]
+            summaryText = parts.compactMap { $0 }.joined(separator: " · ")
+        } else if waitingCount == 0 {
             summaryText = "\(RowText.agentCount(workingCount)) working"
         } else if workingCount == 0 {
             summaryText = "\(RowText.agentCount(waitingCount)) waiting\(stale)"
@@ -110,7 +120,8 @@ struct AgentTreeLayout {
         isOpen = details != nil && shows
         var running = session
         running.subagents = agents
-        let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? []) : []
+        let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? [],
+                                                pendingWorkerReview: pendingWorkerReview) : []
         let fitted: [Row]
         if let frozenHeight {
             let held = frozen?.treeRows[session.id] ?? []
@@ -232,15 +243,18 @@ struct AgentTreeLayout {
         Metrics.textInset + 16 + CGFloat(row.depth) * indentationStep
     }
 
-    private static func visibleRows(_ nodes: [SubagentNode], session: AgentSession, details: Set<String>) -> [Row] {
+    private static func visibleRows(_ nodes: [SubagentNode], session: AgentSession, details: Set<String>,
+                                    pendingWorkerReview: Bool) -> [Row] {
         var rows: [Row] = []
         let waiting = session.waitingSubagentIDs
         func append(_ nodes: [SubagentNode], depth: Int, parent: Subagent?) {
             for node in nodes {
+                let isWaiting = waiting.contains(node.id)
+                let isPossiblyStale = session.possiblyStaleWorkerIDs.contains(node.id)
                 rows.append(Row(node: node, sessionID: session.id, depth: depth, parent: parent,
                                 harness: session.agent, isOpen: details.contains(node.id),
-                                isWaiting: waiting.contains(node.id),
-                                isPossiblyStale: session.possiblyStaleWorkerIDs.contains(node.id)))
+                                isWaiting: isWaiting, isPossiblyStale: isPossiblyStale,
+                                isPendingReview: pendingWorkerReview && isWaiting && !isPossiblyStale))
                 append(node.children, depth: depth + 1, parent: node.agent)
             }
         }
