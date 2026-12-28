@@ -102,8 +102,10 @@ enum Snapshot {
                 if let demo = shot.usage {
                     ui.newTaskModel = NewTaskModel()
                     ui.taskUsage = demoUsage(demo, now: referenceDate)
-                    if demo == .waiting {
-                        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now)) }
+                    if demo == .waiting || demo == .none {
+                        ui.usagePage = { usage, now in
+                            AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: resources))
+                        }
                     }
                 }
                 if shot.newTask {
@@ -316,6 +318,10 @@ enum Snapshot {
             Shot(name: $0.fileName, store: $0.store(now: referenceDate), history: noHistory, mode: $0.mode, peek: $0.peek,
                  hover: $0.hover, notices: $0.notices, approval: $0)
         }
+        shots.append(Shot(name: "17-approval-codex-network-gradient",
+                          store: ApprovalDemo.codexNetwork.store(now: referenceDate), history: noHistory,
+                          mode: .expanded, approval: .codexNetwork,
+                          appearance: AppearancePreferences(palette: .dune)))
         shots += SignalDemo.allCases.map {
             Shot(name: $0.fileName, store: inlineStore(now: referenceDate), history: noHistory, mode: $0.mode,
                  referenceDate: referenceDate, signals: $0)
@@ -476,9 +482,10 @@ enum Snapshot {
 
     // MARK: Demo data
 
-    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
-    /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
-    /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
+    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `.none`: all
+    /// provider switches are off. The expanded island still offers Mac resources.
+    /// `threeLines`: Antigravity's status line is installed too. `agyOnly`: it is the only line.
+    /// `staleAgy`: all three, Antigravity last read an hour ago.
     /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
     enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
@@ -528,8 +535,26 @@ enum Snapshot {
         return usage
     }
 
+    private static let resources = MacResourceReading(cpu: 21.4, memory: 62.8, diskUsed: 47, agents: [
+        AgentResourceReading(agent: .claude, cpu: 3.2, memory: 1.6, diskIO: 78.5),
+        AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 21.5),
+    ])
+
+    @MainActor static func usageReadingsPanel(now: Date, support: URL = demoRoot) -> UsagePanel {
+        let usage = demoUsage(.threeLines, now: now, support: support)
+        if let agy = usage.readings[.agy],
+           let fiveHour = LimitWindow(minutes: 300, used: 52, reset: now.timeIntervalSince1970 + 10_200) {
+            usage.record(UsageReading(windows: [fiveHour] + agy.windows, seenAt: agy.seenAt), for: .agy)
+        }
+        let sample = MacResourceReading(cpu: 24.9, memory: 64.1, diskUsed: 47, agents: [
+            AgentResourceReading(agent: .claude, cpu: 3.2, memory: 1.6, diskIO: 59),
+            AgentResourceReading(agent: .codex, cpu: 0.8, memory: 0.5, diskIO: 26),
+            AgentResourceReading(agent: .agy, cpu: 1.4, memory: 1.1, diskIO: 15),
+        ])
+        return UsagePanel(usage: usage, now: now, resourceSnapshot: sample)
+    }
+
     @MainActor private static func writeUsagePanelShots(_ out: URL, now: Date) {
-        let readings = demoUsage(.staleAgy, now: now)
         let statuses = demoUsage(.waitingAgy, now: now)
         statuses.receiveClaude(name: "StopFailure", error: "rate_limit", at: now.addingTimeInterval(-60))
         let waitingProviders = demoUsage(.waiting, now: now)
@@ -558,8 +583,11 @@ enum Snapshot {
                 write(view, out.appendingPathComponent("14-usage-panel-\(palette.rawValue)-\(name).png"))
             }
         }
-        for (name, usage) in [("readings", readings), ("statuses", statuses), ("waiting", waitingProviders)] {
-            writePanel(name, panel: UsagePanel(usage: usage, now: now), palettes: [.classic, .dune, .focus])
+        let usagePalettes: [AppearancePreferences.Palette] = [.classic, .dune, .focus]
+        writePanel("readings", panel: usageReadingsPanel(now: now), palettes: usagePalettes)
+        for (name, usage) in [("statuses", statuses), ("waiting", waitingProviders)] {
+            writePanel(name, panel: UsagePanel(usage: usage, now: now, resourceSnapshot: resources),
+                       palettes: usagePalettes)
         }
 
         let support = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID())", isDirectory: true)
@@ -584,7 +612,8 @@ enum Snapshot {
             detailUsage.refreshUsageWhileIdle = true
             detailUsage.receive(["kind": AgyPlanReading.kind, "agent": "agy", "plan": "Google AI Ultra",
                                  "ts": now.timeIntervalSince1970])
-            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now), palettes: [.classic])
+            writePanel("provider-details", panel: UsagePanel(usage: detailUsage, now: now, resourceSnapshot: resources),
+                       palettes: [.classic])
         }
         var clock = now.addingTimeInterval(-300)
         let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("bellhop-hook"),
@@ -605,9 +634,11 @@ enum Snapshot {
         var codex = AgentSession(id: "codex-no-estimate", at: now)
         codex.agent = "codex"
         let waiting = AgentSession(id: "claude-no-estimate", at: now)
-        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions), palettes: [.classic, .dune, .focus])
+        writePanel("costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions, resourceSnapshot: resources),
+                   palettes: [.classic, .dune, .focus])
         writePanel("partial-costs", panel: UsagePanel(usage: usage, now: now, sessions: sessions + [codex, waiting],
-                                                    costDetailsExpanded: true), palettes: [.classic, .dune, .focus])
+                                                    costDetailsExpanded: true, resourceSnapshot: resources),
+                   palettes: [.classic, .dune, .focus])
 
         let store = inlineStore(now: now)
         for session in sessions + [codex, waiting] {
@@ -622,7 +653,8 @@ enum Snapshot {
         ui.appearance.preferences = AppearancePreferences(palette: .dune)
         ui.taskUsage = usage
         ui.usagePage = { usage, now in
-            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered, costDetailsExpanded: true))
+            AnyView(UsagePanel(usage: usage, now: now, sessions: store.ordered, costDetailsExpanded: true,
+                               resourceSnapshot: resources))
         }
         func writeRoute(_ name: String) {
             let height = Metrics.bodySize(.expanded, ui, store.ordered, [], now: now).height + 60
@@ -642,6 +674,12 @@ enum Snapshot {
         ui.hovered = nil
         ui.navigation = IslandNavigation(destination: .usage)
         writeRoute("constrained")
+        ui.taskUsage = demoUsage(.none, now: now)
+        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: resources)) }
+        writeRoute("resources")
+        let unavailable = MacResourceReading(cpu: nil, memory: 62.8, diskUsed: 47, agents: nil)
+        ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, resourceSnapshot: unavailable)) }
+        writeRoute("resources-unavailable")
     }
 
     static func appearanceStore(now: Date) -> SessionStore {
@@ -822,7 +860,9 @@ enum Snapshot {
                 ui.appearance.preferences = AppearancePreferences(palette: returnPalette)
                 ui.newTaskModel = NewTaskModel()
                 ui.taskUsage = Self.demoCost(now: now, support: support)
-                ui.usagePage = { usage, now in AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered)) }
+                ui.usagePage = { usage, now in
+                    AnyView(UsagePanel(usage: usage, now: now, sessions: sessions.ordered, resourceSnapshot: Snapshot.resources))
+                }
                 if let notch = ApprovalDemo.realNotch.notch { ui.notch = notch }
                 receive(Array(notices.dropFirst()), minutesAgo: 53)
                 populateBrief(ui, sessions: sessions, external: external, now: now)
@@ -1092,7 +1132,9 @@ enum Snapshot {
             ui.notch = CGSize(width: 200, height: 37)
             ui.showsJumpHints = true
             ui.taskUsage = usage
-            ui.usagePage = { usage, date in AnyView(UsagePanel(usage: usage, now: date, sessions: sessions)) }
+            ui.usagePage = { usage, date in
+                AnyView(UsagePanel(usage: usage, now: date, sessions: sessions, resourceSnapshot: resources))
+            }
             if finder {
                 ui.finderOpen = true
                 ui.finderQuery = "accessibility-lab"
@@ -1825,10 +1867,12 @@ extension Snapshot {
 
 /// The Smart Titles pages and the root row, with fixed state: nothing is read from this Mac and nothing is sent.
 enum SmartSettingsDemoState: String, CaseIterable {
-    case off, needsKey = "needs-key", ready, tested, rejected, command, commandMissing = "command-missing"
+    case off, needsKey = "needs-key", ready, tested, rejected, unreadableKey = "key-unreadable", command
+    case commandMissing = "command-missing"
     case commandTestFailed = "command-test-failed"
     case keySaved = "key-saved", commandReplacement = "command-replacement"
     case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
+    case modelKeyUnreadable = "model-key-unreadable", modelKeyDenied = "model-key-denied"
     case modelNotFound = "model-not-found"
     case rootReady = "root-ready", rootRejected = "root-rejected"
     case onDevice = "on-device", onDeviceAIOff = "on-device-ai-off", onDeviceNotReady = "on-device-not-ready"
@@ -1848,7 +1892,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
     var route: SettingsRoute {
         switch self {
-        case .model, .modelList, .modelListFailed, .modelBadID, .modelNotFound: .smartModel
+        case .model, .modelList, .modelListFailed, .modelKeyUnreadable, .modelKeyDenied, .modelBadID, .modelNotFound: .smartModel
         case .sent: .smartSent
         case .rootReady, .rootRejected, .rootOnDeviceNotReady, .rootOnDeviceNotResponding: .root
         default: .smart
@@ -1871,13 +1915,15 @@ enum SmartSettingsDemoState: String, CaseIterable {
         case .off: break
         case .needsKey: s.provider = .claudeAPI
         case .keySaved: s.keyStatus = key
-        case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelBadID:
+        case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelKeyUnreadable, .modelKeyDenied, .modelBadID:
             s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 37
         case .tested:
             s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 38
             s.test = .passed(title: "Speed up island hover", seconds: 0.8)
         case .rejected, .rootRejected:
             s.provider = .claudeAPI; s.keyStatus = key; s.problem = .keyRejected; s.requestsToday = 12
+        case .unreadableKey:
+            s.provider = .claudeAPI; s.keyStatus = key; s.problem = .keyUnreadable; s.requestsToday = 12
         case .command:
             s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.commandModel = "haiku"
             s.requestsToday = 9
@@ -1926,6 +1972,8 @@ enum SmartSettingsDemoState: String, CaseIterable {
                 ClaudeModel(id: "claude-3-7-sonnet-20250219", name: "Claude Sonnet 3.7", created: Date(timeIntervalSince1970: 1_740_000_000)),
             ] + SmartModels.builtIn.map { ClaudeModel(id: $0.id, name: $0.name, created: Date(timeIntervalSince1970: 1_760_000_000)) })
         case .modelListFailed: s.modelList = .failed
+        case .modelKeyUnreadable: s.modelList = .keyUnavailable
+        case .modelKeyDenied: s.modelList = .keyUnavailable; s.problem = .keyAccessDenied
         default: break
         }
         return s
@@ -2108,7 +2156,8 @@ struct StateLegend: View {
 /// is read from this Mac, and no shot shows a real request.
 enum ApprovalDemo: String, CaseIterable {
     case armed, unarmed, hoverOpened = "hover-opened", longCommand = "long-command", tooLong = "too-long"
-    case editEscape = "edit-escape", queue, codex, peek, highlighted
+    case notShown = "not-shown"
+    case editEscape = "edit-escape", queue, codex, codexNetwork = "codex-network", peek, highlighted
     case longTitle = "long-title", realNotch = "real-notch", contrast = "increase-contrast"
     case notification = "notification", notificationReview = "notification-open", notificationTooLong = "notification-too-long"
     case notificationRealNotch = "notification-open-real-notch", notificationLongTitle = "notification-open-long-title"
@@ -2159,7 +2208,8 @@ enum ApprovalDemo: String, CaseIterable {
             LocalRequest(id: "r\(i)", agent: spec.session.agent, sessionID: spec.session.id, agentID: nil, tool: spec.tool,
                          cwd: spec.session.cwd,
                          detail: ApprovalDetail.render(tool: spec.tool, input: spec.input, cwd: spec.session.cwd,
-                                                       oversize: false, home: Snapshot.demoRoot.path),
+                                                       oversize: spec.input == nil, agent: AgentID(rawValue: spec.session.agent),
+                                                       home: Snapshot.demoRoot.path),
                          offeredAt: -spec.age, inputDigest: spec.input.flatMap(canonicalDigest))
         }
         let queues = ApprovalQueues(requests: requests)
@@ -2224,7 +2274,7 @@ enum ApprovalDemo: String, CaseIterable {
         case .tooLong: [Self.fixtures, Self.notchSession]
         case .editEscape: [Self.motion, Self.notchSession]
         case .queue: [Self.retry, Self.hero.waiting, Self.notchSession.waiting]
-        case .codex: [Self.notchSession.waiting, Self.retry.working]
+        case .codex, .codexNetwork, .notShown: [Self.notchSession.waiting, Self.retry.working]
         case .longTitle: [Self.refactor, Self.notchSession]
         case .notification, .notificationReview, .notificationTooLong, .notificationRealNotch, .notificationLongTitle:
             [notificationFixtureSession, Self.retry]
@@ -2243,6 +2293,8 @@ enum ApprovalDemo: String, CaseIterable {
             [RequestSpec(session: Self.fixtures, tool: "Write",
                          input: ["file_path": "Tests/Fixtures/sessions.json",
                                  "content": (1...30).map { "{ \"session\": \($0) }" }.joined(separator: "\n")], age: 9)]
+        case .notShown:
+            [RequestSpec(session: Self.notchSession, tool: "Bash", input: nil, age: 31)]
         case .editEscape:
             [RequestSpec(session: Self.motion, tool: "Edit",
                          input: ["file_path": "Sources/Bellhop/Motion.swift",
@@ -2256,6 +2308,10 @@ enum ApprovalDemo: String, CaseIterable {
                          input: ["file_path": "src/Hero.tsx", "old_string": "ease: 0.4", "new_string": "ease: 0.6"], age: 4)]
         case .codex:
             [RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31)]
+        case .codexNetwork:
+            [RequestSpec(session: Self.notchSession, tool: "Bash",
+                         input: ["command": "npm install", "description": "network-access https://registry.npmjs.org:443"],
+                         age: 31)]
         case .longTitle:
             [RequestSpec(session: Self.refactor, tool: "Bash", input: ["command": Self.longLine], age: 6)]
         case .notification, .notificationReview, .notificationLongTitle:

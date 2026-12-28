@@ -398,7 +398,7 @@ enum Metrics {
         let footerHeight = min(footer, room)
         let contentRoom = room - footerHeight
         let measuredUsage = ui.taskUsage.map {
-            UsageStrip.height(lines: $0.stripLines(now: now).count, hasCostEntry: ui.usagePage != nil && $0.showClaudeCost)
+            UsageStrip.height(lines: $0.stripLines(now: now).count, opensUsage: ui.usagePage != nil)
         } ?? 0
         let usage = measuredUsage <= contentRoom ? measuredUsage : 0
         let listRoom = min(max(0, maxList - pinned), contentRoom - usage)

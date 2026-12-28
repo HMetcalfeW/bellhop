@@ -401,12 +401,21 @@ final class SettingsModel {
     var displayVolumePercent: Int { SoundSettings.percent(displayVolume) }
 
     var status: SettingsStatus {
-        if route == .main, let silent = store.lastSilentSound {
-            let text = [silent.message, notice?.text].compactMap { $0 }.joined(separator: "\n")
-            return SettingsStatus(text: text, isError: notice?.isError ?? false)
+        // Read from the store: `notice` is cleared by navigation, and a menu click can change a
+        // sound while no page is open.
+        let unsaved = store.hasUnsavedChanges && showsSoundChoices ? SettingsRows.soundsNotSaved : nil
+        var silent = route == .main ? store.lastSilentSound?.message : nil
+        // The foot shows two lines, so an earlier silent alert gives way to the other two.
+        if unsaved != nil, notice != nil { silent = nil }
+        let text = [unsaved, silent, notice?.text].compactMap { $0 }.joined(separator: "\n")
+        return SettingsStatus(text: text, isError: unsaved != nil || notice?.isError == true)
+    }
+
+    private var showsSoundChoices: Bool {
+        switch route {
+        case .main, .picker: true
+        default: false
         }
-        if let notice { return notice }
-        return SettingsStatus(text: "", isError: false)
     }
 
     var tabs: [PickerTabItem] {
@@ -2215,6 +2224,8 @@ enum SettingsRows {
         return "\(agent) · \(slot.moment.label)"
     }
 
+    static let soundsNotSaved = "Sound changes aren’t saved and will be lost when you quit. Change any sound to retry."
+
     static func message(for error: Error) -> String {
         switch error {
         case let e as ClipError: e.message
@@ -2406,13 +2417,14 @@ extension SettingsModel {
                      smart: SmartSettingsModel = SmartSettingsModel(),
                      appearance: IslandAppearance = IslandAppearance(),
                      removeSavedCopy: ((URL) throws -> Void)? = nil,
+                     writeSettings: ((Data, URL) throws -> Void)? = nil,
                      soundCheckResult: SoundCheckResult? = nil,
                      liveHookAgents: @escaping () -> Set<AgentID> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
         let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil },
-                                       removeSavedCopy: removeSavedCopy)
+                                       removeSavedCopy: removeSavedCopy, writeSettings: writeSettings)
         let seeded = demoSettings()
         for clip in seeded.clips { try? Data().write(to: store.clipsDir.appendingPathComponent(clip.file)) }
         store.update { $0 = seeded }
@@ -2559,6 +2571,16 @@ extension SettingsModel {
             m.store.lastSilentSound = SilentSound(moment: .finished, reason: .disabled)
             m.perform(.playSlot(slot))
             return m
+        case .mainNotSaved:
+            var diskFull = false
+            let m = demo(route: .main, writeSettings: { data, url in
+                if diskFull { throw CocoaError(.fileWriteOutOfSpace) }
+                try data.write(to: url, options: .atomic)
+            })
+            diskFull = true
+            m.store.update { $0.volume = 0.5 }
+            m.store.lastSilentSound = SilentSound(moment: .finished, reason: .cooldown)
+            return m
         case .mainZero:
             let m = demo(route: .main)
             m.store.update { $0.volume = 0 }
@@ -2694,7 +2716,7 @@ extension SettingsModel {
 /// The settings snapshots, one per state. The raw value is the file name after `settings-`.
 enum SettingsDemoState: String, CaseIterable {
     case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long", mainEnd = "main-end"
-    case mainZero = "main-zero"
+    case mainZero = "main-zero", mainNotSaved = "main-not-saved"
     case mainSoundCheck = "main-sound-check"
     case builtin, pickerAntigravity = "picker-antigravity", builtinNoMatch = "builtin-nomatch"
     case files, filesEmpty = "files-empty"

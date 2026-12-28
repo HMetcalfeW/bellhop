@@ -355,6 +355,132 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(again.settings.choice(bucket: "codex", moment: .error) == .builtin("system/Hero"))
     }
 
+    @Test func aChangeThatCannotBeSavedStaysInEffectAndIsUnsavedUntilASaveSucceeds() {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        var full = false
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        store.update { $0.volume = 0.5 }
+        #expect(!store.hasUnsavedChanges, "a save that works leaves nothing to lose")
+        full = true
+        store.update { $0.volume = 0.8 }
+        #expect(store.settings.volume == 0.8)
+        #expect(store.hasUnsavedChanges)
+        store.update { $0.volume = 0.8 }
+        #expect(store.hasUnsavedChanges, "nothing changed, so nothing was written")
+        #expect(SoundSettingsStore(file: file, legacySound: { nil }).settings.volume == 0.5, "what a restart finds")
+        full = false
+        store.update { $0.enabled = false }
+        #expect(!store.hasUnsavedChanges)
+        #expect(SoundSettingsStore(file: file, legacySound: { nil }).settings.volume == 0.8)
+    }
+
+    @Test(arguments: [true, false])
+    func aSavedClipOrANewerFileAlsoLeavesNothingUnsaved(newerFile: Bool) throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        var full = false
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        full = true
+        store.update { $0.volume = 0.8 }
+        #expect(store.hasUnsavedChanges)
+        full = false
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        if newerFile {
+            SoundSettingsStore(file: file, legacySound: { nil }).update { $0.volume = 0.2 }
+            try store.resetSlot(slot)
+            #expect(store.settings.volume == 0.2)
+        } else {
+            try store.saveClip(sampleClip("A"), for: slot)
+        }
+        #expect(!store.hasUnsavedChanges)
+    }
+
+    @Test func puttingAnUnsavedChangeBackLeavesNothingToLose() {
+        var full = false
+        let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                       legacySound: { nil }, writeSettings: { data, url in
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        store.update { $0.volume = 0.5 }
+        full = true
+        store.update { $0.set(.builtin("system/Glass"), bucket: "codex", moment: .finished) }
+        store.update { $0.volume = 0.8 }
+        store.update { $0.set(nil, bucket: "codex", moment: .finished) }
+        #expect(store.hasUnsavedChanges, "the volume still differs")
+        store.update { $0.volume = 0.5 }
+        #expect(!store.hasUnsavedChanges)
+    }
+
+    @Test(arguments: ["no file", "a damaged file"])
+    func aLaunchThatCannotWriteHasNothingUnsaved(_ found: String) throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        if found == "a damaged file" { try Data("not json".utf8).write(to: file) }
+        var writes = 0
+        let store = SoundSettingsStore(file: file, legacySound: { true }, writeSettings: { _, _ in
+            writes += 1
+            throw CocoaError(.fileWriteOutOfSpace)
+        })
+        #expect(writes == 1)
+        #expect(!store.hasUnsavedChanges)
+        store.update { $0.volume = 0.3 }
+        #expect(store.hasUnsavedChanges)
+    }
+
+    @Test func aViewHearsWhenOnlyTheFileCatchesUp() {
+        final class Flag: @unchecked Sendable { var heard = false }
+        let flag = Flag()
+        var beforeWriting: () -> Void = {}
+        var full = false
+        let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                       legacySound: { nil }, writeSettings: { data, url in
+            beforeWriting()
+            if full { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+        })
+        full = true
+        store.update { $0.volume = 0.8 }
+        full = false
+        // Watching starts after the settings changed, so only what the file holds can move the answer.
+        beforeWriting = { withObservationTracking { _ = store.hasUnsavedChanges } onChange: { flag.heard = true } }
+        store.update { $0.volume = 0.4 }
+        #expect(flag.heard)
+        #expect(!store.hasUnsavedChanges)
+    }
+
+    @Test func aDeletionThatMetANewerFileAndCouldNotBeSavedIsUnsaved() throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        let clip = sampleClip("A")
+        var refuseWrite = false
+        var changeTheFile: () -> Void = {}
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, removeSavedCopy: { url in
+            try FileManager.default.removeItem(at: url)
+            changeTheFile()
+            refuseWrite = true
+        }, writeSettings: { data, file in
+            if refuseWrite { throw CocoaError(.fileWriteNoPermission) }
+            try data.write(to: file, options: .atomic)
+        })
+        try Data("copy".utf8).write(to: store.clipsDir.appendingPathComponent(clip.file))
+        store.update {
+            $0.clips = [clip]
+            $0.set(.clip(clip.id), bucket: "codex", moment: .finished)
+        }
+        let other = SoundSettingsStore(file: file, legacySound: { nil })
+        changeTheFile = { other.update { $0.volume = 0.2 } }
+
+        try store.deleteClip(#require(store.settings.clipDeletion(clip.id)))
+
+        #expect(store.settings.clips.isEmpty)
+        #expect(store.settings.volume == 0.2)
+        #expect(store.hasUnsavedChanges)
+    }
+
     @Test func updateThatChangesNothingDoesNotWrite() {
         let file = soundTempDir().appendingPathComponent("sound-settings.json")
         let store = SoundSettingsStore(file: file, legacySound: { nil })
@@ -453,6 +579,10 @@ private func unreadable(in dir: URL) -> [URL] {
             #expect(throws: SavedClipDeletionError.restoreFailed) { try store.deleteClip(deletion) }
         }
 
+        #expect(!store.hasUnsavedChanges, "the pending record on disk carries the deletion, so no choice is lost")
+        let stuck = SoundSettingsStore(file: file, legacySound: { nil },
+                                       writeSettings: { _, _ in throw CocoaError(.fileWriteNoPermission) })
+        #expect(!stuck.hasUnsavedChanges, "the next launch finishes the same way")
         let reloaded = SoundSettingsStore(file: file, legacySound: { nil }).settings
         #expect(reloaded == store.settings)
         #expect(reloaded.clips == (removed ? [] : [clip]))

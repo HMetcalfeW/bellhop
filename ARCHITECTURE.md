@@ -57,7 +57,15 @@ Claude Code’s estimated session cost requires a separate opt-in. Bellhop recei
 to the Claude session and keeps it in memory. The quota files still contain only quota windows and
 their observation times.
 
-Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
+The Usage page samples Mac resources immediately and every two seconds while open. `MacResourceSampler`
+uses Mach host CPU and VM statistics and `statfs` on the startup data volume. It reads the Mac's
+current-user process table through `ProcessTree`, verifies the executable of candidate agents, and
+attributes each child to its nearest recognized agent. CPU and physical footprint use the Mac's total
+CPU capacity and RAM. Disk I/O is each agent's share of measured agent reads and writes. Short-lived
+processes may exit between readings, and missing counters are shown as unavailable. The sampler holds
+only its latest baseline of process identities and counters in memory. Closing Usage stops sampling.
+
+The app ignores an envelope that has a top-level `schema` field. Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan. Before it removes the tool output, the hook also reads the output of a finished `gh pr create` and, when it holds links of created pull requests, adds `opened_pull_requests`: at most five links and no other text of the command or its output (`OpenedPullRequests`, in `BellhopSupport`; Claude Code's `gitOperation` record is not read). The app keeps them in memory per session, each with when a list proved it closed.
 
 The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
@@ -87,7 +95,7 @@ in-memory receipts to include newly arrived notices that are still active.
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases serves the notarized ZIP, checksum and signed Sparkle appcast from the latest stable release. The Homebrew cask in `HMetcalfeW/homebrew-bellhop` is regenerated from the same ZIP | `.github/workflows/release.yml`, [Releasing (maintainers)](CONTRIBUTING.md#releasing-maintainers), `scripts/update-homebrew-cask.py` |
 | Update signing | The pinned Sparkle `sign_update` signs the ZIP and appcast with a private key supplied on stdin. CryptoKit checks the ZIP signature against the app's embedded public key before the appcast is published | `scripts/sign-update.sh`, `scripts/verify-update-signature.swift` |
-| CI | GitHub Actions runs "Swift and hook tests" and "Static checks" on every PR to `main`. The `macos-26` job runs `scripts/test.sh mac` (every stage except check-banned, ci-workflows and ci-changes) and a zero-warning release build, and restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. Both jobs become required at the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover). The `ubuntu-latest` "Static checks" job runs shellcheck, actionlint, `scripts/check-banned.sh` and `scripts/test.sh portable`, which is exactly those three stages and runs no Swift; `scripts/test.sh` with no argument runs both groups. A `Which checks apply` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips `Swift and hook tests` for a docs-only PR by design; every push to `main` and the nightly run always run it. The macOS job also runs nightly on `main`; that scheduled run has a Linux report job that opens, updates and closes one GitHub issue for the ongoing failure. The release workflow checks the tag on `ubuntu-latest` and signs, notarizes and publishes on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/lint.yml`, `.github/workflows/release.yml`, `scripts/ci-changes.sh` |
+| CI | GitHub Actions runs "Swift and hook tests" and "Static checks" on every PR to `main`. Two `macos-26` jobs, one matrix, split `scripts/test.sh mac` (every stage except check-banned, ci-workflows and ci-changes) between them: `unit`, and `scripts` with a zero-warning release build. "Swift and hook tests" is an `ubuntu-latest` job that passes only when both do. On a PR that changes nothing the test-entry and hang-guard stages read, the `scripts` job leaves those two out. Each macOS job restores SwiftPM's shared download cache (the Sparkle clone and binary artifact, never `.build`) through `actions/cache`, pinned by commit SHA like the other actions. Both checks become required at the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover). The `ubuntu-latest` "Static checks" job runs shellcheck, actionlint, `scripts/check-banned.sh` and `scripts/test.sh portable`, which is exactly those three stages and runs no Swift; `scripts/test.sh` with no argument runs `mac` and `portable`. A `Which checks apply` job on `ubuntu-latest` (`scripts/ci-changes.sh`) skips the macOS jobs and `Swift and hook tests` for a docs-only PR by design; a push to `main` or the nightly run never skips them. Pushes to `main` share one concurrency group, so a waiting push run is cancelled when a newer push arrives, a running one is left to finish, and the newest commit is tested, with the nightly run as the backstop. The macOS jobs also run nightly on `main`; that scheduled run has a Linux report job that opens, updates and closes one GitHub issue for the ongoing failure. The release workflow checks the tag on `ubuntu-latest` and signs, notarizes and publishes on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/lint.yml`, `.github/workflows/release.yml`, `scripts/ci-changes.sh` |
 | Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for release metadata, the cask generator and test helpers; Swift scripts render the icon and verify the update signature | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
@@ -111,7 +119,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | Framework | Used for |
 |---|---|
 | Foundation | Everywhere: files, JSON, `Process`, `URLSession` |
-| Darwin | Unix sockets (`socket`, `bind`, `getpeereid`), `sysctl` process table reads, signals, in both the app and the hook |
+| Darwin | Unix sockets (`socket`, `bind`, `getpeereid`), `sysctl` process table reads, signals, in both the app and the hook. The Usage page also uses Mach host statistics, `statfs`, `proc_pidpath` and `proc_pid_rusage` locally through `MacResourceSampler` |
 | SwiftUI | The island, settings and setup views, theme and motion |
 | AppKit | `NSPanel`, `NSStatusItem`, `NSWorkspace`, `NSScreen`, global event monitors, `NSOpenPanel` |
 | Observation | The `@Observable` models |
@@ -151,8 +159,9 @@ parsing `.git/HEAD`, not by running `git`.
 
 Terminals Bellhop knows how to focus, by bundle id in `Jumper.swift`: Terminal, iTerm2, WezTerm,
 kitty, Ghostty, Warp, and the editors VS Code, VS Code Insiders, VSCodium, Cursor, Windsurf and Zed.
-Terminal and iTerm2 are focused by tab through AppleScript; WezTerm and kitty by pane through their
-CLIs; the rest come forward as an app.
+Terminal and iTerm2 are focused by tab through AppleScript, and WezTerm by pane through its CLI. kitty's
+CLI can focus a pane only when `KITTY_LISTEN_ON` is in Bellhop's own environment, which it isn't when the
+app is opened from Finder. Otherwise kitty comes forward as an app, like the rest.
 
 ### 3.4 External services
 
@@ -162,7 +171,7 @@ requests (uses GitHub CLI)** turns it off.
 
 | Service | What is sent | When |
 |---|---|---|
-| ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
+| ntfy (`https://ntfy.sh`) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
 | Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. `gh` holds the login. The gate script posts only when run with `--post-status` |
@@ -232,10 +241,14 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
   runs only those suites, one at a time. A test that waits on a socket, a child process or the main
   queue holds a thread of Swift's cooperative pool, and a few of them at once on a small runner
   starve the pool Swift Testing runs on; separate processes have separate pools.
-  `BlockingTestRulesTests` keeps the list true. The floor applies to the sum of the two counts.
+  `BlockingTestRulesTests` keeps the list true. Each pass has its own test-count
+  floor; `BELLHOP_TEST_MIN_TESTS` replaces the two with one on the sum of the counts.
   The stages are in two groups: `mac` (everything but the next three) and `portable` (check-banned,
-  ci-workflows and ci-changes, whose subjects behave the same on Linux and which need no Swift). The
-  hosted macOS job runs `mac`, "Static checks" runs `portable`, and a run with no argument runs both.
+  ci-workflows and ci-changes, whose subjects behave the same on Linux and which need no Swift). "Static
+  checks" runs `portable`, and a run with no argument runs both. `mac` is in turn `unit` (the Swift
+  tests) and `scripts` (everything else), one hosted macOS job each. On some PRs the second job adds
+  `--skip-runner-tests`, which leaves out test-entry and hang-guard, the two stages that test only the test
+  runner.
 - `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
   tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` runs
   each `swift test` pass, the hook build and every script stage in it.

@@ -30,7 +30,6 @@ final class ApprovalCoordinator {
     static let openTimeout: TimeInterval = 5
     static let linger: TimeInterval = 30
     static let floodBlock: TimeInterval = 300
-    static let maxTitle = 40
     static let maxLine = DecisionWire.requestLineCap
     /// The agents Bellhop can hold a decision for: those whose descriptor declares approval timing.
     private static let agents = AgentDescriptor.all.filter { $0.approvalTiming != nil }.map(\.id.rawValue)
@@ -83,6 +82,9 @@ final class ApprovalCoordinator {
         let tool: String
         let toolInput: [String: Any]?
         let oversize: Bool
+        /// The request has a `turn_id`, which Codex sends and Claude Code does not. A Codex session
+        /// running hooks imported from Claude Code asks as `claude`, so the label alone cannot tell.
+        let hasTurnID: Bool
     }
 
     /// What the policy found out about one request. It touches the file system, so it is computed
@@ -90,6 +92,7 @@ final class ApprovalCoordinator {
     struct Checked {
         let verdict: Eligibility
         let place: String
+        let title: String
     }
 
     typealias Check = @Sendable (ApprovalRequest, ApprovalPolicyConfig, Bool) -> Checked
@@ -206,9 +209,13 @@ final class ApprovalCoordinator {
     nonisolated static func screening(resolve: @escaping (String) -> String?) -> Check {
         { request, config, away in
             let screened = ApprovalPolicy.screen(request: request, config: config, away: away, resolve: resolve)
-            guard case .eligible = screened.verdict else { return Checked(verdict: screened.verdict, place: "") }
-            guard let place = screened.place else { return Checked(verdict: .no(.badCwd), place: "") }
-            return Checked(verdict: screened.verdict, place: place)
+            guard case .eligible = screened.verdict else {
+                return Checked(verdict: screened.verdict, place: "", title: "")
+            }
+            guard let place = screened.place, let title = screened.title else {
+                return Checked(verdict: .no(.badCwd), place: "", title: "")
+            }
+            return Checked(verdict: screened.verdict, place: place, title: title)
         }
     }
 
@@ -336,7 +343,7 @@ final class ApprovalCoordinator {
             return phoneDeclined(waiter)
         }
         waiter.admitted = true
-        guard let sealed = seal(request, bucket: bucket, category: category, show: show, place: result.place,
+        guard let sealed = seal(request, bucket: bucket, category: category, show: show, screened: result,
                                 link: link, waiter: waiter)
         else { return phoneDeclined(waiter) }
         register(sealed, bucket: bucket, request: request, category: category, link: link, waiter: waiter)
@@ -349,12 +356,12 @@ final class ApprovalCoordinator {
     }
 
     /// A throw (over 2,600 bytes, say) ends the request unanswered.
-    private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, place: String,
+    private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, screened: Checked,
                       link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
         let facts = waiter.facts!
         let detail = RequestDetail(rid: facts.rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
-                                   title: String(title(request.sessionID).prefix(Self.maxTitle)), place: place,
+                                   title: screened.title, place: screened.place,
                                    tool: request.tool, cat: category.rawValue, show: show, digest: digest, exp: facts.exp)
         guard let sealed = try? detail.sealed(keys: link.keys) else {
             skipped(bucket, request, IneligibleReason.tooLarge.rawValue, category: category)
@@ -432,7 +439,8 @@ final class ApprovalCoordinator {
             id: facts.rid, agent: facts.agent, sessionID: facts.sessionID, agentID: facts.agentID,
             transcriptPath: parsed.transcriptPath, tool: facts.tool, cwd: parsed.cwd,
             detail: ApprovalDetail.render(tool: parsed.tool, input: parsed.toolInput, cwd: parsed.cwd,
-                                          oversize: parsed.oversize),
+                                          oversize: parsed.oversize,
+                                          agent: parsed.hasTurnID ? nil : AgentID(rawValue: parsed.agent)),
             offeredAt: clock.uptime, inputDigest: facts.digest)
         track(waiter)
         log(.localOffered, rid: facts.rid, waiter: waiter)
@@ -881,8 +889,23 @@ final class ApprovalCoordinator {
         let oversize = boolean(event["oversize"]) == true
         let input = event["tool_input"] as? [String: Any]
         guard oversize || input != nil else { return nil }
+        // A request that lost a name cannot be shown or screened whole, so it gets what an oversize one gets.
+        let partial = oversize || event["tool_input"].map { losesAName($0) } == true
         return Parsed(agent: agent, timing: timing, sessionID: sid, agentID: agentID, transcriptPath: transcriptPath,
-                      cwd: cwd, mode: mode, tool: tool, toolInput: oversize ? nil : input, oversize: oversize)
+                      cwd: cwd, mode: mode, tool: tool, toolInput: partial ? nil : input, oversize: partial,
+                      hasTurnID: event["turn_id"] != nil)
+    }
+
+    /// Whether a Swift dictionary made from any object in `value` holds fewer names than the object.
+    /// Swift takes canonically equivalent spellings, "K" and the Kelvin sign say, for one name; the
+    /// parsed object keeps both.
+    private static func losesAName(_ value: Any) -> Bool {
+        if let object = value as? NSDictionary {
+            if (value as? [String: Any])?.count != object.count { return true }
+            return object.allValues.contains { losesAName($0) }
+        }
+        if let array = value as? NSArray { return array.contains { losesAName($0) } }
+        return false
     }
 
     /// It goes into the text the phone signs, one field per line, and a session id is
