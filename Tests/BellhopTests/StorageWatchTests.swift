@@ -380,6 +380,157 @@ import Testing
         #expect(restarted.report?.rows.first?.change == nil)
     }
 
+    @Test(arguments: [false, true])
+    func missingGuardRecoversWhenRestoredSupportBecomesWritable(checkFirst: Bool) async throws {
+        guard geteuid() != 0 else { return }
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let root = try fixture.directory("Root")
+        let additional = try fixture.directory("Additional")
+        let store = StorageHistoryStore(support: fixture.support)
+        let saved = try StorageHistory(enabled: true, roots: [fixture.pin(root)])
+        try store.save(saved)
+        let marker = fixture.support.appendingPathComponent("StorageWatch.revoked")
+        try #require(chmod(fixture.support.path, 0o500) == 0)
+        defer { _ = chmod(fixture.support.path, 0o700) }
+        let clock = Clock()
+        let watch = clock.watch(fixture)
+        watch.start()
+        await watch.waitForPersistence()
+        await watch.waitForRestore()
+        try #require(watch.enabled && watch.roots == [root])
+        try #require(!FileManager.default.fileExists(atPath: marker.path))
+
+        watch.refresh()
+        await watch.waitForScan()
+        #expect(watch.report == nil)
+        #expect(watch.issue?.contains("Couldn’t save") == true)
+        #expect(try store.load(home: fixture.home) == saved)
+
+        await watch.addRoot(additional)
+        await watch.waitForPersistence()
+        await watch.waitForRestore()
+        #expect(watch.enabled && watch.roots == [root])
+        #expect(!watch.needsClearRetry)
+        #expect(watch.issue?.contains("Couldn’t save the new folder") == true)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        #expect(try store.load(home: fixture.home) == saved)
+        try #require(chmod(fixture.support.path, 0o700) == 0)
+
+        if checkFirst {
+            watch.refresh()
+            await watch.waitForScan()
+            #expect(watch.issue == nil)
+            #expect(watch.report?.rows.map(\.url) == [root])
+            #expect(try store.load(home: fixture.home).samples.last?.checkedAt == clock.now)
+        }
+
+        await watch.addRoot(additional)
+        await watch.waitForPersistence()
+        #expect(watch.issue == nil)
+        #expect(watch.enabled && watch.roots == [root, additional])
+        let durable = try store.load(home: fixture.home)
+        #expect(durable.enabled && durable.roots.map(\.url) == [root, additional])
+    }
+
+    @Test func missingGuardCannotRecoverInAReplacementSupportDirectory() async throws {
+        guard geteuid() != 0 else { return }
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let root = try fixture.directory("Root")
+        let store = StorageHistoryStore(support: fixture.support)
+        let saved = try StorageHistory(enabled: true, roots: [fixture.pin(root)])
+        try store.save(saved)
+        let moved = fixture.base.appendingPathComponent("MovedSupport")
+        try #require(chmod(fixture.support.path, 0o500) == 0)
+        defer {
+            _ = chmod(moved.path, 0o700)
+            _ = chmod(fixture.support.path, 0o700)
+        }
+        let watch = Clock().watch(fixture)
+        watch.start()
+        await watch.waitForPersistence()
+        await watch.waitForRestore()
+        try #require(watch.enabled)
+        try FileManager.default.moveItem(at: fixture.support, to: moved)
+        try #require(chmod(moved.path, 0o700) == 0)
+        try store.save(saved)
+
+        watch.refresh()
+        await watch.waitForScan()
+        #expect(watch.report == nil)
+        #expect(watch.issue?.contains("Couldn’t save") == true)
+        for directory in [fixture.support, moved] {
+            let marker = directory.appendingPathComponent("StorageWatch.revoked")
+            #expect(!FileManager.default.fileExists(atPath: marker.path))
+            #expect(try StorageHistoryStore(support: directory).load(home: fixture.home) == saved)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func recoveredGuardRetriesDirectorySyncBeforeUse(revoking: Bool) throws {
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let store = StorageHistoryStore(support: fixture.support)
+        try store.save(StorageHistory(enabled: true))
+        let restored = try store.restore(home: fixture.home, retainingGuard: true)
+        let retained = try #require(restored.marker)
+        let syncAvailable = OSAllocatedUnfairLock(initialState: false)
+        let recovered = retained.openingMissingGuard(in: store) { directory in
+            syncAvailable.withLock { $0 } && fsync(directory) == 0
+        }
+        try #require(recovered.matches(store, requiringPermit: true))
+        if revoking {
+            #expect(!recovered.revoke())
+        } else {
+            #expect(!recovered.syncDirectoryIfNeeded())
+        }
+
+        syncAvailable.withLock { $0 = true }
+        let retried = recovered.openingMissingGuard(in: store)
+        if revoking {
+            #expect(retried.revoke())
+            #expect(try store.load(home: fixture.home) == StorageHistory())
+        } else {
+            #expect(retried.syncDirectoryIfNeeded())
+        }
+        #expect(recovered.matches(store, requiringPermit: !revoking))
+    }
+
+    @Test(arguments: [false, true])
+    func ordinarySaveCannotUseARevokedGuard(preopened: Bool) async throws {
+        guard preopened || geteuid() != 0 else { return }
+        let fixture = try StorageTestFolders()
+        defer { fixture.remove() }
+        let root = try fixture.directory("Root")
+        let store = StorageHistoryStore(support: fixture.support)
+        try store.save(StorageHistory(enabled: true, roots: [fixture.pin(root)]))
+        let marker = fixture.support.appendingPathComponent("StorageWatch.revoked")
+        if preopened {
+            _ = try store.openGuard()
+        } else {
+            try #require(chmod(fixture.support.path, 0o500) == 0)
+        }
+        defer { _ = chmod(fixture.support.path, 0o700) }
+        let watch = Clock().watch(fixture)
+        watch.start()
+        await watch.waitForPersistence()
+        await watch.waitForRestore()
+        try #require(watch.enabled)
+        try #require(chmod(fixture.support.path, 0o700) == 0)
+        try #require(try store.openGuard().revoke())
+        let history = fixture.support.appendingPathComponent("StorageWatch.json")
+        let before = try Data(contentsOf: history)
+
+        watch.refresh()
+        await watch.waitForScan()
+        #expect(watch.report == nil)
+        #expect(watch.issue?.contains("Couldn’t save") == true)
+        #expect(try Data(contentsOf: history) == before)
+        #expect(try Data(contentsOf: marker) == Data([1]))
+        #expect(try store.load(home: fixture.home) == StorageHistory())
+    }
+
     @Test(arguments: [false, true]) func failedFinalSaveRevealsOnlyTheDisplayedChildIdentity(_ replacing: Bool) async throws {
         let fixture = try StorageTestFolders()
         defer { fixture.remove() }
@@ -503,7 +654,8 @@ import Testing
         #expect(!watch.enabled)
         #expect(watch.needsClearRetry)
         #expect(watch.issue?.contains("may resume after relaunch") == true)
-        let monitoring = MacUsageMonitoring(storage: watch, resources: HostMonitor().watch(), caches: root)
+        let monitoring = MacUsageMonitoring(storage: watch, resources: HostMonitor().watch(), caches: root,
+                                            scheduleQuitTask: Self.schedulePersistenceOnly)
         #expect(await !quitAfterConsent(using: monitoring))
         #expect(watch.needsClearRetry)
         try FileManager.default.removeItem(at: fixture.support)
@@ -537,7 +689,8 @@ import Testing
         let fixture = try StorageTestFolders()
         defer { fixture.remove() }
         let storage = Clock().watch(fixture)
-        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home,
+                                            scheduleQuitTask: Self.schedulePersistenceOnly)
         let unrelated = StorageHistoryStore(support: fixture.base.appendingPathComponent("Unrelated"))
         if afterOptOut {
             monitoring.start()
@@ -586,7 +739,8 @@ import Testing
         try #require(chmod(fixture.support.path, 0o000) == 0)
         defer { _ = chmod(fixture.support.path, 0o700) }
         let storage = Clock().watch(fixture)
-        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home,
+                                            scheduleQuitTask: Self.schedulePersistenceOnly)
         monitoring.start()
         defer { monitoring.stop() }
         monitoring.setEnabled(true)
@@ -702,7 +856,8 @@ import Testing
         let clock = Clock()
         let storage = clock.watch(fixture)
         let host = HostMonitor()
-        let monitoring = MacUsageMonitoring(storage: storage, resources: host.watch(), caches: root)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: host.watch(), caches: root,
+                                            scheduleQuitTask: Self.schedulePersistenceOnly)
         monitoring.start()
         monitoring.setEnabled(true)
         await monitoring.add(root)
@@ -740,7 +895,8 @@ import Testing
             try #require(storage.enabled)
             #expect(storage.roots.isEmpty)
         }
-        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: root)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: root,
+                                            scheduleQuitTask: Self.schedulePersistenceOnly)
 
         let moved = fixture.base.appendingPathComponent("MovedSupport")
         let current = StorageHistoryStore(support: fixture.support)
@@ -774,7 +930,8 @@ import Testing
             _ = chmod(fixture.support.path, 0o700)
         }
         let storage = Clock().watch(fixture)
-        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home)
+        let monitoring = MacUsageMonitoring(storage: storage, resources: HostMonitor().watch(), caches: fixture.home,
+                                            scheduleQuitTask: Self.schedulePersistenceOnly)
         monitoring.start()
         defer { monitoring.stop() }
         try #require(storage.enabled)
@@ -787,6 +944,15 @@ import Testing
         try #require(chmod(fixture.support.path, 0o700) == 0)
         #expect(await quitAfterConsent(using: monitoring))
         #expect(try store.load(home: fixture.home) == StorageHistory())
+    }
+
+    // Keep these assertions tied to the persistence result regardless of filesystem latency.
+    private static func schedulePersistenceOnly(after delay: Duration?,
+                                                operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            guard delay == nil else { return }
+            await operation()
+        }
     }
 
     private func quitAfterConsent(using monitoring: MacUsageMonitoring) async -> Bool {

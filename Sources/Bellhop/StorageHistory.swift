@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 struct StorageHistory: Codable, Equatable, Sendable {
     struct Sample: Codable, Equatable, Sendable {
@@ -122,7 +123,8 @@ struct StorageHistoryStore: Sendable {
         guard let dir = try openSupport(create: false) else { return (StorageHistory(), false, false, nil) }
         defer { close(dir) }
         var marker = stat()
-        if fstatat(dir, Self.revocation, &marker, AT_SYMLINK_NOFOLLOW) == 0 {
+        let markerExists = fstatat(dir, Self.revocation, &marker, AT_SYMLINK_NOFOLLOW) == 0
+        if markerExists {
             guard Self.privateGuardFile(marker) else { throw CocoaError(.fileReadCorruptFile) }
             if marker.st_size != 0 {
                 let stored = try? load(home: home, from: dir)
@@ -138,7 +140,7 @@ struct StorageHistoryStore: Sendable {
         var pending = stat()
         let pendingIsAbsent = fstatat(dir, Self.pending, &pending, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
         let comparisonInvalidated = !pendingIsAbsent || faccessat(dir, ".", W_OK | X_OK, AT_EACCESS) != 0
-        let guardFile = retainingGuard && history.enabled ? try retainGuard(in: dir) : nil
+        let guardFile = retainingGuard && history.enabled ? try retainGuard(in: dir, missing: !markerExists) : nil
         return (history, false, comparisonInvalidated, guardFile)
     }
 
@@ -211,10 +213,15 @@ struct StorageHistoryStore: Sendable {
     final class RevocationGuard: Sendable {
         private let directory: Int32
         private let file: Int32
+        private let mayCreate: Bool
+        private let pendingDirectorySync: OSAllocatedUnfairLock<(@Sendable (Int32) -> Bool)?>
 
-        fileprivate init(directory: Int32, file: Int32) {
+        fileprivate init(directory: Int32, file: Int32, mayCreate: Bool = false,
+                         syncDirectory: (@Sendable (Int32) -> Bool)? = nil) {
             self.directory = directory
             self.file = file
+            self.mayCreate = mayCreate
+            pendingDirectorySync = OSAllocatedUnfairLock(initialState: syncDirectory)
         }
 
         deinit {
@@ -222,13 +229,30 @@ struct StorageHistoryStore: Sendable {
             close(directory)
         }
 
-        func openingMissingGuard() -> RevocationGuard {
-            guard file < 0, let opened = try? StorageHistoryStore.openGuardFile(in: directory, create: true) else {
+        func openingMissingGuard(in store: StorageHistoryStore,
+                                 syncDirectory: @escaping @Sendable (Int32) -> Bool = { fsync($0) == 0 })
+            -> RevocationGuard {
+            guard mayCreate, sharesSupport(with: store) else { return self }
+            let copy = fcntl(directory, F_DUPFD_CLOEXEC, 0)
+            guard copy >= 0 else { return self }
+            // A marker that appeared since restore cannot authorize this saved watch list.
+            guard let opened = try? StorageHistoryStore.openGuardFile(in: copy, creationFlags: O_CREAT | O_EXCL) else {
+                close(copy)
                 return self
             }
-            let copy = fcntl(directory, F_DUPFD_CLOEXEC, 0)
-            guard copy >= 0 else { close(opened); return self }
-            return RevocationGuard(directory: copy, file: opened)
+            // Keep the exclusively created marker even if this first sync fails.
+            let marker = RevocationGuard(directory: copy, file: opened, syncDirectory: syncDirectory)
+            _ = marker.syncDirectoryIfNeeded()
+            return marker
+        }
+
+        func syncDirectoryIfNeeded() -> Bool {
+            pendingDirectorySync.withLock { pending in
+                guard let synchronize = pending else { return true }
+                guard synchronize(directory) else { return false }
+                pending = nil
+                return true
+            }
         }
 
         func revoke() -> Bool {
@@ -236,7 +260,7 @@ struct StorageHistoryStore: Sendable {
             var info = stat()
             guard fstat(file, &info) == 0, StorageHistoryStore.privateGuardFile(info),
                   pwrite(file, &marker, 1, 0) == 1, fsync(file) == 0 else { return false }
-            return matchesFile(in: directory)
+            return syncDirectoryIfNeeded() && matchesFile(in: directory)
         }
 
         func permit() throws {
@@ -247,23 +271,40 @@ struct StorageHistoryStore: Sendable {
             }
         }
 
-        func matches(_ store: StorageHistoryStore) -> Bool {
+        func matches(_ store: StorageHistoryStore, requiringPermit: Bool = false) -> Bool {
             guard let dir = try? store.openSupport(create: false) else { return false }
             defer { close(dir) }
-            return matchesFile(in: dir)
+            return matchesSupport(in: dir) && matchesFile(in: dir, requiringPermit: requiringPermit)
         }
 
-        private func matchesFile(in dir: Int32) -> Bool {
+        func savedHistory(home: URL, in store: StorageHistoryStore) -> StorageHistory? {
+            guard let dir = try? store.openSupport(create: false) else { return nil }
+            defer { close(dir) }
+            guard matchesSupport(in: dir), let history = try? store.load(home: home, from: dir) else { return nil }
+            if matchesFile(in: dir, requiringPermit: true) { return history }
+
+            var entry = stat()
+            guard mayCreate, fstatat(dir, StorageHistoryStore.revocation, &entry, AT_SYMLINK_NOFOLLOW) != 0,
+                  errno == ENOENT else { return nil }
+            return history
+        }
+
+        private func matchesFile(in dir: Int32, requiringPermit: Bool = false) -> Bool {
             var current = stat()
             var open = stat()
             return fstatat(dir, StorageHistoryStore.revocation, &current, AT_SYMLINK_NOFOLLOW) == 0
                 && fstat(file, &open) == 0 && StorageHistoryStore.privateGuardFile(current)
                 && current.st_dev == open.st_dev && current.st_ino == open.st_ino
+                && (!requiringPermit || current.st_size == 0)
         }
 
         func sharesSupport(with store: StorageHistoryStore) -> Bool {
             guard let dir = try? store.openSupport(create: false) else { return false }
             defer { close(dir) }
+            return matchesSupport(in: dir)
+        }
+
+        private func matchesSupport(in dir: Int32) -> Bool {
             var current = stat()
             var open = stat()
             return fstat(dir, &current) == 0 && fstat(directory, &open) == 0
@@ -275,26 +316,31 @@ struct StorageHistoryStore: Sendable {
         guard let dir = try openSupport(create: true) else { throw CocoaError(.fileWriteUnknown) }
         do {
             if replacingInvalid { try removeInvalidGuard(in: dir) }
-            return RevocationGuard(directory: dir, file: try Self.openGuardFile(in: dir, create: true))
+            let file = try Self.openGuardFile(in: dir, creationFlags: O_CREAT)
+            guard fsync(dir) == 0 else {
+                close(file)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return RevocationGuard(directory: dir, file: file)
         } catch {
             close(dir)
             throw error
         }
     }
 
-    private func retainGuard(in dir: Int32) throws -> RevocationGuard {
+    private func retainGuard(in dir: Int32, missing: Bool = false) throws -> RevocationGuard {
         // Keep the directory that held the restored consent even when its guard cannot be opened.
         let copy = fcntl(dir, F_DUPFD_CLOEXEC, 0)
         guard copy >= 0 else { throw CocoaError(.fileReadUnknown) }
-        let file = (try? Self.openGuardFile(in: dir, create: false)) ?? -1
-        return RevocationGuard(directory: copy, file: file)
+        let file = missing ? -1 : (try? Self.openGuardFile(in: dir)) ?? -1
+        return RevocationGuard(directory: copy, file: file, mayCreate: missing)
     }
 
-    private static func openGuardFile(in dir: Int32, create: Bool) throws -> Int32 {
-        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (create ? O_CREAT : 0)
+    private static func openGuardFile(in dir: Int32, creationFlags: Int32 = 0) throws -> Int32 {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | creationFlags
         let file = openat(dir, revocation, flags, 0o600)
         var info = stat()
-        guard file >= 0, fstat(file, &info) == 0, privateGuardFile(info), !create || fsync(dir) == 0 else {
+        guard file >= 0, fstat(file, &info) == 0, privateGuardFile(info) else {
             if file >= 0 { close(file) }
             throw CocoaError(.fileWriteUnknown)
         }

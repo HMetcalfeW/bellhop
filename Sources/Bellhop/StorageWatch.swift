@@ -599,16 +599,20 @@ final class StorageWatch {
         init(store: StorageHistoryStore) { self.store = store }
 
         func adoptRestoredGuard(_ marker: StorageHistoryStore.RevocationGuard) {
-            self.marker = marker.openingMissingGuard()
+            self.marker = marker.openingMissingGuard(in: store)
         }
 
         func save(_ history: StorageHistory, enabling: Bool = false, permit: ScanPermit? = nil) throws {
             var mayHaveCommitted = false
             do {
-                if marker == nil || (enabling && marker?.matches(store) != true) {
-                    marker = try store.openGuard(replacingInvalid: enabling)
+                if enabling, marker?.matches(store) != true {
+                    marker = try store.openGuard(replacingInvalid: true)
+                } else if !enabling {
+                    marker = marker?.openingMissingGuard(in: store)
                 }
-                guard let marker, marker.matches(store) else { throw CocoaError(.fileWriteUnknown) }
+                guard let marker, marker.syncDirectoryIfNeeded(), marker.matches(store, requiringPermit: !enabling) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
                 try store.save(history) {
                     guard permit?.mayWrite != false else { return false }
                     mayHaveCommitted = true
@@ -633,8 +637,7 @@ final class StorageWatch {
         }
 
         func savedHistory(home: URL) -> StorageHistory? {
-            guard marker?.matches(store) == true else { return nil }
-            return try? store.load(home: home)
+            marker?.savedHistory(home: home, in: store)
         }
 
         func clear(home: URL, savedConsentMayExist: Bool) -> ClearResult {
