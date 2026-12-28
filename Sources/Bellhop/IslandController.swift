@@ -1990,8 +1990,15 @@ final class IslandController: NSObject {
     func transition(_ s: AgentSession, from old: Phase) {
         let new = s.phase
         // A request that stayed open over a failure brings the same failure back when it clears.
-        // That failure still stands, so a peek of this session runs its own time.
-        if new == .error, s.failedAt != nil, announcedFailures[s.id] == s.failedAt { return }
+        // That failure still stands, so a peek of this session runs its own time, unless a more
+        // urgent alert joined it while the request was open.
+        if new == .error, s.failedAt != nil, announcedFailures[s.id] == s.failedAt {
+            if !ui.privacy.masksDetails, !isApprovalBlockingExternalNavigation(nil),
+               ui.mode == .peek, ui.peekSubject == .session(s.id) {
+                handOverPeek(from: s, at: now)
+            }
+            return
+        }
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
             // Whatever we were announcing has been dealt with.
@@ -2016,16 +2023,7 @@ final class IslandController: NSObject {
         if ui.mode == .peek, ui.peekSubject == .session(s.id) {
             // The old alert has changed; announce its new phase afresh, preferring any
             // higher-priority fresh alert over an error or completion.
-            let localWaiting = ui.approval.waiting
-            let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered(localWaiting: localWaiting),
-                                                    since: ui.peekSince, localWaiting: localWaiting)
-            let nextSessionPriority = PeekPriority.of(session: nextSession, localWaiting: localWaiting)
-            if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.peekAlertSince, excluding: nil),
-               PeekPriority.of(externalUrgency: ext.urgency) < nextSessionPriority {
-                presentExternalPeek(ext, at: t)
-            } else {
-                presentPeek(nextSession, at: t)
-            }
+            if !handOverPeek(from: s, at: t) { presentPeek(s, at: t) }
             return
         }
         let incomingPriority = PeekPriority.of(session: s, localWaiting: ui.approval.waiting)
@@ -2034,6 +2032,24 @@ final class IslandController: NSObject {
             return
         }
         presentPeek(s, at: t)
+    }
+
+    /// Moves a peek of `s` to a more urgent alert that is fresh for the series. False if there is none.
+    @discardableResult
+    private func handOverPeek(from s: AgentSession, at t: TimeInterval) -> Bool {
+        let localWaiting = ui.approval.waiting
+        let nextSession = PeekPolicy.replacement(for: s, sessions: store.ordered(localWaiting: localWaiting),
+                                                since: ui.peekSince, localWaiting: localWaiting)
+        let nextSessionPriority = PeekPriority.of(session: nextSession, localWaiting: localWaiting)
+        if let ext = freshExternalPeekCandidate(since: ui.peekSince ?? s.peekAlertSince, excluding: nil),
+           PeekPriority.of(externalUrgency: ext.urgency) < nextSessionPriority {
+            presentExternalPeek(ext, at: t)
+        } else if nextSession.id != s.id {
+            presentPeek(nextSession, at: t)
+        } else {
+            return false
+        }
+        return true
     }
 
     /// Handles an admitted, newly alerted external signal on `@MainActor`.

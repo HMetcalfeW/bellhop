@@ -12,12 +12,23 @@ private struct Rig {
     let controller: IslandController
     let output = RecordingOutput()
     let clock = Clock()
+    /// External notices; inert until a test activates it.
+    let signals = ExternalNoticeStore(
+        now: { 1_700_000_000 }, scheduleFlush: { _, fire in fire(); return {} },
+        deliverMain: { work in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { work() }
+            } else {
+                DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+            }
+        },
+        resolveWorktree: { $0 })
     private var tick = 0.0
 
     init(mode: IslandMode = .collapsed, enabled: Bool = true) {
         _ = TestEnv.support
-        controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
-                                      taskUsage: tempTaskUsage())
+        controller = IslandController(store: store, history: HistoryStore(preview: []), externalStore: signals,
+                                      codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         controller.runHooks = { _, _ in }
         controller.approvalHooks = fakeApprovalHooks()
         controller.localApproval = fakeLocalApproval()
@@ -64,7 +75,31 @@ private struct Rig {
         send("StopFailure", agent: "codex", ["turn_id": "turn", "error": "rate limited"])
         send("PermissionRequest", agent: "codex", workerAsks("w1"))
     }
+
+    /// The main turn failed and that peek is gone; a subagent's request then takes a new one.
+    mutating func askOverAFailure(_ agent: String) {
+        if agent == "codex" {
+            store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            send("SessionStart", agent: agent)
+            send("PreToolUse", agent: agent, workerAsks("w1"))
+            send("StopFailure", agent: agent, ["turn_id": "turn", "error": "rate limited"])
+        } else {
+            send("UserPromptSubmit", agent: agent, ["prompt": "go"])
+            send("StopFailure", agent: agent, ["error": "rate limited"])
+        }
+        controller.set(.collapsed, opener: .click)
+        later()
+        send("PermissionRequest", agent: agent, subagentAsks(agent))
+    }
 }
+
+/// A Codex worker's question, or a Claude subagent's permission.
+private func subagentAsks(_ agent: String) -> [String: Any] {
+    agent == "codex" ? workerQuestion("w1") : askBash.merging(sub("a1")) { _, worker in worker }
+}
+
+/// An alert that does not outrank a failure.
+private enum LesserAlert: CaseIterable { case failure, finish, pendingReview, urgentSignal }
 
 private func workerAsks(_ id: String) -> [String: Any] {
     ["agent_id": id, "turn_id": "turn", "tool_name": "Bash", "tool_use_id": "call-\(id)",
@@ -359,6 +394,124 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
 
         #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test(arguments: ["codex", "claude"])
+    func aPeekOnAnAnnouncedFailureGivesWayToAMoreUrgentAlert(agent: String) throws {
+        var rig = Rig()
+        var closes: [DispatchWorkItem] = []
+        rig.controller.scheduleClose = { _, work in closes.append(work) }
+        rig.controller.uptime = { 100 }  // the next alert joins the peek rather than replacing it
+        rig.askOverAFailure(agent)
+        rig.later()
+        rig.send("PreToolUse", session: "b", askQuestion)
+        let ui = rig.controller.ui
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        let before = rig.played
+        let (since, scheduled) = (ui.peekSince, closes.count)
+        rig.later()
+
+        rig.send("PostToolUse", agent: agent, subagentAsks(agent))
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(ui.mode == .peek && ui.peekID == "b")
+        #expect(ui.peekSince == since)
+        #expect(closes.count == scheduled + 1)
+        #expect(rig.played == before)
+        #expect(rig.controller.soundStore.lastSilentSound == nil, "nothing asked for a second sound and was refused")
+    }
+
+    @Test(arguments: LesserAlert.allCases)
+    fileprivate func aPeekOnAnAnnouncedFailureStaysOverALesserAlert(alert: LesserAlert) throws {
+        var rig = Rig()
+        var closes: [DispatchWorkItem] = []
+        rig.controller.scheduleClose = { _, work in closes.append(work) }
+        rig.controller.uptime = { 100 }
+        rig.askOverAFailure("claude")
+        rig.later()
+        switch alert {
+        case .failure:
+            rig.send("StopFailure", session: "b", ["error": "overloaded"])
+        case .finish:
+            rig.send("UserPromptSubmit", session: "b", ["prompt": "go"])
+            rig.send("Stop", session: "b", snapshot([]))
+        case .pendingReview:
+            rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            rig.send("SessionStart", session: "b", agent: "codex")
+            rig.send("PermissionRequest", session: "b", agent: "codex", workerAsks("w9"))
+            try #require(rig.store.sessions["b"]?.hasOnlyCodexWorkerPermissions == true)
+        case .urgentSignal:
+            rig.controller.externalPeekViewReady = true
+            rig.signals.activate()
+            _ = rig.signals.applySnapshot(source: "doorman", notices: [ExternalNotice(
+                id: "pr", eventID: "e1", kind: .ciFailed, urgency: .error, title: "Checks failed", detail: "",
+                worktree: "", url: "https://github.com/acme/widgets/pull/42", expiresAtUnix: 1_700_010_000
+            )], generation: rig.signals.currentListenerGeneration)
+            try #require(rig.controller.externalPeekArrivalTimes.count == 1)
+        }
+        let ui = rig.controller.ui
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        let before = rig.played
+        let (since, generation, scheduled) = (ui.peekSince, ui.peekGeneration, closes.count)
+        rig.later()
+
+        rig.send("PostToolUse", agent: "claude", subagentAsks("claude"))
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(ui.mode == .peek && ui.peekID == "s")
+        #expect(ui.peekSince == since && ui.peekGeneration == generation)
+        #expect(closes.count == scheduled)
+        #expect(rig.played == before)
+        #expect(rig.controller.soundStore.lastSilentSound == nil)
+    }
+
+    @Test func aPeekOnAnAnnouncedFailureStaysOverAnAlertThatWasAlreadyWaiting() throws {
+        var rig = Rig()
+        var closes: [DispatchWorkItem] = []
+        rig.controller.scheduleClose = { _, work in closes.append(work) }
+        rig.send("PreToolUse", session: "b", askQuestion)
+        rig.later()
+        rig.askOverAFailure("claude")  // closes the peek first, so this one starts after `b` asked
+        let ui = rig.controller.ui
+        try #require(rig.store.sessions["b"]?.phase == .attention)
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        let before = rig.played
+        let (since, generation, scheduled) = (ui.peekSince, ui.peekGeneration, closes.count)
+        rig.later()
+
+        rig.send("PostToolUse", agent: "claude", subagentAsks("claude"))
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(ui.mode == .peek && ui.peekID == "s")
+        #expect(ui.peekSince == since && ui.peekGeneration == generation)
+        #expect(closes.count == scheduled)
+        #expect(rig.played == before)
+    }
+
+    /// The more urgent alert waits while the island is open, or while an approval card blocks peeks.
+    @Test(arguments: [true, false])
+    func aClearedRequestOverAFailureLeavesAnOpenIslandOrABlockedPeekAlone(openIsland: Bool) throws {
+        var rig = Rig()
+        rig.controller.uptime = { 100 }
+        rig.askOverAFailure("claude")
+        rig.later()
+        // Stamped after the clearing event, so it stays fresh once an open island has dropped the series' start.
+        rig.store.ingest(agentEnvelope("PreToolUse", session: "b", ts: 100, extra: askQuestion))
+        let ui = rig.controller.ui
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        if openIsland {
+            rig.controller.set(.expanded, opener: .click)
+        } else {
+            rig.controller.isApprovalBlockingExternalNavigation = { _ in true }
+        }
+        let (subject, generation) = (ui.peekSubject, ui.peekGeneration)
+        rig.later()
+
+        rig.send("PostToolUse", agent: "claude", subagentAsks("claude"))
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(ui.mode == (openIsland ? .expanded : .peek))
+        #expect(ui.peekSubject == subject && ui.peekGeneration == generation)
     }
 
     @Test func aFailureAfterTheAnnouncedOneStillSounds() {

@@ -536,6 +536,62 @@ import Testing
         #expect(PeekPolicy.freshAlerts(in: [shown], since: laterSeries, excluding: "other").map(\.id) == ["root"])
     }
 
+    /// A thread with no `agent_id` and no readable rollout is told apart by its path alone.
+    @Test func anUnidentifiedWorkersQuestionPromotesPendingWorkerReviewOnce() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        store.ingest(h.event("SessionStart", 0, worker: nil))
+        store.ingest(h.event("PermissionRequest", 1, tool: Approval.permission.tool))
+        try #require(store.sessions["root"]?.hasOnlyCodexWorkerPermissions == true)
+
+        var escalated: [String] = []
+        var sharedTransitions = 0
+        store.onWorkerReviewEscalation = { escalated.append($0.id) }
+        store.onTransition = { _, _ in sharedTransitions += 1 }
+        var question = ask("Which fixture?")
+        question["transcript_path"] = codexWorkerThread
+        store.ingest(h.event("PermissionRequest", 3, worker: nil, tool: question))
+
+        #expect(escalated == ["root"])
+        #expect(sharedTransitions == 0)
+        #expect(store.sessions["root"]?.hasOnlyCodexWorkerPermissions == false)
+
+        store.ingest(h.event("PermissionRequest", 4, worker: nil, tool: question))
+        #expect(escalated == ["root"])
+    }
+
+    /// The request was made before the session's newest event, and the phase is already `.attention`.
+    @Test func aLateMainSessionRequestPromotesPendingWorkerReviewOnce() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        store.ingest(h.event("SessionStart", 0, worker: nil))
+        store.ingest(h.event("PermissionRequest", 1, tool: Approval.permission.tool))
+        store.ingest(h.event("PreToolUse", 5, worker: nil, tool: ["tool_name": "Read", "tool_use_id": "newest"]))
+        try #require(store.sessions["root"]?.hasOnlyCodexWorkerPermissions == true)
+        try #require(store.sessions["root"]?.updatedAt == t0.addingTimeInterval(h.time + 5))
+
+        var escalated: [String] = []
+        var sharedTransitions = 0
+        store.onWorkerReviewEscalation = { escalated.append($0.id) }
+        store.onTransition = { _, _ in sharedTransitions += 1 }
+        store.ingest(h.event("PreToolUse", 2, worker: nil, tool: ["tool_name": "Read", "tool_use_id": "older"]))
+        #expect(escalated.isEmpty, "a late event that asks nothing")
+
+        let question = ask("Which fixture?")
+        store.ingest(h.event("PermissionRequest", 3, worker: nil, tool: question))
+
+        #expect(escalated == ["root"])
+        #expect(sharedTransitions == 0)
+        #expect(store.sessions["root"]?.peekAlertSince == t0.addingTimeInterval(h.time + 3))
+
+        store.ingest(h.event("PermissionRequest", 4, worker: nil, tool: question))
+        #expect(escalated == ["root"])
+    }
+
     @Test func aCodexWorkersPermissionIsNotAnOpenQuestion() throws {
         let h = try Harness()
         defer { h.clean() }
