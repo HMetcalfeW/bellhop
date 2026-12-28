@@ -330,6 +330,17 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 
     private mutating func resolvePossibleOwner(_ id: String, from agentID: String?, at ts: Date) {
+        // A call that finished before a request was made cannot own it.
+        for i in pending.indices.reversed() where pending[i].agentID == agentID && pending[i].at > ts
+            && pending[i].possibleToolIDs?.contains(id) == true {
+            pending[i].possibleToolIDs?.remove(id)
+            guard pending[i].possibleToolIDs?.isEmpty == true, let signature = pending[i].tool else { continue }
+            if wasFinished(signature, from: agentID, after: pending[i].at) {
+                pending.remove(at: i)
+            } else {
+                pending[i].possibleToolIDs = nil
+            }
+        }
         let affected = Set(pending.compactMap { pending in
             pending.agentID == agentID && pending.at <= ts && pending.possibleToolIDs?.contains(id) == true
                 ? pending.tool : nil

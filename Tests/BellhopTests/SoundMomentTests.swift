@@ -370,6 +370,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         if !peekStillUp { rig.controller.set(.collapsed, opener: .click) }
         let before = rig.played
         try #require(before.filter { $0 == "Sosumi" }.count == 1)
+        let silent = rig.controller.soundStore.lastSilentSound
         let ui = rig.controller.ui
         let (since, generation, scheduled) = (ui.peekSince, ui.peekGeneration, closes.count)
         let height = Metrics.bodySize(.peek, ui, rig.store.ordered, []).height
@@ -380,7 +381,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         let session = try #require(rig.store.sessions["s"])
         try #require(session.phase == .error)
         #expect(rig.played == before)
-        #expect(rig.controller.soundStore.lastSilentSound == nil, "nothing asked for a second sound and was refused")
+        #expect(rig.controller.soundStore.lastSilentSound == silent, "clearing the request asked for no sound")
         #expect(closes.count == scheduled)
         guard peekStillUp else {
             #expect(ui.mode == .collapsed)
@@ -556,6 +557,54 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
 
         #expect(rig.played == before + ["Sosumi"])
+    }
+
+    /// The row of a failed turn keeps its heading over a worker's permission, so it keeps the failure sound.
+    @Test(arguments: [false, true])
+    func aNewWorkerPermissionSoundsAsItsRowReads(overAFailure: Bool) throws {
+        var rig = Rig()
+        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        rig.send("SessionStart", agent: "codex")
+        if overAFailure {
+            rig.send("PreToolUse", agent: "codex", workerAsks("w1"))
+            rig.send("StopFailure", agent: "codex", ["turn_id": "turn", "error": "rate limited"])
+        }
+        let before = rig.played
+        rig.later()
+
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w1"))
+
+        try #require(rig.store.sessions["s"]?.phaseForDisplay == (overAFailure ? .error : .attention))
+        #expect(rig.played == before + [overAFailure ? "Sosumi" : "Ping"])
+        #expect(rig.played.contains("Ping") == !overAFailure)
+    }
+
+    /// A question is something to answer, so its row reads as needing the person and not as the failure.
+    @Test func aWorkersQuestionOverAFailurePlaysNeedsYou() throws {
+        var rig = Rig()
+        rig.askOverAFailure("codex")
+        try #require(rig.store.sessions["s"]?.phaseForDisplay == .attention)
+        #expect(rig.played == ["Sosumi", "Ping"])
+    }
+
+    /// A second failure of a failed turn changes no phase, so the worker permission after it is what sounds it.
+    @Test func aFailureSoundedWithAWorkerPermissionIsNotSoundedAgainWhenItClears() throws {
+        var rig = Rig()
+        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        rig.send("SessionStart", agent: "codex")
+        rig.send("PreToolUse", agent: "codex", workerAsks("w1"))
+        rig.send("StopFailure", agent: "codex", ["turn_id": "turn", "error": "rate limited"])
+        rig.later()
+        rig.send("StopFailure", agent: "codex", ["turn_id": "turn", "error": "overloaded"])
+        try #require(rig.played == ["Sosumi"])
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w1"))
+        try #require(rig.played == ["Sosumi", "Sosumi"])
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(rig.played == ["Sosumi", "Sosumi"])
     }
 
     @Test func anotherWorkerPermissionIsNotAnEscalation() {

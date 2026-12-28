@@ -553,6 +553,39 @@ import Testing
         }
     }
 
+    /// A worker ran one command twice and asked once, so either call may own the request. The first finished
+    /// before it was asked, so it cannot, however late its completion arrives.
+    @Test(arguments: [false, true])
+    func aCallThatFinishedBeforeARequestCannotKeepItOpen(restarted: Bool) throws {
+        let all = orders(of: ["one", "oneDone", "two", "ask", "twoDone"])
+        let unfinished = orders(of: ["one", "oneDone", "two", "ask"])
+        #expect(all.count == 120 && unfinished.count == 24)
+        for order in all + unfinished {
+            let h = try Harness()
+            defer { h.clean() }
+            let live = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+            live.codexHome = h.home
+            live.ingest(h.event("SessionStart", 0, worker: nil))
+            func deliver(_ envelope: [String: Any]) throws { restarted ? try h.save(envelope) : live.ingest(envelope) }
+            func open() throws -> Int {
+                try #require((restarted ? h.restart() : live).sessions["root"]).briefRequests.count
+            }
+            let events = [
+                "one": h.event("PreToolUse", 1, tool: shell("one")),
+                "oneDone": h.event("PostToolUse", 2, tool: shell("one")),
+                "two": h.event("PreToolUse", 3, tool: shell("two")),
+                "ask": h.event("PermissionRequest", 4, tool: shell(nil, escalated: true)),
+                "twoDone": h.event("PostToolUse", 5, tool: shell("two"))
+            ]
+            for name in order { try deliver(try #require(events[name])) }
+            if !order.contains("twoDone") {
+                #expect(try open() == 1, "\(order)")
+                try deliver(try #require(events["twoDone"]))
+            }
+            #expect(try open() == 0, "\(order)")
+        }
+    }
+
     /// Only a worker's escalated request is matched to a completion that reports the command alone.
     @Test func anEscalatedRequestFromTheMainSessionOutlastsItsCommandOnlyCompletion() throws {
         let h = try Harness()

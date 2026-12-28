@@ -100,21 +100,29 @@ enum KeyPolicy {
 
 /// Takes turns among the waiting sessions. A new request limits the choice to requests. Failing that, a new
 /// unconfirmed worker permission limits it to those, but not the one visited last, or asking again would bring it
-/// straight back. A session is new until it is visited for its current wait. New ones go first, then the one visited
-/// longest ago, and the one visited last gives way to any other in the choice.
+/// straight back. A session is new until visited for its current wait, and again if its review becomes a request.
+/// New ones go first, then the one visited longest ago; the one visited last gives way to any other in the choice.
 struct WaitingSessionCycle {
     // Not a place in the list, which would skip sessions when one moves. A wait is told apart by its
-    // alert time, so a session that asks again or escalates is new.
-    private var visits: [String: (wait: Date, press: Int)] = [:]
+    // alert time, so a session that asks again or escalates is new. A live card moves no time, hence `review`.
+    private var visits: [String: (wait: Date, review: Bool, press: Int)] = [:]
     private var presses = 0
 
     mutating func next(in ordered: [AgentSession], localWaiting: Set<String>) -> AgentSession? {
         let waiting = ordered.filter { $0.phase == .attention }
         let ids = Set(waiting.map(\.id))
         visits = visits.filter { ids.contains($0.key) }
-        func isNew(_ session: AgentSession) -> Bool { visits[session.id]?.wait != session.peekAlertSince }
         func isReview(_ session: AgentSession) -> Bool {
             RowText.isUnconfirmedWorkerPermission(session, localWaiting: localWaiting)
+        }
+        // A request left as a review stays visited, even where its alert time falls back.
+        for session in waiting where isReview(session) {
+            guard let visit = visits[session.id], !visit.review, session.peekAlertSince <= visit.wait else { continue }
+            visits[session.id] = (session.peekAlertSince, true, visit.press)
+        }
+        func isNew(_ session: AgentSession) -> Bool {
+            guard let visit = visits[session.id] else { return true }
+            return visit.wait != session.peekAlertSince || visit.review && !isReview(session)
         }
         func age(_ session: AgentSession) -> (Int, Int) { (isNew(session) ? 0 : 1, visits[session.id]?.press ?? 0) }
         let tiers = [waiting.filter { !isReview($0) },
@@ -124,7 +132,7 @@ struct WaitingSessionCycle {
         // `min` keeps the first of equals, which is list order.
         guard let next = (others.isEmpty ? group : others).min(by: { age($0) < age($1) }) else { return nil }
         presses += 1
-        visits[next.id] = (next.peekAlertSince, presses)
+        visits[next.id] = (next.peekAlertSince, isReview(next), presses)
         return next
     }
 }

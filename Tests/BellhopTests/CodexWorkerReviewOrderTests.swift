@@ -113,6 +113,12 @@ private struct PressDice: RandomNumberGenerator {
                   "tool_input": ["questions": [["question": "Which fixture?"]]]])
         }
 
+        func workerQuestionAnswered(_ id: String) {
+            send("PostToolUse", id, agent: "codex",
+                 ["agent_id": "\(id)-worker", "turn_id": "turn", "tool_name": "AskUserQuestion", "tool_use_id": "ask",
+                  "tool_input": ["questions": [["question": "Which fixture?"]]]])
+        }
+
         func failure(_ id: String) {
             send("SessionStart", id)
             send("UserPromptSubmit", id, ["prompt": "go"])
@@ -182,8 +188,11 @@ private struct PressDice: RandomNumberGenerator {
             store.sessions[id].map { RowText.isPendingWorkerReview($0, localWaiting: []) } ?? false
         }
 
-        func presses(_ cycle: inout WaitingSessionCycle, _ count: Int) -> [String] {
-            (0..<count).compactMap { _ in cycle.next(in: store.ordered, localWaiting: [])?.id }
+        /// `cards` names the sessions with a live approval card.
+        func presses(_ cycle: inout WaitingSessionCycle, _ count: Int, cards: Set<String> = []) -> [String] {
+            (0..<count).compactMap { _ in
+                cycle.next(in: store.ordered(localWaiting: cards), localWaiting: cards)?.id
+            }
         }
     }
 
@@ -313,6 +322,43 @@ private struct PressDice: RandomNumberGenerator {
         rig.workerQuestion("a")
         try #require(!rig.isPendingReview("a"))
         #expect(rig.presses(&cycle, 2) == ["a", "b"])
+    }
+
+    /// The card moves no alert time. The second press shows that the session, once visited for it, gives way.
+    @Test func aVisitedPendingReviewThatGetsALiveCardIsTakenBeforeTheNewReviews() throws {
+        let rig = Sessions()
+        ["a", "b", "c"].forEach { rig.pendingReview($0) }
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 2) == ["a", "b"])
+        let before = try #require(rig.store.sessions["a"]).peekAlertSince
+        rig.anotherWorkerAsks("a")
+        try #require(rig.store.sessions["a"]?.peekAlertSince == before)
+        #expect(rig.presses(&cycle, 2, cards: ["a"]) == ["a", "c"])
+    }
+
+    /// `b` is visited before `a`, so `b` comes first again unless `a` counts as new.
+    @Test(arguments: [false, true])
+    func aVisitedRequestLeftAsAPendingReviewIsNotNew(answered: Bool) throws {
+        let rig = Sessions()
+        ["b", "a", "c"].forEach { rig.pendingReview($0) }
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 1) == ["b"])
+        // Either a worker's question, answered below, or a live card, gone below.
+        if answered { rig.workerQuestion("a") }
+        let cards: Set<String> = answered ? [] : ["a"]
+        #expect(rig.presses(&cycle, 2, cards: cards) == ["a", "c"])
+        if answered { rig.workerQuestionAnswered("a") }
+        try #require(rig.isPendingReview("a"))
+        #expect(rig.presses(&cycle, 1) == ["b"])
+    }
+
+    @Test func aLiveCardThatComesBackIsNewAgain() {
+        let rig = Sessions()
+        ["a", "b", "c"].forEach { rig.pendingReview($0) }
+        var cycle = WaitingSessionCycle()
+        #expect(rig.presses(&cycle, 1, cards: ["a"]) == ["a"])
+        #expect(rig.presses(&cycle, 1) == ["b"])
+        #expect(rig.presses(&cycle, 1, cards: ["a"]) == ["a"])
     }
 
     @Test(arguments: [false, true])
@@ -462,29 +508,38 @@ private struct PressDice: RandomNumberGenerator {
         #expect(visits == ["a", "a", "a", "a"])
     }
 
-    @Test(arguments: [UInt64(1), 2, 3])
-    func randomAsksAndClearsOnlySendTheShortcutBackForANewRequest(seed: UInt64) throws {
+    @Test(arguments: [UInt64(1), 2, 3], [false, true])
+    func randomAsksAndClearsOnlySendTheShortcutBackForANewRequest(seed: UInt64, liveCards: Bool) throws {
         let rig = Sessions()
-        var dice = PressDice(state: seed)
+        // Cards have their own dice, so a seed asks and presses alike with and without them.
+        var dice = PressDice(state: seed), cardDice = PressDice(state: ~seed)
         let requests = ["request-a", "request-b"], reviews = ["review-a", "review-b"]
+        var cards: Set<String> = []
+        func isRequest(_ id: String) -> Bool { requests.contains(id) || cards.contains(id) }
         requests.forEach { rig.request($0) }
         reviews.forEach { rig.pendingReview($0) }
         var cycle = WaitingSessionCycle()
         var waiting = Set(requests + reviews)
         // The wait each session is on, and the one it was visited for.
-        var wait = Dictionary(uniqueKeysWithValues: waiting.map { ($0, 0) }), visited: [String: Int] = [:]
+        var wait = Dictionary(uniqueKeysWithValues: waiting.map { ($0, 0) })
+        var visited: [String: (wait: Int, review: Bool)] = [:]
         var last: String?
-        var keptFromGoingBack = 0, wentBack = 0, newRequestPresses = 0
+        var keptFromGoingBack = 0, wentBack = 0, newRequestPresses = 0, newByCard = 0
         for step in 0..<1_000 {
             // Half the asks and clears hit the session just visited, which is where the rule is narrowest.
             let any = try #require((requests + reviews).randomElement(using: &dice))
             let id = Bool.random(using: &dice) ? last ?? any : any
             let roll = Int.random(in: 0..<4, using: &dice)
+            if liveCards, Int.random(in: 0..<4, using: &cardDice) == 0,
+               let review = reviews.filter(waiting.contains).randomElement(using: &cardDice) {
+                cards.formSymmetricDifference([review])
+            }
             if roll >= 2 {
                 let clears = waiting.contains(id)
                 if clears {
                     if reviews.contains(id) { rig.workerCommandRan(id) } else { rig.answer(id) }
                     waiting.remove(id)
+                    cards.remove(id)
                 }
                 // A 2 clears a waiting session or asks for an idle one. A 3 always ends on a new wait.
                 if roll == 3 || !clears {
@@ -497,13 +552,14 @@ private struct PressDice: RandomNumberGenerator {
             try #require(Set(rig.store.ordered.filter { $0.phase == .attention }.map(\.id)) == waiting)
             try #require(reviews.allSatisfy { !waiting.contains($0) || rig.isPendingReview($0) })
             visited = visited.filter { waiting.contains($0.key) }
+            for id in waiting where !isRequest(id) { visited[id]?.review = true }
             let others = waiting.filter { $0 != last }
-            let new = waiting.filter { visited[$0] != wait[$0] }
-            let aRequestIsNew = requests.contains(where: new.contains)
+            let new = waiting.filter { visited[$0]?.wait != wait[$0] || visited[$0]?.review == true && isRequest($0) }
+            let aRequestIsNew = new.contains(where: isRequest)
             // Only a new request with no other request beside it may be returned to while another session waits.
-            let mayGoBack = last.map { new.contains($0) && requests.contains($0) } == true
-                && !requests.contains(where: others.contains)
-            let next = cycle.next(in: rig.store.ordered, localWaiting: [])?.id
+            let mayGoBack = last.map { new.contains($0) && isRequest($0) } == true
+                && !others.contains(where: isRequest)
+            let next = cycle.next(in: rig.store.ordered(localWaiting: cards), localWaiting: cards)?.id
             if waiting.isEmpty {
                 #expect(next == nil, "step \(step)")
             } else {
@@ -516,15 +572,17 @@ private struct PressDice: RandomNumberGenerator {
                 }
                 if aRequestIsNew {
                     newRequestPresses += 1
-                    #expect(requests.contains(chosen), "step \(step)")
+                    #expect(isRequest(chosen), "step \(step)")
                 }
-                visited[chosen] = wait[chosen]
+                if new.contains(where: { cards.contains($0) && visited[$0]?.wait == wait[$0] }) { newByCard += 1 }
+                visited[chosen] = (wait[chosen, default: 0], !isRequest(chosen))
             }
             last = next
         }
         #expect(keptFromGoingBack > 0, "the run never had the last visited ask again")
         #expect(wentBack > 0, "the run never reached the exception")
         #expect(newRequestPresses > 0, "the run never had a new request")
+        #expect(!liveCards || newByCard > 0, "the run never had a card make a visited review new")
     }
 
     @Test func shareCountsOnlyCountsAFailedSessionWithAWorkerPermissionOpen() throws {

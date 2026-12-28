@@ -2005,8 +2005,10 @@ final class IslandController: NSObject {
             reconcilePeek(after: s.id)
             return
         }
-        if new == .error { announcedFailures[s.id] = s.failedAt }
-        if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
+        // A worker's permission over a failure keeps the Failed heading, so it sounds as that failure.
+        let shown = s.phaseForDisplay
+        if shown == .error { announcedFailures[s.id] = s.failedAt }
+        if let moment = SoundMoment(phase: shown, from: old) { sounds.play(agent: s.agent, moment: moment) }
         presentSessionAlert(s, urgent: new == .attention || new == .error)
     }
 
