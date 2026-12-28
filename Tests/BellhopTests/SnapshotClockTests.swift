@@ -122,6 +122,23 @@ import Testing
         #expect(UsageLabel.detail(agy, now: clock) == "Stale · 1h ago")
     }
 
+    @Test func expandedUsageFixturesOfferThisMacAndOnlyShowPlanUsageWhenEnabled() throws {
+        let fixtures = soundTempDir("snapshot-usage")
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        let clock = Snapshot.fixtureDate
+        let shots = try Snapshot.fixtures(now: clock, root: fixtures).shots
+        for demo in Snapshot.UsageDemo.allCases {
+            let name = "14-expanded-usage-\(demo.rawValue)"
+            let shot = try #require(shots.first { $0.name == name })
+            let ui = IslandUI()
+            shot.prepareUsage(ui, support: fixtures)
+            let usage = try #require(ui.taskUsage)
+            #expect(ui.usagePage != nil, "\(name) offers This Mac")
+            #expect(UsagePanel.providers(usage, now: clock).map(\.source) == demo.sources, "\(name)")
+            #expect(UsageStrip.showsPlan(usage, now: clock) == (demo != .none), "\(name)")
+        }
+    }
+
     @Test func planFixtureShowsCurrentQuotasForAllThreeProviders() throws {
         let fixtures = soundTempDir("snapshot-usage")
         defer { try? FileManager.default.removeItem(at: fixtures) }

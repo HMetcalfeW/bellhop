@@ -49,6 +49,15 @@ enum Snapshot {
         @MainActor func island(ui: IslandUI, external: ExternalNoticeStore? = nil) -> IslandView {
             IslandView(store: store, history: history, externalStore: external, ui: ui, referenceDate: referenceDate)
         }
+
+        @MainActor func prepareUsage(_ ui: IslandUI, support: URL = Snapshot.demoRoot) {
+            guard let usage else { return }
+            ui.newTaskModel = NewTaskModel()
+            ui.taskUsage = Snapshot.demoUsage(usage, now: referenceDate, support: support)
+            ui.usagePage = { usage, now, _ in
+                AnyView(UsagePanel(usage: usage, now: now))
+            }
+        }
     }
 
     static func run(dir: String, localIcons: Bool = CommandLine.arguments.contains("--local-icons"),
@@ -99,15 +108,7 @@ enum Snapshot {
                     ui.newTaskModel = NewTaskModel()
                 }
                 shot.questions?.prepare(ui, store: shot.store, now: referenceDate)
-                if let demo = shot.usage {
-                    ui.newTaskModel = NewTaskModel()
-                    ui.taskUsage = demoUsage(demo, now: referenceDate)
-                    if demo == .waiting || demo == .none {
-                        ui.usagePage = { usage, now, _ in
-                            AnyView(UsagePanel(usage: usage, now: now))
-                        }
-                    }
-                }
+                shot.prepareUsage(ui)
                 if shot.newTask {
                     ui.newTaskOpen = true
                     ui.newTaskModel = .demo(shot.newTaskState)

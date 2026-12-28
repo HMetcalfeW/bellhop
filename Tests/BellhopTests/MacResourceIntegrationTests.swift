@@ -70,7 +70,10 @@ import Testing
         let controller = IslandController(store: Snapshot.demoStore(), history: HistoryStore(preview: []),
                                           codexHooks: fakeCodexHooks(), taskUsage: usage,
                                           makeResourceSample: { { await probe.sample() } }, usageMonitoring: monitoring)
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
         controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
         controller.pointerLocation = { CGPoint(x: -5000, y: -5000) }
         controller.ui.taskUsage = usage
         controller.ui.usageConcernFixture = .resource(.disk(freeBytes: 1_000))
