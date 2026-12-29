@@ -1,11 +1,10 @@
 import BellhopSupport
 import Foundation
 
-// The switch that lets Bellhop show an agent's permission requests in the island, and the one
-// function that keeps the agent's config in step with it. A local preference like "Open on hover":
-// it grants nothing by itself and works without a phone pairing, so it lives in UserDefaults and
-// not in the Keychain record. The Approval, Relay and Phone files hold no UserDefaults on purpose;
-// this type stays outside them and the coordinator is handed it as a closure.
+// The switch for showing an agent's permission requests in the island, and the one function that keeps the
+// agent's config in step. It grants nothing by itself and works without a phone pairing, so it lives in
+// UserDefaults, not the Keychain record. The Approval, Relay and Phone files hold no UserDefaults on
+// purpose: the coordinator gets this as a closure.
 
 /// One switch per agent, off until the user turns it on. A missing value, a value of another type
 /// (a stored 1 included) and an agent without an approval hook all read as off.
@@ -60,9 +59,8 @@ struct LocalApprovalState: Equatable {
     /// The hook entry is being changed and the row says so. The switch waits only while turning off;
     /// turning on can be called off.
     var running: Set<AgentID> = []
-    /// Any change of the hook entry in flight, shown or not (the one after a hooks command touches the
-    /// entry without a word on the row). The agent's hook switch waits for it, because the installers
-    /// rewrite the same file and take no lock.
+    /// Any hook entry change in flight, shown on the row or not. The agent's hook switch waits for it,
+    /// because the installers rewrite the same file and take no lock.
     var syncing: Set<AgentID> = []
     /// The last change did not take and the switch went back off.
     var failed: Set<AgentID> = []

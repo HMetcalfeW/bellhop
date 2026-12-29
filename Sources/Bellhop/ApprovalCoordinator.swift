@@ -2,21 +2,19 @@ import BellhopSupport
 import Foundation
 import Observation
 
-// The approval path: one waiting hook, two channels that may answer it. The phone channel turns
-// the request into an encrypted request on the paired phone and a signed reply into allow or deny
-// (the wire protocol is in docs/remote/PROTOCOL.md). The local channel lists the request for the
-// island, which answers through `decideLocally`.
+// The approval path: one waiting hook, two channels that may answer it. The phone channel sends the request
+// encrypted to the paired phone and takes a signed reply (docs/remote/PROTOCOL.md). The local channel lists
+// it for the island, which answers through `decideLocally`.
 //
-// It never opens the Keychain: the record, its keys and its transport come from
-// `PhoneNotifications.approvalLink`, read again for every use, and the local switch comes in as a
-// closure. Nothing here ever allows by default. A waiter gets `.allow` or `.deny` only for a
-// verified reply to its own request id or for `decideLocally` on a request in the local list;
-// every other end (timeout, error, unknown id, replay, flood, record change, expiry, the waiter
-// leaving, the session moving on) closes it with `nil`, exactly once.
+// It never opens the Keychain: the record, keys and transport come from `PhoneNotifications.approvalLink`,
+// read again for every use. Nothing here allows by default. A waiter gets `.allow` or `.deny` only for a
+// verified reply to its own request id or for `decideLocally` on a request in the local list. Every other end
+// (timeout, error, flood, too many bad signatures, record change, expiry, the waiter leaving, the session
+// moving on) closes it with `nil`, exactly once, unless only the phone channel ended and the island still
+// holds it. A reply that fails verification (an unknown id or a replay, say) never allows or denies.
 
-/// Whether Bellhop wants approval requests and could not open the socket they arrive on. The
-/// coordinator writes it and the Hooks page reads it. `app` is the running app's; everything else
-/// makes its own.
+/// True when Bellhop wants approval requests and could not open their socket. The coordinator writes it and
+/// the Hooks page reads it. `app` is the running app's; a coordinator gets its own unless it is passed one.
 @Observable
 final class ApprovalSocketStatus {
     static let app = ApprovalSocketStatus()
@@ -147,8 +145,8 @@ final class ApprovalCoordinator {
     private var waiters: [String: Waiter] = [:]
     /// Every waiter that has not ended, oldest first, whichever channel holds it (or none yet).
     private var live: [Waiter] = []
-    /// Waiters whose eligibility check is still running. They have no request id yet, so this is
-    /// how `endPhone` and a waiter that leaves reach them.
+    /// Waiters whose eligibility check is still running. The entry marks the phone channel as holding
+    /// the waiter (`holdsPhone`), and removing it drops the check's result.
     private var checking: [ObjectIdentifier: Waiter] = [:]
     /// Checks started and not yet returned, whether or not their waiter is still there. Main queue only.
     private var checksInFlight = 0
@@ -259,10 +257,9 @@ final class ApprovalCoordinator {
     /// The requests the island may answer, oldest first.
     var localRequests: [LocalRequest] { live.compactMap(\.local) }
 
-    /// Both channels see the waiter with the same id and deadline. The local channel decides
-    /// at once; the phone channel's policy runs off the main queue and `checked` carries on from
-    /// the main queue. The waiter is tracked in `checking` meanwhile, so leaving or an end still
-    /// concludes it, once.
+    /// Both channels see the waiter with the same id and deadline. The local channel takes it or passes
+    /// at once. The phone channel's check runs off the main queue and `checked` carries on back on it.
+    /// The waiter is in `checking` meanwhile, so leaving or an end still concludes it, once.
     private func begin(_ line: Data, _ waiter: Waiter) {
         guard let parsed = Self.parse(line) else { return conclude(waiter, nil) }
         waiter.facts = makeFacts(parsed)
@@ -322,7 +319,7 @@ final class ApprovalCoordinator {
 
     private func checked(_ result: Checked, _ pending: Pending) {
         let waiter = pending.waiter
-        // Concluded meanwhile (the waiter left, or the record changed): nothing is left to do.
+        // The waiter ended, or the phone channel gave it up (the record changed), while the check ran.
         guard checking[ObjectIdentifier(waiter)] != nil, !waiter.done else { return }
         checking[ObjectIdentifier(waiter)] = nil
         // The expiry timer is armed once, by whichever channel registered first. If it fired while
@@ -355,7 +352,7 @@ final class ApprovalCoordinator {
         let pending: PendingRequest
     }
 
-    /// A throw (over 2,600 bytes, say) ends the request unanswered.
+    /// A throw (over 2,600 bytes, say) means the phone never gets the request.
     private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, screened: Checked,
                       link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
@@ -420,7 +417,6 @@ final class ApprovalCoordinator {
 
     // MARK: - The local channel
 
-    /// Whether the local channel took the waiter.
     private func offerLocally(_ parsed: Parsed, _ waiter: Waiter) -> Bool {
         let facts = waiter.facts!
         guard local(facts.agent) else { return false }
@@ -467,8 +463,8 @@ final class ApprovalCoordinator {
         for waiter in live where waiter.facts.sessionID == sessionID { endUnanswered(waiter, "handed_back") }
     }
 
-    /// Call after the switch for either agent may have changed. Reads it again, audits a change,
-    /// closes the local channel for an agent that is now off and re-decides whether to listen.
+    /// Call whenever either agent's switch may have changed. An agent switched off loses its local channel,
+    /// and whether to listen is decided again.
     func localSettingChanged() {
         for agent in Self.agents {
             let now = local(agent)
@@ -540,7 +536,7 @@ final class ApprovalCoordinator {
 
     // MARK: - Ends
 
-    /// Ends one waiting request, on both channels. Every end of the waiter itself goes through here.
+    /// Ends one request by id on both channels, whether or not a waiter still holds it.
     private func end(_ rid: String, _ decision: ReplyDecision?) {
         table.cancel(rid)
         awaitingOpen[rid] = nil

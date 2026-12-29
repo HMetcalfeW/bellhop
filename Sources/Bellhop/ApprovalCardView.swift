@@ -1,16 +1,14 @@
 import BellhopSupport
 import SwiftUI
 
-// The permission card pinned above the session list, and the one-line stubs of other sessions'
-// requests under it. Everything that says what is being allowed is drawn from the runs
-// `ApprovalDetail` produced, in the font it measured them in, one line per row and never wrapped
-// or truncated here: a row that fits the box when measured fits it when drawn.
+// The permission card above the session list, and the stubs of other sessions' requests under it. All that
+// says what is being allowed is drawn from `ApprovalDetail`'s runs, in the font it measured them in, one
+// line per row, never wrapped or truncated here, so a row that fits when measured fits when drawn.
 
 /// What the island shows of the local approval queue. The controller is its only writer.
 struct ApprovalDisplay: Equatable {
     /// The open card's request: the oldest of one session's queue.
     var open: LocalRequest?
-    /// The open request's place in its session's queue.
     var position: ApprovalQueues.Position?
     /// Every other session with a request waiting, oldest first.
     var stubs: [LocalRequest] = []
@@ -72,7 +70,6 @@ enum ApprovalLayout {
     }
 }
 
-/// The height of the card block, and how many stubs it has room to draw.
 struct ApprovalBlockSize: Equatable {
     var card: CGFloat = 0
     var visibleStubs = 0
@@ -169,9 +166,8 @@ struct ApprovalRowView: View {
         .accessibilityLabel(ApprovalDetail.spoken(runs))
     }
 
-    /// Every run is laid out in a frame of the width `ApprovalDetail.width(of:)` measured for it. The
-    /// text view rounds its own width up to a pixel, which would add a fraction to each run and let a
-    /// row that was measured to fit draw past the box.
+    /// Each run gets the width `ApprovalDetail.width(of:)` measured. Text rounds its own width up to a
+    /// pixel, which would let a row that was measured to fit draw past the box.
     @ViewBuilder
     private func piece(_ run: ApprovalDetail.Run) -> some View {
         switch run {
@@ -332,8 +328,8 @@ struct ApprovalBlock: View {
     }
 }
 
-/// Where the card is at a pointer or a highlight. A frame only: the card's children are separate
-/// accessibility elements, which a combining target would merge into one.
+/// Reports the card's frame for the pointer and highlight. A frame only, because a combining target would
+/// merge the card's separate accessibility elements.
 private struct ApprovalFrame: ViewModifier {
     let target: IslandTarget
 

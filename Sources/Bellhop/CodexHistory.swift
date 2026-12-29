@@ -1,10 +1,9 @@
 import Foundation
 import SQLite3
 
-/// Which Codex host a thread began in. The database `source` column says "vscode" even for
-/// terminal threads, so it is not used; the rollout file's `session_meta.originator` is
-/// ("codex-tui" for the terminal client, "codex_vscode" for the extension, "codex_exec" for
-/// `codex exec`, which is a terminal tool and resumes like the CLI).
+/// Which Codex host a thread began in. The database `source` column says "vscode" even for terminal threads, so
+/// the rollout's `session_meta.originator` is used: "codex-tui" (terminal client), "codex_vscode" (extension) or
+/// "codex_exec" (`codex exec`, which resumes like the CLI).
 enum CodexOrigin: Equatable {
     case cli, vscode, unknown
 
@@ -131,7 +130,6 @@ enum CodexHistory {
     struct ThreadRecord: Equatable {
         var id: String
         var cwd: String
-        /// The thread's own name; nil when it has none.
         var name: String?
         /// The title Codex generated, without relayed text; nil when it has none or nothing else.
         var generatedTitle: String?
@@ -183,7 +181,6 @@ enum CodexHistory {
 
     /// What a rollout's `session_meta` line says about where its thread began.
     struct RolloutMeta: Equatable {
-        /// The raw `originator`.
         var originator: String?
         /// `payload.cwd`: the directory the thread's TUI was launched in. The hook envelope's `cwd`
         /// follows the agent into other directories, so only this one says where the TUI runs.
@@ -192,11 +189,9 @@ enum CodexHistory {
 
     static let maxLaunchCwdLength = 1024
 
-    /// The raw `originator` of a rollout's `session_meta` line. Only the first
-    /// `rolloutHeadSize` bytes, up to the first newline, are read, so the value is found by
-    /// marker rather than by parsing: real first lines run past 28 KB (they embed the base
-    /// instructions) with the originator in the first few hundred bytes. A missing file, a
-    /// first line that is not `session_meta`, or an originator beyond the cap is nil.
+    /// Found by marker, not by parsing, because only `rolloutHeadSize` bytes of the first line are read: real
+    /// lines pass 28 KB (they embed the base instructions), with the originator in the first few hundred bytes.
+    /// nil for a missing file, another first line or an originator past the cap.
     static func rolloutOriginator(path: String?) -> String? {
         rolloutMeta(path: path).originator
     }

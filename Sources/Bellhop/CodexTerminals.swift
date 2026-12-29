@@ -3,12 +3,11 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// Finds the terminal a Codex session's TUI runs in. Codex hooks fire inside a shared app-server
-/// daemon, so a hook envelope carries the daemon's pid, no tty and the daemon's environment:
-/// none of it says where the session lives. The TUI is a separate `codex` process with a tty,
-/// found here by its argv (`codex resume <id>`), by holding the thread's rollout file open, or,
-/// for a live CLI session only, by working directory and by when it started against when the
-/// thread was created. Read-only: nothing is signalled.
+/// Finds the terminal a Codex session's TUI runs in. Hooks fire inside a shared app-server daemon, so a
+/// hook envelope carries the daemon's pid and environment and no tty. The TUI is a separate `codex` process
+/// with a tty, found by its argv (`codex resume <id>`), by the rollout file it holds open or, for a live
+/// CLI session only, by cwd and by its start time against the thread's creation. Read-only: nothing is
+/// signalled.
 enum CodexTerminals {
     /// One `codex` process, as far as matching needs it.
     struct Proc: Equatable {
@@ -88,8 +87,8 @@ enum CodexTerminals {
         )
     }
 
-    /// How long before a thread's creation its TUI may have started. A TUI starts, then makes
-    /// the thread on the first prompt; a TUI much older than that made some other thread.
+    /// How long before a thread's creation its TUI may have started. The thread is made on the first
+    /// prompt, so a much older TUI made some other thread.
     static let startWindow: TimeInterval = 10
     /// How long after the thread's creation a TUI may have started and still be its TUI: the
     /// clocks of the two timestamps differ slightly.
@@ -116,15 +115,15 @@ enum CodexTerminals {
     /// What the store knows about a thread that the process table cannot say. The default says
     /// nothing, so a caller with no store keeps the plain matching.
     struct JumpHints: Equatable {
-        /// TUIs that are pinned to a newer thread than this one. The old id can still sit in such a
-        /// TUI's argv (`/new` or `/resume` inside it keeps it), but the TUI no longer shows this thread.
+        /// TUIs pinned to a newer thread than this one. `/new` or `/resume` can leave the old id in such a
+        /// TUI's argv, but it no longer shows this thread.
         var movedOn: Set<Identity> = []
         /// TUIs pinned to some other live thread. One that names another thread in its argv and is
         /// pinned there is that thread's own, so it casts no doubt on a plain TUI beside it.
         var occupied: Set<Identity> = []
-        /// Whether the lone-TUI guess may name `loneTUI`. False once the store holds a record of the
-        /// one TUI that was alone in the thread's directory when the thread was last seen there, and
-        /// the TUI now alone is another: that one is a stranger that arrived after the thread's own closed.
+        /// True once a sweep has judged the thread's unpinned row: the lone-TUI guess may then name only
+        /// `loneTUI`, the first TUI a sweep saw alone for it, and none when that is nil. Another one is a
+        /// stranger that arrived after the thread's own closed.
         var restrictLone = false
         var loneTUI: Identity?
 
@@ -149,9 +148,8 @@ enum CodexTerminals {
             return match.cwd.isEmpty ? .ambiguous(1) : .found(terminal(of: match, sources: sources), evidence: .window)
         }
         guard session.originator != nil else { return .unjudged }
-        // Alone means no other TUI here that could be this thread's: one that names another thread may
-        // be this thread's own, moved on by /new or the picker, so the plain TUI beside it is not
-        // evidence of anything. Unless that TUI is known to hold the other thread.
+        // A TUI naming another thread may be this thread's own, moved on by /new or the picker, so it casts
+        // doubt on a plain TUI beside it unless it is known to hold that other thread.
         let rivals = nearby.filter { !(namesAnotherThread(than: id, in: $0) && hints.occupied.contains($0.identity)) }
         if rivals.count == 1, let match = rivals.first, !namesAnotherThread(than: id, in: match), !match.cwd.isEmpty,
            hints.allowsLone(match.identity) {
@@ -168,7 +166,6 @@ enum CodexTerminals {
                               sources: sources) ?? .missing
     }
 
-    /// What `exactTUI` found.
     enum ExactTUI: Equatable {
         /// The one TUI that provably holds the thread.
         case one(Proc)
@@ -176,18 +173,16 @@ enum CodexTerminals {
         case none
         /// More than one names it, so none can be told apart.
         case many
-        /// The process table could not be read.
+        /// The process table, or some TUI's argv or open files, could not be read.
         case unreadable
     }
 
-    /// The one TUI that provably holds a thread RIGHT NOW, for deciding which process to stop. Stricter
-    /// than a jump, which may guess by directory and start time. It needs all of: exactly one TUI whose
-    /// argv names the thread or that holds its rollout open; no word from the store that the TUI moved
-    /// on (`/new` or `/resume` keeps the old id in argv) or belongs to another row; and that TUI holds
-    /// this thread's rollout open and no other's. Neither argv nor the store's pin proves it: both stay
-    /// as they were when a TUI moves to another thread. A process that cannot be read makes the answer
-    /// unreadable, whichever it is: a TUI whose open files or argv could not be read might be the real
-    /// holder. The daemon and app-server are never TUIs (`isTUI`).
+    /// The one TUI that holds a thread right now, for deciding which process to stop. Unlike a jump it
+    /// never guesses. All must hold: exactly one TUI names the thread in argv or has its rollout open, the
+    /// store does not say it moved on or belongs to another row, and it has this thread's rollout open and
+    /// no other's. Argv and the store's pin prove nothing alone, since both stay when a TUI moves to
+    /// another thread. Any TUI whose open files or argv cannot be read might be the holder, so the answer
+    /// is then `unreadable`. The app-server and daemon are never TUIs (`isTUI`).
     static func exactTUI(threadID: String, hints: JumpHints = JumpHints(), sources: Sources = .live) -> ExactTUI {
         let id = threadID.lowercased()
         guard isUUID(id) else { return .none }
@@ -222,7 +217,8 @@ enum CodexTerminals {
         let exact = exactClaimants(id, in: tuis)
         if exact.count > 1 { return .ambiguous(exact.count) }
         guard let claimant = exact.first else { return nil }
-        // A stale claim is not a wrong tab to pick but no tab to pick: say it could not be found.
+        // The claim is stale, so there is no tab to pick. Not `.missing`, which would let a resume start a
+        // second TUI.
         if movedOn.contains(claimant.identity) { return .ambiguous(1) }
         return .found(terminal(of: claimant, sources: sources), evidence: .exact)
     }
@@ -281,42 +277,33 @@ enum CodexTerminals {
         /// Threads whose pinned or matched process is the only TUI across their directories,
         /// and agrees with the current supersession evidence.
         var soleTUI: Set<String>
-        /// The TUI the thread's own evidence names, for deciding whether it replaced an older
-        /// thread: a unique exact claimant or, if there is no claim, every TUI's cwd is readable
-        /// and no TUI sits outside the thread's directories, the only TUI across them. `/new` can
-        /// leave the old id in its argv. A TUI elsewhere whose argv names nothing here (plain
-        /// `codex`, or a picker `codex resume`) could have resumed this thread with no rollout
-        /// file open, and Codex reports the original cwd after a resume from another directory,
-        /// so that TUI may be the thread's real one: the evidence is ambiguous and names nothing.
-        /// Removing a live row is worse than keeping a stale one, so there is no tie-break on
-        /// start time: a TUI started before or after the thread's creation can resume it.
+        /// The TUI the thread's own evidence names, to decide whether it replaced an older thread: its one
+        /// exact claimant or, with no claim (after `/new` argv may still name the old thread), the only TUI
+        /// in the thread's directories. That second case needs every TUI's cwd readable and none elsewhere,
+        /// since a TUI elsewhere may have resumed the thread with no rollout open and Codex still reports
+        /// the original cwd. Start time breaks no tie, since a TUI of any age can resume a thread. Removing
+        /// a live row is worse than keeping a stale one.
         ///
-        /// The exception is a thread whose creator is known: a new thread takes the cwd of the TUI
-        /// that made it (or its `-C/--cd`), and only a resume keeps an older one. When a fresh
-        /// thread had exactly one TUI that could have made it (`creator`), that TUI is the evidence
-        /// and a TUI elsewhere cannot have made the thread, so it no longer makes it ambiguous.
-        /// That says nothing about the OLDER thread, which a TUI elsewhere may have picker-resumed:
-        /// the caller checks `earliestOutside` for it. A thread is fresh only on its first
-        /// sighting, so after a restart no creator is known and the ambiguity stands.
+        /// A known creator overrides this. A new thread takes its maker's directory and only a resume keeps
+        /// an older one, so when exactly one TUI could have made a fresh thread (`creator`), nothing claims
+        /// it and that TUI still runs, it is the evidence whatever runs elsewhere. After a restart no
+        /// thread is fresh, so no creator is known and the ambiguity stands.
         var supersessionTUI: [String: Identity]
         /// The creators found this sweep for probes that had none, for the caller to keep.
         var creators: [String: Identity] = [:]
-        /// Per thread, when the earliest TUI outside its directories (or with an unreadable cwd)
-        /// started. Absent when there is none. Such a TUI may hold the thread without naming it, so
-        /// as the older thread of a creator-made supersession it must not predate the thread's
-        /// last update: resuming it would have updated it.
+        /// Per thread, when the earliest TUI outside its directories (or with an unreadable cwd) started,
+        /// if any. Such a TUI may hold the thread unnamed, so a creator supersedes the thread only if this
+        /// is after its last update: a TUI started since then cannot have resumed it without updating it.
         var earliestOutside: [String: Date] = [:]
-        /// Per thread that has no pin, the one TUI that is alone in its directories and names no
-        /// other thread: the TUI a jump's lone-TUI guess would take. The store keeps the first one
-        /// it sees, so a later stranger in the same directory is told apart from it.
+        /// Per unpinned thread, the TUI a jump's lone-TUI guess would take. The store keeps the first one
+        /// it sees, which tells a later stranger in the same directory apart.
         var loneTUI: [String: Identity] = [:]
     }
 
-    /// One read of the process table, answered for every probe. Nil when the table could not be
-    /// read, so a failed read never counts as every TUI having gone. A pinned thread is alive while
-    /// that exact process (pid and start time) is listed, whatever its argv shows now; the
-    /// heuristic is never run again for it, only exact proof (the thread resumed in a new TUI).
-    /// An unpinned thread can also be matched by directory and start time.
+    /// Nil when the process table cannot be read, so a failed read never counts as every TUI having gone. A
+    /// pinned thread is alive while that exact process (pid and start time) is listed, whatever its argv
+    /// shows. Once it is gone only exact proof (a resume in a new TUI) matches the thread again, never
+    /// directory and start time.
     static func sweep(_ probes: [Probe], sources: Sources = .live) -> Sweep? {
         sources.processes().map { sweep(probes, processes: $0) }
     }
@@ -326,9 +313,8 @@ enum CodexTerminals {
     static func sweep(_ probes: [Probe], processes: [Proc]) -> Sweep {
         let present = Set(processes.map(\.identity))
         let tuis = distinctTUIs(in: processes)
-        // Global on purpose: a TUI whose cwd could not be read may be in any thread's directory, so
-        // no thread's "only TUI in its directory" can be trusted while one exists. A TUI with a
-        // known cwd elsewhere cannot change `onlyTUI`, so scoping this further would not help.
+        // Global on purpose: a TUI with an unreadable cwd may be in any thread's directory, so no thread's
+        // only TUI can be trusted while one exists.
         let allCwdsKnown = tuis.allSatisfy { !$0.cwd.isEmpty }
         var verdicts: [String: Verdict] = [:]
         var sole: Set<String> = []
@@ -352,8 +338,8 @@ enum CodexTerminals {
             earliestOutside[probe.id] = tuis.filter { outside(directories, $0) }.map(\.started).min()
             if probe.pinned == nil, probe.origin == .cli, claims.isEmpty,
                let lone = loneCandidate(of: probe, in: tuis, holders: holders) { loneTUI[probe.id] = lone }
-            // As the older thread, `only` is the whole question; as the newer one it must also be
-            // the sole candidate on the machine (`hasTUI(outside:)`).
+            // For the older thread `only` decides. The newer one must also have no TUI elsewhere
+            // (`hasTUI(outside:)`).
             var evidence: Identity?
             if claims.count == 1 {
                 evidence = claims.first?.identity
@@ -375,10 +361,9 @@ enum CodexTerminals {
                      earliestOutside: earliestOutside, loneTUI: loneTUI)
     }
 
-    /// The TUI `jumpMatch` would take by the lone-TUI guess: the only one possibly in the thread's
-    /// directories, with a readable directory, naming no other thread. A TUI that names another
-    /// thread and is held by another probe's thread is that thread's own and does not count as a
-    /// rival (the same rule as `JumpHints.occupied`).
+    /// `jumpMatch`'s lone-TUI guess: the only TUI possibly in the thread's directories, with a readable cwd
+    /// and naming no other thread. One that names another thread and is held by another probe's thread is
+    /// not a rival (as `JumpHints.occupied`).
     private static func loneCandidate(of probe: Probe, in tuis: [Proc], holders: [Identity: Set<String>]) -> Identity? {
         let id = probe.id.lowercased()
         let rivals = possiblyIn([probe.cwd] + probe.alsoIn, among: tuis).filter { tui in
@@ -390,7 +375,6 @@ enum CodexTerminals {
         return tui.identity
     }
 
-    /// The verdict for one probe, and the process it is now tied to, if any.
     private static func judge(_ probe: Probe, present: Set<Identity>, tuis: [Proc], claims: [Proc]) -> (Verdict, Identity?) {
         if let pin = probe.pinned, present.contains(pin) { return (.alive, pin) }
         if claims.count > 1 { return (.seen, nil) }
@@ -401,8 +385,8 @@ enum CodexTerminals {
         return livenessFromDirectory(probe, in: tuis)
     }
 
-    /// Whether some TUI is outside these directories, or has no readable cwd. With no claim in its
-    /// argv or open files, that TUI may be where the thread really runs.
+    /// With no claim anywhere, any TUI outside may be where the thread runs. An unreadable cwd counts as
+    /// outside.
     private static func hasTUI(outside cwds: [String], in tuis: [Proc]) -> Bool {
         tuis.contains { outside(cwds, $0) }
     }
@@ -411,11 +395,9 @@ enum CodexTerminals {
         !Set(cwds.map(normalized)).contains(normalized(tui.cwd))
     }
 
-    /// The one TUI that could have created a thread now first seen in these directories: a TUI
-    /// whose cwd is in them, whose cwd cannot be read, whose `-C/--cd` points into them, or that
-    /// was started as `codex resume` (with or without a thread id) wherever it is: a resume can
-    /// choose "Use session directory" for a thread in them and then `/new`, which makes the new
-    /// thread there. Nil when none or several could have, because then the creator cannot be told.
+    /// The one TUI that could have made a thread first seen in these directories, nil when none or several
+    /// could. A candidate has its cwd or `-C/--cd` in them, has an unreadable cwd, or was started as `codex
+    /// resume` anywhere: a resume can choose "Use session directory" for a thread in them and then `/new`.
     private static func soleCreator(in cwds: [String], among tuis: [Proc]) -> Identity? {
         let here = Set(cwds.map(normalized))
         let candidates = tuis.filter { tui in
@@ -425,9 +407,8 @@ enum CodexTerminals {
         return candidates.count == 1 ? candidates[0].identity : nil
     }
 
-    /// Whether the TUI was started as `codex resume ...`, whatever follows (a thread id, the
-    /// picker, `--last`). Read as `launchDirectory` reads argv: by scanning it, not by parsing
-    /// options, so it errs toward counting a TUI, which only keeps a row.
+    /// Any `resume` in argv counts, whatever follows it (a thread id, nothing for the picker, `--last`).
+    /// Scanning argv without parsing options errs toward counting a TUI, which only keeps a row.
     private static func isResume(_ tui: Proc) -> Bool {
         tui.argv.dropFirst().contains("resume")
     }

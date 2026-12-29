@@ -1,8 +1,7 @@
 import Foundation
 
-// The four edges of the phone relay.
-// The relay code compiles against these alone; the real implementations are the system edges
-// and tests use fakes. Nothing in this file touches the network, a Keychain or a clock.
+// The phone relay's four seams: the real implementations are the system edges, tests use fakes.
+// Nothing in this file touches the network, a Keychain or a clock.
 
 /// Where the pairing record lives. The real one is the login Keychain; tests use memory.
 protocol SecretStore {
@@ -11,7 +10,6 @@ protocol SecretStore {
     func delete() throws
 }
 
-/// The push channel. ntfy today; another service later.
 protocol AlertTransport {
     func publish(topic: String, json: [String: Any]) async throws
     /// One line per element, exactly as the relay sent it.

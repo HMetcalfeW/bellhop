@@ -75,8 +75,8 @@ enum JumpLog {
     }
 }
 
-/// Tracks the subprocess handles of one jump attempt so a newer jump can cancel them without
-/// affecting concurrent sibling commands of the same jump.
+/// The subprocess handles of one jump attempt, one per command, so a newer jump can cancel them all.
+/// A command started after the cancel is stopped at once.
 final class JumpCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var handles: [Run.Handle] = []
@@ -123,18 +123,16 @@ struct JumpIO {
     var findCodexByProof: (_ threadID: String, _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void
         = { _, completion in completion(.missing) }
     /// The same two lookups with what the store knows about the thread (`CodexTerminals.JumpHints`).
-    /// Unset, the plain ones above answer, so a caller or test with no store is unchanged.
+    /// A caller or test with no store leaves them unset, and the plain ones above answer.
     var findLiveCodexHinted: ((_ session: AgentSession, _ hints: CodexTerminals.JumpHints,
                                _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void)?
     var findCodexByProofHinted: ((_ threadID: String, _ hints: CodexTerminals.JumpHints,
                                   _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void)?
-    /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
     /// When set, runs a command with a `Run.Handle` so a superseded jump can end it early.
     /// Unset, `run` is used directly.
     var runWithHandle: ((_ executable: String, _ args: [String], _ handle: Run.Handle?,
                          _ completion: ((Int32, String) -> Void)?) -> Void)?
-    /// Cancellation scope for one jump attempt; nil when unscoped.
     var cancellation: JumpCancellation?
 
     static func live(timeout: TimeInterval = Jumper.commandTimeout,
@@ -285,7 +283,7 @@ enum StrictJumpResult: Equatable {
     case postActivationTimeout(JumpIssue)
     /// Destination was unavailable before any foreground app activation occurred, and not invalidated.
     case unavailable(JumpIssue)
-    /// Attempt was cancelled or invalidated before or during execution; zero side effects may follow.
+    /// Attempt was cancelled or invalidated before or during execution; no side effect may follow.
     case invalidated
 
     var issue: JumpIssue? {
@@ -296,7 +294,6 @@ enum StrictJumpResult: Equatable {
     }
 }
 
-/// Classification of a strict AppleScript TTY-selection run.
 enum StrictScriptOutcome: Equatable {
     case verified
     case postActivationTimeout
@@ -314,8 +311,8 @@ enum ResumePlan: Equatable {
 }
 
 /// Brings the window (and, where the terminal allows it, the exact tab) of a session forward.
-/// Every external action goes through `Run.detached` or `NSWorkspace`, so a jump never stalls
-/// the caller; the controller starts the close spring first and calls in on the next turn.
+/// Every external action goes through `Run.detached` or `NSWorkspace`, so a jump never stalls the caller. The
+/// controller starts the close spring first and calls in on the next turn.
 enum Jumper {
     static let terminalBundle = "com.apple.Terminal"
     static let osascript = "/usr/bin/osascript"
@@ -416,8 +413,8 @@ enum Jumper {
         }
     }
 
-    /// Strict external jump requiring exact destination proof, zero app-only fallback across all
-    /// terminal routes, and freshness re-verification right before every deferred side effect.
+    /// The strict jump: it needs exact proof of the destination, never falls back to bringing just the app
+    /// forward, and checks again that it is still valid right before every deferred side effect.
     static func jumpStrict(
         to s: AgentSession,
         hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(),
@@ -765,15 +762,10 @@ enum Jumper {
         }
     }
 
-    /// Strict terminal focus (`allowAppOnlyFallback: false`) across all 5 terminal routes:
-    /// 1. `TMUX`: validates the host bundle first, focuses tmux stopping on the first failure,
-    ///    and raises the host app only if tmux succeeds.
-    /// 2. WezTerm / kitty: requires pane env var + CLI binary + exit 0 before raising the host app.
-    /// 3. `!inTmux` missing `tty`: returns `.tabUnavailable` with zero app activation.
-    /// 4. Unsupported/unknown host bundle: returns `.tabUnavailable` with zero tmux or app mutation.
-    /// 5. AppleScript (`Terminal.app` / `iTerm2`): selects TTY without calling `activate` on miss,
-    ///    distinguishing confirmed pre-activation misses from post-activation or indeterminate exits
-    ///    with zero Swift `bringAppForward` fallback.
+    /// Strict focus (`allowAppOnlyFallback: false`) for Terminal, iTerm2, WezTerm, kitty and tmux. With tmux the
+    /// host bundle is checked first, focus stops at tmux's first failure and only success raises the host app. A
+    /// Terminal or iTerm2 script miss never calls `activate` or falls back to `bringAppForward`, and a miss
+    /// confirmed before activation is told apart from an exit after it or an unclear one.
     private static func focusTerminalStrict(
         of s: AgentSession,
         canProceed: @escaping () -> Bool,
@@ -982,12 +974,10 @@ enum Jumper {
 
     // MARK: Resume
 
-    /// Reopens a past session in a shell: always a new Terminal window running the agent's own resume
-    /// command, never an IDE, whatever the thread's origin. (A live VS Code thread is different: `jump(to:)`
-    /// opens it there because it really is open there.) A thread the IDE still has open gets a second client
-    /// on its rollout. Codex first looks for a TUI that provably holds the thread and focuses it instead,
-    /// because resuming would start a second one; with no codex binary there is nothing to run, and the
-    /// notice says so rather than guessing at VS Code.
+    /// Reopens a past session: always a new Terminal window running the agent's resume command, never an IDE. (A
+    /// live VS Code thread is different: `jump(to:)` opens it there.) A thread the IDE still has open gets a
+    /// second client on its rollout. Codex first focuses a TUI that provably holds the thread, because resuming
+    /// would start a second one. With no codex binary the notice says so rather than guessing at VS Code.
     static func resume(_ h: HistoryEntry, hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(), io: JumpIO = .live,
                        completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(h.id) else {
@@ -1312,10 +1302,9 @@ enum Jumper {
         }
     }
 
-    /// Runs a script that ends in `return true|false` through osascript and reports nil when it said
-    /// true, else a miss or an Automation denial. Every caller falls back to the app when it did
-    /// not, so the trace says so. The script itself is never logged, and the output only briefly:
-    /// an error can quote part of it.
+    /// Runs a `return true|false` script through osascript: nil when it said true, else a miss or an Automation
+    /// denial, after which the caller falls back to the app (`fallback=` in the trace). The script is never
+    /// logged and its output only briefly, since an error can quote part of the script.
     static func runScript(_ source: String, route: String, session: String, io: JumpIO,
                           completion: @escaping (JumpIssue?) -> Void) {
         io.execute(osascript, ["-e", source]) { code, output in
@@ -1326,7 +1315,6 @@ enum Jumper {
         }
     }
 
-    /// The first 120 characters of a process's output on one line.
     static func traceText(_ output: String) -> String {
         let line = output.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: \.isNewline).joined(separator: " ")

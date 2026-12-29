@@ -2,9 +2,8 @@ import BellhopSupport
 import CryptoKit
 import Foundation
 
-// Phone relay message types, strict parsers and the pure reply verifier. Everything here treats
-// relay bytes as hostile: sizes are capped before parsing, objects must carry exactly the expected
-// fields, and nothing is lenient.
+// Phone relay message types, strict parsers and the pure reply verifier. Relay bytes are hostile: sizes
+// are capped before parsing and objects must carry exactly the expected fields.
 
 // MARK: - Config (the Keychain item's JSON)
 
@@ -13,9 +12,8 @@ import Foundation
 struct RelayConfig: Codable, Equatable {
     static let defaultServer = "https://ntfy.sh"
     static let defaultPageURL = "https://hmetcalfew.github.io/bellhop/remote/"
-    /// Categories that are on until the user switches them off; net is off. There is no shell
-    /// category: shell commands are never approved remotely. A stored record may
-    /// still carry a `shell` key; it decodes, and nothing reads it.
+    /// Default per category. There is no shell category because shell commands are never approved
+    /// remotely. A stored `shell` key decodes and is never read.
     static let defaultCategories: [String: Bool] = ["edit": true, "read": true, "net": false]
 
     var secret: Data                       // S, 32 bytes
@@ -424,9 +422,9 @@ struct PendingRequest: Equatable {
 }
 
 enum ReplyVerifier {
-    /// The checks run in the order of the guards below; the first failure wins. Pure: it never changes
-    /// `pending`. The caller marks the entry `consumed` before answering the waiter and owns `cancelled`.
-    /// `clock` is only read for `uptime`, because the phone's clock is never trusted.
+    /// The first failing guard wins. Never changes `pending`: the caller marks the entry `consumed`
+    /// before answering the waiter, and owns `cancelled`. Only `clock.uptime` is read, as the phone's
+    /// clock is never trusted.
     static func check(line: Data, pending: [String: PendingRequest], config: RelayConfig,
                       clock: RelayClock) -> ReplyCheck {
         guard let reply = Reply.parse(line: line) else { return .reject(.malformed) }
