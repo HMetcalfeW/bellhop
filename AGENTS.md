@@ -264,9 +264,10 @@ swift build -c release                # must finish with zero warnings (CI fails
   scope or the reviewer calls it a limit of a heuristic check, and it stays open until the review
   comment records the owner's decision. The review gives a score out of 100 for the complete diff. Run the
   full macOS suite twice for changes that touch timing. A reviewer is never the agent that wrote the code.
-- Agents merge here. A host Claude session squash-merges a graded, ready PR once the checks required by live
-  branch protection pass, pinned to the graded head (`--match-head-commit`). Codex sessions hand merges to a
-  host session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
+- Agents merge here, under the merging rule and definition of done in the user-level `playbook` skill. The
+  merges that rule leaves to the owner stay with the owner. A host Claude session squash-merges a graded,
+  ready PR once the checks required by live branch protection pass, pinned to the graded head
+  (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
   comments show the owner's account, and link the review from the queue item.
 - **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
 - **The everyday app is the source build in `~/Applications`**, installed after each merge that
