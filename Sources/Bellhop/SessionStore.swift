@@ -919,7 +919,8 @@ final class SessionStore {
         let previous = sessions[id]
         let isNew = previous == nil
         let advancedCodexCutoff = advanceCodexCutoffs(envelope, id: id)
-        var s = previous ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        // Not `previous`: the envelope's cutoff may have changed the row already.
+        var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
         let oldSessionStartAt = s.lastSessionStartAt
         let oldRouteSnapshot = isNew ? nil : RouteSnapshot(s, pin: tuiPins[id])
         if let mainThreadPath { s.noteCodexMainThread(mainThreadPath) }
@@ -1039,7 +1040,8 @@ final class SessionStore {
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitleAndDetails || refreshRevivedTitle,
                         includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
-        if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+        let from = previous.map { s.reportedPhase(from: old, replacing: $0) } ?? old
+        if !replay, !recoveredAttention, from != s.phase { onTransition?(s, from) }
         if escalated { onWorkerReviewEscalation?(s) }
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
@@ -1188,10 +1190,12 @@ final class SessionStore {
 
     private func advanceCodexCutoffs(_ envelope: [String: Any], id: String) -> Bool {
         var changed = false
-        if let cutoff = CodexRootSpool.requestCutoff(in: envelope),
-           cutoff > (codexRequestCutoffs[id] ?? .distantPast) {
-            codexRequestCutoffs[id] = cutoff
-            changed = true
+        if let cutoff = CodexRootSpool.requestCutoff(in: envelope) {
+            sessions[id]?.noteTurnBegan(at: cutoff)  // a prompt that never arrived began one too
+            if cutoff > (codexRequestCutoffs[id] ?? .distantPast) {
+                codexRequestCutoffs[id] = cutoff
+                changed = true
+            }
         }
         if let interrupt = CodexRootSpool.interruptCutoff(in: envelope),
            interrupt > (codexWorkerCutoffs[id] ?? .distantPast) {
@@ -1737,8 +1741,9 @@ final class SessionStore {
     /// it: a new phase, or else a new alert within attention.
     private func report(_ id: String, replacing previous: AgentSession, at time: Date, joined: Set<String> = []) {
         guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return }
-        if previous.phase != session.phase {
-            onTransition?(session, previous.phase)
+        let from = session.reportedPhase(from: previous.phase, replacing: previous)
+        if from != session.phase {
+            onTransition?(session, from)
         } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
             sessions[id] = session
             onWorkerReviewEscalation?(session)
