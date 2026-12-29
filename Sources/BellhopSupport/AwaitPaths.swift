@@ -1,7 +1,8 @@
 import Foundation
 
-/// Release builds never honour `BELLHOP_HOME`, `BELLHOP_APP_PATH` or `BELLHOP_AWAIT_ALARM`. Debug
-/// builds honour `BELLHOP_HOME`, and the other two only when it is set to a non-empty value.
+/// Where the approval wait (`await` and `codex-await`) finds the app. Release builds of it never honour
+/// `BELLHOP_HOME`, `BELLHOP_APP_PATH` or `BELLHOP_AWAIT_ALARM`. Debug builds honour `BELLHOP_HOME`, and
+/// the other two only when it is set to a non-empty value.
 public struct AwaitPaths: Equatable, Sendable {
     public let home: URL
     public let supportDirectory: URL

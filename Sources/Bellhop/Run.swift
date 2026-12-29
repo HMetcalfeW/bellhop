@@ -8,7 +8,8 @@ enum Run {
     ///
     /// By default the child inherits the environment and directory and may run forever. `environment`
     /// replaces the whole environment. `timeout` sends SIGTERM, then SIGKILL `killGrace` seconds later if
-    /// it is still running (the completion still arrives, non-zero). `handle` ends it early the same way.
+    /// it is still running (the completion still arrives, with the child's own status). `handle` ends it
+    /// early the same way.
     /// `discardStderr` keeps diagnostics out of parsed stdout. Output over `outputLimit` is never read into
     /// memory or truncated: the completion gets no text and `outputTooLarge`, or the process's own status
     /// if it failed. A test passes `schedule` to decide when the `timeout` deadline fires.

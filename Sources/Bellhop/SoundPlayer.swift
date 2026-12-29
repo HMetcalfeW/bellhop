@@ -172,8 +172,8 @@ final class SoundPlayer {
         return p.prepareToPlay()
     }
 
-    /// The part to play: inside the file and at most `maxDuration` long, with a tail fade only when that cap
-    /// cut it short. Nil when there is nothing to play.
+    /// The part to play: inside the file and at most `maxDuration` long. `tailFade` is added only when that
+    /// cap cut it short. Nil when there is nothing to play.
     static func plan(for r: PlayRequest, fileDuration: TimeInterval) -> Plan? {
         let start = min(max(r.start, 0), fileDuration)
         let available = fileDuration - start

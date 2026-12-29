@@ -27,8 +27,8 @@ struct ClaudeModelSettings: Equatable {
     static let fileLimit = 1_000_000
 
     /// Merges the files, highest precedence first: the first wins for `model` and `available`,
-    /// `denied` is the union. A missing, unreadable, invalid or over 1 MB file, or a wrong-typed
-    /// key, counts as absent.
+    /// `denied` is the union. An `ANTHROPIC_MODEL` in any file's `env` beats every `model` key. A
+    /// missing, unreadable, invalid or over 1 MB file, or a wrong-typed key, counts as absent.
     static func read(_ files: [URL], open: FileOpener = systemOpen) -> ClaudeModelSettings {
         var result = ClaudeModelSettings()
         var environmentModel: String?

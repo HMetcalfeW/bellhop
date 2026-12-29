@@ -233,7 +233,8 @@ struct AgentFolderRow: Equatable {
 }
 
 struct AgentChoiceRow: Equatable {
-    /// What `AgentsAction.pick` names. Nil for a value set by hand, which is shown and is no target.
+    /// What `AgentsAction.pick` names. Nil for a value set by hand that the page does not offer, which is
+    /// shown and is no target.
     let option: Int?
     let name: String
     let note: String?
@@ -282,7 +283,7 @@ struct AgentsSaving: Equatable {
     let option: Int?
 }
 
-/// What a write said: a quiet line under the page, with no dot.
+/// What a write said, as a line under the page. With no `dot` it is a quiet line.
 struct AgentsResultStatus: Equatable {
     let text: String
     let dot: AgentsDot?
@@ -1065,8 +1066,8 @@ enum AgentRows {
         settingSources(setting, reading, in: snapshot).map(\.display)
     }
 
-    /// Highest layer first. No layer is marked on a merged list, on a value another setting makes
-    /// inert, or on the user's own `effortLevel`, which current models ignore.
+    /// Highest layer first. No layer is marked in effect on a merged list, on a value another setting
+    /// makes inert, or on the user's own `effortLevel`, which current models ignore.
     static func settingSources(_ setting: HarnessSetting, _ reading: HarnessReading?,
                                in snapshot: HarnessSnapshot) -> [SettingSource] {
         var layers = reading?.layers ?? []
@@ -2187,7 +2188,8 @@ extension AgentsSettingsModel {
         return model
     }
 
-    /// Uses the same paths as a click. Nothing is sent: a demo store has no runner.
+    /// Questions, folds and searches use the same paths as a click. Saving and result states are set here.
+    /// Nothing is sent: a demo store has no runner.
     private func applyDemoWrite(_ state: AgentsDemoState) {
         func pick(_ id: HarnessRowID, _ value: HarnessValue?) -> Int? {
             guard let snapshot, let setting = HarnessCatalog.setting(id.setting) else { return nil }

@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 
 // Phone relay message types, strict parsers and the pure reply verifier. Relay bytes are hostile: sizes
-// are capped before parsing and objects must carry exactly the expected fields.
+// are capped before parsing and every payload object must carry exactly the expected fields.
 
 // MARK: - Config (the Keychain item's JSON)
 

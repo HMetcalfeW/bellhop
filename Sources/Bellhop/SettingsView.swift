@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: - Tints and the click-target seam
 
 enum SettingsTint {
-    /// Only a slot's dot wears a state colour.
+    /// A sound moment's state colour, for the dot beside it.
     static func moment(_ m: SoundMoment) -> Color {
         switch m {
         case .attention: Phase.attention.tint

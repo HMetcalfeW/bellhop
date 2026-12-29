@@ -204,7 +204,7 @@ public enum HookDialect: Equatable, Sendable {
         return event
     }
 
-    /// True only when a cut final message held a secret, else absent. A verdict, never text.
+    /// True only when a cut final message held a secret or was too long to scan, else absent. A verdict, never text.
     public static let hadSecretKey = "last_assistant_message_had_secret"
 
     /// One to five links of the pull requests a command opened, never other output. Absent when none.

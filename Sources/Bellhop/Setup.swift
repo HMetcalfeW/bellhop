@@ -449,7 +449,7 @@ struct SetupVoiceOver: Equatable {
 
 /// Each rule is one function, so each has its own test.
 enum SetupPolicy {
-    /// With no stored value, a hook or a restored session means an upgrade, which never sees the guide.
+    /// With no stored value, a hook or a restored session means an upgrade, which counts as set up.
     static func doneAtFirstLaunch(stored: Bool?, hookPresent: Bool, hasSessions: Bool) -> Bool {
         stored ?? (hookPresent || hasSessions)
     }

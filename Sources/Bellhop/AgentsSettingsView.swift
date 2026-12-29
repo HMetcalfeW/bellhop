@@ -450,7 +450,7 @@ struct AgentsStatusLine: View {
 
 // MARK: - Rows
 
-/// The page's row: a 160 pt label, then dot, value (cut in the middle) and layer, ending at x 540. With no
+/// The page's row: a label of at least 160 pt, then dot, value (cut in the middle) and layer, ending at x 540. With no
 /// `action` it neither lights nor clicks. On a switch row only the switch is the target.
 struct AgentsValueRow: View {
     let label: String
@@ -876,7 +876,7 @@ struct AgentsFolderRowView: View {
 
 // MARK: - Choice
 
-/// A tick, name and note. A value set by hand is shown but is no target.
+/// A tick, name and note. A value set by hand that the page does not offer is shown but is no target.
 struct AgentsChoiceRowView: View {
     let row: AgentChoiceRow
     let place: RowPlace

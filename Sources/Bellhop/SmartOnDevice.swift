@@ -72,8 +72,8 @@ struct OnDeviceClassifier: SmartClassifier {
     }
 
     /// A reply the model would not or could not give is "no result", since the same text gets the
-    /// same answer. Rate limits and a missing download pass with time, so they are failures the
-    /// caller retries.
+    /// same answer. Rate limits and a missing download pass with time, so they are failures, which
+    /// count towards the caller's pause.
     static func result(for error: OnDeviceError) -> Result<String, SmartFailure> {
         switch error {
         case .contextTooLong, .guardrail, .refusal, .language, .decoding, .other: return .success("")

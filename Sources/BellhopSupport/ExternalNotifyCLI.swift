@@ -185,8 +185,8 @@ public enum ExternalNotifyCLI: Sendable {
         return .success(.send(Command(frame: frame, encodedFrame: encoded, timeoutSeconds: timeoutSeconds)))
     }
 
-    /// `fd` is a connected blocking socket. Half-closes after writing, then
-    /// reads to EOF and checks the ACK.
+    /// `fd` is a connected blocking socket. Half-closes after writing, then reads the
+    /// ACK to EOF, and fails once it passes `ExternalWire.maxAckBytes`.
     public static func exchange(
         fd: Int32,
         frame: Data,

@@ -167,7 +167,7 @@ struct HarnessIcon: View {
     }
 }
 
-/// The harness icon with the state dot (8 pt in a 12 pt black disc) 3 pt inside its
+/// The harness icon with the state dot (8 pt in a 12 pt black disc), its centre 3 pt inside the
 /// bottom-trailing corner.
 struct HarnessMark: View {
     let phase: Phase

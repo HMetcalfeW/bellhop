@@ -5,8 +5,8 @@ import Foundation
 /// order and formatting included. It reads and writes no file.
 ///
 /// It refuses rather than guesses: anything outside RFC 8259 or nested past `maxDepth` (`notJSON`), a
-/// root that is not an object (`rootNotObject`), a key repeated on the path or in the object it ends in
-/// (`duplicateKey`, and duplicates elsewhere are left alone), a path or change on the wrong type
+/// root that is not an object (`rootNotObject`), a path key that appears twice in its object
+/// (`duplicateKey`, and other repeated keys are left alone), a path or change on the wrong type
 /// (`wrongType`), an empty path or a required member that is absent (`missing`), and a document or
 /// result over `maxDocumentBytes` (`tooLarge`).
 ///

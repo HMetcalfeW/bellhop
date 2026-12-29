@@ -6,7 +6,7 @@ import Foundation
 import Observation
 import SwiftUI
 
-// Settings state and behaviour, with no AppKit. SettingsServices runs its `SettingsEffect`s, and
+// Settings state and behaviour, with no AppKit. `IslandController` runs its `SettingsEffect`s, and
 // everything outside is injected so tests need no audio, network or window.
 
 // MARK: - Seams
@@ -1044,7 +1044,7 @@ final class PageDirection {
 }
 
 extension SettingsModel {
-    /// `system` with the saved sound controls read live.
+    /// `system` with the approval socket's failure and the saved sound controls read live.
     var systemState: SystemSettingsState {
         var state = system
         if approvalSocket.failed { state.approvalUnreachable = true }
@@ -1650,8 +1650,9 @@ extension SettingsModel {
         return reveal
     }
 
-    /// In order: the open disconnect question's confirm button, the last row if a test result arrived
-    /// since the last key move (its status line sits below it), then the row a key moved to.
+    /// In order: the open disconnect question's confirm button, the last row if a test result arrived since
+    /// the last key move (its status line sits below it) and that test was not already being sent then, then
+    /// the row a key moved to.
     var phoneReveal: SettingsAction? {
         if phone.confirmingDisconnect { return .phone(.confirmDisconnect) }
         return phoneResultReveal ?? reveal

@@ -207,9 +207,8 @@ enum ApprovalPolicy {
     }
 
     /// Commands are never approved from the phone: no static check of a command line holds up (globs, option
-    /// abbreviation and combined flags defeat it). Tools are matched by name, erring wide: any name that says it
-    /// runs or drives a command counts. An `mcp__` tool's meaning is unknown, so every one is `unsupportedTool`
-    /// instead.
+    /// abbreviation and combined flags defeat it). Tools are matched by name, erring wide: any name holding one
+    /// of the words below counts. An `mcp__` tool's meaning is unknown, so every one is `unsupportedTool` instead.
     static func isShellTool(_ tool: String) -> Bool {
         guard !tool.hasPrefix("mcp__") else { return false }
         let name = tool.lowercased()
@@ -603,7 +602,8 @@ enum ProtectedPaths {
     }
 
     /// True when the components hold a protected directory or pair. Pairs let a folder be harmless alone
-    /// (`.config`, `venv`). A name starting `.env` is protected at any depth: it holds a virtualenv or secrets.
+    /// (`.config`, `venv`). A name starting `.env`, bar `envLookAlikes`, is protected at any depth: it holds a
+    /// virtualenv or secrets.
     static func hasProtectedDirectory(components parts: [String]) -> Bool {
         let folded = parts.map(fold)
         if folded.contains(where: { directories.contains($0) || isEnvName($0) }) { return true }
@@ -672,8 +672,9 @@ enum ProtectedPaths {
     } + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa"]
 
     /// True when a segment of literals and `*` can match a name ending `.pem` or `.key` (`server.p*m`), or when the
-    /// text before its first `*` is `i`, `id` or starts `id_` (`i*_ed25519`). A trailing `*` never counts as ending
-    /// `.pem` or `.key`, since a search with no glob reaches a non-hidden `.pem` file anyway. `id_*` still counts.
+    /// text before its first `*` is `i`, `id` or starts `id_` and the text after its last `*` holds no dot
+    /// (`i*_ed25519`, not `i*.swift`). A trailing `*` never counts as ending `.pem` or `.key`, since a search with
+    /// no glob reaches a non-hidden `.pem` file anyway. `id_*` still counts.
     private static func wildcardReachesSecret(_ segment: String) -> Bool {
         let scalars = Array(segment.unicodeScalars)
         guard let first = scalars.firstIndex(of: "*"), let last = scalars.lastIndex(of: "*") else { return false }
@@ -797,8 +798,8 @@ enum ProtectedPaths {
     }
 
     /// True when a search below a `node_modules` folder (`places`, as written or resolved) has a glob whose first
-    /// name holds a wildcard (`**` counts), since it could be `.bin`. A Grep with no `glob` is not judged here: it
-    /// searches contents, as a Grep of any folder does.
+    /// name holds a wildcard (`**` and an unexpanded brace count), since it could be `.bin`. A Grep with no `glob`
+    /// is not judged here: it searches contents, as a Grep of any folder does.
     static func wildcardBelowNodeModules(_ glob: String, searchPaths places: [String]) -> Bool {
         let inside = places.contains { ProjectPaths.components(of: $0).map(fold).contains("node_modules") }
         guard inside else { return false }
@@ -809,7 +810,8 @@ enum ProtectedPaths {
     }
 
     /// For each brace variant with a wildcard name, the literal directory before it, as written (`link/*/x` gives
-    /// `link`). A variant with no wildcard is not listed. Nil when the braces cannot be expanded.
+    /// `link`). The unexpanded text is read too, where a brace counts as a wildcard. A text with no wildcard is
+    /// not listed. Nil when the braces cannot be expanded.
     static func wildcardPrefixes(_ glob: String) -> [String]? {
         var prefixes: [String] = []
         for reading in readings(of: glob) {

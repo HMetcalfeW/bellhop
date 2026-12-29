@@ -115,15 +115,15 @@ enum CodexTerminals {
     /// What the store knows about a thread that the process table cannot say. The default says
     /// nothing, so a caller with no store keeps the plain matching.
     struct JumpHints: Equatable {
-        /// TUIs pinned to a newer thread than this one. `/new` or `/resume` can leave the old id in such a
-        /// TUI's argv, but it no longer shows this thread.
+        /// TUIs pinned to a thread with a later event than this one, or that such a thread was made in. `/new`
+        /// or `/resume` can leave the old id in such a TUI's argv, but it no longer shows this thread.
         var movedOn: Set<Identity> = []
         /// TUIs pinned to some other live thread. One that names another thread in its argv and is
         /// pinned there is that thread's own, so it casts no doubt on a plain TUI beside it.
         var occupied: Set<Identity> = []
         /// True once a sweep has judged the thread's unpinned row: the lone-TUI guess may then name only
-        /// `loneTUI`, the first TUI a sweep saw alone for it, and no TUI when `loneTUI` is nil. A different TUI is
-        /// a stranger that arrived after the thread's own closed.
+        /// `loneTUI`, the first TUI a sweep saw alone for it that had started by the thread's last event, and no
+        /// TUI when `loneTUI` is nil. A different TUI is a stranger that arrived after the thread's own closed.
         var restrictLone = false
         var loneTUI: Identity?
 

@@ -259,7 +259,7 @@ final class ApprovalCoordinator {
 
     /// Both channels see the waiter with the same id and deadline. The local channel takes it or passes
     /// at once. The phone channel's check runs off the main queue, then `checked` continues on the main queue.
-    /// The waiter is in `checking` meanwhile, so it is still concluded, once, if it leaves or is ended.
+    /// The waiter is in `checking` meanwhile, so `endPhone` reaches it and a late result is dropped.
     private func begin(_ line: Data, _ waiter: Waiter) {
         guard let parsed = Self.parse(line) else { return conclude(waiter, nil) }
         waiter.facts = makeFacts(parsed)
@@ -319,7 +319,8 @@ final class ApprovalCoordinator {
 
     private func checked(_ result: Checked, _ pending: Pending) {
         let waiter = pending.waiter
-        // The waiter ended, or the phone channel gave it up (the record changed), while the check ran.
+        // The waiter ended, or the phone channel gave it up (the record changed or the reply stream ended,
+        // say), while the check ran.
         guard checking[ObjectIdentifier(waiter)] != nil, !waiter.done else { return }
         checking[ObjectIdentifier(waiter)] = nil
         // The expiry timer is armed once, by whichever channel registered first. If it fired while

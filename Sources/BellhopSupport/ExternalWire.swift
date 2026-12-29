@@ -22,7 +22,7 @@ public enum ExternalNoticeUrgency: String, CaseIterable, Codable, Hashable, Send
     case error
 }
 
-/// What Bellhop does with a notice. Each `(kind, urgency)` pair has one fixed behaviour.
+/// What Bellhop does with a notice. Each legal `(kind, urgency)` pair has one fixed behaviour, other pairs none.
 public struct ExternalNoticeBehavior: Equatable, Hashable, Sendable {
     public let kind: ExternalNoticeKind
     public let urgency: ExternalNoticeUrgency

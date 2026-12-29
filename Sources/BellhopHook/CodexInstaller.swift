@@ -228,7 +228,8 @@ enum CodexInstaller {
 
     static func status() -> Int32 {
         guard let doc = load() else { return unparseable() }
-        // A full set of 0.1.0's bare entries counts as installed: judged by its own trust and marked outdated.
+        // A full set of 0.1.0's bare entries, with no current one, counts as installed: judged by its own trust
+        // and marked outdated.
         let outdated = Installer.isOutdated(doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex")
         guard installedCount(doc) == events.count || outdated else { return report(nil) }
         guard let codex = findCodex() else { return report(.failure(TrustFailure(reason: "codex not found")), outdated: outdated) }

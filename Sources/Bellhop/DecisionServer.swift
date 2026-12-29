@@ -514,8 +514,8 @@ final class DecisionServer {
         guard addr.bind(fd) == 0 else { throw Self.fail("bind", closing: fd) }
         afterBind?()
         // `bind` uses the process umask, which every thread shares and this code never changes. Nothing can
-        // connect before `listen`, so the brief wider mode is harmless. Anything but the socket just bound
-        // (swapped in, not ours, still wide) fails closed: not unlinked here, never listened on.
+        // connect before `listen`, so the brief wider mode is harmless. Anything at the path that is not an
+        // owner-only socket of ours fails closed: not unlinked here, never listened on.
         let identity: SocketSecurity.Identity
         do {
             identity = try SocketSecurity.narrowAndVerify(path)

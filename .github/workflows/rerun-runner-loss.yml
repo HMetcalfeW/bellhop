@@ -126,8 +126,9 @@ jobs:
           fi
 
           # The run is superseded if its commit is no longer the head of any of its PRs. A run with no PR (push,
-          # schedule, fork) passes here. Fail closed: an unreadable PR head means no re-run. Only PRs targeting this
-          # repository count, paired by index, and arrays of different length mean "no PR listed".
+          # schedule, fork) passes here. Fail closed: if no PR head matches and one could not be read, no re-run.
+          # Only PRs targeting this repository count, paired by index, and arrays of different length mean "no PR
+          # listed".
           prs=""
           if [ "$(jq 'length' <<<"$PR_NUMBERS")" -eq "$(jq 'length' <<<"$PR_BASE_REPO_IDS")" ]; then
             prs="$(jq -r --argjson ids "$PR_BASE_REPO_IDS" --argjson repo "$REPO_ID" \
@@ -156,7 +157,8 @@ jobs:
           fi
 
           # Push runs share one concurrency group, where a re-run of an older one would arrive last and cancel a newer
-          # commit's run, so it is left failed. A run list that cannot be read or does not reach this run fails the step.
+          # commit's pending run, so it is left failed. A run list that cannot be read or does not reach this run fails
+          # the step.
           # The branch is the one macos-tests.yml runs on push. Accepted: a push can land between the list and the
           # re-run, and arrival order is not guaranteed. The nightly run is the backstop.
           if [ "$RUN_EVENT" = push ]; then

@@ -380,9 +380,9 @@ struct CommandClassifier: SmartClassifier {
 typealias SmartDeadlineScheduler = (_ seconds: TimeInterval, _ fire: @escaping () -> Void) -> Void
 
 /// Runs the file directly (no shell or arguments) in a fresh temporary directory with only the given
-/// environment. It gets its own process group, so a timeout, cancel or output overflow stops background
-/// children too: SIGTERM, then SIGKILL after `killGrace`. stdin is the request then end of file, stdout is
-/// capped and stderr goes to the null device.
+/// environment. It gets its own process group, so background children stop too: a timeout or cancel sends
+/// SIGTERM, then SIGKILL after `killGrace`. An output overflow, or the command's own exit, sends SIGKILL at
+/// once. stdin is the request then end of file, stdout is capped and stderr goes to the null device.
 struct ProcessCommandRunner: SmartCommandRunning {
     let killGrace: TimeInterval
     let scheduler: SmartDeadlineScheduler

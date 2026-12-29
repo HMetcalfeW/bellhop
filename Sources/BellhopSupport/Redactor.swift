@@ -1,7 +1,8 @@
 import Foundation
 
-/// Finds secrets in text that may leave the Mac. Pure. A hit is never masked and sent: the caller keeps the
-/// request Mac-only, so `hits` is the signal and the masked text is only for display and logs.
+/// Finds secrets in text that may leave the Mac. Pure. A hit is never masked and sent: the caller withholds the
+/// text, and an approval request stays on the Mac. So `hits` is the signal and the masked text is only for
+/// display and logs.
 public enum Redactor {
     public static let mask = "[redacted]"
 

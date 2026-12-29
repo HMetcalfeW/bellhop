@@ -1,7 +1,7 @@
 import Foundation
 
-/// Helpers get only allowlisted variables, so a token or API key exported in the shell never
-/// reaches one.
+/// A child given one of these environments gets only allowlisted variables, so a token or API key
+/// exported in the shell never reaches it. A child that inherits everything says why where it starts.
 public enum ChildEnvironment {
     /// Only what `codex` children need. PATH lets a `#!/usr/bin/env node` launcher find `node`.
     /// HOME is where config and keychain lookups start, TMPDIR holds scratch files and LANG and

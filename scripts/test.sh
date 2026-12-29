@@ -10,8 +10,8 @@
 # this script and hang-guard.sh). A new stage belongs to `mac` unless it is proven on a hosted Linux
 # runner; scripts/test-test-entry.sh pins the groups.
 #
-# Exit status: 1 if a stage failed or was not run (one failure does not stop the rest), 2 for a usage error
-# or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
+# Exit status: 1 if a stage failed or a selected stage was not run (one failure does not stop the rest), 2 for
+# a usage error or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
 #
 # A full Swift run is two processes over one build, because tests that block a thread can leave Swift
 # Testing's pool with no free thread: pass A runs in parallel, then pass B runs the suites in
@@ -472,7 +472,7 @@ swift_pass() {
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
   pass_log[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || { pass_log[i]=""; return 1; }
-  # swift test prints in big blocks into a pipe, so the guard watches the event file instead.
+  # swift test prints in big blocks into a pipe, so the guard watches the event file too.
   pass_events[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || { pass_events[i]=""; return 1; }
   guarded "${pass_log[i]}" --after 'Test run started' --events "${pass_events[i]}" -- \
     "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} "$@" ${flags[@]+"${flags[@]}"} \

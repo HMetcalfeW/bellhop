@@ -49,7 +49,8 @@ func makeApprovalPath(
     onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in },
     socketStatus: ApprovalSocketStatus
 ) -> ApprovalPath {
-    // The handler and the server need each other. Both references are weak, so `ApprovalPath` is the only owner.
+    // The handler needs the coordinator, which needs the server. Both references are weak, so `ApprovalPath` is
+    // the only owner.
     final class Link { weak var coordinator: ApprovalCoordinator? }
     let link = Link()
     let server = DecisionServer(path: socketPath, limits: limits) { line, connection in

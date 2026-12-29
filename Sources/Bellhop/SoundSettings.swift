@@ -253,8 +253,8 @@ enum SoundDefaults {
     /// The buckets with default sounds of their own. Every other bucket starts from Other's.
     static let own: Set<String> = [AgentID.claude.rawValue, AgentID.codex.rawValue]
 
-    /// All in `/System/Library/Sounds`, the one public path. Buckets differ, so agents
-    /// are told apart by ear.
+    /// All in `/System/Library/Sounds`, the one public path. Claude, Codex and the rest differ, so
+    /// they are told apart by ear.
     static func choice(bucket: String, moment: SoundMoment) -> SoundChoice {
         let name: String
         switch (bucket, moment) {

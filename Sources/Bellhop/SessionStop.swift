@@ -5,8 +5,8 @@ import Foundation
 import os
 
 // Stops one session's process: one termination request to one pid. `SessionStop.liveSignal` is the only
-// place in the app that sends it, `scripts/check-banned.sh` fails on any other signal call in this file, and
-// tests use a fake `SessionStopIO` that signals nothing.
+// place in the app that sends it, `scripts/check-banned.sh` fails on any other signal call it recognises in
+// this file, and tests use a fake `SessionStopIO` that signals nothing.
 
 /// Whether a process is an agent's own interactive program. The command name proves nothing: a native Claude
 /// Code install shows its version (`2.1.339`), and its helpers share that name with another argv[0]. So the

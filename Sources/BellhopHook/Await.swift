@@ -199,7 +199,8 @@ enum Await {
 
     // MARK: Process and socket edges
 
-    /// Found as hook mode does it: the first ancestor that is not a shell.
+    /// The first ancestor that is not a shell, as in hook mode. A `BELLHOP_PID` override changes only the pid
+    /// here, not the terminal.
     static func agentProcess(environment: [String: String]) -> (pid: Int, tty: String) {
         let agent = ProcessTree.firstNonShell(from: getppid())
         var pid = Int(agent?.pid ?? 0)

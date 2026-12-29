@@ -652,8 +652,8 @@ enum SystemRows {
     static let providerDetailsSaveError = "Couldn’t turn on plans and credits. Check Bellhop’s usage folder permissions."
     static let providerDetailsRevokeError = "Details are paused. To turn off plans and credits, check Bellhop’s usage folder permissions and try again."
 
-    /// One row per agent of the roster. One without usage, or that this build cannot read, is dimmed
-    /// with its reason.
+    /// One row per agent of the roster, except that Antigravity's waits for `showsAgyUsage`. An agent
+    /// without usage, or that this build cannot read, is dimmed with its reason.
     static func usageRows(_ state: SystemSettingsState) -> [UsageRow] {
         let listings = AgentMenu.listings(.usage, in: state.roster, built: { UsageSource(rawValue: $0.rawValue) != nil })
         return listings.compactMap { listing -> UsageRow? in

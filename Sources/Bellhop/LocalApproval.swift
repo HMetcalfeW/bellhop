@@ -155,10 +155,10 @@ struct ApprovalDetail: Equatable {
 
     // MARK: Render
 
-    /// Never throws. Only Claude Code's `description` of a known tool is left out: it is the agent's own
-    /// prose and could be written to persuade. For other agents (and nil) it is shown, since Codex names a
-    /// network request's host only there. An input of unknown shape is shown whole as sorted JSON. An
-    /// unreadable one is not allowable.
+    /// Never throws. Claude Code's `description` of a known tool is left out: it is the agent's own prose
+    /// and could be written to persuade. For other agents (and nil) it is shown, since Codex names a network
+    /// request's host only there. A false `replace_all` is not drawn either, since it changes nothing. An
+    /// input of unknown shape is shown whole as sorted JSON. An unreadable one is not allowable.
     static func render(tool: String, input: [String: Any]?, cwd: String, oversize: Bool, agent: AgentID? = nil,
                        home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> ApprovalDetail {
         var measure = Measurer()
@@ -381,7 +381,7 @@ struct ApprovalDetail: Equatable {
     }
 
     /// Splits one line into units. What is not allowlisted is an escape, newline, CR and tab included
-    /// (callers split lines first). Tokens are the runs between spaces.
+    /// (only a multiline piece is split into lines first). Tokens are the runs between spaces.
     static func units(_ line: String, asciiOnly: Bool) -> [Unit] {
         var out: [Unit] = []
         var token: [Unicode.Scalar] = []
@@ -713,8 +713,9 @@ enum ApprovalInput: Equatable {
     case buttonClick, chord, accessibilityPress
 }
 
-/// Whether one request may be decided now. The controller feeds it timed events, never island
-/// coordinates. Checking that the island is the user's, and the click count, is left to the controller.
+/// Whether one request may be decided now. The controller feeds it timed events: pointer positions on
+/// screen, and a card frame that is only compared with the last one. Checking that the island is the
+/// user's, and the click count, is left to the controller.
 struct ApprovalArming: Equatable {
     /// How long a request is on screen, with its buttons in the same place, before it can be answered.
     static let delay: TimeInterval = 1.0

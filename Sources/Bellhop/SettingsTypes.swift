@@ -203,7 +203,8 @@ enum SettingsAction: Hashable {
         }
     }
 
-    /// A row the arrow keys reach. The Back disc, segments, "Repair", links and buttons are not.
+    /// A row the arrow keys can reach, or a button of some confirm questions (`confirmRestore`). The Back
+    /// disc, segments, "Repair", links and other buttons are not.
     var isRow: Bool {
         switch self {
         case .openPage, .appearance, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,

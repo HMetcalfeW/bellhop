@@ -48,7 +48,7 @@ enum AgyInstaller {
     // MARK: Ownership
 
     /// Ours when it has a handler and every one passes `Installer.isOurs`. Handlers sit in an event's
-    /// list or in a group, and anything else under the name counts as somebody else's.
+    /// list or in a group. Apart from `enabled`, anything else under the name counts as somebody else's.
     static func isOurs(_ entry: Any?) -> Bool {
         guard let entry = entry as? [String: Any] else { return false }
         var handlers: [Any] = []

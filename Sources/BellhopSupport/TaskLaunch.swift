@@ -175,8 +175,8 @@ public struct TaskLaunch: Codable, Equatable {
         }
     }
 
-    /// Records a non-zero CLI exit, once, in the file `publish` reserved. A clean exit is not recorded,
-    /// so having no result does not mean it failed. A launch the app discarded has no such file, and none is made.
+    /// Records a CLI's exit, once, in the file `publish` reserved. The caller records only a non-zero one, so
+    /// having no result does not mean it failed. A launch the app discarded has no such file, and none is made.
     public static func acknowledgeExit(_ status: Int32, for id: UUID, in directory: URL) {
         writeOnce(Data(String(status).utf8), to: exitFilename(id), in: directory)
     }

@@ -199,7 +199,7 @@ public enum ProcessTree {
         return path.isEmpty ? nil : path
     }
 
-    /// Only `keys` are decoded, so the rest of the environment (tokens, API keys) never becomes a string. Nil
+    /// Only the values of `keys` are decoded, so no other value (a token, an API key) becomes a string. Nil
     /// when the process is gone or not ours to read.
     public static func environment(of pid: Int32, keys: Set<String>) -> [String: String]? {
         argumentBuffer(of: pid).flatMap { parseEnvironment($0, keys: keys) }

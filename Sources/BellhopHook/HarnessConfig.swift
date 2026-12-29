@@ -10,7 +10,8 @@ import Foundation
 /// allow-lists. Every failure is a fixed phrase.
 ///
 ///   stdout  the snapshot (exit 0), else nothing
-///   stderr  one line when the exit is not 0
+///   stderr  at least one line when the exit is not 0; an optional call that fails adds a line at any
+///           exit
 ///   exit    0 printed (a missing Codex home is a snapshot with no config file, and Codex is not
 ///           started); 2 bad arguments or `--cwd`; 3 Claude's settings.json is not JSON; 4 no Codex
 ///           program; 5 Codex did not start, answer in time or in a known shape (or its snapshot is
@@ -276,7 +277,7 @@ enum HarnessConfig {
         }
     }
 
-    /// `CodexInstaller.findCodex` without its stderr line, since a failed read prints one line only.
+    /// `CodexInstaller.findCodex` without its stderr line, because the caller reports a missing codex itself.
     static func locateCodex() -> URL? {
         let env = ProcessInfo.processInfo.environment
         return CodexLocator.resolve(environment: env, home: Installer.home,

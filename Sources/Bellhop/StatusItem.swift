@@ -48,8 +48,8 @@ struct StatusItemContent: Equatable {
     }
 }
 
-/// Idle is a monochrome template glyph, as menu bar extras are. Otherwise dots and
-/// count use state colours.
+/// Idle and the private count are monochrome template images, as menu bar extras are. Otherwise the
+/// session dots and count use state colours.
 enum StatusItemImage {
     static let height: CGFloat = 18
     static let dotDiameter: CGFloat = 5

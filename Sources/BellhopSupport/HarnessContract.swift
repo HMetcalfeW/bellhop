@@ -229,8 +229,8 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
 // MARK: - Write
 
 /// Decoded strictly: an unknown member (`path`, `filePath` and `keyPath` included), a missing `v`,
-/// `harness`, `id`, `op` or `version`, a wrong type or a `v` other than 1 fails. No path is sent, because the
-/// guard builds it from the catalog row.
+/// `harness`, `id`, `op` or `version`, a wrong type or a `v` other than 1 fails. No file or key path is sent,
+/// because the guard builds both from the catalog row.
 public struct HarnessWriteRequest: Codable, Equatable, Sendable {
     public var v: Int                        // 1
     public var harness: Harness

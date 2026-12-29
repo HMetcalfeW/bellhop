@@ -192,8 +192,8 @@ final class EventServer {
             guard let addr = UnixSocketAddress(path: path) else { throw closeListenerLocked("path", ENAMETOOLONG) }
             guard addr.bind(listener) == 0 else { throw closeListenerLocked("bind", errno) }
             afterBind?()
-            // Narrowed by name (no link following) and checked before anything listens: a socket that is not the
-            // one just bound, or is wider than owner-only, is never listened on. One exception: a filesystem
+            // Narrowed by name (no link following) and checked before anything listens: anything at the path
+            // that is not a socket of ours, or is wider than owner-only, stops the start. One exception: a filesystem
             // that cannot change the mode is accepted when the owner-only directory keeps others out. The
             // exception is there because this socket carries every hook event. Every accepted connection is still
             // checked for the owner's uid.

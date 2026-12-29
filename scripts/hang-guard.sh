@@ -53,7 +53,7 @@ if ! [[ "$sample_seconds" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-# In the caller's TMPDIR, so the report can still read it after the sweep.
+# In the caller's TMPDIR, outside the directory COMMAND gets.
 log="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-guard.XXXXXXXX")"
 leader=""
 group=""
@@ -262,8 +262,8 @@ all_gone() { # PID...
 }
 
 # TERM, then KILL, to the group and every descendant, because swiftpm-testing-helper makes its own group.
-# They are listed again on each pass to catch what a shutting-down process starts. Later passes signal only
-# new pids.
+# They are listed again on each pass to catch what a shutting-down process starts. The first pass of each
+# signal reaches them all, later passes only new pids.
 stop_group() {
   [ -n "$leader" ] || return 0
   local seen="" fresh="" targets sig pass
@@ -323,8 +323,8 @@ ancestors() {
 # Pids naming a path under the run directory (trailing slash, so a sibling sharing the prefix does not
 # match) that descend from the guard or are orphans. An orphan naming it is a leftover of this run or
 # already broken, since the guard removes the directory. Anything else naming it, such as a user's `ls`, is
-# left alone. The path reaches grep through a file, or grep would list itself. The match is literal, because a
-# regex would misread the path.
+# left alone. The path reaches grep through a file, which keeps it out of grep's own arguments. The match is
+# literal, because a regex would misread the path.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
   local skip tree listing candidates pid ppid args

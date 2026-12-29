@@ -46,8 +46,8 @@ public enum HarnessOptions: Equatable, Sendable {
 /// `byRank`: lower is more careful. A value not in the map, or the unset state when `unset` is nil, cannot
 /// be ranked.
 /// `toValue`: the one value that widens the agent's reach outside the machine. Moving to it from another
-/// value loosens, and so does removing another value, since another layer or default may then supply it.
-/// Staying on it or moving elsewhere does not.
+/// value or from unset loosens, and so does removing another value, since another layer or default may then
+/// supply it. Staying on it or moving elsewhere does not.
 public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?), toValue(HarnessValue) }
 
 public struct HarnessWrite: Equatable, Sendable {
@@ -158,8 +158,8 @@ public enum HarnessCatalog {
     }
 
     /// `byRank`: true unless both ends are ranked and the target's is lower, so an unchanged or unrankable
-    /// value counts as loosening. `toValue`: true on a move from another value to that one or to unset.
-    /// False for `.never` rows and rows with no `write`.
+    /// value counts as loosening. `toValue`: true when the current value is another one or unset, and the
+    /// target is that value or unset. False for `.never` rows and rows with no `write`.
     public static func loosens(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?) -> Bool {
         guard let write = setting.write else { return false }
         switch write.loosens {
@@ -219,7 +219,7 @@ public enum HarnessCatalog {
         return keepCurrent(listed, current: current, valid: isModelID, name: { $0 })
     }
 
-    /// The Claude models to offer: the aliases, the models the user has per-model settings for, and the current
+    /// The Claude models to offer: the aliases, the models with per-model settings in any file read, and the current
     /// one. With an allow list, only its entries are offered. Matches like the task model picker: case and `[1m]`
     /// ignored, deny beats allow, and one denied model hides its family's alias.
     private static func claudeModels(current: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {

@@ -131,9 +131,10 @@ fi
 # Sparkle.framework arrives ad-hoc signed, so it is re-signed inside out, in the order Sparkle gives, never
 # with --deep. Parts keep their identifiers, and Downloader.xpc keeps its entitlements.
 #
-# Library validation loads a non-system library only if it has the app's Team ID, which a self-signed or
-# ad-hoc signature lacks. So local builds add disable-library-validation to the release entitlements,
-# generated here so the two cannot drift. Release builds use Resources/Release.entitlements alone.
+# Library validation, which the hardened runtime turns on, loads a non-system library only if it has the app's
+# Team ID, which a self-signed or ad-hoc signature lacks. So local builds add disable-library-validation to the
+# release entitlements, generated here so the two cannot drift. Release builds use Resources/Release.entitlements
+# alone.
 sparkle_dir="$APP/Contents/Frameworks/Sparkle.framework"
 sparkle_parts=(
   "$sparkle_dir/Versions/B/XPCServices/Installer.xpc"

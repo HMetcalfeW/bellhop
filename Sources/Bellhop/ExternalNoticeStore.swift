@@ -27,8 +27,9 @@ struct ExternalAlertEvent: Equatable, Hashable, Sendable {
 }
 
 /// Level-triggered store of external notices, publishing a coalesced `@MainActor` snapshot. Mutable tables
-/// live behind `lock`, expiry uses a clock that never goes back, and every mutation, flush, alert and
-/// `worktree` lookup is checked against `listenerGeneration`.
+/// live behind `lock`, expiry uses a clock that never goes back, and every change from the socket, flush,
+/// alert and `worktree` lookup is checked against `listenerGeneration`. The user's dismissal and the
+/// expiry sweep are not.
 @Observable
 final class ExternalNoticeStore: @unchecked Sendable {
     typealias FlushScheduler = (_ delay: TimeInterval, _ fire: @escaping @Sendable () -> Void) -> () -> Void

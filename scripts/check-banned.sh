@@ -187,8 +187,8 @@ if [ -n "$kept" ]; then
 fi
 
 # (c) Vendor icons. A --local-icons render looks like any other shot, so it cannot be found. Copied icon files can
-# be found: the app reads them only from the folders and bundles below (AgentIcon.order), so a tracked path naming
-# one is a vendor icon, and Bellhop's own is the only .icns that belongs.
+# be found: a tracked path holding one of the vendor app or extension names below (from AgentIcon.order) is one, and
+# Bellhop's own is the only .icns that belongs.
 vendor_hits=""
 while IFS= read -r -d '' file; do
   case "$file" in

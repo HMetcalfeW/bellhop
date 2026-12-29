@@ -52,7 +52,8 @@ enum Installer {
     private static let guardOpen = "[ ! -x "
     private static let guardMiddle = " ] || exec "
 
-    /// What follows a quoted `/bellhop-hook` path in `command`, guarded or bare. Nil without one.
+    /// What follows the quoted absolute `/bellhop-hook` path `command` starts with, guarded or bare. Nil when it
+    /// does not start with one.
     static func suffixAfterOurPath(_ command: String) -> String? {
         guard command.hasPrefix(guardOpen) else {
             guard let (path, rest) = parseQuoted(command[...]), isOurBinary(path) else { return nil }
@@ -174,7 +175,7 @@ enum Installer {
         strippingHooks(hooks) { isOurs($0, arguments: arguments, awaitArgument: awaitArgument) }
     }
 
-    /// A group left empty is dropped. Every other group is kept as it was.
+    /// Removes the hooks `match` selects. A group left empty is dropped, as is an event with no groups left.
     static func strippingHooks(_ hooks: [String: Any], where match: (Any) -> Bool) -> [String: Any] {
         var hooks = hooks
         for (name, value) in hooks {
@@ -249,9 +250,9 @@ enum Installer {
         settingEntries(in: hooks, events: events, command: command) { isOurs($0, arguments: arguments) }
     }
 
-    /// The user's hooks that change position from `before` to `after`. `removing` picks out Bellhop's hooks. They
-    /// are left out on both sides, because install rewrites them in place. Codex keys trust by position, so it sees
-    /// a moved hook as new. Matched per event, in file order.
+    /// The hooks that change position from `before` to `after`, without those `removing` picks: all of Bellhop's,
+    /// or only the approval entry when just that is removed. Codex keys trust by position, so it sees a moved hook
+    /// as new. Matched per event, in file order.
     static func movedHooks(
         from before: [String: Any], to after: [String: Any], removing: (Any) -> Bool
     ) -> [(event: String, command: String)] {
@@ -315,10 +316,11 @@ enum Installer {
         return 0
     }
 
-    /// `bellhop-hook uninstall-all`, run by the Homebrew cask before the program goes. Removes what Bellhop
-    /// wrote outside its own folder, Codex's hook trust included, and keeps the user's hooks, status lines and
-    /// settings. 1 when a file could not be read or written (other steps still run). For a file that is not
-    /// valid JSON, see `unparseableInUninstallAll`.
+    /// `bellhop-hook uninstall-all`, run by the Homebrew cask before the program goes. Removes Bellhop's hooks
+    /// from the three agents, its usage status lines, Codex's trust of its hooks and the cost consent. The
+    /// user's hooks and status lines stay, as do backups and changes made in Agent settings. 1 when a file
+    /// could not be read or written (other steps still run). For a file that is not valid JSON, see
+    /// `unparseableInUninstallAll`.
     static func uninstallAll() -> Int32 {
         let costConsent = ClaudeStatusLine.removeCostConsent()
         if !costConsent {
