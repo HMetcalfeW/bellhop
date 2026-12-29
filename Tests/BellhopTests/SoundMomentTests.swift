@@ -8,7 +8,7 @@ import Testing
 /// writes to a recording output. No panel, no audio.
 @MainActor
 private struct Rig {
-    let store: SessionStore
+    let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     let controller: IslandController
     let output = RecordingOutput()
     let clock = Clock()
@@ -25,10 +25,8 @@ private struct Rig {
         resolveWorktree: { $0 })
     private var tick = 0.0
 
-    init(mode: IslandMode = .collapsed, enabled: Bool = true, phone: PhoneNotifications? = nil,
-         metadataWork: @escaping (@escaping () -> Void) -> Void = { $0() }) {
+    init(mode: IslandMode = .collapsed, enabled: Bool = true, phone: PhoneNotifications? = nil) {
         _ = TestEnv.support
-        store = SessionStore(metadataWork: metadataWork, metadataDelivery: { $0() })
         controller = IslandController(store: store, history: HistoryStore(preview: []), externalStore: signals,
                                       codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage(),
                                       phoneNotifications: phone)
@@ -100,12 +98,13 @@ private struct Rig {
 
     /// Hooks that found no socket after the first read of the spool; the read after the bind replays them.
     /// The clock has moved on by then, and still only the first read says what was there before.
-    mutating func replayLate(_ events: [(String, [String: Any])], agent: String = "codex") throws {
+    mutating func replayLate(_ events: [(String, [String: Any])], agent: String = "codex",
+                             readAt: Double = 200) throws {
         for (name, extra) in events {
             tick += 1
             try spool(agentEnvelope(name, session: "s", agent: agent, ts: tick, extra: extra))
         }
-        store.clock = { at(200) }
+        store.clock = { at(readAt) }
         store.loadSpool(at: store.codexHome.appendingPathComponent("spool"))
     }
 
@@ -1088,24 +1087,18 @@ private func request(_ step: Character) -> [String: Any] {
     step == "Q" ? workerQuestion("w1") : workerAsks("w2")
 }
 
-/// Metadata reads held until the test lets them run.
-private final class Jobs {
-    private var waiting: [() -> Void] = []
-    func add(_ job: @escaping () -> Void) { waiting.append(job) }
-    func run() { while !waiting.isEmpty { waiting.removeFirst()() } }
-}
-
 private let failedTurn: (String, [String: Any]) = ("StopFailure", ["turn_id": "turn", "error": "rate limited"])
 
 /// A turn that fails, a first request that covers it and a second worker's permission: who asks what, the
 /// order the three arrive in, their stamps, and how the requests go.
 private struct Cover: Sendable, CustomTestStringConvertible {
-    /// `namedLater` is asked path-only, and what clears it is the first to name the worker.
+    /// `namedLater` is asked path-only, and a hook that clears it is the first to name the worker.
     enum Asker: CaseIterable { case subagent, pathOnly, namedLater, mainThread }
     enum Launch: CaseIterable { case live, restored, lateFailure }
     enum Clearing: CaseIterable { case hook, bellhop, workerStop, expiry }
 
-    /// The order of F, Q and P, and what a live subagent's question after the failure's own stamp sounds.
+    /// The order F, Q and P arrive in, and all that is heard meanwhile when Q is a subagent's question
+    /// stamped after the failure and none of them is replayed.
     let arrival: (String, [String])
     /// F, Q, P by stamp. Otherwise Q, F, P: the failure is newer than the first request and ends it.
     let failureFirst: Bool
@@ -1220,68 +1213,22 @@ private struct Cover: Sendable, CustomTestStringConvertible {
 
     /// A worker known only by the session its hooks name: a later hook can name another session, and
     /// its request goes there.
-    @Test(arguments: [false, true], [false, true])
-    func aRequestThatMovesItsWorkerIsHeardWhereItArrives(leavingAFailure: Bool, replayed: Bool) throws {
+    @Test(arguments: [false, true])
+    func aRequestThatMovesItsWorkerIsHeardWhereItArrives(replayed: Bool) throws {
         var rig = Rig()
         rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
         rig.send("SessionStart", agent: "codex")
         rig.send("SessionStart", session: "b", agent: "codex")
-        if leavingAFailure {
-            rig.deliver("PermissionRequest", at: 20, workerQuestion("w1"))
-            rig.deliver("StopFailure", at: 10, failedTurn.1)
-        } else {
-            rig.send("PreToolUse", agent: "codex", ["agent_id": "w1", "tool_name": "Bash"])
-        }
-        try #require(rig.played == (leavingAFailure ? ["Ping"] : []))
-        rig.controller.set(.collapsed, opener: .click)
-        rig.later()
-        let before = rig.played.count
+        rig.send("PreToolUse", agent: "codex", ["agent_id": "w1", "tool_name": "Bash"])
+        try #require(rig.played.isEmpty)
 
         rig.store.ingest(agentEnvelope("PermissionRequest", session: "b", agent: "codex", ts: 30,
                                        extra: workerQuestion("w1")), replay: replayed)
 
         try #require(rig.store.sessions["b"]?.phase == .attention)
-        try #require((rig.store.sessions["s"]?.phase == .error) == leavingAFailure)
-        let heard = leavingAFailure ? ["Sosumi", "Ping"] : ["Ping"]
-        #expect(Array(rig.played.dropFirst(before)) == (replayed ? [] : heard))
+        #expect(rig.played == (replayed ? [] : ["Ping"]))
         #expect((rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "b") == !replayed)
-    }
-
-    /// A rollout read after the hooks can name another session than they did, and the request moves
-    /// there without being asked again.
-    @Test(arguments: ["b", "s"], [false, true])
-    func aRolloutReadThatMovesItsWorkerIsHeardOnTheSessionItLeft(root: String, replayed: Bool) throws {
-        let jobs = Jobs()
-        var rig = Rig(metadataWork: jobs.add)
-        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
-        let sessions = rig.store.codexHome.appendingPathComponent("sessions")
-        let rollout = sessions.appendingPathComponent("rollout-w1.jsonl")
-        let question = workerQuestion("w1").merging(["transcript_path": rollout.path]) { _, path in path }
-        rig.send("SessionStart", agent: "codex")
-        rig.send("SessionStart", session: "b", agent: "codex")
-        for (name, ts, extra) in [("PermissionRequest", 20.0, question), (failedTurn.0, 10, failedTurn.1)] {
-            rig.store.ingest(agentEnvelope(name, session: "s", agent: "codex", ts: ts, extra: extra),
-                             replay: replayed)
-        }
-        let asked = replayed ? [] : ["Ping"]
-        try #require(rig.played == asked)
-        rig.controller.set(.collapsed, opener: .click)
-        rig.later()
-        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
-        let header: [String: Any] = ["type": "session_meta",
-                                     "payload": ["id": "w1", "session_id": root, "parent_thread_id": root]]
-        try (JSONSerialization.data(withJSONObject: header) + Data("\n".utf8)).write(to: rollout)
-
-        jobs.run()
-
-        let moved = root == "b"
-        try #require(rig.store.sessions["s"]?.phase == (moved ? .error : .attention))
-        try #require((rig.store.sessions["b"]?.phase == .attention) == moved)
-        #expect(rig.played == asked + (moved && !replayed ? ["Sosumi"] : []))
-        #expect(rig.controller.ui.mode == (moved && !replayed ? .peek : .collapsed))
-        if moved && !replayed { #expect(rig.controller.ui.peekID == "s") }
     }
 
     /// What is heard while the three arrive, in each order.
@@ -1308,7 +1255,8 @@ private struct Cover: Sendable, CustomTestStringConvertible {
     }
 
     /// Whatever covers a failure and however it goes, a row that shows the failure has said so, once, with
-    /// a sound and a peek.
+    /// a sound and a peek. Only a new permission sounds it again, and one that a replay leaves in view is
+    /// old news.
     @Test(arguments: Cover.all)
     fileprivate func aFailureInViewHasBeenAnnouncedOnce(cover: Cover) throws {
         var rig = Rig()
@@ -1648,7 +1596,8 @@ private struct Cover: Sendable, CustomTestStringConvertible {
         #expect(ui.peekGeneration == generation, "the other session's peek was not presented again")
     }
 
-    /// The opposite: a failure not heard before that the answer uncovers, and a question asked after it.
+    /// What the shortcut does take as a new wait: a failure not heard before that the answer uncovers, or a
+    /// question asked after a known one.
     @Test(arguments: [true, false])
     func aNewWaitOverAFailureIsNewToTheShortcut(uncovered: Bool) throws {
         var rig = open(uncovered ? "QPF" : "FP")
@@ -1987,6 +1936,26 @@ private func asked(question: Bool, byPath: Bool, id: String = "w1") -> [String: 
         #expect(rig.controller.ui.mode == .collapsed)
     }
 
+    /// A reload while Bellhop runs replays what hooks spooled for want of a socket, then prunes. The replay
+    /// tells nobody, but the prune can time out a question over a failure nobody has heard.
+    @Test(arguments: [false, true])
+    func aReloadTellsAFailureOnlyOnceItsQuestionHasTimedOut(timedOut: Bool) async throws {
+        let phone = try ApprovalRig(start: false)
+        var rig = Rig(phone: phone.notifications)
+        try rig.restart([started, prompted])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        // The question is stamped 102, so it times out half an hour after that.
+        try rig.replayLate([failedTurn, ("PermissionRequest", workerQuestion("w1"))],
+                           readAt: timedOut ? 2_000 : 1_800)
+
+        try #require(rig.store.sessions["s"]?.phase == (timedOut ? .error : .attention))
+        #expect(rig.played == (timedOut ? ["Sosumi"] : []))
+        #expect(rig.controller.ui.mode == (timedOut ? .peek : .collapsed))
+        if timedOut { #expect(rig.controller.ui.peekID == "s") }
+        #expect(try await published(to: phone) == (timedOut ? ["Codex hit an error"] : []))
+    }
+
     /// The question's worker goes quiet while another still waits: the row turns to the failure without a
     /// change of phase.
     @Test func expiringTheQuestionOverAnotherWorkersPermissionTellsTheFailure() throws {
@@ -2008,7 +1977,6 @@ private func asked(question: Bool, byPath: Bool, id: String = "w1") -> [String: 
         #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
     }
 
-    /// The failure is stamped before the spool was read, but it arrived live and only the request hides it.
     /// A path-only worker's event takes its own way into the row.
     @Test func aPathOnlyWorkersRequestThatOnlyTheSpoolToldOfIsSilent() throws {
         var rig = Rig()
@@ -2036,6 +2004,7 @@ private func asked(question: Bool, byPath: Bool, id: String = "w1") -> [String: 
         #expect(row.peekAlertSince == at(70))
     }
 
+    /// The failure is stamped before the spool was read, but it arrived live and only the request hides it.
     @Test func aHiddenLiveFailureIsNotMadeOldByAReplayThatFollows() throws {
         var rig = Rig()
         try rig.restart([started, prompted])

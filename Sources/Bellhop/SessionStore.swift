@@ -1299,8 +1299,9 @@ final class SessionStore {
                                provisional: provisional)
         }
         guard time > boundary else { return false }
-        // The rows before a path-only worker is adopted, so that what adopting changes is reported too.
-        // Taken after promotion: what a detached worker asked was announced on its own row.
+        // The rows before a path-only worker is adopted, so that adopting it and recording the event are
+        // reported as one change to the session it ends up on. Taken after promotion: what a detached
+        // worker asked was announced on its own row.
         let rows = sessions
         if let root { adoptLegacyCodexWorker(childID, under: root, after: boundary) }
         // A legacy hook may have surfaced this worker as a session before its first child event.
@@ -1314,13 +1315,7 @@ final class SessionStore {
         let accepted = codexSubagents.record(name, id: childID, sessionID: id, event: ev,
                                              meta: meta, at: time, snapshot: snapshot, after: boundary)
         let rootID = codexSubagents.root(for: childID, among: codexRoots)
-        syncCodexSubagents(at: time)
-        if !replay {
-            // A hook can move the worker to another session, which can uncover a failure on the one it
-            // left. That one goes first, so the request's own alert is the one left standing.
-            if root != rootID, let root, let left = rows[root] { report(root, replacing: left, at: time) }
-            if let rootID, let row = rows[rootID] { report(rootID, replacing: row, at: time) }
-        }
+        syncCodexSubagents(at: time, notifying: replay ? nil : rootID.flatMap { rows[$0] })
         if accepted, let rootID, let session = sessions[rootID] {
             recordBriefActivity(for: session, replacing: visibleHost, at: time, receipt: receipt)
         }
@@ -1431,11 +1426,8 @@ final class SessionStore {
                         return
                     }
                 } else if let meta {
-                    // The rollout can name another session than the hooks did, which can uncover a failure
-                    // on the one the worker leaves.
-                    let left = self.codexSubagents.root(for: id, among: self.codexRoots).flatMap { self.sessions[$0] }
                     self.codexSubagents.enrich(id, with: meta)
-                    self.syncCodexSubagents(at: time, notifying: left)
+                    self.syncCodexSubagents(at: time)
                     return
                 }
                 if retry {
@@ -1874,6 +1866,7 @@ final class SessionStore {
         liveEndsDuringSpoolRecovery.removeAll()
         let reload = spoolReload
         spoolReload = nil
+        // A replay is silent, but this can time out a request over a failure nobody has heard, which sounds.
         prune(now: clock())
         if let reload { loadSpool(at: reload) }
     }
