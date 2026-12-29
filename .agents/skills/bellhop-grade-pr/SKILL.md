@@ -139,7 +139,8 @@ with the queue item named.
 
 After the fix push, go back to step 1 for the new head's checks and visual evidence. The definition
 of done in the user-level `playbook` skill says when a check of the fix diff is enough and when the
-complete PR is scored again.
+complete PR is scored again. Bellhop sets no pass mark of its own: use the default in section 6 of
+the user-level `implement` skill, and keep it out of the reviewer's brief.
 
 ## 7. Ready, merge, verify
 
