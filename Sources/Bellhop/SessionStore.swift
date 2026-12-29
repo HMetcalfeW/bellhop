@@ -858,15 +858,11 @@ final class SessionStore {
                let accepted = session.applyLegacyCodexWorker(name, ev, at: ts) {
                 guard ts > (codexWorkerCutoffs[id] ?? .distantPast) else { return }
                 let previous = sessions[id]
-                let old = previous?.phase ?? .idle
-                let alert = !replay && accepted && reports(session, replacing: previous ?? session)
-                let escalated = alert && session.noteWorkerReviewEscalation(from: previous, at: ts)
                 sessions[id] = session
                 if !replay, accepted {
                     recordBriefActivity(for: session, replacing: previous, at: ts, receipt: receipt)
                     recordHookReceipt(envelope, fromWorker: true)
-                    if alert, old != session.phase { onTransition?(session, old) }
-                    if escalated { onWorkerReviewEscalation?(session) }
+                    report(id, replacing: previous ?? session, at: ts)
                 }
                 return
             }
@@ -930,7 +926,6 @@ final class SessionStore {
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
         if ts < s.updatedAt {
-            let old = s.phase
             let applied = s.applyOvertakenAttention(name, ev, at: ts)
             if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
             let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
@@ -953,14 +948,7 @@ final class SessionStore {
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, applied != .ignored, !recoveredAttention, reports(s, replacing: previous ?? s) {
-                if old != s.phase {
-                    onTransition?(s, old)
-                } else if var current = sessions[id], current.noteWorkerReviewEscalation(from: previous, at: ts) {
-                    sessions[id] = current
-                    onWorkerReviewEscalation?(current)
-                }
-            }
+            if !replay, !recoveredAttention { report(id, replacing: previous ?? s, at: ts) }
             return
         }
         metadataRevision += 1
@@ -1116,15 +1104,15 @@ final class SessionStore {
     /// A permission was answered in Bellhop: the row stops asking now, not at the session's next event.
     /// `agentID` and `transcriptPath` are the request's own, so a Codex worker's request is found by
     /// the thread it came from. If the harness did not take the answer its own prompt is still up, and
-    /// its `permission_prompt` notification raises the row again. A change of phase is reported so the
-    /// phone and peek follow it; leaving attention for working is no moment that sounds or peeks.
+    /// its `permission_prompt` notification raises the row again. What changes is reported so the phone
+    /// and peek follow it; leaving attention for working is no moment that sounds or peeks.
     func permissionAnswered(sessionID: String, agentID: String?, transcriptPath: String?, tool: String) {
         guard sessions[sessionID] != nil else { return }
         if let worker = classifiedCodexWorker(of: sessionID, agentID: agentID, transcriptPath: transcriptPath) {
             // The worker's request lives in its own entry and reaches the row only through the sync,
             // so a worker that is known never falls back to the row's own requests.
             guard codexSubagents.dropAnsweredPermission(worker, tool: tool, at: clock()) else { return }
-            syncCodexSubagents(at: clock(), notifying: sessionID)
+            syncCodexSubagents(at: clock(), notifying: sessions[sessionID])
             return
         }
         guard var s = sessions[sessionID] else { return }
@@ -1132,7 +1120,7 @@ final class SessionStore {
         guard s.dropAnsweredPermission(from: agentID, transcriptPath: transcriptPath, tool: tool, at: clock())
         else { return }
         sessions[sessionID] = s
-        if previous.phase != s.phase, reports(s, replacing: previous) { onTransition?(s, previous.phase) }
+        report(sessionID, replacing: previous, at: clock())
     }
 
     // MARK: Smart text
@@ -1311,6 +1299,9 @@ final class SessionStore {
                                provisional: provisional)
         }
         guard time > boundary else { return false }
+        // The rows before a path-only worker is adopted, so that what adopting changes is reported too.
+        // Taken after promotion: what a detached worker asked was announced on its own row.
+        let rows = sessions
         if let root { adoptLegacyCodexWorker(childID, under: root, after: boundary) }
         // A legacy hook may have surfaced this worker as a session before its first child event.
         if sessions[childID]?.agent == "codex", meta != nil || explicitID == childID {
@@ -1323,7 +1314,13 @@ final class SessionStore {
         let accepted = codexSubagents.record(name, id: childID, sessionID: id, event: ev,
                                              meta: meta, at: time, snapshot: snapshot, after: boundary)
         let rootID = codexSubagents.root(for: childID, among: codexRoots)
-        syncCodexSubagents(at: time, notifying: replay ? nil : rootID)
+        syncCodexSubagents(at: time)
+        if !replay {
+            // A hook can move the worker to another session, which can uncover a failure on the one it
+            // left. That one goes first, so the request's own alert is the one left standing.
+            if root != rootID, let root, let left = rows[root] { report(root, replacing: left, at: time) }
+            if let rootID, let row = rows[rootID] { report(rootID, replacing: row, at: time) }
+        }
         if accepted, let rootID, let session = sessions[rootID] {
             recordBriefActivity(for: session, replacing: visibleHost, at: time, receipt: receipt)
         }
@@ -1434,8 +1431,11 @@ final class SessionStore {
                         return
                     }
                 } else if let meta {
+                    // The rollout can name another session than the hooks did, which can uncover a failure
+                    // on the one the worker leaves.
+                    let left = self.codexSubagents.root(for: id, among: self.codexRoots).flatMap { self.sessions[$0] }
                     self.codexSubagents.enrich(id, with: meta)
-                    self.syncCodexSubagents(at: time)
+                    self.syncCodexSubagents(at: time, notifying: left)
                     return
                 }
                 if retry {
@@ -1523,7 +1523,8 @@ final class SessionStore {
         }
     }
 
-    private func syncCodexSubagents(at time: Date, notifying rootID: String? = nil) {
+    /// `before` is the row a live event or answer is about, as it was before any of it was applied.
+    private func syncCodexSubagents(at time: Date, notifying before: AgentSession? = nil) {
         adoptWaitingCodexWorkers()
         let roots = codexRoots
         for (id, var session) in sessions where roots.contains(id) {
@@ -1534,12 +1535,9 @@ final class SessionStore {
                 !session.subagents.elementsEqual(previous.subagents, by: {
                 $0.startedAt == $1.startedAt
             }) else { continue }
-            let alert = id == rootID && reports(session, replacing: previous)
-            let escalated = alert && session.noteWorkerReviewEscalation(from: previous, at: time)
             sessions[id] = session
-            if alert, previous.phase != session.phase { onTransition?(session, previous.phase) }
-            if escalated { onWorkerReviewEscalation?(session) }
         }
+        if let before { report(before.id, replacing: before, at: time) }
     }
 
     private func adoptWaitingCodexWorkers() {
@@ -1723,12 +1721,25 @@ final class SessionStore {
 
     private final class Flag: @unchecked Sendable { var value = false }
 
-    /// A restored session reports only what involves a request made since the spool was read. The
-    /// event that answers one counts too, so its peek and phone alert follow the row.
+    /// A restored session reports only what involves a request made since the spool was read, and a
+    /// failure it shows that nobody has heard. The event that answers a request counts too, so its peek
+    /// and phone alert follow the row.
     private func reports(_ session: AgentSession, replacing previous: AgentSession) -> Bool {
-        guard restored.contains(session.id) else { return true }
+        guard restored.contains(session.id), !session.showsUnheardFailure else { return true }
         let since = watchingSince ?? .distantFuture
         return session.hasRequest(after: since) || previous.hasRequest(after: since)
+    }
+
+    /// Reports what a change did to a row, however it came about, `previous` being the row before all of
+    /// it: a new phase, or else a new alert within attention.
+    private func report(_ id: String, replacing previous: AgentSession, at time: Date) {
+        guard var session = sessions[id], reports(session, replacing: previous) else { return }
+        if previous.phase != session.phase {
+            onTransition?(session, previous.phase)
+        } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
+            sessions[id] = session
+            onWorkerReviewEscalation?(session)
+        }
     }
 
     /// Marks the row and the caller's copy, which the peek is timed from.
@@ -2327,6 +2338,7 @@ final class SessionStore {
             for id in finished { dismissedProcess[id] = nil }
         }
         for (id, s) in sessions { checkShells(id, s, now: now, descendants: descendants) }
+        let unexpired = sessions
         expireSubagents(now: now)
         let waiting = sessions.values.lazy.filter { $0.agent == "codex" }.reduce(into: Set<String>()) { waiting, root in
             let start = codexRequestCutoffs[root.id] ?? .distantPast
@@ -2343,6 +2355,9 @@ final class SessionStore {
             if row.possiblyStaleApproval != inactive { sessions[id]?.possiblyStaleDetachedApproval = inactive }
         }
         syncCodexSubagents(at: now)
+        for (id, previous) in unexpired where sessions[id]?.showsUnheardFailure == true {
+            report(id, replacing: previous, at: now)
+        }
         expireShellHolds(now: now)
     }
 
@@ -2463,7 +2478,7 @@ final class SessionStore {
 
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
     /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
-    /// sounds nor peeks.
+    /// sounds nor peeks, unless `prune` finds that it uncovered a failure nobody has heard.
     private func expireSubagents(now: Date) {
         for (id, s) in sessions where !s.subagents.isEmpty {
             var next = s

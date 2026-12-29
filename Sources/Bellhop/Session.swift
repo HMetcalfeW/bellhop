@@ -480,6 +480,7 @@ struct AgentSession: Identifiable, Equatable {
 
     var hasReplayedFailure: Bool { failedAt != nil && failedAt == replayedFailedAt }
     var hasKnownFailure: Bool { hasReplayedFailure || failedAt != nil && failedAt == announcedFailedAt }
+    var showsUnheardFailure: Bool { phaseForDisplay == .error && !hasKnownFailure }
 
     /// A known failure keeps the time it was told, whatever was asked and answered over it since.
     var peekAlertSince: Date {
@@ -499,15 +500,13 @@ struct AgentSession: Identifiable, Equatable {
     }
 
     /// A new human-facing Mac alert can replace a pending review, or a failure shown over worker
-    /// permissions, and answering the last prompt can uncover that failure, all without changing
-    /// the hook phase.
+    /// permissions, and the last prompt going, however it goes, can uncover that failure, all without
+    /// changing the hook phase.
     mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
         guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
         let prompts = attentionForDisplay.attention != nil
-        guard previous.hasOnlyCodexWorkerPermissions && (prompts || phaseForDisplay == .error)
-                || previous.isFailedBehindWorkerPermission && prompts
-                || previous.basePhase == .error && previous.phaseForDisplay == .attention
-                    && isFailedBehindWorkerPermission
+        guard (previous.hasOnlyCodexWorkerPermissions || previous.isFailedBehindWorkerPermission) && prompts
+                || previous.phaseForDisplay == .attention && isFailedBehindWorkerPermission
         else { return false }
         workerReviewEscalatedAt = time
         return true
