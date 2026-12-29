@@ -180,17 +180,20 @@ private let notchBody = [
     }
 
     @Test func theCollapsedIslandIsAtLeastAsTallAsTheNotchAndFlushWithTheTop() async throws {
+        let ui = IslandUI()
+        ui.notch = notch
         for phase in Phase.allCases {
-            let ui = IslandUI()
-            ui.notch = notch
             let size = Metrics.bodySize(.collapsed, ui, store(phase).ordered, [])
             #expect(size.height >= notch.height)
             #expect(size.width >= notch.width)
         }
-        let px = try render(store(.working), mode: .collapsed)
-        let span = notch.width + 2 * Metrics.wing - 2 * notchCorner
-        let firstRow = CGRect(x: notchRect.minX - Metrics.wing + notchCorner, y: 0, width: span, height: 0.5)
-        let lastRow = CGRect(x: notchRect.minX - Metrics.wing + notchCorner, y: notch.height - 0.5, width: span, height: 0.5)
+        let working = store(.working)
+        let px = try render(working, mode: .collapsed)
+        let width = Metrics.bodySize(.collapsed, ui, working.ordered, []).width
+        let start = (canvas.width - width) / 2 + notchCorner
+        let span = width - 2 * notchCorner
+        let firstRow = CGRect(x: start, y: 0, width: span, height: 0.5)
+        let lastRow = CGRect(x: start, y: notch.height - 0.5, width: span, height: 0.5)
         let (top, bottom) = await scan(px) { ($0.notBlack(in: firstRow), $0.notBlack(in: lastRow)) }
         // The first row of the screen, across the notch and the wings, is island black.
         #expect(top.isEmpty)
@@ -200,10 +203,14 @@ private let notchBody = [
 
     @Test(arguments: [Phase.attention, .working, .yourTurn, .error])
     func theCollapsedIslandHasNoRimOrGlowAlongItsBottomEdge(phase: Phase) async throws {
-        let px = try render(store(phase), mode: .collapsed)
-        let left = notchRect.minX - Metrics.wing, right = notchRect.maxX + Metrics.wing
+        let sessions = store(phase)
+        let ui = IslandUI()
+        ui.notch = notch
+        let width = Metrics.bodySize(.collapsed, ui, sessions.ordered, []).width
+        let left = (canvas.width - width) / 2
+        let px = try render(sessions, mode: .collapsed)
         let inset: CGFloat = 12  // clear of the rounded bottom corners
-        let bottom = CGRect(x: left + inset, y: notch.height - 5, width: right - left - 2 * inset, height: 5)
+        let bottom = CGRect(x: left + inset, y: notch.height - 5, width: width - 2 * inset, height: 5)
         let bad = await scan(px) { $0.notBlack(in: bottom) }
         #expect(bad.isEmpty, "\(phase): \(bad.count) lit pixels along the bottom edge, first \(bad.prefix(3))")
         // The corners are the shape's own rounding: red backdrop beyond the curve, never a stroke.

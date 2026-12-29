@@ -1065,21 +1065,32 @@ struct CollapsedView: View {
         let notice = ui.notices.showsNoticeMark
         let offer = ui.notices.pendingUpdate
         let wing = bell.wingWidth(notice: notice, updateAvailable: offer != nil, signalCount: signalCount)
+        let routine = bell.usesRoutineMarks
+        let edgeInset = routine ? 0 : IslandBellSummary.wingInset
         Group {
             if wing > 0 {
                 HStack(spacing: 0) {
                     sessionCount(bell)
-                        .padding(.leading, IslandBellSummary.wingInset)
-                        .frame(width: wing, alignment: .leading)
+                        .padding(.leading, edgeInset)
+                        .frame(width: wing, alignment: routine ? .center : .leading)
 
                     Spacer(minLength: ui.cameraHousing.width)
 
                     HStack(spacing: IslandBellSummary.wingSpacing) {
                         if let status = bell.status {
-                            StateWord(text: status.rawValue, phase: status.phase, dot: status == .failed)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(status.rawValue)
+                            Group {
+                                if let symbol = status.routineSymbol {
+                                    Image(systemName: symbol)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Theme.text1)
+                                        .frame(width: IslandBellSummary.routineSymbolWidth)
+                                } else {
+                                    StateWord(text: status.rawValue, phase: status.phase, dot: status == .failed)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(status.rawValue)
                         }
                         if bell.waitingCount > 0 {
                             DecisionBell(count: bell.waitingCount)
@@ -1089,8 +1100,8 @@ struct CollapsedView: View {
                         if let offer { UpdateMark(offer: offer) }
                         if signalCount > 0 { SignalCountMark(count: signalCount) }
                     }
-                    .padding(.trailing, IslandBellSummary.wingInset)
-                    .frame(width: wing, alignment: .trailing)
+                    .padding(.trailing, edgeInset)
+                    .frame(width: wing, alignment: routine ? .center : .trailing)
                 }
             } else {
                 Color.clear
@@ -1100,13 +1111,15 @@ struct CollapsedView: View {
     }
 
     private func sessionCount(_ bell: IslandBellSummary) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: IslandBellSummary.stackSpacing) {
             if bell.sessionCount > 0 {
-                Image(systemName: "square.stack")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 12)
-                Text("\(bell.sessionCount)")
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                if !bell.usesRoutineMarks {
+                    Image(systemName: "square.stack")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: IslandBellSummary.stackWidth)
+                }
+                Text(verbatim: bell.sessionCountText)
+                    .font(.system(size: IslandBellSummary.countFontSize, weight: .semibold).monospacedDigit())
                     .fixedSize(horizontal: true, vertical: false)
             }
         }

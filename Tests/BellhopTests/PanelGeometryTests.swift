@@ -251,7 +251,7 @@ import Testing
         #expect(Metrics.bodySize(.collapsed, ui, sessions, []) == collapsed)
     }
 
-    @Test func collapsedWingsAreFortyFourPointsEach() {
+    @Test func theDecisionBellKeepsTheFortyFourPointWings() {
         let sessions = store(3).ordered
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
