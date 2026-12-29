@@ -189,7 +189,7 @@ jobs:
   # One issue per ongoing nightly failure, on Linux so a macOS runner shortage cannot block it. It keys off the
   # macOS jobs' own result: `cancelled` can be a lost runner and says nothing about the code, so it touches no
   # issue, and `test` would turn it into a failure. actions: read names the failing step, issues: write is the
-  # only write scope. No checkout or third-party action, context by env.
+  # only write scope. No checkout or third-party action, and context is passed through env.
   nightly-report:
     name: Nightly failure report
     needs: [parts]

@@ -671,9 +671,9 @@ enum ProtectedPaths {
             || name.scalarEnds(with: ".md")
     } + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa"]
 
-    /// True when a segment of literals and `*` can match a name ending `.pem` or `.key` (`server.p*m`) or starting
-    /// `id_`. A trailing `*` never counts as ending `.pem` or `.key`, since a search with no glob reaches a
-    /// non-hidden `.pem` file anyway. `id_*` still counts.
+    /// True when a segment of literals and `*` can match a name ending `.pem` or `.key` (`server.p*m`), or when the
+    /// text before its first `*` is `i`, `id` or starts `id_` (`i*_ed25519`). A trailing `*` never counts as ending
+    /// `.pem` or `.key`, since a search with no glob reaches a non-hidden `.pem` file anyway. `id_*` still counts.
     private static func wildcardReachesSecret(_ segment: String) -> Bool {
         let scalars = Array(segment.unicodeScalars)
         guard let first = scalars.firstIndex(of: "*"), let last = scalars.lastIndex(of: "*") else { return false }
@@ -1155,8 +1155,8 @@ struct ToolTarget {
     private static let patchHeaders = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
     private static let patchMarkers: Set<String> = ["*** Begin Patch", "*** End Patch", "*** End of File"]
 
-    /// Codex `apply_patch`: every Add, Update, Delete and Move to target must pass. It must hold exactly one of
-    /// `command`, `input` or `patch`, so no second payload hides behind the first. Lines split on `\n` alone, over
+    /// Codex `apply_patch`: every Add, Update, Delete and Move to target must pass. The input must hold exactly one
+    /// of `command`, `input` or `patch`, so no second payload hides behind the first. Lines split on `\n` alone, over
     /// scalars (`\r\n` is one Character, which would hide a header), then are trimmed. A line with `***` that is
     /// not exactly a header or marker is refused, so a mis-spaced header, or one run into other text, cannot slip
     /// past.

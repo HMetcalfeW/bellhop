@@ -51,8 +51,8 @@ enum DisplayGeometry {
         return screens.isEmpty ? nil : 0
     }
 
-    /// Flush with the top, centred on the housing. Other displays use the status item, and this
-    /// placement is the fallback for when the item has no frame.
+    /// On a notched display, flush with the top and centred on the housing. Other displays use the
+    /// status item, and this placement is the fallback for when the item has no frame.
     static func placement(on display: DisplayInfo) -> IslandPlacement {
         if display.hasNotch, let left = display.auxiliaryLeftWidth, let right = display.auxiliaryRightWidth {
             let width = display.frame.width - left - right

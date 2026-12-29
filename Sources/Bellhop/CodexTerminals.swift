@@ -285,9 +285,10 @@ enum CodexTerminals {
         /// a live row is worse than keeping a stale one.
         ///
         /// A known creator overrides this. A new thread takes its maker's directory, and only a resume
-        /// keeps an older one. So when exactly one TUI could have made a fresh thread (`creator`), that TUI is the
-        /// evidence, whatever runs elsewhere, as long as it still runs and nothing claims the thread. After a
-        /// restart no thread is fresh, so no creator is known and the ambiguity stands.
+        /// keeps an older one. So when exactly one TUI could have made a fresh thread (`creator`), that
+        /// TUI is the evidence, whatever runs elsewhere, as long as it still runs and nothing claims the
+        /// thread. A thread is fresh only when first seen just after its creation, so a restart leaves
+        /// older threads with no known creator and the ambiguity stands.
         var supersessionTUI: [String: Identity]
         /// The creators found this sweep for probes that had none, for the caller to keep.
         var creators: [String: Identity] = [:]

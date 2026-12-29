@@ -125,9 +125,9 @@ jobs:
             exit 0
           fi
 
-          # Superseded if the run's commit is no longer the head of any of its PRs. A run with no PR (push, schedule,
-          # fork) passes here. Fail closed: an unreadable PR head means no re-run. Only PRs targeting this repository
-          # count, paired by index, and arrays of different length mean "no PR listed".
+          # The run is superseded if its commit is no longer the head of any of its PRs. A run with no PR (push,
+          # schedule, fork) passes here. Fail closed: an unreadable PR head means no re-run. Only PRs targeting this
+          # repository count, paired by index, and arrays of different length mean "no PR listed".
           prs=""
           if [ "$(jq 'length' <<<"$PR_NUMBERS")" -eq "$(jq 'length' <<<"$PR_BASE_REPO_IDS")" ]; then
             prs="$(jq -r --argjson ids "$PR_BASE_REPO_IDS" --argjson repo "$REPO_ID" \
