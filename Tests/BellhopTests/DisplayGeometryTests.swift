@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Bellhop
 
@@ -30,6 +30,14 @@ import Testing
     private var notchLaptop: DisplayInfo { Self.notchLaptop }
     private var plainLaptop: DisplayInfo { Self.plainLaptop }
     private var external: DisplayInfo { Self.external }
+
+    /// The number is what tells two displays apart at the same coordinates. A machine with no screen
+    /// has none to read.
+    @MainActor @Test func aRealScreenCarriesTheSystemsNumberForIt() {
+        let ids = NSScreen.screens.map { DisplayInfo($0).id }
+        #expect(!ids.contains(nil))
+        #expect(Set(ids).count == ids.count)
+    }
 
     // MARK: chooseScreen
 

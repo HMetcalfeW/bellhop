@@ -433,8 +433,8 @@ struct ApprovalCardView: View {
                                 live: !snapshot))
     }
 
-    /// The card is the highlight's target, or a control inside it is: the same state in which the
-    /// chord is live.
+    /// The card is the highlight's target, or a control inside it is: focus is on the card, which the
+    /// chord needs, along with the user's own move there and the card's second on screen.
     static func isHighlighted(_ hovered: IslandTarget?, request: LocalRequest) -> Bool {
         switch hovered {
         case .approvalCard: true

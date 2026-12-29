@@ -739,14 +739,22 @@ struct ApprovalArming: Equatable {
     /// How long a request is on screen, with its buttons in the same place, before it can be answered.
     static let delay: TimeInterval = 1.0
 
+    /// What made a touch. The system can move the pointer by itself, and VoiceOver can follow it there,
+    /// but no key is pressed and nothing is clicked by itself, so a displaced pointer takes back only a
+    /// `pointer` touch.
+    private enum Touch: Equatable { case pointer, press }
+
     private var shownID: String?
     private var shownFrame: CGRect?
     private var shownSince: TimeInterval?
-    private var touch = false
+    private var touch: Touch?
     private var focusOnCard = false
     /// The pointer's screen position at the open; nil until a first sample when none was known.
     private var keptPointer: CGPoint?
     private var hasBaseline = false
+    /// Where the user last had the pointer, by their own move or at the open: a pointer still there has
+    /// not moved, whatever has moved under it.
+    private var lastMove: CGPoint?
 
     init() {}
 
@@ -758,7 +766,7 @@ struct ApprovalArming: Equatable {
     mutating func shown(id: String, frame: CGRect, at time: TimeInterval) {
         if shownID != id || shownFrame != frame || shownSince == nil { shownSince = time }
         if shownID != id {
-            touch = false
+            touch = nil
             keptPointer = nil
             hasBaseline = false
         }
@@ -778,9 +786,10 @@ struct ApprovalArming: Equatable {
     /// cleared and the pointer's screen position is kept. Opening is not an interaction.
     mutating func opened(at time: TimeInterval, pointerOnScreen: CGPoint?) {
         if shownID != nil { shownSince = time }
-        touch = false
+        touch = nil
         focusOnCard = false
         keptPointer = pointerOnScreen
+        lastMove = pointerOnScreen
         hasBaseline = pointerOnScreen != nil
     }
 
@@ -788,25 +797,54 @@ struct ApprovalArming: Equatable {
     /// the island moving under the pointer, not the pointer moving. The next sample is the baseline.
     mutating func islandResized() { hasBaseline = false }
 
-    /// A pointer sample. A touch only when it is inside the island at a screen position other than
-    /// the one kept at the open: the island opening, growing or moving under a still pointer
-    /// changes the position in its own coordinates, never on screen. With no position kept, the
-    /// first sample is the baseline and is no touch, and neither is the first one after the island
-    /// changed size (`islandResized`).
-    mutating func pointer(onScreen point: CGPoint, insideIsland: Bool) {
+    /// The system may have put the pointer somewhere else, as it can when the displays change. A
+    /// pointer read where the user's last sample left it was not moved. Otherwise, or with no position
+    /// given, the user's last position is forgotten, so their next move is no touch, and a touch by the
+    /// pointer or VoiceOver is dropped. A key, or a click on a card outside a review, stays (the user
+    /// pressed something) but still needs the highlight there.
+    mutating func pointerDisplaced(pointerOnScreen point: CGPoint? = nil) {
+        if let point, point == lastMove { return }
+        lastMove = nil
+        if touch == .pointer { touch = nil }
+    }
+
+    /// The island or a display moved, so the request shown has not stayed put and starts its second again.
+    mutating func islandMoved(at time: TimeInterval) {
+        if shownID != nil { shownSince = time }
+        pointerDisplaced()
+    }
+
+    /// A pointer sample; `byUser` only when a mouse move or a click of the user's asked for the read.
+    /// The island also reads the pointer after layouts, updates and timers, and what it finds then may
+    /// be where the system or the island put it, so only the user's sample can be a touch. It is one
+    /// with the pointer's own hit target on the open card (`onCard`; the highlight can be there with the
+    /// pointer elsewhere), at a screen position other than both the one kept at the open and the user's
+    /// previous one. With no position kept, the first sample of either kind is the baseline and is no
+    /// touch, and so is the first one after the island changed size (`islandResized`).
+    mutating func pointer(onScreen point: CGPoint, onCard: Bool, byUser: Bool) {
+        let previous = lastMove
+        if byUser { lastMove = point }
         guard hasBaseline else {
             keptPointer = point
             hasBaseline = true
             return
         }
-        if insideIsland, point != keptPointer { touch = true }
+        guard byUser, onCard, point != keptPointer, let previous, point != previous else { return }
+        if touch != .press { touch = .pointer }
     }
 
-    /// A click in the island, a key that moved the highlight, or a VoiceOver move by the user.
-    mutating func touched(at time: TimeInterval) { touch = true }
+    /// A click on the card, a key that moved the highlight onto it, or a VoiceOver move by the user. A
+    /// VoiceOver move counts as the pointer's does, and does not turn an earlier press into one.
+    mutating func touched(at time: TimeInterval, byVoiceOver: Bool = false) {
+        if touch != .press { touch = byVoiceOver ? .pointer : .press }
+    }
 
-    /// Whether the island's one highlight (or the VoiceOver cursor) is on the card now.
-    mutating func focus(onCard: Bool) { focusOnCard = onCard }
+    /// Whether the island's one highlight (or the VoiceOver cursor) is on the card now. A touch is a
+    /// move to the card, so focus anywhere else drops it.
+    mutating func focus(onCard: Bool) {
+        focusOnCard = onCard
+        if !onCard { touch = nil }
+    }
 
     /// When the open card arms, for the one redraw timer; nil when no card is shown.
     var armsAt: TimeInterval? { shownSince.map { $0 + Self.delay } }
@@ -817,13 +855,13 @@ struct ApprovalArming: Equatable {
     }
 
     /// The request id is the one the card was armed for, it has been on screen for `delay`, and a
-    /// chord also needs a touch in this open and focus on the card. A button click and an
-    /// accessibility press need neither.
+    /// chord also needs a touch and focus on the card. A button click and an accessibility press
+    /// need neither.
     func permits(id: String, input: ApprovalInput, at time: TimeInterval) -> Bool {
         guard isArmed(id: id, at: time) else { return false }
         switch input {
         case .buttonClick, .accessibilityPress: return true
-        case .chord: return touch && focusOnCard
+        case .chord: return touch != nil && focusOnCard
         }
     }
 }

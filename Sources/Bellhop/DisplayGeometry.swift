@@ -13,6 +13,9 @@ struct DisplayInfo: Equatable {
     /// The width of the menu bar to the left and right of the housing, when there is one.
     var auxiliaryLeftWidth: CGFloat?
     var auxiliaryRightWidth: CGFloat?
+    /// The system's number for the display, which tells two displays apart when one takes over the
+    /// other's frame.
+    var id: UInt32? = nil
 
     var hasNotch: Bool { safeAreaTop > 0 && auxiliaryLeftWidth != nil && auxiliaryRightWidth != nil }
 }
@@ -97,7 +100,8 @@ extension DisplayInfo {
             visibleFrame: screen.visibleFrame,
             safeAreaTop: screen.safeAreaInsets.top,
             auxiliaryLeftWidth: screen.auxiliaryTopLeftArea?.width,
-            auxiliaryRightWidth: screen.auxiliaryTopRightArea?.width
+            auxiliaryRightWidth: screen.auxiliaryTopRightArea?.width,
+            id: (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         )
     }
 }
