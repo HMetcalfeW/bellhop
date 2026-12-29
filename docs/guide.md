@@ -34,8 +34,8 @@ from Spotlight or Finder.
 ![Closed island with 5 sessions on the left and a bell with 1 waiting on the right](screens/1-collapsed.png)
 
 - On the left, how many sessions you have.
-- On the right, a bell with the number of sessions waiting for you. Routine states use a small
-  symbol. **Failed** and **Check** appear as words.
+- On the right, a bell counts sessions waiting for you. When none are waiting, routine states
+  appear as small symbols. **Failed** and **Check** appear as words.
 
 | Mark      | Status         | Meaning                                                      |
 |-----------|----------------|--------------------------------------------------------------|
