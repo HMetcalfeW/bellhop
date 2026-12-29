@@ -1,7 +1,6 @@
 import Foundation
 
-// The catalog of harness settings Bellhop shows: one declarative table. Pure data and pure
-// functions; nothing here opens a file or starts a process.
+// Every harness setting Bellhop shows, as one table. Pure: no file or process I/O.
 
 public enum Harness: String, Codable, CaseIterable, Sendable { case claude, codex }
 public enum HarnessGroup: String, CaseIterable, Sendable {
@@ -19,7 +18,7 @@ public enum HarnessRead: Equatable, Sendable {
     case count             // how many members, and nothing else
     case enabledMembers    // the keys of a table with each member's on or off
     case merged            // a Claude list that merges across layers: the items and each one's layer
-    case fileNames(directory: String, suffix: String)   // names in a folder of the harness home; no file is opened
+    case fileNames(directory: String, suffix: String)   // names in a folder the hook lists; no file is opened
     case fixed(String)     // a note; nothing is read
 }
 
@@ -36,7 +35,7 @@ public struct HarnessOption: Equatable, Sendable {
 }
 public enum HarnessSide: Equatable, Sendable { case write(HarnessValue), remove, notOffered }
 public enum HarnessOptions: Equatable, Sendable {
-    case fixed([HarnessOption])              // a closed list in the table
+    case fixed([HarnessOption])
     case models                              // Codex: model/list. Claude: the aliases and the known model IDs
     case efforts(ofModel: String)            // what the model named by that setting id advertises
     case serviceTiers(ofModel: String)
@@ -44,12 +43,11 @@ public enum HarnessOptions: Equatable, Sendable {
     case onOff(on: HarnessSide, off: HarnessSide)
     case members                             // add or remove one validated list item
 }
-/// `byRank`: a raw value's rank, lower is more careful. A value missing from the map, and the
-/// unset state when `unset` is nil, cannot be ranked.
-/// `toValue`: the one value that widens what the agent can reach outside the machine. Moving to it
-/// from any other value loosens. So does removing the user's value (Default), because another layer or
-/// the harness's own default may then supply that widest value; Bellhop cannot rule it out. Moving to
-/// another value, or staying on the widest one, does not.
+/// `byRank`: lower is more careful. A value not in the map, or the unset state when `unset` is nil, cannot
+/// be ranked.
+/// `toValue`: the one value that widens the agent's reach outside the machine. Moving to it from another
+/// value loosens, and so does removing another value, since another layer or default may then supply it.
+/// Staying on it or moving elsewhere does not.
 public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?), toValue(HarnessValue) }
 
 public struct HarnessWrite: Equatable, Sendable {
@@ -81,15 +79,12 @@ public struct HarnessSetting: Equatable, Sendable {
     public let consequence: String?          // the confirm line's first sentence, when the default is not enough
     public let shownWhenUnset: Bool          // false: the row appears only when a layer sets it
     public let envOverride: String?          // Claude: the `env` member that beats this key, shown as "Environment"
-    /// Further keys the same row reads, after `path`. Two Claude rows (`autoModeOff`, `autoRules`)
-    /// read several keys; the defaulted member leaves the other rows' declarations as they are.
+    /// Further keys the same row reads, after `path`.
     public let alsoPaths: [[HarnessPathPart]]
-    /// What the page says for a row nothing sets, when "Default" would mislead: a toggle's default
-    /// state ("On", "Off"), "None", "Same as session", "30 days".
-    /// Display only, apart from `write`: its `unsetName` is the entry that removes the key and
-    /// must read the same.
+    /// Display only: what an unset row says when "Default" would mislead. Must match
+    /// `write.unsetName` where the row has one.
     public let unsetText: String?
-    public let explanation: String           // one sentence: what the setting does
+    public let explanation: String
 
     public init(id: String, harness: Harness, group: HarnessGroup, label: String, path: [HarnessPathPart],
                 kind: HarnessKind, tier: HarnessTier, read: HarnessRead, write: HarnessWrite? = nil,
@@ -128,14 +123,9 @@ public enum HarnessCatalog {
         all.filter { $0.harness == harness && $0.group == group }
     }
 
-    /// The choices for one row, from the table and the snapshot, with the snapshot's `requirements`
-    /// applied. The app draws from it and the hook validates a write against it with a fresh
-    /// snapshot, so the two cannot disagree.
-    ///
-    /// A row with no `write` has no choices. The entry that removes the key (`unsetName`) comes
-    /// first, with a nil value; a toggle's two sides stand in for it. A value already in the user's
-    /// layer that is a model, effort or service tier the lists do not offer is kept at the end, so a
-    /// hand-set value is never silently lost.
+    /// A row's choices, narrowed by `requirements`. A row with no `write` has none. The app draws them and the
+    /// hook validates a write against them, so the two agree. A hand-set model, effort or tier that is not
+    /// offered stays at the end so it is not lost, but not a Claude model the allow or deny list rules out.
     public static func options(for setting: HarnessSetting, instance: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {
         guard let write = setting.write else { return [] }
         let unset = write.unsetName.map { [HarnessOption(value: nil, name: $0)] } ?? []
@@ -167,11 +157,9 @@ public enum HarnessCatalog {
         }
     }
 
-    /// For a `byRank` row, true unless the change is a tightening one: both ends have a rank and the
-    /// target's is lower. Anything else loosens, an unchanged value included, because a change from
-    /// or to a value Bellhop cannot rank is never a tightening one. For a `toValue` row, true when
-    /// the user's value is not already that value and the target is that value or the unset state.
-    /// `.never` rows, and rows with no `write`, return false.
+    /// `byRank`: true unless both ends are ranked and the target's is lower, so an unchanged or unrankable
+    /// value counts as loosening. `toValue`: true on a move from another value to that one or to unset.
+    /// False for `.never` rows and rows with no `write`.
     public static func loosens(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?) -> Bool {
         guard let write = setting.write else { return false }
         switch write.loosens {
@@ -193,7 +181,6 @@ public enum HarnessCatalog {
 
     // MARK: - Readings
 
-    /// What the user's own layer holds for a row: the one value a write replaces.
     private static func userValue(of id: String, instance: String?, in snapshot: HarnessSnapshot) -> String? {
         let reading = snapshot.readings.first { $0.id == id && $0.instance == instance }
         guard let layer = reading?.layers.first(where: { $0.layer == .user }), case .string(let value) = layer.value
@@ -201,7 +188,6 @@ public enum HarnessCatalog {
         return value
     }
 
-    /// What is in effect for a row with no member.
     private static func effectiveString(_ id: String, in snapshot: HarnessSnapshot) -> String? {
         guard let reading = snapshot.readings.first(where: { $0.id == id && $0.instance == nil }),
               case .string(let value)? = reading.value else { return nil }
@@ -220,8 +206,6 @@ public enum HarnessCatalog {
 
     // MARK: - Models
 
-    /// The Codex model that a row's choices follow: the one the named setting holds, else the
-    /// session's model, else the one `model/list` marks as the default.
     private static func resolvedModel(_ ofModel: String, in snapshot: HarnessSnapshot) -> HarnessModel? {
         let id = effectiveString(ofModel, in: snapshot) ?? effectiveString("codex.model", in: snapshot)
         if let id, let known = snapshot.models.first(where: { $0.id == id }) { return known }
@@ -235,9 +219,8 @@ public enum HarnessCatalog {
         return keepCurrent(listed, current: current, valid: isModelID, name: { $0 })
     }
 
-    /// The four aliases, then the model IDs already under `modelSettings`, then the current
-    /// value, with the task model picker's matching: case and `[1m]` ignored, deny beats allow, and denying any model
-    /// of a family hides its alias.
+    /// An allow list restricts these to its entries. Matches like the task model picker: case and `[1m]`
+    /// ignored, deny beats allow, and one denied model hides its family's alias.
     private static func claudeModels(current: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {
         func entries(_ id: String) -> [String]? {
             effectiveList(id, in: snapshot)?
@@ -319,8 +302,7 @@ public enum HarnessCatalog {
         }
     }
 
-    /// A requirement that lists values narrows the rows it names; a nil list restricts nothing.
-    /// `sandbox_mode` is never written, so its list narrows nothing here.
+    /// A nil list restricts nothing. `sandbox_mode` is never written, so its list is not applied.
     private static func narrow(_ options: [HarnessOption], for setting: HarnessSetting,
                                requirements: HarnessRequirements?) -> [HarnessOption] {
         guard setting.harness == .codex, let requirements else { return options }
@@ -405,8 +387,7 @@ private enum HarnessTable {
 
     static let efforts = texts(("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"))
 
-    /// The token counts offered for compaction. Every one is a multiple of 1,000, so its name is
-    /// the thousands and ",000".
+    /// All multiples of 1,000, which their names rely on.
     static let tokenCounts = [100_000, 150_000, 200_000, 300_000, 400_000, 500_000, 750_000]
 
     static func tokens(auto: Bool = false) -> [HarnessOption] {
@@ -414,20 +395,16 @@ private enum HarnessTable {
             + tokenCounts.map { HarnessOption(value: .int($0), name: "\($0 / 1000),000") }
     }
 
-    /// A choice among fixed values, with the entry that removes the key.
     static func choice(_ options: [HarnessOption], unset: String, loosens: HarnessLoosens = .never,
                        existingMembersOnly: Bool = false) -> HarnessWrite {
         HarnessWrite(options: .fixed(options), unsetName: unset, loosens: loosens,
                      existingMembersOnly: existingMembersOnly)
     }
 
-    /// A switch whose "on" is the harness's default: off writes `false`, on removes the key.
     static let defaultOn = HarnessWrite(options: .onOff(on: .remove, off: .write(.bool(false))))
-    /// A switch that is off by default: on writes `true`, off removes the key.
     static let defaultOff = HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .remove))
-    /// Attribution: on removes the key and gets the harness's own text, off writes an empty string.
+    /// Attribution: on restores the harness's own text, off writes an empty string.
     static let noTrailer = HarnessWrite(options: .onOff(on: .remove, off: .write(.string(""))))
-    /// A switch that always holds an explicit `true` or `false`.
     static let explicitBool = HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .write(.bool(false))))
 
     static func row(_ harness: Harness, _ id: String, _ label: String, _ group: HarnessGroup,
@@ -450,7 +427,6 @@ private enum HarnessTable {
                 also: also, unset: unset, write: write)
         }
         return [
-            // Model
             r("model", "Model", .model, keys("model"), .choice, .edit, .scalar, applies: .newSessions,
               env: "ANTHROPIC_MODEL", write: HarnessWrite(options: .models, unsetName: "Default")),
             r("effort", "Effort", .model, keys("modelSettings", "*", "effortLevel"), .choice, .edit, .scalar,
@@ -465,8 +441,6 @@ private enum HarnessTable {
             r("fallback", "Fallback models", .model, keys("fallbackModel"), .list, .view, .names),
             r("allowedModels", "Allowed models", .model, keys("availableModels"), .list, .view, .names, shown: false),
             r("blockedModels", "Blocked models", .model, keys("deniedModels"), .list, .view, .names, shown: false),
-            // Context
-            // Compact at comes before Auto-compact; the per-model rows follow their own row.
             r("compactAt", "Compact at", .context, keys("autoCompactWindow"), .choice, .edit, .scalar,
               write: choice(tokens(), unset: "Default")),
             r("compactAtModel", "Compact at", .context, keys("modelSettings", "*", "autoCompactWindow"),
@@ -483,7 +457,6 @@ private enum HarnessTable {
               shown: false),
             r("mdExcludes", "Excluded CLAUDE.md files", .context, keys("claudeMdExcludes"), .list, .never, .count,
               shown: false),
-            // Subagents
             r("subagentModel", "Subagent model", .subagents, keys("env", "CLAUDE_CODE_SUBAGENT_MODEL"), .choice,
               .edit, .scalar, applies: .newSessions, unset: "Same as session",
               write: HarnessWrite(options: .models, unsetName: "Same as session")),
@@ -497,7 +470,6 @@ private enum HarnessTable {
             r("crossSession", "Cross-session messages", .subagents, keys("crossSessionInbound"), .info, .view,
               .scalar, shown: false),
             r("agentView", "Agent view off", .subagents, keys("disableAgentView"), .info, .view, .scalar, shown: false),
-            // Permissions
             r("mode", "Mode", .permissions, keys("permissions", "defaultMode"), .choice, .perm, .scalar,
               applies: .newSessions),
             r("allow", "Allow", .permissions, keys("permissions", "allow"), .list, .perm, .merged, applies: .live),
@@ -524,7 +496,6 @@ private enum HarnessTable {
               .count, shown: false),
             r("sandboxFiles", "Sandbox file rules", .permissions, keys("sandbox", "filesystem"), .list, .perm,
               .count, shown: false),
-            // Tools
             r("plugins", "Plugins", .tools, keys("enabledPlugins"), .list, .view, .enabledMembers),
             r("marketplaces", "Extra marketplaces", .tools, keys("extraKnownMarketplaces"), .list, .never, .count,
               shown: false),
@@ -537,20 +508,17 @@ private enum HarnessTable {
             r("hooks", "Hooks", .tools, keys("hooks"), .list, .view, .count),
             r("hooksOff", "All hooks off", .tools, keys("disableAllHooks"), .info, .view, .scalar, shown: false),
             r("statusLine", "Status line", .tools, keys("statusLine"), .info, .never, .presence, unset: "None"),
-            // Git
             r("commitTrailer", "Add Claude to commits", .git, keys("attribution", "commit"), .toggle, .toggle, .scalar,
               unset: "On", write: noTrailer),
             r("prLine", "Add Claude to pull requests", .git, keys("attribution", "pr"), .toggle, .toggle, .scalar,
               unset: "On", write: noTrailer),
             r("coAuthored", "Co-authored-by (old key)", .git, keys("includeCoAuthoredBy"), .info, .view, .scalar,
               shown: false),
-            // Notifications
             r("notify", "Notifications", .notifications, keys("preferredNotifChannel"), .choice, .edit, .scalar,
               write: choice(texts(("auto", "Automatic"), ("terminal_bell", "Terminal bell"), ("iterm2", "iTerm2"),
                                   ("kitty", "Kitty"), ("ghostty", "Ghostty"), ("notifications_disabled", "Off")),
                             unset: "Default")),
             r("outputStyle", "Output style", .notifications, keys("outputStyle"), .info, .view, .scalar, shown: false),
-            // Privacy and updates
             r("remoteStart", "Remote Control at startup", .privacy, keys("remoteControlAtStartup"), .info, .view,
               .scalar, shown: false),
             r("remoteOff", "Remote Control off", .privacy, keys("disableRemoteControl"), .info, .view, .scalar,
@@ -566,7 +534,6 @@ private enum HarnessTable {
             r("quietNetwork", "Non-essential traffic off", .privacy,
               keys("env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), .info, .view, .presence, shown: false),
             r("updates", "Update channel", .privacy, keys("autoUpdatesChannel"), .info, .view, .scalar),
-            // Provider
             r("bedrock", "Bedrock", .provider, keys("env", "CLAUDE_CODE_USE_BEDROCK"), .info, .never, .presence,
               shown: false),
             r("vertex", "Vertex", .provider, keys("env", "CLAUDE_CODE_USE_VERTEX"), .info, .never, .presence,
@@ -585,7 +552,6 @@ private enum HarnessTable {
                 write: write)
         }
         return [
-            // Model
             r("model", "Model", .model, keys("model"), .choice, .edit, .scalar, applies: .newSessions,
               write: HarnessWrite(options: .models, unsetName: "Default")),
             r("effort", "Effort", .model, keys("model_reasoning_effort"), .choice, .edit, .scalar,
@@ -602,7 +568,6 @@ private enum HarnessTable {
             r("summary", "Reasoning summary", .model, keys("model_reasoning_summary"), .info, .view, .scalar,
               shown: false),
             r("verbosity", "Verbosity", .model, keys("model_verbosity"), .info, .view, .scalar, shown: false),
-            // Context
             r("compactAt", "Compact at", .context, keys("model_auto_compact_token_limit"), .choice, .edit, .scalar,
               applies: .newSessions, write: choice(tokens(), unset: "Default")),
             r("compactScope", "Compaction counts", .context, keys("model_auto_compact_token_limit_scope"), .info,
@@ -623,7 +588,6 @@ private enum HarnessTable {
               .presence, shown: false),
             r("compactPrompt", "Compaction prompt", .context, keys("compact_prompt"), .info, .never, .presence,
               shown: false),
-            // Subagents
             r("subagentModel", "Subagent model", .subagents, keys("agents", "default_subagent_model"), .choice, .edit,
               .scalar, applies: .newSessions, unset: "Same as session",
               write: HarnessWrite(options: .models, unsetName: "Same as session")),
@@ -637,7 +601,6 @@ private enum HarnessTable {
             r("agentsOn", "Subagents", .subagents, keys("agents", "enabled"), .toggle, .toggle, .scalar,
               applies: .newSessions, unset: "On", write: defaultOn),
             r("agentFiles", "Custom agents", .subagents, [], .list, .view, .fileNames(directory: "agents", suffix: ".toml")),
-            // Permissions
             r("approval", "Ask before acting", .permissions, keys("approval_policy"), .choice, .perm, .scalar,
               applies: .newSessions),
             r("reviewer", "Reviewed by", .permissions, keys("approvals_reviewer"), .choice, .perm, .scalar,
@@ -657,7 +620,6 @@ private enum HarnessTable {
               .view, .scalar, shown: false),
             r("loginShell", "Login shell", .permissions, keys("allow_login_shell"), .info, .view, .scalar,
               shown: false),
-            // Tools
             r("web", "Web search", .tools, keys("web_search"), .choice, .edit, .scalar, applies: .newSessions,
               write: choice(texts(("disabled", "Off"), ("cached", "Cached"), ("indexed", "Indexed"), ("live", "Live")),
                             unset: "Default", loosens: .toValue(.string("live")))),
@@ -669,17 +631,14 @@ private enum HarnessTable {
             r("apps", "Apps", .tools, keys("apps"), .list, .view, .enabledMembers),
             r("features", "Feature flags", .tools, keys("features"), .list, .view, .enabledMembers),
             r("notifyProgram", "Notify program", .tools, keys("notify"), .info, .never, .presence, shown: false),
-            // Git
             r("attribution", "Commit attribution", .git, [], .info, .view,
               .fixed("Set in your ChatGPT account. Bellhop can't read it.")),
-            // Notifications
             r("notifications", "Notifications", .notifications, keys("tui", "notifications"), .toggle, .toggle,
               .scalar, applies: .restart, unset: "On", write: explicitBool),
             r("notifyMethod", "Notification method", .notifications, keys("tui", "notification_method"), .info,
               .view, .scalar, shown: false),
             r("notifyWhen", "Notify when", .notifications, keys("tui", "notification_condition"), .info, .view,
               .scalar, shown: false),
-            // Privacy and updates
             r("history", "History", .privacy, keys("history", "persistence"), .info, .view, .scalar),
             r("analytics", "Analytics", .privacy, keys("analytics", "enabled"), .info, .view, .scalar),
             r("feedback", "Feedback", .privacy, keys("feedback", "enabled"), .info, .view, .scalar),
@@ -687,7 +646,6 @@ private enum HarnessTable {
             // The exporter's kind is the key of its table, so `names` reads the kind and nothing else.
             r("telemetryExport", "Telemetry export", .privacy, keys("otel", "exporter"), .info, .view, .names,
               shown: false),
-            // Provider
             r("provider", "Provider", .provider, keys("model_provider"), .info, .never, .scalar, unset: "OpenAI"),
             r("endpoint", "Custom endpoint", .provider, keys("openai_base_url"), .info, .never, .presence,
               shown: false),

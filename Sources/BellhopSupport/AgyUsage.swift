@@ -1,9 +1,9 @@
 import CoreFoundation
 import Foundation
 
-/// Turns the payload Antigravity CLI pipes to its status-line command into a `UsageReading`. Only the
-/// Gemini 5-hour and weekly buckets are read, and only their remaining fraction and reset time: the
-/// rest of the payload (account, plan, model, folders) is never looked at, so it cannot be stored.
+/// A `UsageReading` from Antigravity's status-line payload or `usage` reply. Only the Gemini 5-hour
+/// and weekly buckets' remaining fraction and reset time are read, never account, plan, model or
+/// folders. `AgyPlanReading` reads the plan name, and only with consent.
 public enum AgyUsage {
     private static let buckets: [(key: String, minutes: Int)] = [("gemini-5h", 300), ("gemini-weekly", 10_080)]
 
@@ -48,7 +48,6 @@ public enum AgyUsage {
         (min(max((1 - remaining) * 100, 0), 100) * 10_000).rounded() / 10_000
     }
 
-    /// `reset_time` when it parses, else `now + reset_in_seconds`; nil when neither is usable.
     private static func resetEpoch(_ bucket: [String: Any], now: Date) -> Double? {
         if let text = bucket["reset_time"] as? String, let date = date(from: text) {
             return date.timeIntervalSince1970

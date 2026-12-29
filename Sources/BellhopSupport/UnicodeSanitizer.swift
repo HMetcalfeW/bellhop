@@ -1,12 +1,9 @@
-/// Pinned Unicode 15.1.0 text sanitizer for untrusted external notice strings.
-///
-/// The allowlist is derived from Unicode 15.1.0 General Categories L, M, N, P, and S plus
-/// ASCII space (`U+0020`), excluding all scalars carrying the `Variation_Selector` property.
-/// Pinning the table avoids drift across OS releases and matches external producers identically.
+/// Sanitizer for untrusted external notice strings. Allows Unicode 15.1.0 categories L, M, N, P, S
+/// and ASCII space, minus variation selectors. The table is pinned so OS
+/// releases cannot drift from producers.
 public enum UnicodeSanitizer: Sendable {
     public static let unicodeVersion = "15.1.0"
 
-    /// Returns `true` when `scalar` is permitted by the pinned Unicode 15.1.0 allowlist.
     public static func isAllowed(_ scalar: Unicode.Scalar) -> Bool {
         let value = scalar.value
         if value < 0x0020 { return false }
@@ -27,11 +24,8 @@ public enum UnicodeSanitizer: Sendable {
         return false
     }
 
-    /// Removes complete 7-bit and 8-bit C1 ANSI CSI (`ESC "["` / `U+009B`) and OSC
-    /// (`ESC "]"` / `U+009D`, terminated by `BEL`, `ESC "\"`, or C1 ST `U+009C`) escape sequences.
-    ///
-    /// Incomplete or malformed escape prefixes are left intact so no trailing content is dropped
-    /// unexpectedly and the scanner never overruns the buffer.
+    /// Removes complete CSI and OSC sequences, 7- and 8-bit. Incomplete or malformed ones stay, so
+    /// no trailing text is lost.
     public static func stripANSI(_ text: String) -> String {
         let scalars = Array(text.unicodeScalars)
         let count = scalars.count
@@ -99,8 +93,8 @@ public enum UnicodeSanitizer: Sendable {
         return String(output)
     }
 
-    /// Strips ANSI CSI/OSC sequences, folds CR/LF/TAB to ASCII space, and drops every Unicode
-    /// scalar outside `allowedRanges`. Never truncates.
+    /// Strips ANSI, turns CR, LF and TAB into spaces and drops what
+    /// is not allowed. Never truncates.
     public static func filter(_ text: String) -> String {
         let stripped = stripANSI(text)
         var output = String.UnicodeScalarView()
@@ -121,7 +115,7 @@ public enum UnicodeSanitizer: Sendable {
         return String(output)
     }
 
-    /// Runs `filter(_:)` and keeps at most `max(0, maxScalars)` Unicode scalars.
+    /// Filters first, then keeps at most `maxScalars` scalars.
     public static func truncate(_ text: String, maxScalars: Int) -> String {
         guard maxScalars > 0 else { return "" }
         let filtered = filter(text)

@@ -1,11 +1,9 @@
 import Darwin
 import Foundation
 
-/// Strict validation for public GitHub pull request and issue URLs.
-///
-/// Validates at the UTF-8 byte level before checking `URLComponents` so canonical Unicode
-/// equivalences, percent-escapes, non-ASCII characters, userinfo, ports, queries, fragments,
-/// and path traversal segments cannot slip through.
+/// Public pull request and issue URLs. Bytes are checked before `URLComponents`, so Unicode
+/// equivalence, percent-escapes, non-ASCII, userinfo, ports, queries, fragments and
+/// path traversal cannot slip through.
 public enum GitHubURL: Sendable {
     private static let prefixBytes: [UInt8] = Array("https://github.com/".utf8)
     private static let pullBytes: [UInt8] = Array("pull".utf8)
@@ -13,10 +11,8 @@ public enum GitHubURL: Sendable {
     private static let maxSegmentLength = 100
     private static let maxNumberLength = 18
 
-    /// Returns a validated `URL` if and only if `raw` matches
-    /// `https://github.com/<owner>/<repo>/<kind>/<number>` with strict ASCII segments,
-    /// `kind` equal to `"pull"` or `"issues"`, and a positive decimal integer `number`
-    /// with no leading zero.
+    /// Only `https://github.com/<owner>/<repo>/<pull|issues>/<number>`, ASCII segments, a positive
+    /// `<number>` with no leading zero.
     public static func publicPullOrIssue(_ raw: String) -> URL? {
         let bytes = Array(raw.utf8)
         guard bytes.count > prefixBytes.count,
@@ -64,9 +60,9 @@ public enum GitHubURL: Sendable {
         return (url, "\(segments[0])/\(segments[1])", number)
     }
 
-    /// Returns a validated `URL` for `https://<host>[:<port>]/<owner>/<repo>/pull/<number>`,
-    /// supporting GitHub Enterprise hosts and optional explicit ports in `1...65535` while rejecting
-    /// control characters, whitespace, backslashes, userinfo, queries, fragments, and non-exact paths.
+    /// `https://<host>[:<port 1-65535>]/<owner>/<repo>/pull/<number>` with that `number`, Enterprise
+    /// hosts too. Refuses control characters, whitespace, backslashes, userinfo,
+    /// queries, fragments and other paths.
     public static func enterprisePullRequest(_ raw: String, number: Int) -> URL? {
         guard number > 0, !raw.isEmpty else { return nil }
 
@@ -234,7 +230,7 @@ public enum GitHubURL: Sendable {
               ASCIIName.isAlphanumeric(first) else {
             return false
         }
-        // Defend explicitly against dot segments even though the leading byte is alphanumeric.
+        // The first-byte check already excludes these. This is a second guard against path traversal.
         if segment.elementsEqual([0x2E]) || segment.elementsEqual([0x2E, 0x2E]) {
             return false
         }

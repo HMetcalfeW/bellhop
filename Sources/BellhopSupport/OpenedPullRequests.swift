@@ -14,9 +14,8 @@ public enum OpenedPullRequests {
     /// Shell words that a command follows.
     private static let leadingWords = ["if", "then", "elif", "else", "while", "until", "do", "{", "!"]
         .map { Array($0.utf8) }
-    /// `gh pr create` fails with the link of the pull request the branch already has on the line under
-    /// these words, and Codex reports no exit code. A link seen there was not created, wherever else the
-    /// output prints it.
+    /// Under these words a failing `gh pr create` prints the branch's existing pull request, and Codex
+    /// reports no exit code. A link seen there was not created, wherever else the output prints it.
     private static let alreadyExists = Array("already exists:".utf8)
 
     public static func links(in event: [String: Any]) -> [String] {
@@ -69,9 +68,8 @@ public enum OpenedPullRequests {
         byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\r")
     }
 
-    /// How many times `command` runs `gh pr create` or its alias `gh pr new`: at the start or after a
-    /// newline, `;`, `&`, `|`, `(` or `)`, past any `leadingWords`, `NAME=value` words and a path to gh.
-    /// Quoting is not read, which keeps this to one pass that a long command cannot stall.
+    /// Counts `gh pr create` and `gh pr new` where a command can start. Quoting is not read, which keeps
+    /// this to one pass that a long command cannot stall.
     private static func createCommandCount(in command: String) -> Int {
         // A string bridged from the payload's JSON is many times slower to walk byte by byte.
         var command = command

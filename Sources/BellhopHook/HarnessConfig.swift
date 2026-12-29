@@ -2,22 +2,18 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// `bellhop-hook harness-config read <claude|codex> [--cwd <absolute folder>] [--models]`: one
-/// versioned JSON snapshot of a harness's settings, for the app's Agents page. `write` is
-/// `HarnessConfigWrite`.
+/// `bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]`: one JSON snapshot of a
+/// harness's settings for the Agents page. `write` is `HarnessConfigWrite`.
 ///
-/// The files and replies this reads hold secrets (a Claude `env` block, a hook command, a Codex MCP
-/// server's `env` and headers, instructions, provider tables). The projections in `BellhopSupport`
-/// keep only the keys the catalog names, and nothing here prints anything but their snapshot. A reply
-/// or a file's text never reaches a log line or a message: every failure is a fixed phrase.
+/// Files and replies hold secrets (`env`, hook commands, MCP headers, instructions, providers). Only the
+/// projections' catalog keys are printed, and every failure is a fixed phrase.
 ///
-///   stdout  the snapshot (exit 0); nothing otherwise
+///   stdout  the snapshot (exit 0), else nothing
 ///   stderr  one line when the exit is not 0
-///   exit    0 printed (a Codex home folder that does not exist is a snapshot with no config file,
-///           and Codex is not started); 2 bad arguments or `--cwd`; 3 Claude's settings.json is not JSON;
-///           4 no Codex program; 5 Codex did not start, answer in time or answer in a shape the
-///           projection knows (or the snapshot is over 1 MB); 6 Claude's settings.json cannot be read
-///           (or the snapshot is over 1 MB)
+///   exit    0 printed (a missing Codex home is a snapshot with no config file, and Codex is not
+///           started); 2 bad arguments or `--cwd`; 3 Claude's settings.json is not JSON; 4 no Codex
+///           program; 5 Codex did not start, answer in time or in a known shape (or its snapshot is
+///           over 1 MB); 6 Claude's settings.json is unreadable (or its snapshot is over 1 MB)
 enum HarnessConfig {
     static let badArguments: Int32 = 2
     static let notJSON: Int32 = 3
@@ -27,7 +23,7 @@ enum HarnessConfig {
 
     /// The whole Codex exchange, handshake included.
     static let codexLimit: TimeInterval = 12
-    /// A project's folder and a path the app can send are bounded alike.
+    /// Bounds the folder from `--cwd` and from a write request alike.
     static let maxCwdBytes = 1024
     /// Folder entries looked at for names. The projection keeps at most 500 once sorted.
     static let maxFileNames = 1000
@@ -86,8 +82,7 @@ enum HarnessConfig {
         return .success(Request(harness: harness, cwd: cwd, folder: folder, models: models))
     }
 
-    /// The folder's real path, or nil: not absolute, over 1,024 bytes, holding a NUL or a line
-    /// break, missing, or not a directory once links are followed.
+    /// The real path, or nil when not absolute, too long, holding NUL or a line break, or not a directory.
     static func resolvedFolder(_ cwd: String) -> String? {
         guard cwd.hasPrefix("/"), cwd.utf8.count <= maxCwdBytes,
               !cwd.unicodeScalars.contains(where: { $0 == "\0" || $0 == "\n" || $0 == "\r" }) else { return nil }
@@ -102,8 +97,7 @@ enum HarnessConfig {
 
     enum FileRead { case missing, unreadable, bytes(Data) }
 
-    /// What a Claude read found: the snapshot, and the user file's bytes the snapshot's version is
-    /// the hash of, so a write can compare against the very bytes it was shown.
+    /// Keeps the user file's bytes behind the snapshot's version, so a write compares against exactly them.
     struct ClaudeLoad {
         let snapshot: HarnessSnapshot
         /// Every settings file's bytes, highest precedence first.
@@ -192,8 +186,7 @@ enum HarnessConfig {
         return .unreadable
     }
 
-    /// What a path names once links are followed, to tell whether two paths are one file. A path that
-    /// is not there is its folder's real path and its own name, so two missing paths can still match.
+    /// For telling whether two paths are one file. A missing path is its folder's real path plus its name.
     private static func identity(of url: URL) -> String {
         if let real = realpath(url.path, nil) {
             defer { free(real) }
@@ -205,9 +198,7 @@ enum HarnessConfig {
         return String(cString: real) + "/" + url.lastPathComponent
     }
 
-    /// File names in `directory` ending in `suffix`. Only the directory is listed; no file is opened.
-    /// At most `maxFileNames` entries are looked at, matching or not, so a folder with millions of
-    /// other files is not walked to its end.
+    /// Lists names only. Stops after `maxFileNames` entries, matching or not, so a huge folder is not walked.
     private static func names(in directory: URL, suffix: String) -> [String] {
         guard let dir = opendir(directory.path) else { return [] }
         defer { closedir(dir) }
@@ -236,8 +227,6 @@ enum HarnessConfig {
         let rpc: CodexRPC
         do { rpc = try CodexRPC(codex: codex, home: home, overall: codexLimit) } catch { return fail(noAnswer, "could not start codex app-server") }
         defer { rpc.close() }
-        // A line that is not JSON (a number Foundation cannot hold, such as 1e400) fails the read at
-        // once. Skipped, it would leave the call waiting for a reply that never parses.
         rpc.rejectsUnparseableLines = true
 
         let config: [String: Any]
@@ -261,14 +250,13 @@ enum HarnessConfig {
         return emit(snapshot, tooLargeExit: noAnswer)
     }
 
-    /// True only when the path is known not to exist (a dangling link included). A path that cannot
-    /// be checked for another reason, such as a folder with no search permission, is not missing.
+    /// True only when the path is known not to exist, a dangling link included. Not when it cannot be
+    /// checked, as in a folder with no search permission.
     static func isMissing(_ path: String) -> Bool {
         var info = stat()
         return stat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
-    /// The names the catalog's `fileNames` rows ask for, from the Codex home.
     private static func codexFileNames(home: URL) -> [String: [String]] {
         var found: [String: [String]] = [:]
         for row in HarnessCatalog.all where row.harness == .codex {
@@ -286,8 +274,7 @@ enum HarnessConfig {
         }
     }
 
-    /// The first executable codex, as `CodexInstaller.findCodex` finds it, without its stderr line:
-    /// a failed read prints one line only.
+    /// `CodexInstaller.findCodex` without its stderr line, since a failed read prints one line only.
     static func locateCodex() -> URL? {
         let env = ProcessInfo.processInfo.environment
         return CodexLocator.resolve(environment: env, home: Installer.home,

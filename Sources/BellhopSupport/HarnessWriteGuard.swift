@@ -1,14 +1,10 @@
 import Foundation
 
-// The write guard for harness settings. Every write, for both harnesses, goes through `plan`, and
-// the hook writes nothing `plan` did not return. Pure: it reads a request, a fresh snapshot and
-// the catalog, and opens nothing.
+// Every harness settings write goes through `plan`, and the hook writes only what it returns. No I/O.
 //
-// There are two checks on purpose. `plan` validates a request against the row and the fresh
-// choices; `permits` then checks the finished edit against a list of exact (harness, key path,
-// operation, value) entries that does not consult the catalog. A row someone adds to the table
-// later is therefore refused until an entry is added here too, and an edit that no entry names
-// (an unlisted key, one segment more or fewer, another operation, another type) never passes.
+// There are two checks on purpose: `plan` validates against the row and fresh choices, then `permits`
+// checks the edit against exact (harness, path, operation, value) entries without the catalog. So a new
+// catalog row is refused until it has an entry here, as is any other key, depth, operation or type.
 
 public struct HarnessEdit: Equatable, Sendable {
     public let path: [String]
@@ -46,8 +42,7 @@ public struct HarnessAllowedEdit: Equatable, Sendable {
 }
 
 public enum HarnessWriteGuard {
-    /// The edit a request asks for, or the one reason it is refused. Checks run in order and the
-    /// first that applies ends it.
+    /// Checks run in order, and the first that fails is the refusal.
     public static func plan(_ request: HarnessWriteRequest, fresh: HarnessSnapshot,
                             catalog: [HarnessSetting] = HarnessCatalog.all) -> Result<HarnessEdit, HarnessRefusal> {
         guard request.harness == fresh.harness else { return .failure(.malformed) }
@@ -91,9 +86,8 @@ public enum HarnessWriteGuard {
 
     private enum Operation { case set(HarnessValue), unset }
 
-    /// `set` needs a value. `unset` takes none, and needs a way to remove the key: the row's
-    /// `unsetName`, or a toggle side that removes. A toggle with no `set` side to offer cannot be set.
-    /// Anything else, `add` and `remove` included, is not an operation of a row that has a choice.
+    /// `unset` takes no value and needs `unsetName` or a toggle side that removes. `set` needs a value,
+    /// and on a toggle a side that writes. `add`, `remove` and anything else are refused.
     private static func operation(of request: HarnessWriteRequest, write: HarnessWrite) -> Operation? {
         switch write.options {
         case .members:
@@ -123,9 +117,8 @@ public enum HarnessWriteGuard {
         }
     }
 
-    /// A row with a member in its path needs a valid member, and a row without one takes none.
-    /// A row that never creates a member also needs the member to be one the user's own file holds: the
-    /// snapshot merges project files too, and a member only they have would be created in the user's file.
+    /// A member is required for an `each` path and refused otherwise. A row that never creates one needs
+    /// it in the user's own file, since the snapshot also merges project files.
     private static func instanceIsValid(_ instance: String?, for setting: HarnessSetting, write: HarnessWrite,
                                         in snapshot: HarnessSnapshot) -> Bool {
         guard setting.path.contains(.each) else { return instance == nil }
@@ -147,9 +140,8 @@ public enum HarnessWriteGuard {
         return result
     }
 
-    /// Requirements, read straight from the snapshot and not through the choices, so a row whose
-    /// choices forgot to narrow still cannot write a value an admin ruled out. A nil list
-    /// restricts nothing.
+    /// Read from the snapshot, not the choices, so a row that forgot to narrow still cannot write a value
+    /// an admin ruled out. A nil list restricts nothing.
     private static func violatesRequirements(_ path: [String], _ value: HarnessValue, harness: Harness,
                                              in snapshot: HarnessSnapshot) -> Bool {
         guard harness == .codex, let requirements = snapshot.requirements, case .string(let text) = value else {
@@ -241,9 +233,9 @@ public enum HarnessWriteGuard {
     private static let tokenWindows = [100_000, 150_000, 200_000, 300_000, 400_000, 500_000, 750_000]
     private static let setOrRemove: Set<HarnessEditOp> = [.set, .remove]
 
-    /// Every key Bellhop may write, and nothing else. Claude's `bypassPermissions` and `dontAsk`,
-    /// every `env` member but one, and Codex's `approval_policy`, `sandbox_mode` and
-    /// `default_permissions` are not here: those paths are refused with any value and any operation.
+    /// Every key Bellhop may write. `permissions.defaultMode` (so never `bypassPermissions` or `dontAsk`),
+    /// all `env` members but one, and Codex's `approval_policy`, `sandbox_mode` and `default_permissions`
+    /// are absent, so refused with any value and operation.
     public static let allowed: [HarnessAllowedEdit] = [
         // Claude Code
         claude(["model"], setOrRemove, .modelID),
@@ -280,7 +272,6 @@ public enum HarnessWriteGuard {
 }
 
 private extension HarnessSide {
-    /// True when choosing this side writes a value; false when it removes the key or is not offered.
     var writesValue: Bool {
         if case .write = self { return true }
         return false

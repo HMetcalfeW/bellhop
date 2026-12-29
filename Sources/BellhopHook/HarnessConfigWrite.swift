@@ -2,23 +2,20 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// `bellhop-hook harness-config write '<one JSON request>'`: one guarded change to a harness's own
-/// settings, answered with one JSON `HarnessWriteResult`.
+/// `bellhop-hook harness-config write '<JSON request>'`: one guarded change to a harness's settings.
 ///
-/// Nothing here decides what may be written. `HarnessWriteGuard.plan` turns the request into an edit
-/// from a fresh read, and `permits` checks that edit once more right before any byte moves. A request
-/// carries no path, so the file's text, a reply and a secret (a Claude `env` block, a hook command, a
-/// Codex MCP server's `env` and headers) are never printed: every outcome is a status, a reason and a
-/// fixed phrase, and Codex's own error text is not repeated because it can quote what it parsed.
+/// `HarnessWriteGuard.plan` decides the edit from a fresh read and `permits` checks it again before any
+/// byte moves. A request carries no path. File text, Codex replies, secrets and Codex's error text (it
+/// can quote the config) are never printed. A result holds only a status, a reason, fixed phrases, the
+/// file's name and version, and the overriding layer and value.
 ///
-///   stdout  the result (exit 0 for `ok` and `overridden`, exit 1 for every other status); nothing for exit 2
-///   stderr  one fixed line when the status is `failed` or `backupFailed`, or the exit is 2
-///   exit    0 written (or already so); 1 refused or failed, with nothing written unless the status says
-///           `failed` after a Codex write was sent; 2 not exactly one argument
+///   stdout  the result; nothing for exit 2
+///   stderr  one fixed line for `failed`, `backupFailed` or exit 2
+///   exit    0 written or already so (`ok`, `overridden`); 1 refused or failed, with nothing written
+///           unless it is `failed` after a Codex write was sent; 2 not exactly one argument
 ///
-/// Claude's file is edited as text, so every byte outside the one value stays as it was, and the result
-/// is checked against the tokenizer's own parse before it replaces the file. Codex's file is written
-/// only through its app-server, which keeps comments and refuses a value it cannot validate.
+/// Claude's file is edited as text, changing only the one value, and checked by parse before it is
+/// replaced. Codex's is written only through its app-server, which keeps comments and validates values.
 enum HarnessConfigWrite {
     /// The whole Codex exchange, handshake included.
     static let codexLimit: TimeInterval = 20
@@ -66,7 +63,6 @@ enum HarnessConfigWrite {
 
     private static func failed(_ phrase: String) -> Outcome { Outcome("failed", note: phrase) }
 
-    /// Each refusal the guard names has one status.
     private static func outcome(for refusal: HarnessRefusal) -> Outcome {
         switch refusal {
         case .staleOption: return Outcome("invalid", reason: refusal)
@@ -79,17 +75,13 @@ enum HarnessConfigWrite {
         HarnessCatalog.all.first { $0.id == request.id && $0.harness == request.harness }
     }
 
-    /// True when the row never creates a member and the request's member is not one the user's own
-    /// file holds. The guard checks a member against the merged snapshot, which also holds project
-    /// files, so without this a member that exists only in a project's file would be created in the
-    /// user's file.
+    /// For a row that never creates a member: the merged snapshot also holds project files' members, and
+    /// writing one of those would create it in the user's file.
     private static func needsMemberInUserFile(_ request: HarnessWriteRequest) -> Bool {
         guard let setting = setting(request), setting.path.contains(.each) else { return false }
         return setting.write?.existingMembersOnly == true
     }
 
-    /// How many leading segments of the edit's path must already be in the file: through the member for a
-    /// row that never creates one, none otherwise.
     private static func existingDepth(of request: HarnessWriteRequest) -> Int {
         guard needsMemberInUserFile(request), let split = setting(request)?.path.firstIndex(of: .each) else { return 0 }
         return split + 1
@@ -117,8 +109,7 @@ enum HarnessConfigWrite {
         let document = before ?? Data()
         let after: Data
         do {
-            // The editor matches the file's raw keys, so a member that is not there under its own name
-            // is never created, whatever the readings made of it.
+            // The editor matches exact keys, so a member absent under its own name is never created.
             after = try JSONTextEdit.apply(change, at: edit.path, to: document, existing: existingDepth(of: request))
         } catch let failure as JSONTextEdit.Failure {
             if failure == .missing { return Outcome("refused", reason: .badInstance) }
@@ -150,7 +141,6 @@ enum HarnessConfigWrite {
         }
     }
 
-    /// The row's value in the user's file alone, as a layer on its own would read.
     private static func userFileHolds(_ request: HarnessWriteRequest, in data: Data?) -> Bool {
         guard let member = request.instance else { return false }
         let user = ClaudeSettingsProjection.readings(layers: [(.user, data)], fileNames: [:]).readings
@@ -214,9 +204,8 @@ enum HarnessConfigWrite {
 
     private enum Reread { case same, changed, unreadable }
 
-    /// The target's bytes against the ones the edit was made from. Claude Code takes no lock on its
-    /// file, so a write is compared twice, before the backup and after it, and a change made by
-    /// someone else in between is refused rather than merged over.
+    /// Claude Code takes no lock, so the file is compared with the bytes the edit came from both before and
+    /// after the backup, and a change in between is refused.
     private static func reread(_ target: URL, expecting before: Data?) -> Reread {
         switch HarnessConfig.readSettings(target) {
         case .missing: return before == nil ? .same : .changed
@@ -232,7 +221,6 @@ enum HarnessConfigWrite {
         case .changed: return .conflict
         case .unreadable: return .failed("the settings file cannot be read")
         }
-        // A missing file has nothing to keep or back up.
         if let before, !keepOriginalAndBackUp(target, bytes: before) { return .backupFailed }
         holdAfterBackup()
         switch reread(target, expecting: before) {
@@ -244,11 +232,9 @@ enum HarnessConfigWrite {
         return .written
     }
 
-    /// A test seam, compiled into debug builds only, which is what `scripts/test-hook.sh` runs: with
-    /// `BELLHOP_HOME` set (a temp home) and `BELLHOP_HARNESS_WRITE_HOLD` naming a file, the write marks
-    /// `<file>.held` and waits for `<file>` to exist, so a test can change the settings between the backup
-    /// and the last comparison. A release build has no such pause, so no environment the app passes on can
-    /// stall a write, and the marker is made exclusively, so it never truncates a file that is already there.
+    /// Test seam for `scripts/test-hook.sh`, in debug builds only so no environment can stall a release
+    /// write. With `BELLHOP_HOME` set it creates `<file>.held`, exclusively so nothing is truncated, then
+    /// waits for `<file>` (named by `BELLHOP_HARNESS_WRITE_HOLD`) before the last comparison.
     private static func holdAfterBackup() {
         #if DEBUG
         let env = ProcessInfo.processInfo.environment
@@ -262,10 +248,9 @@ enum HarnessConfigWrite {
         #endif
     }
 
-    /// The file as it stood before Bellhop first changed it, kept beside it for good, and then one of
-    /// the rotating backups. The original is made with an exclusive create, so it is never rewritten, and
-    /// its name has no stamp, so the rotation never prunes it. An existing original that is not a plain
-    /// file counts as failing: a write must not go ahead with no real copy of what it replaces.
+    /// Keeps the file as it was before Bellhop's first change (created exclusively, never rewritten, and
+    /// unstamped so rotation never prunes it), then a rotating backup. An original that is not a plain file
+    /// counts as failing: a write must not go ahead without a real copy.
     private static func keepOriginalAndBackUp(_ target: URL, bytes: Data) -> Bool {
         let original = target.deletingLastPathComponent()
             .appendingPathComponent(target.lastPathComponent + ".bellhop-original")
@@ -308,9 +293,8 @@ enum HarnessConfigWrite {
         }
     }
 
-    /// `data` through a temporary file in the same folder and a rename, so a reader sees the old file
-    /// or the new one and never half of either. The new file has the old one's mode, or 0600 for a new
-    /// file. `target` is the file a link points at, so the link stays.
+    /// Temp file and rename, so a reader never sees half a file. Keeps the old mode, else 0600. `target` is
+    /// already resolved, so a symlink stays.
     private static func replace(_ target: URL, with data: Data) -> Bool {
         let directory = target.deletingLastPathComponent()
         let mode = modeOf(target) ?? 0o600
@@ -337,8 +321,8 @@ enum HarnessConfigWrite {
     private static func writeCodex(_ request: HarnessWriteRequest, folder: String?) -> Outcome {
         guard let codex = HarnessConfig.locateCodex() else { return failed("no codex program found") }
         let home = CodexInstaller.codexHome
-        // Starting the app-server makes the home and its databases, and a page that opened over no
-        // Codex home has nothing to write to.
+        // Starting the app-server would create the Codex home and its
+        // databases, so never start it without one.
         if HarnessConfig.isMissing(home.path) { return failed("there is no codex home to write to") }
         let rpc: CodexRPC
         do { rpc = try CodexRPC(codex: codex, home: home, overall: codexLimit) } catch {
@@ -388,9 +372,8 @@ enum HarnessConfigWrite {
         }
     }
 
-    /// The projection of what Codex says now. The calls beyond `config/read` are made only when the
-    /// row's choices or the guard need them, and any of them failing fails the write: a guard that
-    /// cannot see the models, the profiles or the requirements cannot vouch for the value.
+    /// Calls past `config/read` are made only when needed, and any failure fails the write, because the guard
+    /// cannot vouch for a value it cannot check.
     private static func freshSnapshot(_ rpc: CodexRPC, config: [String: Any], request: HarnessWriteRequest,
                                       folder: String?) throws -> HarnessSnapshot {
         var models: [[String: Any]] = []
@@ -415,8 +398,7 @@ enum HarnessConfigWrite {
         return snapshot
     }
 
-    /// The member is a table in the user layer of the reply, not only in the merged config: the merged
-    /// config also holds project layers, and a write must not create the member in the user's file.
+    /// The user layer, not the merged config: a project's member must not be created in the user's file.
     private static func userLayerHolds(_ request: HarnessWriteRequest, row: HarnessSetting,
                                        in config: [String: Any]) -> Bool {
         guard let member = request.instance, let split = row.path.firstIndex(of: .each),
@@ -434,9 +416,7 @@ enum HarnessConfigWrite {
         return false
     }
 
-    /// One edit as `config/batchWrite` takes it. A member in the path is a quoted segment, as the hook
-    /// keys are; a removal is a null value. The edit's own path is the row's path with the member filled
-    /// in, so the two line up segment by segment.
+    /// A `config/batchWrite` edit: the member segment is quoted and a removal is null.
     private static func codexEdit(_ edit: HarnessEdit, row: HarnessSetting) -> [String: Any]? {
         guard row.path.count == edit.path.count else { return nil }
         let segments = zip(row.path, edit.path).map { part, segment -> String in
@@ -455,11 +435,10 @@ enum HarnessConfigWrite {
         return ["keyPath": segments.joined(separator: "."), "mergeStrategy": "replace", "value": value]
     }
 
-    /// Fixed phrases for a value Codex refused: its own message is not used.
+    /// Never Codex's own message.
     private static func codexFailure(_ error: Error) -> Outcome {
         guard case .configWrite(let code, _)? = error as? CodexRPCError else {
-            // A timeout or a closed connection after the request went out leaves the outcome unknown;
-            // the app reads again.
+            // After a timeout or closed connection the outcome is unknown. The app reads again.
             return failed(HarnessConfig.reason(error))
         }
         switch code {
@@ -472,9 +451,8 @@ enum HarnessConfigWrite {
         }
     }
 
-    /// `beaten` is the higher layer the fresh read shows for the row. The write itself carries no folder, so
-    /// Codex's own `okOverridden` can name only a layer it knows without one, and a plain `ok` is checked
-    /// against the layers the folder's read held.
+    /// The write carries no folder, so Codex's `okOverridden` cannot name a project layer. `beaten`, from
+    /// the folder's read, covers a plain `ok`.
     private static func codexResult(_ reply: [String: Any], beaten: (HarnessLayer, HarnessValue)?) -> Outcome {
         var outcome = Outcome("ok")
         outcome.result.file = "config.toml"
@@ -507,8 +485,7 @@ enum HarnessConfigWrite {
         }
     }
 
-    /// Only a string, an integer or a boolean is passed on, and a string is cut and stripped of control
-    /// characters as the snapshot's are.
+    /// Only a string, integer or boolean, with strings cleaned as the snapshot's are.
     private static func harnessValue(_ raw: Any?) -> HarnessValue? {
         if let text = raw as? String { return .string(clean(text)) }
         guard let number = raw as? NSNumber else { return nil }

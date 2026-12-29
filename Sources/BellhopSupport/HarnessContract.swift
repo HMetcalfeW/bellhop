@@ -1,8 +1,7 @@
 import Foundation
 
-// The contract between the app and `bellhop-hook harness-config`. Types and
-// their JSON only: the hook fills them in, the app decodes them, and neither side shares more.
-// Nil optionals are omitted from the JSON, and `HarnessValue` and the request are Codable by hand.
+// The app's contract with `bellhop-hook harness-config`: types and their JSON, nothing else
+// shared. Nil optionals are omitted.
 
 public enum HarnessContract {
     /// The most a snapshot may be, and the app refuses a larger one.
@@ -10,8 +9,7 @@ public enum HarnessContract {
     /// The most a write request may be; the hook answers a larger one `malformed`.
     public static let maxRequestBytes = 16 * 1024
 
-    /// The only texts the hook sends for a value Codex refused. Codex's own message is never relayed, so the
-    /// app and its tests name these and not copies.
+    /// The only texts sent for a value Codex refused, as its own message is never relayed.
     public static let codexValueRefused = "Codex did not accept that value."
     public static let codexSettingUnknown = "Codex does not know that setting."
     public static let codexSettingNotFound = "Codex could not find that setting."
@@ -37,9 +35,8 @@ private struct ContractKey: CodingKey {
 
 // MARK: - HarnessValue
 
-/// Written as an object with exactly one member: `{"string":"x"}`, `{"int":3}`, `{"bool":true}`,
-/// `{"list":["a"]}`, `{"count":3}`, `{"present":true}`. Decoding accepts exactly one member with the
-/// JSON type shown, so `{"int":true}`, `{"bool":1}`, two members and an unknown member all fail.
+/// One member naming the type, such as `{"string":"x"}`, `{"int":3}`, `{"list":["a"]}` or `{"present":true}`.
+/// Decoding refuses a wrong JSON type (`{"bool":1}`), a second member and an unknown one.
 extension HarnessValue: Codable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: ContractKey.self)
@@ -217,8 +214,7 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
         self.blind = blind
     }
 
-    /// The snapshot the app accepts, or nil: at most 1 MB, a JSON object that decodes, `v` 1, and
-    /// the harness the app asked for.
+    /// Nil unless at most 1 MB, decodable, `v` 1 and for `harness`.
     public static func decode(_ data: Data, expecting harness: Harness) -> HarnessSnapshot? {
         guard data.count <= HarnessContract.maxSnapshotBytes,
               let snapshot = try? JSONDecoder().decode(HarnessSnapshot.self, from: data),
@@ -233,10 +229,9 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
 
 // MARK: - Write
 
-/// Decoded strictly: a member that is not one of the eight below (`path`, `filePath` and `keyPath`
-/// included), a missing `v`, `harness`, `id`, `op` or `version`, a member of the wrong JSON type,
-/// and a `v` other than 1 each fail. The request carries no path: the guard builds it from the
-/// catalog row.
+/// Decoded strictly: an unknown member (`path`, `filePath` and `keyPath` included), a missing `v`,
+/// `harness`, `id`, `op` or `version`, a wrong type or a `v` other than 1 fails. No path is sent, as the
+/// guard builds it from the catalog row.
 public struct HarnessWriteRequest: Codable, Equatable, Sendable {
     public var v: Int                        // 1
     public var harness: Harness
@@ -286,7 +281,7 @@ public struct HarnessWriteRequest: Codable, Equatable, Sendable {
         cwd = try container.decodeIfPresent(String.self, forKey: key(.cwd))
     }
 
-    /// The request in an argument of at most 16 KB that decodes strictly, or nil (`malformed`).
+    /// Nil is refused as `malformed`.
     public static func decode(_ data: Data) -> HarnessWriteRequest? {
         guard data.count <= HarnessContract.maxRequestBytes else { return nil }
         return try? JSONDecoder().decode(HarnessWriteRequest.self, from: data)
@@ -301,7 +296,7 @@ public struct HarnessWriteResult: Codable, Equatable, Sendable {
     public var v: Int
     public var status: String                // ok, overridden, refused, conflict, unparsable, invalid, readonly, backupFailed, failed
     public var reason: HarnessRefusal?       // the guard's refusal, by name
-    public var message: String?              // Codex's own message for an invalid value, cut to 160 characters
+    public var message: String?              // for a value Codex refused: one of `codexRefusalPhrases`
     public var overriddenBy: HarnessLayer?
     public var effective: HarnessValue?
     public var file: String?                 // the file's name: "settings.json" or "config.toml"

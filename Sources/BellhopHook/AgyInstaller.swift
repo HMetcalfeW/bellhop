@@ -1,20 +1,18 @@
 import BellhopSupport
 import Foundation
 
-/// Adds or removes Bellhop's named hook, `"bellhop"`, in `~/.gemini/config/hooks.json`, the file
-/// Antigravity CLI reads for the user. Every other hook and key stays as it was, and a backup is
-/// written before any change. A project's `.agents/hooks.json` is never touched.
+/// Adds or removes the `"bellhop"` hook in `~/.gemini/config/hooks.json`. Other hooks and keys stay, a
+/// backup comes first, and a project's `.agents/hooks.json` is never touched.
 ///
-/// Status codes: 0 installed as this binary writes it, 1 not installed (no such name, or the name is
-/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json could not be read, parsed
-/// or changed (nothing is touched when it is unreadable or unparseable), 6 (`agy-install` only) the
-/// name `"bellhop"` is somebody else's, which no repair can change.
+/// Status: 0 installed as this binary writes it, 1 not installed (no such name, or someone else's),
+/// 2 ours but different, 5 could not read, parse or change (an unreadable or unparseable file is left
+/// alone), 6 (`agy-install` only) the name is someone else's, which no repair can change.
 enum AgyInstaller {
     static let hookName = "bellhop"
 
-    /// `PreToolUse` is left out on purpose: Antigravity reads its reply as a decision that defaults to
-    /// allow, so a hook registered there could skip the agent's own approval prompt. `PostInvocation`
-    /// is left out because it fires on every model call and Bellhop would drop it.
+    /// No `PreToolUse`: Antigravity reads its reply as a decision that defaults to allow, which could
+    /// skip its approval prompt. No `PostInvocation`: it fires on every
+    /// model call and Bellhop would drop it.
     static var canonical: [String: Any] {
         let handler: [String: Any] = ["type": "command", "command": Installer.command(arguments: "agy"), "timeout": 5]
         return [
@@ -30,12 +28,10 @@ enum AgyInstaller {
     /// nil when the file cannot be read or is not a JSON object; an absent or empty file is `[:]`.
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
 
-    /// Why a command stopped before reading a document, and the exit status it ends with.
     private struct Stop: Error { let status: Int32 }
 
-    /// The document in hooks.json for a command to work on. An unparseable or unreadable file stops
-    /// the command (5), printing why. With `lenient` (`uninstall-all`), an unparseable file that never
-    /// mentions the hook binary is left alone and the command ends with 0.
+    /// Unreadable or unparseable stops with 5. `lenient` (`uninstall-all`) instead ends with 0 for an
+    /// unparseable file that never mentions the hook binary.
     private static func loadDocument(lenient: Bool = false) -> Result<[String: Any], Stop> {
         if Installer.existsUnreadable(hooksURL) {
             print("Could not read \(hooksURL.path); not touching it.")
@@ -51,10 +47,8 @@ enum AgyInstaller {
 
     // MARK: Ownership
 
-    /// A named hook is Bellhop's when it has at least one handler and every handler runs this
-    /// program (this app path or another's, by the same strict rule as every installer). Handlers
-    /// sit directly in an event's list (`SessionStart`) or inside a group (`PostToolUse`); anything
-    /// else under the name counts as a handler that is not ours.
+    /// Ours when it has a handler and every one passes `Installer.isOurs`. Handlers sit in an event's
+    /// list or in a group, and anything else under the name counts as somebody else's.
     static func isOurs(_ entry: Any?) -> Bool {
         guard let entry = entry as? [String: Any] else { return false }
         var handlers: [Any] = []
@@ -130,10 +124,8 @@ enum AgyInstaller {
         return 0
     }
 
-    /// A file that held only Bellhop's entry goes entirely: an empty `{}` left behind, with a backup of
-    /// a file that held nothing of the user's, is clutter. No backup is made first, because the
-    /// copy would hold only Bellhop's own entry. A symlink is never removed (that would delete
-    /// the link, or the file it points at); the caller writes an empty object through it instead.
+    /// Removes a file that held only our entry, with no backup since it would hold nothing else. Never
+    /// a symlink, because that would delete the user's link: the caller writes `{}` through it instead.
     private static func removeEmptyFile() -> Int32 {
         do {
             try FileManager.default.removeItem(at: hooksURL)
@@ -149,8 +141,7 @@ enum AgyInstaller {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
-    /// Writes `doc` unless it already equals what is on disk; backs the old file up first.
-    /// Returns false (after printing why) when the write could not be done.
+    /// Skips an unchanged `doc` and backs up first. False, after printing why, when it cannot write.
     private static func write(_ doc: [String: Any], over existing: [String: Any]) -> Bool {
         if NSDictionary(dictionary: doc).isEqual(to: existing) { return true }
         guard let failure = ConfigFile.writeObject(

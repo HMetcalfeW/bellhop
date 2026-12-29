@@ -49,8 +49,9 @@ enum TaskCommand {
         guard argv.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
         argv.append(nil)
 
-        // Keep the shell’s foreground process group and standard streams. Forward terminal
-        // interrupts to the CLI through the group and keep the launcher alive to reap it.
+        // Keep the shell’s foreground process group and standard streams, so terminal
+        // interrupts reach the CLI. Block them here: the
+        // launcher has to stay alive to reap it.
         var terminalSignals = sigset_t()
         sigemptyset(&terminalSignals)
         sigaddset(&terminalSignals, SIGINT)

@@ -1,11 +1,9 @@
 import Foundation
 
-/// Claude's model aliases and the family rule, shared by the New Task model picker (in the app target,
-/// which `BellhopSupport` cannot see) and the harness catalog's Claude model choices, so the two
-/// cannot disagree about which IDs an alias stands for.
+/// Shared by the New Task picker and the harness catalog, so they agree
+/// on which IDs an alias stands for.
 public enum ClaudeModelAliases {
-    /// Claude Code has no command that lists models, so these are the documented aliases, in the
-    /// order the picker lists them.
+    /// Claude Code cannot list models, so these are the documented aliases, in picker order.
     public static let aliases = ["opus", "sonnet", "haiku", "fable"]
 
     /// The alias itself, or `<family>` of a `claude-<family>-…` ID whose family is an alias; else nil.

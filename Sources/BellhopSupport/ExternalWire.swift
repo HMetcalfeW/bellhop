@@ -1,6 +1,5 @@
 import Foundation
 
-/// Wire kinds carried by `bellhop.external.v1` notices.
 public enum ExternalNoticeKind: String, CaseIterable, Codable, Hashable, Sendable {
     case readyToMerge = "ready_to_merge"
     case reviewPassed = "review_passed"
@@ -17,14 +16,13 @@ public enum ExternalNoticeKind: String, CaseIterable, Codable, Hashable, Sendabl
     case info = "info"
 }
 
-/// Urgency levels carried by `bellhop.external.v1` notices.
 public enum ExternalNoticeUrgency: String, CaseIterable, Codable, Hashable, Sendable {
     case done
     case attention
     case error
 }
 
-/// Frozen behavioral metadata for each legal `(kind, urgency)` pair.
+/// Frozen per `(kind, urgency)` pair.
 public struct ExternalNoticeBehavior: Equatable, Hashable, Sendable {
     public let kind: ExternalNoticeKind
     public let urgency: ExternalNoticeUrgency
@@ -49,8 +47,7 @@ public struct ExternalNoticeBehavior: Equatable, Hashable, Sendable {
         self.ntfyMessage = ntfyMessage
     }
 
-    /// True only for passive `done` notices (`closed/done`, `stale_head/done`, `info/done`)
-    /// that may be evicted ahead of actionable notices when the global cap is reached.
+    /// True for passive `done` notices, which may be evicted first when the global cap is reached.
     public var isNonActionableForEviction: Bool {
         urgency == .done && !alertEligible
     }
@@ -67,7 +64,7 @@ public struct ExternalNoticeBehavior: Equatable, Hashable, Sendable {
     }
 }
 
-/// Frozen `ok: false` wire error codes returned by the external bus.
+/// Frozen wire values.
 public enum ExternalWireErrorCode: String, CaseIterable, Codable, Hashable, Sendable, Error {
     case rateLimited = "rate_limited"
     case timeout = "timeout"
@@ -84,7 +81,7 @@ public enum ExternalWireErrorCode: String, CaseIterable, Codable, Hashable, Send
     case malformedJSON = "malformed_json"
 }
 
-/// Validated, sanitized notice item decoded from a `bellhop.external.v1` snapshot frame.
+/// Validated and sanitized when it comes from `decodeFrame`.
 public struct ExternalNotice: Equatable, Hashable, Sendable {
     public let id: String
     public let eventID: String
@@ -134,7 +131,6 @@ public struct ExternalNotice: Equatable, Hashable, Sendable {
     }
 }
 
-/// Decoded `bellhop.external.v1` request frame.
 public enum ExternalWireFrame: Equatable, Hashable, Sendable {
     case ping(source: String)
     case snapshot(source: String, notices: [ExternalNotice])
@@ -147,7 +143,7 @@ public enum ExternalWireFrame: Equatable, Hashable, Sendable {
     }
 }
 
-/// Bounded chunk accumulator for one EOF-delimited `bellhop.external.v1` request frame.
+/// One request frame, ended by EOF.
 public struct ExternalWireFrameBuffer: Sendable {
     private var data: Data
 
@@ -157,8 +153,7 @@ public struct ExternalWireFrameBuffer: Sendable {
 
     public var byteCount: Int { data.count }
 
-    /// Appends `chunk`, throwing `.oversize` immediately without mutating the buffer if
-    /// the total would exceed `ExternalWire.maxFrameBytes`.
+    /// Throws `.oversize`, leaving the buffer unchanged, past `ExternalWire.maxFrameBytes`.
     public mutating func append(_ chunk: Data) throws {
         guard chunk.count <= ExternalWire.maxFrameBytes - data.count else {
             throw ExternalWireErrorCode.oversize
@@ -166,21 +161,16 @@ public struct ExternalWireFrameBuffer: Sendable {
         data.append(chunk)
     }
 
-    /// Decodes the accumulated bytes on EOF.
     public func finish(effectiveNowUnix: Int64) throws -> ExternalWireFrame {
         try ExternalWire.decodeFrame(data, effectiveNowUnix: effectiveNowUnix)
     }
 }
 
-/// Compact newline-terminated ACK reply for `bellhop.external.v1`.
 public enum ExternalWireAck: Equatable, Hashable, Sendable {
     case pingOK
     case snapshotOK(accepted: Int)
     case rejected(ExternalWireErrorCode)
 
-    /// Encodes a single compact UTF-8 JSON line terminated with `\n`.
-    ///
-    /// For `.snapshotOK(accepted:)`, `accepted` must be in `0...ExternalWire.maxNoticesPerSnapshot`.
     public func encodeLine() -> Data {
         let text: String
         switch self {
@@ -198,7 +188,6 @@ public enum ExternalWireAck: Equatable, Hashable, Sendable {
         return Data(text.utf8)
     }
 
-    /// Decodes a single `\n`-terminated ACK line with strict RFC 8259 and schema validation.
     public static func decodeLine(_ data: Data) throws -> ExternalWireAck {
         guard data.count <= ExternalWire.maxAckBytes else {
             throw ExternalWireErrorCode.oversize
@@ -251,8 +240,6 @@ public enum ExternalWireAck: Equatable, Hashable, Sendable {
     }
 }
 
-/// Constants, legal-pair metadata, strict frame decoder, and deterministic frame encoder
-/// for the `bellhop.external.v1` contract.
 public enum ExternalWire: Sendable {
     public static let schemaVersion = "bellhop.external.v1"
     public static let maxFrameBytes = 16_384
@@ -270,7 +257,6 @@ public enum ExternalWire: Sendable {
     public static let maxIDLength = 200
     public static let maxEventIDLength = 64
 
-    /// The 15 legal `(kind, urgency)` pairs in canonical table order.
     public static let legalPairs: [(ExternalNoticeKind, ExternalNoticeUrgency)] = [
         (.readyToMerge, .attention),
         (.reviewPassed, .done),
@@ -289,7 +275,6 @@ public enum ExternalWire: Sendable {
         (.info, .error),
     ]
 
-    /// Returns the behavior metadata for `(kind, urgency)`, or `nil` for illegal pairs.
     public static func behavior(
         for kind: ExternalNoticeKind,
         urgency: ExternalNoticeUrgency
@@ -441,7 +426,7 @@ public enum ExternalWire: Sendable {
         "detail", "worktree", "url", "expires_at_unix", "reconcile",
     ]
 
-    /// Decodes and validates a single `bellhop.external.v1` frame with deterministic error precedence.
+    /// The order of the checks decides which error code wins.
     public static func decodeFrame(_ data: Data, effectiveNowUnix: Int64) throws -> ExternalWireFrame {
         guard data.count <= maxFrameBytes else {
             throw ExternalWireErrorCode.oversize
@@ -498,7 +483,7 @@ public enum ExternalWire: Sendable {
         return .snapshot(source: source, notices: notices)
     }
 
-    /// Encodes `frame` as deterministic compact UTF-8 JSON with sorted keys and unescaped slashes.
+    /// Deterministic: keys are written by hand, in sorted order.
     public static func encodeFrame(_ frame: ExternalWireFrame) -> Data {
         var out = String()
         switch frame {
@@ -745,8 +730,7 @@ public enum ExternalWire: Sendable {
 
 // MARK: - Strict RFC 8259 UTF-8 JSON Parser
 
-/// Exact UTF-8 byte key for JSON object members so duplicate-key detection and member lookup
-/// compare decoded Unicode code point sequences without Swift `String` canonical equivalence.
+/// Compared by bytes, because Swift `String` treats canonically equivalent names as one.
 private struct JSONKey: Hashable, ExpressibleByStringLiteral, Sendable {
     let bytes: [UInt8]
 
@@ -778,7 +762,7 @@ private struct StrictJSONParser {
 
     static func parse<S: Sequence>(_ data: S) throws -> StrictJSONValue where S.Element == UInt8 {
         let bytes = Array(data)
-        // Reject UTF-8 BOM explicitly before strict UTF-8 validation.
+        // No BOM.
         if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
             throw ExternalWireErrorCode.malformedJSON
         }

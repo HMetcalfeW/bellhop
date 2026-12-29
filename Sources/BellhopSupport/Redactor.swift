@@ -1,12 +1,10 @@
 import Foundation
 
-/// Finds secrets in text that may leave the Mac. Pure. A hit never gets masked and
-/// sent: the caller makes the request Mac-only, so the masked text here is for display and
-/// logs, and `hits` is the signal that matters.
+/// Finds secrets in text that may leave the Mac. Pure. A hit is never masked and sent: the caller keeps the
+/// request Mac-only, so `hits` is the signal and the masked text is only for display and logs.
 public enum Redactor {
     public static let mask = "[redacted]"
 
-    /// Compiled once, in `RedactorRules.all` order. Each match is replaced by `mask` and counted.
     private static let patterns: [NSRegularExpression] = RedactorRules.all.map { try! NSRegularExpression(pattern: $0.pattern) }
 
     private static let run = try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{32,}"#)
@@ -44,14 +42,11 @@ public enum Redactor {
         return (out as String, hits)
     }
 
-    /// True exactly when `scrub(text).hits > 0`, without building the masked text. The first rule that matches
-    /// the original text is a hit in `scrub` too (the rules before it left the text alone), and when no rule
-    /// matches, `scrub` reaches its entropy check on the original text. Stopping at the first match matters
-    /// to a caller with a deadline: masking many short matches rewrites the tail of the text each time, which
-    /// grows with the square of the match count.
+    /// Same as `scrub(text).hits > 0` but stops at the first match, for callers with a deadline: masking many
+    /// short matches rewrites the tail each time, quadratic in the match count.
     public static func containsSecret(_ text: String) -> Bool {
-        // Each call below takes a Swift string and would copy it into UTF-16 for the engine, which on text with
-        // non-ASCII characters costs more than the match. One bridged copy serves every rule.
+        // Bridge to UTF-16 once. Each rule would otherwise copy non-ASCII text,
+        // which costs more than the match.
         let ns = NSString(string: text)
         let bridged = ns as String
         let whole = NSRange(location: 0, length: ns.length)
@@ -59,7 +54,7 @@ public enum Redactor {
         return run.matches(in: bridged, range: whole).contains { isSecretRun(ns.substring(with: $0.range)) }
     }
 
-    /// Long, random-looking runs. Replaced back to front so earlier ranges stay valid.
+    /// Replaced back to front so earlier ranges stay valid.
     private static func scrubEntropyRuns(_ out: NSMutableString) -> Int {
         let matches = run.matches(in: out as String, range: NSRange(location: 0, length: out.length))
         var hits = 0
@@ -72,10 +67,8 @@ public enum Redactor {
         return hits
     }
 
-    /// A path is a long run of class characters too (`/` and `-` are in the class), so a
-    /// path-shaped run is judged one segment at a time: a directory name is not a secret.
-    /// A UUID is long, hex and dashed but identifies, it does not authenticate, so UUIDs are
-    /// cut out first (a temp folder named after one is not a secret either).
+    /// A path also matches the run class, so it is judged segment by segment. UUIDs identify and do not
+    /// authenticate, so they are cut out first, folder names included.
     static func isSecretRun(_ run: String) -> Bool {
         let whole = NSRange(location: 0, length: run.utf16.count)
         let candidate = uuid.stringByReplacingMatches(in: run, range: whole, withTemplate: "")

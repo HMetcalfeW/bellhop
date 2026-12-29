@@ -1,10 +1,7 @@
 import Foundation
 
-/// Paths, peer executable expectation and self-alarm limit for `bellhop-hook await` / `codex-await`.
-///
-/// Release builds never honour environment overrides (`BELLHOP_HOME`, `BELLHOP_APP_PATH`,
-/// `BELLHOP_AWAIT_ALARM`). Debug builds honour `BELLHOP_HOME`, and honour `BELLHOP_APP_PATH` and
-/// `BELLHOP_AWAIT_ALARM` only when `BELLHOP_HOME` is non-empty.
+/// Release builds never honour `BELLHOP_HOME`, `BELLHOP_APP_PATH` or `BELLHOP_AWAIT_ALARM`. Debug
+/// builds honour the first, and the other two only when it is non-empty.
 public struct AwaitPaths: Equatable, Sendable {
     public let home: URL
     public let supportDirectory: URL
@@ -12,14 +9,12 @@ public struct AwaitPaths: Equatable, Sendable {
     public let expectedAppPath: String
     public let alarmSeconds: UInt32
 
-    /// The default app executable expected on the other end of the decision socket: `Bellhop`
-    /// beside this binary after resolving symlinks.
+    /// `Bellhop` beside this binary, symlinks resolved.
     public static func defaultExpectedAppPath(executable: URL? = Bundle.main.executableURL) -> String {
         let exe = executable ?? URL(fileURLWithPath: CommandLine.arguments[0])
         return exe.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("Bellhop").path
     }
 
-    /// Resolves the paths and limits for a phone-approval wait.
     public static func resolve(
         isDebug: Bool,
         env: [String: String],

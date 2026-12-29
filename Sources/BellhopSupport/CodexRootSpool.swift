@@ -73,12 +73,12 @@ public enum CodexRootSpool {
 }
 
 public enum CodexSpool {
-    /// `wait` is what the try that found the lock taken was given.
+    /// `wait` is how long the failed try was allowed to wait.
     public enum Failure: Error { case busy(wait: Duration) }
 
     private static let pendingDirectory = ".codex-pending"
-    /// Locked shared by every write, so ids do not wait on each other. A hook or app still running that
-    /// locks it exclusively for its writes, and these, shut each other out.
+    /// Locked shared by every write, so ids do not wait on each other. An older hook or app that is still
+    /// running locks it exclusively, so its writes and these shut each other out.
     private static let folderLock = ".codex-root-spool.lock"
     /// A fixed set: a lock file cannot be removed safely, so one per id would pile up.
     private static let lockSlots: UInt32 = 32
@@ -131,10 +131,9 @@ public enum CodexSpool {
         try save(envelope, at: file, child: worker ? id : nil, with: &workers, wait: .zero)
     }
 
-    /// Applies the deferred events, oldest first. One that fails stays on disk and holds back the later
-    /// ones for its id, so they keep their order; other ids carry on. Throws `busy` if any id was locked,
-    /// else the first other failure. `foundBusy` is a seam for tests, run as an id is found locked, with
-    /// the time that try was given.
+    /// Applies deferred events oldest first. A failed one stays on disk and holds back its id's later ones,
+    /// to keep order. Throws `busy` if any id was locked, else the first other
+    /// failure. `foundBusy` is a test seam.
     public static func recover(in directory: URL, home: URL, foundBusy: (Duration) -> Void = { _ in }) throws {
         let pending = pendingRecords(in: directory).sorted {
             ($0.time, $0.endsSession ? 1 : 0, $0.file.lastPathComponent) <
@@ -281,7 +280,6 @@ public enum CodexSpool {
         try body()
     }
 
-    /// The caller passes the returned descriptor to `unlock`.
     private static func lock(_ file: URL, _ operation: Int32, until deadline: ContinuousClock.Instant,
                              wait: Duration) throws -> Int32 {
         let descriptor = open(file.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)

@@ -3,8 +3,7 @@ import Foundation
 
 /// Reads the process table with `sysctl`. No subprocess, no signal.
 public enum ProcessTree {
-    /// Exact kernel `p_starttime` (`timeval`) of a process, avoiding `Double` rounding and
-    /// sub-second PID-reuse collisions.
+    /// The kernel's `p_starttime`, kept exact so `Double` rounding cannot hide a reused pid.
     public struct KernelStartTime: Hashable, Sendable {
         public let tvSec: Int64
         public let tvUsec: Int32
@@ -19,7 +18,7 @@ public enum ProcessTree {
             self.tvUsec = Int32(tv.tv_usec)
         }
 
-        /// Converts a `Date` to microsecond fields for test fixtures that construct timestamps as `Date`.
+        /// Approximate, for test fixtures and demo states that have only a `Date`.
         public init(approximating date: Date) {
             let seconds = date.timeIntervalSince1970
             guard seconds.isFinite,
@@ -49,7 +48,6 @@ public enum ProcessTree {
         }
     }
 
-    /// One process as the hook and the app need it.
     public struct Entry: Equatable, Sendable {
         public let pid: pid_t
         public let ppid: pid_t
@@ -57,7 +55,6 @@ public enum ProcessTree {
         public let comm: String
         /// Seconds since 1970 when it started; with the pid it tells a process from a later one that reused the pid.
         public let started: Double
-        /// Exact kernel `p_starttime` (`tv_sec`, `tv_usec`) without floating-point rounding.
         public let startedExact: KernelStartTime
 
         public init(pid: pid_t, ppid: pid_t, tdev: dev_t, comm: String, started: Double, startedExact: KernelStartTime) {
@@ -123,8 +120,7 @@ public enum ProcessTree {
                    uniquingKeysWith: { first, _ in first })
     }
 
-    /// Every process the kernel lists (`KERN_PROC_ALL`), or only those of `uid` (`KERN_PROC_UID`);
-    /// empty when the read fails.
+    /// Every process, or only `uid`'s. Empty when the read fails.
     public static func kernelProcesses(uid: uid_t? = nil) -> [kinfo_proc] {
         var mib: [Int32] = uid.map { [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: $0)] }
             ?? [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
@@ -154,7 +150,6 @@ public enum ProcessTree {
         return KernelStartTime(info.kp_proc.p_starttime)
     }
 
-    /// Exact kernel start time of `pid` (`KERN_PROC_PID`); `nil` when gone, non-positive, or `SZOMB`.
     public static func startTime(of pid: pid_t) -> KernelStartTime? {
         entry(of: pid)?.startedExact
     }
@@ -181,8 +176,7 @@ public enum ProcessTree {
         return found
     }
 
-    /// The parents of `pid`, nearest first (not `pid` itself), given a pid -> ppid table.
-    /// Stops at pid 0 or 1 and on a cycle.
+    /// Nearest first, without `pid` itself. Stops at pid 0 or 1 and on a cycle.
     public static func ancestors(of pid: Int32, parents: [Int32: Int32]) -> [Int32] {
         var found: [Int32] = []
         var seen: Set<Int32> = [pid]
@@ -205,9 +199,8 @@ public enum ProcessTree {
         return path.isEmpty ? nil : path
     }
 
-    /// The values of the `keys` that a process has in its environment (`KERN_PROCARGS2`); nil when
-    /// it is gone or not ours to read. Only these keys are ever decoded: the rest of the
-    /// environment (tokens, API keys) is skipped as raw bytes and never becomes a string.
+    /// Only `keys` are decoded, so the rest of the environment (tokens, API keys) never becomes a string. Nil
+    /// when the process is gone or not ours to read.
     public static func environment(of pid: Int32, keys: Set<String>) -> [String: String]? {
         argumentBuffer(of: pid).flatMap { parseEnvironment($0, keys: keys) }
     }
@@ -245,8 +238,7 @@ public enum ProcessTree {
         return args
     }
 
-    /// The `KEY=value` strings that follow the argv in the same buffer, reduced to the `keys`
-    /// asked for. A key is decoded to compare it; a value is decoded only when its key is wanted.
+    /// A key is decoded to compare it, and a value only when its key is wanted.
     static func parseEnvironment(_ raw: [UInt8], keys: Set<String>) -> [String: String]? {
         guard raw.count > MemoryLayout<Int32>.size else { return nil }
         let argc = raw.prefix(MemoryLayout<Int32>.size).withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
@@ -271,8 +263,7 @@ public enum ProcessTree {
         return env
     }
 
-    /// The paths of the files a process has open (`PROC_PIDLISTFDS`, then each vnode's path);
-    /// empty when it is gone or not ours to read. Sockets, pipes and the like have no path.
+    /// Vnode paths only, so no sockets or pipes. Empty when the process is gone or not ours to read.
     public static func openFilePaths(of pid: Int32) -> [String] {
         let stride = MemoryLayout<proc_fdinfo>.stride
         let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
@@ -292,9 +283,8 @@ public enum ProcessTree {
         }
     }
 
-    /// The same list, but nil when it could not be read in full: the process is gone or not ours, or a
-    /// file it holds could not be named. A caller that must know a file is NOT open cannot take the
-    /// empty answer of `openFilePaths` for "none".
+    /// Nil when the list is incomplete (process gone or not ours, or a file that could not be named). Use this
+    /// to prove a file is NOT open: `openFilePaths` returns an empty or partial list without saying so.
     public static func checkedOpenFilePaths(of pid: Int32) -> [String]? {
         let stride = MemoryLayout<proc_fdinfo>.stride
         let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)

@@ -1,15 +1,12 @@
 import CryptoKit
 import Foundation
 
-// Reading Claude Code's settings: the contents of its three settings files in, a list of
-// readings out. Pure: no file or process I/O, and nothing here names a path on disk.
+// Claude Code's three settings files in, readings out. Pure: no file or process I/O, and no paths.
 //
-// These files hold secrets (an `env` block can hold API keys, hooks hold commands, `apiKeyHelper` a
-// command). So nothing here builds a tree of the document. A narrow `Decodable` type walks the
-// catalog's own key paths through a dynamic coding key and takes one leaf at a time: a string,
-// integer or boolean as a `HarnessValue`; a presence flag; a count; or a list of names. No `env`
-// member is looked at but the ones the catalog names, and a hook's command is compared with
-// `bellhop-hook` inside one initialiser and dropped there.
+// The files hold secrets (API keys in `env`, commands in hooks and `apiKeyHelper`), so the reader builds no
+// tree of the document. It decodes only the catalog's key paths and `env` members, and drops a hook's
+// command once compared with `bellhop-hook`. The one full parse is the editor's repeated-key check on the
+// user file, which returns only member names.
 
 /// Claude Code's documented exceptions to "the highest file wins", for the files Bellhop reads.
 public enum ClaudePrecedence {
@@ -20,8 +17,7 @@ public enum ClaudePrecedence {
     /// An ordered chain: the whole list comes from one file.
     public static let oneFileOnly: Set<String> = ["claude.fallback"]
 
-    /// `env` members of a settings file that settle a switch: the value `1` gives it, and the one `0` does
-    /// where the variable works both ways.
+    /// `env` members that settle a switch, with the value `1` gives it and, for some, the one `0` gives.
     static let switchVariables: [String: (name: String, one: Bool, zero: Bool?)] = [
         "claude.compactOn": ("DISABLE_AUTO_COMPACT", false, nil),
         "claude.idleCompact": ("DISABLE_AUTO_COMPACT", false, nil),
@@ -86,8 +82,7 @@ public enum ClaudePrecedence {
         }
     }
 
-    /// The entry that decides, from those that count, highest file first: the highest file's, or the
-    /// strictest where strictness decides, and then the user's own file keeps a tie.
+    /// `live` is highest file first: the first wins, or the strictest where strictness decides (ties: user).
     static func winner<Entry>(_ id: String, _ live: [Entry], layer: (Entry) -> HarnessLayer,
                               value: (Entry) -> HarnessValue) -> Entry? {
         guard var best = live.first else { return nil }
@@ -100,18 +95,13 @@ public enum ClaudePrecedence {
 }
 
 public enum ClaudeSettingsProjection {
-    /// The readings for every Claude row of the catalog, and one state per layer, in `layers`' order:
-    /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, nested deeper than `JSONTextEdit.maxDepth`,
-    /// or not an object) or "unreadable" (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as if it
-    /// held `{}`: it has no settings and nothing in it is wrong, so failing the whole read over it would
-    /// help no one. (The installer reads only a zero-byte file this way.) A layer that is not "ok"
-    /// contributes nothing; it never hides a lower one.
+    /// Readings for every Claude row, and a state per layer in `layers`' order: "ok", "missing" (nil),
+    /// "invalid" (not strict JSON, not an object, or nested past `JSONTextEdit.maxDepth`) or "unreadable"
+    /// (over 1 MB). A blank file is "ok" and sets nothing, though the installer reads only a zero-byte file
+    /// that way. A layer that is not "ok" contributes nothing and never hides a lower one.
     ///
-    /// - Parameters:
-    ///   - layers: each settings file's bytes, highest precedence first; nil bytes is a missing file.
-    ///   - fileNames: bare file names, suffix included, found in the `agents` folder of a layer,
-    ///     keyed by the layer's raw value: "user" for `<home>/.claude/agents` and "project" for
-    ///     `<cwd>/.claude/agents`. Nothing here opens a folder.
+    /// `layers` is highest precedence first. `fileNames` holds the bare names, suffix included, found in
+    /// `.claude/agents`, under "user" (home) and "project" (cwd).
     public static func readings(layers: [(layer: HarnessLayer, data: Data?)],
                                 fileNames: [String: [String]]) -> (readings: [HarnessReading], states: [String]) {
         readings(layers: layers, fileNames: fileNames, repeats: { JSONTextEdit.repeatedMembers(in: $0, rows: $1) })
@@ -143,8 +133,7 @@ public enum ClaudeSettingsProjection {
         return (readings, states)
     }
 
-    /// `"sha256:<hex>"` of the user file's bytes, or "" when there is no file. A write echoes it back
-    /// and the hook refuses a write when the file's version has moved.
+    /// "sha256:<hex>" of the user file, "" without one. The hook refuses a write with a stale version.
     public static func version(of userFile: Data?) -> String {
         guard let userFile else { return "" }
         return "sha256:" + SHA256.hash(data: userFile).map { String(format: "%02x", $0) }.joined()
@@ -194,10 +183,8 @@ public enum ClaudeSettingsProjection {
 
     typealias RepeatFinder = (Data, [JSONTextEdit.MemberRow]) -> [JSONTextEdit.RepeatedMembers]?
 
-    /// The members of each `each` table that the editor cannot address because a key on the way to the row's
-    /// leaf appears more than once in the file. `JSONDecoder` keeps one of two equal keys, but the editor
-    /// refuses the file there, so such a member reads but cannot be written. One pass over the file's tokens,
-    /// by the editor's own notion of an equal key, answers for every row; a file with no members is not parsed.
+    /// `each` members the editor cannot address because a key on the way to the leaf repeats. `JSONDecoder`
+    /// keeps one of the two, so they read but cannot be written.
     private static func repeatedMembers(in data: Data, _ facts: LayerFacts,
                                         _ find: RepeatFinder) -> [String: JSONTextEdit.RepeatedMembers] {
         let rows = ProbePlan.rows.filter { row in row.path.contains(.each) && facts.members[row.id] != nil }
@@ -305,10 +292,9 @@ public enum ClaudeSettingsProjection {
         return "includeCoAuthoredBy"
     }
 
-    /// What is in effect, from the layers that count, highest first. A scalar or a presence comes from the
-    /// layer `ClaudePrecedence` names. A list is the union, in layer order, without the
-    /// project servers a file rejects; counts add up, except that a marketplace two files name is one; plugin
-    /// switches merge by name with the highest layer's on or off.
+    /// What is in effect. Scalars and presences follow `ClaudePrecedence`. Lists are a union (`oneFileOnly`
+    /// takes the highest file's) without rejected project servers. Counts add, a shared marketplace counting
+    /// once. Plugin switches merge by name, highest file winning.
     private static func combine(_ row: HarnessSetting, _ live: [Entry],
                                 in layers: [ParsedLayer]) -> (value: HarnessValue, origin: HarnessLayer)? {
         guard let top = live.first else { return nil }
@@ -356,8 +342,6 @@ public enum ClaudeSettingsProjection {
         }
     }
 
-    /// File names that end in the row's suffix, without a path, hidden-file or control character in
-    /// them, sorted and without repeats.
     private static func agentNames(_ names: [String], suffix: String) -> [String] {
         let kept = names.filter { name in
             name.hasSuffix(suffix) && name.count > suffix.count && !name.hasPrefix(".") && !name.contains("/")
@@ -383,7 +367,6 @@ private struct LayerFacts {
     var attributionOff = false                  // `attribution` is `false`, not a table
 }
 
-/// The catalog's Claude rows that are read from a file, and the `env` members that override them.
 private enum ProbePlan {
     static let rows: [HarnessSetting] = HarnessCatalog.all.filter { $0.harness == .claude }
 
@@ -404,8 +387,7 @@ private struct DynamicKey: CodingKey {
 
 private typealias Table = KeyedDecodingContainer<DynamicKey>
 
-/// Decodes a document into `LayerFacts`. Every read is `try?`: a wrong type makes that one key
-/// absent, and only a document that is not an object fails.
+/// Every read is `try?`, so a wrong type drops only that key. Only a non-object document fails.
 private struct SettingsProbe: Decodable {
     let facts: LayerFacts
 
@@ -460,8 +442,7 @@ private struct SettingsProbe: Decodable {
         var members: [String] = []
         for key in parent.allKeys.map(\.stringValue).sorted().prefix(ClaudeSettingsProjection.maxListItems) {
             guard let member = try? parent.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey(key)) else { continue }
-            // A name the cleaning would alter cannot be written back, because the editor matches the file's
-            // raw keys, so it is not offered.
+            // The editor matches exact keys, so a name that cleaning would alter cannot be written back. Skip it.
             let name = ClaudeSettingsProjection.clean(key)
             guard name == key else { continue }
             members.append(name)
@@ -473,8 +454,7 @@ private struct SettingsProbe: Decodable {
         if !members.isEmpty { facts.members[row.id] = members }
     }
 
-    /// One row's value in this file. A row with several keys takes the first scalar that is set and
-    /// adds up the counts.
+    /// A row with several keys takes the first scalar set, and adds up counts.
     private static func value(of row: HarnessSetting, paths: [[HarnessPathPart]], root: Table) -> HarnessValue? {
         var found: [HarnessValue] = []
         for path in paths {
@@ -511,8 +491,7 @@ private struct SettingsProbe: Decodable {
             return count(of: row, in: holder, name: name).map { .count($0) }
         case .enabledMembers:
             guard let switches = try? holder.decode([String: Bool].self, forKey: name) else { return nil }
-            // "on:<name>" and "off:<name>", the encoding the Codex projection uses. A decoded table has
-            // no order, so the names are sorted.
+            // Encoded as the Codex projection does. A decoded table has no order, so sort.
             let items = switches.keys.sorted().prefix(ClaudeSettingsProjection.maxListItems).map {
                 (switches[$0] == true ? "on:" : "off:") + ClaudeSettingsProjection.clean($0)
             }
@@ -576,8 +555,7 @@ private struct HookEntry: Decodable {
 
 // MARK: - Syntax
 
-/// RFC 8259, and nothing more: no comments, no trailing commas, `-` and `01` are not numbers. It
-/// builds nothing. A leading UTF-8 byte-order mark is skipped, and the bytes must be UTF-8.
+/// A strict RFC 8259 check that builds nothing. Wants UTF-8 and skips a leading BOM.
 private struct JSONSyntax {
     private let bytes: [UInt8]
     private var index = 0

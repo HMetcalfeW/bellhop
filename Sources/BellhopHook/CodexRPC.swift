@@ -26,8 +26,8 @@ struct CodexHook {
             || command == Installer.bareCommand(arguments: CodexInstaller.awaitArgument))
     }
 
-    /// An entry `uninstall-all` takes out: the exact commands above, or the same program from
-    /// another app path or in the bare form 0.1.0 wrote (what `Installer.strippingOurs` removes).
+    /// Which removed hooks count as Bellhop's, for install and uninstall. Unlike `isOurs`, it includes
+    /// other app paths and the bare form, as `strippingOurs` does.
     var isOursToRemove: Bool {
         source == "user" && Installer.isOurCommand(command, arguments: "codex", awaitArgument: CodexInstaller.awaitArgument)
     }
@@ -42,8 +42,8 @@ enum CodexRPCError: Error, CustomStringConvertible {
     case backup
     case notTrusted
     case tooLarge
-    /// A `config/batchWrite` refusal. Codex names the reason in `config_write_error_code`; its message
-    /// can quote the file it parsed, so callers branch on the code and never print the message.
+    /// A `config/batchWrite` refusal. Codex names the reason in `config_write_error_code`. Its message
+    /// can quote the file it parsed, so the settings writer branches on the code and never prints it.
     case configWrite(code: String, message: String)
 
     var description: String {
@@ -61,14 +61,12 @@ enum CodexRPCError: Error, CustomStringConvertible {
     }
 }
 
-/// A minimal client for `codex app-server`: newline-delimited JSON-RPC over stdio.
-/// Replies are matched by id; notifications and server requests are skipped. Every
-/// read has a deadline and the child is always terminated.
+/// JSON-RPC over stdio with `codex app-server`. Every read has a deadline
+/// and the child is always terminated.
 final class CodexRPC {
     static let perCall: TimeInterval = 10
     static let overall: TimeInterval = 20
-    /// The most one call may take in from the child, and the most an unfinished line may hold. A child
-    /// that floods stdout is stopped here instead of growing the buffer until the deadline.
+    /// Caps one call's input and an unfinished line, so a child flooding stdout cannot grow the buffer.
     static let replyCap = 2 * 1024 * 1024
 
     private let process = Process()
@@ -79,9 +77,8 @@ final class CodexRPC {
     private var nextID = 0
     private let hardDeadline: ContinuousClock.Instant
     private let isCancelled: (() -> Bool)?
-    /// A reply line that is not a JSON object fails the call at once instead of being skipped. Skipping
-    /// suits notifications, but a reply Foundation cannot parse (a number such as `1e400`) would
-    /// otherwise leave the caller waiting out the deadline for it.
+    /// Fails the call on a line that is not a JSON object. Skipped, a reply Foundation cannot parse
+    /// (such as `1e400`) would leave the call waiting out its deadline.
     var rejectsUnparseableLines = false
 
     init(codex: URL, home: URL, overall: TimeInterval = CodexRPC.overall, isCancelled: (() -> Bool)? = nil) throws {
@@ -193,7 +190,6 @@ final class CodexRPC {
         try notify("initialized")
     }
 
-    /// Every hook Codex sees for `home`'s hooks.json, parsed.
     func listHooks(home: URL) throws -> [CodexHook] {
         let result = try call("hooks/list", ["cwds": [home.path]])
         guard let data = result["data"] as? [[String: Any]] else { throw CodexRPCError.malformed("hooks/list") }
@@ -210,8 +206,6 @@ final class CodexRPC {
         }
     }
 
-    /// Every model `model/list` returns for the signed-in account, following `nextCursor`. Hidden
-    /// models are not asked for. A server that keeps paging past `maxModelPages` is malformed.
     static let maxModelPages = 10
 
     func listModels() throws -> [[String: Any]] {
@@ -229,15 +223,12 @@ final class CodexRPC {
         throw CodexRPCError.malformed("model/list paged past \(Self.maxModelPages) pages")
     }
 
-    /// `config/read` with every layer, for `cwd`'s project layers when a folder is given.
     func readConfig(cwd: String?) throws -> [String: Any] {
         var params: [String: Any] = ["includeLayers": true]
         if let cwd { params["cwd"] = cwd }
         return try call("config/read", params)
     }
 
-    /// Every profile `permissionProfile/list` returns for `cwd`, following `nextCursor`. A server that
-    /// keeps paging past `maxProfilePages` is malformed.
     static let maxProfilePages = 10
 
     func listProfiles(cwd: String?) throws -> [[String: Any]] {
@@ -261,9 +252,8 @@ final class CodexRPC {
         try call("configRequirements/read", anyParams: NSNull())
     }
 
-    /// One `config/batchWrite` of ordinary keys to the user's `config.toml`, refused by Codex unless
-    /// the file is still at `expectedVersion`. No file path is sent, so Codex can only write its own
-    /// user layer; a reply is returned whole and the caller reads what it needs.
+    /// Codex refuses it unless `config.toml` is still at `expectedVersion`. No file path is sent, so
+    /// Codex can only write its own user layer.
     func writeConfig(edits: [[String: Any]], expectedVersion: String, reload: Bool) throws -> [String: Any] {
         try call("config/batchWrite", ["edits": edits, "expectedVersion": expectedVersion, "reloadUserConfig": reload])
     }
@@ -286,9 +276,9 @@ final class CodexRPC {
         return try rpc.listHooks(home: home).filter(bare ? \.isOursBare : \.isOurs)
     }
 
-    /// Trusts every Bellhop hook that is not trusted yet, through `config/batchWrite`
-    /// (config.toml is never edited by hand), then re-lists and checks. config.toml is
-    /// backed up first. Returns Bellhop's hooks as re-listed.
+    /// Backs up config.toml and trusts our untrusted hooks through `config/batchWrite`, never editing
+    /// it by hand. Returns ours as re-listed. After a write it throws unless
+    /// some are listed and all are trusted.
     static func trustOurs(codex: URL, home: URL, config: URL) throws -> [CodexHook] {
         let rpc = try CodexRPC(codex: codex, home: home)
         defer { rpc.close() }
@@ -314,9 +304,8 @@ final class CodexRPC {
         return after
     }
 
-    /// Changes config.toml's `hooks.state` through `config/batchWrite` (config.toml is never edited
-    /// by hand) after a backup: the `plan`'s keys are deleted first, then its carried hashes written.
-    /// A key is a quoted path segment because it holds dots and slashes.
+    /// Backs up, then through `config/batchWrite` deletes the plan's keys and writes its carried
+    /// hashes, in that order. A key is a quoted path segment because it holds dots and slashes.
     static func apply(_ plan: TrustPlan, codex: URL, home: URL, config: URL) throws {
         if plan.isEmpty { return }
         if FileManager.default.fileExists(atPath: config.path), !ConfigFile.backUp(config) {
@@ -335,7 +324,6 @@ final class CodexRPC {
         _ = try rpc.call("config/batchWrite", ["edits": edits, "reloadUserConfig": true])
     }
 
-    /// Every hook Codex lists for `home`, ours or not, as the plan needs them.
     static func allHooks(codex: URL, home: URL) throws -> [CodexHook] {
         let rpc = try CodexRPC(codex: codex, home: home)
         defer { rpc.close() }
@@ -344,10 +332,9 @@ final class CodexRPC {
     }
 }
 
-/// What to change in `hooks.state` when entries leave hooks.json, so that nothing the user had
-/// trusted loses its trust and nothing is trusted that was not. Codex keys trust by position, so a
-/// hook of the user's that sat after a removed one gets a new key: the same trusted hash is written
-/// under it (only if it was trusted, and its hash is unchanged), and the old key is deleted.
+/// The `hooks.state` changes for entries leaving hooks.json: no user hook loses trust or gains it.
+/// Trust is keyed by position, so a moved hook's hash is written under its new key, only if it was
+/// trusted and the hash is unchanged, and the old key is deleted.
 struct TrustPlan {
     /// Keys to delete: the removed hooks' (when asked), and every key a surviving hook left or took.
     private(set) var forget: [String] = []
@@ -360,8 +347,7 @@ struct TrustPlan {
 
     var isEmpty: Bool { forget.isEmpty && carry.isEmpty }
 
-    /// `before` and `after` are Codex's lists around the change; `isRemoved` selects what left. The
-    /// survivors are matched event by event in order, by their content hash.
+    /// Survivors are matched event by event, in order, by content hash.
     init(before: [CodexHook], after: [CodexHook], isRemoved: (CodexHook) -> Bool, forgetRemoved: Bool) {
         let removed = before.filter(isRemoved)
         removedCount = removed.count

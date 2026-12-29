@@ -29,18 +29,15 @@ enum Installer {
         return exe.resolvingSymlinksInPath().path
     }
 
-    /// A hook entry Bellhop wrote: its command is exactly the one `command()` builds now, or is
-    /// an older install's (see `isOurCommand`). A command that merely mentions the name is not.
+    /// A hook entry Bellhop wrote. A command that only mentions the name is not one (`isOurCommand`).
     static func isOurs(_ hook: Any, arguments: String = "", awaitArgument: String? = nil) -> Bool {
         guard let command = (hook as? [String: Any])?["command"] as? String else { return false }
         return isOurCommand(command, arguments: arguments, awaitArgument: awaitArgument)
     }
 
-    /// Exactly `command(arguments:)` for this binary (or the bare form 0.1.0 wrote), or a
-    /// single-quoted absolute path ending in `/bellhop-hook`, bare or in the guarded form, followed
-    /// by nothing, ` codex` or ` agy`, which is how an install from another app path looks. With
-    /// `awaitArgument`, the phone-approval entry (` await` or ` codex-await`) counts too. Anything
-    /// else (a lookalike, a pipeline, a comment) is somebody else's.
+    /// This binary's command, or one an install at another app path wrote: a quoted absolute path ending
+    /// in `/bellhop-hook`, then nothing or a known agent argument. `awaitArgument` also accepts the
+    /// phone-approval entry. Anything else, such as a lookalike or a pipeline, belongs to someone else.
     static func isOurCommand(_ command: String, arguments: String = "", awaitArgument: String? = nil) -> Bool {
         if isThisBinary(command, arguments: arguments) { return true }
         if let awaitArgument, isThisBinary(command, arguments: awaitArgument) { return true }
@@ -48,17 +45,14 @@ enum Installer {
         return rest.isEmpty || rest == " codex" || rest == " agy" || rest == awaitArgument.map { " " + $0 }
     }
 
-    /// `command` is what this binary writes for `arguments`, in the guarded form or the bare one.
     private static func isThisBinary(_ command: String, arguments: String) -> Bool {
         command == Installer.command(arguments: arguments) || command == bareCommand(arguments: arguments)
     }
 
-    /// The text before the program in the guarded form, and between its two copies of the path.
     private static let guardOpen = "[ ! -x "
     private static let guardMiddle = " ] || exec "
 
-    /// What follows the single-quoted absolute path ending in `/bellhop-hook` that `command` runs,
-    /// in the guarded form or the bare one; nil when it does not start with one.
+    /// What follows a quoted `/bellhop-hook` path in `command`, guarded or bare. Nil without one.
     static func suffixAfterOurPath(_ command: String) -> String? {
         guard command.hasPrefix(guardOpen) else {
             guard let (path, rest) = parseQuoted(command[...]), isOurBinary(path) else { return nil }
@@ -73,8 +67,7 @@ enum Installer {
 
     private static func isOurBinary(_ path: String) -> Bool { path.hasPrefix("/") && path.hasSuffix("/bellhop-hook") }
 
-    /// The path inside the single quotes at the start of `text` (with `'\''` standing for one
-    /// quote), and what follows the closing quote.
+    /// `'\''` stands for one quote inside the quoted path.
     private static func parseQuoted(_ text: Substring) -> (path: String, rest: Substring)? {
         guard text.hasPrefix("'") else { return nil }
         var path = ""
@@ -89,8 +82,8 @@ enum Installer {
         return nil
     }
 
-    /// The phone-approval entry: this binary's `await` command or another install's, by the same
-    /// strict rule as `isOurCommand`. `argument` is `await` (Claude) or `codex-await` (Codex).
+    /// The phone-approval entry, ours or another install's, matched as strictly as `isOurCommand`.
+    /// `argument` is `await` (Claude) or `codex-await` (Codex).
     static func isAwaitEntry(_ hook: Any, argument: String) -> Bool {
         guard let command = (hook as? [String: Any])?["command"] as? String else { return false }
         return isThisBinary(command, arguments: argument) || suffixAfterOurPath(command) == " " + argument
@@ -98,9 +91,9 @@ enum Installer {
 
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
 
-    /// True when `url` is not absent (`ENOENT`), yet cannot be opened as a readable regular file
-    /// (for example: permission denied, a directory, a FIFO, a symlink loop, or a non-directory
-    /// parent). Used to distinguish an unreadable file from one that was read and failed JSON parsing.
+    /// True for any open failure but `ENOENT` (permission denied, a symlink loop, a parent that is not a
+    /// folder) and for anything that is not a regular file. A file that is absent
+    /// or only fails to parse is false.
     static func existsUnreadable(_ url: URL) -> Bool {
         let (fd, openErrno): (Int32, Int32) = url.path.withCString { path in
             let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -112,18 +105,14 @@ enum Installer {
         return fstat(fd, &info) != 0 || (info.st_mode & S_IFMT) != S_IFREG
     }
 
-    /// Whether the file at `url` has the hook binary's name anywhere in it. Callers have already
-    /// ruled out an unreadable file (`existsUnreadable`), so a read that fails here has no text to mention it.
+    /// Call only after `existsUnreadable`: a read that fails here counts as no mention.
     static func mentionsHook(at url: URL) -> Bool {
         guard let data = try? Data(contentsOf: url) else { return false }
         return data.range(of: Data("bellhop-hook".utf8)) != nil
     }
 
-    /// What `uninstall-all` does with a config file that could not be loaded: an unreadable file
-    /// always fails with `failure`, while a readable file that is not valid JSON is left alone so a
-    /// hand-edited or commented file cannot make the Homebrew cask's uninstall fail. When the text
-    /// never mentions `bellhop-hook` there is nothing of ours to strand and the answer is 0;
-    /// otherwise it is `failure`, because our hook may still be in there.
+    /// `uninstall-all` on a config it could not load: unreadable fails, and unparsable fails only when it
+    /// mentions `bellhop-hook`. A commented file of the user's must not break the cask's uninstall.
     static func unparseableInUninstallAll(_ url: URL, failure: Int32) -> Int32 {
         if existsUnreadable(url) {
             print("Could not read \(url.path); not touching it.")
@@ -143,9 +132,8 @@ enum Installer {
             return 1
         }
         let hooks = settings["hooks"] as? [String: Any] ?? [:]
-        // 0.1.0's bare entries, every event of them, still work while this program is there: they
-        // count as installed, with a second line saying they are outdated. Anything less than all of
-        // them, or a mix with current entries, is reported by what is current.
+        // 0.1.0's bare entries still work. When every event has one and none is current, they count as
+        // installed, with a second line saying they are outdated. Otherwise only current entries count.
         let outdated = isOutdated(hooks, among: events)
         let installed = outdated ? events : installedEvents(in: hooks, among: events, exact: true)
         print("Bellhop hooks: \(installed.count)/\(events.count) events installed")
@@ -153,8 +141,6 @@ enum Installer {
         return installed.count == events.count ? 0 : 1
     }
 
-    /// The line `status` and `codex-status` add when every entry is in the bare form 0.1.0 wrote.
-    /// `bellhop-hook install` (`codex-install`) replaces them with the guarded form.
     static let outdatedLine = "Bellhop hooks: outdated (the entries still work; bellhop-hook install updates them)"
 
     /// Every event in `names` has a bare entry of this program and none has a current one.
@@ -165,18 +151,15 @@ enum Installer {
 
     // MARK: Shared with CodexInstaller
 
-    /// The hook command. If the program is gone (the app was uninstalled), the guard makes it do
-    /// nothing, exit 0 with no output, so a removed Bellhop cannot break the agent's hooks or status
-    /// line. Otherwise `exec` makes it the program itself, so stdin, stdout and the exit status are
-    /// the program's own.
+    /// The hook command. The guard makes it a silent exit 0 once the app is gone, so a removed Bellhop
+    /// cannot break an agent's hooks or status line. `exec` keeps stdin, stdout and the exit status.
     static func command(arguments: String = "") -> String {
         let quoted = quotedHookPath
         let run = arguments.isEmpty ? quoted : quoted + " " + arguments
         return guardOpen + quoted + guardMiddle + run
     }
 
-    /// The command 0.1.0 wrote: the single-quoted absolute path, then any arguments. Still
-    /// recognised as Bellhop's so an upgrade replaces it.
+    /// The form 0.1.0 wrote, still recognised so an upgrade replaces it.
     static func bareCommand(arguments: String = "") -> String {
         arguments.isEmpty ? quotedHookPath : quotedHookPath + " " + arguments
     }
@@ -190,8 +173,7 @@ enum Installer {
         strippingHooks(hooks) { isOurs($0, arguments: arguments, awaitArgument: awaitArgument) }
     }
 
-    /// `hooks` without the hooks `match` selects; a group left empty goes too, every other group
-    /// is kept as it was.
+    /// A group left empty is dropped. Every other group is kept as it was.
     static func strippingHooks(_ hooks: [String: Any], where match: (Any) -> Bool) -> [String: Any] {
         var hooks = hooks
         for (name, value) in hooks {
@@ -212,12 +194,10 @@ enum Installer {
         return hooks
     }
 
-    /// `hooks` with `command` set as the entry `matching` selects, for each of `events`: an entry
-    /// that is already there is rewritten where it stands (same group, same place in it), so nothing
-    /// after it moves. Codex keys its trust by position, and a moved hook of the user's would be
-    /// untrusted. Only an event with no entry gets a new group, appended after the others. A second
-    /// entry in the same event is dropped, and an entry in an event not in `events` is removed.
-    /// `appended` names the events that got a new group.
+    /// Sets `command` for each of `events`. An existing entry is rewritten where it stands, because Codex
+    /// keys trust by position and would distrust a user hook that moved. An event without one gets a new
+    /// last group, named in `appended`. A second entry in an event is dropped, as is
+    /// one in an event not in `events`.
     static func settingEntries(
         in hooks: [String: Any], events: [(name: String, timeout: Int)], command: String,
         matching: (Any) -> Bool
@@ -267,9 +247,9 @@ enum Installer {
         settingEntries(in: hooks, events: events, command: command) { isOurs($0, arguments: arguments) }
     }
 
-    /// The hooks of the user's, those `removing` does not select (on either side: an install rewrites
-    /// Bellhop's entries instead of removing them), that change place when `after` replaces `before`: a group or hook that sat after a removed one moves up, and Codex, which
-    /// keys its trust by position, sees a new hook. Matched event by event in file order.
+    /// The user's hooks that change position from `before` to `after`. `removing` picks Bellhop's, left out
+    /// on both sides as install rewrites them in place. Codex keys trust by position, so it sees a moved
+    /// hook as new. Matched per event, in file order.
     static func movedHooks(
         from before: [String: Any], to after: [String: Any], removing: (Any) -> Bool
     ) -> [(event: String, command: String)] {
@@ -293,10 +273,9 @@ enum Installer {
         return moved
     }
 
-    /// The events in `names` that have a Bellhop hook. With `exact`, only a hook whose command is
-    /// the one this binary would install counts, so an entry left by another app path is not
-    /// reported as installed (install and uninstall still treat it as ours and replace it). With
-    /// `bare` as well, only the bare form of this binary's command counts.
+    /// The events in `names` with a Bellhop hook. `exact` counts only this binary's command, so another
+    /// app path's entry is not reported as installed (install and uninstall still treat it as ours).
+    /// `bare` with it counts only the bare form.
     static func installedEvents(in hooks: [String: Any], among names: [String], arguments: String = "",
                                 exact: Bool = false, bare: Bool = false) -> [String] {
         let current = bare ? bareCommand(arguments: arguments) : command(arguments: arguments)
@@ -317,7 +296,6 @@ enum Installer {
             return 1
         }
 
-        // Uninstall takes out Bellhop's entries, keeping everything else; install rewrites them in place.
         var hooks = install ? settings["hooks"] as? [String: Any] ?? [:]
             : strippingOurs(settings["hooks"] as? [String: Any] ?? [:], awaitArgument: "await")
 
@@ -335,13 +313,10 @@ enum Installer {
         return 0
     }
 
-    /// `bellhop-hook uninstall-all`: everything Bellhop wrote outside its own folder, for the Homebrew
-    /// cask to run before the program goes. Claude's hooks (the phone-approval entry too), Bellhop's
-    /// usage status line when it is Bellhop's, Codex's hooks with their trust, and Antigravity's
-    /// named hook and usage status line. The user's own hooks, status lines and settings stay. 0 when nothing went wrong,
-    /// 1 when a file could not be read or written (what was done is still done); every step prints one line.
-    /// A config that is not valid JSON is left as it is and fails the command only when its text
-    /// mentions `bellhop-hook` (see `unparseableInUninstallAll`).
+    /// `bellhop-hook uninstall-all`, run by the Homebrew cask before the program goes. Removes what Bellhop
+    /// wrote outside its own folder, Codex's hook trust included, and keeps the user's hooks, status lines and
+    /// settings. 1 when a file could not be read or written (other steps still run). For a file that is not
+    /// valid JSON, see `unparseableInUninstallAll`.
     static func uninstallAll() -> Int32 {
         let costConsent = ClaudeStatusLine.removeCostConsent()
         if !costConsent {
@@ -376,8 +351,7 @@ enum Installer {
         }
     }
 
-    /// Antigravity's settings file is its own and may not be JSON: one that does not parse is left as it
-    /// is, and fails the command only when it mentions `bellhop-hook`.
+    /// Antigravity's settings may not be JSON, so `unparseableInUninstallAll` judges a file it cannot load.
     private static func removeAgyStatusLine() -> Int32 {
         let url = AgyStatusLine.settingsURL
         return removeStatusLine(AgyStatusLine.status(), at: url, remove: { AgyStatusLine.configure(install: false) }) {
@@ -406,7 +380,6 @@ enum Installer {
         }
     }
 
-    /// Writes settings.json; prints why and returns false when it could not be written.
     private static func save(_ settings: [String: Any], backup: ConfigFile.BackupPolicy) -> Bool {
         guard let failure = ConfigFile.writeObject(
             settings, to: settingsURL, options: [.prettyPrinted, .withoutEscapingSlashes], backup: backup)
@@ -417,8 +390,7 @@ enum Installer {
 
     // MARK: Phone approval (the `await` entry)
 
-    /// True when `hooks` holds exactly one `argument` entry, on PermissionRequest, with this
-    /// binary's exact command and `timeout`: nothing to change.
+    /// Exactly one `argument` entry, on PermissionRequest, with this binary's command and `timeout`.
     static func awaitUpToDate(_ hooks: [String: Any], argument: String, timeout: Int) -> Bool {
         var found: [(event: String, hook: [String: Any])] = []
         for (name, value) in hooks {
@@ -433,9 +405,8 @@ enum Installer {
             && entry.hook["timeout"] as? Int == timeout
     }
 
-    /// `hooks` with an existing phone-approval entry brought up to this binary's current command, so
-    /// an upgrade does not leave one in the old, unguarded form (or from another app path). Nothing
-    /// changes when there is no such entry, or when every one already has the current command.
+    /// Brings an existing phone-approval entry up to the current command, so an upgrade leaves none
+    /// unguarded or pointing at another app path. Never adds one.
     static func refreshingApproval(_ hooks: [String: Any], argument: String, timeout: Int) -> [String: Any] {
         let current = command(arguments: argument)
         let stale = hooks.values.contains { value in
@@ -448,10 +419,8 @@ enum Installer {
         return stale ? approvalHooks(hooks, argument: argument, timeout: timeout, install: true) : hooks
     }
 
-    /// `hooks` with the one `argument` entry added (install; an existing one is rewritten in place)
-    /// or removed. Nothing else changes: the fast-path entries and the user's hooks stay as they
-    /// were. When the entry is already right, `hooks` comes back untouched, so a repeat run changes
-    /// no bytes.
+    /// Adds (rewriting in place) or removes the `argument` entry and nothing else. An entry already right
+    /// leaves `hooks` untouched, so a repeat run changes no bytes.
     static func approvalHooks(_ hooks: [String: Any], argument: String, timeout: Int, install: Bool) -> [String: Any] {
         if install && awaitUpToDate(hooks, argument: argument, timeout: timeout) { return hooks }
         guard install else { return strippingHooks(hooks) { isAwaitEntry($0, argument: argument) } }
@@ -460,10 +429,8 @@ enum Installer {
         }.hooks
     }
 
-    /// `hooks` with every group made only of `argument` entries moved after the other groups of
-    /// the events in `events`: those that just got a new fast-path group of their own, which must
-    /// not land after the entry. Anywhere else a group stays where it is, because Codex's trust is
-    /// keyed on position.
+    /// In `events`, which just got a new fast-path group, moves approval-only groups after it. Elsewhere
+    /// nothing moves, because Codex keys trust on position.
     static func movingAwaitLast(_ hooks: [String: Any], argument: String, in events: [String]) -> [String: Any] {
         var hooks = hooks
         for name in events {

@@ -84,9 +84,8 @@ public struct TaskLaunch: Codable, Equatable {
         if let effort, !Self.isEffort(effort, for: harness) { throw Failure.choice }
     }
 
-    /// The one place a command is built. Each element is its own `argv` entry for `posix_spawn`;
-    /// nothing here passes through a shell. The only options are `--model` and `--effort` for Claude,
-    /// and `-m` and one `-c model_reasoning_effort=...` for Codex.
+    /// The one place a command is built, as `argv` for `posix_spawn` with no shell. The only options are
+    /// `--model` and `--effort` (Claude), or `-m` and one `-c model_reasoning_effort=...` (Codex).
     public var arguments: [String] {
         var result = [harness.rawValue]
         if let model {
@@ -176,8 +175,8 @@ public struct TaskLaunch: Codable, Equatable {
         }
     }
 
-    /// Records a non-zero exit status of the CLI, once, in the file `publish` reserved. After the app
-    /// has discarded the launch there is no file, and nothing is created.
+    /// Records a non-zero CLI exit, once, in the file `publish` reserved. A clean exit is not recorded,
+    /// so no result does not mean failure. A launch the app discarded has no such file, and none is made.
     public static func acknowledgeExit(_ status: Int32, for id: UUID, in directory: URL) {
         writeOnce(Data(String(status).utf8), to: exitFilename(id), in: directory)
     }

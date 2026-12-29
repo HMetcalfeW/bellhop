@@ -1,39 +1,25 @@
 import Foundation
 
-/// A minimal-diff editor for a strict JSON document, such as `~/.claude/settings.json`.
+/// A minimal-diff editor for a strict JSON document, such as `~/.claude/settings.json`. Each change is
+/// one splice: a value replaced, or one member or item inserted or removed. Every other byte stays, key
+/// order and formatting included. It reads and writes no file.
 ///
-/// Every change is one splice: a value's bytes are replaced where they stand, one member or item is
-/// inserted, or one member or item is removed with its comma. Every other byte, including key order,
-/// number spelling, escapes, indentation and line endings, is unchanged. The document is string in, string
-/// out: this file reads and writes nothing.
+/// It refuses rather than guesses: anything outside RFC 8259 or nested past `maxDepth` (`notJSON`), a
+/// root that is not an object (`rootNotObject`), a key repeated on the path or in the object it ends in
+/// (`duplicateKey`, and duplicates elsewhere are left alone), a path or change on the wrong type
+/// (`wrongType`), an empty path or a required member that is absent (`missing`), and a document or
+/// result over `maxDocumentBytes` (`tooLarge`).
 ///
-/// What the editor refuses (it never guesses):
-/// - anything that is not RFC 8259 JSON: comments, trailing commas, single quotes, leading zeros, `NaN`,
-///   a raw control character or invalid UTF-8 in a string, text after the root value, and nesting deeper
-///   than `maxDepth` (`notJSON`);
-/// - a valid document whose root is not an object (`rootNotObject`);
-/// - a duplicate key among the members the path passes through, or among the members of the object it
-///   ends in (`duplicateKey`). A duplicate somewhere else is left alone, because nothing there is touched;
-/// - a path that goes through a value that is not an object, or an array change on a value that is not an
-///   array (`wrongType`);
-/// - an empty path, or a member the caller requires to exist that the document does not hold
-///   (`missing`);
-/// - a document over `maxDocumentBytes`, or a result that would be (`tooLarge`).
-///
-/// A document of no bytes, or of nothing but a byte-order mark and JSON whitespace, is treated as `{}`, as
-/// the reader treats it. A leading byte-order mark is kept.
-///
-/// Removing a member or item that is not there, and appending a string the array already holds, change
-/// nothing: `apply` returns the document as it was, and the caller sees `B == A`.
+/// An empty or blank document counts as `{}`, as in the reader, and a leading BOM is kept. Removing
+/// something absent, or appending a string already there, returns the document unchanged.
 public enum JSONTextEdit {
     public enum Change: Equatable {
-        /// The value as JSON text, inserted exactly as written (surrounding whitespace trimmed). Replaces the
-        /// value at the path, or adds the member, with any missing parent objects, when there is none.
+        /// Inserted as written, trimmed. Replaces the value, or adds the member and any missing parents.
         case set(json: String)
         case remove
         /// To the array at the path, created when missing (with any missing parent objects).
         case appendString(String)
-        /// The first array item that is a string equal to it, compared on unescaped scalars.
+        /// The first array item that is a string equal to it, compared on unescaped UTF-16 units.
         case removeString(String)
     }
 
@@ -43,11 +29,8 @@ public enum JSONTextEdit {
     /// Containers nested deeper than this are refused, which bounds the tokenizer's recursion.
     public static let maxDepth = 64
 
-    /// The document with one change at `path`, every other byte as it was.
-    ///
-    /// `existing` is how many leading segments of `path` must already be members of the document, compared
-    /// on the raw keys: a path that needs one the document lacks is refused (`missing`) and never creates it.
-    /// A caller that may change a member but must not make one passes the member's depth here.
+    /// `existing` is how many leading segments of `path` must already be members, compared on unescaped UTF-16
+    /// units, else `missing`. Pass the member's depth to change a member without ever creating it.
     public static func apply(_ change: Change, at path: [String], to document: Data, existing: Int = 0) throws -> Data {
         guard document.count <= maxDocumentBytes else { throw Failure.tooLarge }
         let blank = JSONParser.isBlank(Array(document))
@@ -65,13 +48,9 @@ public enum JSONTextEdit {
         return Data(out)
     }
 
-    /// True when `after` parses and equals `before` with exactly that change applied, compared on
-    /// this file's own parse tree.
-    ///
-    /// The comparison uses the same tokenizer as `apply`, never `JSONSerialization`: numbers keep their
-    /// source text (so `1e400` is a value like any other and `1.0` is not `1`), strings compare by their
-    /// unescaped UTF-16 units, `true`, `false` and `null` are their own types (`true` is never `1`), and
-    /// members keep their order. The trees live inside this function.
+    /// True when `after` parses and equals `before` with exactly that change. It uses this file's tokenizer,
+    /// not `JSONSerialization`, so number text, string code units, types and member order all count. The
+    /// parse trees never leave this function.
     public static func verify(before: Data, after: Data, change: Change, at path: [String]) -> Bool {
         guard !path.isEmpty, before.count <= maxDocumentBytes, after.count <= maxDocumentBytes else { return false }
         let beforeBytes = Array(before), afterBytes = Array(after)
@@ -86,8 +65,7 @@ public enum JSONTextEdit {
 // MARK: - Repeated keys
 
 extension JSONTextEdit {
-    /// One `each` row: the keys of the table that holds the members, and the keys under a member to the
-    /// leaf the row edits.
+    /// One `each` row: the table's keys, then the keys under a member to the leaf it edits.
     typealias MemberRow = (table: [String], suffix: [String])
 
     /// The members of a row's table that `apply` would refuse for a repeated key.
@@ -98,9 +76,8 @@ extension JSONTextEdit {
         var members: Set<String> = []
     }
 
-    /// For each row, which members `apply` would refuse with `duplicateKey`, from one parse of the document and
-    /// a walk that is linear in its size. Keys are equal as `apply` compares them: on unescaped UTF-16 units.
-    /// Nil when the document is not an object of valid JSON.
+    /// Per row, the members `apply` would refuse with `duplicateKey` (keys compared as it does), from one
+    /// parse and a linear walk. Nil when the document is not a valid JSON object.
     static func repeatedMembers(in document: Data, rows: [MemberRow]) -> [RepeatedMembers]? {
         guard document.count <= maxDocumentBytes,
               let root = try? JSONParser.document(Array(document)).root else { return nil }
@@ -134,7 +111,6 @@ extension JSONTextEdit {
         return result
     }
 
-    /// Whether a key on the way down `suffix`, the leaf included, appears twice in its object.
     private static func repeatsKey(under member: JSONToken, _ suffix: [String]) -> Bool {
         var container = member
         for key in suffix {
@@ -180,12 +156,10 @@ fileprivate struct JSONParser {
 
     static func hasBOM(_ bytes: [UInt8]) -> Bool { bytes.starts(with: bom) }
 
-    /// No bytes, or only a byte-order mark and JSON whitespace: a file with no settings in it.
     static func isBlank(_ bytes: [UInt8]) -> Bool {
         bytes.dropFirst(hasBOM(bytes) ? bom.count : 0).allSatisfy { [0x20, 0x09, 0x0A, 0x0D].contains($0) }
     }
 
-    /// The document's root object and the length of its byte-order mark.
     static func document(_ bytes: [UInt8]) throws -> (root: JSONToken, bom: Int) {
         let skip = hasBOM(bytes) ? bom.count : 0
         var parser = JSONParser(bytes, from: skip)
@@ -524,7 +498,6 @@ fileprivate enum JSONLeaf {
     case array(String)
 }
 
-/// A member or item's byte span.
 fileprivate typealias JSONSpan = (start: Int, end: Int)
 
 /// Reads lines out of the document.
@@ -538,7 +511,6 @@ fileprivate struct JSONMeasurer {
         return index
     }
 
-    /// The blanks that begin the line `offset` is on.
     func indent(_ offset: Int) -> [UInt8] {
         let start = lineStart(offset)
         var end = start
@@ -546,7 +518,6 @@ fileprivate struct JSONMeasurer {
         return Array(bytes[start..<end])
     }
 
-    /// True when only blanks sit between the start of the line and `offset`.
     func startsLine(_ offset: Int) -> Bool {
         bytes[lineStart(offset)..<offset].allSatisfy { $0 == 0x20 || $0 == 0x09 }
     }
@@ -566,8 +537,7 @@ fileprivate struct JSONEditor {
     let existing: Int
     private let units: [[UInt16]]
     private let raw: [UInt8]
-    /// The document's own style, read once: its line ending, one indentation step and the bytes between a
-    /// key and its value.
+    // The document's own style: line ending, indentation step and the bytes between key and value.
     let eol: [UInt8]
     private let step: [UInt8]
     private let gap: [UInt8]
@@ -693,9 +663,8 @@ fileprivate struct JSONEditor {
 
     // MARK: Removal
 
-    /// Deletes the item with its comma. The last one takes the comma before it; any other takes the one
-    /// after it, with the blanks up to the next item, so a line to itself goes with it. An only item leaves
-    /// `{}` or `[]`.
+    /// Deletes the item with its comma: the one before for the last item, else the one after, with the
+    /// blanks up to the next item so a line to itself goes too. An only item leaves `{}` or `[]`.
     private func removal(open: JSONToken, spans: [JSONSpan], index: Int) -> JSONSplice {
         let range: Range<Int>
         if spans.count == 1 {
@@ -780,8 +749,6 @@ fileprivate struct JSONEditor {
         return JSONSplice(range: last.end..<last.end, bytes: [0x2C] + separator + text)
     }
 
-    /// The blanks a one-line container puts after a comma: the last pair's, else the lead after the opener,
-    /// else one space (none when the whole document is compact).
     private func inlineSeparator(_ open: JSONToken, _ spans: [JSONSpan]) -> [UInt8] {
         if spans.count >= 2 {
             let between = Array(bytes[spans[spans.count - 2].end..<spans[spans.count - 1].start])
