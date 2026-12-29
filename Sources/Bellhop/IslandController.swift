@@ -155,7 +155,7 @@ final class IslandHostingView: NSHostingView<AnyView> {
         controller?.refreshPointer()
     }
 
-    override func mouseMoved(with event: NSEvent) { controller?.refreshPointer() }
+    override func mouseMoved(with event: NSEvent) { controller?.pointerMovedByUser() }
 
     override func mouseExited(with event: NSEvent) {
         guard event.trackingArea === tracking else { return }
@@ -319,6 +319,10 @@ final class IslandController: NSObject {
     static var systemPointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Where the pointer is, in screen coordinates. Tests replace it.
     var pointerLocation: () -> NSPoint = IslandController.systemPointer
+    /// Watches events that go to other apps. Tests replace it to run the handlers themselves.
+    var addGlobalMonitor: (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any? = { mask, handler in
+        NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handler)
+    }
     /// The displays macOS reports. The test target swaps this so a run never depends on the machine's screens.
     static var systemDisplays: () -> [DisplayInfo] = { NSScreen.screens.map(DisplayInfo.init) }
     /// The displays the island lays itself out against. Tests replace it.
@@ -348,6 +352,15 @@ final class IslandController: NSObject {
     var islandPanel: IslandPanel? { panel }
 
     private var panel: IslandPanel!
+    /// What a card's second on screen is counted against: the panel's own frame and each display's
+    /// number and frame. The visible frame is left out, since the Dock changes it.
+    private struct Place: Equatable {
+        var panel: CGRect
+        var displayIDs: [UInt32?]
+        var displayFrames: [CGRect]
+    }
+    /// The place at the last look; nil before the first, which is no move.
+    private var seenPlace: Place?
     private var host: IslandHostingView!
     private var centerX: CGFloat = 0
     private var screenTop: CGFloat = 0
@@ -956,14 +969,20 @@ final class IslandController: NSObject {
 
     // MARK: Geometry
 
-    @objc func screensChanged() { layout() }
+    @objc func screensChanged() {
+        // macOS may have moved the pointer, even when nothing the island measures has changed.
+        arming.pointerDisplaced(pointerOnScreen: pointerLocation())
+        // It may have moved the panel too, which is looked at before the layout puts it back.
+        checkPlace()
+        layout()
+    }
 
     /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
         let displays = layoutScreens()
         // No display at all (every one asleep or unplugged): keep where the island is.
         guard let index = DisplayGeometry.chooseScreen(screens: displays) else {
-            if protectedApproval != nil { syncArming() }
+            syncArming()
             return
         }
         let placement = DisplayGeometry.placement(on: displays[index])
@@ -976,8 +995,31 @@ final class IslandController: NSObject {
         positionPanel(visibleBottom: displays[index].visibleFrame.minY)
         syncFrame(for: ui.mode)
         updatePanelVisibility(for: ui.mode)
+        checkPlace()
         refreshPointer()
-        if protectedApproval != nil { syncArming() }
+        syncArming()
+    }
+
+    /// Tells the arming rules when the panel or a display is not where it was at the last look. macOS can
+    /// move a window before it says the displays changed, so the window and the screens are asked
+    /// themselves. True when something moved.
+    @discardableResult
+    private func checkPlace() -> Bool {
+        guard panel != nil else { return false }
+        let displays = layoutScreens()
+        let place = Place(panel: panel.frame, displayIDs: displays.map(\.id), displayFrames: displays.map(\.frame))
+        let previous = seenPlace
+        seenPlace = place
+        guard let previous, previous != place else { return false }
+        arming.islandMoved(at: now)
+        return true
+    }
+
+    /// Opening is not an interaction: the second starts again and the pointer's position is kept. A panel
+    /// that the opening itself moved is where it belongs, so that move is taken in first.
+    private func armingOpened() {
+        checkPlace()
+        arming.opened(at: now, pointerOnScreen: pointerLocation())
     }
 
     /// Where the panel goes: under the menu bar item when there is one, else on the placement.
@@ -995,6 +1037,8 @@ final class IslandController: NSObject {
         })?.visibleFrame.minY {
             ui.availableSettingsHeight = max(0, frame.maxY - bottom - ui.notch.height)
         }
+        // A protected review also takes a new pointer baseline, as when the island changes size. The frame
+        // asked for is compared, so with a centre between whole points it takes one on every layout.
         if protectedApproval != nil, frame != panel.frame { arming.islandResized() }
         panel.setFrame(frame, display: true)
     }
@@ -1117,22 +1161,23 @@ final class IslandController: NSObject {
 
     // MARK: Mouse
 
-    private func installMonitors() {
+    func installMonitors() {
         // Global monitors only see events that go to other apps. The panel ignores the mouse
         // outside the island, so a click there reaches us here and closes it.
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
+        if let m = addGlobalMonitor([.leftMouseDown, .rightMouseDown], { [weak self] _ in
             guard let self, self.ui.mode != .collapsed, self.outsideClickCloses else { return }
             self.set(.collapsed)
         }) {
             monitors.append(m)
         }
         // While the panel ignores the mouse, its tracking area is silent; this keeps the hover live.
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
-            self?.refreshPointer()
-        }) {
+        if let m = addGlobalMonitor([.mouseMoved], { [weak self] _ in self?.pointerMovedByUser() }) {
             monitors.append(m)
         }
     }
+
+    /// A mouse-moved event of the user's, from the island's tracking area or from the global monitor.
+    func pointerMovedByUser() { refreshPointer(byUser: true) }
 
     /// The smallest target under the point. Targets inside a scrolling region clip to that
     /// region's visible viewport; the header, the gear, tabs and buttons outside scroll regions stay hittable.
@@ -1179,8 +1224,6 @@ final class IslandController: NSObject {
                 takeFocusFromField()
             }
         }
-        // Review takes movement from pointer samples, including when a click arrives without a prior move event.
-        if shown != .collapsed, protectedApproval == nil { arming.touched(at: now) }
         triggerTime = timestamp
         defer { triggerTime = nil }
         // What the owner saw highlighted, before the pointer is re-read: a layout pass may have
@@ -1188,8 +1231,14 @@ final class IslandController: NSObject {
         // highlight and times any such move, so a click that fails the aim rule still fixes it.
         let highlighted = ui.hovered
         let followsKeyboard = ui.keyHighlighted
-        refreshPointer()
+        refreshPointer(byUser: true)
         let target = shown == .collapsed ? nil : hit(p)
+        // Only a click on the card is a move to it. Review takes movement from pointer samples, including
+        // when a click arrives without a prior move event.
+        if protectedApproval == nil, let open = ui.approval.open,
+           ApprovalCardView.isHighlighted(target, request: open) {
+            arming.touched(at: now)
+        }
         let input = ClickInput(
             shown: shown,
             target: target,
@@ -1414,12 +1463,16 @@ final class IslandController: NSObject {
         }
     }
 
-    /// Reads the pointer from the system, not from an event: it works from any source.
-    func refreshPointer() {
+    /// Reads the pointer from the system, not from an event: it works from any source. `byUser` only
+    /// when a mouse event of the user's asked for the read.
+    func refreshPointer(byUser: Bool = false) {
         guard panel != nil, host != nil else { return }
+        // A move of the panel or a display changes what the pointer reads, so it is looked for before
+        // the sample is judged.
+        if ui.approval.open != nil, checkPlace() { syncArming() }
         let screen = pointerLocation()
         let p = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: screen))
-        pointer(host.bounds.contains(p) ? p : nil, onScreen: screen)
+        pointer(host.bounds.contains(p) ? p : nil, onScreen: screen, byUser: byUser)
     }
 
     private static func sameRow(_ a: IslandTarget?, _ b: IslandTarget?) -> Bool {
@@ -1427,7 +1480,7 @@ final class IslandController: NSObject {
         return a.isSameRow(as: b)
     }
 
-    private func pointer(_ p: CGPoint?, onScreen screen: CGPoint) {
+    private func pointer(_ p: CGPoint?, onScreen screen: CGPoint, byUser: Bool) {
         let t = now
         // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
         let hidden = presentation == .statusItem && shown == .collapsed
@@ -1486,9 +1539,10 @@ final class IslandController: NSObject {
             changeAnchor = nil
         }
         targetUnderPointer = target
+        let onCard = ui.approval.open.map { ApprovalCardView.isHighlighted(target, request: $0) } ?? false
         // Whether the pointer moved is judged on screen: the island opening, growing or moving under a
         // resting pointer changes its island coordinates and is not the user acting.
-        if ui.mode == .expanded { arming.pointer(onScreen: screen, insideIsland: inside) }
+        if ui.mode == .expanded { arming.pointer(onScreen: screen, onCard: onCard, byUser: byUser) }
         syncApprovalFocus()
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
@@ -1735,7 +1789,7 @@ final class IslandController: NSObject {
         // Opening is not the user acting: the clock restarts and the touch and the focus clear, and the
         // pointer's screen position is kept to tell a later move from the island moving under it.
         if mode == .expanded, previous != .expanded {
-            arming.opened(at: now, pointerOnScreen: pointerLocation())
+            armingOpened()
             voiceOverOnCard = false
         }
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) {
@@ -4001,7 +4055,7 @@ final class IslandController: NSObject {
         // The interrupted page cannot report the arriving request's card frame.
         ui.targets.removeAll { $0.target.isApprovalSurface }
         arming.hidden()
-        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        armingOpened()
         approvalLayoutChangedAt = now
         syncJumpHints()
     }
@@ -4564,12 +4618,7 @@ final class IslandController: NSObject {
             } else {
                 order = rows
             }
-            if let next = KeyPolicy.next(current: current, order: order, delta: delta) {
-                selectWithKeyboard(next)
-                // The keyboard moving the highlight is the user acting in this open.
-                arming.touched(at: now)
-                syncApprovalFocus()
-            }
+            if let next = KeyPolicy.next(current: current, order: order, delta: delta) { moveWithKeyboard(to: next) }
         case .allow:
             if !ui.finderOpen { decideOpenCard(.allow) }
         case .deny:
@@ -4691,7 +4740,7 @@ final class IslandController: NSObject {
                 if rows.contains(parent) {
                     selectWithKeyboard(parent)
                 } else if ui.approval.open?.sessionID == id, rows.contains(.approvalCard) {
-                    selectWithKeyboard(.approvalCard)
+                    moveWithKeyboard(to: .approvalCard)
                 } else if rows.contains(.approval(.show(id))) {
                     selectWithKeyboard(.approval(.show(id)))
                 }
@@ -4717,6 +4766,18 @@ final class IslandController: NSObject {
             if let initial = ui.finderInitialSelection { return rows.contains(initial) ? initial : nil }
         }
         return rows.first(where: \.inList)
+    }
+
+    /// A key the user pressed to move the highlight. Onto the card, that is their move to it; anywhere
+    /// else, they have left it, although VoiceOver may still hold focus there.
+    private func moveWithKeyboard(to target: IslandTarget) {
+        selectWithKeyboard(target)
+        if let open = ui.approval.open, ApprovalCardView.isHighlighted(target, request: open) {
+            arming.touched(at: now)
+        } else {
+            arming.focus(onCard: false)  // drops the touch; the sync sets the focus again
+        }
+        syncApprovalFocus()
     }
 
     private func selectWithKeyboard(_ target: IslandTarget) {
@@ -5078,7 +5139,9 @@ final class IslandController: NSObject {
     private func syncArming() {
         armWork?.cancel()
         armWork = nil
-        guard cardShowsButtons, let open = ui.approval.open,
+        if ui.approval.open != nil { checkPlace() }
+        // With no display nothing is on screen, whatever frames the view last reported.
+        guard cardShowsButtons, let open = ui.approval.open, !layoutScreens().isEmpty,
               let frame = approvalFrameForArming() else {
             arming.hidden()
             setArmed(false)
@@ -5133,7 +5196,7 @@ final class IslandController: NSObject {
     func voiceOverMoved(onCard: Bool, byUser: Bool) {
         guard !ui.privacy.masksDetails, voiceOverArmsChord else { return }
         voiceOverOnCard = onCard
-        if onCard, byUser { arming.touched(at: now) }
+        if onCard, byUser { arming.touched(at: now, byVoiceOver: true) }
         syncApprovalFocus()
     }
 
@@ -5174,8 +5237,9 @@ final class IslandController: NSObject {
         guard cardShowsButtons, let open = ui.approval.open, open.id == id else { return }
         if let review = protectedApproval {
             guard review == open, liveReview(review) else { return approvalsChanged() }
-            syncArming()
         }
+        // The panel or a display may have moved, or the card with it, since the rules were last told.
+        syncArming()
         if decision == .allow, !open.canAllow { return }
         // The chord needs the card to have focus now, and the highlight may have moved since it last changed.
         syncApprovalFocus()
@@ -5219,7 +5283,7 @@ final class IslandController: NSObject {
         ui.keyHighlighted = false
         voiceOverOnCard = false
         arming.hidden()
-        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        armingOpened()
         setArmed(false)
         approvalLayoutChangedAt = now
         pullRequests?.expanded = true
@@ -5235,7 +5299,7 @@ final class IslandController: NSObject {
         promoteToClickOpened()
         guard panel?.keyAllowed == true else { return }
         userOpened = true
-        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        armingOpened()
         voiceOverOnCard = false
         approvalsChanged()
     }

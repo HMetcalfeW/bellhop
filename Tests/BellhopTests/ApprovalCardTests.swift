@@ -646,11 +646,33 @@ private final class CardRig {
 
     func advance(_ seconds: TimeInterval) { clock.value += seconds }
 
-    /// Island coordinates, top-left origin.
-    func point(_ x: CGFloat, _ y: CGFloat) {
-        pointer.value = panel.convertPoint(toScreen: windowPoint(CGPoint(x: x, y: y)))
-        controller.refreshPointer()
+    /// The user moving the pointer to a screen position: a mouse-moved event, on the island's own view
+    /// unless `report` is the global monitor's handler. `controller.refreshPointer()` is what the island
+    /// does by itself, and is no move.
+    func move(to screen: NSPoint, report: ((NSEvent) -> Void)? = nil, sourceLocation: SourceLocation = #_sourceLocation) {
+        pointer.value = screen
+        guard let host = panel.contentView as? IslandHostingView,
+              let event = NSEvent.mouseEvent(with: .mouseMoved, location: panel.convertPoint(fromScreen: screen),
+                                             modifierFlags: [], timestamp: clock.value, windowNumber: panel.windowNumber,
+                                             context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else {
+            Issue.record("No mouse-moved event for the island", sourceLocation: sourceLocation)
+            return
+        }
+        if let report { report(event) } else { host.mouseMoved(with: event) }
     }
+
+    /// The user moving the pointer one point to the right.
+    func nudge(sourceLocation: SourceLocation = #_sourceLocation) {
+        move(to: NSPoint(x: pointer.value.x + 1, y: pointer.value.y), sourceLocation: sourceLocation)
+    }
+
+    /// Island coordinates, top-left origin.
+    func screenPoint(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+        panel.convertPoint(toScreen: windowPoint(CGPoint(x: x, y: y)))
+    }
+
+    /// The user moving the pointer to a point of the island.
+    func point(_ x: CGFloat, _ y: CGFloat) { move(to: screenPoint(x, y)) }
 
     private func windowPoint(_ p: CGPoint) -> CGPoint {
         let view = panel.contentView!
@@ -700,6 +722,786 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
     DisplayInfo(frame: CGRect(x: x, y: 0, width: 1512, height: height),
                 visibleFrame: CGRect(x: x, y: 0, width: 1512, height: height - 37),
                 safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)
+}
+
+// MARK: - A panel that moves on screen
+
+@MainActor
+@Suite struct ApprovalCardPanelMoveTests {
+    private final class MenuBarItem: StatusItemPresenting {
+        var anchorFrame: CGRect? = CGRect(x: 700, y: 876, width: 40, height: 24)
+        func update(_ content: StatusItemContent) {}
+        func setHighlighted(_ on: Bool) {}
+        func popUp(_ menu: NSMenu) {}
+        func remove() {}
+    }
+
+    /// The display the rig opens on, moved `x` to the right.
+    private func laptop(x: CGFloat) -> DisplayInfo {
+        var display = DisplayGeometryTests.notchLaptop
+        display.frame.origin.x = x
+        display.visibleFrame.origin.x = x
+        return display
+    }
+
+    @Test(arguments: [false, true])
+    func movingTheDisplayMakesAnArmedCardWaitAgain(keyboardFirst: Bool) async throws {
+        let rig = try await CardRig.make(one())
+        if keyboardFirst { try await rig.readyForChord() } else { try await rig.armTheCard() }
+        let card = try rig.rect(.approvalCard)
+        let origin = rig.panel.frame.origin
+        rig.controller.layoutScreens = { [laptop(x: 500)] }
+        rig.controller.screensChanged()
+        #expect(rig.panel.frame.origin.x == origin.x + 500)
+        #expect(try rig.rect(.approvalCard) == card, "the move shows only in screen coordinates")
+        #expect(!rig.ui.approval.armed)
+        #expect(rig.timers.value.contains { !$0.isCancelled }, "the move itself sets the redraw")
+        rig.chord()
+        rig.denyChord()
+        rig.controller.perform(.approval(.allow("r1")))
+        rig.controller.perform(.approval(.deny("r1")))
+        #expect(rig.events.value.isEmpty)
+        rig.advance(ApprovalArming.delay - 0.1)
+        rig.chord()
+        rig.controller.performApproval(.allow("r1"), input: .buttonClick)
+        rig.controller.performApproval(.deny("r1"), input: .buttonClick)
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        if !keyboardFirst {
+            rig.chord()
+            #expect(rig.events.value.isEmpty, "the second passed, but the user has not moved to the card")
+            rig.controller.key(keyCode: 125, characters: nil)
+        }
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aPointerTheMovedIslandSlidUnderIsNotATouch() async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        // Where the card will be; the pointer goes there while the island is still elsewhere.
+        rig.move(to: NSPoint(x: rig.panel.frame.minX + 2000 + card.midX, y: rig.panel.frame.maxY - card.midY))
+        rig.controller.layoutScreens = { [laptop(x: 2000)] }
+        rig.controller.screensChanged()
+        try await rig.settleStable()
+        #expect(rig.ui.hovered == .approvalCard, "the pointer is on the card, so focus is there")
+        try await rig.armTheCard()
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the first move after the displays change may be theirs, not the user's")
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// The window holds whole points, so a display whose centre falls between them asks for a frame
+    /// the panel never takes.
+    @Test(arguments: [false, true])
+    func aScreenNotificationThatMovesNothingLeavesTheCardArmed(betweenPoints: Bool) async throws {
+        var display = laptop(x: 0)
+        if betweenPoints { display.auxiliaryLeftWidth = 663; display.auxiliaryRightWidth = 664 }
+        let rig = try await CardRig.make(one(), opener: nil)
+        rig.controller.layoutScreens = { [display] }
+        rig.controller.screensChanged()
+        try #require((rig.panel.frame.midX != DisplayGeometry.placement(on: display).centerX) == betweenPoints)
+        rig.controller.set(.expanded, opener: .click)
+        try await rig.readyForChord()
+        let frame = rig.panel.frame
+        rig.controller.screensChanged()
+        #expect(rig.panel.frame == frame)
+        #expect(rig.ui.approval.armed)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// Nothing is on screen with no display, and the second starts again when one is back.
+    @Test func withNoDisplayTheCardIsNotArmedAndWaitsAgain() async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"])
+        try await rig.readyForChord()
+        let frame = rig.panel.frame
+        rig.controller.layoutScreens = { [] }
+        rig.controller.screensChanged()
+        func tryToDecide() {
+            rig.chord()
+            rig.denyChord()
+            rig.controller.performApproval(.allow("r1"), input: .buttonClick)
+            rig.controller.performApproval(.deny("r1"), input: .accessibilityPress)
+        }
+        #expect(!rig.ui.approval.armed)
+        tryToDecide()
+        #expect(rig.events.value.isEmpty)
+
+        // Another session asks while there is still no display, which reads the card again.
+        rig.requests.value.append(request("r2", session: "b"))
+        rig.controller.approvalsChanged()
+        try #require(rig.ui.approval.stubs.map(\.id) == ["r2"])
+        try await rig.armTheCard(requireArmed: false)
+        #expect(!rig.ui.approval.armed)
+        tryToDecide()
+        #expect(rig.events.value.isEmpty)
+
+        rig.controller.layoutScreens = { [DisplayGeometryTests.notchLaptop] }
+        rig.controller.screensChanged()
+        #expect(rig.panel.frame == frame, "the display is back where it was")
+        #expect(!rig.ui.approval.armed)
+        rig.advance(ApprovalArming.delay - 0.1)
+        tryToDecide()
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the card came back as a new one, so the user moves to it again")
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.controller.key(keyCode: 126, characters: nil)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// macOS can move a window itself when the displays change, before it says that they did.
+    @Test(arguments: [false, true])
+    func aPanelTheSystemMovedFirstStillWaitsAgain(toTheNewPlace: Bool) async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        let origin = rig.panel.frame.origin
+        rig.panel.setFrameOrigin(NSPoint(x: origin.x + 500, y: origin.y))
+        if toTheNewPlace { rig.controller.layoutScreens = { [laptop(x: 500)] } }
+        rig.controller.screensChanged()
+        #expect(rig.panel.frame.origin.x == origin.x + (toTheNewPlace ? 500 : 0))
+        #expect(!rig.ui.approval.armed)
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// The panel under the menu bar item is placed again by a screen change and by an open.
+    @Test(arguments: [true, false])
+    func aMenuBarPanelThatMovesWithItsItemWaitsAgain(byScreenChange: Bool) async throws {
+        let item = MenuBarItem()
+        let rig = try await CardRig.make(one(), opener: nil)
+        rig.controller.layoutScreens = { [DisplayGeometryTests.plainLaptop] }
+        rig.controller.makeStatusItem = { _ in item }
+        rig.controller.showsStatusItem = true
+        rig.controller.screensChanged()
+        rig.controller.statusItemClicked(secondary: false)
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        let origin = rig.panel.frame.origin
+        item.anchorFrame = item.anchorFrame?.offsetBy(dx: -100, dy: 0)
+        if byScreenChange { rig.controller.screensChanged() } else { rig.controller.set(.expanded, opener: .click) }
+        #expect(rig.panel.frame.origin.x == origin.x - 100)
+        #expect(try rig.rect(.approvalCard) == card)
+        #expect(!rig.ui.approval.armed)
+        rig.controller.perform(.approval(.allow("r1")))
+        rig.controller.perform(.approval(.deny("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// The screen position of the card's middle where the panel is now.
+    private func onScreen(_ card: CGRect, _ rig: CardRig) -> NSPoint {
+        NSPoint(x: rig.panel.frame.minX + card.midX, y: rig.panel.frame.maxY - card.midY)
+    }
+
+    /// A display goes, macOS puts the pointer on the card, and the panel stays where it is.
+    @Test func aPointerADisplayChangePutsOnTheCardIsNotATouch() async throws {
+        var external = DisplayGeometryTests.plainLaptop
+        external.frame.origin.x = 5000
+        external.visibleFrame.origin.x = 5000
+        let rig = try await CardRig.make(one(), opener: nil)
+        rig.controller.layoutScreens = { [DisplayGeometryTests.notchLaptop, external] }
+        rig.controller.screensChanged()
+        rig.pointer.value = NSPoint(x: 5400, y: 300)
+        rig.controller.set(.expanded, opener: .hotKey)
+        try await rig.armTheCard()
+        let frame = rig.panel.frame
+        rig.pointer.value = onScreen(try rig.rect(.approvalCard), rig)
+        rig.controller.layoutScreens = { [DisplayGeometryTests.notchLaptop] }
+        rig.controller.screensChanged()
+        try #require(rig.panel.frame == frame)
+        #expect(!rig.ui.approval.armed, "a display went")
+        try await rig.armTheCard()
+        try #require(rig.ui.hovered == .approvalCard, "the pointer is on the card, so focus is there")
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the first move after the displays change may be theirs, not the user's")
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aScreenNotificationThatFindsThePointerMovedDropsItsTouchAndKeepsTheCardArmed() async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        try rig.pointOn(.approvalCard)
+        // macOS moved the pointer along the card: the place is the same, and no event says so.
+        rig.pointer.value.x += 20
+        rig.controller.screensChanged()
+        #expect(rig.ui.approval.armed)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// macOS posts the screen notification for much more than a change of place, HDR headroom included.
+    @Test(arguments: [false, true])
+    func screenNotificationsThatMoveNothingLeaveTheUsersMoveStanding(betweenMoves: Bool) async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        if betweenMoves {
+            rig.controller.screensChanged()
+            try rig.pointOn(.approvalCard)
+            rig.controller.screensChanged()
+        } else {
+            try rig.pointOn(.approvalCard)
+            for _ in 0..<5 { rig.controller.screensChanged() }
+        }
+        #expect(rig.ui.approval.armed)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    enum AfterVoiceOver: CaseIterable { case nothingMoves, theIslandMoves, thePointerIsMoved }
+
+    /// VoiceOver can follow the pointer, so its touch goes when the pointer's would.
+    @Test(arguments: AfterVoiceOver.allCases)
+    func aDisplayChangeTakesBackAVoiceOverTouch(_ change: AfterVoiceOver) async throws {
+        let rig = try await CardRig.make(one())
+        rig.controller.voiceOverArmsChord = true
+        try await rig.armTheCard()
+        func voiceOverMovesOntoTheCard() async {
+            rig.ui.onApprovalVoiceOver?(true, true)
+            await rig.turn()
+        }
+        await voiceOverMovesOntoTheCard()
+        switch change {
+        case .nothingMoves: break
+        case .theIslandMoves: rig.controller.layoutScreens = { [laptop(x: 500)] }
+        case .thePointerIsMoved: rig.pointer.value = NSPoint(x: -3000, y: -3000)
+        }
+        rig.controller.screensChanged()
+        try await rig.armTheCard()
+        if change != .nothingMoves {
+            rig.chord()
+            rig.denyChord()
+            #expect(rig.events.value.isEmpty)
+            await voiceOverMovesOntoTheCard()
+        }
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// macOS can move the window before it says the displays changed, and a pointer that did not move
+    /// then reads another position.
+    @Test(arguments: [false, true])
+    func aSampleBetweenTheMoveAndTheNotificationIsNoTouch(fromAnEvent: Bool) async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        let origin = rig.panel.frame.origin
+        rig.panel.setFrameOrigin(NSPoint(x: origin.x + 500, y: origin.y))
+        let there = onScreen(try rig.rect(.approvalCard), rig)
+        if fromAnEvent {
+            rig.move(to: there)
+        } else {
+            rig.pointer.value = there
+            rig.controller.refreshPointer()
+        }
+        try #require(rig.ui.hovered == .approvalCard)
+        #expect(!rig.ui.approval.armed, "the panel's move is seen before the sample is judged")
+        rig.chord()
+        rig.controller.layoutScreens = { [laptop(x: 500)] }
+        rig.controller.screensChanged()
+        try await rig.armTheCard()
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+    }
+
+    /// The window or a display has moved and nothing has said so: a press and the chord are refused all
+    /// the same, for an approval in the list too.
+    @Test(arguments: [false, true])
+    func aDecisionLooksForAMoveThatNothingHasReported(theDisplaysOnly: Bool) async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.readyForChord()
+        if theDisplaysOnly {
+            rig.controller.layoutScreens = { [laptop(x: 500)] }
+        } else {
+            rig.panel.setFrameOrigin(NSPoint(x: rig.panel.frame.minX + 500, y: rig.panel.frame.minY))
+        }
+        rig.controller.perform(.approval(.allow("r1")))
+        rig.controller.perform(.approval(.deny("r1")))
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        #expect(!rig.ui.approval.armed)
+        rig.advance(ApprovalArming.delay - 0.1)
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"], "a key's touch stays through the move")
+    }
+
+    /// Equal displays and the menu bar item: another display takes the same coordinates, so the panel
+    /// reads the same frame on another screen.
+    @Test(arguments: [true, false])
+    func anotherDisplayAtTheSameCoordinatesMakesTheCardWaitAgain(withASecondBeside: Bool) async throws {
+        let item = MenuBarItem()
+        var main = DisplayGeometryTests.plainLaptop
+        main.id = 1
+        var other = main
+        other.id = 2
+        var beside = other
+        beside.frame.origin.x += main.frame.width
+        beside.visibleFrame.origin.x += main.frame.width
+        let before = withASecondBeside ? [main, beside] : [main]
+        let rig = try await CardRig.make(one(), opener: nil)
+        rig.controller.layoutScreens = { before }
+        rig.controller.makeStatusItem = { _ in item }
+        rig.controller.showsStatusItem = true
+        rig.controller.screensChanged()
+        rig.controller.statusItemClicked(secondary: false)
+        try await rig.armTheCard()
+        let frame = rig.panel.frame
+        rig.controller.layoutScreens = { [other] }
+        rig.controller.screensChanged()
+        #expect(rig.panel.frame == frame, "the coordinates are the same")
+        #expect(!rig.ui.approval.armed)
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// Everyday use: open, move onto the card, wait a second, Command-Return, while another session
+    /// goes on working. The item's anchor falls between points, which the window rounds.
+    @Test(arguments: [false, true])
+    func aMoveOntoTheCardAnswersWhileAnotherSessionUpdates(menuBar: Bool) async throws {
+        let item = MenuBarItem()
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"], opener: nil)
+        if menuBar {
+            item.anchorFrame = CGRect(x: 700.25, y: 876, width: 40, height: 24)
+            rig.controller.layoutScreens = { [DisplayGeometryTests.plainLaptop] }
+            rig.controller.makeStatusItem = { _ in item }
+            rig.controller.showsStatusItem = true
+            rig.controller.screensChanged()
+            // The item moves while the island is closed, so opening moves the panel.
+            item.anchorFrame = item.anchorFrame?.offsetBy(dx: -100, dy: 0)
+            rig.controller.statusItemClicked(secondary: false)
+        } else {
+            rig.controller.set(.expanded, opener: .click)
+        }
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
+        if menuBar { try #require(rig.panel.frame.midX != item.anchorFrame?.midX) }
+        try rig.pointOn(.approvalCard)
+        rig.controller.store.ingest(envelope("PreToolUse", session: "b", ts: 10, extra: ["tool_name": "Bash"]))
+        rig.advance(0.5)
+        rig.requests.value.append(request("r2", session: "b"))
+        rig.controller.approvalsChanged()
+        try await rig.armTheCard()
+        let frame = rig.panel.frame
+        rig.controller.set(.expanded, opener: .click)  // places the panel again
+        #expect(rig.panel.frame == frame)
+        #expect(rig.ui.approval.armed, "placing the panel where it is restarts nothing")
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A move with no request waiting is taken in when it happens, not held against the next card.
+    @Test func aDisplayMoveBeforeARequestArrivesDoesNotCostTheUsersNextMove() async throws {
+        let rig = try await CardRig.make([], sessions: ["a"])
+        rig.controller.layoutScreens = { [laptop(x: 500)] }
+        rig.controller.screensChanged()
+        try await rig.settleStable()
+        rig.nudge()
+        rig.requests.value = one()
+        rig.controller.approvalsChanged()
+        try await rig.armTheCard()
+        try rig.pointOn(.approvalCard)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A click's touch outlasts a display change only while the highlight does, and a panel that leaves
+    /// the pointer behind takes the highlight.
+    @Test func aClickedCardThatMovesOffThePointerIsNotAnsweredByTheChord() async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        try rig.click(at: CGPoint(x: card.midX, y: card.minY + 20))
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.controller.layoutScreens = { [laptop(x: 500)] }
+        rig.controller.screensChanged()
+        try await rig.armTheCard()
+        #expect(rig.ui.hovered == nil, "the card is no longer under the pointer")
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A press outlasts a display change that leaves the panel and the pointer where they were, and the
+    /// card still waits its second again.
+    @Test func aClickedCardThatStaysPutThroughADisplayChangeAnswersAfterAnotherSecond() async throws {
+        var external = DisplayGeometryTests.plainLaptop
+        external.frame.origin.x = 5000
+        external.visibleFrame.origin.x = 5000
+        let rig = try await CardRig.make(one(), opener: nil)
+        rig.controller.layoutScreens = { [DisplayGeometryTests.notchLaptop, external] }
+        rig.controller.screensChanged()
+        rig.controller.set(.expanded, opener: .click)
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        try rig.click(at: CGPoint(x: card.midX, y: card.minY + 20))
+        let frame = rig.panel.frame
+        rig.controller.layoutScreens = { [DisplayGeometryTests.notchLaptop] }
+        rig.controller.screensChanged()
+        try #require(rig.panel.frame == frame)
+        #expect(!rig.ui.approval.armed, "a display went")
+        rig.chord()
+        rig.advance(ApprovalArming.delay - 0.1)
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        try await rig.armTheCard()
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// The panel moving under a resting pointer changes where the pointer is in the island, which takes
+    /// the highlight from the keyboard as a pointer move does.
+    @Test func aPanelThatMovesUnderAPointerInTheHeaderTakesTheKeysHighlight() async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        rig.point(rig.panel.frame.width / 2, rig.ui.notch.height / 2)
+        rig.controller.key(keyCode: 125, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.controller.layoutScreens = { [laptop(x: 60)] }
+        rig.controller.screensChanged()
+        try await rig.armTheCard()
+        #expect(rig.ui.hovered == nil)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.controller.key(keyCode: 125, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+}
+
+// MARK: - A touch belongs to the card
+
+@MainActor
+@Suite struct ApprovalCardTouchTests {
+    /// A point of the header with no control in it: the camera housing.
+    private func header(_ rig: CardRig) -> CGPoint {
+        CGPoint(x: rig.panel.frame.width / 2, y: rig.ui.notch.height / 2)
+    }
+
+    /// Command-Return and Command-D do nothing for an armed card, until the pointer moves on it: once,
+    /// or twice after the displays changed.
+    private func expectNoTouch(_ rig: CardRig, displaysChanged: Bool = false,
+                               sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        try await rig.settleStable()
+        #expect(rig.ui.hovered == .approvalCard, "the pointer is on the card, so focus is there",
+                sourceLocation: sourceLocation)
+        try await rig.armTheCard()
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty, sourceLocation: sourceLocation)
+        if displaysChanged {
+            rig.nudge(sourceLocation: sourceLocation)
+            rig.chord()
+            #expect(rig.events.value.isEmpty, sourceLocation: sourceLocation)
+        }
+        rig.nudge(sourceLocation: sourceLocation)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"], sourceLocation: sourceLocation)
+    }
+
+    /// A notice is the row that can move the card: it arrives above it or leaves. The list is at its
+    /// full height, so the island keeps its size.
+    @Test(arguments: [true, false])
+    func aCardThatARowMovesUnderAStillPointerIsNotTouched(noticeArrives: Bool) async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a"] + (1...12).map { "s\($0)" })
+        if !noticeArrives {
+            rig.ui.notices.raise(.restartAfterUpdate)
+            try await rig.settleStable()
+        }
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        // Just past the edge the card is about to cross.
+        rig.point(card.midX, noticeArrives ? card.maxY + 8 : card.minY - 8)
+        try #require(rig.ui.hovered != .approvalCard)
+        if noticeArrives {
+            rig.ui.notices.raise(.restartAfterUpdate)
+        } else {
+            rig.ui.notices.clear(.restartAfterUpdate)
+        }
+        try await rig.settle("the card to move") { rig.frame(.approvalCard).map { $0.minY != card.minY } == true }
+        try await expectNoTouch(rig)
+    }
+
+    @Test(arguments: [true, false])
+    func aPointerThatWasInTheHeaderIsNotATouchWhenTheIslandMovesTheCardUnderIt(restedThere: Bool) async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        let spot = header(rig)
+        rig.point(spot.x, spot.y)
+        var display = DisplayGeometryTests.notchLaptop
+        if restedThere {
+            // The display, and the island with it, goes up until the card is under the pointer.
+            let rise = card.midY - spot.y
+            display.frame.origin.y += rise
+            display.visibleFrame.origin.y += rise
+        } else {
+            display.frame.origin.x += 2000
+            rig.move(to: NSPoint(x: rig.panel.frame.minX + 2000 + card.midX, y: rig.panel.frame.maxY - card.midY))
+        }
+        rig.controller.layoutScreens = { [display] }
+        rig.controller.screensChanged()
+        try await expectNoTouch(rig, displaysChanged: true)
+    }
+
+    /// A highlight that is on the card without the user having moved it there is set by hand here.
+    @Test func aClickInTheHeaderLeavesNoTouch() async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        let spot = header(rig)
+        rig.point(spot.x, spot.y)
+        try #require(rig.controller.hit(spot) == nil)
+        rig.ui.keyHighlighted = true
+        rig.ui.hovered = .approvalCard
+        try rig.click(at: spot)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+    }
+
+    /// Layouts, updates and timers read the pointer too, and what they find may have been put there by
+    /// something else.
+    @Test func aPointerTheIslandOnlyReadIsNoTouchUntilTheUserMovesIt() async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"])
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        for p in [CGPoint(x: card.midX, y: card.midY), header(rig), CGPoint(x: card.midX, y: card.minY + 20)] {
+            rig.pointer.value = rig.screenPoint(p.x, p.y)
+            rig.controller.refreshPointer()
+        }
+        rig.controller.store.ingest(envelope("PreToolUse", session: "b", ts: 10, extra: ["tool_name": "Bash"]))
+        try await rig.settleStable()
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        // The event for the place the island had already read still counts.
+        rig.move(to: rig.pointer.value)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// While the panel ignores the mouse its tracking area is silent, and the global monitor's report is
+    /// the only one of the move.
+    @Test func aMoveOnlyTheGlobalMonitorReportsIsTheUsers() async throws {
+        let rig = try await CardRig.make(one())
+        var monitors: [(mask: NSEvent.EventTypeMask, handler: (NSEvent) -> Void)] = []
+        rig.controller.addGlobalMonitor = { mask, handler in
+            monitors.append((mask, handler))
+            return nil
+        }
+        rig.controller.installMonitors()
+        let moved = try #require(monitors.first { $0.mask == .mouseMoved }).handler
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        let spot = rig.screenPoint(card.midX, card.midY)
+        rig.pointer.value = spot
+        rig.controller.refreshPointer()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the island reading the pointer there is no move")
+        rig.move(to: spot, report: moved)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// Focus Bellhop put on the card is not the user's, and neither is a move elsewhere in the island.
+    @Test func voiceOverFocusBellhopPlacedAndAPointerMoveOffTheCardDoNotAllow() async throws {
+        let rig = try await CardRig.make(one())
+        rig.controller.voiceOverArmsChord = true
+        try await rig.armTheCard()
+        rig.ui.onApprovalVoiceOver?(true, false)
+        await rig.turn()
+        let spot = header(rig)
+        rig.point(spot.x, spot.y)
+        rig.nudge()
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        try rig.pointOn(.approvalCard)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// VoiceOver focus that Bellhop placed stays on the card while an arrow steps from one row to another.
+    @Test func anArrowBetweenRowsIsNoMoveToTheCardThatVoiceOverFocusStaysOn() async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"])
+        rig.controller.voiceOverArmsChord = true
+        try await rig.armTheCard()
+        rig.ui.onApprovalVoiceOver?(true, false)
+        await rig.turn()
+        // The pointer puts the highlight on a row, so the arrow steps from there and never crosses the card.
+        try rig.pointOn(.jump("a"))
+        rig.controller.key(keyCode: 125, characters: nil)
+        try #require(rig.ui.hovered == .jump("b"))
+        try await rig.armTheCard()
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.controller.key(keyCode: 126, characters: nil)
+        rig.controller.key(keyCode: 126, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"], "an arrow onto the card is a move to it")
+    }
+
+    /// VoiceOver focus that Bellhop placed stays on the card while the keys take the highlight off it.
+    @Test func anArrowOffTheCardTakesBackTheMoveToItWhileVoiceOverFocusStaysThere() async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"])
+        rig.controller.voiceOverArmsChord = true
+        try await rig.armTheCard()
+        rig.ui.onApprovalVoiceOver?(true, false)
+        await rig.turn()
+        rig.controller.key(keyCode: 125, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.controller.key(keyCode: 125, characters: nil)
+        try #require(rig.ui.hovered == .jump("a"))
+        try await rig.armTheCard()
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.controller.key(keyCode: 126, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A highlight can be left on the card while the pointer is elsewhere; it is set by hand here. A move
+    /// outside the panel does not take it away, and is no move to the card.
+    @Test func aPointerMovingOutsideThePanelDoesNotTouchAHighlightedCard() async throws {
+        let rig = try await CardRig.make(one())
+        try await rig.armTheCard()
+        rig.ui.keyHighlighted = true
+        rig.ui.hovered = .approvalCard
+        rig.nudge()
+        rig.nudge()
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+    }
+
+    /// The highlight is on a row, where the keyboard put it, when the user first moves onto the card.
+    @Test func theFirstMoveOntoTheCardCountsWhileTheHighlightIsOnARow() async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"])
+        try await rig.armTheCard()
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.controller.key(keyCode: 125, characters: nil)
+        try #require(rig.ui.hovered == .jump("a"))
+        try rig.pointOn(.approvalCard)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aClickOnTheCardUnderAPointerThatRestedThereIsAMoveToIt() async throws {
+        let probe = try await CardRig.make(one())
+        let card = try probe.rect(.approvalCard)
+        let spot = CGPoint(x: card.midX, y: card.minY + 20)
+        let rig = try await CardRig.make(one(), opener: nil)
+        rig.pointer.value = rig.screenPoint(spot.x, spot.y)
+        rig.controller.set(.expanded, opener: .hotKey)
+        try await rig.armTheCard()
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the island opened under a pointer that did not move")
+        try rig.click(at: spot)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func leftFromTheAgentLineBackToTheCardIsAMoveToIt() async throws {
+        let rig = try await CardRig.make(one(), opener: nil)
+        let store = rig.controller.store
+        store.ingest(envelope("SubagentStart", session: "a", ts: 10, extra: ["agent_id": "w", "agent_type": "Explore"]))
+        store.ingest(envelope("PermissionRequest", session: "a", ts: 11, cwd: "\(home)/Projects/site",
+                              extra: ["tool_name": "Bash", "tool_input": ["command": "npm test"]]))
+        rig.controller.set(.expanded, opener: .hotKey)
+        try await rig.armTheCard()
+        for _ in 0..<8 where rig.ui.hovered != .agentTree("a") {
+            rig.controller.key(keyCode: 125, characters: nil)
+        }
+        try #require(rig.ui.hovered == .agentTree("a"))
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the highlight is off the card")
+        rig.controller.key(keyCode: 123, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test(arguments: [false, true])
+    func theTouchStaysThroughWhatChangesElsewhere(keyboard: Bool) async throws {
+        let rig = try await CardRig.make(one(), sessions: ["a", "b", "c", "d"])
+        try await rig.armTheCard()
+        if keyboard {
+            rig.controller.key(keyCode: 125, characters: nil)
+        } else {
+            try rig.pointOn(.approvalCard)
+        }
+        try #require(rig.ui.hovered == .approvalCard)
+        let store = rig.controller.store
+        store.ingest(envelope("PreToolUse", session: "b", ts: 10, extra: ["tool_name": "Bash"]))
+        try await rig.settleStable()
+        rig.requests.value.append(request("r2", session: "b"))
+        rig.controller.approvalsChanged()
+        try #require(rig.ui.approval.stubs.map(\.id) == ["r2"])
+        try await rig.settleStable()
+        rig.controller.approvalsChanged()
+        rig.ui.showsJumpHints.toggle()
+        try await rig.settleStable()
+        rig.controller.perform(.sessionDetails("c"))
+        try #require(rig.ui.sessionDetails["c"] != nil)
+        try await rig.settleStable()
+        rig.controller.dismissSession("d")
+        try await rig.settleStable()
+        try await rig.armTheCard()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
 }
 
 // MARK: - The card's size and where it sits
@@ -753,8 +1555,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         // A click just inside the bottom corner of the target, outside the label's own text line.
         let v = try #require(rig.panel.contentView)
         let inside = CGPoint(x: link.maxX - 2, y: link.maxY - 2)
-        rig.pointer.value = NSPoint(x: rig.panel.frame.minX + inside.x, y: rig.panel.frame.maxY - inside.y)
-        rig.controller.refreshPointer()
+        rig.move(to: NSPoint(x: rig.panel.frame.minX + inside.x, y: rig.panel.frame.maxY - inside.y))
         rig.controller.click(inWindow: v.convert(CGPoint(x: inside.x, y: v.isFlipped ? inside.y : v.bounds.height - inside.y), to: nil),
                              timestamp: rig.clock.value, clickCount: 1)
         await rig.turn()
@@ -1125,8 +1926,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         rig.chord()
         #expect(rig.decisions.isEmpty, "the island opened and grew under a pointer that did not move")
         // One unit inside the island is the user acting.
-        rig.pointer.value.x += 1
-        rig.controller.refreshPointer()
+        rig.nudge()
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
     }
@@ -1145,8 +1945,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.ui.hovered = .approvalCard
-        rig.pointer.value = NSPoint(x: -4000, y: -4000)
-        rig.controller.refreshPointer()
+        rig.move(to: NSPoint(x: -4000, y: -4000))
         rig.ui.hovered = .approvalCard
         rig.chord()
         #expect(rig.decisions.isEmpty)
@@ -1539,8 +2338,10 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         try await rig.settleStable()
         #expect(rig.ui.approval.userOpened && rig.events.value.isEmpty, "the click claims and decides nothing")
         try await rig.armTheCard()
+        // The pointer already rests on the card, so the keyboard moves off it and back.
         rig.controller.key(keyCode: 125, characters: nil)
-        rig.ui.hovered = .approvalCard
+        rig.controller.key(keyCode: 126, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard)
         rig.chord()
         #expect(rig.decisions == ["decide r1 allow"], "after the claim, the normal gestures allow")
     }
@@ -1814,6 +2615,123 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         #expect(rig.events.value.isEmpty)
         try await rig.armTheCard()
         rig.controller.perform(.approval(.allow("r1")))
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aReviewTheIslandMovedTakesANewPointerBaseline() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        let spot = NSPoint(x: rig.panel.frame.minX + 500 + card.midX, y: rig.panel.frame.maxY - card.midY)
+        rig.move(to: spot)
+        rig.controller.layoutScreens = { [notificationDisplay(x: 500)] }
+        rig.controller.screensChanged()
+        try await rig.armTheCard()
+        rig.move(to: NSPoint(x: -4000, y: -4000))
+        rig.move(to: spot)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "back where it was when the island moved")
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A centre between whole points asks for a frame the window never takes, so the panel does not move.
+    private func reviewBetweenPoints() async throws -> CardRig {
+        var display = notificationDisplay()
+        display.auxiliaryLeftWidth = 655
+        let rig = try await peek(one())
+        rig.controller.layoutScreens = { [display] }
+        rig.controller.screensChanged()
+        try await rig.settleStable()
+        try #require(rig.panel.frame.midX != DisplayGeometry.placement(on: display).centerX)
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        return rig
+    }
+
+    @Test func aPointerAScreenNotificationPutsOnAReviewIsNotATouch() async throws {
+        let rig = try await reviewBetweenPoints()
+        let card = try rig.rect(.approvalCard)
+        let frame = rig.panel.frame
+        rig.pointer.value = rig.screenPoint(card.midX, card.midY)
+        rig.controller.screensChanged()
+        try #require(rig.panel.frame == frame)
+        try await rig.armTheCard()
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    @Test func aReviewBetweenPointsTakesANewPointerBaselineAtEveryLayout() async throws {
+        let rig = try await reviewBetweenPoints()
+        let card = try rig.rect(.approvalCard)
+        let spot = rig.screenPoint(card.midX, card.midY)
+        rig.pointer.value = spot
+        rig.controller.screensChanged()
+        try await rig.armTheCard()
+        rig.move(to: NSPoint(x: -4000, y: -4000))
+        rig.move(to: spot)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "back where it was at the layout")
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A click is the user's, so a pointer it finds somewhere new has moved, with no event before it.
+    @Test func aClickOnAReviewWithNoMoveBeforeItIsAMoveToIt() async throws {
+        let rig = try await peek(one())
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        rig.chord()
+        #expect(rig.events.value.isEmpty)
+        rig.pointer.value = rig.screenPoint(card.midX, card.minY + 20)
+        rig.controller.click(inWindow: rig.panel.convertPoint(fromScreen: rig.pointer.value),
+                             timestamp: rig.clock.value, clickCount: 1)
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow"])
+    }
+
+    /// A click on a review counts as the pointer's move, not as a press, so a display that goes takes it
+    /// back although the panel and the highlight stay.
+    @Test func aDisplayThatGoesTakesBackAClickOnAReview() async throws {
+        var external = DisplayGeometryTests.plainLaptop
+        external.frame.origin.x = 5000
+        external.visibleFrame.origin.x = 5000
+        let rig = try await peek(one())
+        rig.controller.layoutScreens = { [notificationDisplay(), external] }
+        rig.controller.screensChanged()
+        rig.controller.perform(.reviewPeek("a", requestID: "r1"))
+        try await rig.armTheCard()
+        let card = try rig.rect(.approvalCard)
+        try rig.click(at: CGPoint(x: card.midX, y: card.minY + 20))
+        let frame = rig.panel.frame
+        rig.controller.layoutScreens = { [notificationDisplay()] }
+        rig.controller.screensChanged()
+        try #require(rig.panel.frame == frame)
+        try await rig.armTheCard()
+        try #require(rig.ui.hovered == .approvalCard)
+        rig.chord()
+        rig.denyChord()
+        #expect(rig.events.value.isEmpty)
+        rig.nudge()
+        rig.chord()
+        #expect(rig.events.value.isEmpty, "the first move after the displays change may be theirs, not the user's")
+        rig.nudge()
+        rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
     }
 
@@ -2235,8 +3153,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         rig.chord()
         #expect(rig.decisions.isEmpty, "the touch was made before this request appeared")
         // The user acting now is a touch.
-        rig.pointer.value.x += 1
-        rig.controller.refreshPointer()
+        rig.nudge()
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
     }
@@ -2255,8 +3172,7 @@ private func notificationDisplay(height: CGFloat = 900, x: CGFloat = 0) -> Displ
         try #require(rig.ui.hovered == .approvalCard)
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"], "the pointer has not moved since r2 appeared")
-        rig.pointer.value.x += 1
-        rig.controller.refreshPointer()
+        rig.nudge()
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow", "decide r2 allow"])
     }
