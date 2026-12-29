@@ -102,8 +102,8 @@ echo "$2" > "$FAKE_DIR/$1.pid"
 STUB
 chmod +x "$fakes/record"
 
-# Swift Testing output, then silence, with a grandchild. Most fakes end in `exec sleep`, so the pid a
-# fake records for itself is the process that sleeps.
+# Swift Testing output, then silence, with a grandchild. It ends in `exec sleep`, so the pid it records for
+# itself is the process that sleeps.
 cat > "$fakes/hang" <<'STUB'
 #!/bin/bash
 "$FAKE_DIR/fakes/record" fake $$

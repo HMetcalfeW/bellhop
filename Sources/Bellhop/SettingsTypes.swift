@@ -203,8 +203,8 @@ enum SettingsAction: Hashable {
         }
     }
 
-    /// A row the arrow keys can reach, or a button of some confirm questions (`confirmRestore`). The Back
-    /// disc, segments, "Repair", links and other buttons are not.
+    /// True for most actions in `keyRows`, which decides what the arrow keys reach. The clip editor's controls
+    /// and the Smart Titles key and command buttons are in `keyRows` too, yet false here.
     var isRow: Bool {
         switch self {
         case .openPage, .appearance, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,

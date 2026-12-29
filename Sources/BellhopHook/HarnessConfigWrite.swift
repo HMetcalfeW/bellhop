@@ -248,8 +248,8 @@ enum HarnessConfigWrite {
         #endif
     }
 
-    /// Keeps the file as it was before this command's first write to it (created exclusively, never rewritten,
-    /// and unstamped so rotation never prunes it), then a rotating backup. An original that is not a plain file
+    /// Keeps the file as it was the first time this command changed an existing one (created exclusively, never
+    /// rewritten, and unstamped so rotation never prunes it), then a rotating backup. An original that is not a plain file
     /// counts as failing: a write must not go ahead without a real copy.
     private static func keepOriginalAndBackUp(_ target: URL, bytes: Data) -> Bool {
         let original = target.deletingLastPathComponent()
