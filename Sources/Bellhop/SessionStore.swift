@@ -52,7 +52,8 @@ final class SessionStore {
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
-    /// A live Mac peek alert when a pending worker review gives way to a confirmed prompt or failure.
+    /// A live Mac alert while the phase stays `.attention`: a pending worker review gives way to a prompt or a
+    /// failure, a failure over worker permissions gives way to a prompt, or a question over such a failure goes.
     @ObservationIgnored var onWorkerReviewEscalation: ((AgentSession) -> Void)?
     /// Called at the end of a live event (never during replay) with the session as it now stands and the
     /// hook event's name. Smart text is the only user.

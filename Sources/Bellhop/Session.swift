@@ -1055,6 +1055,9 @@ extension AgentSession {
                 _ = endSubagent(agentID, at: ts)
                 break
             }
+            // Failing again is no news to a row that reads Failed and has said so. Looked at before anything
+            // is cleared, while the row is still as it was shown.
+            let toldSince = phaseForDisplay == .error && hasKnownFailure ? peekAlertSince : nil
             tool = nil
             clearRequests(from: nil, at: ts)
             clearWorkerRequests(at: ts)
@@ -1064,6 +1067,8 @@ extension AgentSession {
             lastMessage = Self.clean(err)
             lastMessageTail = nil
             failedAt = ts
+            // Requests are dated against the newer failure, which is as known as the one it repeats.
+            if let toldSince { (announcedFailedAt, failureAlertSince) = (ts, toldSince) }
             setPhase(.error, at: ts)
 
         case "Interrupt":
