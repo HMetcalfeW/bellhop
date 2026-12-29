@@ -941,14 +941,15 @@ final class SessionStore {
                 }
                 sessions[id] = s
             }
+            var joined: Set<String> = []
             if advancedCodexCutoff {
-                syncCodexSubagents(at: s.updatedAt)
+                joined = syncCodexSubagents(at: s.updatedAt)
                 s = sessions[id] ?? s
             }
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, !recoveredAttention { report(id, replacing: previous ?? s, at: ts) }
+            if !replay, !recoveredAttention { report(id, replacing: previous ?? s, at: ts, joined: joined) }
             return
         }
         metadataRevision += 1
@@ -1516,8 +1517,10 @@ final class SessionStore {
     }
 
     /// `before` is the row a live event or answer is about, as it was before any of it was applied.
-    private func syncCodexSubagents(at time: Date, notifying before: AgentSession? = nil) {
-        adoptWaitingCodexWorkers()
+    /// Returns the workers that joined a session.
+    @discardableResult
+    private func syncCodexSubagents(at time: Date, notifying before: AgentSession? = nil) -> Set<String> {
+        let joined = adoptWaitingCodexWorkers()
         let roots = codexRoots
         for (id, var session) in sessions where roots.contains(id) {
             let previous = session
@@ -1529,10 +1532,12 @@ final class SessionStore {
             }) else { continue }
             sessions[id] = session
         }
-        if let before { report(before.id, replacing: before, at: time) }
+        if let before { report(before.id, replacing: before, at: time, joined: joined) }
+        return joined
     }
 
-    private func adoptWaitingCodexWorkers() {
+    /// Returns the workers that joined a session.
+    private func adoptWaitingCodexWorkers() -> Set<String> {
         let roots = codexRootsWithCutoffs
         var attempted: Set<String> = []
         while let (id, provisional) = codexProvisionalWorkers.first(where: { id, worker in
@@ -1544,6 +1549,7 @@ final class SessionStore {
             promoteCodexWorker(id, sessionID: ancestry.sessionHint ?? id, inferred: ancestry.rollout,
                                provisional: provisional)
         }
+        return attempted.filter { codexProvisionalWorkers[$0] == nil }
     }
 
     private func updateCodexSubagents(_ session: inout AgentSession, among roots: Set<String>, at time: Date) {
@@ -1713,19 +1719,23 @@ final class SessionStore {
 
     private final class Flag: @unchecked Sendable { var value = false }
 
-    /// A restored session reports only what involves a request made since the spool was read, and a
-    /// failure it shows that nobody has heard. The event that answers a request counts too, so its peek
-    /// and phone alert follow the row.
-    private func reports(_ session: AgentSession, replacing previous: AgentSession) -> Bool {
-        guard restored.contains(session.id), !session.showsUnheardFailure else { return true }
+    /// A failure the row shows that nobody has heard is always reported. Otherwise a change whose only new
+    /// askers are workers in `joined` says nothing, as each asked on a row of its own, and a restored
+    /// session reports only what involves a request made since the spool was read. The event that answers
+    /// a request counts too, so its peek and phone alert follow the row.
+    private func reports(_ session: AgentSession, replacing previous: AgentSession, joined: Set<String>) -> Bool {
+        if session.showsUnheardFailure { return true }
+        let asking = session.waitingSubagentIDs.subtracting(previous.waitingSubagentIDs)
+        if !asking.isEmpty, asking.isSubset(of: joined) { return false }
+        guard restored.contains(session.id) else { return true }
         let since = watchingSince ?? .distantFuture
         return session.hasRequest(after: since) || previous.hasRequest(after: since)
     }
 
     /// Reports what a change did to a row, however it came about, `previous` being the row before all of
     /// it: a new phase, or else a new alert within attention.
-    private func report(_ id: String, replacing previous: AgentSession, at time: Date) {
-        guard var session = sessions[id], reports(session, replacing: previous) else { return }
+    private func report(_ id: String, replacing previous: AgentSession, at time: Date, joined: Set<String> = []) {
+        guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return }
         if previous.phase != session.phase {
             onTransition?(session, previous.phase)
         } else if session.noteWorkerReviewEscalation(from: previous, at: time) {

@@ -186,6 +186,27 @@ private func workerQuestion(_ id: String) -> [String: Any] {
     askQuestion.merging(["agent_id": id, "turn_id": "turn", "tool_use_id": "ask-\(id)"]) { _, worker in worker }
 }
 
+/// Everything published for the session, once a later test alert has gone out.
+@MainActor
+private func published(to phone: ApprovalRig) async throws -> [String] {
+    try await phone.notifications.sendTestAlert()
+    await approvalSettle()
+    return phone.transport.published.compactMap(\.message).filter { $0 != "Bellhop test notification" }
+}
+
+/// Writes a subagent's rollout header under `home`, naming only its direct parent, and returns its path.
+private func rollout(_ id: String, parent: String, in home: URL) throws -> String {
+    let sessions = home.appendingPathComponent("sessions")
+    try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+    let file = sessions.appendingPathComponent("rollout-\(id).jsonl")
+    let source = ["subagent": ["thread_spawn": ["parent_thread_id": parent]]]
+    var header = try JSONSerialization.data(withJSONObject: ["type": "session_meta",
+                                                             "payload": ["id": id, "source": source]])
+    header.append(10)
+    try header.write(to: file)
+    return file.path
+}
+
 private func sub(_ id: String) -> [String: Any] { ["agent_id": id, "agent_type": "Explore"] }
 
 private func inside(_ id: String, _ tool: String = "Grep") -> [String: Any] {
@@ -1231,6 +1252,134 @@ private struct Cover: Sendable, CustomTestStringConvertible {
         #expect((rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "b") == !replayed)
     }
 
+    /// A Codex session "s", and a request from a worker whose parent "mid" no session is known to hold.
+    private func openWaitingWorker(question: Bool) throws -> Rig {
+        var rig = Rig()
+        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controller = rig.controller
+        rig.store.onRemove = { controller.sessionRemoved($0) }  // as the app wires it
+        rig.send("SessionStart", agent: "codex")
+        rig.send("PermissionRequest", session: "mid", agent: "codex",
+                 question ? workerQuestion("leaf") : workerAsks("leaf"))
+        try #require(rig.played == ["Ping"] && rig.store.sessions["leaf"] != nil)
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+        return rig
+    }
+
+    /// The waiting worker asked on a row of its own, so the session it turns out to belong to takes the
+    /// request over without asking again.
+    @Test(arguments: [false, true], [false, true])
+    func aWaitingWorkerJoinsItsSessionSilently(question: Bool, replayed: Bool) throws {
+        let rig = try openWaitingWorker(question: question)
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        rig.store.ingest(agentEnvelope("PreToolUse", session: "s", agent: "codex", ts: 30,
+                                       extra: ["agent_id": "mid", "tool_name": "Read"]), replay: replayed)
+
+        try #require(rig.store.sessions["leaf"] == nil && rig.store.sessions["s"]?.phase == .attention)
+        #expect(rig.played == ["Ping"])
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.store.sessions["s"]?.phaseSince == at(2))  // the row has waited since the worker asked
+    }
+
+    /// The event that places the waiting worker's parent can be a request itself, which is new there.
+    @Test(arguments: [false, true])
+    func theRequestThatBringsAWaitingWorkerInIsHeard(question: Bool) throws {
+        var rig = try openWaitingWorker(question: question)
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("mid"))
+
+        try #require(rig.store.sessions["leaf"] == nil && rig.store.sessions["s"]?.phase == .attention)
+        #expect(rig.played == ["Ping", "Ping"])
+        #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+    }
+
+    /// An older Codex's hooks name their own thread, and each rollout names only the direct parent.
+    @Test func aNestedRequestReachesThePhoneOnce() async throws {
+        let phone = try ApprovalRig(start: false)
+        var rig = Rig(phone: phone.notifications)
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        rig.store.codexHome = home
+        defer { try? FileManager.default.removeItem(at: home) }
+        let mid = "30303030-3030-3030-3030-303030303030", leaf = "40404040-4040-4040-4040-404040404040"
+        let midPath = try rollout(mid, parent: "s", in: home)
+        var ask = workerQuestion(leaf)
+        ask["agent_id"] = nil
+        ask["transcript_path"] = try rollout(leaf, parent: mid, in: home)
+        let controller = rig.controller
+        rig.store.onRemove = { controller.sessionRemoved($0) }
+        rig.send("SessionStart", agent: "codex")
+        rig.send("PermissionRequest", session: leaf, agent: "codex", ask)
+        let told = try await published(to: phone)
+        try #require(told == ["Codex needs you"])
+        phone.scheduler.advance(by: 3_600)  // past the phone's repeat limit, so a second alert would go out
+
+        rig.send("PreToolUse", session: mid, agent: "codex",
+                 ["transcript_path": midPath, "tool_name": "Read", "turn_id": "turn"])
+
+        try #require(rig.store.sessions["s"]?.phase == .attention)
+        #expect(try await published(to: phone) == ["Codex needs you"])
+    }
+
+    /// A worker known only by its path asks while the turn fails. The hook that first names it answers it
+    /// and places the worker waiting on it, so the failure comes into view whether or not that one asks.
+    @Test(arguments: [false, true])
+    func aFailureUncoveredAsAWaitingWorkerJoinsIsHeard(leafAsks: Bool) throws {
+        var rig = Rig()
+        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        let controller = rig.controller
+        rig.store.onRemove = { controller.sessionRemoved($0) }  // as the app wires it
+        let named = try #require(CodexRollout.rolloutThreadID(codexWorkerThread))
+        rig.send("SessionStart", agent: "codex")
+        rig.deliver("PermissionRequest", at: 20, asked(question: true, byPath: true))
+        rig.deliver(failedTurn.0, at: 10, failedTurn.1)  // older than the question, which stays over it
+        rig.send(leafAsks ? "PermissionRequest" : "PreToolUse", session: named, agent: "codex", workerAsks("leaf"))
+        try #require(rig.store.sessions["s"]?.phaseForDisplay == .attention)
+        let heard = rig.played
+        try #require(!heard.contains("Sosumi"))
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+
+        var answer = asked(question: true, byPath: true)
+        answer["agent_id"] = named
+        rig.send("PostToolUse", agent: "codex", answer)
+
+        try #require(rig.store.sessions["leaf"] == nil && rig.store.sessions["s"]?.phaseForDisplay == .error)
+        try #require(rig.store.sessions["s"]?.subagents.contains { $0.id == "leaf" } == true)
+        #expect(rig.played == heard + ["Sosumi"])
+        #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+    }
+
+    /// Reading a worker's own metadata can place it without the worker waiting on it, which then joins
+    /// when an overtaken prompt moves the cutoff.
+    @Test func aLatePromptThatBringsAWaitingWorkerInIsSilent() throws {
+        var rig = Rig()
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        rig.store.codexHome = home
+        defer { try? FileManager.default.removeItem(at: home) }
+        let controller = rig.controller
+        rig.store.onRemove = { controller.sessionRemoved($0) }  // as the app wires it
+        let mid = "30303030-3030-3030-3030-303030303030"
+        rig.send("SessionStart", agent: "codex")
+        rig.send("PermissionRequest", session: mid, agent: "codex", workerAsks("leaf"))
+        rig.send("PreToolUse", session: mid, agent: "codex",
+                 ["agent_id": mid, "transcript_path": try rollout(mid, parent: "s", in: home), "tool_name": "Read"])
+        rig.deliver("Notification", at: 30, [:])
+        try #require(rig.store.sessions["s"]?.subagents.map(\.id) == [mid] && rig.store.sessions["leaf"] != nil)
+        try #require(rig.played == ["Ping"])
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+
+        rig.deliver("UserPromptSubmit", at: 1.5, [:])  // before the row's last event and the worker's request
+
+        try #require(rig.store.sessions["leaf"] == nil && rig.store.sessions["s"]?.phase == .attention)
+        #expect(rig.played == ["Ping"])
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
     /// What is heard while the three arrive, in each order.
     fileprivate nonisolated static let arrivals: [(String, [String])] = [
         ("FQP", ["Sosumi", "Ping"]), ("FPQ", ["Sosumi", "Sosumi", "Ping"]), ("QFP", ["Ping"]),
@@ -1767,13 +1916,6 @@ private func asked(question: Bool, byPath: Bool, id: String = "w1") -> [String: 
     /// A live event stamped before the spool was read: a hook stamps its event when it starts.
     private func deliverEarly(_ name: String, _ extra: [String: Any], at ts: Double, to rig: Rig) {
         rig.store.ingest(agentEnvelope(name, session: "s", agent: "codex", ts: ts, extra: extra))
-    }
-
-    /// Everything published for the session, once a later test alert has gone out.
-    private func published(to phone: ApprovalRig) async throws -> [String] {
-        try await phone.notifications.sendTestAlert()
-        await approvalSettle()
-        return phone.transport.published.compactMap(\.message).filter { $0 != "Bellhop test notification" }
     }
 
     @Test func aLiveFailureStampedBeforeTheSpoolWasReadIsAnnounced() async throws {
