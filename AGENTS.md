@@ -261,8 +261,9 @@ swift build -c release                # must finish with zero warnings (CI fails
   warning-free release build and the full macOS test suite, any live `local-gate` requirement, an
   independent review with no open finding, low ones included, and visual inspection for UI changes. A
   finding goes to the owner, once and with a recommendation, only when its fix would widen the PR's
-  scope or the reviewer calls it a limit of a heuristic check. Run the full macOS suite twice for
-  changes that touch timing. A reviewer is never the agent that wrote the code.
+  scope or the reviewer calls it a limit of a heuristic check, and it stays open until the review
+  comment records the owner's decision. The review gives a score out of 100 for the complete diff. Run the
+  full macOS suite twice for changes that touch timing. A reviewer is never the agent that wrote the code.
 - Agents merge here. A host Claude session squash-merges a graded, ready PR once the checks required by live
   branch protection pass, pinned to the graded head (`--match-head-commit`). Codex sessions hand merges to a
   host session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
