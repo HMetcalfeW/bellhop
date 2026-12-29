@@ -965,7 +965,7 @@ unit|1114
 scripts|884
 TABLE
 check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
-# job_covers_steps PARTS_JOB: the job limit covers the step limits plus five minutes for unlimited steps.
+# job_covers_steps PARTS_JOB: the job limit covers the step limits plus five minutes for the steps with none.
 job_covers_steps() {
   local job_min release_min minutes
   job_min="$(sed -n 's/^    timeout-minutes: //p' <<<"$1")"
@@ -1171,8 +1171,9 @@ NR_JQ_DIR=""
 [ "$HAVE_JQ" -eq 0 ] || NR_JQ_DIR="$(dirname "$(command -v jq)")"
 NR_N=0
 NR_SCRIPT="$TMP/nightly.sh"
-# run_nightly RESULT LISTFILE APIFILE [VAR=value ...]: the step under bash -e, as for no `shell:`, with only
-# the fake gh and jq on PATH. Sets NR_RC and NR_LOG; the last --body is in $NR_LOG.body.
+# run_nightly RESULT LISTFILE APIFILE [VAR=value ...]: runs the step under bash -e, as for a step with no
+# `shell:`, in a clean environment with the fake gh first on PATH. Sets NR_RC and NR_LOG; the last --body is
+# in $NR_LOG.body.
 run_nightly() {
   local result="$1" list="$2" api="$3"
   shift 3
@@ -1213,7 +1214,7 @@ mk_list() {
   for i in "$@"; do printf '%s%s' "$sep" "$i" >> "$f"; sep=","; done
   printf ']\n' >> "$f"
 }
-# Jobs API fixtures. The first is trimmed from real run 50285545488, the rest vary it.
+# Jobs API fixtures. The first is modelled on real run 50285545488, the rest vary it.
 cat > "$NR_FX/jobs-real.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":155102422306,"run_id":50285545488,"workflow_name":"macOS tests","head_branch":"main","status":"completed","conclusion":"failure","name":"Swift tests","steps":[
 {"name":"Set up job","status":"completed","conclusion":"success","number":1},
@@ -1420,8 +1421,8 @@ check_not "lint does not also call a portable stage script directly" \
 lint_test_calls="$(grep -vE '^[[:space:]]*#' "$LINT" | grep -E 'scripts/test\.sh' || true)"
 check "lint has exactly one run of scripts/test.sh, and it is 'portable'" \
   bash -c "[ \"\$(grep -c . <<<\"\$1\")\" -eq 1 ] && grep -Eq '^ *run: scripts/test\\.sh portable *\$' <<<\"\$1\"" _ "$lint_test_calls"
-# A direct call of a portable stage here would run it twice. A tripwire, not a proof: a call after `if`,
-# `then`, `env VAR=` or `time` passes, which only costs a repeat run.
+# A direct call of a portable stage in the macOS workflow would run it twice. A tripwire, not a proof: a call
+# after `if`, `then`, `env VAR=` or `time` passes, which only costs a repeat run.
 check_not "macOS workflow does not call a portable stage script directly" \
   bash -c "grep -vE '^[[:space:]]*#' '$MACOS' | grep -Eq '(^[[:space:]]*(- )?(run: )?|[[:space:]](ba)?sh[[:space:]]+|\./|[;&|][[:space:]]*)scripts/test-(check-banned|ci-workflows|ci-changes)\\.sh'"
 for lint_step in "Install shellcheck and actionlint" shellcheck; do

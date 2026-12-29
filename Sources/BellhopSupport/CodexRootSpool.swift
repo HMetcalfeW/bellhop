@@ -131,9 +131,9 @@ public enum CodexSpool {
         try save(envelope, at: file, child: worker ? id : nil, with: &workers, wait: .zero)
     }
 
-    /// Applies deferred events oldest first. A failed one stays on disk and holds back its id's later ones,
-    /// to keep order. Throws `busy` if any id was locked, else the first other
-    /// failure. `foundBusy` is a test seam.
+    /// Applies deferred events oldest first. A failed one stays on disk and holds back its id's later
+    /// ones, to keep order. Throws `busy` if any id was locked, else the first other failure.
+    /// `foundBusy` is a test seam.
     public static func recover(in directory: URL, home: URL, foundBusy: (Duration) -> Void = { _ in }) throws {
         let pending = pendingRecords(in: directory).sorted {
             ($0.time, $0.endsSession ? 1 : 0, $0.file.lastPathComponent) <

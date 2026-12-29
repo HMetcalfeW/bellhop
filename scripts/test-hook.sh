@@ -360,7 +360,8 @@ out="$("$HOOK" codex <<<'{"session_id":"cx-nolisten","hook_event_name":"Stop"}' 
 check "codex argv, no listener: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 
 echo "== opened pull requests"
-# PR links are the only command output that leaves the hook. The spool file is what it sends.
+# The links of the pull requests a command opened are the only part of its output that leaves the hook. The
+# spool file is the envelope the hook sends.
 PR_LINK=https://github.com/example/widgets/pull/42
 # opened ID: the links on the spooled event, then whether it still has the tool output.
 opened() { python3 -I -c "import json,sys;e=json.load(open(sys.argv[1]))['event'];print(e.get('opened_pull_requests'), 'tool_response' in e)" "$SPOOL/$1.json"; }
@@ -1626,8 +1627,9 @@ check "harness-config/claude: blank project and local files: exit 0" test $rc -e
 check "harness-config/claude: blank project and local files are ok and set nothing; the user's value stands" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','ok'),('project','ok'),('user','ok')] and R[('claude.model',None)]['origin']=='user' and [l['layer'] for l in R[('claude.model',None)]['layers']]==['user']"
 rm -f "$HP/.claude/settings.local.json" "$HP/.claude/settings.json"
 
-# Four times the cap in entries, one in four an agent file, alternating so no listing order favours one.
-# A walk that stops at the cap finds about a quarter of it. One with no cap, or capping only matches, lists 500.
+# Four times the walk's cap in entries, one in four an agent file, alternating so no listing order favours
+# one. A walk that stops at the cap lists about a quarter as many names as the cap. One with no cap, or
+# capping only matches, finds enough to fill the 500 a list keeps.
 rm -rf "$HCH/.claude/agents"; mkdir -p "$HCH/.claude/agents"
 python3 -I - "$HCH/.claude/agents" <<'PY'
 import os, sys
@@ -1834,7 +1836,8 @@ hfail "harness-config/codex: an app-server that never answers is stopped at its 
 check "harness-config/codex: the silent app-server was killed" dead "$T/fake-app-pid"
 rm -f "$HS/config.mode"
 # Each answer is 4.5 s late, within a call's 10 s. config/read lands at 9 s and permissionProfile/list would
-# land at 13.5 s, so only the 12 s overall limit can stop it. No profiles or requirements. Takes 12 s.
+# land at 13.5 s, so only the 12 s overall limit can stop it. The read goes on without profiles or
+# requirements. Takes 12 s.
 printf '4.5' > "$HS/delay"
 runhc read codex
 check "harness-config/codex: slow answers: exit 0, the config read at 9 s is kept, and no profiles came before the overall limit" hjq "$rc==0 and d['version']=='sha256:user0001' and d['profiles']==[] and 'requirements' not in d"
@@ -2358,8 +2361,8 @@ cmode() { # cmode MODE NAME EXIT ASSERT
   rm -f "$HS/batchwrite.mode"
 }
 cmode overridden "a higher layer still wins" 0 "d=={'v':1,'status':'overridden','overriddenBy':'project','effective':{'string':'project-model'},'file':'config.toml','version':'sha256:written-1'}"
-# The write sends no folder, so Codex's plain ok cannot see a project's config.toml. The hook still
-# reports overridden, from the layers the folder's read held.
+# The write sends Codex no folder, so its reply can be a plain ok while a project's config.toml sets the key.
+# The hook still reports overridden, from the layers the folder's read held.
 cp "$HS/config-read.json" "$HS/config-read.keep.json"
 python3 -I - "$HS/config-read.json" <<'PY'
 import json, sys
@@ -2638,16 +2641,17 @@ check "await, fake answers allow and closes: exact allow JSON, exit 0" test "$cl
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
-# Only the hook's EOF window can end this run. The lower bound cannot fail through slowness, and the checks
-# named "policy:" below prove the window is 2 s and no longer.
+# Only the hook's EOF window can end this run. The lower bound proves the window was waited out and cannot
+# fail through slowness. The checks named "policy:" below prove the window is 2 s and no longer.
 check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" codex-await)
 set -- $out_ms
 check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900
 
-# No test can wait long enough to show which window or alarm the hook uses, so the source lines that
-# choose them are read. A literal in place of the constant, or the hook timeout as the alarm, fails.
+# The timed runs cannot show which window or default alarm the hook uses: they bound the wait only from
+# below, and those that reach the alarm shorten it. So the source lines that choose them are read. A literal
+# in place of the constant, or the hook timeout as the alarm, fails.
 src_has() { python3 -I -c 'import re,sys;sys.exit(0 if re.search(sys.argv[2], open(sys.argv[1]).read(), re.M) else 1)' "$1" "$2"; }
 READER=Sources/BellhopSupport/ReplyReader.swift
 AWAIT=Sources/BellhopHook/Await.swift
@@ -2848,9 +2852,10 @@ unset APP_PATH_OVERRIDE
 # the contrary case (variable ignored in a real session) cannot be driven without the real home.
 
 echo "== await: a process that listens, forks and execs the expected binary (listener is not the answerer)"
-# The kernel names the last process to touch the listening socket as the peer. Here the parent listens,
-# forks, then execs the expected binary (a cat on a fifo, so it lives until killed) while the child waits in
-# select() and answers allow. Pid, uid, pid version and path pass: only the listener-holder check stops it.
+# The kernel names the last process to touch the listening socket as the peer, and select() does not touch
+# it. Here the parent listens, forks, then execs the expected binary (a cat on a fifo, so it lives until
+# killed) while the child waits in select() and answers allow. The peer is therefore the parent, whose pid,
+# uid, pid version and path pass: only the listener-holder check stops it.
 cp /bin/cat "$T/expected-app"; codesign -s - -f "$T/expected-app" >/dev/null 2>&1
 mkfifo "$T/exec.gate"
 cat > "$T/execpeer.py" <<'PY'
@@ -2909,8 +2914,9 @@ done
 
 echo "== await: no app, dead socket, silence"
 stop_fakeapp
-# A hook that waits with no app socket ends at its self-alarm (310 s Claude, 130 s Codex) looking correct,
-# so a 30 s run guard fails it first (exit 124), with BELLHOP_AWAIT_ALARM unset. The guard gives its command
+# A hook that waits with no app socket ends at its self-alarm (310 s Claude, 130 s Codex) with exit 0 and no
+# output, as a correct one does. A run guard with a 30 s silence limit fails it first (exit 124), and
+# BELLHOP_AWAIT_ALARM is unset so nothing can shorten the alarm below that limit. The guard gives its command
 # /dev/null as stdin, so the request is fed inside it.
 # guarded_await SUBCOMMAND sets GOUT (stdout and stderr) and GRC.
 guarded_await() {

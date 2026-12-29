@@ -1,6 +1,6 @@
 /// Sanitizer for untrusted external notice strings. Allows Unicode 15.1.0 categories L, M, N, P, S
-/// and ASCII space, minus variation selectors. The table is pinned so OS
-/// releases cannot drift from producers.
+/// and ASCII space, minus variation selectors. The table is pinned so OS releases cannot drift from
+/// producers.
 public enum UnicodeSanitizer: Sendable {
     public static let unicodeVersion = "15.1.0"
 

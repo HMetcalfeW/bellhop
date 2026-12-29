@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Local verification of the checkout it runs in: a release build from a fresh build path with no compiler
-# warnings, scripts/test.sh RUNS times under throwaway homes, and a `--snapshot` render whose new or stale
-# images (against docs/screens) you then open and look at.
+# warnings, scripts/test.sh RUNS times under throwaway homes, and a `--snapshot` render that lists new and
+# stale names against docs/screens. It does not detect changed images, so open every image the change could
+# affect.
 #
 #   scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]     N is 1 to 999, default 1
 #
@@ -181,7 +182,7 @@ for ((run = 1; run <= runs; run++)); do
   if [ "$rc" -ne 0 ]; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; fail_gate "tests failed (run $run of $runs)" "$rc"
   fi
-  # The count in a passing line is plain ("4683") or comma-grouped ("4,683"), at most 11 characters, with no
+  # The count in a passing line is up to 999,999,999, plain ("4683") or comma-grouped ("4,683"), with no
   # leading zero, so "0 tests" never counts. test.sh runs two processes, so the total is the sum of every such
   # line.
   count_lines="$(grep -Eo 'Test run with ([1-9][0-9]{0,8}|[1-9][0-9]{0,2}(,[0-9]{3}){1,2}) tests?[^.]*passed' "$out/test-$run.log" || true)"

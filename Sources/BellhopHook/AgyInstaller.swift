@@ -10,9 +10,9 @@ import Foundation
 enum AgyInstaller {
     static let hookName = "bellhop"
 
-    /// No `PreToolUse`: Antigravity reads its reply as a decision that defaults to allow, which could
-    /// skip its approval prompt. No `PostInvocation`: it fires on every
-    /// model call and Bellhop would drop it.
+    /// No `PreToolUse`: Antigravity reads its reply as a decision that defaults to allow, which
+    /// could skip its approval prompt. No `PostInvocation`: it fires on every model call and
+    /// Bellhop would drop it.
     static var canonical: [String: Any] {
         let handler: [String: Any] = ["type": "command", "command": Installer.command(arguments: "agy"), "timeout": 5]
         return [

@@ -281,9 +281,9 @@ enum CodexInstaller {
 
     // MARK: Stale host
 
-    /// A same-user `codex` on our CODEX_HOME that started before hooks.json changed has not read it and needs a
-    /// restart. The VS Code app-server and a `codex` in a terminal are both processes named
-    /// codex, so one check covers both.
+    /// A same-user `codex` on our CODEX_HOME that started before hooks.json changed has not read it
+    /// and needs a restart. The VS Code app-server and a `codex` in a terminal are both processes
+    /// named codex, so one check covers both.
     static func hasStaleHost() -> Bool {
         guard let mtime = (try? FileManager.default.attributesOfItem(atPath: hooksURL.path))?[.modificationDate] as? Date
         else { return false }

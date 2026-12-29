@@ -276,9 +276,9 @@ final class CodexRPC {
         return try rpc.listHooks(home: home).filter(bare ? \.isOursBare : \.isOurs)
     }
 
-    /// Backs up config.toml and trusts our untrusted hooks through `config/batchWrite`, never editing
-    /// it by hand. Returns ours as re-listed. After a write it throws unless
-    /// some are listed and all are trusted.
+    /// Backs up config.toml and trusts our untrusted hooks through `config/batchWrite`, never
+    /// editing it by hand. Returns ours as re-listed. After a write it throws unless some are
+    /// listed and all are trusted.
     static func trustOurs(codex: URL, home: URL, config: URL) throws -> [CodexHook] {
         let rpc = try CodexRPC(codex: codex, home: home)
         defer { rpc.close() }
@@ -332,9 +332,10 @@ final class CodexRPC {
     }
 }
 
-/// The `hooks.state` changes for entries leaving hooks.json: no user hook loses trust or gains it.
-/// Trust is keyed by position, so a moved hook's hash is written under its new key, only if it was
-/// trusted and the hash is unchanged, and the old key is deleted.
+/// The `hooks.state` changes for entries leaving hooks.json: a user hook that can be matched keeps its
+/// trust, and none gains it. The rest are in `unmatched`, for review. Trust is keyed by position, so a
+/// moved hook's hash is written under its new key, only if it was trusted and the hash is unchanged, and
+/// the old key is deleted.
 struct TrustPlan {
     /// Keys to delete: the removed hooks' (when asked), and every key a surviving hook left or took.
     private(set) var forget: [String] = []

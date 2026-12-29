@@ -177,9 +177,10 @@ check "start without path is a usage error" test "$code" -ne 0
 run launched 0 bogus
 check "unknown subcommand is a usage error" test "$code" -ne 0
 
-# stop against real pgrep, ps and kill, with throwaway bash processes under a made-up name: at most 16
-# characters, as pgrep -x compares the kernel's truncated name, and a symlink, as a copied platform binary
-# fails its signature check. `read` on a FIFO waits with no child, so killing one leaves nothing behind.
+# stop against real pgrep, ps and kill. Throwaway bash processes stand in for the island and a render, under a
+# made-up name of at most 16 characters (pgrep -x compares the kernel's truncated name), run through a symlink
+# (a copied platform binary fails its signature check). `read` on a FIFO waits with no child, so killing a
+# stand-in leaves nothing behind.
 real_name="bhrt-$$"
 real_exe="$dir/$real_name"
 ln -s /bin/bash "$real_exe"

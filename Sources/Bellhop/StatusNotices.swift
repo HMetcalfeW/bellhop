@@ -284,7 +284,8 @@ struct AppRelauncher {
     var spawn: (RelaunchCommand) throws -> Void
     var terminate: () -> Void
 
-    /// Quits only once the new copy has started, so a failure keeps the app and its notice.
+    /// Quits only once the relaunch command has started, so a failure to start it keeps the app and its notice.
+    /// The command opens the new copy once this process exits, or when its wait runs out.
     @discardableResult
     func restart() -> Bool {
         do {

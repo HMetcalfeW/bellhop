@@ -320,8 +320,7 @@ final class CodexModelCatalog {
         self.now = now
     }
 
-    /// Unless forced, skips while a run is in flight or the last result, a list or
-    /// a failure, is recent.
+    /// Unless forced, skips while a run is in flight or the last result, a list or a failure, is recent.
     func refresh(force: Bool = false) {
         if !force {
             if state == .loading { return }
@@ -386,8 +385,8 @@ final class CodexModelCatalog {
     }
 
     /// `{"v": 1, "source": "account" | "bundled", "models": [{"id", "name", "efforts", "isDefault"?}]}`,
-    /// else nil. A missing or unknown source counts as `bundled`. Only `account` honours
-    /// `isDefault`, first flagged wins.
+    /// else nil. A missing or unknown source counts as `bundled`. Only `account` honours `isDefault`,
+    /// first flagged wins.
     static func decodeAnswer(_ output: String) -> (source: Source, models: [CodexModel])? {
         guard let contract = try? JSONDecoder().decode(Contract.self, from: Data(output.utf8)),
               contract.v == 1 else { return nil }

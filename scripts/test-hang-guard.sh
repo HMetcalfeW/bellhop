@@ -102,8 +102,8 @@ echo "$2" > "$FAKE_DIR/$1.pid"
 STUB
 chmod +x "$fakes/record"
 
-# Swift Testing output, then silence, with a grandchild. The fakes end in `exec sleep`, so killing the
-# recorded pid leaves nothing behind.
+# Swift Testing output, then silence, with a grandchild. The fakes end in `exec sleep`, so the pid a fake
+# records for itself is the process that sleeps.
 cat > "$fakes/hang" <<'STUB'
 #!/bin/bash
 "$FAKE_DIR/fakes/record" fake $$
@@ -299,8 +299,8 @@ for spec in TERM HUP INT INT-GROUP; do
   check "SIG$spec stops its grandchild" gone grandchild
 done
 
-# swift test buffers console output into a pipe, so the event file is the live signal. The fake does the
-# same, and starts a child in its own session as swiftpm-testing-helper does.
+# swift test holds console output back when stdout is a pipe, so the event file is the live signal. The fake
+# does the same, and with FAKE_ESCAPE starts a child in its own session, as swiftpm-testing-helper does.
 cat > "$fakes/buffered" <<'STUB'
 #!/usr/bin/env python3
 import json
@@ -447,8 +447,9 @@ check "the 20th issue is printed" err_has "issue-number-20-end"
 check "the 21st issue is not printed" err_lacks "issue-number-21-end"
 check "the report says how many were left out" err_has "and 10 more"
 
-# The command gets its own short TMPDIR. However the guard ends, it stops every process naming it in its
-# command line (nothing else ties a detached helper to the run) and removes it.
+# The command gets its own short TMPDIR. However the guard ends, it stops the run's processes that name that
+# directory on their command line (nothing else ties a detached helper to the run), then removes it. One whose
+# live parent is outside the run is left alone.
 cat > "$fakes/detach" <<'STUB'
 #!/bin/bash
 echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
@@ -994,7 +995,7 @@ check "a missing sample still gives the unfinished-test report" err_has "Test b(
 check "a missing sample still stops the test process" gone helper
 
 # With no test process under the command (the swift driver alone, or another stage), nothing is
-# sampled, and the report is unchanged.
+# sampled: one line says so, and the report is unchanged.
 reset_sample
 PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/hang"
 check "a hang with no test process exits 124" code_is 124

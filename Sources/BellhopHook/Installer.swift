@@ -91,9 +91,9 @@ enum Installer {
 
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
 
-    /// True for any open failure but `ENOENT` (permission denied, a symlink loop, a parent that is not a
-    /// folder) and for anything that is not a regular file. A file that is absent
-    /// or only fails to parse is false.
+    /// True for any open failure but `ENOENT` (permission denied, a symlink loop, a parent that is
+    /// not a folder) and for anything that is not a regular file. A file that is absent or only
+    /// fails to parse is false.
     static func existsUnreadable(_ url: URL) -> Bool {
         let (fd, openErrno): (Int32, Int32) = url.path.withCString { path in
             let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -194,10 +194,10 @@ enum Installer {
         return hooks
     }
 
-    /// Sets `command` for each of `events`. An existing entry is rewritten where it stands, because Codex
-    /// keys trust by position and would distrust a user hook that moved. An event without one gets a new
-    /// last group, named in `appended`. A second entry in an event is dropped, as is
-    /// one in an event not in `events`.
+    /// Sets `command` for each of `events`. An existing entry is rewritten where it stands, because
+    /// Codex keys trust by position and would distrust a user hook that moved. An event without one
+    /// gets a new last group, named in `appended`. A second entry in an event is dropped, as is one in
+    /// an event not in `events`.
     static func settingEntries(
         in hooks: [String: Any], events: [(name: String, timeout: Int)], command: String,
         matching: (Any) -> Bool

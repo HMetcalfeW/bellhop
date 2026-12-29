@@ -708,8 +708,9 @@ enum ProtectedPaths {
     }
 
     /// The pattern as written and folded, with `//` and `/./` read as one separator. A test refuses when either
-    /// would, since folding can change what a pattern selects (`[^ſ]`). Both are always kept: `==` treats
-    /// canonically equivalent strings as equal, so a precomposed `.enṽ` would lose the reading that begins `.env`.
+    /// would, since folding can change what a pattern selects: ſ folds to s, so `[^ſ]` matches `s` as written
+    /// but not once folded. Both are always kept: `==` treats canonically equivalent strings as equal, so a
+    /// precomposed `.enṽ` would lose the reading that begins `.env`.
     private static func readings(of raw: String) -> [String] {
         [collapsed(raw), collapsed(fold(raw))]
     }

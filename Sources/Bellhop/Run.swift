@@ -6,13 +6,12 @@ enum Run {
     /// Delivers the exit status and combined stdout and stderr on `queue` when the process exits. False if it
     /// could not start.
     ///
-    /// By default the child inherits the environment and directory and may run forever. `environment` replaces
-    /// the whole environment. `timeout` sends SIGTERM, then SIGKILL `killGrace` seconds later if it is still
-    /// running (the completion still arrives, non-zero). `handle` ends it early the same way. `discardStderr`
-    /// keeps diagnostics out of parsed stdout.
-    /// Output over `outputLimit` is never read into memory or truncated: the completion gets no text and
-    /// `outputTooLarge`, or the process's own status if it failed. A test passes `schedule` to decide when the
-    /// `timeout` deadline fires.
+    /// By default the child inherits the environment and directory and may run forever. `environment`
+    /// replaces the whole environment. `timeout` sends SIGTERM, then SIGKILL `killGrace` seconds later if
+    /// it is still running (the completion still arrives, non-zero). `handle` ends it early the same way.
+    /// `discardStderr` keeps diagnostics out of parsed stdout. Output over `outputLimit` is never read into
+    /// memory or truncated: the completion gets no text and `outputTooLarge`, or the process's own status
+    /// if it failed. A test passes `schedule` to decide when the `timeout` deadline fires.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
                          environment: [String: String]? = nil, directory: URL? = nil,

@@ -67,7 +67,7 @@ case "$1" in
 esac
 STUB
 # Fake mount, detach and rm for the cleanup. FAKE_MOUNTS=1 lists two nested mounts under the temp HOME
-# (outer first), a lookalike prefix and one elsewhere. canon lists one under the other /var spelling.
+# (outer first), a lookalike prefix and one elsewhere. FAKE_MOUNTS=canon lists one under the other /var spelling.
 # FAKE_DETACH_FAILS, FAKE_DETACH_PLAIN_FAILS and FAKE_RM_FAILS make them fail.
 cat > "$fakes/mount" <<'STUB'
 #!/bin/bash
@@ -99,8 +99,8 @@ fi
 exec /bin/rm "$@"
 STUB
 # Fake stage scripts, one per `bash "$stages/test-*.sh"` line read from test.sh. Each logs its homes and
-# TMPDIR. FAKE_FAIL_STAGE fails one. FAKE_SILENT_STAGE signals test.sh with FAKE_STAGE_KILL and stays
-# silent. test-task-hook.py, the python stage, is faked below.
+# TMPDIR. FAKE_FAIL_STAGE fails one. The stage that FAKE_SILENT_STAGE names signals test.sh with
+# FAKE_STAGE_KILL and stays silent. test-task-hook.py, the python stage, is faked below.
 shell_stages=()
 # shellcheck disable=SC2016  # the $stages in the pattern is text to match, not an expansion
 while IFS= read -r name; do shell_stages+=("$name"); done \
@@ -746,8 +746,9 @@ FAKE_SWIFT_KILL=HUP run
 check "SIGHUP exits 129" test "$code" -eq 129
 check "SIGHUP leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
 
-# A signal to test.sh alone while swift test is silent must be passed on and leave nothing behind. A
-# foreground wait would hold bash's trap back, so the case runs under its own guard and cannot hang this file.
+# A signal to test.sh alone while swift test is silent must be passed on and leave nothing behind. A test.sh
+# that waited on the guard in the foreground would not act on it, as bash holds the trap back, so the case runs
+# under its own guard and cannot hang this file.
 running() { # PID: alive and not a zombie
   local state
   kill -0 "$1" 2>/dev/null || return 1
@@ -795,7 +796,7 @@ RUN_WRAP=()
 RUN_ENV=()
 
 # The hook build too: a signal stops it at once and no hook stage runs. It never prints "Build complete", so
-# only the signal can end it.
+# the guard does not count its silence and only the signal can end it.
 for spec in $silent_specs; do
   sig="${spec%%:*}"
   want="${spec#*:}"
@@ -1022,8 +1023,8 @@ disk_stages="$(printf '%s\n' "$disk_list" test-task-hook.py | sort)"
 check "the stages mac and portable ran, together, are every test script on disk" \
   test "$(printf '%s\n%s\n' "$mac_ran" "$portable_ran" | sort)" = "$disk_stages"
 
-# The hosted workflow splits `mac` into `unit` and `scripts`: a stage in neither never runs, one in both runs
-# twice. stage_rows reads the reported names, so the Swift stage and hook build count too.
+# The hosted workflow splits `mac` into `unit` and `scripts`: a stage in neither never runs there, one in both
+# runs twice. stage_rows reads the reported names, so the Swift stage and hook build count too.
 stage_rows() { sed -n 's/^== \(.*\): [A-Z ]*[ ][(].*$/\1/p' <<<"$out"; }
 run mac
 mac_rows="$(stage_rows)"

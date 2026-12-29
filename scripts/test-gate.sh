@@ -67,7 +67,8 @@ elif [ -z "${FAKE_TEST_NO_COUNT:-}" ]; then echo "Test run with ${FAKE_TEST_COUN
 STUB
 # Fake gh: logs each call (its HOME and whether GH_TOKEN was set, never the token) and accepts only gate.sh's
 # two calls in real syntax (repo view, and POST repos/OWNER/REPO/statuses/SHA), else exit 97. A call from
-# outside $FAKE_GH_CWD exits 96, as the real gh finds the repository there. FAKE_GH_* make it fail.
+# outside the checkout under test ($FAKE_GH_CWD) exits 96, as the real gh names the repository from its
+# working directory. The FAKE_GH_*_FAILS variables make it fail.
 cat > "$fakes/gh" <<'STUB'
 #!/bin/bash
 echo "[HOME=$HOME GH_TOKEN=${GH_TOKEN:+set}] $*" >> "$FAKE_DIR/gh.log"
@@ -142,8 +143,8 @@ fail=0
 out=""
 code=0
 
-# run ARGS...: fresh state, runs gate.sh under $interp with the fakes, output in $dir/out (FAKE_NO_OUT: the
-# default). SEAM_SWIFT, SEAM_TEST and SEAM_GH replace a seam, and empty means unset.
+# run ARGS...: fresh state, runs gate.sh under $interp with the fakes and --out $dir/out (FAKE_NO_OUT leaves
+# --out off). SEAM_SWIFT, SEAM_TEST and SEAM_GH replace a seam, and empty means unset.
 run() {
   rm -rf "$dir/out" "$dir"/{swift.log,test.log,bellhop.log,gh.log,gh-posts.log,git-status.log,git-rev-parse.log,leak-run.log}
   code=0
@@ -594,7 +595,7 @@ regression_checks() {
   check "$t the default --out is made under TMPDIR" test "$(find "$dir/tmp" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -eq 1
   rm -rf "$dir/tmp"
 
-  # A count is positive digits, plain ("4683") or comma-grouped ("4,683"), 11 characters at most. Anything else
+  # A count is a positive number up to 999,999,999, plain ("4683") or comma-grouped ("4,683"). Anything else
   # fails the step: "0 tests" ran nothing, and a leading zero or a stray comma is no count.
   for v in 0 00 04683 0,000 ',' 1,2 1234,567 1234567890 12345678901234567890 1,234,567,890; do
     FAKE_TEST_COUNT="$v" run --post-status

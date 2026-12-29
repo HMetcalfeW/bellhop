@@ -216,8 +216,8 @@ enum SessionStop {
     ///
     /// `hold` keeps the app awake from click to outcome, so App Nap cannot suspend it between the last check
     /// and the signal, and returns what ends the hold. Nothing here escalates: a process that does not exit
-    /// is reported and left alone. `log` gets every attempt and outcome, by session prefix, program kind and
-    /// result only.
+    /// is reported and left alone. `log` gets every attempt and outcome, by session prefix, program kind, pid
+    /// and result only.
     static func stop(_ request: StopRequest, io: SessionStopIO, recheck: @escaping (StopTarget) -> Bool,
                      offMain: @escaping (@escaping () -> Void) -> Void = { work in
                          DispatchQueue.global(qos: .userInitiated).async { work() }
@@ -511,7 +511,7 @@ extension SessionStopIO {
     )
 }
 
-/// The audit trail of stops: every attempt and every outcome, by session prefix, program kind and result.
+/// The audit trail of stops: every attempt and every outcome, by session prefix, program kind, pid and result.
 /// Never a path, an argument, a terminal, a thread or a setting value.
 enum SessionStopLog {
     static let logger = Logger(subsystem: "dev.bellhop.app", category: "restart")

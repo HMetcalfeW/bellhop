@@ -140,8 +140,8 @@ cp -R "$1" "$2"
 exit 0
 STUB
 
-# mv and rm: the real tools, logging calls on install siblings. FAKE_MV_FAILS (comma list): swap fails moving
-# the staged copy in, aside moving the installed app out, restore moving the previous app back.
+# mv and rm: the real tools, logged (rm only for install siblings). FAKE_MV_FAILS (comma list): swap fails
+# moving the staged copy in, aside moving the failed new app out of the way, restore moving the previous app back.
 # FAKE_RM_FAILS: old fails removing the old bundle, dest removes part of the installed app and fails.
 cat > "$fakes/mv" <<'STUB'
 #!/bin/bash
@@ -273,8 +273,9 @@ ordered() {
   [ "$a" -gt 0 ] && [ "$b" -gt 0 ] && [ "$a" -lt "$b" ]
 }
 
-# With the stable identity every signature has the hardened runtime, and Sparkle's parts are signed first,
-# inside out, as release.sh does. The dev entitlements, not the matching identity, let the app load them.
+# With the stable identity every signature has the hardened runtime, and Sparkle's parts are signed first with
+# that identity, inside out, as release.sh does. The dev entitlements, not the matching identity, let the app
+# load them.
 SP="build/Bellhop.app/Contents/Frameworks/Sparkle.framework"
 FAKE_IDENTITY=1 build
 check "build with the identity succeeds" test "$code" -eq 0

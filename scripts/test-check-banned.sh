@@ -22,8 +22,8 @@ FAIL=0
 SKIPPED=0
 n=0
 
-# Runs under /bin/bash (3.2), the bash on PATH and Homebrew's, in C and en_US.UTF-8, since bracket ranges and
-# classes can collate by locale. One leg per distinct bash, and a missing leg is a counted SKIP.
+# The check runs under /bin/bash (3.2), the bash on PATH and Homebrew's, in C and en_US.UTF-8, since bracket
+# ranges and classes can collate by locale. One leg per distinct bash, and a missing leg is a counted SKIP.
 SHELLS=()
 seen_versions=" "
 for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do

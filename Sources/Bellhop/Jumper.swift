@@ -310,8 +310,8 @@ enum ResumePlan: Equatable {
     case newWindow
 }
 
-/// Brings the window (and, where the terminal allows it, the exact tab) of a session forward.
-/// Every external action goes through `Run.detached` or `NSWorkspace`, so a jump never stalls the caller. The
+/// Brings the window (and, where the terminal allows it, the exact tab) of a session forward. Every
+/// external action goes through `Run.detached` or `NSWorkspace`, so a jump never stalls the caller. The
 /// controller starts the close spring first and calls in on the next turn.
 enum Jumper {
     static let terminalBundle = "com.apple.Terminal"

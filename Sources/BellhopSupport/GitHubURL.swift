@@ -60,8 +60,8 @@ public enum GitHubURL: Sendable {
         return (url, "\(segments[0])/\(segments[1])", number)
     }
 
-    /// `https://<host>[:<port 1-65535>]/<owner>/<repo>/pull/<number>` with that `number`, Enterprise
-    /// hosts too. Refuses control characters, whitespace, backslashes, userinfo,
+    /// `https://<host>[:<port 1-65535>]/<owner>/<repo>/pull/<number>` with that `number`,
+    /// Enterprise hosts too. Refuses control characters, whitespace, backslashes, userinfo,
     /// queries, fragments and other paths.
     public static func enterprisePullRequest(_ raw: String, number: Int) -> URL? {
         guard number > 0, !raw.isEmpty else { return nil }
