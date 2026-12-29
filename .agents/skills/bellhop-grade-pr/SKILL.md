@@ -113,11 +113,11 @@ give it the author's summary, the pass mark or an earlier score. Add these Bellh
 
 Post it with `gh pr comment "$n" --body-file <review.md>`. The first line is
 `Review (<session>) of <short head> — <status>`. Below it put the score and its scale, the reviewer
-and the full head SHA. Use **Changes requested** for any open finding, low ones included (see step 6), or failed checks that
-need code changes. These required fixes take precedence over pending checks. Use **Checks pending**
-when grading requirements are outstanding and no required fixes remain. Use **Review complete** once
-all grading requirements pass on that head and no required fixes remain. Name any required fixes or
-pending prerequisites in the comment.
+and the full head SHA. Use **Changes requested** for any open finding, low ones included (see step
+6), or failed checks that need code changes. These required fixes take precedence over pending
+checks. Use **Checks pending** when grading requirements are outstanding and no required fixes
+remain. Use **Review complete** once all grading requirements pass on that head and no required
+fixes remain. Name any required fixes or pending prerequisites in the comment.
 Comments show under the account owner's name, so also put the comment URL in the item's Next step
 with `ws next <id> "<status>: <comment URL>"`. Only the claim's holder can change the Next step or the
 state, so if the author has not handed the item to you (`ws handover`, step 8), record it with
