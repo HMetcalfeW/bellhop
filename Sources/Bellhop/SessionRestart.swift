@@ -2,9 +2,9 @@ import BellhopSupport
 import Foundation
 import Observation
 
-// Which open sessions still run on changed settings, which may be restarted now, and the state of each
-// restart. Nothing here signals a process, opens a terminal or reads the session store: those come in
-// through the seams of `SessionRestartModel`.
+// Which open sessions still run on the settings from before a change, which may be restarted now, and the state of
+// each restart. Nothing here signals a process, opens a terminal or reads the session store: those come in through
+// the seams of `SessionRestartModel`.
 
 // MARK: - Rules
 
@@ -84,10 +84,11 @@ enum RestartRules {
         return !(originator.hasPrefix("codex_exec") || originator.hasPrefix("codex-exec"))
     }
 
-    /// Whether the store still ties the resolved process to this session: not moved on or another row's, the
-    /// row's pin if it has one, and the row's recorded pid, start and terminal where it has them (every
-    /// Claude row, and a Codex row bound to its TUI). Asked again because the stop reads the process table
-    /// off the main thread, and the store may have learned more since.
+    /// Whether the store still ties the resolved process to this session. The process must not have moved on or
+    /// belong to another row. It must be the row's pin if the row has one. It must also match the row's recorded
+    /// pid, start and terminal where the row has them (every Claude row, and a Codex row bound to its TUI). Asked
+    /// again because the stop reads the process table off the main thread, and the store may have learned more
+    /// since.
     static func ownsProcess(_ target: StopTarget, of s: AgentSession, context: RestartContext?) -> Bool {
         guard let context else { return false }
         func isTarget(_ id: CodexTerminals.Identity) -> Bool {
@@ -538,8 +539,8 @@ final class SessionRestartModel {
             attempt.progress = issue.map { .failed(.resume($0)) } ?? .done
             attempts[id] = attempt
         }
-        // Known limit: the call it gives up on may still finish, and a late success followed by Resume Again
-        // could open a second Terminal window. The resume gives back nothing to cancel it with.
+        // Known limit: giving up does not cancel the resume call, which returns nothing to cancel it with. It may
+        // still finish, and a late success followed by Resume Again could open a second Terminal window.
         after(Self.resumeTimeout) { [weak self] in
             guard let self, var attempt = attempts[id], attempt.progress == .resuming, attempt.resumeToken == token
             else { return }

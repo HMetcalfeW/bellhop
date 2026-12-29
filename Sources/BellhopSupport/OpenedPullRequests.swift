@@ -14,7 +14,7 @@ public enum OpenedPullRequests {
     /// Shell words that a command follows.
     private static let leadingWords = ["if", "then", "elif", "else", "while", "until", "do", "{", "!"]
         .map { Array($0.utf8) }
-    /// Under these words a failing `gh pr create` prints the branch's existing pull request, and Codex
+    /// A failing `gh pr create` prints the branch's existing pull request under these words, and Codex
     /// reports no exit code. A link seen there was not created, wherever else the output prints it.
     private static let alreadyExists = Array("already exists:".utf8)
 

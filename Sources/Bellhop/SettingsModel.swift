@@ -1329,8 +1329,8 @@ extension SettingsModel {
     private func approvalRow(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
 
     /// Turning on asks first: it changes the user's config and lets a click run a command. Turning off
-    /// does not ask. A dimmed switch (off with no hooks or beside a hooks command, or turning off)
-    /// does nothing.
+    /// does not ask. A dimmed switch does nothing. It is dimmed while turning off, and while off unless the
+    /// hooks are known to be on and no hooks command is running.
     private func toggleApproval(_ agent: AgentID) {
         let row = approvalRow(agent)
         guard route == .hooks, !row.unavailable, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
@@ -1344,9 +1344,9 @@ extension SettingsModel {
     }
 
     /// Saves the switch at once, so the island follows the click, and the controller then changes the
-    /// hook entry. On needs the hooks and no change in flight, whichever control asked. Off is taken
-    /// whenever the saved switch is on, and follows a change in flight. During a hooks command, or
-    /// before the hook status arrives, off is only saved and the entry is brought in line later.
+    /// hook entry. Turning on needs the hooks and no change in flight, whichever control asked. Turning
+    /// off is accepted whenever the saved switch is on, and is applied after any change in flight. During a hooks
+    /// command, or before the hook status arrives, off is only saved and the entry is brought in line later.
     private func startApproval(_ agent: AgentID, on: Bool) {
         let hooksOn = SystemRows.hooksAreOn(agent: agent, system)
         guard on ? hooksOn == true && !system.localApproval.busy(agent)
@@ -1635,7 +1635,7 @@ extension SettingsModel {
         keyFocus = row
         reveal = row
         // A test alert still being sent is remembered by id: its result must not scroll away from this row,
-        // but a later test's must, even if this one never comes back.
+        // but a later test's result must scroll, even if this one never comes back.
         finishedAtKeyMove = phone.lastFinishedAttempt
         sendingAtKeyMove = phone.sendingAttempt
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
@@ -2285,10 +2285,10 @@ enum SettingsMetrics {
     static let stripHeight: CGFloat = 32
     static let buttonRowHeight: CGFloat = 28
 
-    /// A fade shorter than this clicks.
+    /// A fade shorter than this makes an audible click.
     static let minFade: Double = 0.08
 
-    /// Without the foot or status line. The page is `SettingsLayout.full` tall whatever this comes to,
+    /// The height without the foot or status line. The page is `SettingsLayout.full` tall whatever this comes to,
     /// because the sections scroll.
     static func mainHeight(sections count: Int) -> CGFloat {
         let sections = CGFloat(count)

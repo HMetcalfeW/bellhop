@@ -140,9 +140,10 @@ cp -R "$1" "$2"
 exit 0
 STUB
 
-# mv and rm: the real tools, logged (rm only for install siblings). FAKE_MV_FAILS (comma list): swap fails
-# moving the staged copy in, aside moving the failed new app out of the way, restore moving the previous app back.
-# FAKE_RM_FAILS: old fails removing the old bundle, dest removes part of the installed app and fails.
+# mv and rm: the real tools, logged (rm only for install siblings). FAKE_MV_FAILS is a comma list of the
+# moves that fail: `swap` (the staged copy in), `aside` (the failed new app out of the way) and `restore` (the
+# previous app back). With FAKE_RM_FAILS, `old` fails to remove the old bundle, and `dest` removes part of the
+# installed app and fails.
 cat > "$fakes/mv" <<'STUB'
 #!/bin/bash
 echo "mv $*" >> "$FAKE_DIR/calls.log"

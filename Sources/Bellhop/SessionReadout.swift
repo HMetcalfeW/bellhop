@@ -144,7 +144,7 @@ struct SessionReadout: Identifiable, Equatable {
     static let staleAfter: TimeInterval = 5 * 60
     private static let lineLimit = 120
 
-    /// Titles and folders disambiguate as in the live list. The clock and home are required,
+    /// Titles and folders are told apart the same way as in the live list. The clock and home are required,
     /// so fixtures are exact.
     static func make(_ sessions: [AgentSession], now: Date, home: String) -> [SessionReadout] {
         let titles = taskTitles(sessions)

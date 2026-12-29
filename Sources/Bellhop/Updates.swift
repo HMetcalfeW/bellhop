@@ -1,9 +1,9 @@
 import Foundation
 import Observation
 
-// In-app updates without Sparkle: whether an updater may exist, the phases shown and the state machine.
-// SparkleUpdates.swift only turns callbacks into these events, so this runs in tests with no window or
-// network. Not `UpdateWatch` (StatusNotices.swift), which notices a bundle replaced on disk.
+// The part of in-app updates that does not touch Sparkle: whether an updater may exist, the phases shown and the
+// state machine. SparkleUpdates.swift only turns callbacks into these events, so this runs in tests with no window
+// or network. This is separate from `UpdateWatch` (StatusNotices.swift), which notices a bundle replaced on disk.
 
 // MARK: - The gate
 
@@ -14,8 +14,8 @@ struct UpdateConfig: Equatable {
     let feedURL: URL
     let publicKey: String
 
-    /// Reads only the Info.plist, so no user default (Sparkle lets `SUFeedURL` override)
-    /// can switch updates on.
+    /// Reads only the Info.plist, so no user default can switch updates on,
+    /// even though Sparkle lets one override `SUFeedURL`.
     static func from(info: [String: Any]?, bundleURL: URL) -> UpdateConfig? {
         guard bundleURL.pathExtension == "app", let info else { return nil }
         guard info["SURequireSignedFeed"] as? Bool == true,

@@ -26,7 +26,7 @@ struct SoundGate {
     private var stamps: [String: TimeInterval] = [:]
     private var sounding: (priority: Int, until: TimeInterval)?
 
-    /// Checks the cooldown, then a higher-priority sound still playing. Stamps nothing: the
+    /// Checks the cooldown, then a higher-priority sound still playing. Records no time: the
     /// caller calls `started`.
     func suppression(bucket: String, moment: SoundMoment, at t: TimeInterval) -> SoundSilenceReason? {
         if let last = stamps[Self.key(bucket, moment)], t - last < moment.cooldown { return .cooldown }
@@ -172,8 +172,8 @@ final class SoundPlayer {
         return p.prepareToPlay()
     }
 
-    /// Within the file, at most `maxDuration`, with a tail fade only when the cap cut it.
-    /// Nil: nothing to play.
+    /// The part to play: inside the file and at most `maxDuration` long, with a tail fade only when that cap
+    /// cut it short. Nil when there is nothing to play.
     static func plan(for r: PlayRequest, fileDuration: TimeInterval) -> Plan? {
         let start = min(max(r.start, 0), fileDuration)
         let available = fileDuration - start

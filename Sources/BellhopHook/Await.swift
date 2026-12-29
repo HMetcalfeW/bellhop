@@ -117,8 +117,8 @@ enum Await {
     // MARK: Pure parts
 
     /// `JSONSerialization` drops a U+FEFF that begins a string, which can change a name or a value. A
-    /// mark after a quote inside a string matches too, which only refuses more. UTF-16 and UTF-32 cannot
-    /// be searched here, and both always hold a zero byte.
+    /// mark after a quote inside a string matches too, which only refuses more. This search does not work on
+    /// UTF-16 or UTF-32, but both always hold a zero byte, so any zero byte counts too.
     static func mayLoseAMark(_ json: Data) -> Bool {
         let afterQuotes = json.split(separator: UInt8(ascii: "\""), omittingEmptySubsequences: false).dropFirst()
         return json.contains(0) || afterQuotes.contains { text in
@@ -127,7 +127,7 @@ enum Await {
         }
     }
 
-    /// `JSONSerialization` keeps the first of a repeated name and most parsers the last, so what is
+    /// `JSONSerialization` keeps the first of a repeated name and most parsers keep the last, so what is
     /// shown may not be what runs. Detected by count: outside strings, JSON has one colon per name.
     static func losesARepeatedName(_ json: Data, parsed: Any) -> Bool {
         var colons = 0

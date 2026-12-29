@@ -193,9 +193,10 @@ final class EventServer {
             guard addr.bind(listener) == 0 else { throw closeListenerLocked("bind", errno) }
             afterBind?()
             // Narrowed by name (no link following) and checked before anything listens: a socket that is not the
-            // one just bound, or is wider than owner-only, is never listened on. One exception, because this
-            // socket carries every hook event: a filesystem that cannot change the mode is accepted when the
-            // owner-only directory keeps others out. Every accepted connection is still checked for the owner's uid.
+            // one just bound, or is wider than owner-only, is never listened on. One exception: a filesystem
+            // that cannot change the mode is accepted when the owner-only directory keeps others out. The
+            // exception is there because this socket carries every hook event. Every accepted connection is still
+            // checked for the owner's uid.
             let identity: SocketSecurity.Identity
             do {
                 let narrowed = try SocketSecurity.narrowAndVerifyRelyingOnDirectory(

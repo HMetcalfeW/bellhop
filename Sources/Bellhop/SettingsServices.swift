@@ -60,13 +60,13 @@ enum SettingsServices {
     }
 
     /// The file chooser is outside the island, so while it is up an outside click must not close
-    /// the island. Esc does.
+    /// the island. Esc still does.
     static func outsideClickCloses(settingsOpen: Bool, holds: SettingsHolds) -> Bool {
         !(settingsOpen && holds.choosingFile)
     }
 
-    /// Always outside the island, except while a drag tracks, so a drag that leaves the
-    /// body is not cut off.
+    /// The panel ignores the mouse whenever the pointer is outside the island, except during a drag, so a
+    /// drag that leaves the body is not cut off.
     static func panelIgnoresMouse(pointerInside: Bool, holds: SettingsHolds) -> Bool {
         !pointerInside && !holds.dragging
     }

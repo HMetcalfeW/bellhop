@@ -65,9 +65,9 @@ enum ShellLiveness {
     }
 
     /// After a turn ends, a Claude command shell still under the session is background work no hook announced,
-    /// unless it is a running subagent's last `foreground` Bash call (whole text). Only shells started within
-    /// `within` of `now` and not already `known`. Each goes to its `owner(among:startedAt:)` and holds only
-    /// with one.
+    /// unless it is a running subagent's last `foreground` Bash call (whole text). Returns only shells started
+    /// within `within` of `now` and not already `known`. Each is given its `owner(among:startedAt:)`. One with
+    /// no owner is listed with `holds` false.
     static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owners: [Owner],
                          foreground: Set<String> = [], now: Date, within: TimeInterval) -> [BackgroundShell] {
         var found: [BackgroundShell] = []

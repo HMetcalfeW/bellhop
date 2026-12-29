@@ -67,7 +67,7 @@ elif [ -z "${FAKE_TEST_NO_COUNT:-}" ]; then echo "Test run with ${FAKE_TEST_COUN
 STUB
 # Fake gh: logs each call (its HOME and whether GH_TOKEN was set, never the token) and accepts only gate.sh's
 # two calls in real syntax (repo view, and POST repos/OWNER/REPO/statuses/SHA), else exit 97. A call from
-# outside the checkout under test ($FAKE_GH_CWD) exits 96, as the real gh names the repository from its
+# outside the checkout under test ($FAKE_GH_CWD) exits 96, because the real gh names the repository from its
 # working directory. The FAKE_GH_*_FAILS variables make it fail.
 cat > "$fakes/gh" <<'STUB'
 #!/bin/bash

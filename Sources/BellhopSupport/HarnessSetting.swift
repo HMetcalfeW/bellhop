@@ -125,7 +125,7 @@ public enum HarnessCatalog {
 
     /// A row's choices, narrowed by `requirements`. A row with no `write` has none. The app draws them and the
     /// hook validates a write against them, so the two agree. A hand-set model, effort or tier that is not
-    /// offered stays at the end so it is not lost, but not a Claude model the allow or deny list rules out.
+    /// offered stays at the end so it is not lost. A Claude model that the allow or deny list rules out is left off.
     public static func options(for setting: HarnessSetting, instance: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {
         guard let write = setting.write else { return [] }
         let unset = write.unsetName.map { [HarnessOption(value: nil, name: $0)] } ?? []
@@ -219,7 +219,8 @@ public enum HarnessCatalog {
         return keepCurrent(listed, current: current, valid: isModelID, name: { $0 })
     }
 
-    /// An allow list restricts these to its entries. Matches like the task model picker: case and `[1m]`
+    /// The Claude models to offer: the aliases, the models the user has per-model settings for, and the current
+    /// one. With an allow list, only its entries are offered. Matches like the task model picker: case and `[1m]`
     /// ignored, deny beats allow, and one denied model hides its family's alias.
     private static func claudeModels(current: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {
         func entries(_ id: String) -> [String]? {

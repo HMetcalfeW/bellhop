@@ -82,7 +82,7 @@ public enum ClaudePrecedence {
         }
     }
 
-    /// `live` is highest file first: the first wins, or the strictest where strictness decides (ties: user).
+    /// `live` lists the highest file first. The first wins, or the strictest where strictness decides (ties: user).
     static func winner<Entry>(_ id: String, _ live: [Entry], layer: (Entry) -> HarnessLayer,
                               value: (Entry) -> HarnessValue) -> Entry? {
         guard var best = live.first else { return nil }
@@ -293,8 +293,8 @@ public enum ClaudeSettingsProjection {
     }
 
     /// What is in effect. Scalars and presences follow `ClaudePrecedence`. Lists are a union (`oneFileOnly`
-    /// takes the highest file's) without rejected project servers. Counts add, a shared marketplace counting
-    /// once. Plugin switches merge by name, highest file winning.
+    /// takes the highest file's) without rejected project servers. Counts are added up, and a shared marketplace
+    /// counts once. Plugin switches merge by name, highest file winning.
     private static func combine(_ row: HarnessSetting, _ live: [Entry],
                                 in layers: [ParsedLayer]) -> (value: HarnessValue, origin: HarnessLayer)? {
         guard let top = live.first else { return nil }

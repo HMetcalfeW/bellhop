@@ -78,8 +78,8 @@ public enum ConfigFile {
         return false
     }
 
-    /// Keeps the newest `backupsKept`, and always `keeping`. Only regular files named exactly as `backUp`
-    /// names this file's backups are deleted. Lookalikes, symlinks, folders and other files' backups stay.
+    /// Keeps the newest `backupsKept` backups, and always the one at `keeping`. Only regular files named exactly as
+    /// `backUp` names this file's backups are deleted. Lookalikes, symlinks, folders and other files' backups stay.
     private static func pruneBackups(of url: URL, keeping: URL) {
         let fm = FileManager.default
         let directory = url.deletingLastPathComponent()

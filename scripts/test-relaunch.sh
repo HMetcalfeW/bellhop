@@ -17,8 +17,8 @@ trap cleanup EXIT
 fakes="$dir/fakes"
 mkdir -p "$fakes"
 
-# pgrep: only `-u UID -x NAME`, and logs its args. Lists 1001 (the island) while FAKE_MODE keeps it alive and
-# 2002 (a render that never exits) with FAKE_RENDER. FAKE_MODE: exits_after_N, sigkill_only, never_dies or
+# The fake pgrep accepts only `-u UID -x NAME`, and logs its args. Lists 1001 (the island) while FAKE_MODE keeps it
+# alive and 2002 (a render that never exits) with FAKE_RENDER. FAKE_MODE: exits_after_N, sigkill_only, never_dies or
 # launched (alive after a successful fake open). Anything else is not running.
 cat > "$fakes/pgrep" <<'STUB'
 #!/bin/bash
@@ -177,9 +177,9 @@ check "start without path is a usage error" test "$code" -ne 0
 run launched 0 bogus
 check "unknown subcommand is a usage error" test "$code" -ne 0
 
-# stop against real pgrep, ps and kill. Throwaway bash processes stand in for the island and a render, under a
-# made-up name of at most 16 characters (pgrep -x compares the kernel's truncated name), run through a symlink
-# (a copied platform binary fails its signature check). `read` on a FIFO waits with no child, so killing a
+# Runs `stop` against the real pgrep, ps and kill. Throwaway bash processes stand in for the island and a render,
+# under a made-up name of at most 16 characters (pgrep -x compares the kernel's truncated name), run through a
+# symlink (a copied platform binary fails its signature check). `read` on a FIFO waits with no child, so killing a
 # stand-in leaves nothing behind.
 real_name="bhrt-$$"
 real_exe="$dir/$real_name"

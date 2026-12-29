@@ -22,9 +22,9 @@ enum PromptOrigin {
     ///
     /// An element runs to the closing tag of the same name, nested ones included. An opening tag with no closer
     /// counts only at the start (after only whitespace and whole elements) or in a prompt the hook cut, where
-    /// the closer may be gone. Anywhere else the user typed it. The introducing line goes only when an opening
-    /// tag follows it after only whitespace. A whole element the user typed cannot be told from a relay, so it
-    /// comes out even inside a code span.
+    /// the closer may be gone. Anywhere else, it is text the user typed. The introducing line goes only when an
+    /// opening tag follows it after only whitespace. A whole element the user typed cannot be told from a relay, so
+    /// it comes out even inside a code span.
     static func userText(_ raw: String) -> String? { measure(raw).text }
 
     /// `userText` and its step count, so a test can hold the cost to the prompt's length. One pass finds and
@@ -149,10 +149,11 @@ enum PromptOrigin {
             return tags[next]
         }
 
-        /// A closing tag ends the latest open element of its own form, so nested ones pair off. What a recognised
-        /// tag quotes counts for nothing, so a closer in one form's attribute ends no element of another. In a
-        /// hook-cut prompt a tag the text stops inside reaches to the end, so its open value ends nothing either.
-        /// In any other prompt a quote that never closes is a stray one in prose and the closer after it counts.
+        /// A closing tag ends the latest open element of its own form, so nested ones pair off. Whatever a
+        /// recognised tag holds in quotes is ignored, so a closer in one form's attribute ends no element of
+        /// another. In a hook-cut prompt, a tag that the text stops inside reaches to the end, so a closer in its
+        /// unfinished value ends nothing either. In any other prompt, a quote that never closes is a stray one in
+        /// prose, and a closer after it counts.
         ///
         /// A tag without the required attribute does not count toward depth: a relayed body is likelier to
         /// mention one in prose, with no closer, than to hold a balanced pair, and counting it would swallow the
@@ -180,7 +181,7 @@ enum PromptOrigin {
             return nil
         }
 
-        /// The opening tag of a form at `i`: its name, whitespace and attributes naming the form's attribute, up
+        /// The opening tag of a form at `i`: its name, whitespace and attributes, one of them the form's own, up
         /// to the first `>` outside quotes. The text may stop inside it, but it cannot pass `maxTagLength` or
         /// hold a `<` outside quotes. A quote opens a value only straight after `=`. Another quote is part of the
         /// tag once a value has closed, since a value may hold a raw, escaped or doubled quote

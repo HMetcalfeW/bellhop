@@ -27,14 +27,14 @@ struct PullRequest: Equatable {
         [label, checkStatus?.label].compactMap { $0 }.joined(separator: RowText.metaSeparator)
     }
 
-    /// gh's JSON by head branch. Forks are left out, or a fork's `main` would number every row on
-    /// `main`. A malformed element is skipped, anything but an array is empty, and the higher
-    /// number wins a branch.
+    /// gh's JSON by head branch. Forks are left out. Otherwise a pull request from a fork's `main` would put its
+    /// number on every row on `main`. A malformed element is skipped. Anything but an array gives an empty result.
+    /// When two pull requests share a branch, the higher number wins.
     static func parse(_ data: Data) -> [String: PullRequest] {
         PullRequestList(data, started: .distantPast).byBranch
     }
 
-    /// By number and link alone, whatever the branch. An unreadable draft mark is left off.
+    /// Needs only a valid number and link, whatever the branch. An unreadable draft mark is left off.
     fileprivate static func listed(_ element: [String: Any]) -> PullRequest? {
         guard let number = integer(element["number"]), number > 0,
               let text = element["url"] as? String, let url = validated(text, number: number) else { return nil }
@@ -42,7 +42,8 @@ struct PullRequest: Equatable {
                            checkStatus: checkStatus(element["statusCheckRollup"]))
     }
 
-    /// Nil for a fork's pull request, and when a mark that would tell cannot be read.
+    /// Nil without a branch name, for a fork's pull request, and when its fork or draft mark is there but cannot
+    /// be read.
     fileprivate static func ownBranch(_ element: [String: Any]) -> String? {
         guard let branch = element["headRefName"] as? String, !branch.isEmpty else { return nil }
         if let cross = element["isCrossRepository"], !(cross is NSNull) {
@@ -402,7 +403,7 @@ final class PullRequestWatcher {
     /// How long the checks stay out of a repository's calls once they have gone wrong twice.
     static let withoutChecksInterval: TimeInterval = 3600
 
-    /// What follows a failed call with checks. One failure proves nothing, since being offline looks
+    /// What to do after a call that asked for checks fails. One failure proves nothing, since being offline looks
     /// the same.
     private enum Fallback {
         /// The call with checks failed: the next one leaves them out.

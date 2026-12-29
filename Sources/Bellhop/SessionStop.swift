@@ -19,8 +19,8 @@ enum AgentProcess {
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "nu", "pwsh", "elvish"]
     /// The CLI scripts inside the npm package.
     private static let claudeScripts: Set<String> = ["cli.js", "cli.mjs", "cli.cjs"]
-    /// Homebrew Cask release binaries have longer names, but the process list only holds kernel name
-    /// `codex`, so no other name can be reached and none is accepted.
+    /// Homebrew Cask release binaries have longer names, but the process list only includes processes whose
+    /// kernel name is `codex`, so no other name can be reached and none is accepted.
     private static let codexBinaries: Set<String> = ["codex"]
     /// Claude subcommands that are not a session.
     private static let claudeSubcommands: Set<String> = [
@@ -100,9 +100,9 @@ enum AgentProcess {
         return !hasSubcommand(rest, valueFlags: codexValueFlags, subcommands: codexSubcommands)
     }
 
-    /// A subcommand is the first argument that is neither an option nor an option's value, so
-    /// `--profile debug` is not `debug`. An unknown option's value cannot be told from a subcommand, so
-    /// after one a later subcommand word counts too.
+    /// A subcommand is the first argument that is neither an option nor an option's value, so the
+    /// `debug` in `--profile debug` is not one. An unknown option's value cannot be told from a subcommand, so
+    /// after an unknown option a later subcommand word counts too.
     private static func hasSubcommand(_ args: [String], valueFlags: Set<String>, subcommands: Set<String>) -> Bool {
         var skipNext = false
         var unknownOption = false
@@ -409,7 +409,7 @@ enum SessionStop {
         /// Not running, or running as another process (a reused pid), or an exited process the parent
         /// has not yet reaped.
         case gone
-        /// Something is there that cannot be told to be the target: the read failed, or the pid now shows
+        /// Something is there, but Bellhop cannot tell that it is the target: the read failed, or the pid now shows
         /// another command, terminal, path or user, or the target has no command name, path or real terminal
         /// on record.
         case unsure

@@ -28,8 +28,8 @@ public enum HookDialect: Equatable, Sendable {
     }
 
     /// Stdout for this payload. Antigravity reads `{}` on a deciding event as an allow, so only events
-    /// hooks.md lists as non-deciding get one. `PreToolUse` and unknown names get nothing, which leaves its
-    /// own prompt. Claude can add hook output to the model's context, so it gets none.
+    /// hooks.md lists as non-deciding get one. `PreToolUse` and unknown names get nothing, which leaves
+    /// Antigravity's own prompt. Claude can add hook output to the model's context, so it gets none.
     public func reply(to payload: [String: Any]) -> String? {
         switch self {
         case .claudeV1: nil

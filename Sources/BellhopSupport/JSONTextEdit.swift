@@ -663,8 +663,9 @@ fileprivate struct JSONEditor {
 
     // MARK: Removal
 
-    /// Deletes the item with its comma: the one before for the last item, else the one after, with the
-    /// blanks up to the next item so a line to itself goes too. An only item leaves `{}` or `[]`.
+    /// Deletes the item and its comma (the one before for the last item, else the one after). The blanks up to the
+    /// next item go too, so an item on its own line takes the line with it. Removing the only item leaves `{}` or
+    /// `[]`.
     private func removal(open: JSONToken, spans: [JSONSpan], index: Int) -> JSONSplice {
         let range: Range<Int>
         if spans.count == 1 {

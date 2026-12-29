@@ -2,7 +2,7 @@ import BellhopSupport
 import Foundation
 import Observation
 
-/// `Harness` alone would be the app's own (`ModelNames.swift`), so the support library's
+/// In the app, `Harness` alone means the app's own type (`ModelNames.swift`), so the support library's
 /// type gets another name.
 typealias AgentHarness = BellhopSupport.Harness
 
@@ -98,7 +98,7 @@ final class HarnessSettingsStore {
     }
 
     /// `models` passes `--models` (Codex's `model/list`, which may go online), so only the open Agents
-    /// page asks. Unless `force`, a read of the same folder started under `refreshInterval` ago is
+    /// page asks. Without `force`, a read of the same folder started under `refreshInterval` ago is
     /// reused, even a failed or running one, unless it lacked models now needed. A forced read
     /// supersedes one in flight.
     func refresh(_ harness: AgentHarness, cwd: String?, force: Bool = false, models: Bool = false) {

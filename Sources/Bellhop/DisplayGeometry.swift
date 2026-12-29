@@ -26,7 +26,8 @@ enum Presentation: Equatable {
 /// Where the island sits on a display, and the "notch" box its layout is built around.
 struct IslandPlacement: Equatable {
     var presentation: Presentation
-    /// What the header, peek and settings lay out around: zero width, one header high, without a housing.
+    /// The notch the header, peek and settings lay out around. With no camera housing it has zero width and is one
+    /// header high.
     var notch: CGSize
     /// The island's horizontal centre, in global coordinates.
     var centerX: CGFloat

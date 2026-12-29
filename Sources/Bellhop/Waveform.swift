@@ -54,7 +54,7 @@ struct Waveform: Equatable {
         return Waveform(duration: Double(file.length) / rate, peaks: peaks)
     }
 
-    /// The largest peak under each of `count` columns of the viewport, 0 where it runs off either end.
+    /// The largest peak under each of `count` columns of the viewport. A column past either end of the audio is 0.
     func columns(from: TimeInterval, span: TimeInterval, count: Int) -> [Float] {
         guard count > 0 else { return [] }
         var out = [Float](repeating: 0, count: count)

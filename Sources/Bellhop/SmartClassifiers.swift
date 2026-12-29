@@ -16,8 +16,8 @@ enum SmartFailure: Error, Equatable {
     /// The command's own `error` string, cut to 60 characters. For the Test row only; never stored.
     case commandError(String)
 
-    /// Repeating the request cannot help; cleared by a new key, model, command or provider, or a passing
-    /// test.
+    /// Repeating the request cannot help. A new key, model, command or provider, or a passing test, clears
+    /// the stop.
     var isHardStop: Bool {
         switch self {
         case .keyRejected, .keyAccessDenied, .modelNotFound, .modelRejected, .commandMissing: return true
@@ -269,8 +269,8 @@ protocol SmartCommandRunning {
              maxOutput: Int) async -> SmartCommandOutcome
 }
 
-/// What a command child may see: a fixed `PATH`, `HOME` and `TMPDIR`; `LANG`, `LC_ALL`
-/// and `LC_CTYPE` when set; and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
+/// What a command child may see: a fixed `PATH`, the parent's `HOME` and `TMPDIR` (or a stand-in), its `LANG`,
+/// `LC_ALL` and `LC_CTYPE` when set, and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
 enum SmartCommandEnvironment {
     static let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     /// The parent's variables that are read, each through `getenv`.

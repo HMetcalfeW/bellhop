@@ -57,7 +57,8 @@ head="$(git rev-parse HEAD)" || {
   echo "could not read HEAD (git rev-parse HEAD failed): run the gate in a git checkout that has a commit" >&2
   exit 2; }
 if [ "$post_status" -eq 1 ]; then
-  # Before the output directory exists, so a refusal leaves nothing. A git that cannot say is not clean.
+  # Before the output directory exists, so a refusal leaves nothing. If git cannot report the tree's state, the tree
+  # is not taken as clean.
   [ "$tree_known" -eq 1 ] || { echo "--post-status could not inspect the working tree (git status failed)" >&2; exit 2; }
   [ -z "$tree" ] || {
     echo "--post-status needs a clean tree (git status --porcelain must print nothing): a status describes one commit. Commit or remove the changes, then run again." >&2
@@ -69,7 +70,7 @@ gh_cmd="${BELLHOP_GATE_GH:-gh}"
 
 # The output directory is decided before anything is created, so a refusal leaves nothing behind. It must be
 # new or empty, or old logs, renders and builds would pass for new ones. With --post-status it must also be
-# outside the checkout, as logs inside it would count as changes.
+# outside the checkout, because logs inside it would count as changes.
 # nearest_dir DIR prints the nearest existing ancestor of DIR as a physical path. It fails if that is not a
 # directory or a `.` or `..` comes below it, since mkdir's target is then unclear.
 nearest_dir() {

@@ -107,7 +107,7 @@ extension EnvironmentValues {
 }
 
 /// Only the switch and "Repair" are targets, so a stray click on a row cannot edit `~/.claude/settings.json`.
-/// Turning a hook off, or Allow and Deny on, asks first under its row. An agent that lacks the feature is
+/// Turning a hook off, or turning Allow and Deny on, asks first under its row. An agent that lacks the feature is
 /// dimmed with its reason and is not a target.
 struct SettingsHooksPage: View {
     let model: SettingsModel

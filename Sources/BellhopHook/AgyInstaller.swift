@@ -30,7 +30,7 @@ enum AgyInstaller {
 
     private struct Stop: Error { let status: Int32 }
 
-    /// Unreadable or unparseable stops with 5. `lenient` (`uninstall-all`) instead ends with 0 for an
+    /// An unreadable or unparseable file stops with 5. `lenient` (`uninstall-all`) instead ends with 0 for an
     /// unparseable file that never mentions the hook binary.
     private static func loadDocument(lenient: Bool = false) -> Result<[String: Any], Stop> {
         if Installer.existsUnreadable(hooksURL) {

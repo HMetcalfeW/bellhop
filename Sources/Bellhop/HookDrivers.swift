@@ -125,7 +125,7 @@ extension HookState {
     }
 
     /// Whether `status` said the entries are in the bare form 0.1.0 wrote: they count as installed and
-    /// work, but would break if Bellhop were deleted. A separate line, so reading the count is
+    /// work, but would break if Bellhop were deleted. It is on a separate line, so reading the count is
     /// unaffected.
     static func claudeOutdated(output: String) -> Bool {
         output.split(whereSeparator: \.isNewline).contains {
@@ -170,7 +170,7 @@ extension HookState {
     }
 
     /// The state after `agy-install` or `agy-uninstall` failed. 6 (install only; `agy-status` reports
-    /// it as not installed) is the name `"bellhop"` taken by another hook. Anything else is a read
+    /// it as not installed) means another hook has taken the name `"bellhop"`. Anything else is a read
     /// failure.
     static func agyFailure(exitCode: Int32) -> HookState {
         HookState(condition: exitCode == 6 ? .nameTaken : .failed(.read))

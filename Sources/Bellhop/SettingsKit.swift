@@ -55,7 +55,7 @@ struct SettingsRow<Content: View>: View {
     var height: CGFloat = SettingsMetrics.rowHeight
     var place: RowPlace = .only
     var hot = false
-    /// Where the hairline starts. Nil: none, whatever the place (a confirm line joins the row above).
+    /// Where the hairline starts. Nil draws none, wherever the row is (a confirm line joins the row above).
     var ruleFrom: CGFloat? = SettingsGrid.marginEdge
     /// False for content that runs edge to edge (the waveform).
     var padded = true

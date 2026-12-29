@@ -110,8 +110,8 @@ struct RawMusicPlaylist {
 }
 
 enum MusicSnapshotBuilder {
-    /// Cloud-only songs stay in and use Apple's preview. Playlists leave out the primary
-    /// library and folders.
+    /// Cloud-only songs are kept, and use Apple's preview. The playlists do not include the
+    /// primary library or folders.
     static func build(items: [RawMusicItem], playlists: [RawMusicPlaylist]) -> MusicSnapshot {
         let songs = items.filter { $0.isSong && !$0.title.isEmpty }.map { item -> LibrarySong in
             LibrarySong(id: item.id, title: item.title, artist: item.artist ?? "",

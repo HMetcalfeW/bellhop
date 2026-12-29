@@ -1,8 +1,9 @@
 import AppKit
 import Foundation
 
-// Notices are what the island says about Bellhop itself. One is never a session: not in the store, a count,
-// a jump row or a number key's target. Rows and their collapsed marks use Theme greys.
+// Notices are what the island says about Bellhop itself. A notice is never a session. It is not in the
+// store or a count, and it is not a jump row or a number key's target. Rows and their collapsed marks use Theme
+// greys.
 
 /// One thing Bellhop needs the user to know or do.
 struct StatusNotice: Equatable {

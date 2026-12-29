@@ -250,7 +250,7 @@ struct SearchField: NSViewRepresentable {
 final class SearchTextField: NSTextField {
     var onFocus: (Bool) -> Void = { _ in }
 
-    /// Lifted a step under Increase Contrast, which an AppKit field has to read for itself.
+    /// Brighter under Increase Contrast, which an AppKit field has to read for itself.
     static func textColor(_ level: TextLevel,
                           increased: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast) -> NSColor {
         NSColor.white.withAlphaComponent(level.alpha(increased: increased))

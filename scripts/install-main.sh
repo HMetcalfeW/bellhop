@@ -5,7 +5,7 @@
 # Moves that worktree to origin/main and runs `scripts/build.sh install` there, which restores the old app if
 # anything fails. A failed build also puts the worktree back. On success it records the installed SHA,
 # fast-forwards a clean main checkout that is on main and prints `installed_sha=<40-hex>` under the lock.
-# Refuses if the last installed build is not on origin/main, as installing would drop fixes the Mac has.
+# Refuses if the last installed build is not on origin/main, because installing would drop fixes the Mac has.
 # --force skips that check, never --require-ancestor. Host only: it relaunches the user's running app.
 # Env: BELLHOP_INSTALL_WORKTREE (default <main checkout>-worktrees/install-main) and BELLHOP_OTHER_APP
 # (default /Applications/Bellhop.app), a second copy to warn about.

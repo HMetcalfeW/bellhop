@@ -102,7 +102,7 @@ extension SettingsModel {
     }
 
     /// The disc always sends `.back`, which the list's clip cannot swallow since it is never a row.
-    /// The model then takes this step.
+    /// On `.back`, the model takes the step this returns.
     var backAction: SettingsAction {
         if let library = shownLibrary {
             if library.openPlaylist != nil { return .libraryPlaylists }
@@ -243,7 +243,8 @@ private extension AgentsRoute {
     }
 }
 
-// Forward leaves left and arrives from the right, and Back mirrors it. Reduce Motion crossfades.
+// Going forward, the old page leaves to the left and the new one arrives from the right. Back mirrors it.
+// With Reduce Motion the pages crossfade.
 extension AnyTransition {
     static func settingsPage(_ direction: PageDirection, reduceMotion: Bool) -> AnyTransition {
         .asymmetric(
@@ -310,7 +311,7 @@ struct SettingsHeader: View {
     static let titleWidth: CGFloat = 118
 }
 
-/// At most 160 pt, so the longest bucket says "Other".
+/// At most 160 pt. When the full text does not fit, the `other` bucket is shortened to "Other".
 private struct Crumb: View {
     let slot: SoundSlot
     let roster: [AgentDescriptor]
@@ -445,7 +446,7 @@ struct SettingsDragStrip: View {
 }
 
 /// Snapshots get a clipped stack, since ImageRenderer cannot draw ScrollView. Moving the pointer never
-/// sets `reveal`, so a list does not scroll under a resting one. The first row scrolls to the top,
+/// sets `reveal`, so a list does not scroll under a resting pointer. The first row scrolls to the top,
 /// which brings the group's header with it.
 struct SettingsList<Content: View>: View {
     var pickerSlot: SoundSlot? = nil

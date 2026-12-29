@@ -76,7 +76,7 @@ enum SmartKey {
     static let prefix = "sk-ant-"
     static let lengths = 40...256
 
-    /// Prefix, 40 to 256 printable ASCII characters, no whitespace. Says nothing about
+    /// Checks the prefix, a length of 40 to 256, and printable ASCII with no whitespace. Says nothing about
     /// whether the key works.
     static func isPlausible(_ text: String) -> Bool {
         text.hasPrefix(prefix) && lengths.contains(text.utf8.count)
@@ -217,7 +217,7 @@ struct SmartSettingsState: Equatable {
     /// True for a few seconds after "Paste Key" found no key on the clipboard.
     var clipboardHadNoKey = false
     var keySaveFailed = false
-    /// Changes on its own (a download, Apple Intelligence turned on), so it is read
+    /// The status changes on its own (a download, Apple Intelligence turned on), so it is read
     /// again at every send.
     var onDeviceStatus: OnDeviceStatus = .available
     /// Custom Command only: the task the command keeps failing while it answers the other one.

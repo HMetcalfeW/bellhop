@@ -13,14 +13,14 @@ enum ClaudeSubagentMeta {
     static let maxEffortLength = 16
 
     /// Nil without a usable file or either value. Only the exact expected location is read: a symlink
-    /// anywhere under the session directory, a special file or a big file is refused, as another
+    /// anywhere under the session directory, a special file or a big file is refused, because another
     /// process of the user could plant it.
     static func read(transcriptPath: String, agentID: String) -> Info? {
         guard transcriptPath.hasPrefix("/"), transcriptPath.hasSuffix(".jsonl"), validID(agentID) else { return nil }
         let session = String(transcriptPath.dropLast(".jsonl".count))
         let tail = "/subagents/agent-\(agentID).meta.json"
         // Both sides go through `realPath`, which spells a /var temp directory /private/var,
-        // as the fd check does.
+        // the same way the fd check does.
         guard let resolved = realPath(session + tail), let resolvedSession = realPath(session),
               resolved == resolvedSession + tail, let data = contents(of: resolved) else { return nil }
         return parse(data)

@@ -122,7 +122,7 @@ enum CodexTerminals {
         /// pinned there is that thread's own, so it casts no doubt on a plain TUI beside it.
         var occupied: Set<Identity> = []
         /// True once a sweep has judged the thread's unpinned row: the lone-TUI guess may then name only
-        /// `loneTUI`, the first TUI a sweep saw alone for it, and none when that is nil. A different TUI is
+        /// `loneTUI`, the first TUI a sweep saw alone for it, and no TUI when `loneTUI` is nil. A different TUI is
         /// a stranger that arrived after the thread's own closed.
         var restrictLone = false
         var loneTUI: Identity?
@@ -148,7 +148,7 @@ enum CodexTerminals {
             return match.cwd.isEmpty ? .ambiguous(1) : .found(terminal(of: match, sources: sources), evidence: .window)
         }
         guard session.originator != nil else { return .unjudged }
-        // A TUI naming another thread may be this thread's own, moved on by /new or the picker, so it casts
+        // A TUI whose argv names another thread may have moved to this one by /new or the picker, so it casts
         // doubt on a plain TUI beside it unless it is known to hold that other thread.
         let rivals = nearby.filter { !(namesAnotherThread(than: id, in: $0) && hints.occupied.contains($0.identity)) }
         if rivals.count == 1, let match = rivals.first, !namesAnotherThread(than: id, in: match), !match.cwd.isEmpty,
@@ -278,22 +278,23 @@ enum CodexTerminals {
         /// and agrees with the current supersession evidence.
         var soleTUI: Set<String>
         /// The TUI the thread's own evidence names, to decide whether it replaced an older thread: its one
-        /// exact claimant or, with no claim (after `/new` argv may still name the old thread), the only TUI
+        /// exact claimant. With no claim (after `/new`, argv may still name the old thread), it is the only TUI
         /// in the thread's directories. That second case needs every TUI's cwd readable and none elsewhere,
         /// since a TUI elsewhere may have resumed the thread with no rollout open and Codex still reports
         /// the original cwd. Start time breaks no tie, since a TUI of any age can resume a thread. Removing
         /// a live row is worse than keeping a stale one.
         ///
-        /// A known creator overrides this. A new thread takes its maker's directory and only a resume keeps
-        /// an older one, so when exactly one TUI could have made a fresh thread (`creator`), nothing claims
-        /// the thread and that TUI still runs, that TUI is the evidence whatever runs elsewhere. After a
+        /// A known creator overrides this. A new thread takes its maker's directory, and only a resume
+        /// keeps an older one. So when exactly one TUI could have made a fresh thread (`creator`), that TUI is the
+        /// evidence, whatever runs elsewhere, as long as it still runs and nothing claims the thread. After a
         /// restart no thread is fresh, so no creator is known and the ambiguity stands.
         var supersessionTUI: [String: Identity]
         /// The creators found this sweep for probes that had none, for the caller to keep.
         var creators: [String: Identity] = [:]
         /// Per thread, when the earliest TUI outside its directories (or with an unreadable cwd) started,
-        /// if any. Such a TUI may hold the thread unnamed, so a creator supersedes the thread only if this
-        /// is after its last update: a TUI started since then cannot have resumed it without updating it.
+        /// if any. Such a TUI may hold the thread unnamed, so a creator supersedes the thread only if that
+        /// TUI started after the thread's last update. A TUI that started later than that update cannot have
+        /// resumed the thread without updating it.
         var earliestOutside: [String: Date] = [:]
         /// Per unpinned thread, the TUI a jump's lone-TUI guess would take. The store keeps the first one
         /// it sees, which tells a later stranger in the same directory apart.
@@ -302,8 +303,8 @@ enum CodexTerminals {
 
     /// Nil when the process table cannot be read, so a failed read never counts as every TUI having gone. A
     /// pinned thread is alive while that exact process (pid and start time) is listed, whatever its argv
-    /// shows. Once it is gone only exact proof (a resume in a new TUI) matches the thread again, never
-    /// directory and start time.
+    /// shows. Once it is gone, only exact proof (a resume in a new TUI) matches the thread again.
+    /// Directory and start time never do.
     static func sweep(_ probes: [Probe], sources: Sources = .live) -> Sweep? {
         sources.processes().map { sweep(probes, processes: $0) }
     }
@@ -313,8 +314,8 @@ enum CodexTerminals {
     static func sweep(_ probes: [Probe], processes: [Proc]) -> Sweep {
         let present = Set(processes.map(\.identity))
         let tuis = distinctTUIs(in: processes)
-        // Global on purpose: a TUI with an unreadable cwd may be in any thread's directory, so no thread's
-        // only TUI can be trusted while one exists.
+        // Global on purpose: a TUI with an unreadable cwd may be in any thread's directory, so while one
+        // exists no thread can be sure that it has only one TUI.
         let allCwdsKnown = tuis.allSatisfy { !$0.cwd.isEmpty }
         var verdicts: [String: Verdict] = [:]
         var sole: Set<String> = []
@@ -338,8 +339,8 @@ enum CodexTerminals {
             earliestOutside[probe.id] = tuis.filter { outside(directories, $0) }.map(\.started).min()
             if probe.pinned == nil, probe.origin == .cli, claims.isEmpty,
                let lone = loneCandidate(of: probe, in: tuis, holders: holders) { loneTUI[probe.id] = lone }
-            // For the older thread `only` decides. The newer one must also have no TUI elsewhere
-            // (`hasTUI(outside:)`).
+            // An older thread is judged on its own directories (`only`). A newer one must also have no TUI
+            // outside them (`hasTUI(outside:)`).
             var evidence: Identity?
             if claims.count == 1 {
                 evidence = claims.first?.identity
@@ -363,7 +364,7 @@ enum CodexTerminals {
 
     /// `jumpMatch`'s lone-TUI guess: the only TUI possibly in the thread's directories, with a readable cwd
     /// and naming no other thread. One that names another thread and is held by another probe's thread is
-    /// not a rival (as `JumpHints.occupied`).
+    /// not a rival (the same rule as `JumpHints.occupied`).
     private static func loneCandidate(of probe: Probe, in tuis: [Proc], holders: [Identity: Set<String>]) -> Identity? {
         let id = probe.id.lowercased()
         let rivals = possiblyIn([probe.cwd] + probe.alsoIn, among: tuis).filter { tui in

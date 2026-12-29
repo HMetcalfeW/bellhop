@@ -209,7 +209,7 @@ enum ClaudeModelCatalog {
         return layer.byModel[String(model.dropLast(suffix.count + 1))]
     }
 
-    /// Not denied, and under an allow-list only if it is one of the entries.
+    /// True when `id` is not denied and, if there is an allow-list, is one of its entries.
     static func allowsCustom(_ id: String, settings: ClaudeModelSettings) -> Bool {
         if isDenied(id, settings) { return false }
         guard let available = settings.available else { return true }
@@ -217,8 +217,8 @@ enum ClaudeModelCatalog {
     }
 
     /// Highest precedence first: the folder's `.claude/settings.local.json`, its
-    /// `.claude/settings.json`, then the user's, under `BELLHOP_HOME` (the only key read)
-    /// when set and not empty, else `home`. The hook installer has the same rule, in a target
+    /// `.claude/settings.json`, then the user's. The user's is under `BELLHOP_HOME` (the only key
+    /// read) when that is set and not empty, else under `home`. The hook installer has the same rule, in a target
     /// this one cannot import.
     static func settingsFiles(folder: String?, environment: [String: String], home: URL) -> [URL] {
         let override = environment["BELLHOP_HOME"] ?? ""

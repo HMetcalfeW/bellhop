@@ -55,7 +55,8 @@ struct NewTaskListLayout: Equatable {
     let rowsPerColumn: Int
     var columns: Int { rows.isEmpty ? 0 : (rows.count + rowsPerColumn - 1) / rowsPerColumn }
 
-    /// `base` is a status the list needs anyway. A list too long for three columns says so and keeps Custom….
+    /// `base` is a status line shown even when every row fits. A list too long for three columns replaces it
+    /// with a count of the rows shown, and keeps Custom….
     static func make(_ all: [Row], base: Status? = nil) -> NewTaskListLayout {
         var status = base
         var capacity = (base == nil ? lines : lines - 1) * maxColumns

@@ -156,7 +156,7 @@ struct ApprovalDetail: Equatable {
     // MARK: Render
 
     /// Never throws. Only Claude Code's `description` of a known tool is left out: it is the agent's own
-    /// prose and could be written to persuade. Other agents (and nil) show it, since Codex names a
+    /// prose and could be written to persuade. For other agents (and nil) it is shown, since Codex names a
     /// network request's host only there. An input of unknown shape is shown whole as sorted JSON. An
     /// unreadable one is not allowable.
     static func render(tool: String, input: [String: Any]?, cwd: String, oversize: Bool, agent: AgentID? = nil,
@@ -765,9 +765,9 @@ struct ApprovalArming: Equatable {
     /// the island moving under the pointer, not the pointer moving. The next sample is the baseline.
     mutating func islandResized() { hasBaseline = false }
 
-    /// A pointer sample. A touch only when inside the island at a screen position other than the one
+    /// A pointer sample. It is a touch only when inside the island at a screen position other than the one
     /// kept at the open (the island opening, growing or moving under a still pointer does not change
-    /// it). With no position kept, or after `islandResized`, the first sample is the baseline and no
+    /// it). With no position kept, or after `islandResized`, the first sample is the baseline, not a
     /// touch.
     mutating func pointer(onScreen point: CGPoint, insideIsland: Bool) {
         guard hasBaseline else {
@@ -792,8 +792,8 @@ struct ApprovalArming: Equatable {
         return time - since >= Self.delay
     }
 
-    /// Needs the request the card was armed for, on screen for `delay`. A chord also needs a touch in
-    /// this open and focus on the card. A button click and an accessibility press need neither.
+    /// Needs the request the card was armed for, on screen for `delay`. A chord also needs a touch during
+    /// this opening of the island, and focus on the card. A button click and an accessibility press need neither.
     func permits(id: String, input: ApprovalInput, at time: TimeInterval) -> Bool {
         guard isArmed(id: id, at: time) else { return false }
         switch input {

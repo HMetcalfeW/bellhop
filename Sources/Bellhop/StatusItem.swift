@@ -17,7 +17,7 @@ struct StatusItemContent: Equatable {
         StatusItemContent(tooltip: "Bellhop, \(summary.label)", privatePendingCount: summary.pendingCount)
     }
 
-    /// Idle with no sessions or when all are quiet (the island's rule), else the
+    /// Shows idle when there are no sessions or all are quiet (the island's rule). Otherwise shows the
     /// island's dots and count.
     static func make(_ sessions: [AgentSession], now: Date, localWaiting: Set<String> = [], signalCount: Int = 0,
                      pendingUpdate: UpdateOffer? = nil) -> StatusItemContent {

@@ -142,7 +142,7 @@ enum CodexModels {
         }
     }
 
-    /// Kills the child past `limit` or `cap`. A non-zero exit fails whatever it printed.
+    /// Kills the child past `limit` or `cap`. A non-zero exit is a failure, whatever the child printed.
     static func bundledOutput(codex: URL, home: URL, limit: TimeInterval, cap: Int) -> Result<Data, Failure> {
         let process = Process()
         process.executableURL = codex

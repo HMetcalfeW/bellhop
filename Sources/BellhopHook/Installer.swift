@@ -111,8 +111,9 @@ enum Installer {
         return data.range(of: Data("bellhop-hook".utf8)) != nil
     }
 
-    /// `uninstall-all` on a config it could not load: unreadable fails, and unparsable fails only when it
-    /// mentions `bellhop-hook`. A commented file of the user's must not break the cask's uninstall.
+    /// `uninstall-all` on a config it could not load: an unreadable file fails, and an unparsable one
+    /// fails only when it mentions `bellhop-hook`. A user's file with comments in it must not break the cask's
+    /// uninstall.
     static func unparseableInUninstallAll(_ url: URL, failure: Int32) -> Int32 {
         if existsUnreadable(url) {
             print("Could not read \(url.path); not touching it.")
@@ -247,9 +248,9 @@ enum Installer {
         settingEntries(in: hooks, events: events, command: command) { isOurs($0, arguments: arguments) }
     }
 
-    /// The user's hooks that change position from `before` to `after`. `removing` picks Bellhop's, left out
-    /// on both sides as install rewrites them in place. Codex keys trust by position, so it sees a moved
-    /// hook as new. Matched per event, in file order.
+    /// The user's hooks that change position from `before` to `after`. `removing` picks out Bellhop's hooks. They
+    /// are left out on both sides, because install rewrites them in place. Codex keys trust by position, so it sees
+    /// a moved hook as new. Matched per event, in file order.
     static func movedHooks(
         from before: [String: Any], to after: [String: Any], removing: (Any) -> Bool
     ) -> [(event: String, command: String)] {
@@ -275,7 +276,7 @@ enum Installer {
 
     /// The events in `names` with a Bellhop hook. `exact` counts only this binary's command, so another
     /// app path's entry is not reported as installed (install and uninstall still treat it as ours).
-    /// `bare` with it counts only the bare form.
+    /// With `exact` and `bare`, only the bare form counts.
     static func installedEvents(in hooks: [String: Any], among names: [String], arguments: String = "",
                                 exact: Bool = false, bare: Bool = false) -> [String] {
         let current = bare ? bareCommand(arguments: arguments) : command(arguments: arguments)

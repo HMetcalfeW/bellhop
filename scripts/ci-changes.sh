@@ -26,7 +26,7 @@ is_docs() { # PATH
 
 # What test-test-entry.sh and test-hang-guard.sh read. A missing entry lets a pull request break them unseen
 # until main runs. All of scripts/test-* counts because their names are checked against test.sh's stages,
-# and IslandSurfaceTests.swift because it is read to check the annotations test.sh writes.
+# and IslandSurfaceTests.swift counts because it is read to check the annotations test.sh writes.
 affects_runner_tests() { # PATH
   case "$1" in
     scripts/test.sh|scripts/hang-guard.sh|scripts/blocking-test-suites.txt|scripts/test-*) return 0 ;;

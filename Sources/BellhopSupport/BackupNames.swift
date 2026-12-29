@@ -12,8 +12,8 @@ public enum BackupNames {
     private static let pattern = try! NSRegularExpression(
         pattern: "^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z)(?:-([2-9]|[1-9][0-9]+))?\\z")
 
-    /// `rest` follows the prefix. No suffix means n = 1. A suffix with no room in
-    /// `Int` for a next one is not ours.
+    /// `rest` follows the prefix. No suffix means n = 1. A suffix so large that `Int`
+    /// cannot hold the next number is not ours.
     public static func parse(_ rest: String) -> Parsed? {
         guard let match = pattern.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)),
               let stamp = Range(match.range(at: 1), in: rest).map({ String(rest[$0]) })

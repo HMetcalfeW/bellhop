@@ -729,8 +729,9 @@ final class SmartTextService {
 
     /// A hard stop holds until the key, model, command or provider changes or a test passes. Other failures count
     /// toward the breaker: three in a row pause requests for five minutes. A command failing one task three times
-    /// while the other has worked loses only that task. A failed test has no task and counts toward the run only.
-    /// A pause or a hard stop ends the per-task counts, which must not outlive the failures behind them.
+    /// while the other has worked loses only that task. A failed test has no task, so it counts only toward the
+    /// three in a row. A pause or a hard stop ends the per-task counts, which must not outlive the failures behind
+    /// them.
     private func record(_ failure: SmartFailure, for task: SmartTask? = nil, command: CommandStamp? = nil) {
         if failure.isHardStop {
             setHardStop(failure)

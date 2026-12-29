@@ -2,8 +2,7 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// `bellhop-hook notify`: publishes one level-triggered snapshot, a
-/// single notice or an empty `--clear`.
+/// `bellhop-hook notify`: publishes one level-triggered snapshot: a single notice, or none with `--clear`.
 enum ExternalNotify {
     static var socketPath: String {
         let support = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)

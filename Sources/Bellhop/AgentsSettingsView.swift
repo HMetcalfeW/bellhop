@@ -638,8 +638,8 @@ struct AgentsResultLine: View {
 // MARK: - Restart
 
 /// The shown agent's open sessions that started before a write. Rows are read from the store on every draw,
-/// so a busy one turns restartable when idle. A live page also redraws each second, since nothing else ends
-/// the two quiet seconds after a session's last event.
+/// so a busy one turns restartable when idle. A live page also redraws each second, because no event marks
+/// the end of the two quiet seconds after a session's last event.
 struct AgentsRestartSection: View {
     let model: AgentsSettingsModel
     let ui: IslandUI

@@ -251,7 +251,7 @@ rm -f "$SPOOL"/sec-*.json
 
 echo "== a hook that never connects"
 # await dials decide.sock, absent here, so this listener gets nothing. Waiting for its line must fail
-# once the listener is gone and print nothing: hang-guard counts any output as progress.
+# once the listener is gone, and must print nothing, because hang-guard counts any output as progress.
 start_listener
 "$HOOK" await <<<'{"session_id":"never-connects","hook_event_name":"PermissionRequest"}' >/dev/null 2>&1
 check "never connects: the listener got no envelope, and its file exists and is empty" test -e "$OUT" -a ! -s "$OUT"
@@ -406,8 +406,8 @@ check "links the payload brought itself are dropped" test "$(opened pr-spoof)" =
 rm -rf "${SPOOL:?}"
 
 echo "== agy hook mode"
-# Antigravity reads stdout: `{}` on a deciding event counts as allow, an empty reply fails open. So only
-# documented non-deciding events print `{}`. PreToolUse and unknown names print nothing.
+# Antigravity reads stdout: `{}` on a deciding event counts as an allow, and an empty reply leaves its own prompt.
+# So only documented non-deciding events print `{}`. PreToolUse and unknown names print nothing.
 start_listener
 "$HOOK" agy <<<'{"conversationId":"ag-1","hookEventName":"SessionStart","cwd":"/tmp/p","modelName":"auto","transcriptPath":"/tmp/secret.jsonl"}' >"$T/ag.out" 2>"$T/ag.err"; rc=$?
 wait_lines 1 || bad "agy envelope received"
@@ -509,9 +509,9 @@ rm -rf "${SPOOL:?}"
 
 echo "== speed"
 SMALL='{"session_id":"speed","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/a/b"}}'
-# Compares fastest runs, as an absolute limit would measure machine load. Empty stdin is the floor, run
-# alternately with the event. Prints "<no-op> <event>" in us, exit 1 if a run fails. Arguments after the
-# run count go to the event command only.
+# Compares fastest runs, because an absolute limit would measure machine load. The floor is a run with empty
+# stdin, alternated with the event run. Prints "<no-op> <event>" in us, exit 1 if a run fails. Arguments after
+# the run count go to the event command only.
 cat > "$T/speed.py" <<'PY'
 import os, subprocess, sys, time
 noop_cmd, event_cmd, payload, n = sys.argv[1], sys.argv[2], sys.argv[3].encode(), int(sys.argv[4])
@@ -1627,9 +1627,9 @@ check "harness-config/claude: blank project and local files: exit 0" test $rc -e
 check "harness-config/claude: blank project and local files are ok and set nothing; the user's value stands" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','ok'),('project','ok'),('user','ok')] and R[('claude.model',None)]['origin']=='user' and [l['layer'] for l in R[('claude.model',None)]['layers']]==['user']"
 rm -f "$HP/.claude/settings.local.json" "$HP/.claude/settings.json"
 
-# Four times the walk's cap in entries, one in four an agent file, alternating so no listing order favours
-# one. A walk that stops at the cap lists about a quarter as many names as the cap. One with no cap, or
-# capping only matches, finds enough to fill the 500 a list keeps.
+# Four times the walk's cap in entries, and one in four is an agent file. They alternate, so no listing order
+# favours either kind. A walk that stops at the cap lists about a quarter as many names as the cap. One with no cap,
+# or capping only matches, finds enough to fill the 500 a list keeps.
 rm -rf "$HCH/.claude/agents"; mkdir -p "$HCH/.claude/agents"
 python3 -I - "$HCH/.claude/agents" <<'PY'
 import os, sys
@@ -2914,11 +2914,11 @@ done
 
 echo "== await: no app, dead socket, silence"
 stop_fakeapp
-# A hook that waits with no app socket ends at its self-alarm (310 s Claude, 130 s Codex) with exit 0 and no
-# output, as a correct one does. A run guard with a 30 s silence limit fails it first (exit 124), and
+# A hook that wrongly waits with no app socket still ends at its self-alarm (310 s Claude, 130 s Codex) with exit 0
+# and no output, just like a correct one. A run guard with a 30 s silence limit fails it first (exit 124), and
 # BELLHOP_AWAIT_ALARM is unset so nothing can shorten the alarm below that limit. The guard gives its command
-# /dev/null as stdin, so the request is fed inside it.
-# guarded_await SUBCOMMAND sets GOUT (stdout and stderr) and GRC.
+# /dev/null as stdin, so the request is fed inside it. guarded_await SUBCOMMAND sets GOUT (stdout and stderr) and
+# GRC.
 guarded_await() {
   GOUT="$(env -u BELLHOP_AWAIT_ALARM BELLHOP_APP_PATH="$APP_PATH" PERM="$PERM" BELLHOP_TEST_HANG_SECONDS=30 \
     scripts/hang-guard.sh -- bash -c 'exec "$@" <<<"$PERM"' _ "$HOOK" "$1" 2>&1)"; GRC=$?
@@ -2943,8 +2943,8 @@ out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=1 run_t
 set -- $out_ms
 check "codex-await never answered: exit 0 and stdout empty at the alarm" test "$2" = "0" -a ! -s "$T/o"
 # Delivery is checked apart, since on a starved machine the 1 s alarm can fire before the request is
-# sent. The default alarm applies here. A fresh session id stops a late write of an earlier request
-# standing in. A hook that hangs before sending is left to the run-level guard.
+# sent. The default alarm applies here. With a fresh session id, a late write of an earlier request
+# cannot be taken for this one. A hook that hangs before sending is left to the run-level guard.
 PROBE_ID="s-delivery-$$-$RANDOM$RANDOM"
 PROBE_PERM="${PERM/s-await/$PROBE_ID}"
 echo silent > "$DMODE"
@@ -3541,7 +3541,7 @@ stop_listener
 # exit before the producer writes, which then fails with SIGPIPE (141) or EPIPE (1) and fails the pipeline.
 feed_cmd() { local shell="$1" cmd="$2"; shift 2; "$shell" -c "$cmd" 2>&1 < <("$@" 2>/dev/null); }
 # The producer is deliberately slow, so the command has already exited and closed its stdin when the
-# payload is written: the case a plain pipeline loses at random. SIGPIPE ignored is how some runners start jobs.
+# payload is written: the case a plain pipeline loses at random. Some runners start jobs with SIGPIPE ignored.
 race_producer() { sleep 0.3; printf '{"hook_event_name":"Stop"}'; }
 out="$(trap '' PIPE; feed_cmd bash true race_producer)"; rc=$?
 check "feed_cmd: a command that never reads stdin exits 0 even when the payload is written after it exited" test $rc -eq 0 -a -z "$out"

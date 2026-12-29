@@ -2,8 +2,8 @@
 // Renders Bellhop's app icon into Resources/AppIcon.icns and docs/icon-preview.png.
 //   swift scripts/make-icon.swift
 //
-// By pixel size (so 32@2x too): up to 64 px drops the digits, tiles and halo, and up to 32 px also enlarges
-// the notch and dot.
+// Detail depends on the pixel size (32@2x counts as 64 px): up to 64 px drops the digits, tiles and halo, and up to
+// 32 px also enlarges the notch and dot.
 
 import AppKit
 import CoreGraphics

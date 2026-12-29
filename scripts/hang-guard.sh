@@ -21,8 +21,8 @@
 # stops COMMAND and exits non-zero, or with COMMAND's status if that had ended.
 #
 # COMMAND gets a short TMPDIR under /tmp (a Unix socket path holds 104 bytes). At exit the guard stops the
-# run's processes whose command lines name it, then removes it: tests detach helpers on purpose, and no walk
-# of the process tree finds those. A process naming it whose live parent is outside the run is left alone.
+# run's processes whose command lines name that directory, then removes it: tests detach helpers on purpose, and no
+# walk of the process tree finds those. A process naming it whose live parent is outside the run is left alone.
 set -euo pipefail
 
 usage() { echo "Usage: scripts/hang-guard.sh [--after TEXT] [--events FILE] -- COMMAND [ARG...]" >&2; exit 2; }
@@ -260,7 +260,7 @@ all_gone() { # PID...
   return 0
 }
 
-# TERM, then KILL, to the group and every descendant, as swiftpm-testing-helper makes its own group. They are
+# TERM, then KILL, to the group and every descendant, because swiftpm-testing-helper makes its own group. They are
 # listed again on each pass to catch what a shutting-down process starts. Later passes signal only new pids.
 stop_group() {
   [ -n "$leader" ] || return 0
@@ -321,7 +321,7 @@ ancestors() {
 # Pids naming a path under the run directory (trailing slash, so a sibling sharing the prefix does not
 # match) that descend from the guard or are orphans. An orphan naming it is a leftover of this run or
 # already broken, since the guard removes the directory. Anything else naming it, such as a user's `ls`, is
-# left alone. The path reaches grep through a file, or grep would list itself. The match is literal, as a
+# left alone. The path reaches grep through a file, or grep would list itself. The match is literal, because a
 # regex would misread the path.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
@@ -354,7 +354,7 @@ sweep_run_dir() {
   [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
 }
 
-# Every way out runs this: a running command is stopped, then the run directory swept. Errexit is off so no
+# Every way out runs this: a running command is stopped, then the run directory is swept. Errexit is off so no
 # step can skip the rest, and signals are ignored so a second one cannot cut the removal short. If the guard
 # itself failed (`settled` is 0) after the command ended, it exits with the command's status.
 # shellcheck disable=SC2329  # reached through the EXIT trap

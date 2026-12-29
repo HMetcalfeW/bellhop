@@ -134,8 +134,8 @@ final class RelayAudit: @unchecked Sendable {
     }
 
     /// nil when empty or missing. With `prefix` a longer value is first cut to `limit` (a session
-    /// id keeps 8 characters). Written as is only if within `limit` and all `allowed`, else as
-    /// `invalid`.
+    /// id keeps 8 characters). Written as is only if it is within `limit` and every byte
+    /// passes `allowed`. Otherwise `invalid` is written.
     private static func clean(_ value: String?, allowed: (UInt8) -> Bool, limit: Int, prefix: Bool = false) -> String? {
         guard let value, !value.isEmpty else { return nil }
         let kept = prefix ? String(value.prefix(limit)) : value

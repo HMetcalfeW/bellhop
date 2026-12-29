@@ -57,7 +57,7 @@ struct SystemSettingsState: Equatable {
     var localApproval = LocalApprovalState()
     /// The socket approval requests arrive on is wanted and could not be opened.
     var approvalUnreachable = false
-    /// `claudeUsage`, `claudeUsageBusy` and `claudeUsageError`, for Antigravity CLI's
+    /// The Antigravity CLI versions of `claudeUsage`, `claudeUsageBusy` and `claudeUsageError`, for its
     /// `~/.gemini/antigravity-cli/settings.json`.
     var agyUsage: TaskUsage.ClaudeStatus?
     var agyUsageBusy = false

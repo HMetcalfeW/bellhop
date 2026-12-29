@@ -13,7 +13,7 @@
 # Exit status: 1 if a stage failed or was not run (one failure does not stop the rest), 2 for a usage error
 # or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
 #
-# A full Swift run is two processes over one build, as tests that block a thread can leave Swift Testing's
+# A full Swift run is two processes over one build, because tests that block a thread can leave Swift Testing's
 # pool with no free thread: pass A runs in parallel, then pass B runs the suites in
 # scripts/blocking-test-suites.txt one at a time. BlockingTestRulesTests fails until a new blocking suite is
 # listed there.
@@ -202,7 +202,8 @@ hold_traps() {
   trap 'pending_sig=INT' INT
   trap 'pending_sig=TERM' TERM
 }
-# Acts on a signal noted meanwhile. Every exit from that interval comes through here, failures included.
+# Restores the traps, then acts on a signal noted while they were held. Every exit from that interval comes through
+# here, failures included.
 settle_signal() {
   install_traps
   case "$pending_sig" in

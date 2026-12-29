@@ -91,7 +91,7 @@ public enum CodexConfigProjection {
                               allowed: boolean(entry["allowed"]) == true)
     }
 
-    /// Only the four allow-lists are copied, and none set means nil. A wrongly typed list reads as empty,
+    /// Only the four allow-lists are copied. If none is set, the result is nil. A wrongly typed list reads as empty,
     /// so a misread reply restricts more, never less.
     private static func requirements(_ reply: [String: Any]) -> HarnessRequirements? {
         let object: Any? = reply.keys.contains("requirements") ? reply["requirements"] : reply

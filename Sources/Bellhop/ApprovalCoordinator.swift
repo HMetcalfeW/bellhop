@@ -14,7 +14,7 @@ import Observation
 // holds it. A reply that fails verification (an unknown id or a replay, say) never allows or denies.
 
 /// True when Bellhop wants approval requests and could not open their socket. The coordinator writes it and
-/// the Hooks page reads it. `app` is the running app's; a coordinator gets its own unless it is passed one.
+/// the Hooks page reads it. The running app passes `app`. A coordinator creates its own unless it is passed one.
 @Observable
 final class ApprovalSocketStatus {
     static let app = ApprovalSocketStatus()
@@ -258,8 +258,8 @@ final class ApprovalCoordinator {
     var localRequests: [LocalRequest] { live.compactMap(\.local) }
 
     /// Both channels see the waiter with the same id and deadline. The local channel takes it or passes
-    /// at once. The phone channel's check runs off the main queue and `checked` carries on back on it.
-    /// The waiter is in `checking` meanwhile, so leaving or an end still concludes it, once.
+    /// at once. The phone channel's check runs off the main queue, then `checked` continues on the main queue.
+    /// The waiter is in `checking` meanwhile, so it is still concluded, once, if it leaves or is ended.
     private func begin(_ line: Data, _ waiter: Waiter) {
         guard let parsed = Self.parse(line) else { return conclude(waiter, nil) }
         waiter.facts = makeFacts(parsed)

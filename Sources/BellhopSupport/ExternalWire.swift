@@ -22,7 +22,7 @@ public enum ExternalNoticeUrgency: String, CaseIterable, Codable, Hashable, Send
     case error
 }
 
-/// Frozen per `(kind, urgency)` pair.
+/// What Bellhop does with a notice. Each `(kind, urgency)` pair has one fixed behaviour.
 public struct ExternalNoticeBehavior: Equatable, Hashable, Sendable {
     public let kind: ExternalNoticeKind
     public let urgency: ExternalNoticeUrgency
@@ -64,7 +64,7 @@ public struct ExternalNoticeBehavior: Equatable, Hashable, Sendable {
     }
 }
 
-/// Frozen wire values.
+/// Error codes, sent as a rejected reply's `error`. Do not change the raw strings.
 public enum ExternalWireErrorCode: String, CaseIterable, Codable, Hashable, Sendable, Error {
     case rateLimited = "rate_limited"
     case timeout = "timeout"
@@ -762,7 +762,7 @@ private struct StrictJSONParser {
 
     static func parse<S: Sequence>(_ data: S) throws -> StrictJSONValue where S.Element == UInt8 {
         let bytes = Array(data)
-        // No BOM.
+        // A UTF-8 byte order mark at the start is refused as malformed JSON.
         if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
             throw ExternalWireErrorCode.malformedJSON
         }

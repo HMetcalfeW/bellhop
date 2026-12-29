@@ -31,8 +31,8 @@ struct ApprovalPath {
     let coordinator: ApprovalCoordinator
 }
 
-/// The socket listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
-/// agent, or Allow and Deny on for an agent), so a default install never listens. A failed `start()` is logged
+/// The socket listens only while phone approval is armed (QR-paired, not paused and on for an agent) or Allow
+/// and Deny are on for an agent, so a default install never listens. A failed `start()` is logged
 /// and recorded in `socketStatus` and leaves approval unavailable, so the hook falls back to the normal prompt.
 /// `limits` lets tests give the hook more than the product's 2 s to write its request. The four local seams
 /// default to "off, nothing known", which is the phone-only behaviour.
@@ -82,7 +82,8 @@ func makeApprovalPath(
     return ApprovalPath(server: server, coordinator: coordinator)
 }
 
-/// Joins the approval path to the app. The end-to-end tests build it too, so a dropped connection fails one.
+/// Joins the approval path to the app. The end-to-end tests build it too, so dropping a connection here fails a
+/// test.
 @MainActor
 final class ApprovalWiring {
     /// What the callbacks reach once the island exists, and what a test watches them do.
@@ -151,7 +152,8 @@ final class ApprovalWiring {
         island.localApproval = localApproval
     }
 
-    /// A request the event ends is ended before the store reacts, so the audit names the event, not a row removal.
+    /// If the event ends a request, the request ends before the store reacts, so the audit names the event, not a
+    /// row removal.
     func ingest(_ envelope: [String: Any]) {
         coordinator.sessionMoved(envelope: envelope)
         store.ingest(envelope)
@@ -231,8 +233,9 @@ extension NewTaskSources {
                 ClaudeModelSettings.read(ClaudeModelCatalog.settingsFiles(
                     folder: folder, environment: ["BELLHOP_HOME": override], home: home))
             },
-            // The child inherits the environment: bellhop-hook reads CODEX_HOME from it and passes Codex only
-            // an allow-listed part, such as PATH and the proxy variables.
+            // The child inherits the environment on purpose: bellhop-hook reads CODEX_HOME, BELLHOP_HOME and
+            // BELLHOP_CODEX from it, and passes Codex only an allow-listed part, such as PATH and the proxy
+            // variables.
             codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
             memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")),
             codexSettings: HarnessSettingsStore.live(),
@@ -493,10 +496,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension HarnessSettingsStore {
-    /// Runs `harness-config read` detached, 25 s timeout, stderr kept out of the output. Output over the reader's
-    /// 1 MB ends as `Run.outputTooLarge` and is never held in memory. The child inherits the environment on purpose
-    /// (see `Hooks.run`): the hook reads named keys only, such as BELLHOP_HOME and CODEX_HOME, and passes Codex
-    /// an allow-listed part.
+    /// Runs `harness-config read` and `write` detached, 25 s timeout, stderr kept out of the output. Output over the
+    /// reader's 1 MB ends as `Run.outputTooLarge` and is never held in memory. The child inherits the environment
+    /// on purpose: the hook reads named keys only, such as BELLHOP_HOME and CODEX_HOME, and passes Codex an
+    /// allow-listed part.
     static let liveRunner: Runner = runner(schedule: nil)
 
     /// `schedule` arms the 25 s deadline. Tests pass their own, and nil is the real timer.

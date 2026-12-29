@@ -239,7 +239,7 @@ RUN_EVENT=pull_request
 RUN_NUMBER=100
 WORKFLOW_ID=555
 # Every bash and locale must behave the same: /bin/bash 3.2 can match uppercase with [0-9a-f] under
-# en_US.UTF-8. Skipping 3.2 on Linux is fine, as rerun-runner-loss.yml runs on ubuntu-latest.
+# en_US.UTF-8. Skipping 3.2 on Linux is fine, because rerun-runner-loss.yml runs on ubuntu-latest.
 RERUN_SHELLS=()
 seen_versions=" "
 for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do

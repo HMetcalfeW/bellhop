@@ -423,7 +423,7 @@ struct PendingRequest: Equatable {
 
 enum ReplyVerifier {
     /// The first failing guard wins. Never changes `pending`: the caller marks the entry `consumed`
-    /// before answering the waiter, and owns `cancelled`. Only `clock.uptime` is read, as the phone's
+    /// before answering the waiter, and owns `cancelled`. Only `clock.uptime` is read, because the phone's
     /// clock is never trusted.
     static func check(line: Data, pending: [String: PendingRequest], config: RelayConfig,
                       clock: RelayClock) -> ReplyCheck {

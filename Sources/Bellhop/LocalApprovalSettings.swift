@@ -148,8 +148,9 @@ struct ApprovalHooks: ApprovalHooking {
     /// does not wait for ever. Only the exit code is logged: the output names files in the owner's config.
     static func runner(binary: String = Paths.hookBinary.path) -> Runner {
         { arguments, completion in
-            // Inherits the app's environment on purpose: the installer finds ~/.claude and ~/.codex through
-            // HOME, CODEX_HOME and BELLHOP_HOME, and reads nothing else from it.
+            // Inherits the app's environment on purpose: the installer reads BELLHOP_HOME from it and, for Codex,
+            // CODEX_HOME and BELLHOP_CODEX. It passes `codex app-server` only an allow-listed part, HOME and PATH
+            // among them.
             Run.detached(binary, arguments, timeout: 60) { code, output in
                 if code != 0 { NSLog("Bellhop: \(arguments.joined(separator: " ")) failed (\(code))") }
                 completion(code, output)

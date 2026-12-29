@@ -28,8 +28,8 @@ extension TaskHarness {
     }
 }
 
-/// Drives one agent's status line through `bellhop-hook`. A revision drops answers an install
-/// or removal overtook.
+/// Drives one agent's status line through `bellhop-hook`. A revision counter drops an answer that
+/// an install or removal has overtaken.
 final class StatusLineControl {
     typealias Status = TaskUsage.ClaudeStatus
 
@@ -54,7 +54,8 @@ final class StatusLineControl {
         guard force || (lastReadAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
         lastReadAt = now
         let started = revision
-        // Inherits the environment on purpose: the hook reads only HOME and BELLHOP_HOME from it, to find its files.
+        // Inherits the environment on purpose: the hook reads only BELLHOP_HOME from it, which overrides the home
+        // folder.
         Run.detached(hook.path, ["\(argument)-status"], timeout: timeout) { [weak self] code, _ in
             guard let self, !self.changing, self.revision == started else { return }
             deliver(Status(rawValue: code) ?? .unavailable)
@@ -68,7 +69,8 @@ final class StatusLineControl {
         guard !changing else { return }
         revision += 1
         changing = true
-        // Inherits the environment on purpose: the hook reads only HOME and BELLHOP_HOME from it, to find its files.
+        // Inherits the environment on purpose: the hook reads only BELLHOP_HOME from it, which overrides the home
+        // folder.
         Run.detached(hook.path, ["\(argument)-\(install ? "install" : "uninstall")"]) { [weak self] code, _ in
             guard let self else { return }
             // Same environment as above, for the same reason.

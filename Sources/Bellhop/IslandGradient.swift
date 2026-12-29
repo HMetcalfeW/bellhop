@@ -100,7 +100,7 @@ enum IslandGradient {
         UInt8(min(max(channel, 0), 255).rounded(.toNearestOrEven))
     }
 
-    // Column-only terms. Curved profiles in points keep the thin fold and rim at every scale.
+    // Terms that depend only on the column. Curved profiles in points keep the thin fold and rim at every scale.
     private struct Column {
         let u, side, cornerRun, spread, wing, crest, glare: Double
         let base, light, shadow, far, top, fan, mistBase, mistLight, mistShadow, corridor: Double

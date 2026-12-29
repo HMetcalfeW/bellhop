@@ -448,8 +448,8 @@ check "the 21st issue is not printed" err_lacks "issue-number-21-end"
 check "the report says how many were left out" err_has "and 10 more"
 
 # The command gets its own short TMPDIR. However the guard ends, it stops the run's processes that name that
-# directory on their command line (nothing else ties a detached helper to the run), then removes it. One whose
-# live parent is outside the run is left alone.
+# directory on their command line (nothing else ties a detached helper to the run), then removes the
+# directory. A process whose live parent is outside the run is left alone.
 cat > "$fakes/detach" <<'STUB'
 #!/bin/bash
 echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
@@ -666,8 +666,8 @@ check "a signal before the group is noted exits 143" code_is 143
 check "a signal before the group is noted still stops the command's group" gone leader
 forget fake grandchild leader
 
-# A helper that a shutting-down command starts (from its TERM handler, in its own session) after the
-# first descendant list is stopped too. The guard counts silence from the fake's "ready".
+# A shutting-down command may start a helper (from its TERM handler, in its own session) after the first
+# list of descendants. The guard stops that one too. The guard counts silence from the fake's "ready".
 cat > "$fakes/forker" <<'STUB'
 #!/usr/bin/env python3
 import os

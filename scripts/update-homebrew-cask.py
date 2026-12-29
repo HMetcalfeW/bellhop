@@ -25,7 +25,7 @@ REQUIRED = (
 # The cask's `uninstall script:` runs this with `sh -c`, the hook's path as $1. Homebrew runs it on upgrade
 # and reinstall too, so it acts only when its parent or grandparent is `brew.rb uninstall`. Otherwise the
 # hooks stay: they do nothing once the program is gone, and disconnecting everyone on each upgrade is worse.
-# No single quotes or backslashes, as it sits in a single-quoted Ruby string.
+# No single quotes or backslashes, because it sits in a single-quoted Ruby string.
 UNINSTALL_SCRIPT = (
     'hook="$1"; [ -x "$hook" ] || exit 0; pid=$$; n=0; '
     'while [ "$n" -lt 2 ]; do '

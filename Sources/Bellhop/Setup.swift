@@ -433,7 +433,7 @@ struct SetupVoiceOver: Equatable {
 
     mutating func show(_ next: SetupGuide) {
         let connecting = Set(guide.rows.filter(\.isConnecting).map(\.agent))
-        // Only a connection ending moves VoiceOver, so other rewording does not pull it off another control.
+        // VoiceOver moves only when a connection ends, so other rewording does not pull it off another control.
         let ended = next.rows.filter { connecting.contains($0.agent) && ($0.control == .connected || $0.isProblem) }
         if ended.isEmpty {
             problems = problems.filter(next.rows.contains)

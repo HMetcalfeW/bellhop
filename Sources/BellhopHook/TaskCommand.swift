@@ -50,7 +50,7 @@ enum TaskCommand {
         argv.append(nil)
 
         // Keep the shell’s foreground process group and standard streams, so terminal interrupts
-        // reach the CLI. Block them here: the launcher has to stay alive to reap it.
+        // reach the CLI. Block SIGINT and SIGQUIT in the launcher, which has to stay alive to reap the CLI.
         var terminalSignals = sigset_t()
         sigemptyset(&terminalSignals)
         sigaddset(&terminalSignals, SIGINT)

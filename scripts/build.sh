@@ -128,8 +128,8 @@ fi
 # processes injecting code to act with the app's permissions. The entitlement lets the app drive the
 # terminal with Apple Events.
 #
-# Sparkle.framework arrives ad-hoc signed, so it is re-signed inside out, never with --deep (Sparkle's
-# order). Parts keep their identifiers, and Downloader.xpc its entitlements.
+# Sparkle.framework arrives ad-hoc signed, so it is re-signed inside out, in the order Sparkle gives, never
+# with --deep. Parts keep their identifiers, and Downloader.xpc keeps its entitlements.
 #
 # Library validation loads a non-system library only if it has the app's Team ID, which a self-signed or
 # ad-hoc signature lacks. So local builds add disable-library-validation to the release entitlements,
@@ -186,7 +186,7 @@ install_app() {
   fi
 }
 
-# dyld rejects a bundle that fails library validation only at launch, so an install first renders the
+# A bundle that fails library validation is rejected by dyld only at launch, so an install first renders the
 # snapshots (the one safe way to run the app). A plain build never launches, so sandboxes can build.
 if [ "${1:-}" = "install" ]; then
   launch_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-launch-check.XXXXXXXX")"

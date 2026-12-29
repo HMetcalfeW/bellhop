@@ -35,7 +35,7 @@ public enum ReplyReader {
         return nil
     }
 
-    /// A negative window is none.
+    /// A negative window counts as zero.
     static func deadline(now: UInt64, windowMs: Int32) -> UInt64 {
         now + UInt64(max(windowMs, 0)) * 1_000_000
     }
@@ -46,7 +46,7 @@ public enum ReplyReader {
         return Int32(min((left + 999_999) / 1_000_000, UInt64(Int32.max)))
     }
 
-    /// Only EOF is true. Every pass polls before it can give up, so a process held off the CPU past
+    /// True only at end of file. Every pass polls before it can give up, so a process held off the CPU past
     /// the window still finds an EOF that is waiting.
     private static func awaitEOF(_ fd: Int32, window: Int32) -> Bool {
         let deadline = deadline(now: DispatchTime.now().uptimeNanoseconds, windowMs: window)

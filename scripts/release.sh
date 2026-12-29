@@ -109,7 +109,7 @@ arm_bin="$(swift build -c release --triple "$arm_target" --show-bin-path)"
 swift build -c release --triple "$intel_target"
 intel_bin="$(swift build -c release --triple "$intel_target" --show-bin-path)"
 
-# Scrub each slice before lipo, as rpaths can differ by slice. SwiftPM's build products stay untouched.
+# Scrub each slice before lipo, because rpaths can differ by slice. SwiftPM's build products stay untouched.
 mkdir -p "$stage/thin/arm64" "$stage/thin/x86_64" "$stage/universal"
 cp "$arm_bin/Bellhop" "$stage/thin/arm64/Bellhop"
 cp "$intel_bin/Bellhop" "$stage/thin/x86_64/Bellhop"

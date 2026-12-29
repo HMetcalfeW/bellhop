@@ -279,7 +279,7 @@ check "no count line still runs the later stages" test "$(stage_count)" -eq "$n_
 FAKE_SWIFT_OUTPUT="" run unit
 check "empty swift output exits non-zero" test "$code" -ne 0
 
-# Below a floor fails. Each pass has its own, so that neither can lose most of its tests behind the
+# A count below a floor fails. Each pass has its own, so that neither can lose most of its tests behind the
 # other, and BELLHOP_TEST_MIN_TESTS replaces both with one floor on their sum.
 tests_passed() { echo "Test run with $1 tests in 9 suites passed after 1.2 seconds."; }
 FAKE_SWIFT_OUTPUT="$(tests_passed 6200)" FAKE_SWIFT_OUTPUT_B="$(tests_passed 560)" run unit
@@ -748,7 +748,7 @@ check "SIGHUP exits 129" test "$code" -eq 129
 check "SIGHUP leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
 
 # A signal to test.sh alone while swift test is silent must be passed on and leave nothing behind. A test.sh
-# that waited on the guard in the foreground would not act on it, as bash holds the trap back, so the case runs
+# that waited on the guard in the foreground would not act on it, because bash holds the trap back, so the case runs
 # under its own guard and cannot hang this file.
 running() { # PID: alive and not a zombie
   local state
@@ -816,7 +816,7 @@ RUN_WRAP=()
 RUN_ENV=()
 
 # The same for pass B, after pass A passed: a signal, and a silence once the run has started. Pass B has its
-# own cleanup path, as pass A's log and event file are finished by then.
+# own cleanup path, because pass A's log and event file are finished by then.
 # shellcheck disable=SC2329
 pass_b_reached() { [ -f "$dir/test.args.B" ]; }
 for spec in $silent_specs; do
@@ -875,7 +875,7 @@ check "a failed stage setup without a signal does not stop the run" has "== hang
 check "a failed stage setup without a signal exits 1" test "$code" -eq 1
 RUN_ENV=()
 
-# Provided homes get no swift log, and each of the four has to be set.
+# No swift log is left in provided homes, and each of the four home variables has to be set.
 RUN_HOME="$prov"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
 FAKE_SWIFT_EXIT=1 run

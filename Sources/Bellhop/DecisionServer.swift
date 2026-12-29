@@ -325,8 +325,8 @@ final class DecisionServer {
         }
 
         /// A full socket (`EAGAIN`) waits on a write source and an exhausted buffer pool (`ENOBUFS`) retries
-        /// after a delay, both bounded by `writeTimeout`. Giving up closes: a hook takes a line without its
-        /// newline as no answer.
+        /// after a delay, both bounded by `writeTimeout`. Giving up closes the connection: a hook takes a line
+        /// without its newline as no answer.
         private func drainWrite() {
             while true {
                 let step: (bytes: [UInt8], offset: Int)? = lock.withLock {

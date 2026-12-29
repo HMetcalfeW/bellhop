@@ -109,7 +109,7 @@ enum HarnessConfigWrite {
         let document = before ?? Data()
         let after: Data
         do {
-            // The editor matches exact keys, so a member absent under its own name is never created.
+            // The editor matches exact keys, so a row limited to existing members cannot create a missing one.
             after = try JSONTextEdit.apply(change, at: edit.path, to: document, existing: existingDepth(of: request))
         } catch let failure as JSONTextEdit.Failure {
             if failure == .missing { return Outcome("refused", reason: .badInstance) }

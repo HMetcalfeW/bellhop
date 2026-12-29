@@ -508,13 +508,13 @@ enum RowText {
         return taken + measureMeta(longer.text) <= width ? longer : plan
     }
 
-    /// The title always wins its line. Without a branch or pull request the meta goes beside it, without the
-    /// folder if only that fits, else on its own line, where the folder drops only to fit. A folder needed to
-    /// tell paths apart is never dropped: `compactFolder` stands in.
+    /// The title always wins its line. Without a branch or pull request the meta goes beside it, leaving the
+    /// folder out if it fits only that way. Otherwise the meta goes on its own line, where the folder is dropped
+    /// only if it does not fit. A folder needed to tell paths apart is never dropped: `compactFolder` stands in.
     ///
-    /// With a branch or pull request the model goes first, then the branch is cut in its middle (never under
-    /// `branchFloor`), then the folder compacts. The harness, folder, pull request label and a detached label
-    /// are never dropped or cut.
+    /// With a branch or pull request the model is dropped first, then the branch is cut in its middle (never
+    /// under `branchFloor`), then the folder is shortened. The harness, folder, pull request label and a detached
+    /// label are never dropped or cut.
     private static func uncheckedPlan(title: String, harness: String, model: String?, folder: String?,
                                       branch: String?, pullRequest: String?, keepsFolder: Bool,
                                       compactFolder: String?, width: CGFloat,

@@ -3,7 +3,7 @@ import Foundation
 struct LibrarySong: Identifiable, Equatable {
     let id: String; let title: String; let artist: String
     let album: String?; let durationMs: Int?; let isrc: String?
-    /// A DRM-free local file, if any. A picked song uses it, and Apple's preview if there is none
+    /// A DRM-free local file, if any. A picked song plays it, or Apple's preview when there is no file
     /// or it is unreadable.
     var fileURL: URL? = nil
 }

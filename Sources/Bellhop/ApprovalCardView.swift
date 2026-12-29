@@ -1,8 +1,8 @@
 import BellhopSupport
 import SwiftUI
 
-// The permission card above the session list, and the stubs of other sessions' requests under it. All that
-// says what is being allowed is drawn from `ApprovalDetail`'s runs, in the font it measured them in, one
+// The permission card above the session list, and the stubs of other sessions' requests under it. Everything
+// that says what is being allowed is drawn from `ApprovalDetail`'s runs, in the font it measured them in, one
 // line per row, never wrapped or truncated here, so a row that fits when measured fits when drawn.
 
 /// What the island shows of the local approval queue. The controller is its only writer.
@@ -166,7 +166,7 @@ struct ApprovalRowView: View {
         .accessibilityLabel(ApprovalDetail.spoken(runs))
     }
 
-    /// Each run gets the width `ApprovalDetail.width(of:)` measured. Text rounds its own width up to a
+    /// Each run gets the width `ApprovalDetail.width(of:)` measured. A `Text` rounds its own width up to a
     /// pixel, which would let a row that was measured to fit draw past the box.
     @ViewBuilder
     private func piece(_ run: ApprovalDetail.Run) -> some View {

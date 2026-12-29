@@ -77,8 +77,8 @@ final class CodexRPC {
     private var nextID = 0
     private let hardDeadline: ContinuousClock.Instant
     private let isCancelled: (() -> Bool)?
-    /// Fails the call on a line that is not a JSON object. Skipped, a reply Foundation cannot parse
-    /// (such as `1e400`) would leave the call waiting out its deadline.
+    /// Fails the call on a line that is not a JSON object. If such a line were skipped, a reply
+    /// Foundation cannot parse (such as `1e400`) would leave the call waiting until its deadline.
     var rejectsUnparseableLines = false
 
     init(codex: URL, home: URL, overall: TimeInterval = CodexRPC.overall, isCancelled: (() -> Bool)? = nil) throws {
@@ -277,7 +277,7 @@ final class CodexRPC {
     }
 
     /// Backs up config.toml and trusts our untrusted hooks through `config/batchWrite`, never
-    /// editing it by hand. Returns ours as re-listed. After a write it throws unless some are
+    /// editing it by hand. Returns our hooks as Codex lists them afterwards. After a write it throws unless some are
     /// listed and all are trusted.
     static func trustOurs(codex: URL, home: URL, config: URL) throws -> [CodexHook] {
         let rpc = try CodexRPC(codex: codex, home: home)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Static checks of release.yml's safety properties, since that workflow only runs on a tag push. The checks
-# also run against broken copies, which they must reject. grep and awk, as macOS has no PyYAML.
+# also run against broken copies, which they must reject. It uses grep and awk, because macOS has no PyYAML.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

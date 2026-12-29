@@ -639,8 +639,8 @@ enum AgentRows {
         }
     }
 
-    /// Claude Code follows the old key when no file sets either text, so adding or removing a user
-    /// text can change the other one, here and in other folders.
+    /// While no file sets the commit trailer or the PR line, Claude Code follows the older `includeCoAuthoredBy`
+    /// key. So adding or removing one of those in the user's file can change the other, here and in other folders.
     static func otherTextNote(_ id: String, turnOn: Bool, in snapshot: HarnessSnapshot) -> String? {
         let texts = ["claude.commitTrailer", "claude.prLine"]
         guard texts.contains(id), let other = texts.first(where: { $0 != id }) else { return nil }
@@ -745,7 +745,8 @@ enum AgentRows {
     // MARK: Controls
 
     /// Nil unless the catalog lets the page change the row and no managed layer pins it. A member has a control
-    /// only if the user's file holds it, since the write refuses others. A silent snapshot counts as not holding it.
+    /// only if the user's file holds it, since the write refuses others. If the snapshot does not say whether the
+    /// file holds it, there is no control either.
     private static func control(_ setting: HarnessSetting, _ reading: HarnessReading?,
                                 in snapshot: HarnessSnapshot) -> AgentControl? {
         guard setting.write != nil, reading?.locked != true, offKey(reading) == nil,
@@ -928,7 +929,7 @@ enum AgentRows {
         }
     }
 
-    /// No value is the unset entry. A token count written as text still matches the number.
+    /// A nil `option` is the unset entry. A token count written as text still matches the number.
     private static func isCurrent(_ option: HarnessValue?, _ user: HarnessValue?) -> Bool {
         guard let option else { return user == nil }
         guard user != nil else { return false }
@@ -944,7 +945,7 @@ enum AgentRows {
         return clean(option.name)
     }
 
-    /// Nil for a row with no choices to offer. Tests pass `catalog` rows the shipped table lacks.
+    /// Nil for a row with no choices to offer. Tests pass a `catalog` with rows the shipped table lacks.
     static func choicePage(_ id: HarnessRowID, _ harness: AgentHarness, in snapshot: HarnessSnapshot,
                            catalog: (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) -> AgentChoicePage? {
         guard let setting = catalog(id.setting), setting.harness == harness, setting.kind == .choice,
@@ -1126,7 +1127,7 @@ enum AgentRows {
         }
     }
 
-    /// Nil unless the change makes the agent ask less, or Bellhop cannot rank it.
+    /// Nil unless the change makes the agent ask less, or is one that Bellhop cannot rank.
     static func looseningNote(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?,
                               agent: String) -> String? {
         guard HarnessCatalog.loosens(setting, from: current, to: target),
@@ -1255,7 +1256,7 @@ enum AgentsRestartText {
         }
     }
 
-    /// A failure that left the session running says nothing was done.
+    /// Each failure that left the session running says that Bellhop did not stop it.
     static func failure(_ failure: RestartFailure) -> (text: String, dot: AgentsDot) {
         switch failure {
         case .didNotExit: ("Asked it to stop, but it is still running. Nothing more was sent.", .amber)
@@ -1472,7 +1473,8 @@ final class AgentsSettingsModel {
         }
     }
 
-    /// Away from the written setting's page, the line names it, and the agent if the tab differs.
+    /// Away from the written setting's page, the result line names the setting, and the agent if another tab is
+    /// open.
     func writeResult(on route: AgentsRoute) -> AgentsResultStatus? {
         guard let status = writeStatus, let written else { return writeStatus }
         if written.harness == tab, route == .list(HarnessRowID(written.id, written.instance)) { return status }
@@ -1808,7 +1810,7 @@ final class AgentsSettingsModel {
         }
     }
 
-    /// Nil from `home`. A running write or restart still finishes.
+    /// Returns nil when `route` is `home`. A running write or restart still finishes.
     func back(from route: AgentsRoute) -> AgentsRoute? {
         question = nil
         writeStatus = nil

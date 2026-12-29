@@ -3,10 +3,10 @@ import Darwin
 import Foundation
 
 /// `bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]`: one JSON snapshot of a
-/// harness's settings for the Agents page. `write` is `HarnessConfigWrite`.
+/// harness's settings for the Agents page. The `write` command is in `HarnessConfigWrite`.
 ///
 /// Files and replies hold secrets (`env`, hook commands, MCP headers, instructions, providers). Only the
-/// projections' snapshot is printed: of the settings, it keeps the catalog's keys and Codex's requirement
+/// projections' snapshot is printed. From the settings it keeps the catalog's keys and Codex's requirement
 /// allow-lists. Every failure is a fixed phrase.
 ///
 ///   stdout  the snapshot (exit 0), else nothing
@@ -98,7 +98,8 @@ enum HarnessConfig {
 
     enum FileRead { case missing, unreadable, bytes(Data) }
 
-    /// Keeps the user file's bytes behind the snapshot's version, so a write compares against exactly them.
+    /// Keeps the user file's bytes that the snapshot's version was made from, so a write compares against exactly
+    /// those.
     struct ClaudeLoad {
         let snapshot: HarnessSnapshot
         /// Every settings file's bytes, highest precedence first.
@@ -251,8 +252,8 @@ enum HarnessConfig {
         return emit(snapshot, tooLargeExit: noAnswer)
     }
 
-    /// True only when the path is known not to exist, a dangling link included. Not when it cannot be
-    /// checked, as in a folder with no search permission.
+    /// True only when the path is known not to exist. A dangling link counts as missing. False when the path
+    /// cannot be checked, as in a folder with no search permission.
     static func isMissing(_ path: String) -> Bool {
         var info = stat()
         return stat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)

@@ -8,7 +8,7 @@ public enum HarnessContract {
     /// The most a write request may be; the hook answers a larger one `malformed`.
     public static let maxRequestBytes = 16 * 1024
 
-    /// The only texts sent for a value Codex refused, as its own message is never relayed.
+    /// The only texts sent for a value Codex refused, because its own message is never relayed.
     public static let codexValueRefused = "Codex did not accept that value."
     public static let codexSettingUnknown = "Codex does not know that setting."
     public static let codexSettingNotFound = "Codex could not find that setting."
@@ -213,7 +213,7 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
         self.blind = blind
     }
 
-    /// Nil unless at most 1 MB, decodable, `v` 1 and for `harness`.
+    /// Returns nil unless `data` is at most 1 MB, decodes, has `v` 1 and is for `harness`.
     public static func decode(_ data: Data, expecting harness: Harness) -> HarnessSnapshot? {
         guard data.count <= HarnessContract.maxSnapshotBytes,
               let snapshot = try? JSONDecoder().decode(HarnessSnapshot.self, from: data),
@@ -229,7 +229,7 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
 // MARK: - Write
 
 /// Decoded strictly: an unknown member (`path`, `filePath` and `keyPath` included), a missing `v`,
-/// `harness`, `id`, `op` or `version`, a wrong type or a `v` other than 1 fails. No path is sent, as the
+/// `harness`, `id`, `op` or `version`, a wrong type or a `v` other than 1 fails. No path is sent, because the
 /// guard builds it from the catalog row.
 public struct HarnessWriteRequest: Codable, Equatable, Sendable {
     public var v: Int                        // 1

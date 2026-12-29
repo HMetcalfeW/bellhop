@@ -77,8 +77,8 @@ public enum CodexSpool {
     public enum Failure: Error { case busy(wait: Duration) }
 
     private static let pendingDirectory = ".codex-pending"
-    /// Locked shared by every write, so ids do not wait on each other. An older hook or app that is still
-    /// running locks it exclusively, so its writes and these shut each other out.
+    /// Every write takes a shared lock on it, so writes for different ids do not wait on each other. An older hook
+    /// or app that is still running locks it exclusively, so its writes and these shut each other out.
     private static let folderLock = ".codex-root-spool.lock"
     /// A fixed set: a lock file cannot be removed safely, so one per id would pile up.
     private static let lockSlots: UInt32 = 32

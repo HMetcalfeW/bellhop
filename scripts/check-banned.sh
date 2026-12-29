@@ -186,9 +186,9 @@ if [ -n "$kept" ]; then
   failed=1
 fi
 
-# (c) Vendor icons. A --local-icons render looks like any other shot, so it cannot be found. Copied icons can:
-# the app reads them only from the folders and bundles below (AgentIcon.order), so a tracked path naming one
-# is a vendor icon, and Bellhop's own is the only .icns that belongs.
+# (c) Vendor icons. A --local-icons render looks like any other shot, so it cannot be found. Copied icon files can
+# be found: the app reads them only from the folders and bundles below (AgentIcon.order), so a tracked path naming
+# one is a vendor icon, and Bellhop's own is the only .icns that belongs.
 vendor_hits=""
 while IFS= read -r -d '' file; do
   case "$file" in
@@ -461,7 +461,7 @@ fi
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
 
-# A trailer is the token, a colon and any value, in any case. The bare token is prose naming the rule, as is
+# A trailer is the token, a colon and any value, in any case. The bare token is prose naming the rule, and so is
 # includeCoAuthoredBy. "Generated with" is matched as a case-sensitive phrase, since attribution takes many
 # forms. Lower-case "generated with" is ordinary prose.
 scan "Co-Authored-By trailer (AGENTS.md: Git and PRs)" \
