@@ -374,6 +374,33 @@ private struct PressDice: RandomNumberGenerator {
         #expect(rig.presses(&cycle, 2) == ["b", "a"])
     }
 
+    /// An older Codex names a worker only by its rollout. A question of it that arrives after a later
+    /// command of that worker is dated by the main thread's last event, before the wait already visited.
+    @Test func aNewQuestionDatedBeforeTheVisitedWaitIsStillNew() throws {
+        let rig = Sessions()
+        func send(_ name: String, _ session: String, at ts: Double, agent: String = "codex", _ extra: [String: Any]) {
+            rig.store.ingest(agentEnvelope(name, session: session, agent: agent, ts: ts, extra: extra))
+        }
+        func worker(_ fields: [String: Any]) -> [String: Any] {
+            fields.merging(["turn_id": "turn", "transcript_path": codexWorkerThread]) { $1 }
+        }
+        func question(_ id: String) -> [String: Any] { worker(askQuestion.merging(["tool_use_id": id]) { $1 }) }
+        send("SessionStart", "s", at: 5, [:])
+        send("UserPromptSubmit", "s", at: 5, ["prompt": "go", "turn_id": "turn"])
+        send("PermissionRequest", "s", at: 20, question("q1"))
+        send("PreToolUse", "b", at: 21, agent: "claude", askQuestion)
+        send("PreToolUse", "c", at: 22, agent: "claude", askQuestion)
+        var cycle = WaitingSessionCycle()
+        try #require(rig.presses(&cycle, 5) == ["s", "b", "c", "s", "b"])
+
+        send("PostToolUse", "s", at: 25, question("q1"))
+        send("PreToolUse", "s", at: 30, worker(["tool_name": "Bash", "tool_input": ["command": "ls"]]))
+        send("PermissionRequest", "s", at: 29, question("q2"))
+        try #require(try #require(rig.store.sessions["s"]).peekAlertSince < at(20))
+
+        #expect(rig.presses(&cycle, 1) == ["s"])
+    }
+
     @Test func theShortcutTakesUnchangedWaitsInTurn() {
         let rig = Sessions()
         rig.request("a")

@@ -473,23 +473,48 @@ struct AgentSession: Identifiable, Equatable {
     var phaseSince: Date
     private var workerReviewEscalatedAt: Date?
     private(set) var failedAt: Date?
+    /// The failure replayed from before the spool was first read, and the one last announced.
+    var replayedFailedAt: Date?
+    private(set) var announcedFailedAt: Date?
+    private var failureAlertSince: Date?
 
+    var hasReplayedFailure: Bool { failedAt != nil && failedAt == replayedFailedAt }
+    var hasKnownFailure: Bool { hasReplayedFailure || failedAt != nil && failedAt == announcedFailedAt }
+    var showsUnheardFailure: Bool { phaseForDisplay == .error && !hasKnownFailure }
+
+    /// A known failure keeps the time it was told, whatever was asked and answered over it since.
     var peekAlertSince: Date {
+        guard phaseForDisplay == .error, hasKnownFailure, let failedAt else { return newestAlertSince }
+        return announcedFailedAt == failedAt ? failureAlertSince ?? failedAt : failedAt
+    }
+
+    /// The failure is being told, by the newest alert over it.
+    mutating func noteFailureAnnounced() {
+        (announcedFailedAt, failureAlertSince) = (failedAt, newestAlertSince)
+    }
+
+    private var newestAlertSince: Date {
         guard phase == .attention, !hasOnlyCodexWorkerPermissions, !possiblyStaleApprovalForDisplay,
               let workerReviewEscalatedAt else { return phaseSince }
         return max(phaseSince, workerReviewEscalatedAt)
     }
 
     /// A new human-facing Mac alert can replace a pending review, or a failure shown over worker
-    /// permissions, without changing the hook phase.
+    /// permissions, and the last prompt going, however it goes, can uncover that failure, all without
+    /// changing the hook phase.
     mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
         guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
         let prompts = attentionForDisplay.attention != nil
-        guard previous.hasOnlyCodexWorkerPermissions && (prompts || phaseForDisplay == .error)
-                || previous.isFailedBehindWorkerPermission && prompts
+        guard (previous.hasOnlyCodexWorkerPermissions || previous.isFailedBehindWorkerPermission) && prompts
+                || previous.phaseForDisplay == .attention && isFailedBehindWorkerPermission
         else { return false }
         workerReviewEscalatedAt = time
         return true
+    }
+
+    /// Whether something asked after `time` is still open.
+    func hasRequest(after time: Date) -> Bool {
+        pendingAttention.contains { $0.at > time } || codexSubagentRequests.contains { $0.time > time }
     }
 
     init(id: String, at ts: Date, followingEnd: Date? = nil) {
@@ -1030,6 +1055,9 @@ extension AgentSession {
                 _ = endSubagent(agentID, at: ts)
                 break
             }
+            // Failing again is no news to a row that reads Failed and has said so. Looked at before anything
+            // is cleared, while the row is still as it was shown.
+            let toldSince = phaseForDisplay == .error && hasKnownFailure ? peekAlertSince : nil
             tool = nil
             clearRequests(from: nil, at: ts)
             clearWorkerRequests(at: ts)
@@ -1039,6 +1067,8 @@ extension AgentSession {
             lastMessage = Self.clean(err)
             lastMessageTail = nil
             failedAt = ts
+            // Requests are dated against the newer failure, which is as known as the one it repeats.
+            if let toldSince { (announcedFailedAt, failureAlertSince) = (ts, toldSince) }
             setPhase(.error, at: ts)
 
         case "Interrupt":

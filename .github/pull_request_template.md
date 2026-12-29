@@ -16,7 +16,7 @@
 
 - [ ] Tests cover the positive and the negative case
 - [ ] Required checks pass on the current PR revision ([Pull requests](https://github.com/HMetcalfeW/bellhop/blob/main/CONTRIBUTING.md#pull-requests))
-- [ ] Independent review has no high findings
+- [ ] Independent review has no open finding, low ones included
 - [ ] For UI changes, snapshots from the current PR revision were rendered locally and inspected,
   `docs/screens/` is current, and screenshots appear above
 - [ ] Commits are signed and signed off (`git commit -S --signoff`)
