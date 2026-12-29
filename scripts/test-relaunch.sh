@@ -17,9 +17,9 @@ trap cleanup EXIT
 fakes="$dir/fakes"
 mkdir -p "$fakes"
 
-# The fake pgrep accepts only `-u UID -x NAME`, and logs its args. Lists 1001 (the island) while FAKE_MODE keeps it
-# alive and 2002 (a render that never exits) with FAKE_RENDER. FAKE_MODE: exits_after_N, sigkill_only, never_dies or
-# launched (alive after a successful fake open). Anything else is not running.
+# The fake pgrep accepts only `-u UID -x NAME`, and logs its args. It lists 1001 (the island) while FAKE_MODE
+# keeps it alive, and 2002 (a render that never exits) with FAKE_RENDER. FAKE_MODE: exits_after_N, sigkill_only,
+# never_dies or launched (alive after a successful fake open). Anything else is not running.
 cat > "$fakes/pgrep" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$FAKE_DIR/pgrep.log"

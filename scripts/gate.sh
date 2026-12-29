@@ -57,8 +57,8 @@ head="$(git rev-parse HEAD)" || {
   echo "could not read HEAD (git rev-parse HEAD failed): run the gate in a git checkout that has a commit" >&2
   exit 2; }
 if [ "$post_status" -eq 1 ]; then
-  # Before the output directory exists, so a refusal leaves nothing. If git cannot report the tree's state, the tree
-  # is not taken as clean.
+  # Before the output directory exists, so a refusal leaves nothing. If git cannot report the tree's state,
+  # the tree is not taken as clean.
   [ "$tree_known" -eq 1 ] || { echo "--post-status could not inspect the working tree (git status failed)" >&2; exit 2; }
   [ -z "$tree" ] || {
     echo "--post-status needs a clean tree (git status --porcelain must print nothing): a status describes one commit. Commit or remove the changes, then run again." >&2

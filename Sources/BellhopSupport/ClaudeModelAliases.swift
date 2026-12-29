@@ -1,7 +1,6 @@
 import Foundation
 
-/// Shared by the New Task picker and the harness catalog, so they agree
-/// on which IDs an alias stands for.
+/// Shared by the New Task picker and the harness catalog, so they agree on which IDs an alias stands for.
 public enum ClaudeModelAliases {
     /// Claude Code cannot list models, so these are the documented aliases, in picker order.
     public static let aliases = ["opus", "sonnet", "haiku", "fable"]

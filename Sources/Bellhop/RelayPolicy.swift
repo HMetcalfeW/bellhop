@@ -358,10 +358,10 @@ struct ProjectPaths {
                              isDirectory: isDirectory)
     }
 
-    /// The names in a path, split on the `/` scalar. Splitting by grapheme, `/\u{301}` would hide a boundary that
-    /// the filesystem honours. A leading `/System/Volumes/Data` is dropped from an absolute path: the firmlink
-    /// gives every user path a second spelling (`/System/Volumes/Data/Users/x`), which would slip past comparisons
-    /// with home or the root. A relative text (a glob) names a folder of the project and stays as written.
+    /// The names in a path, split on the `/` scalar. Split by grapheme, `/\u{301}` would hide a boundary that the
+    /// filesystem honours. A leading `/System/Volumes/Data` is dropped from an absolute path: the firmlink gives
+    /// every user path a second spelling (`/System/Volumes/Data/Users/x`), which would slip past comparisons with
+    /// home or the root. A relative text (a glob) names a folder of the project and stays as written.
     static func components(of path: String) -> [String] {
         let names = path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: true)
             .map { String(String.UnicodeScalarView($0)) }

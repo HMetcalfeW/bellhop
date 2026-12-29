@@ -119,8 +119,10 @@ cmd_list() {
   done
 }
 
-# clean_one PATH SAVE APPLY: the header's checks, and the worktree must be registered and unlocked. Local
-# changes need SAVE=1. Runs under `||`, where set -e is off, so every step that can fail ends in `|| die`.
+# clean_one PATH SAVE APPLY: refuses the main checkout, install-main, an unregistered or locked worktree, one
+# with a running process or untracked files, and a HEAD that safe_head rejects. Local changes need SAVE=1.
+# Runs in a subshell, so `die` ends only this worktree's clean. Runs under `||`, where set -e is off, so every
+# step that can fail ends in `|| die`.
 clean_one() {
   local path="$1" save="$2" apply="$3" phys rec stamp wip active_rc untracked tracked_dirty
   phys="$(canonical_path "$path")" || die "Could not resolve path: $path"

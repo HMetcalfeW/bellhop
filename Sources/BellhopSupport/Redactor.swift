@@ -45,8 +45,7 @@ public enum Redactor {
     /// Same as `scrub(text).hits > 0` but stops at the first match, for callers with a deadline: masking many
     /// short matches rewrites the tail each time, quadratic in the match count.
     public static func containsSecret(_ text: String) -> Bool {
-        // Bridge to UTF-16 once. Each rule would otherwise copy non-ASCII text,
-        // which costs more than the match.
+        // Bridge to UTF-16 once. Each rule would otherwise copy non-ASCII text, which costs more than the match.
         let ns = NSString(string: text)
         let bridged = ns as String
         let whole = NSRange(location: 0, length: ns.length)

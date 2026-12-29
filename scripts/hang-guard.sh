@@ -21,8 +21,9 @@
 # stops COMMAND and exits non-zero, or with COMMAND's status if that had ended.
 #
 # COMMAND gets a short TMPDIR under /tmp (a Unix socket path holds 104 bytes). At exit the guard stops the
-# run's processes whose command lines name that directory, then removes it: tests detach helpers on purpose, and no
-# walk of the process tree finds those. A process naming it whose live parent is outside the run is left alone.
+# run's processes whose command lines name that directory, then removes it: tests detach helpers on
+# purpose, and no walk of the process tree finds those. A process naming it whose live parent is outside
+# the run is left alone.
 set -euo pipefail
 
 usage() { echo "Usage: scripts/hang-guard.sh [--after TEXT] [--events FILE] -- COMMAND [ARG...]" >&2; exit 2; }
@@ -260,8 +261,9 @@ all_gone() { # PID...
   return 0
 }
 
-# TERM, then KILL, to the group and every descendant, because swiftpm-testing-helper makes its own group. They are
-# listed again on each pass to catch what a shutting-down process starts. Later passes signal only new pids.
+# TERM, then KILL, to the group and every descendant, because swiftpm-testing-helper makes its own group.
+# They are listed again on each pass to catch what a shutting-down process starts. Later passes signal only
+# new pids.
 stop_group() {
   [ -n "$leader" ] || return 0
   local seen="" fresh="" targets sig pass
@@ -412,7 +414,8 @@ size=0
 silent=0
 armed=0
 [ -n "$after" ] || armed=1
-# Catches a command that ends at once. These short sleeps are not ticks, and /bin/sleep skips any `sleep` on PATH.
+# Catches a command that ends at once. These short sleeps are not ticks, and /bin/sleep skips any `sleep`
+# on PATH.
 for _ in 1 2 3 4 5; do
   kill -0 "$leader" 2>/dev/null || break
   /bin/sleep 0.02 2>/dev/null || break

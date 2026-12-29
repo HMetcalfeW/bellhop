@@ -1256,7 +1256,7 @@ enum AgentsRestartText {
         }
     }
 
-    /// Each failure that left the session running says that Bellhop did not stop it.
+    /// Each failure that left the session running says so, or says that Bellhop did not stop it.
     static func failure(_ failure: RestartFailure) -> (text: String, dot: AgentsDot) {
         switch failure {
         case .didNotExit: ("Asked it to stop, but it is still running. Nothing more was sent.", .amber)
