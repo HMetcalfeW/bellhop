@@ -131,7 +131,8 @@ enum TaskLauncher {
         }
 
         func terminalFinished(_ error: TerminalDestinationError?) {
-            // Terminal can fail activating a window after the handoff. A claimed command is settled only by its ack.
+            // Terminal can report a failure after the handoff, such as activating a window. Once the command is
+            // claimed, that report is ignored and `poll` settles the launch.
             guard completion != nil, let error, TaskLaunch.revoke(id, in: directory) else { return }
             finish(error.message)
         }

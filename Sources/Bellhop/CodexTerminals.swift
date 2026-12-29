@@ -122,8 +122,8 @@ enum CodexTerminals {
         /// pinned there is that thread's own, so it casts no doubt on a plain TUI beside it.
         var occupied: Set<Identity> = []
         /// True once a sweep has judged the thread's unpinned row: the lone-TUI guess may then name only
-        /// `loneTUI`, the first TUI a sweep saw alone for it, and none when that is nil. Another one is a
-        /// stranger that arrived after the thread's own closed.
+        /// `loneTUI`, the first TUI a sweep saw alone for it, and none when that is nil. A different TUI is
+        /// a stranger that arrived after the thread's own closed.
         var restrictLone = false
         var loneTUI: Identity?
 
@@ -286,8 +286,8 @@ enum CodexTerminals {
         ///
         /// A known creator overrides this. A new thread takes its maker's directory and only a resume keeps
         /// an older one, so when exactly one TUI could have made a fresh thread (`creator`), nothing claims
-        /// it and that TUI still runs, it is the evidence whatever runs elsewhere. After a restart no
-        /// thread is fresh, so no creator is known and the ambiguity stands.
+        /// the thread and that TUI still runs, that TUI is the evidence whatever runs elsewhere. After a
+        /// restart no thread is fresh, so no creator is known and the ambiguity stands.
         var supersessionTUI: [String: Identity]
         /// The creators found this sweep for probes that had none, for the caller to keep.
         var creators: [String: Identity] = [:]

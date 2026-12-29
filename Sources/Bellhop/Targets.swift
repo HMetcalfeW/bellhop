@@ -159,7 +159,8 @@ enum IslandTarget: Hashable {
     /// The same row, whether the pointer is on the row or on its × / detail toggle.
     func isSameRow(as other: IslandTarget) -> Bool {
         if self == other { return true }
-        // A review peek can become an external jump for the same session, so it is the same row only as itself.
+        // A review peek can turn into an external jump for the same session, so it matches nothing but an
+        // equal target.
         if case .reviewPeek = self { return false }
         if case .reviewPeek = other { return false }
         if let ext = externalNoticeKey {

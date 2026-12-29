@@ -43,7 +43,7 @@ enum DisplayGeometry {
     static let edgeMargin: CGFloat = 8
 
     /// The display with a camera housing, else the first (it carries the menu bar), never the
-    /// keyboard focus one. Mirrored displays are one entry. Nil: macOS reports none, so the
+    /// keyboard focus one. Mirrored displays are one entry. Nil: macOS reports no display, so the
     /// caller keeps its geometry.
     static func chooseScreen(screens: [DisplayInfo]) -> Int? {
         if let notched = screens.firstIndex(where: \.hasNotch) { return notched }

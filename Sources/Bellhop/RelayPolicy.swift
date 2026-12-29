@@ -457,8 +457,8 @@ struct ProjectPaths {
 
     /// True when the root is protected, as written or as resolved. A session started there, or in a link to a
     /// protected folder, may touch nothing: not a path below the resolved target, not a search that names no
-    /// path. Known limit: a protected name that is a link elsewhere (`.husky -> tools/hooks`) protects only the
-    /// link.
+    /// path. Known limit: a protected name inside the project that is a link elsewhere (`.husky -> tools/hooks`)
+    /// protects the link, not its target.
     private var rootIsProtected: Bool {
         rootSpellings.contains { hasProtectedDirectory($0) || inProtectedLocation($0) }
     }
@@ -688,12 +688,16 @@ enum ProtectedPaths {
         return (head == "i" || head == "id" || head.scalarStarts(with: "id_")) && !tail.scalarContains(".")
     }
 
-    /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it. Refused are
-    /// `!`, `\`, `?`, `[`, extended-glob groups, `(` right after `{`, `}` or `,`, what `expandBraces` cannot
-    /// expand, a segment that starts with `.` and holds a wildcard or `{` (it picks a hidden name by pattern),
-    /// nothing but `**`, a reach into `node_modules/.bin`, a protected name, and a segment that matches a
-    /// `globExamples` name (a leading dot is not special, so `*` matches `.env`) or can reach a secret
-    /// (`wildcardReachesSecret`). A bare `**` segment is skipped.
+    /// True when a Grep `glob` names a protected file or folder, or could select one without spelling it.
+    /// Refused is a glob that:
+    /// - holds `!`, `\`, `?`, `[`, an extended-glob group or `(` right after `{`, `}` or `,`
+    /// - holds braces that `expandBraces` cannot expand
+    /// - has no name other than `**`
+    /// - reaches into `node_modules/.bin`, or names a protected file or folder (`mentions`)
+    /// - has a segment that starts with `.` and holds a wildcard or `{`, so it picks a hidden name by
+    ///   pattern
+    /// - has a segment that matches a `globExamples` name (a leading dot is not special, so `*` matches
+    ///   `.env`) or can reach a secret (`wildcardReachesSecret`). A bare `**` segment is skipped.
     ///
     /// Two reads stay open: a Grep `type` is not looked at, and a pair split by a plain `*` inside a segment
     /// (`mi*/config.toml`) is not found. Both reach config that holds no secret, and a Grep with no glob reads
@@ -804,7 +808,7 @@ enum ProtectedPaths {
     }
 
     /// For each brace variant with a wildcard name, the literal directory before it, as written (`link/*/x` gives
-    /// `link`). A variant with none is not listed. Nil when the braces cannot be expanded.
+    /// `link`). A variant with no wildcard is not listed. Nil when the braces cannot be expanded.
     static func wildcardPrefixes(_ glob: String) -> [String]? {
         var prefixes: [String] = []
         for reading in readings(of: glob) {

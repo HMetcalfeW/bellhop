@@ -1313,7 +1313,8 @@ extension SettingsModel {
         spawn { [phone] in await phone.finishPairingTest(attempt, delivery: delivery) }
     }
 
-    /// Off installs. On only asks, and a second click closes the question. A dimmed switch does nothing.
+    /// A click on a hook's switch. If it is off, the click installs. If it is on, the click only asks, and a
+    /// second click closes the question. A dimmed switch does nothing.
     private func toggleHook(_ agent: AgentID) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, !row.unavailable, row.switchEnabled else { return }
@@ -1668,7 +1669,8 @@ extension SettingsModel {
         if !phone.confirmingDisconnect, phoneResultReveal != nil { onPhoneListMoved() }
     }
 
-    /// Closing can reveal a result that arrived meanwhile, and nobody asked for that scroll either.
+    /// Closing the question can scroll to a result that arrived while it was open. That scroll is as
+    /// unasked as the one a new result makes.
     private func closeDisconnectQuestion() {
         let scrollsToResult = phoneResultReveal != nil
         phone.dismissDisconnect()
@@ -1717,7 +1719,8 @@ extension SettingsModel {
         }
     }
 
-    /// Nil when Left or Esc only closed a confirmation.
+    /// The action for Left or Esc to perform. Nil when this call itself closed a Hooks or Agents question,
+    /// which leaves nothing to perform.
     func keyBack() -> SettingsAction? {
         if clipDeletion != nil { return .cancelClipDeletion }
         if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }

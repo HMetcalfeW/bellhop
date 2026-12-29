@@ -1,12 +1,13 @@
 import Foundation
 
-/// Helpers get only allowlisted variables, so a token or API key
-/// exported in the shell never reaches one.
+/// Helpers get only allowlisted variables, so a token or API key exported in the shell never
+/// reaches one.
 public enum ChildEnvironment {
-    /// Only what `codex` children need. PATH finds `node` for a `#!/usr/bin/env node` launcher,
-    /// HOME serves config and keychain lookups, TMPDIR scratch files and LANG/LC_* UTF-8. Proxy and
-    /// CA variables get codex through a corporate proxy (a proxy URL can carry its password). XDG_*
-    /// keeps a user's moved config and caches. CODEX_HOME is not copied: the caller names the home.
+    /// Only what `codex` children need. PATH lets a `#!/usr/bin/env node` launcher find `node`.
+    /// HOME is where config and keychain lookups start, TMPDIR holds scratch files and LANG and
+    /// LC_* give UTF-8. The proxy and CA variables let codex reach the network behind a corporate
+    /// proxy (a proxy URL can carry its password). The XDG_* variables point at config and caches
+    /// a user has moved. CODEX_HOME is not copied because the caller names the home.
     public static let codexAppServerKeys = [
         "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
         "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",

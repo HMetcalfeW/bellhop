@@ -211,8 +211,8 @@ struct ApprovalDetail: Equatable {
         return cwd.hasPrefix(root + "/") ? "~" + cwd.dropFirst(root.count) : cwd
     }
 
-    /// `Allow <tool>?`, an MCP tool as `server · tool`. Only that separator is Bellhop's: a middle dot
-    /// in the request's tool name is a chip.
+    /// `Allow <tool>?`, an MCP tool as `server · tool`. The ` · ` is Bellhop's own: a middle dot in the
+    /// request's tool name is a chip.
     private static func questionRuns(_ tool: String, asciiOnly: Bool) -> [Run] {
         var units: [Unit] = [.text("Allow ")]
         let parts = tool.hasPrefix("mcp__") ? tool.components(separatedBy: "__").dropFirst().map { $0 } : [tool]
@@ -257,9 +257,9 @@ struct ApprovalDetail: Equatable {
     /// The two signs among the Latin-1 letters.
     private static let excludedLetters: Set<UInt32> = [0xD7, 0xF7]
 
-    /// A letter whose compatibility decomposition alone holds a mark that is not directly below or above
-    /// (Thai and Lao SARA AM, which hide a nikhahit). Voiced kana decompose canonically, so they are not
-    /// caught.
+    /// A letter whose compatibility decomposition holds more marks that are not directly below or above
+    /// than its canonical one (Thai and Lao SARA AM, which hide a nikhahit). Voiced kana decompose
+    /// canonically, so they are not caught.
     private static func decomposesToAnOddMark(_ s: Unicode.Scalar) -> Bool {
         func odd(_ text: String) -> Int {
             text.unicodeScalars.filter { part in
@@ -767,7 +767,8 @@ struct ApprovalArming: Equatable {
 
     /// A pointer sample. A touch only when inside the island at a screen position other than the one
     /// kept at the open (the island opening, growing or moving under a still pointer does not change
-    /// it). The first sample with none kept, or after `islandResized`, is the baseline and no touch.
+    /// it). With no position kept, or after `islandResized`, the first sample is the baseline and no
+    /// touch.
     mutating func pointer(onScreen point: CGPoint, insideIsland: Bool) {
         guard hasBaseline else {
             keptPointer = point

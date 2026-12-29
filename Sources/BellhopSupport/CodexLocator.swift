@@ -40,13 +40,13 @@ public enum CodexLocator {
         return nil
     }
 
-    /// None under `BELLHOP_HOME`: a redirected home is a sandboxed run, so the machine's installs stay out.
-    /// Only the hook uses this. The app always searches `systemBinDirs`.
+    /// The system directories to search. Empty under `BELLHOP_HOME`: a redirected home is a sandboxed run,
+    /// so the machine's installs stay out.
     public static func systemBinDirs(forHook environment: [String: String]) -> [String] {
         (environment["BELLHOP_HOME"] ?? "").isEmpty ? systemBinDirs : []
     }
 
-    /// The newest executable one in the `openai.chatgpt-*` extensions, by number, so 26.10 beats 26.9.
+    /// The newest executable codex in the `openai.chatgpt-*` extensions, by number, so 26.10 beats 26.9.
     public static func bundled(in extensions: URL) -> URL? {
         let fm = FileManager.default
         let prefix = "openai.chatgpt-"

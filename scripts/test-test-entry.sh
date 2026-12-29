@@ -67,7 +67,8 @@ case "$1" in
 esac
 STUB
 # Fake mount, detach and rm for the cleanup. FAKE_MOUNTS=1 lists two nested mounts under the temp HOME
-# (outer first), a lookalike prefix and one elsewhere. FAKE_MOUNTS=canon lists one under the other /var spelling.
+# (outer first), a lookalike prefix and one elsewhere. FAKE_MOUNTS=canon lists one mount under HOME spelled
+# the other way, with /private added or removed (/var/x and /private/var/x are the same folder).
 # FAKE_DETACH_FAILS, FAKE_DETACH_PLAIN_FAILS and FAKE_RM_FAILS make them fail.
 cat > "$fakes/mount" <<'STUB'
 #!/bin/bash

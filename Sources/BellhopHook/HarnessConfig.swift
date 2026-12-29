@@ -6,7 +6,8 @@ import Foundation
 /// harness's settings for the Agents page. `write` is `HarnessConfigWrite`.
 ///
 /// Files and replies hold secrets (`env`, hook commands, MCP headers, instructions, providers). Only the
-/// projections' catalog keys are printed, and every failure is a fixed phrase.
+/// projections' snapshot is printed: of the settings, it keeps the catalog's keys and Codex's requirement
+/// allow-lists. Every failure is a fixed phrase.
 ///
 ///   stdout  the snapshot (exit 0), else nothing
 ///   stderr  one line when the exit is not 0

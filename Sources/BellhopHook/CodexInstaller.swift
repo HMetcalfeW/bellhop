@@ -120,8 +120,8 @@ enum CodexInstaller {
 
     /// Codex keys trust by position, so a user hook after a removed one gets a new key. Its trust, if any,
     /// moves there and the old key is deleted, and an untrusted hook stays untrusted. `forgetRemoved` also
-    /// drops the removed hooks' trust. Codex is asked only if either applies, and a failure names the hooks
-    /// to review. 0, or 5 when hooks.json is not writable.
+    /// drops the removed hooks' trust. Codex is asked only when a user hook moves or `forgetRemoved` is
+    /// set, and a failure names the moved hooks to review. 0, or 5 when hooks.json is not writable.
     private static func writeRemoval(
         _ existing: [String: Any], _ stripped: [String: Any], forgetRemoved: Bool, done: String,
         removing: (Any) -> Bool, isRemoved: (CodexHook) -> Bool

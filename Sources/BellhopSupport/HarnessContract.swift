@@ -1,7 +1,6 @@
 import Foundation
 
-// The app's contract with `bellhop-hook harness-config`: types and their JSON, nothing else
-// shared. Nil optionals are omitted.
+// The app's contract with `bellhop-hook harness-config`: types and their JSON. Nil optionals are omitted.
 
 public enum HarnessContract {
     /// The most a snapshot may be, and the app refuses a larger one.

@@ -21,8 +21,8 @@ enum CodexModels {
         let id: String
         let name: String
         let efforts: [String]
-        /// `true` on the account's default. Nil elsewhere (the bundled catalog
-        /// names none), which omits the key.
+        /// `true` on the account's default. Nil elsewhere (the bundled catalog names none), which
+        /// omits the key.
         let isDefault: Bool?
     }
 
@@ -63,8 +63,8 @@ enum CodexModels {
         }
     }
 
-    /// `model` is the `-m` value. Hidden entries are dropped in case the
-    /// server sends them. Order is kept.
+    /// `model` is the `-m` value. Hidden entries are dropped in case the server sends them. Order
+    /// is kept.
     static func parseAccount(_ raw: [[String: Any]]) -> [Entry] {
         raw.compactMap { m in
             guard m["hidden"] as? Bool != true,
@@ -114,8 +114,8 @@ enum CodexModels {
 
     struct Failure: Error { let reason: String }
 
-    /// The child's output is larger than a pipe holds, so it is read while
-    /// the child runs, not after its exit.
+    /// The child's output is larger than a pipe holds, so it is read while the child runs, not
+    /// after its exit.
     private final class Collector {
         private let lock = NSLock()
         private var bytes = Data()

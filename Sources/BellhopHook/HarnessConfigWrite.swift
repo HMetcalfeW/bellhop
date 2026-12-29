@@ -321,8 +321,8 @@ enum HarnessConfigWrite {
     private static func writeCodex(_ request: HarnessWriteRequest, folder: String?) -> Outcome {
         guard let codex = HarnessConfig.locateCodex() else { return failed("no codex program found") }
         let home = CodexInstaller.codexHome
-        // Starting the app-server would create the Codex home and its
-        // databases, so never start it without one.
+        // Starting the app-server would create the Codex home and its databases, so don't start it when
+        // the home is missing.
         if HarnessConfig.isMissing(home.path) { return failed("there is no codex home to write to") }
         let rpc: CodexRPC
         do { rpc = try CodexRPC(codex: codex, home: home, overall: codexLimit) } catch {
@@ -435,7 +435,7 @@ enum HarnessConfigWrite {
         return ["keyPath": segments.joined(separator: "."), "mergeStrategy": "replace", "value": value]
     }
 
-    /// Never Codex's own message.
+    /// Maps the error to fixed phrases. Codex's own message is never used.
     private static func codexFailure(_ error: Error) -> Outcome {
         guard case .configWrite(let code, _)? = error as? CodexRPCError else {
             // After a timeout or closed connection the outcome is unknown. The app reads again.

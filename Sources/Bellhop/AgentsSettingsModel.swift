@@ -1267,7 +1267,7 @@ enum AgentsRestartText {
         }
     }
 
-    /// Codex shows which thread it is on only through the rollout it holds open, so this is no fault.
+    /// Not a fault: Bellhop can read which thread Codex is on only from the rollout it holds open.
     /// Nothing was stopped, and Restart can be tried after the session runs a turn.
     static let codexUnproven = "Bellhop can't tell which thread this Codex session is on, so it can't restart it safely."
 

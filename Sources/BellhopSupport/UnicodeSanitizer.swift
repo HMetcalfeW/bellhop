@@ -93,8 +93,8 @@ public enum UnicodeSanitizer: Sendable {
         return String(output)
     }
 
-    /// Strips ANSI, turns CR, LF and TAB into spaces and drops what
-    /// is not allowed. Never truncates.
+    /// Strips ANSI, turns CR, LF and TAB into spaces and drops what is not allowed. Never
+    /// truncates.
     public static func filter(_ text: String) -> String {
         let stripped = stripANSI(text)
         var output = String.UnicodeScalarView()

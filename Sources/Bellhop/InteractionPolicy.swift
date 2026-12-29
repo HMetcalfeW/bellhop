@@ -52,9 +52,10 @@ enum InteractionPolicy {
         if i.shown == .collapsed { return .expand }
         guard let target = i.target else { return .none }
         if target == .open { return .expand }
-        // A settings control takes one click. A double-click's second lands on whatever the first brought under
-        // the pointer, and a click just after a page change was aimed elsewhere, so neither acts. This also
-        // protects the gear from a click aimed at the notch.
+        // A settings control takes one click. A double-click's second click lands on whatever the first brought
+        // under the pointer, so it acts only where a repeat changes nothing more. A click just after the island
+        // opens or the page changes was aimed elsewhere, so it does not act. This also protects the gear from a
+        // click aimed at the notch.
         if case .settings(let action) = target {
             if i.clickCount > 1, !action.survivesRepeatedClicks { return .none }
             if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }

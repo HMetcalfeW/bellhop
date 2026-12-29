@@ -305,8 +305,8 @@ struct GitHubCLI {
     /// `list` without asking for checks, which some tokens cannot read and a server can time out
     /// on. Nil: `list` serves for both.
     var listWithoutChecks: ((_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void)? = nil
-    /// Ends a still-running gh from either list call: SIGTERM, then SIGKILL. Its
-    /// completion still gets nil.
+    /// Ends a still-running gh from either list call: SIGTERM, then SIGKILL. Its completion still gets
+    /// nil.
     var cancel: () -> Void = {}
 
     /// Constant: nothing about a session is ever given to gh. The only input is the directory it runs in.
@@ -324,8 +324,8 @@ struct GitHubCLI {
     /// gh shells out to `git` to read the remotes, and a GUI app's own `PATH` has no Homebrew.
     private static let childPath = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
-    /// Homebrew's gh, `/usr/local`, then absolute `PATH` entries, since a GUI app's `PATH`
-    /// rarely has Homebrew.
+    /// Homebrew's gh, `/usr/local`, then absolute `PATH` entries, since a GUI app's `PATH` rarely has
+    /// Homebrew.
     static func locate(environment: [String: String] = ProcessInfo.processInfo.environment,
                        isExecutable: (String) -> Bool = isExecutableFile) -> String? {
         let fixed = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
@@ -402,8 +402,8 @@ final class PullRequestWatcher {
     /// How long the checks stay out of a repository's calls once they have gone wrong twice.
     static let withoutChecksInterval: TimeInterval = 3600
 
-    /// What follows a failed call with checks. One failure proves nothing, since being
-    /// offline looks the same.
+    /// What follows a failed call with checks. One failure proves nothing, since being offline looks
+    /// the same.
     private enum Fallback {
         /// The call with checks failed: the next one leaves them out.
         case firstFailure

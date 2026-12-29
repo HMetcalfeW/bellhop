@@ -61,8 +61,8 @@ enum CodexRPCError: Error, CustomStringConvertible {
     }
 }
 
-/// JSON-RPC over stdio with `codex app-server`. Every read has a deadline
-/// and the child is always terminated.
+/// JSON-RPC over stdio with `codex app-server`. Every read has a deadline and the child is always
+/// terminated.
 final class CodexRPC {
     static let perCall: TimeInterval = 10
     static let overall: TimeInterval = 20

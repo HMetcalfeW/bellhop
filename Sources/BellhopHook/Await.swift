@@ -221,8 +221,8 @@ enum Await {
         return fd
     }
 
-    /// Named by audit token: pid, effective uid and a pid version that
-    /// changes on every exec, never reused.
+    /// The kernel names a socket peer by audit token: pid, effective uid and a pid version that changes
+    /// on every exec and is never reused.
     struct Peer {
         let token: audit_token_t
         var euid: UInt32 { field(1) }

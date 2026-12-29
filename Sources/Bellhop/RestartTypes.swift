@@ -44,6 +44,7 @@ enum BusyReason: Equatable, Sendable {
 enum UnavailableReason: Equatable, Sendable {
     /// Not Claude Code or Codex, or the agent cannot resume.
     case unsupportedAgent
+    /// A Codex thread that runs in the VS Code extension.
     case editor
     /// A headless run, or an editor extension's own process: no terminal to return to.
     case noTerminal
@@ -182,9 +183,10 @@ struct SessionStopIO {
     /// signal number on purpose: no other signal can be expressed through this seam. Returns at once;
     /// it does not wait for the exit.
     var signalTerm: @Sendable (StopTarget) -> SignalResult
-    /// Whether the target is still running. False only when it is certainly gone: no process, or a reused
-    /// pid with another start time. A reading that fails or cannot be matched is true, so nothing is
-    /// resumed on a guess. Reads the kernel, so it is cheap and safe on the main thread.
+    /// Whether the target is still running. False only when it is certainly gone: no process, one that has
+    /// exited but is not reaped, or a reused pid with another start time. A reading that fails or cannot be
+    /// matched is true, so nothing is resumed on a guess. Reads the kernel, so it is cheap and safe on the
+    /// main thread.
     var isSame: @Sendable (StopTarget) -> Bool
     /// Runs the closure after the interval, on the main thread. The poll waits through it and
     /// never reads a clock, so a test steps time by hand.
