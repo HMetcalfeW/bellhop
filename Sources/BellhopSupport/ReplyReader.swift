@@ -1,26 +1,23 @@
 import Darwin
 import Foundation
 
-/// How the hook takes the decision server's reply off its connection. It lives here, not in the
-/// hook, so a test can drive it over a `socketpair` with a zero window instead of a clock.
+/// Reads the decision server's reply. It is here, not in the hook, so a test
+/// can drive it over a `socketpair`.
 public enum ReplyReader {
     public static let replyLimit = 1024
-    /// How long after the reply line the app has to close the connection. It closes at once; this
-    /// only bounds a stalled or misbehaving peer.
+    /// The app closes right after its reply, so this only bounds a stalled or misbehaving peer.
     public static let replyEOFWindowMs: Int32 = 2000
 
-    /// The one reply line (newline dropped). The app writes one reply line and closes the
-    /// connection, so a reply counts only if EOF follows the newline. Nil on EOF before a line, an
-    /// error or reset, a line longer than `limit` bytes (newline excluded), any byte after the line
-    /// (already read or arriving later: `allow` then `deny` is no answer), or no EOF by the end of
-    /// `eofWindow`. The window is a total deadline, so EINTR and partial waits cannot stretch it,
-    /// and it only bounds the wait: an EOF already present when it ends still counts.
+    /// The one reply line without its newline, counted only if EOF follows. Nil on EOF before a line,
+    /// an error or reset, a line over `limit` bytes, any byte after it (`allow` then `deny` is no
+    /// answer) or no EOF within `eofWindow`. The window is a total deadline that EINTR and partial
+    /// waits cannot stretch, and an EOF already waiting when it ends still counts.
     public static func read(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs) -> Data? {
         read(fd, limit: limit, eofWindow: eofWindow, afterLine: {})
     }
 
-    /// `read`, with `afterLine` run once the line is in and nothing followed it yet, before the wait
-    /// for EOF. A test writes the extra byte from there, so it always arrives after the line was read.
+    /// Test seam: `afterLine` runs before the wait for EOF, so a test's
+    /// extra byte arrives after the line.
     static func read(_ fd: Int32, limit: Int, eofWindow: Int32, afterLine: () -> Void) -> Data? {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
@@ -38,22 +35,19 @@ public enum ReplyReader {
         return nil
     }
 
-    /// The uptime, in nanoseconds, at which a window opened at `now` ends. A negative window is none.
+    /// A negative window counts as zero.
     static func deadline(now: UInt64, windowMs: Int32) -> UInt64 {
         now + UInt64(max(windowMs, 0)) * 1_000_000
     }
 
-    /// Milliseconds to hand `poll` before `deadline`: rounded up so a sliver of time is never read as
-    /// none, zero once it has passed, and capped at what `poll` takes.
+    /// Rounded up, so a sliver of time is never read as none.
     static func remainingMs(deadline: UInt64, now: UInt64) -> Int32 {
         let left = deadline > now ? deadline - now : 0
         return Int32(min((left + 999_999) / 1_000_000, UInt64(Int32.max)))
     }
 
-    /// True only if `read` returns 0 by the end of `window` milliseconds. Any byte, error or
-    /// timeout is false. Every pass polls, with whatever time is left (none once the deadline has
-    /// passed), before it can give up: a process held off the CPU past the window still finds an
-    /// EOF that is already waiting.
+    /// True only at end of file. Every pass polls before it can give up, so a process held off the CPU past
+    /// the window still finds an EOF that is waiting.
     private static func awaitEOF(_ fd: Int32, window: Int32) -> Bool {
         let deadline = deadline(now: DispatchTime.now().uptimeNanoseconds, windowMs: window)
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)

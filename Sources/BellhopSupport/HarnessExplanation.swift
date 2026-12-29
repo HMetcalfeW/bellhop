@@ -1,7 +1,6 @@
 /// The sentence that says what each catalog setting does, keyed by `HarnessSetting.id`.
 enum HarnessExplanation {
     static let byID: [String: String] = [
-        // Claude Code
         "claude.model": "Chooses the model Claude starts with in a new session.",
         "claude.effort": "Sets how much effort this model spends reasoning before it answers.",
         "claude.effortAll": "Sets a default effort, which newer models ignore in your user settings.",
@@ -67,7 +66,6 @@ enum HarnessExplanation {
         "claude.endpoint": "Indicates whether a custom address for model requests is configured.",
         "claude.keyHelper": "Indicates whether a helper for sign-in is configured.",
 
-        // Codex
         "codex.model": "Chooses the model Codex starts with in a new session.",
         "codex.effort": "Sets how much effort the model spends reasoning before it answers.",
         "codex.planEffort": "Sets a separate level of reasoning effort for planning.",

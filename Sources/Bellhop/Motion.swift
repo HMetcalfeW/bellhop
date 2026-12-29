@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// Every duration, spring, delay and slop in the island, in one place. Seconds unless the name says points.
+/// Every duration, spring, delay and slop in the island. Times are in seconds and distances in points.
 enum Motion {
     // Hover
     static let hoverAckOpacityFrom: Double = 0.8
@@ -84,7 +84,6 @@ enum Motion {
     /// How often the island re-reads the clock for the quiet rule.
     static let quietCheck: TimeInterval = 30
 
-    // Animations built from the constants above.
     static var open: Animation { .spring(response: openResponse, dampingFraction: openDamping) }
     static var close: Animation { .timingCurve(closeCurve, duration: closeDuration) }
     static var closeContent: Animation { .easeOut(duration: closeDuration * closeContentEnd) }
@@ -104,7 +103,7 @@ enum Motion {
         transaction.disablesAnimations = true
     }
 
-    /// A row's fade-in delay: 18 ms per row for rows 0-5; later rows arrive with row 5.
+    /// A row's fade-in delay. Rows after `rowStaggerLast` arrive with it.
     static func staggerDelay(row: Int) -> Double {
         rowStagger * Double(max(0, min(row, rowStaggerLast)))
     }
@@ -115,8 +114,8 @@ enum Motion {
 private struct AnimateKey: EnvironmentKey { static let defaultValue = false }
 
 extension EnvironmentValues {
-    /// Whether decorative motion may run: false under Reduce Motion, while the window is occluded,
-    /// and in snapshots. The peek fuse is information, so it ignores this.
+    /// False under Reduce Motion, while occluded and in snapshots. The peek fuse is
+    /// information and ignores it.
     var bellhopAnimate: Bool {
         get { self[AnimateKey.self] }
         set { self[AnimateKey.self] = newValue }
@@ -157,9 +156,8 @@ struct OcclusionReader: NSViewRepresentable {
 
 // MARK: - Core Animation layers
 //
-// The collapsed dot's pulse and the peek fuse run as CABasicAnimations: the render server
-// animates them, SwiftUI's `body` never re-runs. Snapshots (ImageRenderer cannot draw AppKit
-// views) use the static SwiftUI twins in Marks.swift.
+// The collapsed dot's pulse and the peek fuse are CABasicAnimations, so SwiftUI's `body` never re-runs.
+// Snapshots, which cannot draw AppKit views, use the SwiftUI twins in Marks.swift.
 
 private func cgColor(_ hex: String, alpha: CGFloat = 1) -> CGColor {
     let c = ColorMath.rgb(hex)
@@ -225,8 +223,8 @@ struct SignalDot: NSViewRepresentable {
     }
 }
 
-/// The peek's countdown: a flat 2 pt capsule that shortens to nothing over
-/// `duration`. Hover pauses it; leaving resumes with at least `Motion.peekResumeMin` left.
+/// Shortens to nothing over `duration`. Hover pauses it, and leaving resumes with at least
+/// `Motion.peekResumeMin`.
 struct FuseLayer: NSViewRepresentable {
     var hex: String
     var duration: TimeInterval

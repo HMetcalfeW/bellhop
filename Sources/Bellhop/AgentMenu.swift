@@ -25,8 +25,7 @@ enum AgentMenu {
     /// Shown when a descriptor does not mention the feature at all.
     static let notOffered = "Not offered"
 
-    /// Every agent of `roster`, in its order. `built` says whether this build can drive the feature
-    /// for that agent (a hook driver, a wire case); a page with no such thing passes nothing.
+    /// `built` says whether this build can drive the feature for an agent (a hook driver, a wire case).
     static func listings(_ feature: AgentDescriptor.Feature,
                          in roster: [AgentDescriptor] = AgentDescriptor.all,
                          built: (AgentID) -> Bool = { _ in true }) -> [AgentListing] {
@@ -42,8 +41,8 @@ enum AgentMenu {
         }
     }
 
-    /// Every moment, in its order. A session needs you only when its agent says it is waiting, by an
-    /// approval or a question; every agent reports how a turn ends.
+    /// Needs-you needs an agent that reports approvals or questions. Every agent
+    /// reports how a turn ends.
     static func moments(for descriptor: AgentDescriptor) -> [MomentListing] {
         let reportsWaiting = [AgentDescriptor.Feature.permissionRequest, .question]
             .contains { descriptor.support[$0]?.isAvailable == true }

@@ -8,7 +8,7 @@ import Foundation
 ///   0 trusted, no stale host   1 not (fully) installed   2 untrusted or modified
 ///   3 trusted, a running host needs a restart   4 trust unknown (no codex, RPC failed)   5 error
 enum CodexInstaller {
-    /// Codex's cap on how long Interrupt and SessionEnd hooks may take.
+    /// Codex caps how long Interrupt and SessionEnd hooks may take, hence their shorter timeout.
     static let events: [(name: String, timeout: Int)] = [
         ("SessionStart", 5), ("UserPromptSubmit", 5), ("PreToolUse", 5), ("PermissionRequest", 5),
         ("PostToolUse", 5), ("Stop", 5), ("SubagentStart", 5), ("SubagentStop", 5),
@@ -30,8 +30,7 @@ enum CodexInstaller {
     static var hooksURL: URL { codexHome.appendingPathComponent("hooks.json") }
     static var configURL: URL { codexHome.appendingPathComponent("config.toml") }
 
-    /// The first executable codex, by `CodexLocator`'s order, without the machine's own installs
-    /// when `BELLHOP_HOME` redirects the home. The source is logged to stderr.
+    /// `CodexLocator`'s order. With `BELLHOP_HOME` set, the machine's own installs are left out.
     static func findCodex() -> URL? {
         let env = ProcessInfo.processInfo.environment
         guard let found = CodexLocator.resolve(environment: env, home: Installer.home,
@@ -42,15 +41,14 @@ enum CodexInstaller {
 
     // MARK: hooks.json
 
-    /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`.
+    /// Nil when the file is there but cannot be read as a JSON object; an absent or empty file is `[:]`.
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
 
     static func installedCount(_ doc: [String: Any]) -> Int {
         Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex", exact: true).count
     }
 
-    /// Writes `doc` unless it already equals what is on disk; backs the old file up first.
-    /// Returns false (after printing why) when the write could not be done.
+    /// Skips an unchanged `doc` and backs up first. False, after printing why, when it cannot write.
     private static func write(_ doc: [String: Any], over existing: [String: Any]) -> Bool {
         if NSDictionary(dictionary: doc).isEqual(to: existing) { return true }
         guard let failure = ConfigFile.writeObject(
@@ -65,16 +63,14 @@ enum CodexInstaller {
     static func install() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
-        // Bellhop's entries are rewritten where they stand, so a hook of the user's after one keeps
-        // its position and its trust. An event with none gets a new group at the end.
+        // Rewritten in place, so a user's hook after ours keeps its position and therefore its trust.
         let set = Installer.settingOurs(
             in: existing["hooks"] as? [String: Any] ?? [:], events: events, command: Installer.command(arguments: "codex"),
             arguments: "codex")
-        // An existing phone-approval entry stays where it is, last in an event that just got a group.
+        // Refresh the approval entry in place, then keep it after any group this run appended.
         let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout)
         doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument, in: set.appended)
-        // A duplicate entry of ours that is dropped, or an await group moved last, can still move a
-        // hook of the user's: its trust is carried to the new position (see `settleTrust`).
+        // Dropping a duplicate or moving the await group can still move a user hook, so carry its trust.
         let removing: (Any) -> Bool = { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) }
         let moved = Installer.movedHooks(from: existing["hooks"] as? [String: Any] ?? [:],
                                          to: doc["hooks"] as? [String: Any] ?? [:], removing: removing)
@@ -96,12 +92,10 @@ enum CodexInstaller {
 
     static func uninstall() -> Int32 { removeOurs(forgetRemoved: false) }
 
-    /// The Codex part of `bellhop-hook uninstall-all`: takes Bellhop's entries out of hooks.json
-    /// (the phone-approval entry too, whatever app path wrote them), then asks Codex to forget its
-    /// trust of them. The keys are read before the file changes, because afterwards the hooks are
-    /// gone from Codex's list. Without a codex to ask, the hooks still go and the trust entries stay
-    /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not. A hooks.json
-    /// that is not valid JSON is left alone, and is only a 5 when its text mentions `bellhop-hook`.
+    /// Removes Bellhop's entries (any app path, approval too) and has Codex forget their trust, reading the
+    /// keys first, because Codex stops listing a hook once it leaves the file. Without a codex the hooks still
+    /// go and the unused trust stays in config.toml. 0 when hooks.json is clean, else 5. Invalid JSON is left
+    /// alone, and is a 5 only when it mentions `bellhop-hook`.
     static func uninstallAll() -> Int32 { removeOurs(forgetRemoved: true) }
 
     private static func removeOurs(forgetRemoved: Bool) -> Int32 {
@@ -124,12 +118,10 @@ enum CodexInstaller {
                             isRemoved: \.isOursToRemove)
     }
 
-    /// Writes hooks.json without the entries `removing` selects, then keeps Codex's trust right.
-    /// Codex keys trust by position, so a hook of the user's after a removed one gets a new key and
-    /// would read as modified: its trust, if it had any, is written under the new key and the old
-    /// key is deleted; a hook that was not trusted stays untrusted. `forgetRemoved` also deletes the
-    /// trust of the removed hooks. Codex is asked only when one of those two applies. Whatever it
-    /// cannot do is said, with the hooks that will need a review. 0, or 5 when hooks.json is not writable.
+    /// Codex keys trust by position, so a user hook after a removed one gets a new key. Its trust, if any,
+    /// moves there and the old key is deleted, and an untrusted hook stays untrusted. `forgetRemoved` also
+    /// drops the removed hooks' trust. Codex is asked only when a user hook moves or `forgetRemoved` is
+    /// set, and a failure names the moved hooks to review. 0, or 5 when hooks.json is not writable.
     private static func writeRemoval(
         _ existing: [String: Any], _ stripped: [String: Any], forgetRemoved: Bool, done: String,
         removing: (Any) -> Bool, isRemoved: (CodexHook) -> Bool
@@ -148,10 +140,8 @@ enum CodexInstaller {
         return 0
     }
 
-    /// After hooks.json changed: carries the trust of the user's hooks that moved to their new keys
-    /// (and forgets the removed hooks' trust when asked) in one `config/batchWrite`. `before` is
-    /// Codex's list from before the write; without it or without codex, says so and names the hooks
-    /// that will need a review.
+    /// Call after hooks.json changed, with `before` listed before the write. Moves and forgets trust in one
+    /// `config/batchWrite`. Without `before` or codex, names the hooks that need a review.
     private static func settleTrust(
         moved: [(event: String, command: String)], before: [CodexHook]?, codex: URL?,
         isRemoved: (CodexHook) -> Bool, forgetRemoved: Bool
@@ -174,7 +164,6 @@ enum CodexInstaller {
         }
     }
 
-    /// Says which hooks of the user's Codex will ask to review again, because their trust could not be carried.
     private static func reportReview(_ hooks: [(event: String, command: String)]) {
         guard !hooks.isEmpty else { return }
         print("Codex will ask you to review \(hooks.count) of your hooks again, because they moved:")
@@ -185,8 +174,7 @@ enum CodexInstaller {
         if hooks.count > 5 { print("  and \(hooks.count - 5) more") }
     }
 
-    /// `bellhop-hook approve-install codex`: adds the `codex-await` entry, then has
-    /// Codex trust it (`CodexRPC.trustOurs` covers it and the fast-path hooks). Exit codes as for `codex-install`.
+    /// `approve-install codex`. `CodexRPC.trustOurs` trusts the fast-path hooks too. Exits as `codex-install`.
     static func approveInstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
@@ -218,8 +206,7 @@ enum CodexInstaller {
                             isRemoved: { Installer.isAwaitEntry(["command": $0.command], argument: awaitArgument) })
     }
 
-    /// The exit code `evaluate` gives (2 untrusted, 3 restart a running host, 4 trust unknown,
-    /// 0 trusted) with a line about the approval hook alone.
+    /// `evaluate`'s exit codes, with a line about the approval hook alone.
     static func approveReport(_ trust: Result<[CodexHook], TrustFailure>) -> Int32 {
         let (code, line): (Int32, String)
         switch trust {
@@ -241,8 +228,8 @@ enum CodexInstaller {
 
     static func status() -> Int32 {
         guard let doc = load() else { return unparseable() }
-        // Entries in 0.1.0's bare form, all ten, are installed and (if Codex trusted them) working:
-        // judged by their own trust, and marked outdated.
+        // A full set of 0.1.0's bare entries, with no current one, counts as installed: judged by its own trust
+        // and marked outdated.
         let outdated = Installer.isOutdated(doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex")
         guard installedCount(doc) == events.count || outdated else { return report(nil) }
         guard let codex = findCodex() else { return report(.failure(TrustFailure(reason: "codex not found")), outdated: outdated) }
@@ -269,8 +256,7 @@ enum CodexInstaller {
 
     struct TrustFailure: Error { let reason: String }
 
-    /// `outdated` adds `, outdated` to the line (the exit code is the trust's own), so a caller that
-    /// reads the text can tell 0.1.0's entries from current ones.
+    /// `outdated` adds `, outdated` to the line, not to the exit code, to mark 0.1.0's entries.
     static func evaluate(
         _ trust: Result<[CodexHook], TrustFailure>?, staleHost: () -> Bool, outdated: Bool = false
     ) -> (Int32, String) {
@@ -296,9 +282,9 @@ enum CodexInstaller {
 
     // MARK: Stale host
 
-    /// A same-user `codex` process using our CODEX_HOME that started before hooks.json last changed
-    /// has not read the hooks yet: the user must restart it. The VS Code extension's app-server and
-    /// a terminal `codex` are both processes named codex, so one check covers both hosts.
+    /// A same-user `codex` on our CODEX_HOME that started before hooks.json changed has not read it
+    /// and needs a restart. The VS Code app-server and a `codex` in a terminal are both processes
+    /// named codex, so one check covers both.
     static func hasStaleHost() -> Bool {
         guard let mtime = (try? FileManager.default.attributesOfItem(atPath: hooksURL.path))?[.modificationDate] as? Date
         else { return false }

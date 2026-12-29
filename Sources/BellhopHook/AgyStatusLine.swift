@@ -2,7 +2,7 @@ import BellhopSupport
 import Foundation
 
 /// Antigravity CLI's usage status line. Its output stacks below the CLI's own line, so the capture
-/// prints nothing: an empty line leaves the CLI's status bar as it was.
+/// prints nothing, which leaves the CLI's status bar as it was.
 enum AgyStatusLine {
     typealias Status = StatusLineState
 

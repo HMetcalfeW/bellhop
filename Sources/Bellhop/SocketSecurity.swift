@@ -17,10 +17,9 @@ enum SocketSecurity {
         return fstatfs($0, &info) == 0 ? info.f_flags : nil
     }
 
-    /// Makes `directory` a real directory, ours, with no group or other access. A missing one is
-    /// created. A symlink, a file, or another owner's directory fails. One of ours that is wider
-    /// than owner-only (the support directory is first made with the default mode) is narrowed
-    /// through the descriptor, so a swap cannot redirect the change, and checked again.
+    /// Makes `directory` a real directory of ours with no group or other access, creating a missing one. A symlink,
+    /// a file or another owner's directory fails. A wider one of ours (the support directory starts with the default
+    /// mode) is narrowed through the descriptor, so a swap cannot redirect the change, and checked again.
     static func secureDirectory(_ directory: String) throws {
         try? FileManager.default.createDirectory(
             atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -56,11 +55,10 @@ enum SocketSecurity {
         let note: String?
     }
 
-    /// Like `narrowAndVerify`, for a socket whose loss would break the app, on a filesystem that may not
-    /// support the mode change. If the change fails only as unsupported (ENOTSUP or EOPNOTSUPP), or does not stick, and the directory holding the socket is a real
-    /// directory of ours with no group or other bits, nothing else can reach the socket by name, so it
-    /// goes on. A link, a non-socket, another owner's file, any other chmod error, or a directory that
-    /// is not owner-only still fails.
+    /// Like `narrowAndVerify`, for a socket whose loss would break the app, on a filesystem that may not support the
+    /// mode change. If `chmod` only reports unsupported (ENOTSUP, EOPNOTSUPP) or does not stick, it goes on when the
+    /// socket's directory passes `isOwnerOnlyDirectory`, since nothing else can reach the socket by name. A link, a
+    /// non-socket, another owner's file, any other chmod error or a directory that fails that check still fails.
     static func narrowAndVerifyRelyingOnDirectory(
         _ path: String, chmod: ChmodCall = chmodByName, filesystemFlags: FilesystemFlags = filesystemFlagsOf
     ) throws -> Narrowed {

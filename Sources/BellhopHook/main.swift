@@ -1,10 +1,9 @@
-// bellhop-hook — the tiny binary Claude Code, Codex and Antigravity run for every hook event.
+// bellhop-hook: the binary Claude Code, Codex and Antigravity run for every hook event.
 //
-// It reads the hook's JSON from stdin, adds what Bellhop needs to find the
-// session again (the agent's pid, its tty, and which terminal it lives in),
-// and hands it to the Bellhop app over a Unix socket. It always exits 0, so
-// it can't change what the agent does. It prints nothing, except the reply
-// Antigravity expects on stdout (`HookDialect.reply`, which never decides anything).
+// Hook mode sends the stdin JSON, plus the agent's pid, tty and terminal, to the app over a Unix
+// socket. It always exits 0 and prints only Antigravity's reply (`HookDialect.reply`, which decides
+// nothing), so it can't change what the agent does. Of the subcommands, `await` and `codex-await`
+// can print a permission decision.
 
 import BellhopSupport
 import Darwin

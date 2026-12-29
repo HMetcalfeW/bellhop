@@ -6,14 +6,11 @@ import Foundation
 import Observation
 import SwiftUI
 
-// All of the settings state and behaviour, with no AppKit in it. The views read it and send it
-// `SettingsAction`s; the window services (SettingsServices) run the `SettingsEffect`s. Every
-// outside thing it uses (player, search transport, libraries, clip work) is injected, so the
-// flows are tested without audio, network or a window.
+// Settings state and behaviour, with no AppKit. `IslandController` runs its `SettingsEffect`s, and
+// everything outside is injected so tests need no audio, network or window.
 
 // MARK: - Seams
 
-/// The part of `SoundPlayer` the settings use.
 protocol SoundPreviewing: AnyObject {
     func checkSound(_ slot: SoundSlot) -> SoundCheckResult?
     func preview(_ c: SoundChoice, as moment: SoundMoment)
@@ -51,7 +48,7 @@ struct AgentsSnapshotScroll: Equatable {
     var offset: CGFloat = 0
 }
 
-/// What the model asks the window to do. The model never touches AppKit.
+/// What the model asks the window to do.
 enum SettingsEffect: Equatable {
     case setOpen(Bool)       // the settings view should show / hide
     case chooseFile
@@ -88,11 +85,10 @@ struct SettingsStatus: Equatable {
     var isError: Bool
 }
 
-/// One row of the main page.
 struct SlotRow: Equatable {
     let slot: SoundSlot
-    let moment: String      // "Needs you"
-    let sound: String       // "Glass"
+    let moment: String
+    let sound: String
     let detail: String      // what follows the sound: "Miles Davis · Apple Music preview", "" for a tone
     let missing: Bool
     var draftLabel: String? = nil
@@ -100,7 +96,7 @@ struct SlotRow: Equatable {
 
 struct ToneSection: Identifiable, Equatable {
     let id: String          // root key
-    let title: String       // "Classic", "Alert tones", "Ringtones · first 3 s"
+    let title: String
     let tones: [Tone]
 }
 
@@ -122,7 +118,6 @@ struct LibraryState: Equatable {
     var findingSong: String?
     var noPreview: Set<String> = []
 
-    /// What an empty list says, when it has something to say.
     var placeholder: String? {
         if phase == .loading || loading { return "Reading your library…" }
         guard phase == .ready else { return nil }
@@ -139,7 +134,6 @@ struct SearchState: Equatable {
     var downloading: Int?
 }
 
-/// The clip editor's working copy.
 struct ClipDraft: Equatable {
     static let viewportSpan: TimeInterval = 30
 
@@ -182,7 +176,6 @@ struct ClipDraft: Equatable {
         (spec.fade - SettingsMetrics.minFade) / (ClipSpec.maxFade - SettingsMetrics.minFade)
     }
 
-    /// `count` peak columns for the viewport, or for the whole file in the overview.
     func columns(_ count: Int, overview: Bool = false) -> [Float] {
         guard let waveform else { return [Float](repeating: 0, count: max(0, count)) }
         return overview ? waveform.columns(from: 0, span: duration, count: count)
@@ -208,20 +201,17 @@ enum ClipDeletionFailure: Equatable {
 
 @Observable
 final class SettingsModel {
-    // Route and picker
     private(set) var route: SettingsRoute?          // nil: the session list is showing
-    private(set) var isShown = false                // the settings view is on screen
+    private(set) var isShown = false
     private(set) var tab: PickerTab = .builtin
     private(set) var query = ""
     private(set) var pickerScrollRow: SettingsAction?
     private(set) var notice: SettingsStatus?        // an error or a result, until the next navigation
 
-    // Holds
     private(set) var textFocused = false
     private(set) var dragging = false
     private(set) var choosingFile = false
 
-    // Per-surface state
     private(set) var libraryStates: [String: LibraryState] = [:]
     private(set) var search = SearchState()
     private var clipDrafts: [SoundSlot: ClipDraft] = [:]
@@ -239,12 +229,11 @@ final class SettingsModel {
     private(set) var clipDeletionFailure: ClipDeletionFailure?
     private(set) var volumeDraft: Double?           // the volume while its strip is being dragged
 
-    // The menu
     private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
     private(set) var confirmingRestore: RestoreConfirmation?
     private(set) var confirmingHookOff: AgentID?   // the Hooks page's open "Turn off ...?" line
     private(set) var confirmingApprovalOn: AgentID? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
-    private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
+    private(set) var reveal: SettingsAction?         // the row to scroll into view; hovering never sets it
     private(set) var keyFocus: SettingsAction? {    // the keyboard highlight, for rows the pointer cannot light
         get { onItsRow(focusedAction) }
         set { focusedAction = newValue }
@@ -256,9 +245,9 @@ final class SettingsModel {
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
     let agents: AgentsSettingsModel
-    /// A snapshot cannot scroll: how far down the Agents list is drawn. Only `demo` sets it; a live list ignores it.
+    /// Snapshots cannot scroll, so `demo` sets how far down the Agents list is drawn.
     private(set) var agentsScroll = AgentsSnapshotScroll()
-    /// A snapshot cannot scroll: the Hooks list is drawn from its end. Only `demo` sets it.
+    /// For snapshots, which cannot scroll: the Hooks list is drawn from its end.
     private(set) var listAtEnd = false
     let smart: SmartSettingsModel
     let appearance: IslandAppearance
@@ -283,7 +272,6 @@ final class SettingsModel {
         get { phone.notifications }
         set { phone.notifications = newValue }
     }
-    /// The app's own; a test or a render hands in another.
     var approvalSocket = ApprovalSocketStatus.app
 
     let store: SoundSettingsStore
@@ -400,8 +388,7 @@ final class SettingsModel {
     var displayVolumePercent: Int { SoundSettings.percent(displayVolume) }
 
     var status: SettingsStatus {
-        // Read from the store: `notice` is cleared by navigation, and a menu click can change a
-        // sound while no page is open.
+        // Read from the store: navigation clears `notice`, and a menu can change a sound with no page open.
         let unsaved = store.hasUnsavedChanges && showsSoundChoices ? SettingsRows.soundsNotSaved : nil
         var silent = route == .main ? store.lastSilentSound?.message : nil
         // The foot shows two lines, so an earlier silent alert gives way to the other two.
@@ -448,7 +435,6 @@ final class SettingsModel {
         }
     }
 
-    /// Saved clips that match the field.
     func savedClips() -> [ClipMeta] {
         store.settings.clips.filter { SettingsRows.matches($0.name + " " + SettingsRows.sourceDetail($0.origin), query) }
     }
@@ -497,7 +483,6 @@ final class SettingsModel {
         libraryState(libraryID).playlists.filter { SettingsRows.matches($0.name, query) }
     }
 
-    /// "Finding preview…" or "No preview" for a song row.
     func songNote(_ libraryID: String, _ song: LibrarySong) -> String? {
         let s = libraryState(libraryID)
         if s.findingSong == song.id { return "Finding preview…" }
@@ -1053,15 +1038,13 @@ final class SettingsModel {
 
 // MARK: - The menu: Hooks, General, About and the keyboard
 
-/// Which way the last page change went, read by the page transition when a view leaves. It is a
-/// reference so the leaving page, whose transition was built for the page before, still shifts the
-/// right way.
+/// A reference, so a leaving page, whose transition was built earlier, still shifts the right way.
 final class PageDirection {
     var forward = true
 }
 
 extension SettingsModel {
-    /// The hook, login, hover and history state the menu draws, with the saved sound controls read live.
+    /// `system` with the approval socket's failure and the saved sound controls read live.
     var systemState: SystemSettingsState {
         var state = system
         if approvalSocket.failed { state.approvalUnreachable = true }
@@ -1070,8 +1053,6 @@ extension SettingsModel {
         return state
     }
 
-    /// The controller reports what it read: hook statuses, the login item, the preferences, the
-    /// bundle's version.
     func updateSystem(_ change: (inout SystemSettingsState) -> Void) {
         let before = route == .about ? pageHeight : 0
         let update = system.update
@@ -1210,7 +1191,6 @@ extension SettingsModel {
         }
     }
 
-    /// The Phone pages' actions.
     @MainActor
     private func performPhoneAction(_ action: PhoneSettingsAction) {
         switch action {
@@ -1261,8 +1241,7 @@ extension SettingsModel {
         }
     }
 
-    /// An Agents action is valid only on the Agents page that draws its target. A page it opens is
-    /// entered through `go`, like every other route change.
+    /// Valid only on the Agents page that draws its target.
     private func performAgents(_ action: AgentsAction) {
         guard isShown, case .agents(let page) = route, agents.accepts(action, on: page) else { return }
         if action == .focusSearch {
@@ -1334,8 +1313,8 @@ extension SettingsModel {
         spawn { [phone] in await phone.finishPairingTest(attempt, delivery: delivery) }
     }
 
-    /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
-    /// a switch that is asking closes the question. A switch that is dimmed is not a target.
+    /// A click on a hook's switch. If it is off, the click installs. If it is on, the click only asks, and a
+    /// second click closes the question. A dimmed switch does nothing.
     private func toggleHook(_ agent: AgentID) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, !row.unavailable, row.switchEnabled else { return }
@@ -1349,10 +1328,9 @@ extension SettingsModel {
 
     private func approvalRow(_ agent: AgentID) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
 
-    /// A click on an Allow and Deny switch. Off asks first, because on changes the user's config and
-    /// lets a click run a command; on needs no question, since turning it off only removes that. A
-    /// switch that is dimmed (off without the hooks or beside a hooks command, or turning off) is not a
-    /// target.
+    /// Turning on asks first: it changes the user's config and lets a click run a command. Turning off
+    /// does not ask. A dimmed switch does nothing. It is dimmed while turning off, and while off unless the
+    /// hooks are known to be on and no hooks command is running.
     private func toggleApproval(_ agent: AgentID) {
         let row = approvalRow(agent)
         guard route == .hooks, !row.unavailable, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
@@ -1365,12 +1343,10 @@ extension SettingsModel {
         }
     }
 
-    /// The switch is saved at once, so the island stops or starts offering with the click; the
-    /// controller then runs the hook entry's change and reports back through `updateSystem`. On
-    /// needs the hooks and no change in flight, whichever control asked. Off is taken whenever the
-    /// saved switch is on, and a change already in flight is then followed by one more. Off while a
-    /// hooks command runs or before the hook status arrives is only saved: the row shows no change of
-    /// its own, because the entry is brought in line later.
+    /// Saves the switch at once, so the island follows the click, and the controller then changes the
+    /// hook entry. Turning on needs the hooks and no change in flight, whichever control asked. Turning
+    /// off is accepted whenever the saved switch is on, and is applied after any change in flight. During a hooks
+    /// command, or before the hook status arrives, off is only saved and the entry is brought in line later.
     private func startApproval(_ agent: AgentID, on: Bool) {
         let hooksOn = SystemRows.hooksAreOn(agent: agent, system)
         guard on ? hooksOn == true && !system.localApproval.busy(agent)
@@ -1513,8 +1489,7 @@ extension SettingsModel {
         return false
     }
 
-    /// Every row of the page in layout order, on screen or not: the list is lazy, so rows off
-    /// screen register no target and the order cannot come from geometry.
+    /// Layout order, not geometry: the list is lazy, so rows off screen register no target.
     var keyRows: [SettingsAction] {
         switch route {
         case nil: []
@@ -1641,8 +1616,8 @@ extension SettingsModel {
         }
     }
 
-    /// A switch cannot be used while its page reads, so its row's key action is `.open` until the read
-    /// ends and `.toggle` after. The highlight stays with the row, and only between those two actions.
+    /// A switch row's key action is `.open` while its page reads and `.toggle` after. The highlight
+    /// follows the row between those two only.
     private func onItsRow(_ focus: SettingsAction?) -> SettingsAction? {
         guard case .agents(let action)? = focus else { return focus }
         let other: AgentsAction
@@ -1655,13 +1630,12 @@ extension SettingsModel {
         return !rows.contains(.agents(action)) && rows.contains(.agents(other)) ? .agents(other) : focus
     }
 
-    /// A key moved the highlight to `row`: the list scrolls to show it, and a Hooks question that
-    /// belongs to another row closes. The pointer never calls this.
+    /// Scrolls to `row` and closes a Hooks question on another row. Hovering never calls this.
     func highlight(_ row: SettingsAction) {
         keyFocus = row
         reveal = row
-        // A test still sending is seen by name: its result must not scroll the row this key move chose, but
-        // a later test's must, even when this one was dropped and never came back.
+        // A test alert still being sent is remembered by id: its result must not scroll away from this row,
+        // but a later test's result must scroll, even if this one never comes back.
         finishedAtKeyMove = phone.lastFinishedAttempt
         sendingAtKeyMove = phone.sendingAttempt
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
@@ -1669,18 +1643,16 @@ extension SettingsModel {
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
     }
 
-    /// What the Hooks list scrolls into view: the open question's confirm button, so a question that opens
-    /// below the fold shows, and otherwise the row a key moved to.
+    /// The open question's confirm button, so it is not left below the fold, else the key-moved row.
     var hooksReveal: SettingsAction? {
         if let agent = confirmingHookOff { return .confirmHookOff(agent) }
         if let agent = confirmingApprovalOn { return .confirmApprovalOn(agent) }
         return reveal
     }
 
-    /// What the Phone list scrolls into view: the open disconnect question's confirm button, so a question
-    /// that opens below the fold shows; the last row once a test alert's result has arrived since the last key
-    /// move, because its status line sits under that row and a failure's reason can be below the fold; and
-    /// otherwise the row a key moved to.
+    /// In order: the open disconnect question's confirm button, the last row if a test result arrived since
+    /// the last key move (its status line sits below it) and that test was not already being sent then, then
+    /// the row a key moved to.
     var phoneReveal: SettingsAction? {
         if phone.confirmingDisconnect { return .phone(.confirmDisconnect) }
         return phoneResultReveal ?? reveal
@@ -1692,14 +1664,14 @@ extension SettingsModel {
         return keyRows.last
     }
 
-    /// Called when a test alert's result arrives, which can be with no click or key. When that scrolls the
-    /// Phone list, a click aimed at a row of it a moment ago may be over another row now.
+    /// A result can scroll the list with no click or key, so a click aimed a moment ago may now be
+    /// over another row.
     private func phoneTestFinished() {
         if !phone.confirmingDisconnect, phoneResultReveal != nil { onPhoneListMoved() }
     }
 
-    /// Closing the question hands the list back to the result's reveal when a result came in under it, and
-    /// that scroll is as unasked as an automatic one.
+    /// Closing the question can scroll to a result that arrived while it was open. That scroll is as
+    /// unasked as the one a new result makes.
     private func closeDisconnectQuestion() {
         let scrollsToResult = phoneResultReveal != nil
         phone.dismissDisconnect()
@@ -1717,18 +1689,15 @@ extension SettingsModel {
         if let reveal, !keyRows.contains(reveal) { self.reveal = nil }
     }
 
-    /// The pointer moved: the keyboard highlight is gone.
     func clearKeyFocus() { keyFocus = nil }
 
-    /// What Return does on a highlighted row: its own action, except on a Hooks switch that is
-    /// asking, where it is "Turn Off".
+    /// Return performs the row's action, except on an asking Hooks switch, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
-        // Turning Allow and Deny on lets a click run a command, so a key never confirms it: only a click or an
-        // accessibility press of Turn On does, as for a loosening change on the Agents page. A key on the
-        // asking switch is the row's own action, which closes the question.
         // A key confirms an Agents question only when the change does not loosen what the agent asks.
         if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
+        // Turning Allow and Deny on lets a click run a command, so only a click or an accessibility press
+        // of Turn On confirms it. A key on the asking switch closes the question.
         return row
     }
 
@@ -1751,8 +1720,8 @@ extension SettingsModel {
         }
     }
 
-    /// Left and Esc close a confirmation, or go back one level.
-    /// Returns the action to perform, nil when the question closed.
+    /// The action for Left or Esc to perform. Nil when this call itself closed a Hooks or Agents question,
+    /// which leaves nothing to perform.
     func keyBack() -> SettingsAction? {
         if clipDeletion != nil { return .cancelClipDeletion }
         if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }
@@ -1938,7 +1907,7 @@ extension SettingsModel {
         }
     }
 
-    /// Downloads and checks the audio for either playback or editing. A stale result is deleted.
+    /// A stale result is deleted.
     private func fetchPreview(_ track: PreviewTrack, slot: SoundSlot, token: Int, opensEditor: Bool) async {
         do {
             let file = try await searcher.download(track, into: previewsDir)
@@ -1985,8 +1954,7 @@ extension SettingsModel {
         return draft
     }
 
-    /// A file from disk (the chooser, or a tone's "Clip…"): inspect, then open the editor. A file
-    /// that cannot be clipped opens the editor with its message and only Back.
+    /// A file that cannot be clipped still opens the editor, with its message and only Back.
     private func openFile(_ slot: SoundSlot, url: URL, origin: ClipOrigin, title: String, saveName: String) {
         opToken &+= 1
         let token = opToken
@@ -2165,7 +2133,6 @@ enum SettingsRows {
         return sourceDetail(meta.origin)
     }
 
-    /// "Miles Davis · Apple Music preview", "Miles Davis", "Your file", "Built-in".
     static func sourceDetail(_ o: ClipOrigin) -> String {
         let artist = (o.artist ?? "").trimmingCharacters(in: .whitespaces)
         switch o.kind {
@@ -2175,14 +2142,12 @@ enum SettingsRows {
         }
     }
 
-    /// The clip editor's heading: the track and its artist, or the file's own name.
     static func heading(_ d: ClipDraft) -> (title: String, meta: String, isFileName: Bool) {
         let track = (d.origin.track ?? "").trimmingCharacters(in: .whitespaces)
         if !track.isEmpty { return (track, sourceDetail(d.origin), false) }
         return (d.title, sourceDetail(d.origin), d.origin.kind == .file)
     }
 
-    /// `0:42.3 – 0:44.1`
     static func range(_ s: ClipSpec) -> String {
         "\(clock(s.start, tenths: true)) – \(clock(s.start + s.length, tenths: true))"
     }
@@ -2227,8 +2192,7 @@ enum SettingsRows {
 
 // MARK: - Smart Titles
 
-/// What the Smart Titles pages draw and call: the state the service last reported, the closures that
-/// reach it, and the text two fields are being edited to. It knows nothing about providers or keys.
+/// State and closures for the Smart Titles pages. It knows nothing about providers or keys.
 @Observable
 final class SmartSettingsModel {
     var state = SmartSettingsState()
@@ -2239,7 +2203,7 @@ final class SmartSettingsModel {
 
     private(set) var modelIDDraft: String?
     private(set) var commandModelDraft: String?
-    /// What was typed in Model ID is not an id. Shown beside the field until it is edited.
+    /// Shown beside the Model ID field until it is edited.
     private(set) var modelIDInvalid = false
 
     init(state: SmartSettingsState = SmartSettingsState()) { self.state = state }
@@ -2263,7 +2227,7 @@ final class SmartSettingsModel {
 
     func setCommandModelText(_ text: String) { commandModelDraft = text }
 
-    /// Return, or the field losing focus. An empty Model ID changes nothing; an id that is not one stays on screen.
+    /// On Return or focus loss. An empty Model ID changes nothing, and an invalid one stays on screen.
     func commitDrafts() {
         if let text = modelIDDraft {
             let id = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2291,8 +2255,7 @@ final class SmartSettingsModel {
 
     // MARK: Keys
 
-    /// The Model page's rows the arrow keys reach: the built-in models that are available, then the
-    /// models the key lists. The Model ID field is reached by the pointer.
+    /// Built-in models, then the key's. The Model ID field is reached by the pointer.
     var modelKeyRows: [SettingsAction] {
         (SmartCopy.builtInModelRows(state).filter { !$0.dimmed } + SmartCopy.otherModelRows(state))
             .map { .smart(.chooseModel($0.id)) }
@@ -2312,9 +2275,7 @@ enum SettingsMetrics {
     static let statusHeight: CGFloat = 28
     static let sectionHeaderHeight: CGFloat = 24
     static let sectionGap: CGFloat = 8
-    /// The gap above a page's first group.
     static let pageInset: CGFloat = 8
-    /// Under the last group of a page.
     static let pageFoot: CGFloat = 16
 
     static let titleHeight: CGFloat = 48
@@ -2325,25 +2286,22 @@ enum SettingsMetrics {
     static let stripHeight: CGFloat = 32
     static let buttonRowHeight: CGFloat = 28
 
-    /// A fade shorter than this clicks (it does not meet the 20 ms criterion).
+    /// A fade shorter than this makes an audible click.
     static let minFade: Double = 0.08
 
-    /// The main page without its foot: a gap, the two master rows, and one headed section of three
-    /// rows for each bucket. The status line takes no room until it has something to say. The
-    /// page is `SettingsLayout.full` tall whatever this comes to: the sections scroll.
+    /// The height without the foot or status line. The page is `SettingsLayout.full` tall whatever this comes to,
+    /// because the sections scroll.
     static func mainHeight(sections count: Int) -> CGFloat {
         let sections = CGFloat(count)
         let perSection = sectionGap + sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
         return pageInset + 2 * playRowHeight + sections * perSection
     }
 
-    /// Where the picker's list starts: the segmented control, the field and a gap above each.
     static var pickerListTop: CGFloat { pageInset + tabRowHeight + sectionGap + fieldHeight + sectionGap }
 
     /// What is left for the picker's list under the segmented control and the field, with no status line.
     static var pickerListHeight: CGFloat { SettingsLayout.full - pickerListTop }
 
-    /// Room for the heading, groups, buttons, status line and foot of the editor.
     static func clipHeight(showsOverview: Bool) -> CGFloat {
         pageInset + titleHeight + sectionGap + (showsOverview ? overviewHeight : 0) + waveformHeight + readoutHeight
             + sectionGap + 2 * stripHeight + statusHeight + sectionGap + buttonRowHeight + pageFoot
@@ -2417,8 +2375,7 @@ extension SettingsModel {
         func songs(playlist: String?, cursor: String?) async throws -> LibraryPage { LibraryPage(songs: [], next: nil) }
     }
 
-    /// Fixed data for snapshots: a throwaway folder (new on every call) of empty tone files, a throwaway settings
-    /// file, a computed waveform. Nothing is read from this Mac and nothing is ever played.
+    /// Fixed data for snapshots. Nothing is read from this Mac and nothing is ever played.
     static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin,
                      phone: PhoneSettingsModel = PhoneSettingsModel(),
                      agents: AgentsSettingsModel = AgentsSettingsModel(),
@@ -2553,7 +2510,6 @@ extension SettingsModel {
         return d
     }
 
-    /// One demo state per menu snapshot: the menu's pages with fixed hook states.
     static func demo(_ state: SettingsMenuDemoState) -> SettingsModel {
         let model = demo(route: state.route, liveHookAgents: { state == .hooksReceiving ? [.codex] : [] })
         model.system = state.system
@@ -2565,7 +2521,6 @@ extension SettingsModel {
         return model
     }
 
-    /// One demo state per settings snapshot: fixed data, nothing read from this Mac, nothing played.
     static func demo(_ state: SettingsDemoState) -> SettingsModel {
         let slot = SoundSlot(bucket: "codex", moment: .finished)
         let lib = "appleMusic"
@@ -2746,7 +2701,6 @@ enum SettingsDemoState: String, CaseIterable {
 
     var fileName: String { "settings-\(rawValue)" }
 
-    /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {
         switch self {
         case .mainHover: .editSlot(SoundSlot(bucket: "codex", moment: .finished))
@@ -2893,13 +2847,10 @@ enum SettingsMenuDemoState: String, CaseIterable {
         }
     }
 
-    /// The Hooks question open in the shot.
     var confirming: AgentID? { self == .hooksConfirm || self == .hooksOverflow ? .claude : nil }
 
-    /// The Allow and Deny question open in the shot.
     var confirmingApproval: AgentID? { self == .hooksApprovalAsking ? .claude : nil }
 
-    /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)

@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
 
-/// Pure argument parser, validator, frame builder, and socket exchange helper for
-/// `bellhop-hook notify`.
+/// Parses `bellhop-hook notify` arguments, builds the frame and runs the socket exchange.
 public enum ExternalNotifyCLI: Sendable {
     public static let reservedSource = "doorman"
     public static let defaultTimeoutSeconds = 2
@@ -93,7 +92,6 @@ public enum ExternalNotifyCLI: Sendable {
         }
     }
 
-    /// Canonical default urgency for each `ExternalNoticeKind` when `--urgency` is omitted.
     public static func defaultUrgency(for kind: ExternalNoticeKind) -> ExternalNoticeUrgency {
         switch kind {
         case .readyToMerge: return .attention
@@ -112,8 +110,6 @@ public enum ExternalNotifyCLI: Sendable {
         }
     }
 
-    /// Parses and validates `bellhop-hook notify` arguments, returning either `.help` or a
-    /// wire-verified `bellhop.external.v1` snapshot command ready for transmission.
     public static func parse<S: Sequence>(
         _ arguments: S,
         nowUnix: Int64,
@@ -189,9 +185,8 @@ public enum ExternalNotifyCLI: Sendable {
         return .success(.send(Command(frame: frame, encodedFrame: encoded, timeoutSeconds: timeoutSeconds)))
     }
 
-    /// Writes `frame` completely to a connected blocking descriptor, half-closes the write side
-    /// with `shutdown(fd, SHUT_WR)`, reads up to `ExternalWire.maxAckBytes + 1` bytes until EOF,
-    /// and validates the newline-terminated ACK strictly via `ExternalWireAck.decodeLine`.
+    /// `fd` is a connected blocking socket. Half-closes after writing, then reads the
+    /// ACK to EOF, and fails once it passes `ExternalWire.maxAckBytes`.
     public static func exchange(
         fd: Int32,
         frame: Data,

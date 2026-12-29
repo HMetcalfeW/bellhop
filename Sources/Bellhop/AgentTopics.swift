@@ -401,8 +401,8 @@ enum AgentTopics {
         }
     }
 
-    /// A project's items that join the user's own override nothing, unless one of the user's is gone from the
-    /// value in effect, such as a plugin the project turns off.
+    /// A project that only adds items to the user's own list overrides nothing. It does when one of the user's
+    /// items is missing from the value in effect (a plugin the project turns off).
     private static func overridesUser(_ setting: HarnessSetting, _ reading: HarnessReading) -> Bool {
         guard !ClaudePrecedence.oneFileOnly.contains(setting.id), setting.kind == .list,
               case .list(let own)? = AgentRows.userValue(reading), case .list(let all)? = reading.value
@@ -575,8 +575,7 @@ enum AgentTopics {
 
     // MARK: Detail
 
-    /// Nil for an id that has no page: another harness's setting, or a member the
-    /// snapshot does not hold.
+    /// Nil for an id with no page: another harness's setting, or a member the snapshot lacks.
     static func detail(_ id: HarnessRowID, harness: AgentHarness, snapshot: HarnessSnapshot, folder: String?,
                        writable: Bool, saving: HarnessRowID?, stale: Bool = false,
                        catalog: (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) -> AgentDetailPage? {

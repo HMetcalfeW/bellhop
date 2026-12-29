@@ -1,8 +1,7 @@
 import Foundation
 
-/// Finds the `codex` binary for the app and the hook: the CLI and the VS Code (or Cursor) extension.
-/// A GUI app does not inherit the shell PATH, so the places a CLI install lands are spelled
-/// out.
+/// Finds `codex`, from a CLI install or the VS Code or Cursor extension. A GUI app does not inherit the
+/// shell PATH, so install locations are spelled out.
 public enum CodexLocator {
     public struct Found: Equatable {
         public let url: URL
@@ -19,7 +18,7 @@ public enum CodexLocator {
     ]
 
     /// The first executable in this order: `$BELLHOP_CODEX`, the system and home bin
-    /// directories, then the newest bundled codex of the VS Code and Cursor extensions.
+    /// directories, then the VS Code extension's newest bundled codex, then Cursor's.
     public static func resolve(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -41,15 +40,13 @@ public enum CodexLocator {
         return nil
     }
 
-    /// The system directories the hook searches: none when `BELLHOP_HOME` is set, because a
-    /// redirected home is a sandboxed run and the machine's own installs stay out of it. The app
-    /// always searches `systemBinDirs`.
+    /// The system directories to search. Empty under `BELLHOP_HOME`: a redirected home is a sandboxed run,
+    /// so the machine's installs stay out.
     public static func systemBinDirs(forHook environment: [String: String]) -> [String] {
         (environment["BELLHOP_HOME"] ?? "").isEmpty ? systemBinDirs : []
     }
 
-    /// The newest `openai.chatgpt-*` extension's bundled codex that is executable. "Newest" is a
-    /// numeric comparison of the directory name, so 26.10 beats 26.9.
+    /// The newest executable codex in the `openai.chatgpt-*` extensions, by number, so 26.10 beats 26.9.
     public static func bundled(in extensions: URL) -> URL? {
         let fm = FileManager.default
         let prefix = "openai.chatgpt-"

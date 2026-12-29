@@ -1,24 +1,17 @@
 #!/usr/bin/env bash
-# Decides what a change needs from the macOS test suite. Prints two lines, "code=true|false" and
-# "runner_tests=true|false", for .github/workflows/macos-tests.yml to read.
-#
-#   scripts/ci-changes.sh                    changed paths on stdin, separated by NUL (git diff -z)
+# Decides what a change needs from the macOS suite, printing "code=true|false" and "runner_tests=true|false"
+# for .github/workflows/macos-tests.yml.
+#   scripts/ci-changes.sh                    changed paths on stdin, NUL separated (git diff -z)
 #   scripts/ci-changes.sh --diff BASE HEAD   the paths that differ between two commits
 #
-# For code, the default is "code": the answer is false only when the list is non-empty and every path
-# is on the docs allowlist below. An empty list, an unknown path, a path git has quoted, a failed
-# `git diff` and a bad argument all give code=true or a non-zero exit, and the workflow treats a
-# non-zero exit as "run the suite".
+# It errs towards running: code=false only when the list is non-empty and every path is on the docs
+# allowlist. The workflow treats a non-zero exit as "run the suite".
 #
-# Keep a file OUT of the allowlist when a test or script reads it. README.md is read by
-# SetupFlowTests, docs/screens holds renders that scripts/gate.sh compares, and AGENTS.md,
-# ARCHITECTURE.md, .agents/ and everything under .github/ describe or drive the checks themselves,
-# and so do scripts/ci-changes.sh and scripts/test-ci-changes.sh (the workflow also forces the suite
-# for a diff that touches them or .github/, without asking this script).
+# Keep a file OUT of the allowlist when a test or script reads it (README.md, docs/screens) or when it
+# describes or drives the checks (AGENTS.md, ARCHITECTURE.md, .agents/, .github/, this script and its test).
 #
-# runner_tests says whether the test-entry and hang-guard stages, which test only the test runner,
-# can give a different result: it is true when a path is one they read, and for an empty list or a
-# path that is not in the form `git diff -z` prints.
+# runner_tests is true for a path the test-entry or hang-guard stages read, and for an empty list or a path
+# not in `git diff -z` form.
 set -euo pipefail
 
 is_docs() { # PATH
@@ -31,10 +24,9 @@ is_docs() { # PATH
   return 1
 }
 
-# What scripts/test-test-entry.sh and scripts/test-hang-guard.sh read. Keep this list in step with
-# them: a missing entry lets a pull request break them unseen until main runs.
-# Every scripts/test-* is here because test-test-entry.sh compares their names on disk with the stages
-# in test.sh, and it reads IslandSurfaceTests.swift to check the annotations test.sh writes.
+# What test-test-entry.sh and test-hang-guard.sh read. A missing entry lets a pull request break them unseen
+# until main runs. All of scripts/test-* counts because their names are checked against test.sh's stages,
+# and IslandSurfaceTests.swift counts because it is read to check the annotations test.sh writes.
 affects_runner_tests() { # PATH
   case "$1" in
     scripts/test.sh|scripts/hang-guard.sh|scripts/blocking-test-suites.txt|scripts/test-*) return 0 ;;

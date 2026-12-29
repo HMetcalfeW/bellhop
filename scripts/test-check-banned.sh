@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Tests scripts/check-banned.sh against throwaway git repos. No network, no real repo state, and
-# no HOME: git's global and system config are switched off. Needs git and perl, which every Mac
-# has; without them it prints a SKIP line and counts it instead of passing quietly.
+# Tests scripts/check-banned.sh against throwaway git repos, plus one run over this repo's own tree: no
+# network and no user git config. Without git or perl it prints a counted SKIP, never a quiet pass.
 set -euo pipefail
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -23,14 +22,8 @@ FAIL=0
 SKIPPED=0
 n=0
 
-# The check runs under macOS's /bin/bash (3.2) and the bash on PATH, in the C locale and en_US.UTF-8
-# (the hosted macOS runner's), and must give the same answer every time: bracket ranges and
-# character classes can be collated differently by locale.
-# Interpreters and locales for the matrix: /bin/bash, the bash on PATH, and Homebrew's bash if it is
-# installed. Shells are de-duplicated by $BASH_VERSION, not by path, so
-# the matrix is only as wide as the distinct bash versions that exist (macOS: 3.2 plus a newer one).
-# The UTF-8 locale is looked up with `locale -a` and used under whatever spelling exists. When a leg
-# is missing, a counted SKIP line says which one; the run still passes on the legs it has.
+# The check runs under /bin/bash (3.2), the bash on PATH and Homebrew's, in C and en_US.UTF-8, since bracket
+# ranges and classes can collate by locale. One leg per distinct bash, and a missing leg is a counted SKIP.
 SHELLS=()
 seen_versions=" "
 for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do
@@ -282,7 +275,6 @@ else
   SKIPPED=$((SKIPPED + 1)); echo "SKIP - running as root: a file with mode 000 is still readable"
 fi
 
-# The config spelling of the same policy, and Python scripts.
 POLICY="approval_"policy
 expect fail "config spelling as an array element" "$(fresh_repo p1)" Sources/App/Launch.swift "let argv = [\"codex\", \"-c\", \"$POLICY=never\"]"
 expect fail "config spelling with a quoted value in a script" "$(fresh_repo p2)" scripts/launch.sh "codex -c $POLICY=\"never\" exec"
@@ -539,10 +531,6 @@ expect pass "check script itself is exempt" "$(fresh_repo b8)" scripts/check-ban
 expect pass "check's own test is exempt" "$(fresh_repo b9)" scripts/test-check-banned.sh "# $TRAILER"
 
 # --- (d) signals ----------------------------------------------------------------------------
-# A tripwire: only Sources/Bellhop/SessionStop.swift may signal a process, as its pinned blocks say (a
-# guard, the last look, then exactly one kill(pid, Darwin.SIGTERM)). Every other signalling spelling the
-# check knows is a pinned existing use, and a pin whose line or file is gone is stale. Each bypass the
-# check recognises has a failing case; ordinary code that must keep passing has a passing one.
 # stop_without <exact line>: the good file with one line left out.
 stop_without() { printf '%s\n' "$STOP_OK" | grep -vF -- "$1"; }
 # with_stop <sed expression>: the good file edited.
@@ -749,7 +737,7 @@ if grep -qx 'check-banned: ok' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok 
 repo_d12="$(fresh_repo p27)"
 expect fail "(setup) a new call" "$repo_d12" Sources/App/Probe.swift "func f(_ pid: Int32) { ${K}(pid, SIGTERM) }"
 if grep -q 'only Sources/Bellhop/SessionStop.swift may signal a process' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the failure names the one file that may signal"; else FAIL=$((FAIL + 1)); echo "FAIL - no hint in: $(cat "$TMP/out.$n")"; fi
-# A file the check cannot read fails closed with exit 2, never as a pass.
+
 repo_d13="$(fresh_repo p28)"
 echo 'let y = 1' > "$repo_d13/Sources/App/Gone.swift"
 git -C "$repo_d13" add -A
@@ -758,7 +746,7 @@ n=$((n + 1))
 rc=0
 run_check "$repo_d13" "$TMP/out.$n" || rc=$?
 if [ "$rc" -eq 2 ]; then PASS=$((PASS + 1)); echo "ok   - a tracked file the signal check cannot open exits 2"; else FAIL=$((FAIL + 1)); echo "FAIL - unreadable file in the signal check (wanted exit 2, got $rc)"; fi
-# A git that cannot list the files fails closed: a corrupt index.
+
 repo_d14="$(fresh_repo p29)"
 printf 'not an index' > "$repo_d14/.git/index"
 n=$((n + 1))

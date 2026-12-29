@@ -1,10 +1,8 @@
-/// Which coding agent a session, hook event or request belongs to. This is the agent's own name as
-/// it travels in envelopes and relay lines, not a subagent's id: `Session.swift` and
-/// `AgentSession.agentID(_:)` use "agent id" for the subagents a session spawns.
+/// The coding agent's name as envelopes and relay lines carry it. Not a subagent's id, which
+/// `Session.swift` and `AgentSession.agentID(_:)` also call "agent id".
 ///
-/// It is a struct and not an enum because the name can come from outside (an envelope, an audit
-/// line) and Bellhop keeps an unknown one as it came; `descriptor` is nil for those. There is no
-/// string-literal conformance on purpose, so a misspelt name cannot compile into an unknown agent.
+/// A struct, so an unknown name from outside is kept as it came. No string-literal conformance, so
+/// a misspelt name cannot compile into an unknown agent.
 public struct AgentID: RawRepresentable, Hashable, Codable, Sendable, CustomStringConvertible {
     public let rawValue: String
 
@@ -14,7 +12,6 @@ public struct AgentID: RawRepresentable, Hashable, Codable, Sendable, CustomStri
     public static let codex = AgentID(rawValue: "codex")
     public static let agy = AgentID(rawValue: "agy")
 
-    /// Nil for an agent Bellhop does not know.
     public var descriptor: AgentDescriptor? { AgentDescriptor.all.first { $0.id == self } }
 
     /// What this agent supports; every feature of an unknown agent is unsupported.
@@ -29,9 +26,7 @@ public struct AgentID: RawRepresentable, Hashable, Codable, Sendable, CustomStri
 /// lookups stay in the target that owns them and switch on the identity.
 public struct AgentDescriptor: Equatable, Sendable {
     public enum ProcessModel: Equatable, Sendable {
-        /// Each session is its own process.
         case ownProcess
-        /// Sessions run inside one long-lived process.
         case sharedHost
     }
 
@@ -49,11 +44,9 @@ public struct AgentDescriptor: Equatable, Sendable {
     }
 
     public enum Feature: String, CaseIterable, Sendable {
-        // Hook scenarios: the rows of the conformance matrix.
+        // The first line is the hook scenarios, the rows of the conformance matrix.
         case sessionStart, prompt, shell, edit, permissionRequest, question, subagent, stop
-        // App contracts.
         case hookInstall, phoneAlerts, phoneApprovals, launch, resume, harnessSettings
-        // Answering a request in the island, and reading the agent's usage windows.
         case localApproval, usage
 
         public static let hookScenarios: [Feature] = [
@@ -62,9 +55,7 @@ public struct AgentDescriptor: Equatable, Sendable {
     }
 
     public let id: AgentID
-    /// "Claude Code", "Codex", "Antigravity CLI".
     public let name: String
-    /// "Claude", "Codex", "Antigravity".
     public let shortName: String
     public let processModel: ProcessModel
     /// Nil exactly when `phoneApprovals` is unsupported.

@@ -1,7 +1,6 @@
 import SwiftUI
 
-// The clip editor: the part of a sound to keep. The waveform shows the 30 s viewport with the
-// selected window framed; drags go straight to the model through transparent AppKit strips.
+// The clip editor. Drags on the waveform's 30 s viewport go straight to the model through AppKit strips.
 
 struct ClipEditorView: View {
     let model: SettingsModel
@@ -40,7 +39,6 @@ private struct ClipEditorPage: View {
         .padding(.horizontal, SettingsGrid.inset)
     }
 
-    /// One group: the overview of a long source, the waveform, and the time line under it.
     private var waveformGroup: some View {
         VStack(spacing: 0) {
             if draft.showsOverview {
@@ -68,8 +66,7 @@ private struct ClipEditorPage: View {
     }
 }
 
-/// The track over its artist and source, or a file's own name in mono; for a preview, the link
-/// back to Apple Music at the trailing edge.
+/// Title over artist and source (a file's name in mono), with the Apple Music link for a preview.
 private struct ClipHeading: View {
     let ui: IslandUI
     let draft: ClipDraft
@@ -173,7 +170,6 @@ private struct WaveformView: View {
     }
 }
 
-/// The viewport's two ends with the selected range between them, under the waveform.
 private struct ClipTimeLine: View {
     let draft: ClipDraft
 
@@ -203,7 +199,7 @@ private struct OverviewStrip: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        // The strip has no well of its own: the group is its ground, and the viewport the one step above.
+        // No well of its own: the strip sits on the group, and only the viewport is filled.
         Canvas { ctx, size in draw(&ctx, size) }
         .overlay {
             if !snapshot { DragStrip(onDrag: model.dragOverview).nativeRegion(.drag) }
