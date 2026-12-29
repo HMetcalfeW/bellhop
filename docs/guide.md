@@ -34,17 +34,17 @@ from Spotlight or Finder.
 ![Closed island with 5 sessions on the left and a bell with 1 waiting on the right](screens/1-collapsed.png)
 
 - On the left, how many sessions you have.
-- On the right, a bell with the number of sessions waiting for you. When none are waiting, you see
-  one word instead:
+- On the right, a bell counts sessions waiting for you. When none are waiting, routine states
+  appear as small symbols. **Failed** and **Check** appear as words.
 
-| Word           | Meaning                                                       |
-|----------------|---------------------------------------------------------------|
-| Working        | An agent is busy                                              |
-| Ready          | An agent finished, or a new session is waiting for a prompt   |
-| Failed         | A session hit an error. This can also appear beside the bell  |
-| Stale          | No working session has reported for five minutes              |
-| Check          | Open the island to see what a session needs                   |
-| Pending review | A Codex subagent asked for permission. Codex may handle it    |
+| Mark      | Status         | Meaning                                                      |
+|-----------|----------------|--------------------------------------------------------------|
+| Waveform  | Working        | An agent is busy                                             |
+| Checkmark | Ready          | An agent finished, or a new session is waiting for a prompt  |
+| Clock     | Stale          | No working session has reported for five minutes             |
+| Hourglass | Pending review | A Codex subagent asked for permission. Codex may handle it   |
+| Failed    | Failed         | A session hit an error. This can also appear beside the bell |
+| Check     | Check          | Open the island to see what a session needs                  |
 
 The counts disappear when every session is new or finished more than 15 minutes ago. A
 [grey ring](screens/16-collapsed-notice-sessions.png) means Bellhop has a notice for you. A ring with

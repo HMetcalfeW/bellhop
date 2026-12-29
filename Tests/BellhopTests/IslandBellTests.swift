@@ -102,6 +102,28 @@ import Testing
         #expect(combined.wingWidth(notice: true) == combined.wingWidth(notice: false) + 12)
     }
 
+    @Test func collapsedRoutineStatesUseDistinctSymbolsAndActionableStatesUseWords() {
+        #expect(IslandBellSummary.Status.working.routineSymbol == "waveform")
+        #expect(IslandBellSummary.Status.ready.routineSymbol == "checkmark")
+        #expect(IslandBellSummary.Status.stale.routineSymbol == "clock")
+        #expect(IslandBellSummary.Status.pendingReview.routineSymbol == "hourglass")
+        #expect(IslandBellSummary.Status.check.routineSymbol == nil)
+        #expect(IslandBellSummary.Status.failed.routineSymbol == nil)
+    }
+
+    @Test func threeDigitRoutineCountExpandsTheWingsToFit() {
+        let sessions = (0..<100).map { index in
+            var session = AgentSession(id: "working-\(index)", at: at(0))
+            session.phase = .working
+            return session
+        }
+        let summary = IslandBellSummary(sessions, localWaiting: [], now: at(0))
+        let digits = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        #expect(summary.status == .working && summary.sessionLabel == "100 sessions")
+        #expect(summary.wingWidth(notice: false) > 32)
+        #expect(summary.wingWidth(notice: false) == RowMeasure.width("100", digits) + 12)
+    }
+
     @Test func aPendingOfferFitsBothAnEmptyNotchAndBusyWings() {
         let empty = IslandBellSummary([], localWaiting: [], now: at(0))
         #expect(empty.sessionCount == 0 && empty.waitingCount == 0)
@@ -127,11 +149,11 @@ import Testing
         let boundary = SessionReadout.staleAfter
         let fresh = IslandBellSummary([work], localWaiting: [], now: at(boundary - 0.001))
         #expect(fresh.status == .working)
-        #expect(fresh.wingWidth(notice: false) >= minimumWing(for: .working))
+        #expect(fresh.wingWidth(notice: false) == 32)
 
         let stale = IslandBellSummary([work], localWaiting: [], now: at(boundary))
         #expect(stale.status == .stale)
-        #expect(stale.wingWidth(notice: false) >= minimumWing(for: .stale))
+        #expect(stale.wingWidth(notice: false) == 32)
         #expect(stale.sessionCount == 1)
 
         var active = AgentSession(id: "active", at: at(boundary))

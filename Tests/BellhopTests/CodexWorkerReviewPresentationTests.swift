@@ -367,6 +367,49 @@ import Testing
         #expect(localMenu.tooltip == "Bellhop: 1 needs you")
     }
 
+    @Test(arguments: [1, 10])
+    func collapsedRoutineStatesStayAt264Points(count: Int) throws {
+        let working = (0..<count).map { index in
+            var session = AgentSession(id: "working-\(index)", at: now)
+            session.setPhase(.working, at: now)
+            return session
+        }
+        let ready = working.map { session in
+            var finished = session
+            finished.setPhase(.yourTurn, at: now)
+            return finished
+        }
+        var reviewing = working
+        reviewing[0] = try permissionSession()
+
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        let states: [([AgentSession], IslandBellSummary.Status, Date)] = [
+            (working, .working, now),
+            (ready, .ready, now),
+            (working, .stale, now.addingTimeInterval(SessionReadout.staleAfter)),
+            (reviewing, .pendingReview, now),
+        ]
+        for (sessions, status, date) in states {
+            let summary = IslandBellSummary(sessions, localWaiting: [], now: date)
+            #expect(summary.status == status)
+            #expect(summary.sessionCount == count && summary.waitingCount == 0)
+            #expect(summary.sessionLabel == (count == 1 ? "1 session" : "10 sessions"))
+            #expect(summary.wingWidth(notice: false) == 32)
+            #expect(Metrics.bodySize(.collapsed, ui, sessions, [], now: date) == CGSize(width: 264, height: 37))
+        }
+        #expect(IslandBellSummary(reviewing, localWaiting: [], now: now).status?.rawValue == "Pending review")
+    }
+
+    @Test func collapsedWorkerFixtureShowsTenSessionsAndNoDecisionBell() throws {
+        let shot = try Snapshot.workerPermissionReviewShot(now: now, collapsed: true)
+        let summary = IslandBellSummary(shot.store.ordered, localWaiting: [], now: now)
+        #expect(shot.mode == .collapsed)
+        #expect(summary.sessionCount == 10 && summary.waitingCount == 0)
+        #expect(summary.status == .pendingReview)
+        #expect(summary.wingWidth(notice: false) == 32)
+    }
+
     @Test func collapsedAndMenuBarCountAHumanPromptBesideAPendingReview() throws {
         let pending = try permissionSession()
         var direct = AgentSession(id: "terminal", at: now)

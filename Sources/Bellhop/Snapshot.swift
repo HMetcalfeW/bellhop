@@ -286,7 +286,15 @@ enum Snapshot {
             frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
             visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 958)))
         let failure = demoStore(only: ["d6"], now: referenceDate)
+        let ready = demoStore(only: ["d3"], now: referenceDate)
+        let stale = demoStore(only: ["d1"], now: referenceDate.addingTimeInterval(-SessionReadout.staleAfter))
         shots += [
+            Shot(name: "18-collapsed-working-real-notch", store: working, history: noHistory,
+                 mode: .collapsed, placement: realNotch),
+            Shot(name: "18-collapsed-ready-real-notch", store: ready, history: noHistory,
+                 mode: .collapsed, placement: realNotch),
+            Shot(name: "18-collapsed-stale-real-notch", store: stale, history: noHistory,
+                 mode: .collapsed, placement: realNotch),
             Shot(name: "18-collapsed-update-idle-real-notch", store: empty, history: noHistory,
                  mode: .collapsed, notices: [updateNotice(.available(updateOffer))], placement: realNotch),
             Shot(name: "18-collapsed-update-busy-real-notch", store: ApprovalDemo.queue.store(now: referenceDate), history: noHistory,
@@ -337,10 +345,7 @@ enum Snapshot {
         workerPeek.mode = .peek
         workerPeek.peek = workerReview.store.ordered.first?.id
         shots.append(workerPeek)
-        var workerCollapsed = workerReview
-        workerCollapsed.name += "-collapsed"
-        workerCollapsed.mode = .collapsed
-        shots.append(workerCollapsed)
+        shots.append(try workerPermissionReviewShot(now: referenceDate, placement: realNotch, collapsed: true))
         for index in shots.indices { shots[index].referenceDate = referenceDate }
         return (shots, full, recent)
     }
@@ -2487,7 +2492,7 @@ enum ApprovalDemo: String, CaseIterable {
 }
 
 extension Snapshot {
-    static func workerPermissionReviewShot(now: Date, placement: IslandPlacement? = nil) throws -> Shot {
+    static func workerPermissionReviewShot(now: Date, placement: IslandPlacement? = nil, collapsed: Bool = false) throws -> Shot {
         let store = inlineStore(now: now)
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-worker-\(UUID().uuidString)")
         let rollouts = home.appendingPathComponent("sessions")
@@ -2509,21 +2514,29 @@ extension Snapshot {
         header.append(10)
         try header.write(to: rollout)
 
-        func send(_ name: String, age: TimeInterval, fields: [String: Any]) {
+        func send(_ name: String, sessionID: String, age: TimeInterval, fields: [String: Any]) {
             var event = fields
-            event["session_id"] = root
+            event["session_id"] = sessionID
             event["hook_event_name"] = name
             event["cwd"] = demoRoot.appendingPathComponent("Projects/bellhop").path
             store.ingest(["agent": "codex", "event": event, "ts": now.timeIntervalSince1970 - age], replay: true)
         }
-        send("SessionStart", age: 90, fields: ["session_title": "Verify the release branch", "model": "gpt-6.2-sol"])
-        send("PermissionRequest", age: 4, fields: [
+        send("SessionStart", sessionID: root, age: 90,
+             fields: ["session_title": "Verify the release branch", "model": "gpt-6.2-sol"])
+        send("PermissionRequest", sessionID: root, age: 4, fields: [
             "transcript_path": rollout.path, "tool_name": "Bash", "tool_use_id": "call_check_release",
             "tool_input": ["command": "git log -1 --oneline origin/main", "sandbox_permissions": "require_escalated",
                            "description": "Verify the release revision"],
         ])
-        return Shot(name: "22-codex-worker-pending-review", store: store, history: HistoryStore(preview: []),
-                    mode: .expanded, referenceDate: now, placement: placement)
+        if collapsed {
+            for index in 1..<10 {
+                send("UserPromptSubmit", sessionID: "review-peer-\(index)", age: 30,
+                     fields: ["prompt": "Check the release notes"])
+            }
+        }
+        let name = collapsed ? "22-codex-worker-pending-review-collapsed" : "22-codex-worker-pending-review"
+        return Shot(name: name, store: store, history: HistoryStore(preview: []),
+                    mode: collapsed ? .collapsed : .expanded, referenceDate: now, placement: placement)
     }
 
     static func approvalStatusItemShot(now: Date, privacy: IslandPrivacy) -> Shot {

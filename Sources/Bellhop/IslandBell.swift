@@ -20,6 +20,16 @@ struct IslandBellSummary: Equatable {
         case stale = "Stale"
         case working = "Working"
 
+        var routineSymbol: String? {
+            switch self {
+            case .working: "waveform"
+            case .ready: "checkmark"
+            case .stale: "clock"
+            case .pendingReview: "hourglass"
+            case .check, .failed: nil
+            }
+        }
+
         var phase: Phase {
             switch self {
             case .check: .attention
@@ -77,19 +87,31 @@ struct IslandBellSummary: Equatable {
     }
 
     var sessionLabel: String { RowText.headerLeft(sessionCount: sessionCount, agents: 0) }
+    var sessionCountText: String { String(sessionCount) }
+    var usesRoutineMarks: Bool { status?.routineSymbol != nil }
 
     static let wingInset: CGFloat = 10
     static let wingSpacing: CGFloat = 6
+    static let routineSymbolWidth: CGFloat = 16
+    static let stackWidth: CGFloat = 12
+    static let stackSpacing: CGFloat = 5
     static let signalSpacing: CGFloat = 4
     static let signalFontSize: CGFloat = 11
+    static let countFontSize: CGFloat = 12
+    private static let routineWing: CGFloat = 32
+    private static let routineInset: CGFloat = 6
     private static let stateFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-    private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: countFontSize, weight: .semibold)
 
     func wingWidth(notice: Bool, updateAvailable: Bool = false, signalCount: Int = 0) -> CGFloat {
         guard sessionCount > 0 || notice || updateAvailable || signalCount > 0 else { return 0 }
-        let sessions = sessionCount > 0 ? 12 + 5 + RowMeasure.width(String(sessionCount), Self.countFont) : 0
+        let routine = usesRoutineMarks
+        let stack = routine ? 0 : Self.stackWidth + Self.stackSpacing
+        let sessions = sessionCount > 0 ? stack + RowMeasure.width(sessionCountText, Self.countFont) : 0
         var right: [CGFloat] = []
-        if let status {
+        if routine {
+            right.append(Self.routineSymbolWidth)
+        } else if let status {
             // StateWord puts a 6 pt dot and a 6 pt gap before the failure label.
             right.append(RowMeasure.width(status.rawValue, Self.stateFont) + (status == .failed ? 12 : 0))
         }
@@ -104,7 +126,9 @@ struct IslandBellSummary: Equatable {
             right.append(NoticeMark.diameter + Self.signalSpacing + RowMeasure.width(String(signalCount), font))
         }
         let indicators = right.reduce(0, +) + CGFloat(max(0, right.count - 1)) * Self.wingSpacing
-        return max(Metrics.wing, max(sessions, indicators) + Self.wingInset)
+        // Center routine marks with room on both sides, including beside the camera housing.
+        let padding = routine ? 2 * Self.routineInset : Self.wingInset
+        return max(routine ? Self.routineWing : Metrics.wing, max(sessions, indicators) + padding)
     }
 }
 
