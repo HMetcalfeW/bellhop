@@ -2,60 +2,28 @@
 # Run a command and stop it when it goes silent.
 #   scripts/hang-guard.sh [--after TEXT] [--events FILE] -- COMMAND [ARG...]
 #
-# COMMAND runs in its own process group. Its stdout and stderr are relayed live, merged, to stdout.
-# When COMMAND ends by itself the guard exits with its status and prints nothing of its own.
+# COMMAND runs in its own process group with stdin from /dev/null (a background group that reads the
+# terminal is stopped). Its stdout and stderr are relayed, merged, to stdout.
 #
-# BELLHOP_TEST_HANG_SECONDS (default 300) is how long the output may stay silent. With --after,
-# silence counts only once a line containing TEXT has been printed, because a build before the
-# first test has silent steps that are long and healthy. A starved run keeps finishing tests and
-# so keeps printing; a hung one prints nothing, which is why this measures silence and not total time.
-# Silence before the marker is never counted, on purpose: a hang in that phase (a build) is not
-# stopped by the guard, which still ends the command on a signal.
+# BELLHOP_TEST_HANG_SECONDS (default 300) limits silence, not total time, because a starved run keeps
+# printing and a hung one does not. With --after, silence counts only once TEXT has been printed, so the
+# quiet build before it is never stopped for silence.
 #
-# --events FILE names a file the command writes Swift Testing's JSON event records to. It counts as
-# output (its growth is progress), TEXT is looked for in it too, and so is Swift Testing's run-started
-# or test-started record (any JSON spacing), which arms the guard even when the console text is
-# missing. On a hang the unfinished tests are read from it. `swift test` holds its console output
-# back in large blocks when stdout is a pipe, so the console shows neither the marker nor progress
-# until the end; the event file is written as the events happen.
+# --events FILE is Swift Testing's JSON event file. `swift test` buffers console output into a pipe, so the
+# file's growth counts as output, it can arm the guard, and a hang's unfinished tests are read from it.
 #
-# On a hang, on macOS only, the guard first samples the process that runs the tests (the first
-# descendant that is `swiftpm-testing-helper` or `xctest`, not the `swift` driver, which only waits)
-# and prints its stacks to stderr between "--- sample ... begin ---" and "--- sample ... end ---"
-# lines, so a hang log shows where its threads were stuck as well as which tests had not finished. A
-# missing `sample`, a failed one, or no such process costs one "sample skipped" or "sample failed"
-# line and changes nothing else: the report and the exit status stay the same. The sample takes
-# BELLHOP_HANG_SAMPLE_SECONDS (default 5) and is cut off ten seconds after that, so a hang costs at
-# most 15 s more than before; at most 2000 lines are printed. BELLHOP_HANG_SAMPLE names the sampling
-# program (default `sample`), and `uname` and `ps` are looked up on PATH like every other tool here.
+# On a hang the guard stops COMMAND's group and every descendant (TERM, then KILL after 5 s), prints the
+# unfinished tests and exits 124. On macOS it first samples the test process for BELLHOP_HANG_SAMPLE_SECONDS
+# (default 5) with BELLHOP_HANG_SAMPLE (default `sample`).
 #
-# On a hang the guard prints FAIL, samples, stops the process group and every descendant of it (TERM, then
-# KILL after five seconds), prints the tests that started and did not finish to stderr, and exits
-# 124. The stop comes before the report so that a report that fails cannot leave the command running.
-# Descendants are listed again on every pass of the wait, so a helper started while the others shut
-# down is stopped too. A `ps` that fails costs the descendant list, never the stop or the exit status.
-# SIGINT, SIGTERM and SIGHUP stop the group the same way (exits 130, 143, 129). SIGINT is handled
-# because COMMAND is in another process group, so a terminal's Ctrl-C reaches only the guard. The
-# descendants matter: swiftpm-testing-helper makes its own process group, so a group kill alone
-# leaves it running. Usage errors exit 2.
+# Exit status: COMMAND's own when it ends by itself (what it left in its group is stopped), 124 for a hang,
+# 130, 143 or 129 for SIGINT, SIGTERM or SIGHUP, 2 for a usage error. If the guard itself fails, it still
+# stops COMMAND and exits non-zero, or with COMMAND's status if that had ended.
 #
-# When COMMAND ends by itself, what is left of its process group (a helper it backgrounded) is stopped
-# too, TERM then KILL. Its own stages have ended by then, so the relayed output is already complete.
-#
-# However the guard ends, a command still running is stopped first, so a failure inside the guard
-# (a `sleep` or `ps` that cannot fork, a diagnostic that cannot be written) never leaves it behind.
-# Such a failure exits non-zero, or with the command's own status when the command had already ended.
-#
-# COMMAND reads /dev/null: a background process group that reads the terminal is stopped by the kernel.
-#
-# COMMAND gets its own TMPDIR, a short directory under /tmp (a Unix socket path holds 104 bytes, and
-# the default TMPDIR is longer). Tests start helpers detached on purpose, so they leave COMMAND's
-# process tree at once and no walk of the tree finds them; the only thing that ties them to this run
-# is that their command line names a path under that directory. However the guard ends (normal end,
-# a hang, a signal), it stops every such process that is a descendant of the guard or an orphan
-# (parent pid 1), and removes the directory. A process that names the directory but has a live parent
-# outside the run, such as a user's `ls`, and one that names a sibling path sharing the prefix, are
-# left alone.
+# COMMAND gets a short TMPDIR under /tmp (a Unix socket path holds 104 bytes). At exit the guard stops the
+# run's processes whose command lines name that directory, then removes it: tests detach helpers on
+# purpose, and no walk of the process tree finds those. A process naming it whose live parent is outside
+# the run is left alone.
 set -euo pipefail
 
 usage() { echo "Usage: scripts/hang-guard.sh [--after TEXT] [--events FILE] -- COMMAND [ARG...]" >&2; exit 2; }
@@ -85,8 +53,7 @@ if ! [[ "$sample_seconds" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-# The log stays in the caller's TMPDIR, outside the directory COMMAND gets, so the report can still
-# read it after the sweep has started.
+# In the caller's TMPDIR, outside the directory COMMAND gets.
 log="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-guard.XXXXXXXX")"
 leader=""
 group=""
@@ -94,9 +61,8 @@ run_dir=""
 sample_out=""
 sample_pid=""
 
-# Names whose "started" lines outnumber their "passed after" / "failed after" lines. Names are
-# counted, not paired, because two suites may hold a test of the same name. Cases of a parameterized
-# test print a "with N test cases" before the verb; `Test run` and `Test case` lines are not tests.
+# Names with more "started" lines than "passed after" or "failed after" lines. Counted, not paired, since
+# two suites may share a test name. `Test run` and `Test case` lines are not tests.
 unfinished_from_console() {
   awk '
     {
@@ -117,10 +83,8 @@ unfinished_from_console() {
   ' "$log"
 }
 
-# MODE is "unfinished" or "issues". Test ids are unique in the event stream, so a set difference is
-# exact. A last line that is still being written does not parse and is skipped, and so is any
-# record that is not a JSON object. Issues already recorded are listed because `swift test` holds
-# its console output back and the event file is deleted after the run, so a kill would lose them.
+# MODE is "unfinished" or "issues". Ids are unique, so a set difference is exact. Lines that do not parse to
+# an object are skipped. Issues are listed because a kill would lose them from swift's buffered console.
 read_events() { # MODE
   python3 -I - "$events" "$1" <<'PY'
 import json
@@ -185,8 +149,8 @@ else:
 PY
 }
 
-# Best effort: the caller has already decided to exit 124, so a failing reader falls back to the
-# console, and then to the tail, instead of ending the guard.
+# Called after the stop, so a failing report cannot leave the command running. The caller has already decided
+# on 124, so a failing reader falls back instead of ending the guard.
 report() {
   local names="" issues=""
   if [ -n "$events" ] && [ -s "$events" ]; then
@@ -208,9 +172,8 @@ report() {
   fi
 }
 
-# Every descendant of the pids in $1 (a space-separated list), found while the parents are still
-# alive: once a parent dies its children are adopted by launchd and the link is lost. Best effort:
-# when `ps` fails the list is empty.
+# Descendants of the pids in $1, found while the parents are alive (orphans move to launchd). A failing
+# `ps` gives an empty list and costs nothing else.
 descendants() { # ROOTS
   local listing
   listing="$(ps -axo pid=,ppid= 2>/dev/null)" || return 0
@@ -226,9 +189,9 @@ descendants() { # ROOTS
     }' <<<"$listing"
 }
 
-# "PID NAME" of the first descendant of the command that runs the tests: the swiftpm-testing-helper
-# of Swift Testing or the xctest of XCTest. The program is the first word of its command line, or the
-# second when an interpreter runs it as a script. Empty when there is none or `ps` fails.
+# "PID NAME" of the command's first descendant that runs the tests (swiftpm-testing-helper or xctest, not
+# the `swift` driver), as the first or second word of its command line (the second when an interpreter runs
+# it as a script). Empty if none or `ps` fails.
 sample_target() {
   local tree listing
   tree="$(descendants "$leader" | tr '\n' ' ')" || return 0
@@ -243,9 +206,8 @@ sample_target() {
     }' <<<"$listing"
 }
 
-# Stacks of the test process, from macOS's `sample`, printed before the command is stopped. Takes at
-# most sample_seconds + 10 s: the sample runs in the background and is killed if it outlasts that.
-# Best effort: every way it cannot work prints one line and returns 0.
+# Prints `sample` stacks of the test process before it is stopped. Best effort: at most sample_seconds +
+# 10 s, and any failure prints one line and returns 0.
 sample_stacks() {
   [ "$(uname -s 2>/dev/null)" = Darwin ] || return 0
   local tool="${BELLHOP_HANG_SAMPLE-sample}" target pid name total status=0 cut_off=0 cap=2000
@@ -299,10 +261,9 @@ all_gone() { # PID...
   return 0
 }
 
-# TERM, then KILL, to the group and to every descendant. The descendants are listed again on each
-# pass, and from every pid already found, so a helper that a shutting-down process starts is stopped
-# on a later pass. The group is signalled on the first pass of each signal; later passes signal only
-# the pids that are new.
+# TERM, then KILL, to the group and every descendant, because swiftpm-testing-helper makes its own group.
+# They are listed again on each pass to catch what a shutting-down process starts. The first pass of each
+# signal reaches them all, later passes only new pids.
 stop_group() {
   [ -n "$leader" ] || return 0
   local seen="" fresh="" targets sig pass
@@ -321,9 +282,8 @@ stop_group() {
   done
 }
 
-# The command's process group after the command has ended: the leader is reaped, so only the group
-# can still name what it left behind. A group id is not reused while a member lives. The pipeline's own
-# stages (the command, tee) have ended before the leader is reaped, so none of them is cut short.
+# Stops what the command left in its group. A group id is not reused while a member lives, and the
+# pipeline's own stages have ended before the leader is reaped.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 stop_leftovers() {
   local sig pass
@@ -343,9 +303,7 @@ output_size() {
   echo "$total"
 }
 
-# The marker is the text in the console or in the event file, or a run-started or test-started
-# record, which the event file holds whatever the console says. The record is matched whatever the
-# JSON spacing.
+# TEXT in the console or event file, or a run-started or test-started event record (any JSON spacing).
 marker_seen() {
   grep -qF -- "$after" "$log" && return 0
   [ -n "$events" ] && [ -e "$events" ] || return 1
@@ -362,14 +320,11 @@ ancestors() {
   done
 }
 
-# Pids whose command line names a path under the run directory (with its trailing slash, so a
-# sibling that shares the prefix does not match) and that belong to the run: a descendant of the
-# guard, or an orphan. Only the run creates and knows the directory, and the guard deletes it at exit,
-# so an orphan that still names it is a leftover of the run or is already broken. The listing is cut
-# down to the lines naming the directory first, so that nothing else is worked out when there are
-# none, which is the usual case. The path reaches grep through a file, never an argument: a grep given
-# the path would show up in this very listing. The loop then matches in bash, on the literal path,
-# because a regex would misread it.
+# Pids naming a path under the run directory (trailing slash, so a sibling sharing the prefix does not
+# match) that descend from the guard or are orphans. An orphan naming it is a leftover of this run or
+# already broken, since the guard removes the directory. Anything else naming it, such as a user's `ls`, is
+# left alone. The path reaches grep through a file, which keeps it out of grep's own arguments. The match is
+# literal, because a regex would misread the path.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
   local skip tree listing candidates pid ppid args
@@ -401,11 +356,9 @@ sweep_run_dir() {
   [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
 }
 
-# The one exit path: every way the guard ends runs this, so no path can leave the stop or the sweep
-# out. A command still running is stopped first, then the run directory is swept. Errexit is off so
-# that no step can skip the ones after it. When the guard fails on its own (`settled` is 0) and the
-# command had already ended, the guard exits with the command's status. Signals are ignored while it
-# runs so that a second one cannot cut the removal short.
+# Every way out runs this: a running command is stopped, then the run directory is swept. Errexit is off so no
+# step can skip the rest, and signals are ignored so a second one cannot cut the removal short. If the guard
+# itself failed (`settled` is 0) after the command ended, it exits with the command's status.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 cleanup() {
   local status=$? ended=0
@@ -433,8 +386,7 @@ cleanup() {
 
 settled=0
 trap cleanup EXIT
-# Until the group's leader is recorded, a signal is only noted: the handler that stops the group
-# needs the leader, and the job can start a moment before `leader=$!` runs.
+# Until the group's leader is recorded a signal is only noted: the job can start before `leader=$!` runs.
 pending=""
 for sig in HUP:129 INT:130 TERM:143; do
   # shellcheck disable=SC2064  # the signal name and code are meant to be expanded now
@@ -443,10 +395,9 @@ done
 
 run_dir="$(mktemp -d /tmp/bellhop-run.XXXXXX)"
 
-# Job control gives the background job its own process group, whose id is its pid.
+# Job control gives the background job its own process group (id = its pid), so Ctrl-C reaches only the guard.
 set -m
-# The command inherits the caller's whole environment on purpose: it and its stages need the caller's
-# PATH, HOME, the temp homes and the test variables. Only TMPDIR is replaced.
+# The command inherits the whole environment on purpose: the stages need PATH, HOME and the test variables.
 { TMPDIR="$run_dir/" "$@" 2>&1 | tee "$log"; } </dev/null &
 leader=$!
 group=$leader
@@ -458,14 +409,13 @@ for sig in HUP:129 INT:130 TERM:143; do
 done
 if [ -n "$pending" ]; then stop_group || true; settled=1; exit "$pending"; fi
 
-# Ticks of 0.2 s so a command that ends is noticed at once; the limit is counted in ticks, not read
-# from a clock, so a loaded machine stretches the limit and never shortens it.
+# Ticks of 0.2 s. The limit counts ticks, not clock time, so a loaded machine can only stretch it.
 size=0
 silent=0
 armed=0
 [ -n "$after" ] || armed=1
-# A command that ends at once is noticed before the first tick. These short naps are not ticks and
-# are not counted, and a path rather than a name keeps them out of the shell's command lookup.
+# Catches a command that ends at once. These short sleeps are not ticks, and /bin/sleep skips any `sleep`
+# on PATH.
 for _ in 1 2 3 4 5; do
   kill -0 "$leader" 2>/dev/null || break
   /bin/sleep 0.02 2>/dev/null || break

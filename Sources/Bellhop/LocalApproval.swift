@@ -3,33 +3,28 @@ import BellhopSupport
 import CoreText
 import Foundation
 
-// What a local approval card shows and when a decision counts.
-//
-// Pure: no I/O, no `UserDefaults`, no view. The one system call is Core Text measuring text in
-// `ApprovalDetail.font`. The safety rule of the whole file: when anything is unsure, the request
-// can still be denied or answered in the terminal, but it cannot be allowed (`canAllow`).
+// What a local approval card shows and when a decision counts. Pure but for Core Text (to measure text)
+// and ICU (to classify characters). The safety rule of the whole file: when anything is unsure, the
+// request can still be denied or answered in the terminal, but it cannot be allowed (`canAllow`).
 
 // MARK: - What a request shows
 
-/// Everything on the card that says what is being allowed, built from the waiter's own request
-/// line and nothing else. Only an allowlist of characters is drawn as itself; every other
-/// scalar is an escape that the view draws as a chip. Every row is wrapped by its measured width
-/// in `font` and is forced left to right, in the measurement and in the view.
+/// What the card says is being allowed, built from the waiter's own request line and nothing else. Only
+/// allowlisted characters are drawn as themselves, the rest as escape chips. Rows are wrapped by their
+/// measured width in `font` and forced left to right, in the measurement and in the view.
 struct ApprovalDetail: Equatable {
     /// One piece of a row. (Nested because `Run` is the name of the process runner.)
     enum Run: Equatable {
         /// Drawn as itself: printable ASCII, left-to-right letters and digits, and up to two
         /// combining marks after one.
         case text(String)
-        /// A field's name, with its colon and space, which the view draws in a Theme grey. It is made
-        /// only from an input's key, so a line of a command that reads like a field does not look like
-        /// one.
+        /// A field's name, colon and space, drawn grey. Made only from an input's key, so a line of a
+        /// command that reads like a field does not look like one.
         case label(String)
         /// A scalar that is not drawn as itself; the view draws a chip with its code.
         case escape(UInt32)
-        /// The first run of a row that is the rest of a line that did not fit: the view draws
-        /// `wrapGlyph` in a Theme grey. A real newline starts a row without it, so a wrapped line
-        /// can never pass for a new command.
+        /// Starts a row that continues a line too long to fit, drawn as `wrapGlyph`. A real newline
+        /// starts a row without it, so a wrapped line cannot pass for a new command.
         case wrap
     }
 
@@ -54,9 +49,8 @@ struct ApprovalDetail: Equatable {
     /// never a taller card.
     static let maxRows = Int(ApprovalLayout.maxDetailHeight / ApprovalLayout.rowHeight)
     static let maxDirectoryRows = 2
-    /// An escape chip is its code in `font`, `chipInset` of padding inside the cap and `chipGap`
-    /// outside it, on each side. `width(of:)` adds them and the view draws with the same two
-    /// constants, so a row of chips cannot measure as fitting and draw wider.
+    /// Chip padding and outer gap, on each side. `width(of:)` and the view use the same two, so a row of
+    /// chips cannot measure as fitting and draw wider.
     static let chipInset: CGFloat = 3
     static let chipGap: CGFloat = 1
     /// The mark at the start of a continuation row, and the gap after it. Part of the row's width.
@@ -100,8 +94,7 @@ struct ApprovalDetail: Equatable {
         ])
     }
 
-    /// The width of a row as the view draws it: each text run through Core Text, each escape as its
-    /// code plus the chip padding on both sides.
+    /// The width of a row as the view draws it, chip padding included.
     static func width(of runs: [Run]) -> CGFloat {
         runs.reduce(0) { total, run in
             switch run {
@@ -153,9 +146,8 @@ struct ApprovalDetail: Equatable {
         textWidth(chipLabel(code)) + 2 * (chipInset + chipGap)
     }
 
-    /// The completeness check, run on rows after layout: every row measured once more, whole.
-    /// `overflow` is any cut already made (more than `maxRows` rows, a directory of more than two
-    /// rows, an oversize request, a directory that is not absolute, an unreadable input).
+    /// Measures every laid-out row again, whole. `overflow` is any earlier cut: too many rows, a
+    /// directory too long or not absolute, an oversize request or an unreadable input.
     static func isComplete(question: [Run], directory: [[Run]], rows: [[Run]], overflow: Bool) -> Bool {
         guard !overflow, directory.count <= maxDirectoryRows, rows.count <= maxRows else { return false }
         return ([question] + directory + rows).allSatisfy(fits)
@@ -163,13 +155,10 @@ struct ApprovalDetail: Equatable {
 
     // MARK: Render
 
-    /// Never throws. One field of a readable input can be left out: for Claude Code, a known
-    /// tool's `description`, which is the agent's own prose and could be written to persuade. For
-    /// every other `agent`, and for nil, it is a row like any other key the tool's shape does not
-    /// use, because Codex names the host of a network request only there. Input that is not the
-    /// known shape of its tool is shown as sorted, pretty-printed JSON, `description` included,
-    /// and an input that cannot be read at all is not allowable. `home` is written `~` at the
-    /// front of the directory.
+    /// Never throws. Claude Code's `description` of a known tool is left out: it is the agent's own prose
+    /// and could be written to persuade. For other agents (and nil) it is shown, since Codex names a network
+    /// request's host only there. A false `replace_all` is not drawn either, since it changes nothing. An
+    /// input of unknown shape is shown whole as sorted JSON. An unreadable one is not allowable.
     static func render(tool: String, input: [String: Any]?, cwd: String, oversize: Bool, agent: AgentID? = nil,
                        home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> ApprovalDetail {
         var measure = Measurer()
@@ -222,9 +211,8 @@ struct ApprovalDetail: Equatable {
         return cwd.hasPrefix(root + "/") ? "~" + cwd.dropFirst(root.count) : cwd
     }
 
-    /// `Allow <tool>?`; an MCP tool reads `server · tool`, as the sessions list writes it. The
-    /// separator is Bellhop's own and the parts around it are escaped like everything else, so a
-    /// middle dot in a request's tool name is a chip.
+    /// `Allow <tool>?`, an MCP tool as `server · tool`. The ` · ` is Bellhop's own: a middle dot in the
+    /// request's tool name is a chip.
     private static func questionRuns(_ tool: String, asciiOnly: Bool) -> [Run] {
         var units: [Unit] = [.text("Allow ")]
         let parts = tool.hasPrefix("mcp__") ? tool.components(separatedBy: "__").dropFirst().map { $0 } : [tool]
@@ -239,11 +227,9 @@ struct ApprovalDetail: Equatable {
 
     // MARK: The allowlist
 
-    /// Drawn as itself: printable ASCII, or a letter or decimal digit that is left to
-    /// right and not default-ignorable. That second case is limited to the Basic Multilingual
-    /// Plane, so rare scripts and symbols in the other planes (cuneiform, emoji, mathematical
-    /// alphabets) are escapes and a request using them can be denied or
-    /// answered in the terminal, not allowed from the island.
+    /// Printable ASCII, or a left-to-right letter or decimal digit of `allowedScripts` (so only the
+    /// Basic Multilingual Plane) that is not default-ignorable. The click letters U+01C0 to U+01C3 pass
+    /// for `|` and `!`, so they are escapes too.
     static func isDrawnAsItself(_ s: Unicode.Scalar) -> Bool {
         if (0x20...0x7E).contains(s.value) { return true }
         guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint,
@@ -252,14 +238,13 @@ struct ApprovalDetail: Equatable {
         return isLetterOrDigit(s) && Bidi.isLeftToRight(s.value) && !decomposesToAnOddMark(s)
     }
 
-    /// The scripts a non-ASCII letter or digit may be drawn from: Latin, Greek, Cyrillic, kana, Han
-    /// and Hangul. Every other block fails closed, because glyphs in blocks such as Canadian
-    /// Syllabics read as quotes, slashes and bars and no skeleton table lists them all. A request
-    /// using other scripts can be denied or answered in the terminal.
+    /// The scripts a non-ASCII letter or digit may be drawn from: Latin, Greek, Cyrillic, kana, Han and
+    /// Hangul. Every other block is escaped: glyphs in blocks such as Canadian Syllabics read as quotes,
+    /// slashes and bars, and no skeleton table lists them all.
     private static let allowedScripts: [ClosedRange<UInt32>] = [
         0x00C0...0x00FF,  // Latin-1 Supplement letters
         0x0100...0x017F,  // Latin Extended-A
-        0x0180...0x024F,  // Latin Extended-B (minus the clicks, below)
+        0x0180...0x024F,  // Latin Extended-B (`isDrawnAsItself` refuses the clicks)
         0x1E00...0x1EFF,  // Latin Extended Additional
         0x0370...0x03FF,  // Greek and Coptic
         0x0400...0x04FF,  // Cyrillic
@@ -269,12 +254,12 @@ struct ApprovalDetail: Equatable {
         0x4E00...0x9FFF,  // CJK Unified Ideographs
         0xAC00...0xD7AF,  // Hangul Syllables
     ]
-    /// The two signs in Latin-1 that are not letters, and the clicks `|` `||` `!` in Latin Extended-B.
+    /// The two signs among the Latin-1 letters.
     private static let excludedLetters: Set<UInt32> = [0xD7, 0xF7]
 
-    /// A letter whose compatibility decomposition holds a mark that is not directly below or above
-    /// and that its canonical decomposition does not (Thai and Lao SARA AM, which hide a nikhahit).
-    /// Voiced kana, which decompose to a base and U+3099 canonically, are not caught.
+    /// A letter whose compatibility decomposition holds more marks that are not directly below or above
+    /// than its canonical one (Thai and Lao SARA AM, which hide a nikhahit). Voiced kana decompose
+    /// canonically, so they are not caught.
     private static func decomposesToAnOddMark(_ s: Unicode.Scalar) -> Bool {
         func odd(_ text: String) -> Int {
             text.unicodeScalars.filter { part in
@@ -300,9 +285,8 @@ struct ApprovalDetail: Equatable {
         }
     }
 
-    /// A nonspacing mark that sits directly below or above its letter (combining class 220
-    /// or 230). Enclosing and overlay marks, and marks that rearrange a syllable (U+0E33, U+0EB3),
-    /// are escapes.
+    /// A nonspacing mark of U+0300 to U+036F that sits directly below or above its letter (combining
+    /// class 220 or 230). Every other mark is an escape, enclosing and overlay marks included.
     private static func isDrawableMark(_ s: Unicode.Scalar) -> Bool {
         guard (0x300...0x36F).contains(s.value), !s.properties.isDefaultIgnorableCodePoint,
               s.properties.generalCategory == .nonspacingMark,
@@ -310,8 +294,10 @@ struct ApprovalDetail: Equatable {
         return Bidi.isLeftToRightOrMark(s.value)
     }
 
-    /// The bidirectional class from ICU, which the Swift standard library does not expose and
-    /// the app does not link directly. If it cannot be found no non-ASCII scalar is drawn as itself.
+    /// ICU, loaded with `dlopen` since the app does not link it, for the bidi class, the combining class
+    /// and the look-alike check. The Swift standard library has no bidi class and no look-alike check.
+    /// Without the bidi class no non-ASCII scalar is drawn as itself, and without the combining class no
+    /// combining mark is.
     private enum ICU {
         static let handle = dlopen("/usr/lib/libicucore.dylib", RTLD_LAZY) ?? UnsafeMutableRawPointer(bitPattern: -2)
         static func symbol(_ name: String) -> UnsafeMutableRawPointer? { dlsym(handle, name) }
@@ -333,9 +319,9 @@ struct ApprovalDetail: Equatable {
         }
     }
 
-    /// Look-alikes (UTS #39): ICU's confusable skeleton of a string. A scalar or a token whose
-    /// skeleton is all ASCII is something that can read as ASCII, so it is never drawn as itself.
-    /// If the checker cannot be had, no non-ASCII scalar is drawn as itself.
+    /// ICU's confusable skeleton (UTS #39). A non-ASCII scalar or token whose skeleton is all ASCII can
+    /// read as ASCII, so it is never drawn as itself. Without the checker, no non-ASCII scalar is drawn as
+    /// itself.
     private enum Spoof {
         typealias Open = @convention(c) (UnsafeMutablePointer<Int32>) -> OpaquePointer?
         typealias Skeleton = @convention(c) (OpaquePointer?, UInt32, UnsafePointer<CChar>?, Int32,
@@ -394,9 +380,8 @@ struct ApprovalDetail: Equatable {
         return out
     }
 
-    /// Splits one line into units. Everything that is not allowlisted is an escape, a newline, a
-    /// carriage return and a tab included: the caller splits lines before it gets here. Tokens
-    /// are the runs between spaces.
+    /// Splits one line into units. What is not allowlisted is an escape, newline, CR and tab included
+    /// (only a multiline piece is split into lines first). Tokens are the runs between spaces.
     static func units(_ line: String, asciiOnly: Bool) -> [Unit] {
         var out: [Unit] = []
         var token: [Unicode.Scalar] = []
@@ -490,9 +475,8 @@ struct ApprovalDetail: Equatable {
             self.asciiOnly = asciiOnly
         }
 
-        /// One line of text, wrapped into rows. `prefix` is Bellhop's own ASCII (`+ `, `in `);
-        /// `field` is an input's key, drawn as a label before the text; spaces at the end of `text`
-        /// are chips, so a line cannot end in blank that looks empty.
+        /// Wraps one line into rows. `prefix` is Bellhop's own ASCII, `field` an input's key drawn as a
+        /// label. Trailing spaces of `text` are chips, so a line cannot end in a blank that looks empty.
         mutating func add(prefix: String = "", field: String? = nil, _ text: String, measure: inout Measurer) {
             if overflow { return }
             var units = ApprovalDetail.units(text, asciiOnly: asciiOnly)
@@ -510,11 +494,9 @@ struct ApprovalDetail: Equatable {
             layout(prefix.unicodeScalars.map { .text(String($0)) } + name + units, measure: &measure)
         }
 
-        /// Fills a row until the next cluster would pass the box, by the sum of the clusters'
-        /// own widths, then measures the row whole and gives clusters back until it fits. Rows
-        /// after the first start with `.wrap`, which is part of what is measured. A single cluster
-        /// wider than the box stays alone on its row and makes the request incomplete when the
-        /// rows are checked. Nothing is trimmed or collapsed.
+        /// Fills a row by the sum of cluster widths, then measures it whole, `.wrap` included, and gives
+        /// clusters back until it fits. A cluster wider than the box stays alone on its row, which makes
+        /// the request incomplete. Nothing is trimmed or collapsed.
         private mutating func layout(_ units: [Unit], measure: inout Measurer) {
             var start = 0
             repeat {
@@ -694,8 +676,7 @@ struct LocalRequest: Identifiable, Equatable {
     let sessionID: String
     let agentID: String?
     /// The agent's own transcript for the request, which only Codex's hook sends. A Codex worker sends
-    /// no `agent_id`, so this is what tells the store whose request it was. It defaults to nil: a
-    /// request without a transcript is built without naming one.
+    /// no `agent_id`, so this is what tells the store whose request it was.
     private(set) var transcriptPath: String? = nil
     let tool: String
     let cwd: String
@@ -732,9 +713,9 @@ enum ApprovalInput: Equatable {
     case buttonClick, chord, accessibilityPress
 }
 
-/// Whether a decision for one request is allowed now. Pure: the controller feeds it events with
-/// the time, and never island coordinates. Whether the island is the user's and the click count
-/// are the controller's checks; this answers the rest.
+/// Whether one request may be decided now. The controller feeds it timed events: pointer positions on
+/// screen, and a card frame that is only compared with the last one. Checking that the island is the
+/// user's, and the click count, is left to the controller.
 struct ApprovalArming: Equatable {
     /// How long a request is on screen, with its buttons in the same place, before it can be answered.
     static let delay: TimeInterval = 1.0
@@ -750,11 +731,9 @@ struct ApprovalArming: Equatable {
 
     init() {}
 
-    /// The open card was drawn, with its buttons at `frame`. The clock restarts when the request
-    /// or the frame is not the one already shown. A card for another request starts with no touch
-    /// and no pointer baseline: what the user did on the last one is not this request's
-    /// interaction, and the pointer's next sample is its baseline, so a pointer resting under the
-    /// new card is not a touch either. Focus follows the highlight and is left alone.
+    /// The card was drawn with its buttons at `frame`. A new request or frame restarts the clock. A new
+    /// request also drops the touch and the pointer baseline: the next sample is the baseline, so a
+    /// pointer resting under the new card is not a touch. Focus follows the highlight and is left alone.
     mutating func shown(id: String, frame: CGRect, at time: TimeInterval) {
         if shownID != id || shownFrame != frame || shownSince == nil { shownSince = time }
         if shownID != id {
@@ -788,11 +767,10 @@ struct ApprovalArming: Equatable {
     /// the island moving under the pointer, not the pointer moving. The next sample is the baseline.
     mutating func islandResized() { hasBaseline = false }
 
-    /// A pointer sample. A touch only when it is inside the island at a screen position other than
-    /// the one kept at the open: the island opening, growing or moving under a still pointer
-    /// changes the position in its own coordinates, never on screen. With no position kept, the
-    /// first sample is the baseline and is no touch, and neither is the first one after the island
-    /// changed size (`islandResized`).
+    /// A pointer sample. It is a touch only when inside the island at a screen position other than the one
+    /// kept at the open (the island opening, growing or moving under a still pointer does not change
+    /// it). With no position kept, or after `islandResized`, the first sample is the baseline, not a
+    /// touch.
     mutating func pointer(onScreen point: CGPoint, insideIsland: Bool) {
         guard hasBaseline else {
             keptPointer = point
@@ -816,9 +794,8 @@ struct ApprovalArming: Equatable {
         return time - since >= Self.delay
     }
 
-    /// The request id is the one the card was armed for, it has been on screen for `delay`, and a
-    /// chord also needs a touch in this open and focus on the card. A button click and an
-    /// accessibility press need neither.
+    /// Needs the request the card was armed for, on screen for `delay`. A chord also needs a touch during
+    /// this opening of the island, and focus on the card. A button click and an accessibility press need neither.
     func permits(id: String, input: ApprovalInput, at time: TimeInterval) -> Bool {
         guard isArmed(id: id, at: time) else { return false }
         switch input {
@@ -843,9 +820,8 @@ struct ApprovalQueues: Equatable {
     let position: Position?
     let stubs: [LocalRequest]
 
-    /// `chosen` is the request id the user opened by clicking a stub (the head of its session at
-    /// that time). It holds only while that request still waits and is still its session's head;
-    /// when it ends, the session with the oldest waiting request opens.
+    /// `chosen`, the request opened by a click on its stub, holds only while it waits at the head of its
+    /// session. Otherwise the session with the oldest waiting request opens.
     init(requests: [LocalRequest], chosen: String? = nil) {
         let ordered = requests.enumerated()
             .sorted { ($0.element.offeredAt, $0.offset) < ($1.element.offeredAt, $1.offset) }

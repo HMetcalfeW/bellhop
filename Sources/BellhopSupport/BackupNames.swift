@@ -1,8 +1,6 @@
 import Foundation
 
-/// The names of Bellhop's config backups: `<name>.bellhop-backup-<stamp>` for the first one in a
-/// second and `<name>.bellhop-backup-<stamp>-<n>` (n >= 2) for each later one. Pure, so the naming
-/// and the ranking can be tested without a clock or a directory.
+/// Config backup names: `<name>.bellhop-backup-<stamp>` for the first in a second, then `-<n>` from 2.
 public enum BackupNames {
     public struct Parsed: Equatable {
         public let stamp: String
@@ -14,9 +12,8 @@ public enum BackupNames {
     private static let pattern = try! NSRegularExpression(
         pattern: "^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z)(?:-([2-9]|[1-9][0-9]+))?\\z")
 
-    /// What follows the prefix, if it is exactly a stamp or a stamp and a suffix that Bellhop writes.
-    /// The unsuffixed name is n = 1. A suffix that does not fit an `Int`, or whose successor does
-    /// not, is not a Bellhop name.
+    /// `rest` follows the prefix. No suffix means n = 1. A suffix so large that `Int`
+    /// cannot hold the next number is not ours.
     public static func parse(_ rest: String) -> Parsed? {
         guard let match = pattern.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)),
               let stamp = Range(match.range(at: 1), in: rest).map({ String(rest[$0]) })
@@ -28,9 +25,8 @@ public enum BackupNames {
         return Parsed(stamp: stamp, n: n)
     }
 
-    /// The file name for a new backup of `name` made in the second `stamp`, given the names in the
-    /// directory. It is one past the highest suffix already used in that second, so a newer backup
-    /// never ranks below an older one, even after pruning removed the unsuffixed name.
+    /// One past the highest suffix used in `stamp`'s second, so a newer backup never ranks below an
+    /// older one, even after pruning removed the unsuffixed name.
     public static func next(existing: [String], name: String, stamp: String) -> String {
         let prefix = prefix(of: name)
         let highest = existing
@@ -41,8 +37,7 @@ public enum BackupNames {
         return prefix + stamp + (n == 1 ? "" : "-\(n)")
     }
 
-    /// The next higher name in the same second as `file`, a backup of `name`, for when `file` turned out
-    /// to be taken after all; nil when `file` is not a Bellhop backup name of `name`.
+    /// For when `file` turned out to be taken. Nil when it is not a backup name of `name`.
     public static func following(_ file: String, of name: String) -> String? {
         let prefix = prefix(of: name)
         guard file.hasPrefix(prefix), let parsed = parse(String(file.dropFirst(prefix.count))) else { return nil }

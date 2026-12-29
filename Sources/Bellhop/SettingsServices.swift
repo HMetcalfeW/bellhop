@@ -1,9 +1,9 @@
 import AppKit
 import UniformTypeIdentifiers
 
-// The things settings need from the window: the file chooser, opening a link, and the small
-// pure decisions the controller makes about holds, pass-through and keys. Every decision that
-// is more than a guard lives here as a static function so it is tested without a window.
+// What settings need from the window: the file chooser, links, and the controller's
+// decisions about holds, pass-through and keys. Anything more than a guard is a static
+// function, tested without a window.
 
 /// The three things that keep the island open while the pointer is away.
 struct SettingsHolds: Equatable {
@@ -15,7 +15,6 @@ struct SettingsHolds: Equatable {
 }
 
 extension SettingsHolds {
-    /// The holds the model reports; none without a model.
     init(_ model: SettingsModel?) {
         self.init(textFocused: model?.textFocused ?? false, dragging: model?.dragging ?? false,
                   choosingFile: model?.choosingFile ?? false)
@@ -28,14 +27,13 @@ enum SettingsServices {
         return IslandAppearance(store.load(), save: store.save)
     }
 
-    /// The registration point for song sources. Day one is the local Music library.
+    /// The registration point for song sources.
     static func libraries() -> [SongLibrary] { [MusicLibrary()] }
 
     // MARK: Links
 
-    /// Only Apple Music store pages over https, and the Privacy settings pane for Media & Apple
-    /// Music. Everything else is refused: `http`, `file:`, other hosts and look-alikes such as
-    /// `music.apple.com.example.org`.
+    /// Only Apple Music store pages over https and the Media & Apple Music privacy pane. `http`,
+    /// `file:`, other hosts and look-alikes such as `music.apple.com.example.org` are refused.
     static func isAllowed(_ url: URL) -> Bool {
         if url.absoluteString == MusicLibrary.privacyURL.absoluteString { return true }
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
@@ -61,20 +59,20 @@ enum SettingsServices {
         return !(settingsOpen && holds.any)
     }
 
-    /// Whether a click outside the island closes it. The file chooser is outside, so while it is up
-    /// a click elsewhere must not close the island under it. Esc and every other click still do.
+    /// The file chooser is outside the island, so while it is up an outside click must not close
+    /// the island. Esc still does.
     static func outsideClickCloses(settingsOpen: Bool, holds: SettingsHolds) -> Bool {
         !(settingsOpen && holds.choosingFile)
     }
 
-    /// Whether the panel ignores the mouse. It always does outside the island, except while a drag
-    /// is tracking, so a drag that leaves the body is not cut off.
+    /// The panel ignores the mouse whenever the pointer is outside the island, except during a drag, so a
+    /// drag that leaves the body is not cut off.
     static func panelIgnoresMouse(pointerInside: Bool, holds: SettingsHolds) -> Bool {
         !pointerInside && !holds.dragging
     }
 
-    /// The native region a mouse-down at `p` is handed to, or nil when the click is routed by hand.
-    /// Never while settings are closed: the session list has no native views.
+    /// Nil means the click is routed by hand, always so while settings are closed (the list
+    /// has no native views).
     static func passThrough(settingsOpen: Bool, at p: CGPoint, regions: [NativeRegion],
                             scrollRegions: [ScrollRegion: CGRect] = [:]) -> NativeRegion.Kind? {
         guard settingsOpen else { return nil }
@@ -101,8 +99,6 @@ enum SettingsServices {
     // MARK: File chooser
 
     /// Presents an audio-file chooser above `island` and reports the choice (nil on cancel).
-    /// This is the one place Bellhop activates itself: the chooser needs a real key window to type
-    /// in. It uses `begin`, not `runModal`, so the island and hook events keep running.
     static func chooseFile(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
         let chooser = NSOpenPanel()
         chooser.allowedContentTypes = [.audio]
@@ -145,6 +141,8 @@ enum SettingsServices {
         choose(chooser, above: island, completion: completion)
     }
 
+    /// A chooser needs a real key window to type in, so Bellhop activates itself. `begin`, unlike
+    /// `runModal`, keeps the island and hook events running.
     private static func choose(_ chooser: NSOpenPanel, above island: NSWindow?, completion: @escaping (URL?) -> Void) {
         let previous = NSWorkspace.shared.frontmostApplication
         NSApp.activate()

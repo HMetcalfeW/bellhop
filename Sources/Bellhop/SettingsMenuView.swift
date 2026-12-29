@@ -2,11 +2,8 @@ import AppKit
 import BellhopSupport
 import SwiftUI
 
-// The settings menu's pages: the root, Hooks, General, Usage & Costs and About, built from the kit
-// (SettingsKit.swift). What each row says comes from `SystemRows`; what a tap does is a
-// `SettingsAction` the model answers. This file holds layout and drawing only.
-//
-// Colour stays out of everything here except the root's category tiles, a status dot beside its words
+// The settings menu's pages, built from the kit. Rows say what `SystemRows` says, and a tap is a
+// `SettingsAction` the model answers. Colour stays out except the root's tiles, a status dot beside its words
 // and a real provider icon.
 
 extension SettingsTint {
@@ -18,7 +15,6 @@ extension SettingsTint {
         }
     }
 
-    /// The root's tile colours.
     static func tile(_ tile: SettingsTileKind) -> Color {
         switch tile {
         case .sounds: Theme.tileSounds
@@ -110,11 +106,9 @@ extension EnvironmentValues {
     }
 }
 
-/// One switch per agent, then the Allow and Deny group under them, in a list that scrolls when the
-/// page is taller than the island. Only the switch and "Repair" are targets: the row itself is not, so
-/// a stray click cannot edit `~/.claude/settings.json`. Turning a hook off asks first, in a line under
-/// its row, and so does turning Allow and Deny on. An agent that lacks the feature is listed dimmed with
-/// its reason and is not a target.
+/// Only the switch and "Repair" are targets, so a stray click on a row cannot edit `~/.claude/settings.json`.
+/// Turning a hook off, or turning Allow and Deny on, asks first under its row. An agent that lacks the feature is
+/// dimmed with its reason and is not a target.
 struct SettingsHooksPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -125,8 +119,7 @@ struct SettingsHooksPage: View {
         case row(AgentID), question(AgentID), pad(AgentID)
     }
 
-    /// The group's lines top to bottom: each agent's row, and under the asking one its question
-    /// and the 8 pt that closes it.
+    /// Each agent's row, with its question and an 8 pt gap under the one that is asking.
     private var items: [Item] {
         SystemRows.hookListings(model.systemState).flatMap { listing -> [Item] in
             let agent = listing.id
@@ -234,8 +227,7 @@ private struct HookRowView: View {
             .padding(.trailing, 6)
     }
 
-    /// The switch in a 44 x 32 target; the visible switch still ends at x 540. A dimmed switch
-    /// (checking, or a command running) is not a target.
+    /// 44 x 32, the visible switch still ending at x 540. Dimmed (checking, or a command running) is no target.
     @ViewBuilder
     private func hookSwitch(_ state: HookRowModel) -> some View {
         let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
@@ -252,8 +244,7 @@ private struct HookRowView: View {
     }
 }
 
-/// When the question opens, VoiceOver moves to its text. Live only: ImageRenderer drops a view that
-/// asks for accessibility focus.
+/// Moves VoiceOver to the question's text. Live only: ImageRenderer drops a view that asks for focus.
 struct MovesVoiceOverHere: ViewModifier {
     var enabled = true
     @Environment(\.bellhopSnapshot) private var snapshot
@@ -268,8 +259,7 @@ struct MovesVoiceOverHere: ViewModifier {
     }
 }
 
-/// A question under a row ("Turn off Claude Code hooks?"), what it costs, and the two buttons.
-/// `indent` is how far in the row above puts its text.
+/// A question under a row, its cost and two buttons. `indent` is where the row above puts its text.
 private struct HookQuestionView: View {
     let prompt: TurnOffPrompt
     let ui: IslandUI
@@ -304,10 +294,8 @@ private struct HookQuestionView: View {
 
 // MARK: - Allow and Deny in Bellhop
 
-/// The second group on the Hooks page: one switch for each agent, those that can answer in the island
-/// live and the rest dimmed with their reason. It reuses the hook rows' states, its confirm line and its
-/// click guard. Without the agent's hooks only a switch that is off is dimmed and not a target: one saved
-/// on can still be turned off.
+/// One Allow and Deny switch per agent, dimmed with a reason where the island cannot answer. Without the
+/// agent's hooks only a switch that is off is dimmed: one saved on can still be turned off.
 private struct ApprovalGroup: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -359,7 +347,6 @@ private struct ApprovalSwitchRow: View {
     let model: SettingsModel
     let ui: IslandUI
     let place: RowPlace
-    /// The question is open under this row: the hairline waits for the end of it.
     let asking: Bool
 
     private var name: String { SystemRows.name(agent, in: model.systemState.roster) }
@@ -414,7 +401,6 @@ private struct ApprovalSwitchRow: View {
         }
     }
 
-    /// The switch in a 44 x 32 target, as on the hook rows. A dimmed switch is not a target.
     @ViewBuilder
     private func approvalSwitch(_ state: HookRowModel, answer: ApprovalAnswer?) -> some View {
         let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
@@ -688,7 +674,6 @@ private struct ShortcutCaps: View {
 
 // MARK: - About
 
-/// The app, updates, project links and licence, then Quit.
 struct SettingsAboutPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -855,8 +840,7 @@ struct SettingsAboutPage: View {
     }
 }
 
-/// The app's own icon in its own colours, 40 pt. Snapshots and tests run without a bundle, so they
-/// draw a bell on a tile instead.
+/// Snapshots and tests have no bundle, so they draw a bell on a tile.
 private struct AboutIcon: View {
     @Environment(\.bellhopSnapshot) private var snapshot
 

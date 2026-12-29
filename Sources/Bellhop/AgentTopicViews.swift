@@ -5,8 +5,7 @@ import SwiftUI
 
 // MARK: - A row that grows
 
-/// A group's row that is as tall as what it holds, and never shorter than the kit's row: an
-/// explanation wraps and the row grows, and the type never shrinks.
+/// Grows with wrapping text, never shrinking the type, and is never shorter than the kit's row.
 struct AgentsBlockRow<Content: View>: View {
     var place: RowPlace = .only
     var hot = false
@@ -226,8 +225,7 @@ struct AgentsRowMark: View {
 
 // MARK: - Topic rows
 
-/// A setting on a topic page: name and value, its explanation, and at the right the chevron of its
-/// page or its switch. The row opens the setting's page; a switch is a target of its own on top.
+/// A setting on a topic page. The row opens its page, and a switch on top is a target of its own.
 struct AgentsTopicRowView: View {
     let item: AgentTopicRow
     let harness: AgentHarness
@@ -270,8 +268,8 @@ struct AgentsTopicRowView: View {
 
     var body: some View {
         if let on = switchOn {
-            // The switch sits over the row, not in it, so VoiceOver finds two elements and each
-            // target keeps its own frame.
+            // Over the row, not in it: VoiceOver finds two elements and each target
+            // keeps its own frame.
             opening.overlay(alignment: .trailing) { toggle(on: on).padding(.trailing, SettingsGrid.pad - 6) }
         } else {
             opening
@@ -480,8 +478,7 @@ struct AgentsTopicPageView: View {
         }
     }
 
-    /// One group: the rows top to bottom, and under the one that asks its question and the 8 pt that
-    /// close it.
+    /// One group's rows, each open question under its row with the 8 pt that closes it.
     private func group(_ lines: [Line], page: AgentTopicPage? = nil) -> some View {
         let all = lines.flatMap { line -> [Line] in
             if case .setting(let item) = line, model.question?.row == item.id { return [line, .question, .pad] }

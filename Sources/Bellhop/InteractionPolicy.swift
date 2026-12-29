@@ -52,9 +52,10 @@ enum InteractionPolicy {
         if i.shown == .collapsed { return .expand }
         guard let target = i.target else { return .none }
         if target == .open { return .expand }
-        // A settings control takes one single click. A double-click's second click lands on whatever
-        // the first one brought under the pointer (a page, a question), so it never acts; nor does any
-        // click right after the page changed. The guard also protects the gear from a click aimed at the notch.
+        // A settings control takes one click. A double-click's second click lands on whatever the first brought
+        // under the pointer, so it acts only where a repeat changes nothing more. A click just after the island
+        // opens or the page changes was aimed elsewhere, so it does not act. This also protects the gear from a
+        // click aimed at the notch.
         if case .settings(let action) = target {
             if i.clickCount > 1, !action.survivesRepeatedClicks { return .none }
             if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
@@ -223,7 +224,6 @@ struct PeekClock {
     }
 }
 
-/// What a collapsed-island peek currently announces: a live session or an external signal.
 enum PeekSubject: Hashable, Sendable {
     case session(String)
     case external(ExternalNoticeKey)
@@ -304,8 +304,6 @@ enum PeekPolicy {
         return !coalescing
     }
 
-    /// Chooses the highest-priority peek subject across notable sessions and alert-eligible
-    /// external notices, returning `nil` whenever `approvalBlocking` is `true`.
     static func selectSubject(
         sessions: [AgentSession],
         externalNotices: [StoredExternalNotice],
@@ -372,11 +370,9 @@ enum PeekPolicy {
         Set(sessions.filter { $0.phase == .attention || $0.phase == .error }.map(\.id)).count
     }
 
-    // What a peek covers. A peek series starts when the island, collapsed, shows its first alert;
-    // `since` is when that alert began. Another alert belongs to the series only if it began at
-    // or after `since` ("fresh"). One that was already waiting then has been announced, or sits
-    // in the list, so it neither comes back when the shown alert resolves nor adds to the
-    // header's count. Both the re-peek and the count use this one rule.
+    // A peek series starts when the collapsed island shows its first alert, which began at `since`. Only alerts
+    // that began at or after it ("fresh") are peeked again or added to the header's count. Older ones have been
+    // announced or sit in the list.
 
     static func isAlert(_ s: AgentSession) -> Bool { s.phase == .attention || s.phase == .error }
 

@@ -14,19 +14,15 @@ permissions:
   contents: read
 
 concurrency:
-  # The nightly run gets its own group, so it never cancels (or is cancelled by) a push run. Pushes to
-  # main share one group and leave the running run alone: GitHub holds one pending run, which a later
-  # arrival replaces. Merges that land close together then cost fewer macOS runs, and a newer push
-  # stops no run part way. Arrival order is not guaranteed; the nightly run is the backstop.
+  # The nightly run has its own group, so it neither cancels nor is cancelled by a push run. Pushes to main
+  # share one and never stop the running run: GitHub holds one pending run, which a later arrival replaces.
+  # Arrival order is not guaranteed, and the nightly is the backstop.
   group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || 'main' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
-  # Decides whether the macOS suite is needed. The suite jobs below are skipped, not removed, for a
-  # docs-only PR, and so is `test`, which carries the required check name: a job skipped by its `if:`
-  # reports success, so the check still passes, which a `paths-ignore` filter on the trigger would not
-  # do (the check would stay pending). This decision never skips the suite for anything that is not a PR
-  # (a push to main, the nightly run).
+  # The suite jobs are skipped by `if:` for a docs-only PR, as is `test`, the required check: GitHub reports
+  # such a skip as success, where a `paths-ignore` filter would leave the check pending. Only a PR can skip.
   changes:
     name: Which checks apply
     runs-on: ubuntu-latest
@@ -58,28 +54,23 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # This step runs the PR's own copy of scripts/ci-changes.sh, so a PR could edit it to
-          # print code=false. A change to the decision scripts or to anything under .github/ is code
-          # whatever the script would say, and this check does not read the script. A `git diff`
-          # that fails also counts as a change.
+          # This runs the PR's own copy of ci-changes.sh, which could be edited to print code=false. So a change to the
+          # decision scripts or .github/ counts as code without reading the script, as does a failing `git diff`.
           if ! git diff --quiet 'HEAD^1' HEAD -- scripts/ci-changes.sh scripts/test-ci-changes.sh .github; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # A failure here fails the job with no output, and the suite jobs run on a failed `changes`.
-          # The script also writes runner_tests. The early exits above write none, which runs every
-          # stage: only the word false leaves any out.
+          # A failure here fails the job with no output, and the suite runs on a failed `changes`. The script also
+          # writes runner_tests. Without it every stage runs, as only the word false leaves any out.
           scripts/ci-changes.sh --diff 'HEAD^1' HEAD | tee -a "$GITHUB_OUTPUT"
 
-  # The suite, split over two macOS jobs: the account has few macOS slots, and the Swift tests are the
-  # longest part however the rest is divided. Each job runs one group of scripts/test.sh, and the two
-  # groups together are its `mac` group.
+  # Two macOS jobs, as the account has few macOS slots and the Swift tests are the longest part. Their groups
+  # make up scripts/test.sh's `mac`.
   parts:
     name: ${{ matrix.name }}
     needs: changes
-    # !cancelled() instead of success(): the suite also runs when `changes` failed, so a broken
-    # decision can never skip it. Only a successful `changes` that said code=false skips it, on a
-    # pull request: an empty output, and every event other than a pull request, run the suite.
+    # !cancelled(), not success(): a failed `changes` must not skip the suite. Only a successful one that said
+    # code=false on a pull request does.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: macos-26
     # Generous, because time spent waiting for a macOS runner has cancelled jobs before a
@@ -89,8 +80,8 @@ jobs:
       # One part's failure says nothing about the others, and each is wanted.
       fail-fast: false
       matrix:
-        # minutes is the limit of the part's "Run tests" step. The longest hosted times are about 19
-        # minutes for the Swift tests, and 15 for the hook and script stages, runner stages included.
+        # minutes limits "Run tests" and must cover the longest hosted run plus the run guard's 300 s of silence
+        # (scripts/test-ci-workflows.sh checks it against measured times).
         include:
           - group: unit
             name: Swift tests
@@ -114,12 +105,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache SwiftPM downloads
-        # Only SwiftPM's shared download cache (the Sparkle source clone and its binary artifact),
-        # moved out of HOME with --cache-path because scripts/test.sh runs under a throwaway HOME.
-        # SwiftPM checks a cached binary artifact against the checksum in Sparkle's manifest, and
-        # this cache holds no build products: .build is never cached, so a stale binary cannot come
-        # from it. The key changes with the Swift and Xcode versions and with the pinned
-        # dependencies; there is no restore-keys fallback to an older entry.
+        # Only SwiftPM's download cache, out of HOME because test.sh runs under a throwaway one. It holds no build
+        # products (.build is never cached) and SwiftPM checks binary artifacts against Sparkle's checksums. The key
+        # changes with Swift, Xcode and the pins, with no restore-keys fallback.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/swiftpm-cache
@@ -137,15 +125,9 @@ jobs:
       - name: Run tests
         # !cancelled() so that a failed release build does not hide the stages' result.
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        # `mac` is every stage except the three Linux-portable ones, which "Static checks" runs
-        # (`scripts/test.sh portable`). A pull request that changes nothing the test-entry and
-        # hang-guard stages read leaves those two out; a push to main, the nightly run and a
-        # `changes` job that did not succeed or did not say runner_tests=false run them.
-        # A hang fails this step and the log is kept. The run guard stops a stage after 300 s of
-        # silence and names what hung, and the limit leaves room for the part's longest run and that,
-        # so the guard's report reaches the log before the limit cuts it off. bash runs with
-        # pipefail, so the step still fails when scripts/test.sh does, even though its output goes
-        # through tee.
+        # test-entry and hang-guard are left out only on a pull request that changes nothing they read. The run
+        # guard stops a silent stage after 300 s and names what hung, and the step limit leaves room for that
+        # report. bash's pipefail keeps the step failing through tee.
         timeout-minutes: ${{ matrix.minutes }}
         shell: bash
         env:
@@ -177,8 +159,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # The group keeps the parts' names apart, and the attempt number keeps a name unique when a
-          # failed run is re-run.
+          # Unique for each part and each re-run attempt.
           name: ci-logs-${{ matrix.group }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/test.log
@@ -186,9 +167,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The required check. GitHub counts a skipped required check as success, so this job is skipped only
-  # for a docs-only PR, like the parts. always() and not !cancelled(): in a cancelled run, or after a
-  # part failed, it must run and fail.
+  # The required check. A skipped one counts as success, so it is skipped only for a docs-only PR. always(),
+  # not !cancelled(): in a cancelled run or after a failed part it must run and fail.
   test:
     name: Swift and hook tests
     needs: [changes, parts]
@@ -206,14 +186,10 @@ jobs:
             exit 1
           fi
 
-  # One GitHub issue per ongoing nightly failure: the first failed nightly opens it, later failed
-  # nightlies comment on it, and the next green nightly comments and closes it. It runs on Linux, so a
-  # macOS runner shortage never blocks the report, and it keys off the macOS jobs' own result: the
-  # `test` job turns `cancelled` into a failure. A cancelled job says nothing about the code (a lost
-  # runner can be reported that way) and touches no issue. The re-run workflow only retries
-  # runs where no runner was assigned, never one where a macOS job ran steps and failed.
-  # actions: read lets it read the run's jobs to name the failing step; issues: write is the one write
-  # scope. No checkout and no third-party action: bash, gh and jq only, with context passed through env.
+  # One issue per ongoing nightly failure, on Linux so a macOS runner shortage cannot block it. It keys off the
+  # macOS jobs' own result: `cancelled` can be a lost runner and says nothing about the code, so it touches no
+  # issue, and `test` would turn it into a failure. actions: read names the failing step, issues: write is the
+  # only write scope. No checkout or third-party action, and context is passed through env.
   nightly-report:
     name: Nightly failure report
     needs: [parts]
@@ -244,11 +220,9 @@ jobs:
               ;;
           esac
 
-          # No --search: the search index can lag and hide the issue, which would open a duplicate.
-          # Only the Actions bot's own issue counts: a public repo lets anyone open an issue with this
-          # title, and the nightly must not comment on, or close, that one. gh prints the bot as
-          # app/github-actions, github-actions[bot] or github-actions, depending on its version. A
-          # failing gh fails the step (pipefail), so a lookup error never opens a duplicate.
+          # No --search: the index can lag and open a duplicate. Only the Actions bot's issue counts, since anyone can
+          # open one with this title on a public repo. gh spells the bot app/github-actions, github-actions[bot] or
+          # github-actions by version. pipefail keeps a failed lookup from opening a duplicate.
           # shellcheck disable=SC2016 # `$t` is a jq variable
           open_issue="$(gh issue list --state open --limit 100 --json number,title,author \
             | jq -r --arg t "$TITLE" '.[] | select(.title == $t and .author.is_bot == true and (.author.login | test("^(app/)?github-actions(\\[bot\\])?$"))) | .number' \
@@ -264,11 +238,8 @@ jobs:
             exit 0
           fi
 
-          # Jobs and steps that failed, timed out or were cancelled. A failed job with no such step is
-          # named with "unknown". This job is still in progress (null conclusion) and skipped or
-          # successful steps have nothing to report. The `Swift and hook tests` job only repeats that a
-          # macOS job did not pass, so it is left out. Naming the step is a convenience: a lookup that
-          # fails must not stop the report.
+          # Names failed, timed-out or cancelled jobs and steps. `Swift and hook tests` is left out, as it only
+          # repeats the macOS result. A failed lookup must not stop the report.
           # shellcheck disable=SC2016 # `$job` and `$steps` are jq variables
           failing="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" 2>/dev/null | jq -r '
             .jobs[] | select(.name != "Swift and hook tests")

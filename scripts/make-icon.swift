@@ -1,12 +1,9 @@
 #!/usr/bin/env swift
-// Renders Bellhop's app icon and packs it into Resources/AppIcon.icns (+ docs/icon-preview.png).
+// Renders Bellhop's app icon into Resources/AppIcon.icns and docs/icon-preview.png.
 //   swift scripts/make-icon.swift
 //
-// Kyoto dusk gradient + digits texture (the "needs you" palette), a black notch hanging
-// from the top edge, a row of three tiny state tiles (working / needs you / your turn)
-// and one orange pulse dot. The rule is by pixel size, not by iconset name: up to 64 px drops
-// the digits, tiles and halo (so 32@2x is clean too); up to 32 px (16, 16@2x, 32) also enlarges the
-// notch and dot. Either way only gradient, notch and orange dot remain. 128 px and up are the full design.
+// Detail depends on the pixel size (32@2x counts as 64 px): up to 64 px drops the digits, tiles and halo, and up to
+// 32 px also enlarges the notch and dot.
 
 import AppKit
 import CoreGraphics
@@ -64,7 +61,6 @@ func render(_ px: Int) -> CGImage {
     let tiny = px <= 32
     let small = px <= 64
 
-    // Drop shadow.
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: 12), blur: 24, color: rgb(0x000000, 0.45))
     ctx.addPath(shape); ctx.setFillColor(rgb(0x0A1633)); ctx.fillPath()

@@ -1,6 +1,5 @@
 import Foundation
 
-/// Pure socket path construction inside a Bellhop support directory.
 public enum SocketPaths: Sendable {
     public static let eventSocketName = "bellhop.sock"
     public static let externalSocketName = "external.sock"

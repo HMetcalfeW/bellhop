@@ -45,9 +45,9 @@ public struct UsageReading: Codable, Equatable {
         directory.appendingPathComponent("agy-disabled")
     }
 
-    /// The reading in `file`, or nil when the marker exists. A symlink, a file that is not an owner-only
-    /// regular file of at most 4 KB, or one owned by someone else is refused: another process of the
-    /// user could have put it there.
+    /// Nil when the marker exists, or for a symlink, a non-regular or over-4 KB file, one with group or
+    /// other permissions, or one another user owns. None of this stops another process of this user,
+    /// which can write a file that passes.
     private static func read(file: String, disabled: URL, in directory: URL) -> Self? {
         let url = directory.appendingPathComponent(file)
         guard !FileManager.default.fileExists(atPath: disabled.path) else { return nil }

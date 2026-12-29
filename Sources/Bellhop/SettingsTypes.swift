@@ -60,7 +60,6 @@ enum SettingsRoute: Equatable {
 }
 
 extension RootRowKind {
-    /// The page a root row opens.
     var route: SettingsRoute {
         switch self {
         case .sounds: .main
@@ -135,7 +134,6 @@ enum SettingsAction: Hashable {
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
     case clipControl(ClipAdjustment), playDraft, saveDraft
-    // The menu.
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
     case agents(AgentsAction)
@@ -168,13 +166,9 @@ enum SettingsAction: Hashable {
         }
     }
 
-    /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
-    /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
-    /// scrolls with the songs, so `.libraryPlaylists` is a row. `.libraryAction` is a row too: its
-    /// blocked-state button sits inside the clipped list region (`PickerList`). The Hooks page scrolls
-    /// as a whole, so its switches, questions and Repair buttons are in the list too, and so does the
-    /// configured Phone page, whose controls `PhoneSettingsAction.inList` names. The Sounds sections
-    /// scroll under the two master rows. General, Usage & Costs and About scroll as a whole.
+    /// True for rows of a scrolling list, so one scrolled out of view cannot be clicked. That includes buttons
+    /// and questions inside a page that scrolls (such as Hooks or Phone) or a list (`PickerList`). The gear,
+    /// Back and tabs are not.
     var inList: Bool {
         switch self {
         case .previewPicker(.defaultSound): false
@@ -209,9 +203,8 @@ enum SettingsAction: Hashable {
         }
     }
 
-    /// A row the arrow keys reach: a menu row, a slot row, a switch row, a Hooks row, a list row or
-    /// an action row. The Back disc, the segments, "Repair", links and buttons are reached by the
-    /// pointer and by accessibility, not by the arrows.
+    /// True for most actions in `keyRows`, which decides what the arrow keys reach. The clip editor's controls
+    /// and the Smart Titles key and command buttons are in `keyRows` too, yet false here.
     var isRow: Bool {
         switch self {
         case .openPage, .appearance, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
@@ -249,7 +242,6 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    /// Include the gaps between groups.
     static let root = SettingsMetrics.pageInset + CGFloat(RootRowKind.allCases.count) * SettingsMetrics.playRowHeight
         + CGFloat(RootRowKind.groups.count - 1) * rootGroupGap + SettingsMetrics.pageFoot
     static let rootGroupGap: CGFloat = 16
@@ -267,10 +259,7 @@ enum SettingsLayout {
     }
     /// How many lines the standing footer under the Allow and Deny group takes at the page's width.
     static let approvalFooterLines = 2
-    /// The Hooks page's content: a row for each hook listing, the Allow and Deny group (its header and
-    /// a row for each approval listing), the room of an open question, and a footer paragraph of the
-    /// given line counts, each 6 pt under the one before. A line is the footer's 11 pt text and its
-    /// 2 pt spacing. The page shows at most `full` of it and scrolls the rest.
+    /// `footerLines` is each footer paragraph's line count (11 pt text, 2 pt spacing). The page shows at most `full`.
     static func hooks(question: CGFloat, footerLines: [Int], hookRows: Int, approvalRows: Int) -> CGFloat {
         let hooks = CGFloat(hookRows) * hookRowHeight
         let group = SettingsMetrics.sectionGap + SettingsMetrics.sectionHeaderHeight
@@ -278,10 +267,8 @@ enum SettingsLayout {
         let footers = footerLines.reduce(CGFloat(0)) { $0 + footerGap + CGFloat($1) * footerLineHeight }
         return SettingsMetrics.pageInset + hooks + group + question + footers + SettingsMetrics.pageFoot
     }
-    /// A row on the Hooks page.
     static let hookRowHeight: CGFloat = 48
-    /// A question's room under a row, with the 8 pt that closes it. "Turn off ... hooks?" fits one
-    /// line of consequence; the Allow and Deny question's takes two.
+    /// A question under a row plus the 8 pt that closes it. The Allow and Deny consequence takes two lines.
     static let hookQuestion: CGFloat = hookRowHeight + 8
     static let approvalQuestionRow: CGFloat = 60
     static let approvalQuestion: CGFloat = approvalQuestionRow + 8
@@ -319,8 +306,7 @@ enum SettingsLayout {
     }
     /// The configured Phone page's content height with two agent rows in its "Alert me when" group.
     private static let phoneConfiguredTwoAgents: CGFloat = 488
-    /// The configured Phone page's content: each agent row beyond the first two adds one row's height.
-    /// The page shows at most `full` of it and scrolls the rest.
+    /// Content height: the page shows at most `full` of it and scrolls the rest.
     static func phoneConfigured(agentRows: Int) -> CGFloat {
         phoneConfiguredTwoAgents + CGFloat(agentRows - 2) * SettingsMetrics.playRowHeight
     }

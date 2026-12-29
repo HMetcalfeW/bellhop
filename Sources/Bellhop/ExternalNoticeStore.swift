@@ -2,8 +2,7 @@ import BellhopSupport
 import Foundation
 import Observation
 
-/// One active notice stored in `ExternalNoticeStore`, paired with its source, insertion order,
-/// and asynchronously resolved `worktree` path.
+/// An active notice. `resolvedWorktree` is filled in later, off the main thread.
 struct StoredExternalNotice: Equatable, Hashable, Sendable {
     let source: String
     let notice: ExternalNotice
@@ -27,13 +26,10 @@ struct ExternalAlertEvent: Equatable, Hashable, Sendable {
     let generation: UInt64
 }
 
-/// Thread-safe, level-triggered external notice state machine publishing a coalesced `@MainActor`
-/// snapshot of active notices.
-///
-/// All mutable tables live behind `lock`, expiry uses a non-decreasing monotonic wall clock,
-/// `applySnapshot` validates all capacity constraints atomically before mutating state, and every
-/// mutation, UI flush, alert callback, and async `worktree` enrichment is fenced by
-/// `listenerGeneration`.
+/// Level-triggered store of external notices, publishing a coalesced `@MainActor` snapshot. Mutable tables
+/// live behind `lock`, expiry uses a clock that never goes back, and every change from the socket, flush,
+/// alert and `worktree` lookup is checked against `listenerGeneration`. The user's dismissal and the
+/// expiry sweep are checked only when given a generation, and the app gives none.
 @Observable
 final class ExternalNoticeStore: @unchecked Sendable {
     typealias FlushScheduler = (_ delay: TimeInterval, _ fire: @escaping @Sendable () -> Void) -> () -> Void
@@ -115,7 +111,6 @@ final class ExternalNoticeStore: @unchecked Sendable {
         let token: UInt64
     }
 
-    /// Published snapshot of active notices, mutated strictly on `@MainActor`.
     @MainActor private(set) var notices: [StoredExternalNotice] = []
 
     @ObservationIgnored private let lock = NSLock()
@@ -182,8 +177,8 @@ final class ExternalNoticeStore: @unchecked Sendable {
         cancelFlush?()
     }
 
-    /// Alert callback invoked via `deliverMain` (fenced by `listenerGeneration`) for each newly
-    /// alerted notice admitted by the alert rate limiter.
+    /// Called through `deliverMain` for each new alert the rate limiter admits, while its generation is
+    /// current.
     var onAlert: (@Sendable (ExternalAlertEvent) -> Void)? {
         get { lock.withLock { _onAlert } }
         set { lock.withLock { _onAlert = newValue } }
@@ -208,8 +203,7 @@ final class ExternalNoticeStore: @unchecked Sendable {
         lock.withLock { advanceClockLocked() }
     }
 
-    /// Returns the monotonic effective Unix clock only when the store is enabled and `generation`
-    /// matches `listenerGeneration`; otherwise returns `nil` without advancing the clock.
+    /// nil, without advancing the clock, unless the store is enabled and `generation` is current.
     func effectiveNowIfActive(generation: UInt64) -> Int64? {
         lock.withLock {
             guard enabled, generation == listenerGeneration else { return nil }
@@ -252,8 +246,7 @@ final class ExternalNoticeStore: @unchecked Sendable {
         }
     }
 
-    /// Enables ingestion under a fresh listener generation and schedules an immediate `@MainActor`
-    /// snapshot sync fenced by the new generation.
+    /// Enables ingestion under a new generation and schedules a snapshot sync.
     @discardableResult
     func activate() -> UInt64 {
         let (gen, cancelOldFlush): (UInt64, (() -> Void)?) = lock.withLock {
@@ -269,8 +262,8 @@ final class ExternalNoticeStore: @unchecked Sendable {
         return gen
     }
 
-    /// Disables ingestion under a fresh listener generation, immediately clears all in-memory
-    /// tables and pending worktree enrichment jobs, and schedules an immediate `@MainActor` clear.
+    /// Disables ingestion under a new generation, clears every table and pending job, and schedules a
+    /// clear.
     @discardableResult
     func deactivate() -> UInt64 {
         let (gen, cancelOldFlush): (UInt64, (() -> Void)?) = lock.withLock {
@@ -293,7 +286,6 @@ final class ExternalNoticeStore: @unchecked Sendable {
         return gen
     }
 
-    /// Starts a background periodic expiry sweep while external signals are active.
     func startHousekeeping(interval: TimeInterval = ExternalNoticeStore.defaultHousekeepingInterval) {
         let clamped = max(1, min(interval.isNaN ? Self.defaultHousekeepingInterval : interval, 3_600))
         let existing: DispatchSourceTimer? = lock.withLock {
@@ -310,7 +302,6 @@ final class ExternalNoticeStore: @unchecked Sendable {
         existing?.cancel()
     }
 
-    /// Stops the periodic expiry sweep timer, if running.
     func stopHousekeeping() {
         let timer: DispatchSourceTimer? = lock.withLock {
             let t = housekeepingTimer
@@ -320,7 +311,7 @@ final class ExternalNoticeStore: @unchecked Sendable {
         timer?.cancel()
     }
 
-    /// Handles a non-allocating `ping` frame. Never reserves a `knownSources` slot.
+    /// A ping never takes a `knownSources` slot.
     func handlePing(source: String, generation: UInt64) -> ExternalWireAck {
         let (ack, flushReq): (ExternalWireAck, FlushRequest?) = lock.withLock {
             guard enabled, generation == listenerGeneration else {
@@ -340,8 +331,7 @@ final class ExternalNoticeStore: @unchecked Sendable {
         return ack
     }
 
-    /// Applies one level-triggered `snapshot` for `source` with 100% atomic pre-commit capacity
-    /// validation before mutating any table.
+    /// Applies one source's `snapshot`. Every capacity check passes before the snapshot changes a table.
     func applySnapshot(source: String, notices incoming: [ExternalNotice], generation: UInt64) -> ExternalWireAck {
         let result: (ack: ExternalWireAck, flush: FlushRequest?, alerts: [ExternalAlertEvent], jobs: [PendingWorktreeJob]) =
             lock.withLock {
@@ -370,7 +360,6 @@ final class ExternalNoticeStore: @unchecked Sendable {
                     }
                 }
 
-                // Filter out expired notices and notices dismissed by the user for this (id, event_id).
                 let sourceDismissed = dismissed[source] ?? [:]
                 let surviving = incoming.filter { notice in
                     guard notice.expiresAtUnix > currentNow else { return false }
@@ -378,8 +367,7 @@ final class ExternalNoticeStore: @unchecked Sendable {
                     return sourceDismissed[key] == nil
                 }
 
-                // Empty-snapshot source conservation: do not allocate a knownSources slot for an
-                // unknown source whose snapshot has no surviving notices.
+                // An unknown source with no surviving notices takes no `knownSources` slot.
                 if knownSources[source] == nil && surviving.isEmpty {
                     let flush = prunedActive ? reserveCoalescedFlushLocked(generation: generation) : nil
                     return (.snapshotOK(accepted: 0), flush, [], [])
@@ -549,9 +537,8 @@ final class ExternalNoticeStore: @unchecked Sendable {
         return result.ack
     }
 
-    /// Removes one active notice on explicit user dismissal and records `(id, event_id)` in
-    /// `dismissed[source]` so subsequent snapshots do not re-show it while unexpired. Produces zero
-    /// alerts.
+    /// The user's dismissal. `(id, event_id)` is remembered, so later snapshots do not show it again while
+    /// it is unexpired. Raises no alert.
     @discardableResult
     func dismiss(source: String, id: String, generation: UInt64? = nil, receivedOrder: UInt64? = nil) -> Bool {
         let (removedNotice, syncGeneration, cancelOldFlush): (Bool, UInt64?, (() -> Void)?) = lock.withLock {
@@ -595,8 +582,6 @@ final class ExternalNoticeStore: @unchecked Sendable {
         return removedNotice
     }
 
-    /// Advances the non-decreasing effective clock and prunes expired active, dismissed, and
-    /// alerted entries plus idle `>= 24 h` sources.
     func pruneExpired(generation: UInt64? = nil) {
         let flushReq: FlushRequest? = lock.withLock {
             guard enabled else { return nil }

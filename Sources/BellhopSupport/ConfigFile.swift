@@ -1,17 +1,14 @@
 import Darwin
 import Foundation
 
-/// Reading, backing up and rewriting a JSON config file that belongs to someone else (Claude's
-/// `settings.json`, Codex's `hooks.json`): the file the user edits is never replaced before a copy
-/// of it exists, and a symlinked file is written through, so the link stays.
+/// Rewrites someone else's JSON config (Claude's `settings.json`, Codex's `hooks.json`). With `.required`
+/// nothing is replaced before a copy exists. A symlink is written through, so the link stays.
 public enum ConfigFile {
     /// How many `<name>.bellhop-backup-*` files of one config file are kept.
     public static let backupsKept = 3
-    /// Upper bound on bytes read from a config file to guard against unbounded reads.
     private static let maxFileBytes = 16 * 1024 * 1024
 
-    /// `url` with any symlinks followed, including a dangling one, so a write lands on the file the
-    /// link points at and leaves the link in place.
+    /// Follows symlinks, dangling ones too, so a write lands on the target and the link stays.
     public static func resolvedTarget(_ url: URL) -> URL {
         let fm = FileManager.default
         var current = url
@@ -24,8 +21,7 @@ public enum ConfigFile {
         return current.standardizedFileURL
     }
 
-    /// The JSON object in the file at `url`. Nil when the file cannot be opened, is not a regular
-    /// file, cannot be read, or is not a JSON object; an absent or empty file is `[:]`.
+    /// Nil unless it is a regular, readable file holding a JSON object. An absent or empty file is `[:]`.
     public static func loadObject(at url: URL) -> [String: Any]? {
         let (fd, openErrno): (Int32, Int32) = url.path.withCString { path in
             let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -58,10 +54,8 @@ public enum ConfigFile {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    /// Copies `url` (the file a symlink points at, not the link) to `<name>.bellhop-backup-<stamp>`
-    /// beside it, never overwriting an earlier backup. The name comes from `BackupNames.next`; if
-    /// that name turns out to be taken (a directory that could not be listed, a case-insensitive
-    /// match, another process choosing it at the same moment), the next higher one is tried.
+    /// Copies the link's target to `<name>.bellhop-backup-<stamp>`, never overwriting. If the name turns
+    /// out taken (unlisted folder, case-insensitive match, another process), the next higher one is tried.
     @discardableResult
     public static func backUp(_ url: URL, at date: Date = Date()) -> Bool {
         let fm = FileManager.default
@@ -84,10 +78,8 @@ public enum ConfigFile {
         return false
     }
 
-    /// Deletes all but the newest `backupsKept` of Bellhop's own backups of `url`, never `keeping`
-    /// (the one just made). Only regular files named exactly `<name>.bellhop-backup-<stamp>` or
-    /// `<stamp>-<n>`, as `backUp` writes them, are touched: a file that merely looks similar, a
-    /// symlink, a directory or another file's backup stays.
+    /// Keeps the newest `backupsKept` backups, and always the one at `keeping`. Only regular files named exactly as
+    /// `backUp` names this file's backups are deleted. Lookalikes, symlinks, folders and other files' backups stay.
     private static func pruneBackups(of url: URL, keeping: URL) {
         let fm = FileManager.default
         let directory = url.deletingLastPathComponent()
@@ -105,9 +97,7 @@ public enum ConfigFile {
 
     /// Whether a failed backup stops a write.
     public enum BackupPolicy {
-        /// The file is not touched unless its backup succeeded.
         case required
-        /// The write goes ahead whether or not the backup succeeded.
         case bestEffort
     }
 
@@ -125,8 +115,7 @@ public enum ConfigFile {
         }
     }
 
-    /// Writes `object` as JSON to `url` atomically, through a symlink, after backing up the file
-    /// that is there (if any) and creating its folder (if absent). nil on success.
+    /// Atomic, through a symlink, after a backup. Creates the folder if absent. Nil on success.
     public static func writeObject(
         _ object: [String: Any], to url: URL, options: JSONSerialization.WritingOptions, backup: BackupPolicy
     ) -> WriteFailure? {

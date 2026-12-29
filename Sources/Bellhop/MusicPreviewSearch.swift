@@ -12,8 +12,8 @@ enum PreviewError: Error, Equatable {
     case offline, rateLimited, http(Int), badResponse, badHost, tooLarge
 }
 
-/// Searches Apple's catalog for previews. Requests carry only the search term and fixed
-/// parameters: no identifiers, no `country`, no cookies, no cache.
+/// Searches Apple's catalog. Requests carry only the term and fixed parameters: no identifiers,
+/// `country`, cookies or cache.
 struct MusicPreviewSearch {
     static let maxTermLength = 200
     static let maxDownloadBytes = 4 * 1024 * 1024

@@ -2,10 +2,9 @@ import BellhopSupport
 import Foundation
 import Observation
 
-// Which open sessions still run on settings that changed, which of them may be restarted now, and the
-// state of each restart. Pure rules, a tracker of the changes and the model the Agents page reads.
-// Nothing here signals a process, opens a terminal or reads the session store: the stop, the resume,
-// the preflight and the store's rows come in through the seams of `SessionRestartModel`.
+// Which open sessions still run on the settings from before a change, which may be restarted now, and the state of
+// each restart. Nothing here signals a process, opens a terminal or reads the session store: those come in through
+// the seams of `SessionRestartModel`.
 
 // MARK: - Rules
 
@@ -22,8 +21,8 @@ enum RestartRules {
         }
     }
 
-    /// When the session's process started: the clock a settings read is compared with. Without a
-    /// record the session's first event stands in, which is later, so it errs toward "not stale".
+    /// When the session's process started, which is when it read its settings. Without a record the
+    /// session's first event stands in, which is later, so it errs toward "not stale".
     static func processStart(of session: AgentSession, context: RestartContext?) -> Date {
         context?.processStart ?? session.startedAt
     }
@@ -50,10 +49,9 @@ enum RestartRules {
         return p
     }
 
-    /// Whether one session may be restarted now. It runs at the render, at the click and again just
-    /// before the signal, so the three never disagree about what idle means. `otherRestart` is true
-    /// while a different session's restart is stopping or resuming. `canResume` is the descriptor's
-    /// answer, a seam so a test can stand in for an agent that cannot resume.
+    /// Runs at the render, at the click and again just before the signal, so the three agree on what idle
+    /// means. `otherRestart` is true while another session's restart is stopping or resuming. `canResume` is
+    /// a test seam.
     static func verdict(_ s: AgentSession, now: Date, context: RestartContext?, otherRestart: Bool = false,
                         canResume: (AgentID) -> Bool = { $0.support(.resume).isAvailable }) -> Verdict {
         if otherRestart { return .busy(.otherRestart) }
@@ -86,11 +84,11 @@ enum RestartRules {
         return !(originator.hasPrefix("codex_exec") || originator.hasPrefix("codex-exec"))
     }
 
-    /// Whether the store still ties the process the stop resolved to this session, right now: it is not
-    /// one a sweep says moved on to another thread or belongs to another row, it is the row's pin when
-    /// there is one, and it is the row's recorded pid, start and terminal when the row has them (every
-    /// Claude row, and a Codex row bound to its TUI). The stop read the process table off the main
-    /// thread, so the store may have learned something since.
+    /// Whether the store still ties the resolved process to this session. The process must not have moved on or
+    /// belong to another row. It must be the row's pin if the row has one. It must also match the row's recorded
+    /// pid, start and terminal where the row has them (every Claude row, and a Codex row bound to its TUI). Asked
+    /// again because the stop reads the process table off the main thread, and the store may have learned more
+    /// since.
     static func ownsProcess(_ target: StopTarget, of s: AgentSession, context: RestartContext?) -> Bool {
         guard let context else { return false }
         func isTarget(_ id: CodexTerminals.Identity) -> Bool {
@@ -114,7 +112,7 @@ enum RestartRules {
         }
     }
 
-    /// The idle rows of the table. Each one names why, and the order puts the most specific first.
+    /// Whether the session is idle, and if not, why, with the most specific reason first.
     private static func idleVerdict(_ s: AgentSession, now: Date) -> Verdict {
         if s.attention != nil || s.phase == .attention { return .busy(.needsYou) }
         if !s.awaitedAgentCalls.isEmpty { return .busy(.working) }
@@ -230,8 +228,9 @@ final class SessionRestartModel {
         var resumeToken = 0
     }
 
-    /// How long a resume may take before the row stops waiting for it. `JumpIO.run` has no timeout of
-    /// its own, and a hung `osascript` would otherwise leave the row undismissable and block every other.
+    /// How long a resume may take before the row stops waiting, so one that never answers cannot leave the
+    /// row undismissable and block every other restart. The live commands time out on their own, and this
+    /// covers the rest of the chain.
     static let resumeTimeout: TimeInterval = 30
 
     /// The session as it was at the click. The store removes a row when its process exits, so the
@@ -540,8 +539,8 @@ final class SessionRestartModel {
             attempt.progress = issue.map { .failed(.resume($0)) } ?? .done
             attempts[id] = attempt
         }
-        // Known limit: the call it gives up on may still finish, and a late success followed by Resume Again
-        // could open a second Terminal window. The run has no timeout of its own to cancel.
+        // Known limit: giving up does not cancel the resume call, which returns nothing to cancel it with. It may
+        // still finish, and a late success followed by Resume Again could open a second Terminal window.
         after(Self.resumeTimeout) { [weak self] in
             guard let self, var attempt = attempts[id], attempt.progress == .resuming, attempt.resumeToken == token
             else { return }
@@ -574,9 +573,9 @@ private extension RestartProgress {
         }
     }
 
-    /// The row of a stop that asked and was not obeyed in time stays when the session leaves: the process
-    /// did get the request, and exiting late is the end state the owner asked for, so the way on is to
-    /// resume it. (While the session is still listed, Restart tries again.)
+    /// A stop that was not obeyed in time keeps its row when the session leaves: the process got the request
+    /// and a late exit is what the owner asked for, so the way on is to resume. While the session is still
+    /// listed, Restart tries again.
     var keepsRowWhenSessionLeaves: Bool {
         keepsRowAfterEnd || self == .failed(.didNotExit)
     }

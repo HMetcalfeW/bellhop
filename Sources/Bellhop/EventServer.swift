@@ -4,9 +4,8 @@ import Foundation
 
 /// Listens on a Unix socket for hook envelopes. One connection carries one JSON event.
 ///
-/// All socket lifecycle, accept flow control, non-blocking client reads, read deadlines, and
-/// teardown run on one serial I/O queue; JSON decoding runs one head frame at a time off that
-/// queue and delivers decoded dictionaries asynchronously to the main queue in accept order.
+/// Socket work runs on one serial I/O queue. Decoding runs off it, one head frame at a time, and delivers to the
+/// main queue in accept order.
 final class EventServer {
     struct Failure: Error { let call: String; let code: Int32 }
 
@@ -161,9 +160,8 @@ final class EventServer {
         return seconds.isNaN ? shortest : min(max(seconds, shortest), longest)
     }
 
-    /// `readTimeout` as the kernel's receive timeout. A zero `timeval` means no timeout at all and an invalid one is
-    /// ignored, so the value is clamped to between a microsecond and a day (NaN counts as the shortest): a bad
-    /// value can only make the timeout short, never remove it. `tv_usec` is always in 0..<1_000_000.
+    /// The kernel takes a zero `timeval` as no timeout and ignores an invalid one, so the value is clamped: a bad
+    /// one can only make the timeout short. `tv_usec` stays in 0..<1_000_000.
     static func receiveTimeout(_ seconds: TimeInterval) -> timeval {
         let bounded = clampedTimeout(seconds)
         let whole = bounded.rounded(.down)
@@ -194,11 +192,11 @@ final class EventServer {
             guard let addr = UnixSocketAddress(path: path) else { throw closeListenerLocked("path", ENAMETOOLONG) }
             guard addr.bind(listener) == 0 else { throw closeListenerLocked("bind", errno) }
             afterBind?()
-            // Narrowed by name without following a link, and checked, before anything listens: a socket
-            // that is not the one just bound, or is still wider than owner-only, is never listened on.
-            // The one exception: this socket carries every hook event, so a filesystem that cannot change
-            // the mode is accepted when the owner-only directory around the socket keeps others out.
-            // Every connection is still checked for the owner's uid when it is accepted.
+            // Narrowed by name (no link following) and checked before anything listens: anything at the path
+            // that is not a socket of ours, or is wider than owner-only, stops the start. One exception: a filesystem
+            // that cannot change the mode is accepted when the owner-only directory keeps others out. The
+            // exception is there because this socket carries every hook event. Every accepted connection is still
+            // checked for the owner's uid.
             let identity: SocketSecurity.Identity
             do {
                 let narrowed = try SocketSecurity.narrowAndVerifyRelyingOnDirectory(
@@ -241,8 +239,7 @@ final class EventServer {
         }
     }
 
-    /// Stops accepting, cancels active reads and deadlines, unlinks only the socket this server
-    /// bound, and closes every descriptor. Idempotent and safe from `@MainActor` or the I/O queue.
+    /// Unlinks only the socket this server bound. Idempotent, and safe from `@MainActor` or the I/O queue.
     func stop() {
         let waitList: [DispatchSemaphore] = onIOQueueSync {
             let wasActive = running || acceptSource != nil || fd >= 0 || !connections.isEmpty
@@ -362,9 +359,8 @@ final class EventServer {
         observer(snapshotLocked())
     }
 
-    /// Symmetrically updates head reader, non-head readers, and accept source after any byte,
-    /// connection, or decode state transition. The head reader is always allowed to make progress
-    /// using `headReserve` so head-of-line deadlock cannot occur.
+    /// Pauses or resumes non-head readers and accepting. The head reader always runs, using `headReserve`, so it
+    /// cannot deadlock the queue.
     private func reevaluateFlowControlLocked() {
         guard running, !useSerialFallback else { return }
 
@@ -421,7 +417,7 @@ final class EventServer {
     }
 
     private func admitLocked(_ c: Int32, gen: UInt64) {
-        // A child must not inherit the connection: holding it, the child would keep the peer open after the server closes it.
+        // A child holding the connection would keep the peer open after the server closes it.
         guard UnixSocketIO.setCloseOnExec(c) else {
             close(c)
             return

@@ -1,7 +1,6 @@
 import Foundation
 
-/// What Claude Code records about a subagent when it starts: the file next to the session
-/// transcript, `<session>/subagents/agent-<id>.meta.json`. The format is undocumented, so every
+/// Claude Code's `<session>/subagents/agent-<id>.meta.json`. The format is undocumented, so every
 /// failure is silent and only two values are ever kept: the model id and the effort.
 enum ClaudeSubagentMeta {
     struct Info: Equatable {
@@ -13,17 +12,15 @@ enum ClaudeSubagentMeta {
     static let maxModelLength = 100
     static let maxEffortLength = 16
 
-    /// The model and effort for subagent `agentID` of the session whose transcript is
-    /// `transcriptPath`, or nil when there is no such file, it is not what it should be, or it
-    /// holds neither value. The file is read only at its exact expected location: a symlink
-    /// anywhere under the session directory, a special file or a big file is refused, because
-    /// another process of the user could have put it there.
+    /// Nil without a usable file or either value. Only the exact expected location is read: a symlink
+    /// anywhere under the session directory, a special file or a big file is refused, because another
+    /// process of the user could plant it.
     static func read(transcriptPath: String, agentID: String) -> Info? {
         guard transcriptPath.hasPrefix("/"), transcriptPath.hasSuffix(".jsonl"), validID(agentID) else { return nil }
         let session = String(transcriptPath.dropLast(".jsonl".count))
         let tail = "/subagents/agent-\(agentID).meta.json"
-        // realpath spells a /var temp directory as /private/var, the same way the descriptor check
-        // below does; both sides of the comparison go through it.
+        // Both sides go through `realPath`, which spells a /var temp directory /private/var,
+        // the same way the fd check does.
         guard let resolved = realPath(session + tail), let resolvedSession = realPath(session),
               resolved == resolvedSession + tail, let data = contents(of: resolved) else { return nil }
         return parse(data)
@@ -62,8 +59,8 @@ enum ClaudeSubagentMeta {
         return data
     }
 
-    /// A model id is one word of printable ASCII; anything else (prose, a placeholder such as
-    /// `<synthetic>`) is not shown. Codex worker models pass through it too.
+    /// One word of printable ASCII, so prose and placeholders like `<synthetic>` are not shown.
+    /// Codex worker models pass through this too.
     static func cleanModel(_ value: String) -> String? {
         guard !value.isEmpty, value.utf8.count <= maxModelLength, !value.hasPrefix("<"),
               value.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F }) else { return nil }

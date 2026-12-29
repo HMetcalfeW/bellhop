@@ -6,8 +6,8 @@ import Foundation
 // It builds requests from session text, applies the privacy pipeline and validates replies. It
 // has no clock, no network and no files, so every rule here is tested without a provider.
 
-/// What a provider is asked to write. `turnSummary` condenses the last message an agent wrote
-/// when it stopped; its own task so its prompt can lead with the question.
+/// `turnSummary` condenses the last message of a finished turn. It is its own task so its prompt can lead with
+/// the question.
 enum SmartTask: String, CaseIterable {
     case title
     case turnSummary = "turn_summary"
@@ -28,7 +28,7 @@ enum SmartValue: Equatable {
     }
 }
 
-/// What the provider accepts back: a one-line cap and, for titles, a word cap.
+/// The caps a reply must meet: characters and, for titles, words.
 struct SmartLimits: Equatable {
     let maxChars: Int
     let maxWords: Int?
@@ -49,10 +49,8 @@ struct SmartRequest: Equatable {
     }
 }
 
-/// Why a reply that came back is not shown.
 enum SmartReplyProblem: Error, Equatable {
     case empty
-    /// Over the task's character or word limit.
     case overLimit
     /// Chatter instead of a title, or text that looks like a secret.
     case notATitle
@@ -93,16 +91,14 @@ enum SmartText {
         return SmartRequest(task: .title, agent: agent, input: input)
     }
 
-    /// The last message of a finished turn. `lastMessageTail` is the end of the raw message (at most
-    /// the last 1,200 characters, stored for this purpose; the row's own `lastMessage` keeps only the
-    /// head), because an agent asks its question at the end. `tailStartsMidMessage` says the tail was
-    /// cut from a longer message: its first word may be a piece of a token, so it is dropped.
+    /// `lastMessageTail` is the end of the message without its code blocks (at most 1,200 characters), because an
+    /// agent asks its question at the end. With `tailStartsMidMessage` its first word may be a piece of a token,
+    /// so it is dropped.
     ///
-    /// A cut can also remove the word a secret pattern needs (`password:` before its value), so the
-    /// tail alone cannot be judged. `fullMessageHadSecret` is true when the message as it reached the app
-    /// looked like it held a secret (`hasSecret`, worked out by whoever stores the tail) or when the hook
-    /// found one in the whole message before it cut a long one to its head and tail, so a secret that sits
-    /// only in the dropped middle still counts; true skips the request.
+    /// A cut can also remove the word a secret pattern needs (`password:` before its value), so the tail alone
+    /// cannot be judged. `fullMessageHadSecret` skips the request. It is set when the message the app received
+    /// looked like it held a secret (`hasSecret`), or when the hook found one before cutting the message to
+    /// head and tail, so a secret in the dropped middle still counts.
     static func turnSummaryRequest(agent: String, lastMessageTail: String, tailStartsMidMessage: Bool,
                                    fullMessageHadSecret: Bool) -> SmartRequest? {
         guard isAgent(agent), !fullMessageHadSecret,
@@ -133,14 +129,13 @@ enum SmartText {
 
     // MARK: Privacy pipeline
 
-    /// Every string passes through here before it can leave the process. nil means a secret was
-    /// found, and the caller skips the whole request (a scrubbed prompt can still leak around its
-    /// edges, so the pipeline fails closed, as the relay does). An empty result means nothing usable.
+    /// Every string passes through here before it can leave the process. nil means a secret was found and the
+    /// whole request is skipped, since a scrubbed prompt can still leak around its edges. Empty means nothing
+    /// usable.
     ///
-    /// Stored prompts and messages are cut with a trailing `truncationMark`, and a token cut in two
-    /// can be too short for the Redactor to see. So text that ends with the mark loses its last,
-    /// partial word before the secret check, and `startsMidText` drops the first word the same way.
-    /// Callers that can identify a cut on the original string pass `trailingMarkIsCut` explicitly.
+    /// A token cut in two can be too short for the Redactor to see. So text ending in `truncationMark` loses its
+    /// last word before the secret check, and `startsMidText` drops the first. A caller that can tell a cut from
+    /// the original string passes `trailingMarkIsCut`.
     static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false,
                          trailingMarkIsCut: Bool? = nil) -> String? {
         guard let raw else { return "" }
@@ -149,7 +144,8 @@ enum SmartText {
             clean = dropLastWord(of: String(clean.unicodeScalars.dropLast()))
         }
         if startsMidText { clean = dropFirstWord(of: clean) }
-        // Control characters go before the secret check, so one hidden inside a token cannot hide it.
+        // `prepared` has dropped invisible format characters before this, so one inside a token cannot
+        // hide it from the check.
         guard Redactor.scrub(clean).hits == 0 else { return nil }
         let text = maskHome(protectPaths(clean))
         guard text.count > limit else { return text }
@@ -265,8 +261,8 @@ enum SmartText {
         "i", "i'm", "i'll", "i've", "i'd", "here's", "sure", "certainly", "sorry", "unfortunately",
     ]
     /// Words that begin real titles ("No results page layout", "OK button style fix") and are chatter only
-    /// with a conversational signal: punctuation right after them ("No, ...", "OK: ...") or, for "Here",
-    /// "is" or "are" after it.
+    /// with a conversational signal: punctuation right after them ("No, ...", "OK: ..."), "is" or "are"
+    /// after "Here", or a word starting "here" after "OK" or "Okay".
     private static let plainOpeners: Set<String> = ["no", "yes", "ok", "okay", "as", "you", "here"]
     /// A reply that starts with these words talks to the user. "No title" and "No session" are answers to
     /// a prompt that gave nothing to name, not titles.
@@ -278,9 +274,8 @@ enum SmartText {
     /// A label the model puts before the title. "Task list sorting fix" has no colon and is a title.
     private static let chatterLabels = ["title:", "title -", "title \u{2013}", "title \u{2014}", "task:", "session title:"]
 
-    /// A reply that talks to the user instead of naming the session: a first-person or polite opener, a
-    /// refusal, a label such as "Title:" or "Task:" (markdown bold removed), or a plain opener with a
-    /// conversational signal. Whole words only, so "Here-doc parser fix" and "Here docs parser fix" pass.
+    /// A reply that talks to the user instead of naming the session. Whole words only, so "Here-doc parser fix"
+    /// and "Here docs parser fix" pass.
     static func isChatter(_ line: String) -> Bool {
         let text = line.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
             .replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "__", with: "")

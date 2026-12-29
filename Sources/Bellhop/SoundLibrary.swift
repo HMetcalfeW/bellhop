@@ -13,8 +13,8 @@ struct Tone: Identifiable, Equatable {
     let url: URL
 }
 
-/// The built-in tones found on this Mac. Paths are never assumed: a root that is missing or
-/// empty simply does not appear, and tones are addressed by id so a moved root keeps working.
+/// A missing or empty root does not appear, and tones are addressed by id so a
+/// moved root keeps working.
 struct SoundLibrary {
     static let extensions: Set<String> = ["aiff", "aif", "caf", "m4r", "m4a", "wav"]
 
@@ -47,7 +47,6 @@ struct SoundLibrary {
 
     func tone(_ id: String) -> Tone? { byID[id] }
 
-    /// "Arpeggio-EncoreInfinitum" -> "Arpeggio", "Night-Owl" -> "Night Owl".
     static func displayName(stem: String) -> String {
         stem.replacingOccurrences(of: "-EncoreInfinitum", with: "")
             .replacingOccurrences(of: "-", with: " ")
@@ -94,8 +93,7 @@ enum SoundResolver {
         case missing
     }
 
-    /// The file a choice names, or nil for silence and for anything that cannot be found.
-    /// No fallback here; `resolve` adds it.
+    /// Nil for silence and for anything missing. `resolve` adds the fallback.
     static func url(for c: SoundChoice, settings: SoundSettings, library: SoundLibrary,
                     clipsDir: URL, exists: (URL) -> Bool) -> URL? {
         if case .file(let url) = find(c, settings: settings, library: library, clipsDir: clipsDir, exists: exists) {
@@ -104,8 +102,7 @@ enum SoundResolver {
         return nil
     }
 
-    /// True when the slot's own choice points at something that is gone, so the row can say
-    /// "Default · chosen sound missing".
+    /// True when the slot's own choice is gone, so the row can say "chosen sound missing".
     static func isMissing(_ c: SoundChoice, settings: SoundSettings, library: SoundLibrary,
                           clipsDir: URL, exists: (URL) -> Bool) -> Bool {
         if case .missing = find(c, settings: settings, library: library, clipsDir: clipsDir, exists: exists) {
@@ -114,9 +111,8 @@ enum SoundResolver {
         return false
     }
 
-    /// What a moment for this bucket plays. A choice that is gone falls back to the slot's
-    /// default, then to the shared default (an inherited clip can be gone too), then to the first
-    /// tone there is, then to silence. Never rewrites settings.
+    /// A missing choice falls back to the slot's default, the shared default (an inherited clip can be
+    /// gone too), the first tone, then silence. Never rewrites settings.
     static func resolve(bucket: String, moment: SoundMoment, settings: SoundSettings,
                         library: SoundLibrary, clipsDir: URL, exists: (URL) -> Bool) -> URL? {
         let chosen = settings.choice(bucket: bucket, moment: moment)

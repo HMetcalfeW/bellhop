@@ -1,13 +1,8 @@
 import SwiftUI
 
-// The settings kit: the grid, the grouped rows and the small controls every settings page is built
-// from. It draws and nothing else; the pages (SettingsView.swift, ClipEditorView.swift) decide
-// what goes in a row and what a tap does.
-//
-// A group is a run of rows on `fillRaised`, inset from the island's sides, with rounded ends.
-// Each row draws its own slice of it: the group's fill (rounded only at the group's ends), its
-// hover fill and its bottom hairline. That keeps a long list lazy, because no container has to
-// know every row, and keeps every row height whole.
+// The settings kit: the grid, grouped rows and small controls of every settings page. It only draws.
+// Each row draws its own slice of its group (rounded fill, hover fill, hairline), so no container has
+// to know every row: a long list stays lazy and every row height stays whole.
 
 enum SettingsGrid {
     /// A group's distance from the island's side: fills and wells start here.
@@ -30,8 +25,7 @@ enum SettingsGrid {
     static let discTarget: CGFloat = 28
 }
 
-/// Where a row sits in its group: the group's fill is rounded at its first and last rows, and the
-/// hairline is drawn under every row but the last.
+/// The group's fill is rounded at its first and last rows. Every row but the last has a hairline.
 enum RowPlace: Equatable {
     case only, first, middle, last
 
@@ -49,22 +43,20 @@ enum RowPlace: Equatable {
     var hasRule: Bool { !roundsBottom }
 }
 
-/// The text levels in a row: a highlighted row lifts tertiary to secondary (tertiary on the
-/// highlight would fall under the contrast floor).
+/// Tertiary text on the highlight falls under the contrast floor, so a highlighted row uses secondary.
 enum SettingsText {
     static func tertiary(hot: Bool) -> TextLevel { hot ? Theme.text2 : Theme.text3 }
 }
 
 // MARK: - Rows
 
-/// One row of a group, 540 pt wide when its page puts a 10 pt inset around it. The whole row is a
-/// target unless a control inside is one; that is the caller's `settingsTarget`.
+/// The whole row is a target (the caller's `settingsTarget`) unless a control inside is one.
 struct SettingsRow<Content: View>: View {
     var height: CGFloat = SettingsMetrics.rowHeight
     var place: RowPlace = .only
     var hot = false
-    /// The hairline starts here, measured from the island body's left edge. Nil: no hairline,
-    /// whatever the place (a confirm line joins the row above it).
+    /// Where the hairline starts, from the island body's left edge. Nil draws none, wherever the row is
+    /// (a confirm line joins the row above).
     var ruleFrom: CGFloat? = SettingsGrid.marginEdge
     /// False for content that runs edge to edge (the waveform).
     var padded = true
@@ -140,7 +132,6 @@ struct SettingsTile: View {
     }
 }
 
-/// The disclosure chevron.
 struct SettingsChevron: View {
     var body: some View {
         Image(systemName: "chevron.right")
@@ -233,8 +224,7 @@ struct SettingsMenuRow: View {
     }
 }
 
-/// A row with a label and a switch at the end. An `unavailable` row names why the switch cannot be used:
-/// it is drawn dimmed and off, and VoiceOver reads it as one element that is neither a toggle nor an action.
+/// With `unavailable` it is dimmed and off, and VoiceOver gets one element, neither toggle nor action.
 struct SettingsSwitchRow: View {
     let title: String
     let on: Bool
@@ -274,7 +264,6 @@ enum SettingsUnavailable {
 
 // MARK: - Buttons
 
-/// A button inside a group, on `fillControl`.
 struct SettingsGroupButton: View {
     let label: String
     var hot = false
@@ -293,7 +282,6 @@ struct SettingsGroupButton: View {
     }
 }
 
-/// The primary button's small form, for inside a group.
 struct SettingsSmallPrimaryButton: View {
     let label: String
     var hot = false
@@ -311,7 +299,7 @@ struct SettingsSmallPrimaryButton: View {
     }
 }
 
-/// The question a Hooks switch asks before it turns off, in a line under its row.
+/// A question with Cancel and a confirm button, in a line under its row.
 struct SettingsConfirmLine: View {
     let question: String
     let consequence: String
@@ -337,8 +325,7 @@ struct SettingsConfirmLine: View {
 
 // MARK: - Segmented control
 
-/// The track of a segmented control, spanning the group width (x 10 to 550). Its segments are
-/// `SettingsSegment`s; each is its own target and is as tall as the track.
+/// Spans the group width. Each `SettingsSegment` is its own target, as tall as the track.
 struct SettingsSegmentedTrack<Content: View>: View {
     @ViewBuilder let content: Content
 
@@ -350,8 +337,6 @@ struct SettingsSegmentedTrack<Content: View>: View {
     }
 }
 
-/// One segment, inset in the track. Selected: `fillControl` and primary text.
-/// Others: secondary text, and the highlight under the pointer.
 struct SettingsSegment: View {
     let title: String
     let selected: Bool
@@ -377,12 +362,9 @@ struct SettingsSegment: View {
 
 // MARK: - Scrolling list
 
-/// A page's list that scrolls when it is taller than the page, to the island's bottom edge. It
-/// publishes its visible region, so a row scrolled out of view cannot be clicked. Live it is a vertical
-/// scroll view with a 16 pt foot inside it, and it scrolls the revealed row by the least distance that
-/// shows it: to the top for the first key row and to the end for the last. ImageRenderer cannot draw a
-/// ScrollView, so a snapshot gets a clipped stack drawn from its top, or from its end for the shot that
-/// shows the rest.
+/// A page's scrolling list. It publishes its visible region, so a row scrolled out of view cannot be
+/// clicked. It scrolls the least distance that shows the revealed row, all the way for the first and
+/// last key rows. ImageRenderer cannot draw a ScrollView, so snapshots get a clipped stack.
 struct SettingsScrollList<Row: Hashable, Content: View>: View {
     let keyRows: () -> [Row]
     var reveal: Row?
@@ -445,8 +427,7 @@ struct SettingsScrollList<Row: Hashable, Content: View>: View {
 
 // MARK: - Kit sheet
 
-/// Every piece of the kit once, for the `settings-kit` snapshot: a tile of each colour, the
-/// switch on, off and dimmed, the key caps, and the confirm line under the row it belongs to.
+/// Every piece of the kit once, for the `settings-kit` snapshot.
 struct SettingsKitSheet: View {
     static let width: CGFloat = Metrics.expandedWidth
     static let margin: CGFloat = 16

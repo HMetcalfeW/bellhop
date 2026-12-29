@@ -8,10 +8,8 @@ WF="$ROOT/.github/workflows"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Needs only tools every Mac and the hosted runner have (bash, awk, sed, grep, tee, seq). jq is on
-# macOS 15 and later and on the runner image; shellcheck is optional. A tool that is missing turns
-# the checks that need it into counted SKIP lines, never into a silent pass. It reads no HOME and
-# uses no network.
+# Needs only what every Mac and the hosted runner have; jq and shellcheck are optional. A missing tool
+# turns its checks into counted SKIP lines, never a silent pass. No HOME, no network.
 PASS=0
 FAIL=0
 SKIPPED=0
@@ -68,9 +66,7 @@ MACOS="$WF/macos-tests.yml"
 LINT="$WF/lint.yml"
 RERUN_STEP="Detect runner loss and re-run"
 
-# ---------------------------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------------------------
+# ---- Fixtures ----
 FIX="$TMP/fix"
 mkdir -p "$FIX"
 
@@ -150,8 +146,7 @@ cat > "$FIX/jobs-900.json" <<'JSON'
 JSON
 cp "$FIX/ann-4001.json" "$FIX/ann-9001.json"
 
-# The split layout: the macOS jobs, and the Linux job with the required name that fails when one of them
-# does not pass. jobs_file RUN JOB...: a jobs answer holding these job objects.
+# jobs_file RUN JOB...: a jobs answer holding these job objects.
 jobs_file() {
   local run="$1" sep="" j
   shift
@@ -168,9 +163,8 @@ job() {
   printf '{"id":%s,"status":"completed","conclusion":"%s","name":"%s","steps":%s}' "$1" "$3" "$2" "$steps"
 }
 gate="Swift and hook tests"
-# 1000: one part lost. 1100: one part really failed. 1200: both. 1300: a part lost and a part that ran
-# and timed out. 1400: a part lost and a failed job whose name only starts like the gate's. 1500: the
-# gate itself lost its runner.
+# 1000: a part lost. 1100: a part failed. 1200: both. 1300: lost, plus one that ran and timed out.
+# 1400: lost, plus a failed job named almost like the gate. 1500: the gate itself lost.
 jobs_file 1000 "$(job 10001 'Swift tests' cancelled 0)" "$(job 10002 'Hook, script and release checks' success 1)" "$(job 10003 "$gate" failure 1)"
 jobs_file 1100 "$(job 11001 'Swift tests' failure 1)" "$(job 11002 'Hook, script and release checks' success 1)" "$(job 11003 "$gate" failure 1)"
 jobs_file 1200 "$(job 12001 'Swift tests' cancelled 0)" "$(job 12002 'Hook, script and release checks' failure 1)" "$(job 12003 "$gate" failure 1)"
@@ -226,9 +220,7 @@ esac
 SH
 chmod +x "$BIN/gh"
 
-# ---------------------------------------------------------------------------------------------
-# The re-run script: behaviour
-# ---------------------------------------------------------------------------------------------
+# ---- The re-run script: behaviour ----
 extract_run "$RERUN" "$RERUN_STEP" > "$TMP/rerun.sh"
 check "re-run script was extracted" test -s "$TMP/rerun.sh"
 check "re-run script has valid bash syntax" bash -n "$TMP/rerun.sh"
@@ -246,17 +238,8 @@ BASES=auto
 RUN_EVENT=pull_request
 RUN_NUMBER=100
 WORKFLOW_ID=555
-# Every run goes through each interpreter and locale below, and must behave identically. macOS's
-# /bin/bash is 3.2, where a bracket range like [0-9a-f] is collated by the locale and can accept
-# uppercase letters under en_US.UTF-8. Only a Mac has both versions, so the 3.2 leg runs in a local
-# `scripts/test.sh` or `scripts/gate.sh` and is skipped (counted) on the Linux lint job, which has
-# bash 5 alone. Losing it in CI is acceptable: rerun-runner-loss.yml runs on ubuntu-latest, so no
-# production path executes under bash 3.2.
-# Interpreters and locales for the matrix: /bin/bash, the bash on PATH, and Homebrew's bash if it is
-# installed. Shells are de-duplicated by $BASH_VERSION, not by path, so
-# the matrix is only as wide as the distinct bash versions that exist (macOS: 3.2 plus a newer one).
-# The UTF-8 locale is looked up with `locale -a` and used under whatever spelling exists. When a leg
-# is missing, a counted SKIP line says which one; the run still passes on the legs it has.
+# Every bash and locale must behave the same: /bin/bash 3.2 can match uppercase with [0-9a-f] under
+# en_US.UTF-8. Skipping 3.2 on Linux is fine, because rerun-runner-loss.yml runs on ubuntu-latest.
 RERUN_SHELLS=()
 seen_versions=" "
 for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do
@@ -348,7 +331,6 @@ expect_rerun    "a gate that lost its own runner is re-run" 1500 1
 expect_no_calls "a successful run is ignored" 48102795418 1 success
 expect_no_calls "a cancelled run is ignored" 48102795418 1 cancelled
 
-# Pull request runs: re-run only while the run's commit is still the PR's head.
 PRS='[53]'; SHA="$HEAD_A"
 expect_rerun    "a PR run whose commit is still the PR head is re-run" 48102795418 1
 PRS='[54]'
@@ -365,7 +347,6 @@ PRS='[55, 53]'
 expect_rerun    "one failed lookup does not block a PR that is still at the run's commit" 48102795418 1
 PRS='[55, 54]'
 expect_no_rerun "a failed lookup plus a superseded PR: nothing is known to be current, no re-run" 48102795418 1 failure
-# Only PRs that target this repository count.
 PRS='[54]'; SHA="$HEAD_A"; BASES="[$FOREIGN_ID]"
 expect_rerun    "a PR from another repository is ignored: the run is re-run" 48102795418 1
 if ! grep -q 'pulls/' <<<"$CALLS"; then ok "a foreign PR is never looked up"; else bad "foreign PR was looked up: $CALLS"; fi
@@ -393,7 +374,6 @@ for bad_prs in '["53; touch '"$CANARY"'"]' '[$(touch '"$CANARY"')]' 'not json' '
     bad "bad PR list was not rejected: '$bad_prs' (exit $RC, calls: $CALLS)"
   fi
 done
-# The base-repository array and the repository id are validated the same way.
 PRS='[53]'
 for bad_bases in '' 'not json' '[1.5]' '[0]' '[-1]' '["*"]' '[1, "2 3"]' '{"a":1}'; do
   BASES="$bad_bases"
@@ -474,7 +454,6 @@ for bad_list in '' 'not json' '[]' '{}' '{"message":"Not Found"}' '{"workflow_ru
   printf '%s' "$bad_list" > "$FIX/runs-$WORKFLOW_ID.json"
   expect_lookup_failure "a malformed or stale push run list fails closed: '$bad_list'"
 done
-# Other events never list runs, even when a newer push run exists.
 run_list 101 100
 for event in pull_request schedule; do
   RUN_EVENT="$event"
@@ -484,7 +463,6 @@ done
 RUN_EVENT=push
 expect_no_rerun "a superseded push run with no runner loss is left alone" 48094183612 1 failure
 if ! grep -q '/runs?event=push' <<<"$CALLS"; then ok "no run list unless the run would be re-run"; else bad "listed runs for a real failure: $CALLS"; fi
-# The new values are validated like the others.
 for bad_event in '' 'Push' 'push; touch '"$CANARY" '$(touch '"$CANARY"')' 'workflow_dispatch' 'push pull_request' '*'; do
   RUN_EVENT="$bad_event"
   run_rerun 48102795418 1 failure
@@ -503,7 +481,6 @@ for bad_number in '' 'x' '1 2' '-5' '1.5' "1; touch $CANARY"; do
 done
 RUN_EVENT=pull_request
 
-# An API failure must be visible, and must not re-run anything.
 run_rerun 999 1 failure
 if [ "$RC" -ne 0 ] && ! grep -q '^run rerun' <<<"$CALLS"; then
   ok "an API error fails the step and re-runs nothing"
@@ -515,9 +492,7 @@ else
   skip "jq is not installed: the re-run script's behaviour tests (about 80 checks) did not run"
 fi
 
-# ---------------------------------------------------------------------------------------------
-# The re-run workflow: the security model, by shape
-# ---------------------------------------------------------------------------------------------
+# ---- The re-run workflow: the security model, by shape ----
 check "re-run workflow triggers on workflow_run of 'macOS tests', completed" \
   bash -c "grep -q '^  workflow_run:' '$RERUN' && grep -q 'workflows: \[\"macOS tests\"\]' '$RERUN' && grep -q 'types: \[completed\]' '$RERUN'"
 check "'macOS tests' is the name of the workflow it watches" grep -qx 'name: macOS tests' "$MACOS"
@@ -554,9 +529,7 @@ check "the re-run command takes only the jobs that did not pass (--failed)" grep
 check_not "no event field is interpolated into a run block" bash -c "
   awk '/^ +run:/ { r = 1 } r && /\\\$\\{\\{/ { print; bad = 1 } END { exit !bad }' '$RERUN'"
 
-# ---------------------------------------------------------------------------------------------
-# Required checks
-# ---------------------------------------------------------------------------------------------
+# ---- Required checks ----
 for workflow in "$MACOS" "$LINT"; do
   pr_trigger="$(awk '
     /^on:$/ { events = 1; next }
@@ -610,9 +583,7 @@ else
   skip "jq is not installed: required status checks JSON was not validated"
 fi
 
-# ---------------------------------------------------------------------------------------------
-# macos-tests.yml
-# ---------------------------------------------------------------------------------------------
+# ---- macos-tests.yml ----
 parts_job="$(job_block "$MACOS" parts)"
 gate_job="$(job_block "$MACOS" test | grep -v '^ *#')"
 check "the parts job runs on macos-26" grep -qx '    runs-on: macos-26' <<<"$parts_job"
@@ -676,9 +647,8 @@ check "the gate needs 'changes' and the macOS jobs" grep -qx '    needs: \[chang
 for verdict in code runner_tests; do
   check "'changes' hands on its $verdict verdict" grep -qxF "      $verdict: \${{ steps.decide.outputs.$verdict }}" "$MACOS"
 done
-# Evaluates a real `if:` as GitHub does, for the names and functions given here and no other: any other
-# name or function fails the check instead of passing, so a rewrite has to extend this and the tables
-# together. An expression with no status function has an implicit success() in front of it.
+# Evaluates a real `if:` as GitHub does. An unknown name or function fails the check, so a rewrite has to
+# extend this and the tables. With no status function, success() is implied.
 cat > "$TMP/gha-if.py" <<'PY'
 import re
 import sys
@@ -749,8 +719,7 @@ success|false|pull_request|0|skipped|0|skips a docs-only PR
 success|false|push|0|success|1|runs on a push with code=false
 success|false|schedule|0|failure|1|runs on the nightly run with code=false
 TABLE
-# A skipped required check counts as passed, so over every input the gate is skipped for a docs-only
-# PR alone.
+# A skipped required check counts as passed, so only a docs-only PR may skip the gate.
 gate_wrong=""
 for e in pull_request push schedule; do
   for r in success failure cancelled skipped; do
@@ -766,7 +735,6 @@ for e in pull_request push schedule; do
 done
 if [ -z "$gate_wrong" ]; then ok "gate condition: skipped for a docs-only PR and nothing else"; else bad "gate condition is wrong for:$gate_wrong"; fi
 
-# The gate's own step, over every result the macOS jobs can end in.
 extract_run "$MACOS" "Every macOS job passed" > "$TMP/gate.sh"
 check "the gate step was extracted" test -s "$TMP/gate.sh"
 for parts in success failure cancelled skipped '' neutral Success 'success ' 'success failure'; do
@@ -788,9 +756,7 @@ check_not "the gate uses no action and no checkout" grep -Eq 'uses:|checkout' <<
 check_not "the gate cannot skip its step or ignore a failure" grep -Eq '^        if:|continue-on-error' <<<"$gate_job"
 check "the gate has one step" test "$(grep -c '^      - ' <<<"$gate_job")" -eq 1
 
-# The two macOS jobs: one matrix, one entry for each of test.sh's groups that make up `mac`
-# (scripts/test-test-entry.sh proves that they do).
-# matrix_entries: "group|name|minutes" for each entry.
+# matrix_entries: "group|name|minutes" per macOS job, one for each test.sh group making up `mac`.
 matrix_entries="$(awk '
   /^          - group: / { sub(/^          - group: /, ""); group = $0; next }
   /^            name: / { sub(/^            name: /, ""); name = $0; next }
@@ -958,9 +924,8 @@ check "a clean release build passes" release_step "Build complete!" 0
 check_not "a release build with a warning fails" release_step "a.swift:1:1: warning: unused" 0
 check_not "a failed release build fails" release_step "error: no" 1
 
-# The SwiftPM download cache. Only that directory is cached: .build is never restored, a key that
-# changes with the toolchain and the pinned dependencies is the only way an entry is found, and both
-# swift invocations read and write the same directory.
+# Only SwiftPM's download cache is restored, never .build. Its key changes with the toolchain and pins,
+# and both swift calls use that directory.
 cache_block="$(step_block "$MACOS" "Cache SwiftPM downloads")"
 check "the SwiftPM cache step exists" test -n "$cache_block"
 check "the cache action is pinned by a full commit SHA" \
@@ -1000,9 +965,7 @@ unit|1114
 scripts|884
 TABLE
 check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
-# The job's limit covers each part's step limits, with five minutes for the steps that have none
-# (checkout, cache and logs take about a minute).
-# job_covers_steps PARTS_JOB
+# job_covers_steps PARTS_JOB: the job limit covers the step limits plus five minutes for the steps with none.
 job_covers_steps() {
   local job_min release_min minutes
   job_min="$(sed -n 's/^    timeout-minutes: //p' <<<"$1")"
@@ -1101,7 +1064,6 @@ done
 run_tests "$TMP/macos-no-pipefail" unit pull_request success false 3 -e
 if [ "$step_rc" -eq 0 ]; then ok "control: without pipefail the failure would be hidden (hence shell: bash)"; else bad "control: expected a hidden failure without pipefail"; fi
 
-# The failure summary step.
 extract_run "$MACOS" "Failure summary" > "$TMP/summary.sh"
 check "failure summary step was extracted" test -s "$TMP/summary.sh"
 check "failure summary and upload run only on failure" bash -c "
@@ -1118,7 +1080,7 @@ if grep -q 'recorded an issue' "$work/summary.md" && grep -q 'Test run with' "$w
 else
   bad "summary content is wrong: $(cat "$work/summary.md")"
 fi
-# The cap: a flood of failure lines is cut to 100.
+
 for i in $(seq 1 250); do echo "FAIL - line $i"; done > "$work/rt/test.log"
 RUNNER_TEMP="$work/rt" GITHUB_STEP_SUMMARY="$work/summary-cap.md" bash -eo pipefail "$TMP/summary.sh"
 if [ "$(grep -c '^FAIL' "$work/summary-cap.md")" -eq 100 ]; then ok "summary is capped at 100 failure lines"; else bad "summary cap: $(grep -c '^FAIL' "$work/summary-cap.md") lines"; fi
@@ -1209,9 +1171,9 @@ NR_JQ_DIR=""
 [ "$HAVE_JQ" -eq 0 ] || NR_JQ_DIR="$(dirname "$(command -v jq)")"
 NR_N=0
 NR_SCRIPT="$TMP/nightly.sh"
-# run_nightly RESULT LISTFILE APIFILE [VAR=value ...]: runs the extracted step the way a hosted Linux
-# runner does for a step with no `shell:` (bash -e, no pipefail of its own: the script sets it), with
-# only the fake gh and jq on PATH. Sets NR_RC and NR_LOG (the body of the last --body is in $NR_LOG.body).
+# run_nightly RESULT LISTFILE APIFILE [VAR=value ...]: runs the step under bash -e, as for a step with no
+# `shell:`, in a clean environment with the fake gh first on PATH. Sets NR_RC and NR_LOG; the last --body is
+# in $NR_LOG.body.
 run_nightly() {
   local result="$1" list="$2" api="$3"
   shift 3
@@ -1252,9 +1214,7 @@ mk_list() {
   for i in "$@"; do printf '%s%s' "$sep" "$i" >> "$f"; sep=","; done
   printf ']\n' >> "$f"
 }
-# Fixtures for `gh api repos/.../actions/runs/ID/jobs`. The first is the shape of the real payload of
-# run 50285545488 (trimmed to the fields the filter reads), under a part's name and followed by the gate
-# that fails with it; the rest vary it.
+# Jobs API fixtures. The first is modelled on real run 50285545488, the rest vary it.
 cat > "$NR_FX/jobs-real.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":155102422306,"run_id":50285545488,"workflow_name":"macOS tests","head_branch":"main","status":"completed","conclusion":"failure","name":"Swift tests","steps":[
 {"name":"Set up job","status":"completed","conclusion":"success","number":1},
@@ -1325,7 +1285,6 @@ nr_report_tests() {
   check "only the passing and skipped steps of the real payload are left out of the body" bash -c "
     ! grep -qF -e 'Set up job' -e 'Release build' -e 'Upload logs' -e unknown '$NR_LOG.body'"
 
-  # Which open issues count: only the exact title, opened by the Actions bot.
   local human exact
   exact="$(list_item 42 app/github-actions true "$NR_TITLE")"
   mk_list "$NR_FX/l1.json" "$exact"
@@ -1367,7 +1326,6 @@ nr_report_tests() {
   run_nightly success "$f" ""
   nr_expect "success with no open issue makes no create, comment or close call" 0 0 0
 
-  # Failures of gh itself must fail the step, never open a duplicate or close without a comment.
   run_nightly failure "$f" "$api" FAKE_LIST_FAIL=1
   nr_expect "a failing issue list fails the step and creates, comments and closes nothing" 0 0 0 fail
   run_nightly success "$f" "" FAKE_LIST_FAIL=1
@@ -1439,16 +1397,12 @@ if [ -s "$TMP/nightly.sh" ]; then
   fi
 fi
 
-# ---------------------------------------------------------------------------------------------
-# Every workflow: pins
-# ---------------------------------------------------------------------------------------------
+# ---- Every workflow: pins ----
 unpinned="$(grep -hE '^ *-? *uses: ' "$WF"/*.yml | grep -vE 'uses: [^@ ]+@[0-9a-f]{40}( |$)' || true)"
 if [ -z "$unpinned" ]; then ok "every action in every workflow is pinned by a 40-character SHA"; else bad "unpinned actions: $unpinned"; fi
 check_not "no workflow pipes a download into a shell" grep -Eq 'curl[^|]*\|[[:space:]]*(ba)?sh' "$WF"/*.yml
 
-# ---------------------------------------------------------------------------------------------
-# lint.yml and dependabot.yml
-# ---------------------------------------------------------------------------------------------
+# ---- lint.yml and dependabot.yml ----
 check "lint job runs on ubuntu-latest" grep -qx '    runs-on: ubuntu-latest' "$LINT"
 check "lint also triggers on push" grep -q '^  push:' "$LINT"
 mac_sha="$(grep -o 'actions/checkout@[0-9a-f]\{40\}' "$MACOS" | head -1)"
@@ -1467,10 +1421,8 @@ check_not "lint does not also call a portable stage script directly" \
 lint_test_calls="$(grep -vE '^[[:space:]]*#' "$LINT" | grep -E 'scripts/test\.sh' || true)"
 check "lint has exactly one run of scripts/test.sh, and it is 'portable'" \
   bash -c "[ \"\$(grep -c . <<<\"\$1\")\" -eq 1 ] && grep -Eq '^ *run: scripts/test\\.sh portable *\$' <<<\"\$1\"" _ "$lint_test_calls"
-# The macOS jobs run the `unit` and `scripts` groups only; a direct call of a portable stage script would run it
-# a second time. A tripwire for the usual spellings, not a proof: it treats only line start, `run:`, `bash`/`sh`,
-# `./` and after `;`, `&` or `|` as command positions, so a call after `if`, `then`, `env VAR=` or `time`
-# passes. That is acceptable because a missed call only runs a stage twice and changes no result.
+# A direct call of a portable stage in the macOS workflow would run it twice. A tripwire, not a proof: a call
+# after `if`, `then`, `env VAR=` or `time` passes, which only costs a repeat run.
 check_not "macOS workflow does not call a portable stage script directly" \
   bash -c "grep -vE '^[[:space:]]*#' '$MACOS' | grep -Eq '(^[[:space:]]*(- )?(run: )?|[[:space:]](ba)?sh[[:space:]]+|\./|[;&|][[:space:]]*)scripts/test-(check-banned|ci-workflows|ci-changes)\\.sh'"
 for lint_step in "Install shellcheck and actionlint" shellcheck; do

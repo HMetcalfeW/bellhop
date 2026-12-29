@@ -2,14 +2,13 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// Listens on `decide.sock` for the request line `bellhop-hook await` sends, hands it to the
-/// approval coordinator, and writes back one of exactly two lines (`{"d":"allow"}\n` or
-/// `{"d":"deny"}\n`) before closing. "No answer" is a close with no bytes: every error, refusal,
-/// timeout and `stop()` ends that way, so nothing here can ever allow anything.
+/// Reads the request line `bellhop-hook await` sends on `decide.sock` and writes back exactly
+/// `{"d":"allow"}\n` or `{"d":"deny"}\n`. Every error, refusal, timeout and `stop()` closes without a
+/// complete line, so none of them can allow.
 ///
-/// The listening socket and every accepted one are close-on-exec and are never passed to another
-/// process: the hook believes only a listener no other process holds, and a child holding an
-/// accepted connection would withhold the EOF that makes a reply count.
+/// The listener and accepted sockets are close-on-exec and never passed on: the hook believes only a
+/// listener no other process holds, and a child holding a connection would withhold the EOF that makes a
+/// reply count.
 final class DecisionServer {
     struct Failure: Error { let call: String; let code: Int32 }
 
@@ -28,9 +27,8 @@ final class DecisionServer {
         /// The monotonic clock, in nanoseconds, that the write deadline is measured on. Replaceable so a
         /// test decides when the deadline passes.
         var now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
-        /// Schedules a retry on `queue` after the given milliseconds when `write(2)` fails with
-        /// `ENOBUFS`, returning a cancel closure. Replaceable so a test can record or drive retries
-        /// without waiting for them.
+        /// After `write(2)` fails with `ENOBUFS`, schedules a retry on `queue` in the given milliseconds and
+        /// returns a cancel closure. Tests replace it to drive retries.
         var retryWrite: (Int32, DispatchQueue, @escaping () -> Void) -> () -> Void = { ms, queue, fire in
             let item = DispatchWorkItem(block: fire)
             queue.asyncAfter(deadline: .now() + .milliseconds(Int(ms)), execute: item)
@@ -38,8 +36,8 @@ final class DecisionServer {
         }
         /// `write(2)`; replaceable so tests can make it fail the way a full or exhausted socket does.
         var write: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }
-        /// Arms a connection's read or write deadline: `fire` runs on `queue` after the delay unless
-        /// the returned closure was called first. Replaceable so a test decides when, and whether, it fires.
+        /// Arms a read or write deadline: `fire` runs on `queue` after the delay unless the returned closure
+        /// was called first. Replaceable in tests.
         var deadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void = { delay, queue, fire in
             let item = DispatchWorkItem(block: fire)
             queue.asyncAfter(deadline: .now() + delay, execute: item)
@@ -49,9 +47,8 @@ final class DecisionServer {
 
     /// One waiting hook. The handler keeps it until the request ends, then calls `finish` once.
     final class Connection {
-        /// Tracks the file descriptor and the sources or in-flight writes using it so `close(2)`
-        /// runs once, only after the connection closes and every user has finished, even if
-        /// `Connection` itself has already been deallocated.
+        /// Runs `close(2)` once, after the connection closes and every source and in-flight write is done
+        /// with the descriptor, even if `Connection` is already deallocated.
         private final class DescriptorState {
             private let cond = NSCondition()
             private let fd: Int32
@@ -168,9 +165,8 @@ final class DecisionServer {
         /// Blocks until `close(2)` has been called on the descriptor. For tests only.
         func waitUntilReleased() { fdState.waitUntilReleased() }
 
-        /// Writes the one reply line for `decision` and closes; `nil` closes with no bytes. Only the
-        /// first call does anything. Returns without blocking and drains on the server queue. Safe
-        /// from any thread and after the peer has gone.
+        /// Writes the reply line and closes; `nil` closes with no bytes. Only the first call counts. Never
+        /// blocks (it drains on the server queue), and is safe from any thread and after the peer has gone.
         func finish(_ decision: ReplyDecision?) {
             let shouldRun: Bool = lock.withLock {
                 guard !finished else { return false }
@@ -196,9 +192,8 @@ final class DecisionServer {
         fileprivate func start(timeout: TimeInterval) {
             lock.lock()
             defer { lock.unlock() }
-            // Skip arming a read source when `stop()` closed or `finish` ended the connection
-            // between admission and start; `shutDown()` already closed the descriptor, and a read
-            // source on a closed socket would fire on EOF forever.
+            // `stop()` or `finish` may have ended the connection since admission. A read source on a closed
+            // socket would fire on EOF forever.
             guard !closed, !finished else { return }
             let fdState = self.fdState
             fdState.retain()
@@ -329,10 +324,9 @@ final class DecisionServer {
             endLocked(notifyGone: false)
         }
 
-        /// Writes as much of the reply line as the non-blocking socket accepts without waiting. A
-        /// full socket (`EAGAIN`) waits on a write dispatch source and an exhausted kernel buffer
-        /// pool (`ENOBUFS`) retries after a scheduled delay, both bounded by `writeTimeout`. Giving
-        /// up closes the connection, and a hook takes a line without its newline as no answer.
+        /// A full socket (`EAGAIN`) waits on a write source and an exhausted buffer pool (`ENOBUFS`) retries
+        /// after a delay, both bounded by `writeTimeout`. Giving up closes the connection: a hook takes a line
+        /// without its newline as no answer.
         private func drainWrite() {
             while true {
                 let step: (bytes: [UInt8], offset: Int)? = lock.withLock {
@@ -519,10 +513,9 @@ final class DecisionServer {
         unlink(path)
         guard addr.bind(fd) == 0 else { throw Self.fail("bind", closing: fd) }
         afterBind?()
-        // `bind` makes the file with the process umask, which this code never changes (it is shared
-        // with every other thread). Nothing can connect before `listen`, so the brief wider mode is
-        // harmless; anything that is not the socket just bound (swapped in, not ours, still wide)
-        // fails closed, is not unlinked here, and nothing listens through it.
+        // `bind` uses the process umask, which every thread shares and this code never changes. Nothing can
+        // connect before `listen`, so the brief wider mode is harmless. Anything at the path that is not an
+        // owner-only socket of ours fails closed: not unlinked here, never listened on.
         let identity: SocketSecurity.Identity
         do {
             identity = try SocketSecurity.narrowAndVerify(path)

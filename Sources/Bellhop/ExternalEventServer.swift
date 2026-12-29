@@ -2,13 +2,9 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// Dedicated Unix-domain socket server for `external.sock` (`bellhop.external.v1`).
-///
-/// Accepts 1 EOF-delimited UTF-8 JSON request per connection (`<= 16 KiB`, `1 s` read deadline),
-/// enforces strict socket security (`0700` owner-only directory, strict `0600` socket, same-UID
-/// peer), caps concurrency (`8` clients) and ingress rate (`20/s`, burst `20`) before JSON
-/// parsing, bounds queued parse/apply jobs (`16`), and writes compact `\n`-terminated ACKs
-/// non-blockingly with a `1 s` write deadline.
+/// Server for `external.sock` (`bellhop.external.v1`): one EOF-delimited JSON request per connection,
+/// answered with a one-line ACK. It requires a `0700` owner-only directory, a `0600` socket and a same-UID
+/// peer, and applies size, time, concurrency and rate limits before parsing JSON.
 final class ExternalEventServer {
     /// Bind or setup failure. Never carries filesystem paths or raw error descriptions.
     struct Failure: Error, Equatable, Sendable {
@@ -109,11 +105,9 @@ final class ExternalEventServer {
     var filesystemFlags: SocketSecurity.FilesystemFlags = SocketSecurity.filesystemFlagsOf
     /// Runs between `bind` and `narrowAndVerify`.
     var afterBind: (() -> Void)?
-    /// Socket mode narrowing call, replaceable in tests.
     var chmodCall: SocketSecurity.ChmodCall = SocketSecurity.chmodByName
     /// `listen(2)`, replaceable so tests can fail it.
     var listenCall: (Int32, Int32) -> Int32 = { listen($0, $1) }
-    /// Peer UID lookup, replaceable in tests.
     var peerUID: (Int32) -> uid_t? = UnixSocketIO.peerEffectiveUID
     /// Runs on each accepted descriptor once `FD_CLOEXEC` and `SO_NOSIGPIPE` are set, before peer check.
     var afterAccept: ((Int32) -> Void)?
@@ -123,9 +117,7 @@ final class ExternalEventServer {
     var maxConcurrentConnections = ExternalEventServer.defaultMaxConcurrentConnections
     /// Maximum queued parse/apply jobs before rejecting with `rate_limited`.
     var maxQueuedParseJobs = ExternalEventServer.defaultMaxQueuedParseJobs
-    /// Per-connection EOF read deadline in seconds.
     var readTimeout: TimeInterval = ExternalEventServer.defaultReadTimeout
-    /// Per-connection ACK write deadline in seconds.
     var writeTimeout: TimeInterval = ExternalEventServer.defaultWriteTimeout
     /// Ingress token-bucket refill rate (frames per second) checked before JSON parse.
     var rateLimitPerSecond: Double = ExternalEventServer.defaultRateLimitPerSecond
@@ -133,9 +125,7 @@ final class ExternalEventServer {
     var rateLimitBurst: Double = ExternalEventServer.defaultRateLimitBurst
     /// Monotonic clock in seconds for the ingress token bucket.
     var nowMonotonic: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    /// Schedules per-connection read deadlines.
     var readDeadline: UnixSocketIO.DeadlineScheduler = UnixSocketIO.defaultDeadline
-    /// Schedules per-connection ACK write deadlines.
     var writeDeadline: UnixSocketIO.DeadlineScheduler = UnixSocketIO.defaultDeadline
     /// `write(2)`, replaceable in tests to exercise `EINTR`, partial writes, and `EAGAIN`.
     var writeCall: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }
@@ -252,9 +242,8 @@ final class ExternalEventServer {
         }
     }
 
-    /// Deactivates `store` (clearing all external notices), stops accepting, cancels active
-    /// read/write sources and deadlines, unlinks only the socket this server bound, and closes
-    /// every descriptor. Idempotent and safe from any queue.
+    /// Stops the server and clears all external notices. Unlinks only the socket this server bound.
+    /// Idempotent, safe from any queue.
     func stop() {
         onIOQueueSync {
             let wasActive = running || acceptSource != nil || fd >= 0 || !connections.isEmpty || activeStoreGeneration != nil

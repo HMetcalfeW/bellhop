@@ -2,9 +2,8 @@ import Darwin
 import Foundation
 import Security
 
-// The two providers behind smart titles: the Claude API and a command the user chose. A
-// classifier returns the model's text as it came off the wire; the caller applies
-// `SmartText.accept`, the one place replies are judged.
+// The Claude API and Custom Command providers (On-Device is in `SmartOnDevice.swift`). A classifier returns
+// the model's text as it came, and the caller applies `SmartText.accept`, the one place replies are judged.
 // Nothing here logs, stores or shows a response body: a failure is one of the cases below.
 
 enum SmartFailure: Error, Equatable {
@@ -17,7 +16,8 @@ enum SmartFailure: Error, Equatable {
     /// The command's own `error` string, cut to 60 characters. For the Test row only; never stored.
     case commandError(String)
 
-    /// Repeating the request cannot help; cleared by a new key, model or command, or a passing test.
+    /// Repeating the request cannot help. A new key, model, command or provider, or a passing test, clears
+    /// the stop.
     var isHardStop: Bool {
         switch self {
         case .keyRejected, .keyAccessDenied, .modelNotFound, .modelRejected, .commandMissing: return true
@@ -25,7 +25,6 @@ enum SmartFailure: Error, Equatable {
         }
     }
 
-    /// What a Keychain read that threw means.
     static func keyRead(_ error: Error) -> SmartFailure {
         switch error as? KeychainError {
         case .status(errSecUserCanceled)?, .status(errSecAuthFailed)?: return .keyAccessDenied
@@ -49,7 +48,6 @@ enum ClaudeAPI {
     static let host = "api.anthropic.com"
     static let messagesURL = URL(string: "https://api.anthropic.com/v1/messages")!
     static let modelsURL = URL(string: "https://api.anthropic.com/v1/models?limit=100")!
-    /// One constant, so a change of API version is one line.
     static let version = "2026-10-21"
     static let defaultModel = "claude-haiku-5-5"
     static let maxTokens = 512
@@ -113,12 +111,11 @@ struct ClaudeClassifier: SmartClassifier {
 
     // MARK: Request
 
-    /// The JSON key the schema asks for: `title` for a title, `summary` for both summaries.
     static func replyKey(for task: SmartTask) -> String { task == .title ? "title" : "summary" }
 
-    /// One shape for every model. No thinking field (a model without it thinks adaptively, and one
-    /// that cannot switch it off still works), no sampling settings, and the last message is the
-    /// user's, so there is no prefill.
+    /// One shape for every model: no thinking field (without it a model thinks adaptively, and one that
+    /// cannot switch thinking off still works), no sampling settings and no prefill (the last message is
+    /// the user's).
     static func body(model: String, request: SmartRequest) -> Data {
         let key = replyKey(for: request.task)
         let schema: [String: Any] = [
@@ -139,8 +136,8 @@ struct ClaudeClassifier: SmartClassifier {
 
     // MARK: Reply
 
-    /// The status picks the failure; a 200 is read only after `stop_reason` is checked, because a
-    /// refusal or a cut-off reply has content that must not be used.
+    /// The status picks the failure. A 200's content is used only after `stop_reason` passes, since a
+    /// refused or cut-off reply has content that must not be used.
     static func read(_ data: Data, status: Int, task: SmartTask) -> Result<String, SmartFailure> {
         guard status == 200 else { return .failure(ClaudeAPI.failure(forStatus: status)) }
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -272,15 +269,15 @@ protocol SmartCommandRunning {
              maxOutput: Int) async -> SmartCommandOutcome
 }
 
-/// What a command child may see: a fixed `PATH`, `HOME` and `TMPDIR`; `LANG`, `LC_ALL`
-/// and `LC_CTYPE` when set; and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
+/// What a command child may see: a fixed `PATH`, the parent's `HOME` and `TMPDIR` (or a stand-in), its `LANG`,
+/// `LC_ALL` and `LC_CTYPE` when set, and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
 enum SmartCommandEnvironment {
     static let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     /// The parent's variables that are read, each through `getenv`.
     static let inherited = ["HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
 
-    /// `parent` holds what `liveParent` read. `home` and `temporaryDirectory` stand in when the
-    /// parent has none. `LANG`, `LC_ALL` and `LC_CTYPE` are passed only when the parent has them.
+    /// `parent` holds what `liveParent` read. `home` and `temporaryDirectory` stand in when the parent has
+    /// none.
     static func make(parent: [String: String], home: String, temporaryDirectory: String) -> [String: String] {
         func set(_ key: String) -> String? { parent[key].flatMap { $0.isEmpty ? nil : $0 } }
         var env = ["PATH": path, "BELLHOP_CLASSIFIER": "1",
@@ -382,11 +379,10 @@ struct CommandClassifier: SmartClassifier {
 /// hands `fire` back, so it can end the wait itself instead of sleeping.
 typealias SmartDeadlineScheduler = (_ seconds: TimeInterval, _ fire: @escaping () -> Void) -> Void
 
-/// Runs the file directly: no shell, no arguments, a fresh temporary working directory, the given
-/// environment and nothing else. It starts in its own process group, so a timeout, a cancel or an
-/// output overflow stops the whole group, background children included: SIGTERM, then SIGKILL
-/// after `killGrace`. stdin gets the request and then end of file; stdout is read up to a cap;
-/// stderr goes to the null device.
+/// Runs the file directly (no shell or arguments) in a fresh temporary directory with only the given
+/// environment. It gets its own process group, so background children stop too: a timeout or cancel sends
+/// SIGTERM, then SIGKILL after `killGrace`. An output overflow, or the command's own exit, sends SIGKILL at
+/// once. stdin is the request then end of file, stdout is capped and stderr goes to the null device.
 struct ProcessCommandRunner: SmartCommandRunning {
     let killGrace: TimeInterval
     let scheduler: SmartDeadlineScheduler

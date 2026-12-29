@@ -2,13 +2,10 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// `bellhop-hook codex-models`: the models Codex offers for a new task, as one JSON object.
-///
-/// The account's own list comes first (`model/list` on `codex app-server`); if that fails, times
-/// out or is empty, the catalog built into the installed Codex answers (`codex debug models
-/// --bundled`, offline). Both children get the allow-listed environment and a time limit, and
-/// neither is ever asked for a credential. Nothing is written anywhere and no file in the Codex
-/// home is opened here.
+/// `bellhop-hook codex-models`: the models Codex offers for a new task. They come from `model/list`
+/// on the app-server, else (failed, slow or empty) the installed Codex's offline bundled catalog.
+/// Both children get the allow-listed environment and a time limit, and neither is asked for a
+/// credential. Nothing is written, and no file in the Codex home is opened here.
 ///
 ///   stdout  {"v":1,"source":"account"|"bundled","models":[{"id","name","efforts"[,"isDefault"]}]}
 ///   exit    0 printed a list; 4 no Codex, or neither source gave a list (stdout is empty)
@@ -24,8 +21,8 @@ enum CodexModels {
         let id: String
         let name: String
         let efforts: [String]
-        /// `true` on the account's default model, as the app-server says; nil everywhere else (the
-        /// bundled catalog names no default), and then the key is left out of the output.
+        /// `true` on the account's default. Nil elsewhere (the bundled catalog names none), which
+        /// omits the key.
         let isDefault: Bool?
     }
 
@@ -66,8 +63,8 @@ enum CodexModels {
         }
     }
 
-    /// `model/list` entries. `model` is the value for `-m`; hidden entries are dropped again here
-    /// in case the server sends them anyway. The server's order is kept.
+    /// `model` is the `-m` value. Hidden entries are dropped in case the server sends them. Order
+    /// is kept.
     static func parseAccount(_ raw: [[String: Any]]) -> [Entry] {
         raw.compactMap { m in
             guard m["hidden"] as? Bool != true,
@@ -117,9 +114,8 @@ enum CodexModels {
 
     struct Failure: Error { let reason: String }
 
-    /// What the reader thread has gathered. The child's output is far larger than a pipe holds, so
-    /// it is read while the child runs; a reader that waited for the exit would deadlock against a
-    /// child blocked on a full pipe.
+    /// The child's output is larger than a pipe holds, so it is read while the child runs, not
+    /// after its exit.
     private final class Collector {
         private let lock = NSLock()
         private var bytes = Data()
@@ -146,8 +142,7 @@ enum CodexModels {
         }
     }
 
-    /// `codex debug models --bundled`'s stdout. The child is killed when the limit passes or the
-    /// output goes over `cap`; a non-zero exit is a failure whatever it printed.
+    /// Kills the child past `limit` or `cap`. A non-zero exit is a failure, whatever the child printed.
     static func bundledOutput(codex: URL, home: URL, limit: TimeInterval, cap: Int) -> Result<Data, Failure> {
         let process = Process()
         process.executableURL = codex

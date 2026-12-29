@@ -1,10 +1,7 @@
 import SwiftUI
 
-// The three Smart Titles pages, built from the settings kit: the page that picks where the
-// inference runs, the Model page and Data & Privacy.
-// What every row says comes from `SmartCopy`; what a click does is a `SmartAction` the model
-// answers. Colour is never decoration: a dot carries a state's hue, everything else is a Theme grey.
-// This file holds layout and drawing only.
+// The Smart Titles pages (source, Model, Data & Privacy), built from the settings kit: layout only.
+// Rows say what `SmartCopy` says, a click is a `SmartAction`, and only a dot carries hue.
 
 // MARK: - Shared pieces
 
@@ -25,8 +22,8 @@ private struct SmartDetail: View {
     }
 }
 
-/// A single-line field on a control fill, for the Model ID and the command's Model. The live field is
-/// AppKit (it takes typing focus as the finder's does); a snapshot draws its text.
+/// For the Model ID and the command's Model. The live field is AppKit, for typing focus.
+/// Snapshots draw text.
 private struct SmartField: View {
     let model: SettingsModel
     let label: String
@@ -63,7 +60,6 @@ private struct SmartField: View {
 
 // MARK: - The page
 
-/// Source setup and activation, followed by controls for the active source.
 struct SmartSettingsPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -199,7 +195,6 @@ private struct SmartProviderRowView: View {
 
 // MARK: - The Model page
 
-/// The three current models with their rough cost, then the models the key lists and a Model ID field.
 struct SmartModelPage: View {
     let model: SettingsModel
     let ui: IslandUI
