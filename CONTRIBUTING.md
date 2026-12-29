@@ -198,8 +198,8 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
    [Developer Certificate of Origin](https://developercertificate.org): that you wrote the change or
    have the right to submit it under the project's MIT licence.
 5. Open a **draft** pull request against `main` using the template. Mark it ready once the required
-   checks pass on the current revision, independent review has no high findings, and UI evidence has
-   been inspected for UI changes.
+   checks pass on the current revision, independent review has no open finding, low ones included, and
+   UI evidence has been inspected for UI changes.
 6. Keep the branch up to date by merging `main` into it. Resolve every conversation before merge.
 7. Use the checks required by live branch protection. After the [owner cutover](MAINTAINERS.md#hosted-pr-gate-cutover),
    GitHub Actions must report **Swift and hook tests** and **Static checks** green on the current
