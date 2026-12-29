@@ -53,19 +53,17 @@ enum SoundAgent {
     /// The bucket every agent without a section of its own shares.
     static let other = "other"
 
-    /// One bucket per known agent, then the one unknown agents share. Each bucket is a persisted
-    /// settings key, so the order is the page's order.
+    /// One per known agent, then `other`. Buckets are persisted keys, in page order.
     static func buckets(_ roster: [AgentDescriptor] = AgentDescriptor.all) -> [String] {
         roster.map(\.id.rawValue) + [other]
     }
 
-    /// A known agent's own name, else `other`.
     static func bucket(_ agent: String) -> String {
         AgentDescriptor.all.contains { $0.id.rawValue == agent } ? agent : other
     }
 
-    /// A bucket's section name. `roster` is the agents the page lists, so an agent the registry
-    /// has not shipped still reads under its own name.
+    /// `roster` is the agents the page lists, so one the registry has not shipped
+    /// reads under its own name.
     static func label(_ bucket: String, in roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
         roster.first { $0.id.rawValue == bucket }?.shortName ?? "Other agents"
     }
@@ -175,9 +173,8 @@ struct SoundSettings: Codable, Equatable {
         choices[bucket]?[moment.rawValue] ?? defaultChoice(bucket: bucket, moment: moment)
     }
 
-    /// What the slot plays with no choice of its own. A bucket without default sounds of its own
-    /// starts from what "Other agents" is set to, so a newly listed agent sounds as it did while it
-    /// shared that bucket. Claude and Codex never read Other's choices.
+    /// A bucket without default sounds follows "Other agents", so a newly listed agent sounds as it did
+    /// there. Claude and Codex never read Other's choices.
     func defaultChoice(bucket: String, moment: SoundMoment) -> SoundChoice {
         if !SoundDefaults.own.contains(bucket), bucket != SoundAgent.other,
            let inherited = choices[SoundAgent.other]?[moment.rawValue] { return inherited }
@@ -256,8 +253,8 @@ enum SoundDefaults {
     /// The buckets with default sounds of their own. Every other bucket starts from Other's.
     static let own: Set<String> = [AgentID.claude.rawValue, AgentID.codex.rawValue]
 
-    /// All defaults are in `/System/Library/Sounds`, the one public path. Claude keeps its old
-    /// two sounds; the other buckets get their own so agents are told apart by ear.
+    /// All in `/System/Library/Sounds`, the one public path. Buckets differ, so agents
+    /// are told apart by ear.
     static func choice(bucket: String, moment: SoundMoment) -> SoundChoice {
         let name: String
         switch (bucket, moment) {

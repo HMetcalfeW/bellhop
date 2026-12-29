@@ -32,11 +32,9 @@ enum ClipAdjustmentDirection: Int {
     }
 }
 
-// Drags and text need real AppKit events. IslandPanel.sendEvent swallows left-mouse-down and
-// routes it by hand, so the settings view publishes "native regions": a mouse-down inside one
-// is passed to `super.sendEvent`, and AppKit then delivers the rest of the drag, or the typing,
-// to the NSView underneath by itself. An NSView that returns true from `acceptsFirstMouse` does
-// not have the first-mouse problem that SwiftUI gestures have on this panel.
+// `IslandPanel.sendEvent` routes left-mouse-down by hand, but drags and text need real AppKit events. A
+// mouse-down inside a published native region goes to `super.sendEvent`, and AppKit delivers the rest. An
+// NSView with `acceptsFirstMouse` has no first-mouse problem on this panel, unlike SwiftUI gestures.
 
 // MARK: - Regions
 
@@ -48,8 +46,7 @@ struct NativeRegion: Equatable {
     let rect: CGRect  // in the "island" coordinate space, like TargetFrame
     var scrollRegion: ScrollRegion? = nil
 
-    /// The region under `p`, clipping any region tagged with a `ScrollRegion` to that viewport's rect.
-    /// When regions overlap the smallest wins, so a strip inside a larger field's frame still gets its own events.
+    /// Each region is clipped to its viewport. The smallest wins, so a strip inside a field keeps its events.
     static func hit(_ p: CGPoint, in regions: [NativeRegion],
                     scrollRegions: [ScrollRegion: CGRect] = [:]) -> NativeRegion? {
         var best: NativeRegion?
@@ -100,12 +97,10 @@ extension View {
 
 enum DragPhase: Equatable { case began, changed, ended }
 
-/// A transparent NSView laid over SwiftUI drawing. It reports the pointer's horizontal position
-/// as a fraction of its width, clamped to 0...1, so a drag that leaves the strip tracks to its end.
+/// Reports the pointer's x as a fraction of its width, clamped to 0...1, so a drag past the edge still tracks.
 struct DragStrip: NSViewRepresentable {
     let onDrag: (DragPhase, CGFloat) -> Void
 
-    /// `x` as a fraction of `width`, clamped to 0...1. A zero or negative width reads as 0.
     static func fraction(x: CGFloat, width: CGFloat) -> CGFloat {
         guard width > 0, x.isFinite else { return 0 }
         return min(max(x / width, 0), 1)
@@ -255,8 +250,7 @@ struct SearchField: NSViewRepresentable {
 final class SearchTextField: NSTextField {
     var onFocus: (Bool) -> Void = { _ in }
 
-    /// White at a text level, lifted a step under Increase Contrast (the field is AppKit, so it
-    /// reads the system setting itself).
+    /// Lifted a step under Increase Contrast, which an AppKit field has to read for itself.
     static func textColor(_ level: TextLevel,
                           increased: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast) -> NSColor {
         NSColor.white.withAlphaComponent(level.alpha(increased: increased))

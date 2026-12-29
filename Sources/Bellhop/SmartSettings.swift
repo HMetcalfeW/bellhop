@@ -1,10 +1,8 @@
 import BellhopSupport
 import Foundation
 
-// Smart Titles settings as data: the provider, the model table and its cost line, the key and
-// model-id checks, the stored preferences, the state the pages draw and every string on them. No
-// views, and no shared defaults object: the defaults are injected, so a test never touches the
-// owner's settings.
+// Smart Titles settings as data: provider, models, cost line, checks, stored preferences, page state
+// and strings. No views. The defaults are injected, so a test never touches the owner's settings.
 
 enum SmartProvider: String, CaseIterable {
     case off
@@ -20,7 +18,6 @@ struct SmartBuiltInModel: Equatable {
     let inputPerMTok: Double
     let outputPerMTok: Double
 
-    /// "Haiku 5.5": the name without the vendor.
     var shortName: String { name.replacingOccurrences(of: "Claude ", with: "") }
 }
 
@@ -79,8 +76,8 @@ enum SmartKey {
     static let prefix = "sk-ant-"
     static let lengths = 40...256
 
-    /// The shape of an Anthropic key: the prefix, 40 to 256 printable ASCII characters, no whitespace.
-    /// Only the shape: it says nothing about whether the key works.
+    /// Prefix, 40 to 256 printable ASCII characters, no whitespace. Says nothing about
+    /// whether the key works.
     static func isPlausible(_ text: String) -> Bool {
         text.hasPrefix(prefix) && lengths.contains(text.utf8.count)
             && text.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F }
@@ -220,15 +217,16 @@ struct SmartSettingsState: Equatable {
     /// True for a few seconds after "Paste Key" found no key on the clipboard.
     var clipboardHadNoKey = false
     var keySaveFailed = false
-    /// What the system model said when the service last looked. It changes on its own (a download
-    /// finishes, the user turns Apple Intelligence on), so it is read again at every send.
+    /// Changes on its own (a download, Apple Intelligence turned on), so it is read
+    /// again at every send.
     var onDeviceStatus: OnDeviceStatus = .available
     /// Custom Command only: the task the command keeps failing while it answers the other one.
     var refusedTask: SmartTask?
 
     init() {}
 
-    /// The stored choices; the key and command are read from `hasKey`-style facts by the caller.
+    /// The stored choices. The key status comes from the saved hint, so the Keychain is not read.
+    /// `commandStatus` checks the command file.
     init(prefs: SmartPrefs, commandStatus: (String) -> SmartCommandStatus = SmartSettingsState.checkCommand) {
         provider = prefs.provider
         model = prefs.model

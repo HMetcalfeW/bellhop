@@ -27,8 +27,8 @@ enum UsageLabel {
         return value == "<1%" ? "Less than 1%" : value
     }
 
-    /// Whether a tile says "More headroom": this agent has at least 15 points more left than the other.
-    /// An agent that is switched off, or has no fresh reading, takes no part in the comparison.
+    /// This agent has at least 15 points more left than the other. An agent switched off or without a
+    /// fresh reading is not compared.
     static func hasMoreHeadroom(own: Double?, other: Double?, ownShown: Bool, otherShown: Bool) -> Bool {
         guard ownShown, otherShown, let own, let other else { return false }
         return own - other >= 15

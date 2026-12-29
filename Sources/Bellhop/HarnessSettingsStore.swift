@@ -2,14 +2,13 @@ import BellhopSupport
 import Foundation
 import Observation
 
-/// The app target declares its own internal `Harness` (`ModelNames.swift`), which shadows
-/// `BellhopSupport.Harness` here. This is the support library's type under a name that cannot clash.
+/// `Harness` alone would be the app's own (`ModelNames.swift`), so the support library's
+/// type gets another name.
 typealias AgentHarness = BellhopSupport.Harness
 
-/// Runs `bellhop-hook harness-config read` and `write` through an injectable runner and keeps the
-/// last snapshot per harness. Inert by default: `HarnessSettingsStore()` never calls a runner
-/// and never reads or writes a file, so a test or a snapshot cannot touch a real home. Call it from
-/// the queue the runner reports on (the main queue in the app).
+/// Runs `harness-config read` and `write` and keeps the last snapshot per harness. Inert by
+/// default, so a test or snapshot cannot touch a real home. Call it on the queue the runner reports
+/// on (main in the app).
 @Observable
 final class HarnessSettingsStore {
     typealias Runner = (_ executable: String, _ args: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
@@ -21,8 +20,7 @@ final class HarnessSettingsStore {
     /// A Codex read starts `codex app-server`, so an unforced refresh reuses a result this long.
     static let refreshInterval: TimeInterval = 5 * 60
 
-    /// A store whose runner is never called and whose loads stay `.idle`. Each call is a new one:
-    /// `onChange` belongs to whoever holds it.
+    /// Never calls its runner. A new one per call, since `onChange` belongs to whoever holds it.
     static var inert: HarnessSettingsStore { HarnessSettingsStore() }
 
     /// Where each harness stands. A harness never read is `.idle`.
@@ -33,8 +31,8 @@ final class HarnessSettingsStore {
         let cwd: String?
     }
 
-    /// The last good snapshot of each harness and folder, kept through a refresh or a failure. Besides
-    /// "Your defaults", only the latest folder of a harness is kept.
+    /// Last good snapshots, kept through a refresh or failure: "Your defaults" and each
+    /// harness's latest folder.
     private(set) var kept: [Kept: HarnessSnapshot] = [:]
     /// Retained snapshots whose latest completed read failed, even while a retry is pending.
     private var staleSnapshots: Set<Kept> = []
@@ -61,16 +59,14 @@ final class HarnessSettingsStore {
         self.now = now
     }
 
-    /// The inert store: no runner at all.
     init() {
         binary = ""
         runner = nil
         now = Date.init
     }
 
-    /// An inert store that already holds `loads`, for demo states and tests. Every loaded snapshot is
-    /// kept, plus `kept` for a harness that failed over an earlier good read, each under the folder
-    /// the snapshot names (`cwd`).
+    /// An inert store holding `loads`, for demos and tests. `kept` is the earlier good read of a failed
+    /// harness. Each snapshot is filed under the folder it names (`cwd`).
     convenience init(demo loads: [AgentHarness: Load], kept: [AgentHarness: HarnessSnapshot] = [:]) {
         self.init()
         self.loads = loads
@@ -101,10 +97,10 @@ final class HarnessSettingsStore {
         staleSnapshots.contains(Kept(harness: harness, cwd: cwd))
     }
 
-    /// Reads `harness`. `models` passes `--models` (Codex's `model/list`, which may go online), so
-    /// only the open Agents page asks for it. Unless `force`, a read that started under
-    /// `refreshInterval` ago for the same folder, and that did not need models the earlier one
-    /// lacked, is reused, a failed or a still-running one included. A forced read supersedes one in flight.
+    /// `models` passes `--models` (Codex's `model/list`, which may go online), so only the open Agents
+    /// page asks. Unless `force`, a read of the same folder started under `refreshInterval` ago is
+    /// reused, even a failed or running one, unless it lacked models now needed. A forced read
+    /// supersedes one in flight.
     func refresh(_ harness: AgentHarness, cwd: String?, force: Bool = false, models: Bool = false) {
         guard let runner else { return }
         let wantModels = models && harness == .codex
@@ -125,10 +121,9 @@ final class HarnessSettingsStore {
         }
     }
 
-    /// Asks the hook to write one setting. The request travels as one JSON argument: a child started
-    /// by `Run.detached` has no stdin, and nothing in a request is secret. An inert store, or a
-    /// request that cannot be encoded, answers `failed` at once so a page never waits on a write
-    /// that was not sent. The caller reads again after every result: the store never edits a snapshot.
+    /// The request is one JSON argument, since `Run.detached` gives no stdin and nothing in it is
+    /// secret. An inert store or an unencodable request answers `failed` at once, so no page waits on
+    /// an unsent write. The caller reads again after every result: the store never edits a snapshot.
     func write(_ request: HarnessWriteRequest, completion: @escaping (HarnessWriteResult) -> Void) {
         guard let runner, let argument = Self.argument(for: request) else {
             completion(HarnessWriteResult(status: "failed"))
@@ -139,14 +134,12 @@ final class HarnessSettingsStore {
         }
     }
 
-    /// The snapshot the app accepts, or nil: `HarnessSnapshot.decode` (at most 1 MB, `v` 1, the
-    /// harness that was asked for).
+    /// `HarnessSnapshot.decode` (at most 1 MB, `v` 1, the harness that was asked for), or nil.
     static func decode(_ output: String, expecting harness: AgentHarness) -> HarnessSnapshot? {
         HarnessSnapshot.decode(output, expecting: harness)
     }
 
-    /// The request as the one argument of `harness-config write`; nil when it is over the 16 KB the
-    /// hook accepts.
+    /// The one argument of `harness-config write`, or nil when it is over the hook's 16 KB limit.
     static func argument(for request: HarnessWriteRequest) -> String? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -160,9 +153,9 @@ final class HarnessSettingsStore {
         "refused", "conflict", "unparsable", "invalid", "readonly", "backupFailed", "failed",
     ]
 
-    /// What a write's exit and output mean. Exit 2, any other exit, output that does not decode, a
-    /// version other than 1, an unknown status, and a status that disagrees with the exit are all
-    /// `failed`: the write is then treated as not done, and the page reads again.
+    /// An exit other than 0 or 1, oversized or undecodable output, a version other than 1, an
+    /// unknown status, or one that disagrees with the exit is `failed`: treated as not done, and
+    /// the page reads again.
     static func result(exit code: Int32, output: String) -> HarnessWriteResult {
         let failed = HarnessWriteResult(status: "failed")
         guard code == 0 || code == 1, output.utf8.count <= 64 * 1024,

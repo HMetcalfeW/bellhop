@@ -1,10 +1,8 @@
 import BellhopSupport
 import Foundation
 
-// The first-run guide's model: what the island's empty state says while an agent is not connected,
-// and the rules for when it shows. Pure values and functions.
-// Nothing here draws, runs a command or reads a file; `AgentDetection` reads only
-// through closures. The controller feeds `SetupInputs` in, and the view draws the `SetupGuide`.
+// The first-run guide's model: what the empty island says while an agent is not connected, and when.
+// Nothing here draws, runs a command or reads a file, and `AgentDetection` reads only through closures.
 
 // MARK: - Actions
 
@@ -16,7 +14,6 @@ enum SetupAction: Hashable {
     case openDetails
     /// Opens the README's "Nothing showing?".
     case openTroubleshooting
-    /// The Open at Login switch in the connected guide.
     case toggleLogin
 }
 
@@ -42,11 +39,9 @@ enum ConnectFailure: Equatable {
 
 // MARK: - Shared hook state and inputs
 
-/// The controller's one copy of the hook state. Settings → Hooks, the right-click menu and the
-/// guide all read it, and one function changes it.
+/// The one copy of hook state, for Settings, the menu and the guide. One function changes it.
 struct SharedHooks: Equatable {
     var states: [AgentID: HookState] = [:]
-    /// The command running for each agent.
     var running: [AgentID: HookCommand] = [:]
 }
 
@@ -187,8 +182,7 @@ struct SetupRow: Equatable {
     }
 }
 
-/// How the row's button meets accessibility. While its command runs it stays in the tree, disabled, so
-/// VoiceOver is not dropped from the button just pressed.
+/// While its command runs the button stays in the tree, disabled, so VoiceOver is not dropped from it.
 struct SetupButtonAccess: Equatable {
     var label: String
     var enabled: Bool
@@ -220,7 +214,7 @@ struct SetupLoginRow: Equatable {
 }
 
 struct SetupGuide: Equatable {
-    /// "Welcome to Bellhop" until setup is done; then nil, and the header reads as it always did.
+    /// "Welcome to Bellhop" until setup is done, then nil for the usual header.
     var header: String?
     var lead: [SetupPiece]
     var rows: [SetupRow]
@@ -439,8 +433,8 @@ struct SetupVoiceOver: Equatable {
 
     mutating func show(_ next: SetupGuide) {
         let connecting = Set(guide.rows.filter(\.isConnecting).map(\.agent))
-        // Only the end of a connection moves VoiceOver. A status read that settles by itself, or a
-        // command starting, rewords the lead under a user who is on some other control.
+        // Only a connection ending moves VoiceOver, so other rewording does not pull it
+        // off another control.
         let ended = next.rows.filter { connecting.contains($0.agent) && ($0.control == .connected || $0.isProblem) }
         if ended.isEmpty {
             problems = problems.filter(next.rows.contains)
@@ -456,14 +450,12 @@ struct SetupVoiceOver: Equatable {
 
 /// Each rule is one function, so each has its own test.
 enum SetupPolicy {
-    /// What `setupDone` is at launch. A stored value stands; with none, a hook already present or a
-    /// session restored from the spool means this is an upgrade, which never sees the guide.
+    /// With no stored value, a hook or a restored session means an upgrade, which never sees the guide.
     static func doneAtFirstLaunch(stored: Bool?, hookPresent: Bool, hasSessions: Bool) -> Bool {
         stored ?? (hookPresent || hasSessions)
     }
 
-    /// An empty session list shows the guide until setup is done, and again whenever no hook is
-    /// present.
+    /// An empty list shows the guide until setup is done, and again whenever no hook is present.
     static func showsGuide(done: Bool, hookPresent: Bool) -> Bool {
         !done || !hookPresent
     }
@@ -483,10 +475,9 @@ enum SetupPolicy {
 
 /// Which agents look installed on this Mac. A hint for the buttons and the lead, never a gate.
 enum AgentDetection {
-    /// Claude Code: `~/.claude/` or a `claude` executable in the directories `CodexLocator` searches.
-    /// Not `Marks`' icon order, which also matches the Claude desktop app and the editor extension.
-    /// Codex: `CodexLocator.resolve` or its home directory (`$CODEX_HOME`, else `~/.codex`).
-    /// Antigravity CLI: an `agy` executable or its CLI-specific directory.
+    /// Claude Code and Antigravity CLI: an executable in `CodexLocator`'s bin directories, or their own
+    /// directory. Codex: `CodexLocator.resolve`, or its home (`$CODEX_HOME`, else `~/.codex`). Claude
+    /// does not use `Marks`' icon order, which also matches the desktop app and the editor extension.
     static func found(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -512,8 +503,7 @@ enum AgentDetection {
 
 // MARK: - Links
 
-/// The two README anchors the guide's links open: compile-time constants on `AboutInfo.repositoryURL`,
-/// never a URL from data, so the settings allow-list is not involved.
+/// Compile-time links on `AboutInfo.repositoryURL`, never from data, so the allow-list is not involved.
 enum SetupLinks {
     static let details = URL(string: AboutInfo.repositoryURL.absoluteString + "#what-connect-changes")!
     static let troubleshooting = URL(string: AboutInfo.repositoryURL.absoluteString + "#nothing-showing")!
@@ -525,8 +515,8 @@ enum SetupLinks {
 struct SetupStore {
     var load: () -> Bool?
     var save: (Bool) -> Void
-    /// Whether a connection confirmed in the visible guide has already offered Open at Login.
-    /// The offer happens once, so turning it off sticks.
+    /// Whether the visible guide has offered Open at Login. It is offered once, so
+    /// turning it off sticks.
     var loginOffered: () -> Bool = { false }
     var markLoginOffered: () -> Void = {}
 }

@@ -1,11 +1,9 @@
 import Foundation
 
-/// Bounded reads of a Claude Code transcript (a JSONL file that can reach many MB and is
-/// appended to while a session runs). Only a head chunk and a tail chunk are read, never
-/// the whole file, and never through mmap (a truncated mapped file crashes the process).
-///
-/// Sizes were picked from a sample of local transcripts: the first prompt ends within
-/// 3 KB, the last ai-title within 20 KB of EOF.
+/// Bounded reads of a Claude Code transcript, which can be many MB and grows while a session runs.
+/// Only a head and a tail chunk are read, never the whole file, and never through mmap (truncating a
+/// mapped file crashes). In sampled transcripts the first prompt ends within 3 KB and the last
+/// ai-title within 20 KB of EOF.
 enum Transcript {
     static let headSize = 64 * 1024
     static let tailSize = 256 * 1024
@@ -38,8 +36,7 @@ enum Transcript {
         return (cwd, firstPrompt, branch)
     }
 
-    /// The newest non-empty `ai-title`, from the last `tailSize` bytes. Claude rewrites the
-    /// title many times a session, so the last one wins.
+    /// Claude rewrites the title many times a session, so the last non-empty one in the tail wins.
     static func lastAITitle(_ url: URL) -> String? {
         guard let chunk = read(url, from: .end) else { return nil }
         for line in completeLines(chunk.data, droppingLeading: chunk.cut).reversed() {
@@ -52,8 +49,7 @@ enum Transcript {
         return nil
     }
 
-    /// The model of the newest assistant message, from the last `tailSize` bytes. Placeholder
-    /// ids such as `<synthetic>` are skipped.
+    /// The newest assistant message's model in the tail, skipping placeholders such as `<synthetic>`.
     static func lastModel(_ url: URL) -> String? {
         guard let chunk = read(url, from: .end) else { return nil }
         for line in completeLines(chunk.data, droppingLeading: chunk.cut).reversed() {
@@ -92,9 +88,8 @@ enum Transcript {
         completeLines(chunk.data, droppingLeading: chunk.cut)
     }
 
-    /// Newline-terminated lines only: a final line without its newline may still be
-    /// mid-write (or cut at the chunk edge), and a partial first line is dropped when the
-    /// chunk starts mid-file.
+    /// A final line with no newline may be mid-write, so it is dropped, as is a first line cut
+    /// by a mid-file start.
     private static func completeLines(_ data: Data, droppingLeading: Bool = false) -> [Data] {
         var lines: [Data] = []
         var start = data.startIndex

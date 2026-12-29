@@ -21,24 +21,20 @@ struct PullRequest: Equatable {
     /// Nil when gh's answer does not settle it, or once the answer is too old to say.
     var checkStatus: CheckStatus? = nil
 
-    /// "#27", or "#27 draft".
     var label: String { isDraft ? "#\(number) draft" : "#\(number)" }
 
-    /// "#27 draft · Checks failed", or `label` alone when there is no verdict.
     var labelWithChecks: String {
         [label, checkStatus?.label].compactMap { $0 }.joined(separator: RowText.metaSeparator)
     }
 
-    /// gh's JSON, by head branch: same-repository pull requests only (a fork's `main` must not put
-    /// its number on every row sitting on `main`). An element that is malformed is skipped by
-    /// itself, and anything that is not a JSON array is an empty list. Two pull requests from one
-    /// branch: the higher number.
+    /// gh's JSON by head branch. Forks are left out, or a fork's `main` would number every row on
+    /// `main`. A malformed element is skipped, anything but an array is empty, and the higher
+    /// number wins a branch.
     static func parse(_ data: Data) -> [String: PullRequest] {
         PullRequestList(data, started: .distantPast).byBranch
     }
 
-    /// An element's pull request by its number and link alone, whatever branch it is on. A draft mark
-    /// that cannot be read is left off.
+    /// By number and link alone, whatever the branch. An unreadable draft mark is left off.
     fileprivate static func listed(_ element: [String: Any]) -> PullRequest? {
         guard let number = integer(element["number"]), number > 0,
               let text = element["url"] as? String, let url = validated(text, number: number) else { return nil }
@@ -46,8 +42,7 @@ struct PullRequest: Equatable {
                            checkStatus: checkStatus(element["statusCheckRollup"]))
     }
 
-    /// The branch `element`'s pull request may be shown for: nil for a fork's, and when a mark that
-    /// would tell cannot be read.
+    /// Nil for a fork's pull request, and when a mark that would tell cannot be read.
     fileprivate static func ownBranch(_ element: [String: Any]) -> String? {
         guard let branch = element["headRefName"] as? String, !branch.isEmpty else { return nil }
         if let cross = element["isCrossRepository"], !(cross is NSNull) {
@@ -80,9 +75,9 @@ struct PullRequest: Equatable {
     /// gh lists at most this many checks of a pull request and does not say whether there are more.
     private static let checkLimit = 100
 
-    /// A list that may be cut off gives no verdict: the runs it leaves out may have failed, or have
-    /// replaced a failure it shows. In a whole one a failure stands, then a run that has not finished,
-    /// and "passed" needs every check understood, since one that cannot be read may have failed.
+    /// A list that may be cut off gives no verdict: a run it leaves out may have failed or replaced a
+    /// failure. Else failure beats pending, and "passed" needs every check understood, since an unread
+    /// one may have failed.
     private static func checkStatus(_ rollup: Any?) -> CheckStatus? {
         guard let list = rollup as? [Any], !list.isEmpty, list.count < checkLimit else { return nil }
         var runs: [[String]: [CheckEntry]] = [:]
@@ -101,10 +96,9 @@ struct PullRequest: Equatable {
         return results.contains(.success) ? .success : nil
     }
 
-    /// gh lists every run of a check, superseded ones included, and does not say which run replaced
-    /// which. An unfinished run makes the check pending whatever its date; otherwise the newest run
-    /// decides. An older failure behind a newer run that did not fail may have been re-run, or may be
-    /// a separate run that still stands, so the check is left undecided.
+    /// gh lists superseded runs too and does not say which replaced which. An unfinished run means
+    /// pending, else the newest decides. An older failure behind a newer non-failure may be a separate
+    /// run that still stands, so that check is left undecided.
     private static func result(of runs: [CheckEntry]) -> CheckResult {
         if runs.contains(where: { $0.result == .pending }) { return .pending }
         guard !runs.contains(where: { $0.result == .unreadable }) else { return .unknown }
@@ -166,12 +160,11 @@ struct PullRequest: Equatable {
         }
     }
 
-    /// `https://<host>[:<port>]/<owner>/<repo>/pull/<number>`: enterprise-compatible HTTPS PR URL.
+    /// Accepts only `https://<host>[:<port>]/<owner>/<repo>/pull/<number>`, Enterprise hosts included.
     private static func validated(_ text: String, number: Int) -> URL? {
         GitHubURL.enterprisePullRequest(text, number: number)
     }
 
-    /// A JSON number that is a whole number; never a string and never a boolean.
     private static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue == Double(number.intValue)
@@ -187,9 +180,8 @@ struct PullRequest: Equatable {
 
 /// One repository's open pull requests, as one gh run listed them.
 struct PullRequestList {
-    /// What a session on a branch shows for it.
     private(set) var byBranch: [String: PullRequest] = [:]
-    /// Every github.com pull request listed, forks and a branch's other pull requests included, by
+    /// Every github.com pull request listed (forks and same-branch ones too), by
     /// `OpenedPullRequestLink.key`.
     private(set) var open: [String: PullRequest] = [:]
     /// The `owner/repo` names in those links, lowercased.
@@ -305,18 +297,16 @@ struct PullRequestSummary: Equatable {
     }
 }
 
-/// The GitHub CLI as Bellhop uses it. Tests replace both closures. Bellhop never reads gh's
-/// configuration or tokens: gh finds its own sign-in through `HOME`.
+/// Bellhop never reads gh's configuration or tokens: gh finds its own sign-in through `HOME`.
 struct GitHubCLI {
     var isInstalled: () -> Bool
-    /// Lists `directory`'s open pull requests; `completion` runs on the main queue with gh's
-    /// standard output, or nil when gh is missing, exits non-zero or runs out of time.
+    /// `completion` gets gh's stdout on the main queue, or nil when gh is missing, fails or times out.
     var list: (_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void
     /// `list` without asking for checks, which some tokens cannot read and a server can time out
     /// on. Nil: `list` serves for both.
     var listWithoutChecks: ((_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void)? = nil
-    /// Ends the gh process that `list` or `listWithoutChecks` started, if it is still running:
-    /// SIGTERM, then SIGKILL. Its completion still arrives, with nil.
+    /// Ends a still-running gh from either list call: SIGTERM, then SIGKILL. Its
+    /// completion still gets nil.
     var cancel: () -> Void = {}
 
     /// Constant: nothing about a session is ever given to gh. The only input is the directory it runs in.
@@ -326,7 +316,6 @@ struct GitHubCLI {
     private static func listing(_ fields: String) -> [String] {
         ["pr", "list", "--state", "open", "--json", fields, "--limit", String(listLimit)]
     }
-    /// The most pull requests one run lists.
     static let listLimit = 100
     static let timeout: TimeInterval = 10
     /// How long gh gets to exit after SIGTERM before it is killed.
@@ -335,8 +324,8 @@ struct GitHubCLI {
     /// gh shells out to `git` to read the remotes, and a GUI app's own `PATH` has no Homebrew.
     private static let childPath = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
-    /// Homebrew's gh, then `/usr/local`, then each absolute directory of `PATH`: the first
-    /// executable file. A GUI app's `PATH` rarely has Homebrew, as with `CodexLocator`.
+    /// Homebrew's gh, `/usr/local`, then absolute `PATH` entries, since a GUI app's `PATH`
+    /// rarely has Homebrew.
     static func locate(environment: [String: String] = ProcessInfo.processInfo.environment,
                        isExecutable: (String) -> Bool = isExecutableFile) -> String? {
         let fixed = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
@@ -406,16 +395,15 @@ struct GitHubCLI {
     }
 }
 
-/// Keeps each live repository's open pull requests current. Main thread only. It asks gh for
-/// one repository at a time, at most every two minutes per repository, and only while the island
-/// is expanded or a repository has a row that was not there on the last look.
+/// Main thread only. One gh call at a time, each repository at most every two minutes, and only while
+/// the island is expanded or a repository has a row it did not have before.
 final class PullRequestWatcher {
     static let interval: TimeInterval = 120
     /// How long the checks stay out of a repository's calls once they have gone wrong twice.
     static let withoutChecksInterval: TimeInterval = 3600
 
-    /// How a repository whose call with checks failed is asked, until such a call works. One
-    /// failure is not held against the checks, since a moment without a network looks the same.
+    /// What follows a failed call with checks. One failure proves nothing, since being
+    /// offline looks the same.
     private enum Fallback {
         /// The call with checks failed: the next one leaves them out.
         case firstFailure
@@ -443,9 +431,8 @@ final class PullRequestWatcher {
     private var seen: Set<String> = []
     /// Repositories whose list this watcher put in the store.
     private var loaded: Set<String> = []
-    /// How long after its fetch started a check verdict may show: the refresh interval, then long
-    /// enough for the sweep to start the next fetch and for gh to answer or be killed, so that a
-    /// verdict being replaced does not blink out.
+    /// How long a verdict may show, counted from its fetch's start: long enough for the next fetch to
+    /// replace it without the verdict blinking out.
     static let checksLifetime = interval + SessionStore.housekeepingInterval
         + GitHubCLI.timeout + GitHubCLI.killGrace
     /// Per repository, when the fetch behind the check verdicts in the store started.
@@ -479,8 +466,7 @@ final class PullRequestWatcher {
         didSet { if expanded && !oldValue { refresh() } }
     }
 
-    /// Ages are measured by `uptime`, not the date: setting the Mac's clock must not stretch or cut
-    /// them, and time asleep has to count.
+    /// Ages use `uptime`, not the date: setting the clock must not change them, and sleep has to count.
     init(store: SessionStore, cli: GitHubCLI = .live(), now: @escaping () -> Date = Date.init,
          uptime: @escaping () -> TimeInterval = { SystemRelayClock().uptime }) {
         self.store = store
@@ -587,7 +573,6 @@ final class PullRequestWatcher {
         }
     }
 
-    /// Whether `time` is less than `limit` after `start`, both read from `uptime`.
     private static func isWithin(_ limit: TimeInterval, of start: TimeInterval, at time: TimeInterval) -> Bool {
         time - start < limit
     }

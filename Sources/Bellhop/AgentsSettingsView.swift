@@ -1,15 +1,8 @@
 import AppKit
 import SwiftUI
 
-// The Agent settings pages: the route switch, home, Folder, and the rows the pages share. Everything
-// shown comes from `AgentsSettingsModel`; every tap is an `AgentsAction` that the controller routes, so
-// this file holds layout and drawing only. It is built from the settings kit (SettingsKit.swift) and follows
-// the grid the other settings pages use: groups on `fillRaised` from x 10 to 550, content from 20
-// to 540, a 16 pt foot under the last group.
-//
-// The view does not know how an `AgentsAction` becomes a click target: `AgentsTargets` says. The
-// wiring supplies `{ .settings(.agents($0)) }`; the view only registers frames and reads
-// `ui.hovered` for the highlight, as every other settings page does.
+// The Agent settings pages, built on SettingsKit. Everything shown comes from `AgentsSettingsModel`, and every
+// tap is an `AgentsAction` that the controller routes, so this file only lays out and draws.
 
 // MARK: - Targets
 
@@ -25,8 +18,7 @@ struct AgentsTargets {
 }
 
 extension View {
-    /// Registers this view as the click target for an Agents action. A row of a scrolling list also
-    /// carries its action as its id, so a key can scroll it into view.
+    /// The click target for an action. A scrolling list's row also takes it as its id, so a key can scroll there.
     @ViewBuilder
     func agentsTarget(_ action: AgentsAction, _ targets: AgentsTargets, isToggle: Bool = false) -> some View {
         if action.inList {
@@ -40,10 +32,8 @@ extension View {
 
 // MARK: - The pages
 
-/// One Agents page at the size of the island body under the notch. `reveal` is the row a key just
-/// moved the highlight to: a live list scrolls it into view (the pointer never sets it).
-/// `scrollsToEnd` and `snapshotOffset` show a scrolled list in a snapshot, which cannot scroll: the
-/// end of it, or the list `snapshotOffset` points down from its top. A live list ignores both.
+/// `reveal` is the row to scroll to, set by a key, by opening a disclosure or by Back, never by hovering.
+/// `scrollsToEnd` and `snapshotOffset` (points from the top) place a snapshot's list only.
 struct AgentsSettingsView: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -80,8 +70,7 @@ struct AgentsSettingsView: View {
     }
 }
 
-/// A page's scrolling list under `top`, to the island's bottom edge, which publishes its visible
-/// region so a row scrolled out of view cannot be clicked.
+/// A scrolling list under `top`. It publishes its visible region, so a row scrolled away cannot be clicked.
 struct AgentsListFrame<Content: View>: View {
     let keyRows: () -> [AgentsAction]
     var reveal: AgentsAction?
@@ -101,10 +90,8 @@ struct AgentsListFrame<Content: View>: View {
     }
 }
 
-/// A scrolling list with a 16 pt foot inside it. ImageRenderer cannot draw a ScrollView, so a
-/// snapshot gets a clipped stack, from its top or, for the page's last shot, from its end. A live list
-/// scrolls the revealed row by the least distance that shows it: to the top for the first row and to
-/// the end for the last.
+/// ImageRenderer cannot draw a ScrollView, so snapshots get a clipped stack. A live list scrolls the least
+/// distance that shows the revealed row, but all the way for the first and last rows.
 struct AgentsList<Content: View>: View {
     let keyRows: () -> [AgentsAction]
     let reveal: AgentsAction?
@@ -161,8 +148,7 @@ struct AgentsList<Content: View>: View {
                     guard let row else { return }
                     scroll(to: row, with: proxy, animated: !reduceMotion)
                 }
-                // Back builds the list with its row already set, so there is no change to see. The
-                // scroll waits a turn for the mounting list to lay out.
+                // Back builds the list with its row already set, so no change arrives. Wait a turn for layout.
                 .onAppear {
                     guard let reveal else { return }
                     DispatchQueue.main.async { scroll(to: reveal, with: proxy, animated: false) }
@@ -192,8 +178,7 @@ struct AgentsList<Content: View>: View {
     }
 }
 
-/// Scroll the mounted viewport from its current position, including after pointer scrolling.
-/// The marker stays outside the lazy rows so it is available throughout the Rules page.
+/// Scrolls from wherever the viewport is. Its marker sits outside the lazy rows, so it always exists.
 final class AgentsRulesScroll {
     @MainActor private weak var view: NSView?
 
@@ -393,8 +378,7 @@ private struct AgentsSearchBar: View {
     }
 }
 
-/// One segment per agent of the registry: 28 pt track, 24 pt segments. A live one is reached by the pointer
-/// and by accessibility; one the page cannot serve is dimmed and is neither.
+/// One segment per agent of the registry. One the page cannot serve is dimmed and is not a target.
 struct AgentsTabs: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -466,11 +450,8 @@ struct AgentsStatusLine: View {
 
 // MARK: - Rows
 
-/// The page's one row shape: the label at x 20 keeps 160 pt; at the right, ending at x 540 (8 pt
-/// before a chevron), an optional 6 pt dot, the value in secondary and the layer in 11 tertiary. The
-/// value is cut in the middle to fit. With an `action` the whole row is the target; without one the
-/// pointer does not light it and a click does nothing. A switch is the exception: the switch alone is
-/// the target, in a 44 x 32 frame that still ends at x 540.
+/// The page's row: a 160 pt label, then dot, value (cut in the middle) and layer, ending at x 540. With no
+/// `action` it neither lights nor clicks. On a switch row only the switch is the target.
 struct AgentsValueRow: View {
     let label: String
     let value: String
@@ -601,8 +582,7 @@ struct AgentsValueRow: View {
     }
 }
 
-/// "Set Model to Opus for Claude Code?", what it changes and applies to, and the two buttons. `indent`
-/// aligns the text with the rows above it.
+/// "Set Model to Opus for Claude Code?", its effect and two buttons. `indent` aligns with the rows above.
 struct AgentsQuestionView: View {
     let question: AgentsQuestion
     let place: RowPlace
@@ -634,8 +614,7 @@ struct AgentsQuestionView: View {
     }
 }
 
-/// What a write said: a dot, if the result earns one, then the words in 11 regular. A quiet result
-/// has no dot and reads in tertiary.
+/// What a write said: a dot if the result earns one. A quiet result has none and reads in tertiary.
 struct AgentsResultLine: View {
     let status: AgentsResultStatus
 
@@ -658,10 +637,9 @@ struct AgentsResultLine: View {
 
 // MARK: - Restart
 
-/// "RESTART TO APPLY": the open sessions of the shown agent that started before a write, each with the
-/// state of its restart. The rows are read from the store on every draw, so a busy session turns
-/// restartable when it goes idle; a live page also draws once a second, for the two quiet seconds after
-/// a session's last event, which nothing else would end.
+/// The shown agent's open sessions that started before a write. Rows are read from the store on every draw,
+/// so a busy one turns restartable when idle. A live page also redraws each second, since nothing else ends
+/// the two quiet seconds after a session's last event.
 struct AgentsRestartSection: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -691,9 +669,8 @@ struct AgentsRestartSection: View {
     }
 }
 
-/// One session: its title, then where it runs and how its restart stands, and at the right the buttons
-/// that apply. A failure puts its words on a third line after its dot. While the owner is being asked, the
-/// row is the question.
+/// A session's title, place, restart state and buttons. A failure adds a third line, and while the owner is
+/// being asked the row is the question.
 struct AgentsRestartRow: View {
     let line: AgentsRestartLine
     let place: RowPlace
@@ -783,8 +760,7 @@ struct AgentsRestartRow: View {
     }
 }
 
-/// A button of a restart row. One with no action is the same button drawn dim: it is no target, and
-/// VoiceOver says when it becomes one.
+/// With no action it is drawn dim and is no target. VoiceOver says when it becomes one.
 struct AgentsRestartButtonView: View {
     let button: AgentsRestartButton
     let title: String
@@ -819,7 +795,7 @@ struct AgentsRestartButtonView: View {
     }
 }
 
-/// "Show settings.json in Finder": its own group of one row, `arrow.up.right` at the right.
+/// Shows the harness's settings file in Finder, as a group of one row.
 struct AgentsRevealRow: View {
     let title: String
     let harness: AgentHarness
@@ -900,14 +876,12 @@ struct AgentsFolderRowView: View {
 
 // MARK: - Choice
 
-/// One choice: a tick in the mark column, the name at x 44 and a note at the right. A value set by
-/// hand is shown and is no target.
+/// A tick, name and note. A value set by hand is shown but is no target.
 struct AgentsChoiceRowView: View {
     let row: AgentChoiceRow
     let place: RowPlace
     let targetsOn: Bool
     let saving: Bool
-    /// The question is open under this row: the hairline waits for the end of it.
     let asking: Bool
     let ui: IslandUI
     let targets: AgentsTargets

@@ -2,8 +2,8 @@ import BellhopSupport
 import Carbon.HIToolbox
 import Foundation
 
-// The state and the words behind the settings menu's Hooks, General and About pages and the root's
-// rows. Pure values and functions: nothing here reads a file, runs a command or draws.
+// State and words for the Hooks, General and About pages and the root rows. Nothing here reads a
+// file, runs a command or draws.
 
 // MARK: - Agents and their hook status
 
@@ -16,13 +16,11 @@ enum HookCommand: Equatable {
 
 // MARK: - State
 
-/// Everything the Hooks, General and About pages and the root need to say what they say.
 struct SystemSettingsState: Equatable {
-    /// The agents the lists on these pages are drawn from, in order. A test passes its own.
     var roster: [AgentDescriptor] = AgentDescriptor.all
-    /// The words of each agent that has a hook driver. An agent with no entry has none to drive.
+    /// An agent with no entry has no hook driver.
     var hookWords: [AgentID: HookWords] = HookWords.all
-    /// What each agent's hooks are; an agent with no entry has not answered yet.
+    /// No entry: that agent has not answered yet.
     var hooks: [AgentID: HookState] = [:]
     /// The agents with a command running, and which. Normally at most one.
     var running: [AgentID: HookCommand] = [:]
@@ -43,8 +41,8 @@ struct SystemSettingsState: Equatable {
     var refreshUsageWhileIdle = false
     var showProviderDetails = false
     var providerDetailsError: String?
-    /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
-    /// the first answer. The switch is on only while Bellhop's own status line is installed.
+    /// The status line in `~/.claude/settings.json` as last read; nil until then. The switch is on
+    /// only while Bellhop's own is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
     var showClaudeCost = false {
         didSet {
@@ -56,19 +54,19 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
-    /// The Allow and Deny switches under the hook rows.
     var localApproval = LocalApprovalState()
     /// The socket approval requests arrive on is wanted and could not be opened.
     var approvalUnreachable = false
-    /// The same three for Antigravity CLI's `~/.gemini/antigravity-cli/settings.json`.
+    /// `claudeUsage`, `claudeUsageBusy` and `claudeUsageError`, for Antigravity CLI's
+    /// `~/.gemini/antigravity-cli/settings.json`.
     var agyUsage: TaskUsage.ClaudeStatus?
     var agyUsageBusy = false
     var agyUsageError: String?
-    /// `CFBundleShortVersionString`, e.g. `0.1.0`.
+    /// `CFBundleShortVersionString`.
     var version = "0.1.0"
-    /// `CFBundleVersion`, e.g. `1`.
+    /// `CFBundleVersion`.
     var build = "1"
-    /// The updater's phase. Nil when this build has no updater (a source build): About then draws no Updates group.
+    /// Nil in a source build, which has no updater: About then draws no Updates group.
     var update: UpdatePhase?
     var recovery: RecoveryPhase = .unavailable
 
@@ -93,7 +91,6 @@ struct SystemSettingsState: Equatable {
     /// The Check Automatically switch, as the updater holds it.
     var updateChecksAutomatically = true
 
-    /// What the pull-request row shows: the preference, and gh to carry it out.
     var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
 
     var claudeUsageOn: Bool { claudeUsage == .installed }
@@ -102,22 +99,19 @@ struct SystemSettingsState: Equatable {
 
     var agyUsageOn: Bool { agyUsage == .installed }
 
-    /// The Antigravity row shows once its status is known and there is something to switch: its hooks are
-    /// on, or Bellhop's status line is still installed, so turning the hooks off never strands that line.
+    /// Shown once the status is known, with the hooks on or Bellhop's status line still installed, so turning
+    /// the hooks off never strands that line.
     var showsAgyUsage: Bool { agyUsage != nil && (hook(.agy).condition == .installed || agyUsageOn) }
 
-    /// The Antigravity refusal that may draw: it belongs to the row, so it hides with the row. The view
-    /// and the page height both read this, so they cannot disagree.
+    /// Hides with the row. The view and the page height both read it, so they cannot disagree.
     var shownAgyUsageError: String? { showsAgyUsage ? agyUsageError : nil }
 
-    /// A fresh read of the status line. The last refusal stands only while the file still reads as it
-    /// did when it was refused: once it reads differently, the condition it described is gone.
+    /// The last refusal stands only while the file reads as it did when it was refused.
     mutating func claudeStatusRead(_ status: TaskUsage.ClaudeStatus) {
         if status != claudeUsage { claudeUsageError = nil }
         claudeUsage = status
     }
 
-    /// The same for Antigravity's status line.
     mutating func agyStatusRead(_ status: TaskUsage.ClaudeStatus) {
         if status != agyUsage { agyUsageError = nil }
         agyUsage = status
@@ -176,7 +170,6 @@ struct HooksSummary: Equatable {
     var dot: StatusDot?
 }
 
-/// One agent's row on the Hooks page.
 struct HookRowModel: Equatable {
     var status: String
     var dot: StatusDot?
@@ -189,12 +182,10 @@ struct HookRowModel: Equatable {
     /// Outdated but working: the quiet "Update" button, in the place Repair takes.
     var offersUpdate = false
     var detail: String? = nil
-    /// The agent lacks what the row switches: the row says why, is drawn dimmed and is neither a
-    /// target nor a key stop.
+    /// The agent lacks what the row switches: drawn dimmed, not a target, not a key stop.
     var unavailable = false
 }
 
-/// A usage provider in registry order. Setup and status are shown in its own row.
 struct UsageRow: Equatable, Identifiable {
     var id: AgentID { agent }
     var agent: AgentID
@@ -210,8 +201,7 @@ struct UsageRow: Equatable, Identifiable {
     var hasDetail: Bool { agent == .claude || agent == .agy || detail != nil }
 }
 
-/// A paragraph under the Allow and Deny group, and how many lines it takes at the page's width,
-/// which the page's height is built from.
+/// The page's height is built from `lines`, the count at the page's width.
 struct ApprovalFooter: Equatable {
     var text: String
     var lines: Int
@@ -237,7 +227,6 @@ struct ApprovalAnswer: Equatable {
     }
 }
 
-/// The confirm line shown before a switch is turned off.
 struct TurnOffPrompt: Equatable {
     var question: String
     var consequence: String
@@ -246,13 +235,11 @@ struct TurnOffPrompt: Equatable {
 }
 
 enum AboutInfo {
-    /// The https form of the repository's `origin` remote. A compile-time constant: the About row
-    /// opens this and never a URL taken from data, so the openURL allow-list is not involved.
+    /// A constant, never a URL taken from data, so the openURL allow-list is not involved.
     static let repositoryURL = URL(string: "https://github.com/HMetcalfeW/bellhop")!
     static let feedbackURL = URL(string: "https://github.com/HMetcalfeW/bellhop/issues/new/choose")!
     static let license = "MIT"
-    /// The repository's releases page, a compile-time constant like `repositoryURL`: About's Release
-    /// Notes row opens this and never a URL from an appcast.
+    /// A constant too: Release Notes never opens a URL from an appcast.
     static let releasesURL = URL(string: repositoryURL.absoluteString + "/releases")!
 }
 
@@ -284,14 +271,13 @@ enum SystemRows {
         return "Requires Show Claude usage. " + claudeCostFootnote
     }
 
-    /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
+    /// `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
         if status == .custom { return "Claude Code already has a status line of its own, so Bellhop left it alone." }
         return installing ? "Couldn’t add Bellhop’s status line to Claude Code’s settings."
                           : "Couldn’t remove Bellhop’s status line from Claude Code’s settings."
     }
 
-    /// The same for Antigravity CLI.
     static func agyUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
         if status == .custom { return "Antigravity CLI already has a status line of its own, so Bellhop left it alone." }
         return installing ? "Couldn’t add Bellhop’s status line to Antigravity CLI’s settings."
@@ -336,15 +322,13 @@ enum SystemRows {
         }
     }
 
-    /// One agent's contribution to the root's Hooks value.
     struct HookSummaryEntry {
         var name: String
         var shortName: String
         var state: HookState
     }
 
-    /// First match wins, over the agents that can install hooks and have a driver, in roster order. An
-    /// agent that is listed dimmed adds nothing.
+    /// First match wins, over the agents that can install hooks and have a driver, in roster order.
     /// `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
         let entries = hookListings(state).filter(\.isAvailable).map {
@@ -390,18 +374,15 @@ enum SystemRows {
 
     static let agentConnectionsTitle = "Agent connections"
 
-    /// Every agent of the roster, for the Hooks page's rows: one that cannot install hooks, or that this
-    /// build has no driver for, is listed dimmed with its reason.
+    /// An agent without hooks or a driver in this build is listed dimmed, with its reason.
     static func hookListings(_ state: SystemSettingsState) -> [AgentListing] {
         AgentMenu.listings(.hookInstall, in: state.roster, built: { state.hookWords[$0] != nil })
     }
 
-    /// Every agent of the roster, for the switches under Allow and Deny in Bellhop.
     static func approvalListings(_ state: SystemSettingsState) -> [AgentListing] {
         AgentMenu.listings(.localApproval, in: state.roster)
     }
 
-    /// The row an agent gets when it lacks the feature: its reason as the status, nothing to press.
     private static func unavailableRow(_ reason: String) -> HookRowModel {
         HookRowModel(status: reason, dot: nil, level: .tertiary, switchOn: false, switchEnabled: false,
                      offersRepair: false, unavailable: true)
@@ -411,7 +392,6 @@ enum SystemRows {
         listings.first { $0.id == agent }?.unavailable
     }
 
-    /// An agent's name as the roster gives it; the raw name for one the roster does not list.
     static func name(_ agent: AgentID, in roster: [AgentDescriptor] = AgentDescriptor.all) -> String {
         roster.first { $0.id == agent }?.name ?? agent.rawValue
     }
@@ -521,7 +501,6 @@ enum SystemRows {
     private static let configuredApprovalAnswer = "Set to answer in Bellhop for new sessions"
     private static let configuredCodexApprovalAnswer = "Answer in Bellhop if the approval hook has loaded"
 
-    /// The standing promise and the additional guidance for switches that are on.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
         // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
         let available = Set(approvalListings(state).filter(\.isAvailable).map(\.id))
@@ -553,8 +532,7 @@ enum SystemRows {
 
         let hook = state.hook(agent)
         let command = state.command(for: agent)
-        // If the hook may be usable, restoring the listener comes first. The connection row
-        // still shows its own hook status and Repair action.
+        // If the hook may be usable, restoring the listener comes first. The hook row keeps its Repair.
         if state.approvalUnreachable, hook.condition != .notInstalled, hook.condition != .nameTaken {
             let reason = if command != nil || state.localApproval.busy(agent) {
                 "Bellhop can’t receive requests. Wait for the hook change to finish."
@@ -594,9 +572,8 @@ enum SystemRows {
         case .nameTaken:
             return show(reason: "Another hook is already named bellhop.", level: .secondary)
         case .notInstalled:
-            // Codex gives this status for any missing event hook, and the approval hook is a separate
-            // entry that may still run, unless hooks.json names no Bellhop hook. With the listener down,
-            // no request can arrive.
+            // Codex reports this for any missing event hook, and the separate approval hook may still run, unless
+            // hooks.json names no Bellhop hook. With the listener down, no request can arrive.
             if agent == .codex, !state.approvalUnreachable, !hook.absentFromFile {
                 return show("Bellhop availability unknown", reason: row.status, level: .secondary)
             }
@@ -609,8 +586,7 @@ enum SystemRows {
         }
     }
 
-    /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not
-    /// arrived. False for an agent that cannot be answered in the island, whatever its hooks say.
+    /// Nil while the status has not arrived. False for an agent that cannot be answered in the island.
     static func hooksAreOn(agent: AgentID, _ state: SystemSettingsState) -> Bool? {
         guard agent.support(.localApproval).isAvailable else { return false }
         return state.hook(agent).entriesPresent
@@ -627,9 +603,8 @@ enum SystemRows {
             return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
                                 switchOn: on, switchEnabled: on, offersRepair: false)
         }
-        // A hooks command is rewriting the same file: the entry waits for it and for the change that
-        // follows it. A switch that is on can still be turned off, because that is only a saved
-        // setting and the island must stop offering at once; the entry catches up when the command ends.
+        // A hooks command is rewriting the same file, so the entry waits. A switch that is on can still
+        // be turned off: that only saves a setting, and the island must stop offering at once.
         if state.command(for: agent) != nil {
             return HookRowModel(status: "Waiting for \(agentName) hooks…", dot: nil, level: .tertiary,
                                 switchOn: on, switchEnabled: on, offersRepair: false)
@@ -677,9 +652,8 @@ enum SystemRows {
     static let providerDetailsSaveError = "Couldn’t turn on plans and credits. Check Bellhop’s usage folder permissions."
     static let providerDetailsRevokeError = "Details are paused. To turn off plans and credits, check Bellhop’s usage folder permissions and try again."
 
-    /// The provider rows, one for each agent of the roster in its order. Claude, Codex and Antigravity
-    /// carry their own switch (Antigravity's only once there is something to switch); an agent without
-    /// usage, or one this build cannot read, is a dimmed row with its reason.
+    /// One row per agent of the roster. One without usage, or that this build cannot read, is dimmed
+    /// with its reason.
     static func usageRows(_ state: SystemSettingsState) -> [UsageRow] {
         let listings = AgentMenu.listings(.usage, in: state.roster, built: { UsageSource(rawValue: $0.rawValue) != nil })
         return listings.compactMap { listing -> UsageRow? in
@@ -724,7 +698,7 @@ enum SystemRows {
                        value: "\(usage) · \(estimates)", dot: needsAttention ? .red : nil)
     }
 
-    /// An existing opt-in remains revocable even if the registry no longer offers Claude usage.
+    /// An existing opt-in stays revocable even if the registry does not offer Claude usage.
     static func claudeCostAvailable(_ state: SystemSettingsState) -> Bool {
         state.showClaudeCost || usageRows(state).contains { $0.action == .toggleClaudeUsage }
     }
@@ -750,7 +724,6 @@ enum SystemRows {
     static let updateChecksFootnote = "Bellhop checks GitHub once a day."
     static let updateChecksOffFootnote = "Automatic checks are off."
 
-    /// The Check for Updates row for a phase, and the footnote under the group.
     static func updateRow(_ phase: UpdatePhase, automaticChecks: Bool) -> UpdateRow {
         let quiet = automaticChecks ? updateChecksFootnote : updateChecksOffFootnote
         func row(_ title: String, value: String? = nil, footnote: String? = nil,
@@ -796,7 +769,6 @@ enum SystemRows {
         target.version == state.version ? "\(target.version) (build \(target.build))" : target.version
     }
 
-    /// Includes the build number when the bundle carries one.
     static func versionLine(_ state: SystemSettingsState) -> String {
         state.build.isEmpty ? "Version \(state.version)" : "Version \(state.version) (\(state.build))"
     }
@@ -811,8 +783,7 @@ enum SystemRows {
         modifierGlyphs(modifiers).map(\.glyph) + [keyName(keyCode)]
     }
 
-    /// The line under the shortcuts when Open island could not be registered, named and worded like the
-    /// waiting shortcut's own "is unavailable" line. Carbon's refusal does not say why, so it only suggests another app.
+    /// Carbon's refusal does not say why, so the line only suggests another app.
     static func openIslandUnavailableLine(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
         "\(hotKeyAccessibilityLabel(keyCode: keyCode, modifiers: modifiers)) is unavailable. Another app may be using it."
     }
@@ -853,21 +824,15 @@ extension SystemSettingsState {
     /// Claude and Codex installed and fine; Antigravity, which is switched on by choice, not installed.
     static let healthy = SystemSettingsState(
         hooks: [.claude: claudeFull, .codex: installed, .agy: notInstalled], githubCLIFound: true)
-    /// All three agents installed and fine.
     static let allInstalled = SystemSettingsState(
         hooks: [.claude: claudeFull, .codex: installed, .agy: installed], githubCLIFound: true)
-    /// Claude fine, Codex installed but not trusted.
     static let codexUntrusted = SystemSettingsState(
         hooks: [.claude: claudeFull, .codex: HookState(condition: .untrusted), .agy: notInstalled])
-    /// Claude with 9 of 13 events, Codex fine.
     static let claudePartial = SystemSettingsState(
         hooks: [.claude: .counted(9, of: 13), .codex: installed, .agy: notInstalled])
-    /// No agent installed.
     static let nothingInstalled = SystemSettingsState(
         hooks: [.claude: .counted(0, of: 13), .codex: notInstalled, .agy: notInstalled])
-    /// Nothing has answered yet.
     static let checking = SystemSettingsState(hooks: [.claude: HookState(), .codex: HookState(), .agy: HookState()])
-    /// Claude's install is running.
     static let running = SystemSettingsState(
         hooks: [.claude: .counted(0, of: 13), .codex: installed, .agy: notInstalled], running: [.claude: .installing])
     /// Claude's and Codex's hooks are in 0.1.0's form: working, with an Update on each.
@@ -878,7 +843,6 @@ extension SystemSettingsState {
     static let failed = SystemSettingsState(
         hooks: [.claude: HookState(condition: .failed(.update), lastCount: 13), .codex: installed, .agy: notInstalled])
 
-    /// The hooks as `base` has them (Claude and Codex fine unless said), with the Allow and Deny switches as given.
     static func approval(base: SystemSettingsState = .healthy, on: Set<AgentID> = [], running: Set<AgentID> = [],
                          syncing: Set<AgentID> = [], failed: Set<AgentID> = [],
                          untrusted: Set<AgentID> = []) -> SystemSettingsState {
@@ -890,7 +854,7 @@ extension SystemSettingsState {
 }
 
 extension SystemSettingsState {
-    /// A release build, which has an updater, in the given phase. The installed version is 0.3.0.
+    /// A release build, which has an updater.
     static func release(_ phase: UpdatePhase, version: String = "0.3.0", build: String = "3",
                         automaticChecks: Bool = true, recovery: RecoveryPhase = .unavailable) -> SystemSettingsState {
         var state = SystemSettingsState.healthy

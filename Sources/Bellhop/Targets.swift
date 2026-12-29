@@ -1,10 +1,8 @@
 import SwiftUI
 
-/// Something in the island that can be clicked.
-///
-/// Clicks are routed by IslandController, not SwiftUI gestures: the island lives in a
-/// non-activating panel that never becomes key, and there every click is a "first
-/// mouse" click, which SwiftUI gestures don't reliably receive.
+/// Something in the island that can be clicked. IslandController routes clicks, not SwiftUI gestures: the panel
+/// is non-activating and takes key only while `IslandPanel.keyAllowed`, and gestures don't reliably receive
+/// the "first mouse" click of a panel that is not key.
 enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
     case shareIslandCounts
@@ -17,7 +15,7 @@ enum IslandTarget: Hashable {
     case resume(String)    // history session id
     case setup(SetupAction)  // a control of the first-run guide: Connect, Try Again, Repair, Details, Troubleshooting
     case showMore          // expands the history list
-    case historyToggle     // shows or hides the history list
+    case historyToggle
     case find
     case findQuestions
     case question(QuestionFocusAction)
@@ -48,8 +46,7 @@ enum IslandTarget: Hashable {
     case approval(ApprovalAction)  // a control of the approval card or of a stub under it
     case approvalSessionDetails(String)
     case approvalSessionDismiss(String)
-    /// The card's own stop in the keyboard order, and the pointer's target over its body. Performing
-    /// it does nothing: Return, Space and Delete on a highlighted card decide nothing.
+    /// The card's keyboard stop and body target. Performing it does nothing: Return, Space and Delete decide nothing.
     case approvalCard
 
     var scrollID: Self {
@@ -130,8 +127,7 @@ enum IslandTarget: Hashable {
         }
     }
 
-    /// A row that names one session: its jump, or its ×. A click on one acts on that session, so it
-    /// must land on the row the pointer was aimed at (`InteractionPolicy.click`).
+    /// A jump or × for one session, so a click must land on the row it was aimed at (`InteractionPolicy.click`).
     var namesSession: Bool {
         switch self {
         case .jump, .reviewPeek, .resume, .dismiss, .sessionDetails, .approvalSessionDetails, .approvalSessionDismiss: true
@@ -163,7 +159,7 @@ enum IslandTarget: Hashable {
     /// The same row, whether the pointer is on the row or on its × / detail toggle.
     func isSameRow(as other: IslandTarget) -> Bool {
         if self == other { return true }
-        // A peek may switch between local review and an external jump without changing sessions.
+        // A review peek can become an external jump for the same session, so it is the same row only as itself.
         if case .reviewPeek = self { return false }
         if case .reviewPeek = other { return false }
         if let ext = externalNoticeKey {
@@ -178,8 +174,7 @@ enum IslandTarget: Hashable {
         return id == other.sessionID
     }
 
-    /// Whether this target is a row of the scrolling list, so a row scrolled out of view cannot
-    /// be hit. The notch, the gear, tabs and buttons are always hittable.
+    /// True for rows of the scrolling list, which cannot be hit while scrolled out of view.
     var inList: Bool {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode,
@@ -195,7 +190,7 @@ enum IslandTarget: Hashable {
         }
     }
 
-    /// Default scroll region used when a synthetic test builds a `TargetFrame` outside SwiftUI environment propagation.
+    /// Used where no published frame gives the region: keyboard activation and scrolling, and `TargetFrame`s in tests.
     var fallbackScrollRegion: ScrollRegion? {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:
@@ -217,8 +212,7 @@ enum IslandTarget: Hashable {
     }
 }
 
-/// What a control of the approval card does. Allow and Deny carry the request id the card showed,
-/// so a press can only ever answer that request.
+/// Allow and Deny carry the request id the card showed, so a press can only answer that request.
 enum ApprovalAction: Hashable {
     case allow(String)
     case deny(String)
@@ -331,8 +325,7 @@ private struct ScrollRegionViewportModifier: ViewModifier {
 }
 
 extension View {
-    /// Publishes this container's visible frame as the viewport for `region` and propagates `region`
-    /// via `@Environment(\.bellhopScrollRegion)` to descendant targets and native regions.
+    /// Publishes this view's frame as `region`'s viewport and passes `region` to descendants.
     func scrollRegionViewport(_ region: ScrollRegion) -> some View {
         modifier(ScrollRegionViewportModifier(region: region))
     }
@@ -354,10 +347,8 @@ extension EnvironmentValues {
     }
 }
 
-/// Registers the frame for click routing and exposes the view as a button to accessibility.
-/// An accessibility press is deliberate, so it skips the click-count and guard rules. The approval
-/// buttons are the exception: the controller treats their press as its own input kind and asks
-/// the arming rules before it decides anything.
+/// Registers the click frame and an accessibility button. A press is deliberate and skips the click-count and guard
+/// rules, except on approval buttons: the controller treats that press as its own input kind and checks arming.
 struct IslandTargetModifier: ViewModifier {
     let target: IslandTarget
     var isToggle = false

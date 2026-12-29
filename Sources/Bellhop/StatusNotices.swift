@@ -1,9 +1,8 @@
 import AppKit
 import Foundation
 
-// Notices: things the island itself says about Bellhop, not about a session. A notice is never a
-// session: it is not in the store, not in a count, not a jump row and not a number key's target.
-// Rows and their collapsed marks use Theme greys.
+// Notices are what the island says about Bellhop itself. One is never a session: not in the store, a count,
+// a jump row or a number key's target. Rows and their collapsed marks use Theme greys.
 
 /// One thing Bellhop needs the user to know or do.
 struct StatusNotice: Equatable {
@@ -12,7 +11,6 @@ struct StatusNotice: Equatable {
         case restartAfterUpdate
         /// The event socket could not be bound, so no session can reach the island.
         case eventSocketFailed
-        /// The external signals socket could not be bound while external signals are enabled.
         case externalSocketFailed
         /// Bellhop's own updater has something to say, one row for the whole update. The stage changes in place.
         case appUpdate
@@ -55,8 +53,7 @@ struct StatusNotice: Equatable {
         StatusNotice(kind: .externalSocketFailed, detail: reason)
     }
 
-    /// The notice for the updater's phase, or nil when there is nothing to say: idle, checking and
-    /// up to date raise none, so a check the user asked for leaves no row behind.
+    /// Nil when idle, checking or up to date, so a check the user asked for leaves no row behind.
     static func appUpdate(for phase: UpdatePhase) -> StatusNotice? {
         func make(_ stage: UpdateStage, detail: String? = nil) -> StatusNotice {
             StatusNotice(kind: .appUpdate, detail: detail, update: stage)
@@ -118,9 +115,8 @@ struct StatusNotice: Equatable {
         }
     }
 
-    /// What to say when `EventServer.start()` or `ExternalEventServer.start()` threw. Never includes a
-    /// path or the raw error text. `start()` unlinks the old socket first, so a second running copy is
-    /// not what fails here.
+    /// Never includes a path or the raw error text. `start()` unlinks the old socket first, so a second running
+    /// copy is not what fails here.
     static func socketReason(_ error: Error) -> String {
         let code: Int32
         if let failure = error as? EventServer.Failure {
@@ -163,8 +159,7 @@ struct StatusNotices: Equatable {
 
     func contains(_ kind: StatusNotice.Kind) -> Bool { items.contains { $0.kind == kind } }
 
-    /// Adds the notice, or updates the one of its kind in place. True when it is new, which is
-    /// the only time the island announces it.
+    /// True when the notice is new, which is the only time the island announces it.
     @discardableResult
     mutating func raise(_ notice: StatusNotice) -> Bool {
         if let at = items.firstIndex(where: { $0.kind == notice.kind }) {
@@ -185,7 +180,6 @@ struct StatusNotices: Equatable {
 
 // MARK: - Update check
 
-/// The version a bundle's Info.plist declares.
 struct BundleVersion: Equatable {
     let short: String
     let build: String
@@ -203,8 +197,7 @@ struct BundleVersion: Equatable {
         return make(object as? [String: Any])
     }
 
-    /// Whether this version is later than `other`: dotted numbers compared as numbers (0.10.0 is
-    /// after 0.9.0), then the build number the same way. Anything that cannot be ordered is not newer.
+    /// Compares dotted numbers numerically, then the build. Anything that cannot be ordered is not newer.
     func isNewer(than other: BundleVersion) -> Bool {
         let order = Self.compare(Self.numbers(short), Self.numbers(other.short))
         return order != 0 ? order > 0 : Self.compare(Self.numbers(build), Self.numbers(other.build)) > 0
@@ -240,8 +233,7 @@ struct UpdateWatch {
     /// Reads the bundle on disk. Tests replace it; nil means it is gone or unreadable.
     let readDisk: () -> BundleVersion?
 
-    /// The notice for what is on disk: none when it is the same or gone, "was updated" when it is
-    /// newer, and "a different version" for a downgrade or anything that cannot be ordered.
+    /// None when the disk copy is the same or gone. A downgrade or unorderable version is "different".
     func notice() -> StatusNotice? {
         guard let disk = readDisk(), disk != running else { return nil }
         return disk.isNewer(than: running) ? .restartAfterUpdate : .restartAfterDifferentVersion
@@ -263,15 +255,12 @@ struct RelaunchCommand: Equatable {
     let arguments: [String]
 }
 
-/// Relaunches the app from its bundle on disk after an update. Spawning and quitting are seams, so
-/// a test never starts a process or ends the run.
+/// Relaunches from the bundle on disk. Spawn and quit are seams, so a test does neither.
 struct AppRelauncher {
-    /// Waits (up to five seconds) for the old process to exit, then opens a new instance. `-n`
-    /// because the old copy is still registered with Launch Services while it quits.
-    /// Arguments: $1 the old pid, $2 the bundle, $3 the program that opens it, $4 how many polls to
-    /// wait, $5 the seconds between polls. The last three are arguments so a test can run the script
-    /// with a fake opener and a short cap. `--relaunched` tells the new copy which process to wait
-    /// for if this wait ran out.
+    /// Waits up to five seconds for the old process to exit, then opens a new instance (`-n`, since Launch
+    /// Services still has the old one). $1 old pid, $2 bundle, $3 opener, $4 polls, $5 seconds between them, so a
+    /// test can fake the opener and shorten the wait. `--relaunched` tells the new copy which process to wait for
+    /// if this wait ran out.
     static let script = """
         i=0
         while kill -0 "$1" 2>/dev/null && [ "$i" -lt "$4" ]; do sleep "$5"; i=$((i + 1)); done
@@ -295,8 +284,7 @@ struct AppRelauncher {
     var spawn: (RelaunchCommand) throws -> Void
     var terminate: () -> Void
 
-    /// Starts the new copy, then quits. If it could not be started the app stays, so the user keeps
-    /// a working Bellhop and the notice.
+    /// Quits only once the new copy has started, so a failure keeps the app and its notice.
     @discardableResult
     func restart() -> Bool {
         do {
@@ -309,8 +297,7 @@ struct AppRelauncher {
         return true
     }
 
-    /// The real one: a detached child with its own small environment (`open` needs none of ours)
-    /// and no inherited pipes, so it outlives this process.
+    /// Detached, with a small environment (`open` needs none of ours) and no inherited pipes, so it outlives us.
     static func live(bundleURL: URL = Bundle.main.bundleURL) -> AppRelauncher {
         AppRelauncher(
             bundleURL: bundleURL, pid: ProcessInfo.processInfo.processIdentifier,
@@ -331,9 +318,9 @@ struct AppRelauncher {
 // MARK: - Event socket
 
 enum EventSocket {
-    /// One attempt to bind. After a bind that works the spool is replayed: the hook writes every
-    /// event there and gives up on a failed send, so what happened while nothing was listening is
-    /// only in the spool. Replaying is safe to repeat (see `SessionStore.loadSpool`). Returns the failure, if any.
+    /// After a bind, replays the spool: the hook writes every event there and gives up on a failed send, so
+    /// events from while nothing was listening are only there. Replaying is safe to repeat
+    /// (`SessionStore.loadSpool`). Returns the failure, if any.
     static func bind(_ start: () throws -> Void, replaying store: SessionStore) -> Error? {
         do {
             try start()
@@ -347,23 +334,20 @@ enum EventSocket {
 
 // MARK: - Second copy
 
-/// The rule that keeps two islands from running, and its exception: a copy that `AppRelauncher`
-/// started first waits for the copy it replaces to exit, so it is not mistaken for a duplicate.
+/// Keeps two islands from running. A relaunched copy first waits for the one it replaces, so it is not a duplicate.
 enum LaunchGuard {
     static let relaunchedFlag = "--relaunched"
     /// How long a relaunched copy waits for the old process before it applies the rule anyway.
     static let waitCap: TimeInterval = 10
     static let pollStep: TimeInterval = 0.1
 
-    /// The pid after `--relaunched` in the launch arguments.
     static func relaunchedFrom(_ arguments: [String]) -> Int32? {
         guard let at = arguments.firstIndex(of: relaunchedFlag), arguments.indices.contains(at + 1),
               let pid = Int32(arguments[at + 1]), pid > 0 else { return nil }
         return pid
     }
 
-    /// Whether this copy is a duplicate that should quit. `otherCopies` counts the other running
-    /// instances and is asked after any wait, so a copy that has just exited no longer counts.
+    /// `otherCopies` is asked after any wait, so a copy that just exited no longer counts.
     static func isDuplicate(
         otherCopies: () -> Int, relaunchedFrom pid: Int32?, isAlive: (Int32) -> Bool,
         sleep: (TimeInterval) -> Void, cap: TimeInterval = waitCap, step: TimeInterval = pollStep

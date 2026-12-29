@@ -17,8 +17,8 @@ struct StatusItemContent: Equatable {
         StatusItemContent(tooltip: "Bellhop, \(summary.label)", privatePendingCount: summary.pendingCount)
     }
 
-    /// Idle with no sessions, or when every session is quiet (the island's own rule); otherwise the
-    /// island's wing dots and count.
+    /// Idle with no sessions or when all are quiet (the island's rule), else the
+    /// island's dots and count.
     static func make(_ sessions: [AgentSession], now: Date, localWaiting: Set<String> = [], signalCount: Int = 0,
                      pendingUpdate: UpdateOffer? = nil) -> StatusItemContent {
         var content = StatusItemContent(signalCount: signalCount, pendingVersion: pendingUpdate?.version)
@@ -48,8 +48,8 @@ struct StatusItemContent: Equatable {
     }
 }
 
-/// The menu bar image for a `StatusItemContent`. Idle is a monochrome template glyph, as every menu
-/// bar extra is; otherwise the dots and the count are drawn in the `Theme` state colours.
+/// Idle is a monochrome template glyph, as menu bar extras are. Otherwise dots and
+/// count use state colours.
 enum StatusItemImage {
     static let height: CGFloat = 18
     static let dotDiameter: CGFloat = 5
@@ -177,15 +177,13 @@ enum StatusItemImage {
     }
 }
 
-/// The menu bar item, as the controller sees it. Tests replace it with a fake so no run adds an
-/// item to the real menu bar.
+/// Tests fake it, so no run adds an item to the real menu bar.
 protocol StatusItemPresenting: AnyObject {
     /// The item's window in screen coordinates; nil while it has none.
     var anchorFrame: CGRect? { get }
     func update(_ content: StatusItemContent)
     /// Draws the item pressed while its panel is open, as the system does for a menu.
     func setHighlighted(_ on: Bool)
-    /// Pops `menu` up under the item.
     func popUp(_ menu: NSMenu)
     func remove()
 }

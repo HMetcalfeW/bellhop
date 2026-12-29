@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// The display with no camera housing: a plain menu bar with Bellhop's item at the right, and the
-/// panel (open, peeking or showing settings) hung under the item the way `DisplayGeometry` places it.
+/// The notchless display: a plain menu bar with the panel under Bellhop's item, placed
+/// by `DisplayGeometry`.
 extension Snapshot {
-    /// The plain menu bar's height.
     static let plainMenuBar: CGFloat = 24
     /// The canvas width, and the room the clock and the other menu bar extras take at its right.
     private static let statusCanvasWidth: CGFloat = 760

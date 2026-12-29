@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-// The island's identity and its few shared pieces: each row's mark is the harness's own icon with
-// one small state dot on its corner. Icons are read at runtime from apps and editor extensions
-// installed on this Mac; nothing third-party is bundled, and snapshots use the fallback glyphs
-// unless asked otherwise.
+// Each row's mark is the harness's icon with a state dot on its corner. Icons are read at runtime from
+// apps and editor extensions on this Mac. Nothing third-party is bundled, and snapshots use fallback
+// glyphs unless asked.
 
 // MARK: - Agent icon
 
@@ -27,9 +26,8 @@ enum AgentIcon {
         static let installed = Lookup(app: { AgentIcon.appIcon($0) }, extensionIcon: { AgentIcon.extensionIcon(prefix: $0) })
     }
 
-    /// The order icons are tried in: the agent's own desktop app, then its editor extension where it
-    /// has one (Antigravity is the app only). The host app is never tried: the mark means "harness",
-    /// and a Terminal icon on a Claude row would mislabel it.
+    /// Desktop app, then editor extension (Antigravity has none). Never the host app: a Terminal icon
+    /// on a Claude row would mislabel it.
     static func order(agent: String) -> [Source] {
         switch agent {
         case "codex": [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-")]
@@ -51,7 +49,6 @@ enum AgentIcon {
         return nil
     }
 
-    /// Shown when no icon is installed.
     static func fallbackSymbol(agent: String) -> String {
         switch agent {
         case "claude": "asterisk"
@@ -131,8 +128,8 @@ final class AgentIcons {
 
 // MARK: - Mark
 
-/// The harness's own icon in its own colours, or a monochrome glyph on a neutral tile when none is
-/// installed, icons are disabled (snapshots) or one is still resolving.
+/// The harness's own icon, or a glyph on a neutral tile when it is missing,
+/// disabled or still resolving.
 struct HarnessIcon: View {
     let agent: String
     var size: CGFloat = 32
@@ -149,8 +146,8 @@ struct HarnessIcon: View {
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
             } else if let icon {
-                // macOS app icons carry about 10 % transparent margin; draw larger so the
-                // squircle itself matches `size`.
+                // App icons have about 10 % transparent margin, so draw larger for the
+                // squircle to match `size`.
                 Image(nsImage: icon.image)
                     .resizable()
                     .interpolation(.high)
@@ -170,8 +167,8 @@ struct HarnessIcon: View {
     }
 }
 
-/// A live row's mark: the harness icon with the row's state dot on its bottom-trailing corner
-/// (8 pt, inside a 12 pt black disc, its centre 3 pt inside the corner).
+/// The harness icon with the state dot (8 pt in a 12 pt black disc) 3 pt inside its
+/// bottom-trailing corner.
 struct HarnessMark: View {
     let phase: Phase
     let agent: String
@@ -221,8 +218,8 @@ struct HoverDisc: View {
 
 // MARK: - Dots and fuse
 
-/// A flat dot in the state's colour. Only a pulsing one (the collapsed needs-you or error count)
-/// moves, and only while animation is allowed.
+/// Only a pulsing dot (the collapsed needs-you or error count) moves, and only while
+/// animation is allowed.
 struct StateDot: View {
     let phase: Phase
     var diameter: CGFloat = 5

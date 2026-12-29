@@ -1,19 +1,13 @@
 import BellhopSupport
 import SwiftUI
 
-// The settings view that replaces the session list: a per-agent by per-moment grid of sounds, the
-// picker for one slot, and (ClipEditorView.swift) the clip editor. Everything it shows comes from
-// `SettingsModel`; every tap is a `SettingsAction` and every drag a model method, so this file
-// holds layout and drawing only.
-//
-// One grid for every page (SettingsKit.swift): groups on `fillRaised` from x 10 to 550, rows with
-// their content from 20 to 540, a 16 pt mark column (dot, check, glyph) and the text column at 44.
-// A row is a title in SF 13 with its meta in SF 11 right after it, as the session rows are.
+// The settings view that replaces the session list. Everything it shows comes from
+// `SettingsModel`, so this file holds layout and drawing only.
 
 // MARK: - Tints and the click-target seam
 
 enum SettingsTint {
-    /// The state colours: needs you, your turn (a finished session), error. Only a slot's dot wears one.
+    /// Only a slot's dot wears a state colour.
     static func moment(_ m: SoundMoment) -> Color {
         switch m {
         case .attention: Phase.attention.tint
@@ -23,8 +17,7 @@ enum SettingsTint {
     }
 }
 
-/// A settings control is a click target like a row: the controller routes its click, and an
-/// accessibility press arrives through `\.islandPerform`.
+/// The controller routes the click; an accessibility press arrives through `\.islandPerform`.
 private struct SettingsTargetModifier: ViewModifier {
     let action: SettingsAction
     var isToggle = false
@@ -40,23 +33,19 @@ private struct SettingsTargetModifier: ViewModifier {
 }
 
 extension View {
-    /// Registers this view as the click target for a settings action.
     func settingsTarget(_ action: SettingsAction, isToggle: Bool = false) -> some View {
         modifier(SettingsTargetModifier(action: action, isToggle: isToggle))
     }
 }
 
 extension IslandUI {
-    /// The pointer is over the control for `action`.
     func isHot(_ action: SettingsAction) -> Bool { hovered == .settings(action) }
 }
 
 extension SlotRow {
-    /// "Codex, Finished, Blue in Green (0:42), Miles Davis · Apple Music preview": the dot and the
-    /// column the eye reads become words.
     var accessibilityLabel: String { label(in: AgentDescriptor.all) }
 
-    /// The same words with the section named as the page that draws it names it: `roster` is the agents it lists.
+    /// `roster` names the section as the page does.
     func label(in roster: [AgentDescriptor]) -> String {
         [SoundAgent.label(slot.bucket, in: roster), moment, sound, detail, draftLabel ?? ""]
             .filter { !$0.isEmpty }
@@ -65,16 +54,13 @@ extension SlotRow {
 }
 
 extension SettingsModel {
-    /// The clip editor's Use button, which names the draft's slot as this page's roster does.
     func useLabel(for draft: ClipDraft) -> String { SettingsRows.useLabel(draft.slot, roster: system.roster) }
 
-    /// The slot has no choice of its own and plays its default.
     func usesDefault(_ slot: SoundSlot) -> Bool {
         settings.choices[slot.bucket]?[slot.moment.rawValue] == nil
     }
 
-    /// The picker's check mark. A slot on its default ticks only the "Default" row, not the
-    /// tone that default happens to be.
+    /// A slot on its default ticks only "Default", not the tone behind it.
     func isTicked(_ c: SoundChoice, in slot: SoundSlot) -> Bool {
         !usesDefault(slot) && isSelected(c, in: slot)
     }
@@ -82,13 +68,11 @@ extension SettingsModel {
 
 
 extension SettingsModel {
-    /// The library the picker is showing, when its tab is one.
     private var shownLibrary: LibraryState? {
         guard case .picker = route, case .library(let id) = tab else { return nil }
         return libraryState(id)
     }
 
-    /// What the header's title says: the page you are on.
     var pageTitle: String {
         switch route {
         case .clip: return "Clip"
@@ -117,9 +101,8 @@ extension SettingsModel {
         }
     }
 
-    /// What Back does on this page: out of an open playlist to Playlists, out of Playlists to the
-    /// songs, and everywhere else `.back` itself. The disc always sends `.back` (a target that is
-    /// never a list row, so the list's clip cannot swallow it) and the model takes this step.
+    /// The disc always sends `.back`, which the list's clip cannot swallow since it is never a row.
+    /// The model then takes this step.
     var backAction: SettingsAction {
         if let library = shownLibrary {
             if library.openPlaylist != nil { return .libraryPlaylists }
@@ -128,7 +111,8 @@ extension SettingsModel {
         return .back
     }
 
-    /// The Agents row a key moved to, for the page's list to scroll into view; nil for the pointer and on every other page.
+    /// The Agents row to scroll to, set by a key, by opening a disclosure or by
+    /// Back, never by hovering.
     var agentsReveal: AgentsAction? {
         guard case .agents(let action)? = reveal else { return nil }
         return action
@@ -155,8 +139,7 @@ struct SettingsView: View {
     let ui: IslandUI
     @Environment(\.settingsModel) private var model
 
-    /// The island body for a settings page: the expanded width by the notch and the page's height.
-    /// The Sounds page is the default: the tallest of the pages the sound settings draw.
+    /// Defaults to the Sounds page, the tallest of the sound settings' pages.
     static func bodySize(notch: CGSize, route: SettingsRoute? = .main) -> CGSize {
         bodySize(notch: notch, pageHeight: SettingsLayout.height(for: route))
     }
@@ -260,9 +243,7 @@ private extension AgentsRoute {
     }
 }
 
-/// A page change moves the pages 12 pt: forward, the old page leaves to the left over `contentOut`
-/// and the new one arrives from the right over `contentIn`; Back is the mirror image. Reduce Motion
-/// crossfades with no shift.
+// Forward leaves left and arrives from the right, and Back mirrors it. Reduce Motion crossfades.
 extension AnyTransition {
     static func settingsPage(_ direction: PageDirection, reduceMotion: Bool) -> AnyTransition {
         .asymmetric(
@@ -284,7 +265,6 @@ struct PageShift: ViewModifier {
     let reduceMotion: Bool
     let away: Bool
 
-    /// The offset of the off-stage state: leaving forward is left, arriving forward is from the right.
     var offset: CGFloat {
         guard away, !reduceMotion else { return 0 }
         return Self.offset(forward: direction.forward, leaving: leaving)
@@ -299,8 +279,7 @@ struct PageShift: ViewModifier {
     }
 }
 
-/// The header band beside the camera: the Back disc and the page's title on the left, the slot
-/// being edited on the right with its moment's dot.
+/// The band beside the camera: Back and title on the left, the slot being edited on the right.
 struct SettingsHeader: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -331,8 +310,7 @@ struct SettingsHeader: View {
     static let titleWidth: CGFloat = 118
 }
 
-/// "● Codex · Finished" at the far side of the camera, in the picker and the editor. It is 160 pt
-/// at most; the longest bucket then says "Other".
+/// At most 160 pt, so the longest bucket says "Other".
 private struct Crumb: View {
     let slot: SoundSlot
     let roster: [AgentDescriptor]
@@ -379,10 +357,7 @@ struct SettingsStatusLine: View {
     }
 }
 
-/// A title with its meta right after it, both centred on the row (the mockup's alignment, a point
-/// lower than a shared baseline). The island's rule holds here too: a title is never cut by its
-/// meta. The meta is whole, or shortened to 160, 104 or 64 pt with an ellipsis, or not drawn; only
-/// then does the title itself truncate.
+/// The meta shortens to 160, 104 or 64 pt, then drops, before the title truncates.
 struct TitleMeta: View {
     let title: String
     var meta: String = ""
@@ -455,8 +430,7 @@ struct StripTrack: View {
     }
 }
 
-/// A strip you can drag. The drawing is SwiftUI; over it sits a transparent AppKit view, which
-/// ImageRenderer cannot draw, so snapshots get the drawing alone.
+/// ImageRenderer cannot draw the AppKit view that takes the drag, so snapshots get the drawing.
 struct SettingsDragStrip: View {
     let fraction: Double
     let onDrag: (DragPhase, CGFloat) -> Void
@@ -470,10 +444,9 @@ struct SettingsDragStrip: View {
     }
 }
 
-/// A scrolling list. ImageRenderer cannot draw ScrollView, so snapshots get a clipped stack. A key
-/// that moves the highlight sets the model's `reveal`; the list scrolls by the least distance that
-/// shows that row, to its top for the first row (so the group's header comes with it) and to its
-/// end for the last. The pointer never sets `reveal`, so a list does not scroll under a resting one.
+/// Snapshots get a clipped stack, since ImageRenderer cannot draw ScrollView. Moving the pointer never
+/// sets `reveal`, so a list does not scroll under a resting one. The first row scrolls to the top,
+/// which brings the group's header with it.
 struct SettingsList<Content: View>: View {
     var pickerSlot: SoundSlot? = nil
     var tracksRegion = false
@@ -584,7 +557,6 @@ struct SettingsNote: View {
     }
 }
 
-/// A paragraph of quiet text on black, at x 20: a blocked library's message, the search hint.
 private struct SettingsParagraph: View {
     let text: String
     var style: TextLevel = Theme.text3
@@ -615,7 +587,6 @@ struct CheckMark: View {
     }
 }
 
-/// A small text link: secondary, primary over a fill when the pointer is on it.
 struct LinkLabel: View {
     let text: String
     let hot: Bool
@@ -634,7 +605,6 @@ struct LinkLabel: View {
     }
 }
 
-/// The button on black: raised fill. Primary: white with a black label.
 struct QuietButton: View {
     var glyph: String?
     let label: String
@@ -664,14 +634,11 @@ struct QuietButton: View {
 
 // MARK: - Main page
 
-/// Play sounds and the volume in one group that stays put, then the agent by moment grid, a group per
-/// bucket, in a list that scrolls when the groups are taller than what is left of the page. The status
-/// line sits under the list, so a notice is never scrolled out of sight.
+/// The status line sits under the list, so a notice is never scrolled out of sight.
 struct SettingsMainPage: View {
     let model: SettingsModel
     let ui: IslandUI
 
-    /// The header over a bucket's rows: the listed agent's own name, else "Other agents".
     static func sectionTitle(_ bucket: String, roster: [AgentDescriptor]) -> String {
         SoundAgent.label(bucket, in: roster)
     }
@@ -725,7 +692,6 @@ private struct PlaySoundsRow: View {
     }
 }
 
-/// The speaker and readout follow the live strip, and the row dims when Play sounds is off.
 private struct VolumeRow: View {
     let model: SettingsModel
 
@@ -754,9 +720,7 @@ private struct VolumeRow: View {
     }
 }
 
-/// One moment of one agent: its dot, the moment, the sound with where it came from, a chevron. The
-/// mark column is the play target; the rest of the row opens the picker or resumes its draft.
-/// Highlighted, the dot gives way to a play disc.
+/// The mark column is the play target. The rest of the row opens the picker or resumes its draft.
 private struct SlotRowView: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -796,8 +760,7 @@ private struct SlotRowView: View {
         .overlay(alignment: .leading) {
             if !silent {
                 let agent = SoundAgent.label(row.slot.bucket, in: model.system.roster)
-                // The mark column, x 10 to 44, is the play target; it is registered after the row so
-                // it is the smaller frame under the pointer.
+                // Registered after the row, so the mark column (x 10 to 44) wins as the smaller frame.
                 Color.clear
                     .frame(width: SettingsGrid.markEdge - SettingsGrid.inset, height: SettingsMetrics.rowHeight)
                     .contentShape(Rectangle())
@@ -1321,8 +1284,7 @@ private struct LibraryList: View {
     }
 }
 
-/// The group of one row that opens Playlists: the number of them in secondary, then a chevron.
-/// It scrolls with the songs, so a click on it while scrolled out of view does nothing.
+/// Scrolls with the songs, so a click while it is out of view does nothing.
 private struct PlaylistsEntry: View {
     let ui: IslandUI
     let count: Int
@@ -1420,7 +1382,6 @@ private struct SearchResultsList: View {
 
 // MARK: - The island around it
 
-/// What the island's surface wraps: `SettingsView` for the model at its page's size.
 struct SettingsIslandPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -1430,10 +1391,8 @@ struct SettingsIslandPage: View {
     }
 }
 
-/// Content inside the island's surface at a settings page's size: what the snapshots and the render
-/// tests draw, and what the island shows once the controller mounts the view. The shadow is drawn
-/// on the flattened island, so it is one shadow and not one under every element: a white tile
-/// stays white under its own glyph.
+/// For snapshots and render tests. The shadow is on the flattened island, so a white tile stays
+/// white under its own glyph.
 struct SettingsIslandFrame<Content: View>: View {
     let ui: IslandUI
     var route: SettingsRoute? = .main

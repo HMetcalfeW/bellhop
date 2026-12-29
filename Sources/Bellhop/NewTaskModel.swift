@@ -55,8 +55,7 @@ struct NewTaskListLayout: Equatable {
     let rowsPerColumn: Int
     var columns: Int { rows.isEmpty ? 0 : (rows.count + rowsPerColumn - 1) / rowsPerColumn }
 
-    /// `base` is a status the list needs anyway (loading, failed, the built-in note). A list too long
-    /// for three columns shows what fits and says so, keeping Custom… reachable.
+    /// `base` is a status the list needs anyway. A list too long for three columns says so and keeps Custom….
     static func make(_ all: [Row], base: Status? = nil) -> NewTaskListLayout {
         var status = base
         var capacity = (base == nil ? lines : lines - 1) * maxColumns
@@ -71,7 +70,7 @@ struct NewTaskListLayout: Equatable {
         return NewTaskListLayout(rows: shown, status: status, rowsPerColumn: status == nil ? lines : lines - 1)
     }
 
-    /// Row `index` of column `column`, filling column by column.
+    /// The rows of one column, each with its index in `rows`. Rows fill one column before the next.
     func column(_ column: Int) -> [(index: Int, row: Row)] {
         let start = column * rowsPerColumn
         guard start < rows.count else { return [] }
@@ -115,8 +114,7 @@ final class NewTaskModel {
     var prompt = ""
     @ObservationIgnored var holdsChanged: () -> Void = {}
 
-    // Each harness keeps its own explicit choices for this draft. Internal so a test can
-    // plant a value the form's own paths would refuse.
+    // Each harness keeps its own choices. Internal so a test can plant a value the form would refuse.
     var choices: [TaskHarness: TaskChoice] = [:]
     private(set) var remembered: [TaskHarness: TaskChoice] = [:]
     private(set) var openList: NewTaskList?
@@ -274,8 +272,7 @@ final class NewTaskModel {
         setFolder(url.path)
     }
 
-    /// A field gained or lost focus. A blur reported by one field cannot release the hold of the
-    /// other that gained it in the meantime; `field` nil (the island closing) releases whichever has it.
+    /// One field's blur cannot release the other's hold. `field` nil (the island closing) releases either.
     func focus(_ focused: Bool, in field: NewTaskField? = nil) {
         let before = textFocused
         if focused {
@@ -395,8 +392,7 @@ final class NewTaskModel {
 
     // MARK: Current choice
 
-    /// What would launch: the stored choice, less anything the lists no longer offer (a model that
-    /// policy now hides falls back to Default; an effort the model lacks falls back to Default).
+    /// The stored choice, with a model or effort the lists no longer offer falling back to Default.
     func effective(_ harness: TaskHarness) -> TaskChoice {
         let stored = choices[harness] ?? TaskChoice()
         return effective(harness, stored: stored)
@@ -547,7 +543,6 @@ final class NewTaskModel {
         if openList == .style { refreshProfiles() }
     }
 
-    /// The open model or effort list's rows.
     var listLayout: NewTaskListLayout? {
         guard let openList else { return nil }
         let current = choice
@@ -603,7 +598,7 @@ final class NewTaskModel {
     private var rememberedChoiceForList: TaskChoice? {
         guard let saved = remembered[harness], saved.model != nil || saved.effort != nil else { return nil }
         let models: [TaskModelOption]
-        // A same-folder refresh keeps the familiar row visible. Picking it still checks current settings.
+        // A refresh of the same folder keeps the Last used row. Picking it still checks current settings.
         if harness == .codex, let reader = sources.codexSettings, reader.hasPendingRead(.codex, cwd: folder),
            let snapshot = reader.snapshot(.codex, cwd: folder), snapshot.cwd == folder {
             models = codexOptions(stored: saved, snapshot: snapshot)
@@ -630,7 +625,7 @@ final class NewTaskModel {
             return recent.indices.map { .newTask(.recentFolder($0)) } + [.newTask(.chooseFolder)]
         }
         guard let layout = listLayout else { return [] }
-        // The model catalog retry is shown alongside dynamic results and retains its existing pointer path.
+        // The model catalog's Retry is clicked where it is drawn and is not in the highlight order.
         let actions = (layout.status?.actions ?? []).filter { $0 != .retryModels }
         return layout.rows.map(\.target) + actions.map { .newTask($0) }
     }
@@ -843,7 +838,6 @@ enum NewTaskDemo: CaseIterable {
 }
 
 extension NewTaskModel {
-    /// A fixture for snapshot rendering with no directory lookups.
     static func demo(_ state: NewTaskDemo = .codexDefault) -> NewTaskModel {
         let model = NewTaskModel()
         model.recent = ["/work/site", "/work/atlas"]

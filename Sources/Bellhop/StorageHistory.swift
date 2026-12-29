@@ -208,8 +208,8 @@ struct StorageHistoryStore: Sendable {
         guard pendingRemoved, historyRemoved, fsync(dir) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
 
-    // Keep this descriptor open while enabled. Directory permissions can block unlink and rename
-    // while the already-open private file can still durably veto the old consent record.
+    // Held open while enabled, so it can veto the old consent even where permissions
+    // block unlink and rename.
     final class RevocationGuard: Sendable {
         private let directory: Int32
         private let file: Int32

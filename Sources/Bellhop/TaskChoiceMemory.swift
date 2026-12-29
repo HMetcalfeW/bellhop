@@ -5,8 +5,6 @@ import Foundation
 struct TaskChoice: Codable, Equatable { var model: String?; var effort: String? }
 
 /// What New Task remembers per harness: one JSON file, mode 0600, written atomically.
-///
-///     {"v": 1, "choices": {"claude": {"model": "opus", "effort": "high"}, "codex": {"model": "gpt-6.2-sol"}}}
 struct TaskChoiceMemory {
     private static let version = 1
     private static let byteLimit = 64 * 1024
@@ -20,8 +18,7 @@ struct TaskChoiceMemory {
 
     init(file: URL) { self.file = file }
 
-    /// Empty when the file is missing, unreadable or not version 1. The values are not validated
-    /// here; the form checks them against the launch rules.
+    /// Empty when the file is missing, unreadable or not version 1. The form validates the values, not this.
     func load() -> [TaskHarness: TaskChoice] {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return [:] }
         defer { try? handle.close() }
@@ -45,8 +42,7 @@ struct TaskChoiceMemory {
         write(data)
     }
 
-    /// Creates a private temp file beside the target and renames it over, so the target is never
-    /// partly written and never has looser permissions than 0600.
+    /// Renames a private temp file over the target, so it is never partly written or looser than 0600.
     private func write(_ data: Data) {
         let fm = FileManager.default
         let dir = file.deletingLastPathComponent()

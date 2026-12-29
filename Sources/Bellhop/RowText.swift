@@ -1,7 +1,6 @@
 import Foundation
 
-/// Everything the island says in words or counts, as pure functions of the sessions, so the
-/// rules are testable without building a view.
+/// The island's words and counts as pure functions of the sessions, testable without a view.
 enum RowText {
     static let possiblyStale = "Possibly stale"
     static let pendingReview = "Pending review"
@@ -249,7 +248,6 @@ enum RowText {
         return text
     }
 
-    /// "1 agent", "3 agents".
     static func agentCount(_ n: Int) -> String { n == 1 ? "1 agent" : "\(n) agents" }
 
     // MARK: Action details (line three of a needs-you row)
@@ -341,7 +339,6 @@ enum RowText {
 
     // MARK: Header
 
-    /// "5 sessions", "5 sessions · 3 agents", "No sessions".
     static func headerLeft(sessionCount: Int, agents: Int) -> String {
         var text = sessionCount == 0 ? "No sessions" : "\(sessionCount) session\(sessionCount == 1 ? "" : "s")"
         if agents > 0 { text += " · \(agentCount(agents))" }
@@ -354,7 +351,7 @@ enum RowText {
         var symbol: String? = nil
     }
 
-    /// "2 need you" in the needs-you palette, else "1 working", else nothing.
+    /// "2 need you" (failures count too), else "2 pending" worker reviews, else "1 working", else nothing.
     static func headerRight(_ sessions: [AgentSession], localWaiting: Set<String>? = nil, now: Date? = nil,
                             compact: Bool = false) -> HeaderCount? {
         let pending: Set<String>
@@ -391,7 +388,7 @@ enum RowText {
                            phase: .working, symbol: compact ? "hourglass" : nil)
     }
 
-    /// The peek's band beside the camera: "Question", or "2 need you" when several folded in.
+    /// The peek's band beside the camera: "Failed", "Question", or "2 need you" when several folded in.
     static func peekBand(_ s: AgentSession, count: Int) -> HeaderCount {
         if s.phaseForDisplay == .error { return HeaderCount(text: "Failed", phase: .error) }
         if count > 1 { return HeaderCount(text: "\(count) need you", phase: s.phase) }
@@ -437,16 +434,14 @@ enum RowText {
 
     // MARK: Meta
 
-    /// What a live row shows after its title and harness: folder and branch, each only when it
-    /// varies. The harness icon on the mark is not repeated here.
+    /// Folder and branch, each only when it varies. The mark's harness icon is not repeated.
     static func liveMeta(_ m: SessionLabels.Meta?) -> String {
         [m?.folder, m?.branch].compactMap { $0 }.joined(separator: " · ")
     }
 
     static let modelLimit = 18
 
-    /// `Claude Code · Opus 5.5`, or just the harness when the model is unknown. The harness never
-    /// truncates; a model id longer than 18 characters is cut in the middle.
+    /// `Claude Code · Opus 5.5`, or the harness alone if the model is unknown. Only the model is cut, in the middle.
     static func harnessText(harness: String, model: String?) -> String {
         guard let model, !model.isEmpty else { return harness }
         return "\(harness) · \(truncateMiddle(model, limit: modelLimit))"
@@ -496,9 +491,8 @@ enum RowText {
         return pieces.isEmpty ? nil : pieces.joined(separator: " ")
     }
 
-    /// The line is chosen for `pullRequest`. `checkedPullRequest`, the same label with its check
-    /// verdict, takes its place only where that line has room, so a verdict never costs the title,
-    /// branch, folder or model a character and never moves the meta to another line.
+    /// `checkedPullRequest` (the label with its verdict) replaces `pullRequest` only where the chosen line has
+    /// room, so a verdict never costs any other text or moves the meta.
     static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
                          pullRequest: String? = nil, checkedPullRequest: String? = nil, keepsFolder: Bool = false,
                          compactFolder: String? = nil, width: CGFloat, measureTitle: (String) -> CGFloat,
@@ -514,17 +508,13 @@ enum RowText {
         return taken + measureMeta(longer.text) <= width ? longer : plan
     }
 
-    /// The title always wins its line. With no branch and no pull request: the full meta goes beside
-    /// it when both fit; else the branch goes, then the folder; if `harness · model` still does not
-    /// fit beside the title, the meta moves to its own line under it (again dropping branch, then
-    /// folder, only to fit that line). A folder needed to distinguish paths is never dropped; when
-    /// the meta's own line cannot hold it whole, `compactFolder` (`first/…/last`) stands in for it.
+    /// The title always wins its line. Without a branch or pull request the meta goes beside it, without the
+    /// folder if only that fits, else on its own line, where the folder drops only to fit. A folder needed to
+    /// tell paths apart is never dropped: `compactFolder` stands in.
     ///
-    /// A row with a branch or pull request protects them instead: the model goes first, then the
-    /// branch is cut in its middle (never under `branchFloor`), then the folder compacts. The
-    /// harness, the folder, the pull request label and a detached label are never dropped or cut.
-    /// `width` is the text column; the measures give the drawn width of a string in the title's and
-    /// the meta's fonts.
+    /// With a branch or pull request the model goes first, then the branch is cut in its middle (never under
+    /// `branchFloor`), then the folder compacts. The harness, folder, pull request label and a detached label
+    /// are never dropped or cut.
     private static func uncheckedPlan(title: String, harness: String, model: String?, folder: String?,
                                       branch: String?, pullRequest: String?, keepsFolder: Bool,
                                       compactFolder: String?, width: CGFloat,
@@ -613,20 +603,17 @@ enum RowText {
         return MetaPlan(parts: essential, placement: .below, fullFolder: fullFolder)
     }
 
-    /// A Recent row's meta: the full text when it fits beside the title, else without the folder.
-    /// The harness, the model and the age stay.
+    /// A Recent row's meta drops the folder when the full text does not fit beside the title.
     static func historyMetaText(title: String, full: String, short: String, width: CGFloat,
                                 measureTitle: (String) -> CGFloat, measureMeta: (String) -> CGFloat) -> String {
         measureTitle(title) + metaGap + measureMeta(full) <= width ? full : short
     }
 
-    /// `historyMeta` without the folder.
     static func historyMetaShort(_ e: HistoryEntry, relative: String) -> String {
         [harnessText(harness: e.harnessLabel, model: e.modelLabel), relative].joined(separator: metaSeparator)
     }
 
-    /// `[harness · model · ][folder · ]3h ago` for a Recent row; the folder only when it varies
-    /// across the rows listed.
+    /// `[harness · model · ][folder · ]3h ago`. The folder shows only when it varies across the rows.
     static func historyMeta(_ e: HistoryEntry, in entries: [HistoryEntry], relative: String,
                             home: String = NSHomeDirectory()) -> String {
         var parts = [harnessText(harness: e.harnessLabel, model: e.modelLabel)]
@@ -648,7 +635,6 @@ enum RowText {
 
     static let wingDotLimit = 4
 
-    /// One dot per live session, in rank order, at most four.
     static func wingDots(_ sessions: [AgentSession]) -> [Phase] {
         Array(sessions.map(\.phaseForDisplay)
             .sorted { $0.rank < $1.rank }
@@ -658,7 +644,6 @@ enum RowText {
     struct WingCount: Equatable {
         var count: Int
         var phase: Phase
-        /// Needs-you and error pulse.
         var pulses: Bool
     }
 
@@ -675,8 +660,7 @@ enum RowText {
         return working > 0 ? WingCount(count: working, phase: .working, pulses: false) : nil
     }
 
-    /// The wings hide when nothing is working or needs you and every your-turn row is older than
-    /// 15 minutes. A pure function of the sessions and `now`.
+    /// The wings hide when no row is working, waiting or failed, and every your-turn row is over `Motion.quietAge` old.
     static func isQuiet(_ sessions: [AgentSession], now: Date) -> Bool {
         for s in sessions {
             switch s.phase {

@@ -1,24 +1,21 @@
 import Foundation
 import Observation
 
-// In-app updates, the part that does not import Sparkle: the gate that decides whether an updater
-// may exist at all, the phases the island shows, and the state machine between them. The Sparkle
-// side (SparkleUpdates.swift) only translates callbacks into the events below, so this file runs
-// in tests with no window, no network and no framework.
-// Not to be confused with `UpdateWatch` (StatusNotices.swift), which notices a bundle replaced on disk.
+// In-app updates without Sparkle: whether an updater may exist, the phases shown and the state machine.
+// SparkleUpdates.swift only turns callbacks into these events, so this runs in tests with no window or
+// network. Not `UpdateWatch` (StatusNotices.swift), which notices a bundle replaced on disk.
 
 // MARK: - The gate
 
-/// What an updater needs from the app's own Info.plist. Non-nil only for a release build: the
-/// source build never has a feed, so it never has an updater. The three policy keys must also hold
-/// their release values: a plist that does not require a signed feed and a signature check before
-/// unpacking, or that lets Sparkle download on its own, gets no updater rather than a weaker one.
+/// Non-nil only for a release build. A plist that does not require a signed feed and a
+/// signature check before unpacking, or that lets Sparkle download on its own, gets no updater
+/// rather than a weaker one.
 struct UpdateConfig: Equatable {
     let feedURL: URL
     let publicKey: String
 
-    /// Reads the Info.plist dictionary and nothing else, so a user default (Sparkle itself lets
-    /// `SUFeedURL` there override the plist) can never switch updates on.
+    /// Reads only the Info.plist, so no user default (Sparkle lets `SUFeedURL` override)
+    /// can switch updates on.
     static func from(info: [String: Any]?, bundleURL: URL) -> UpdateConfig? {
         guard bundleURL.pathExtension == "app", let info else { return nil }
         guard info["SURequireSignedFeed"] as? Bool == true,
@@ -93,8 +90,8 @@ enum RecoveryPhase: Equatable {
     case failed
 }
 
-/// Why an update the user asked for did not happen, as one of four fixed sentences. The error's own
-/// text, a URL or a path is never shown (it can name the user's folders); the driver logs the error.
+/// One of four fixed sentences. The error's text, URL or path can name the user's folders,
+/// so it is only logged.
 enum UpdateFailure: Equatable {
     case unreachable
     case wrongLocation
@@ -145,8 +142,7 @@ enum UpdateFailure: Equatable {
 
 // MARK: - The seams
 
-/// The user's answer to an update on offer. Install is the only one: there is no skip and no Later,
-/// and an offer that is not taken up is simply left unanswered until the session ends.
+/// No skip and no Later: an offer not taken up is left unanswered until the session ends.
 enum UpdateChoice: Equatable {
     case install
 }

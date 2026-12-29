@@ -20,8 +20,8 @@ struct SessionReadout: Identifiable, Equatable {
 
         let kind: AttentionKind
         let source: Source
-        /// Only questions and input requests get a preview. Permission and plan review use the
-        /// existing approval or terminal paths, which hold the original request when available.
+        /// Questions and input requests only. Permission and plan review use the approval or
+        /// terminal paths instead.
         let preview: String?
     }
 
@@ -144,8 +144,8 @@ struct SessionReadout: Identifiable, Equatable {
     static let staleAfter: TimeInterval = 5 * 60
     private static let lineLimit = 120
 
-    /// Use the same title and folder disambiguation as the live list, with a required clock and home
-    /// path so callers can project a frozen list or build fixtures without consulting the system.
+    /// Titles and folders disambiguate as in the live list. The clock and home are required,
+    /// so fixtures are exact.
     static func make(_ sessions: [AgentSession], now: Date, home: String) -> [SessionReadout] {
         let titles = taskTitles(sessions)
         let meta = SessionLabels.meta(sessions, home: home)
@@ -196,8 +196,8 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     private static func action(for session: AgentSession) -> Action? {
-        // Tools carry no timestamps, so a child observed at the latest update could still have
-        // been followed by a parent tool at the same time.
+        // Tools carry no timestamps, so a parent tool may have followed a child seen
+        // at the latest update.
         let latestChildren = session.subagents.filter { $0.holds && $0.lastSeenAt == session.updatedAt }
         if session.tool == nil, latestChildren.count == 1, let child = latestChildren.first, let tool = child.tool {
             return action(for: tool, source: .subagent(name: safeLine(child.type)))
@@ -210,8 +210,8 @@ struct SessionReadout: Identifiable, Equatable {
     }
 
     private static func action(for tool: ToolActivity, source: Action.Source) -> Action? {
-        // Only file tools are known to have a basename as their summary. Other summaries can be
-        // shortened commands, search text or tool input, and do not describe the tool's outcome.
+        // Only file tools are known to summarize as a basename. Others can be commands,
+        // search text or tool input.
         switch tool.name {
         case "Read": return Action(verb: "Requested read", object: safeLine(tool.summary), source: source)
         case "Edit", "MultiEdit", "NotebookEdit":
@@ -260,8 +260,8 @@ struct SessionReadout: Identifiable, Equatable {
             let title = observed ?? SessionLabels.placeholder
             let prefix = title + RowText.metaSeparator
             guard let label = labels[candidate.id], label.hasPrefix(prefix) else { return }
-            // The headline may end in a display ellipsis. The remaining untrusted source is the
-            // ID fallback, which must be checked whole before revealing even a short prefix.
+            // The headline may end in "…". The ID fallback is untrusted, so check it whole
+            // before showing any prefix.
             let suffix = String(label.dropFirst(prefix.count))
             guard suffix == candidate.tty || safeLine(candidate.id) == candidate.id else { return }
             let ending = String((RowText.metaSeparator + suffix).prefix(lineLimit / 2))

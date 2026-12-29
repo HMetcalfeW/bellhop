@@ -31,14 +31,11 @@ struct ApprovalPath {
     let coordinator: ApprovalCoordinator
 }
 
-/// Builds the server and the coordinator from their edges and starts the coordinator. The socket
-/// listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
-/// agent, or Allow and Deny on for an agent), so a default install never listens. A failed `start()`
-/// is logged and recorded in `socketStatus`, and leaves approval unavailable; the hook then falls
-/// back to the normal prompt.
-/// `limits` is for tests of the flow, which give the hook more than the product's 2 s to write its
-/// request on a loaded machine. The four local seams default to "off, nothing known", which is
-/// the phone-only behaviour.
+/// The socket listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
+/// agent, or Allow and Deny on for an agent), so a default install never listens. A failed `start()` is logged
+/// and recorded in `socketStatus` and leaves approval unavailable, so the hook falls back to the normal prompt.
+/// `limits` lets tests give the hook more than the product's 2 s to write its request. The four local seams
+/// default to "off, nothing known", which is the phone-only behaviour.
 @MainActor
 func makeApprovalPath(
     notifications: PhoneNotifications, presence: PresenceSource, clock: RelayClock, socketPath: String,
@@ -52,8 +49,7 @@ func makeApprovalPath(
     onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in },
     socketStatus: ApprovalSocketStatus
 ) -> ApprovalPath {
-    // The handler needs the coordinator and the coordinator needs the server. Both references
-    // are weak so that `ApprovalPath` is the only owner.
+    // The handler and the server need each other. Both references are weak, so `ApprovalPath` is the only owner.
     final class Link { weak var coordinator: ApprovalCoordinator? }
     let link = Link()
     let server = DecisionServer(path: socketPath, limits: limits) { line, connection in
@@ -86,8 +82,7 @@ func makeApprovalPath(
     return ApprovalPath(server: server, coordinator: coordinator)
 }
 
-/// Joins the approval path to the rest of the app: the saved switch, the session store, the island and
-/// the event socket. The app and the end-to-end tests both build it, so a dropped connection fails a test.
+/// Joins the approval path to the app. The end-to-end tests build it too, so a dropped connection fails one.
 @MainActor
 final class ApprovalWiring {
     /// What the callbacks reach once the island exists, and what a test watches them do.
@@ -156,8 +151,7 @@ final class ApprovalWiring {
         island.localApproval = localApproval
     }
 
-    /// A hook event from the event socket. A request the event ends is ended before the store reacts,
-    /// so the audit names the event and not the row's removal.
+    /// A request the event ends is ended before the store reacts, so the audit names the event, not a row removal.
     func ingest(_ envelope: [String: Any]) {
         coordinator.sessionMoved(envelope: envelope)
         store.ingest(envelope)
@@ -185,8 +179,7 @@ extension ApprovalPath {
 }
 
 extension LocalApprovalControls {
-    /// The same setting, with the coordinator told after every write (the user's, and the one that
-    /// puts a switch back off after a failed change), so a switch turned off closes its cards at once.
+    /// Tells the coordinator after every write, reverts included, so a switch turned off closes its cards at once.
     func notifying(_ coordinator: ApprovalCoordinator) -> LocalApprovalControls {
         LocalApprovalControls(isOn: isOn, set: { [set, weak coordinator] on, agent in
             set(on, agent)
@@ -194,8 +187,7 @@ extension LocalApprovalControls {
         })
     }
 
-    /// The coordinator asks with the agent's name ("claude", "codex"), which may be one nothing knows;
-    /// `isOn` is false for any agent without a switch.
+    /// The coordinator passes the agent's name, which may be unknown. An agent without a switch is off.
     func bucketIsOn(_ bucket: String) -> Bool { isOn(AgentID(rawValue: bucket)) }
 }
 
@@ -213,8 +205,7 @@ extension SessionStore {
 }
 
 extension ApprovalCoordinator {
-    /// A hook event the event socket received: what the coordinator needs to end a request that the
-    /// event shows was answered in the terminal or abandoned.
+    /// Lets the coordinator end a request that an event shows was answered in the terminal or abandoned.
     func sessionMoved(envelope: [String: Any]) {
         guard let event = envelope["event"] as? [String: Any],
               let sessionID = event["session_id"] as? String, let name = event["hook_event_name"] as? String
@@ -226,13 +217,11 @@ extension ApprovalCoordinator {
 }
 
 extension NewTaskSources {
-    /// Runs the hook binary for `codex-models`. Stdout only: the helper prints a note on stderr when
-    /// the account's list did not answer, and that note must not land in front of the JSON.
+    /// Stdout only: the helper's note on stderr, when the model list did not answer, must not land in the JSON.
     static let hookRunner: CodexModelCatalog.Runner = { executable, args, completion in
         Run.detached(executable, args, discardStderr: true, completion: completion)
     }
 
-    /// Claude's settings files, Codex's model list and folder settings, and Bellhop's last choices.
     /// Only `BELLHOP_HOME` is read from the environment here.
     static func live() -> NewTaskSources {
         let override = ProcessInfo.processInfo.environment["BELLHOP_HOME"] ?? ""
@@ -242,8 +231,8 @@ extension NewTaskSources {
                 ClaudeModelSettings.read(ClaudeModelCatalog.settingsFiles(
                     folder: folder, environment: ["BELLHOP_HOME": override], home: home))
             },
-            // The child inherits the environment: bellhop-hook builds its own allow-listed one for Codex
-            // and needs PATH and CODEX_HOME to find it.
+            // The child inherits the environment: bellhop-hook reads CODEX_HOME from it and passes Codex only
+            // an allow-listed part, such as PATH and the proxy variables.
             codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
             memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")),
             codexSettings: HarnessSettingsStore.live(),
@@ -297,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let approval = self?.approval { approval.ingest(envelope) } else { self?.store.ingest(envelope) }
         }
         self.server = server
-        // Bound before anything else, as it always was; a failure is said in the island once it exists.
+        // Bound before the island exists. A failure is shown in the island once it does.
         let socketFailure = EventSocket.bind(server.start, replaying: store)
 
         let smartText = makeSmartText()
@@ -395,9 +384,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { usageMonitoring?.setSleeping(false) }
     }
 
-    /// Smart titles and summaries: Off until the user picks a provider in Settings. Its key is Bellhop's own
-    /// Keychain item, pasted by the user; the only calls are `POST /v1/messages` and `GET /v1/models`, and
-    /// only while the Claude API source is on.
+    /// Off until the user picks a provider. The key is Bellhop's own Keychain item, pasted by the user. The only
+    /// calls are `POST /v1/messages` and `GET /v1/models`, and only while the Claude API source is on.
     @MainActor private func makeSmartText() -> SmartTextService {
         let service = SmartTextService(
             store: store, prefs: SmartPrefs(defaults: .standard),
@@ -424,13 +412,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// The notice's Try Again.
     private func retryEventServer() {
         guard let server else { return }
         island?.attemptEventSocket(server.start)
     }
 
-    /// Starts or stops the dedicated external signals listener according to `Prefs.showExternalSignals`.
     private func applyExternalSignalsPreference() {
         guard Prefs.showExternalSignals else {
             externalStore.stopHousekeeping()
@@ -452,7 +438,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The external socket notice's Try Again.
     private func retryExternalServer() {
         applyExternalSignalsPreference()
     }
@@ -508,15 +493,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension HarnessSettingsStore {
-    /// The app's runner: `bellhop-hook harness-config read` runs detached, with a 25 s timeout, and its stderr
-    /// never reaches the output the store decodes. The reader accepts a snapshot of at most 1 MB, so more output
-    /// than that ends as `Run.outputTooLarge` at the source and is never held in memory. The child inherits
-    /// the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude and Codex
-    /// through HOME, PATH and CODEX_HOME, and reads nothing else from it.
+    /// Runs `harness-config read` detached, 25 s timeout, stderr kept out of the output. Output over the reader's
+    /// 1 MB ends as `Run.outputTooLarge` and is never held in memory. The child inherits the environment on purpose
+    /// (see `Hooks.run`): the hook reads named keys only, such as BELLHOP_HOME and CODEX_HOME, and passes Codex
+    /// an allow-listed part.
     static let liveRunner: Runner = runner(schedule: nil)
 
-    /// The app's runner with the deadline armed by `schedule`; nil arms the real timer. A test passes its own
-    /// to decide when the 25 s deadline fires.
+    /// `schedule` arms the 25 s deadline. Tests pass their own, and nil is the real timer.
     static func runner(schedule: Run.Schedule?) -> Runner {
         { executable, args, completion in
             Run.detached(executable, args, timeout: 25, discardStderr: true,
@@ -524,8 +507,7 @@ extension HarnessSettingsStore {
         }
     }
 
-    /// The app's store. A hook that is missing, too old to know the subcommand or slow ends as a failed
-    /// read, which the Agents page shows with Try Again; nothing here can crash.
+    /// A missing, outdated or slow hook is a failed read, which the Agents page shows with Try Again.
     static func live(binary: String = Paths.hookBinary.path, schedule: Run.Schedule? = nil) -> HarnessSettingsStore {
         HarnessSettingsStore(binary: binary, runner: runner(schedule: schedule))
     }

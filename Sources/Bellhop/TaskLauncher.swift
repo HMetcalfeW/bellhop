@@ -98,8 +98,7 @@ enum TaskLauncher {
                              executable: String = Jumper.osascript,
                              run: Runner = liveRunner(),
                              completion: @escaping (Int32, String) -> Void) {
-        // The command is typed into Terminal's line editor: a control character in the launcher's path
-        // would act as a keystroke. The path is not logged, since it is the text that is refused.
+        // Terminal types this, so a control character in the path is a keystroke. The refused path is not logged.
         guard Jumper.isTypeable(command) else {
             NSLog("Bellhop: not opening Terminal: the launcher path holds a control character")
             completion(1, "")
@@ -132,8 +131,7 @@ enum TaskLauncher {
         }
 
         func terminalFinished(_ error: TerminalDestinationError?) {
-            // Terminal can fail while activating a window after handing off the command.
-            // If the helper already claimed it, only its acknowledgement can settle the launch.
+            // Terminal can fail activating a window after the handoff. A claimed command is settled only by its ack.
             guard completion != nil, let error, TaskLaunch.revoke(id, in: directory) else { return }
             finish(error.message)
         }

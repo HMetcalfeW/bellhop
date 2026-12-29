@@ -2,13 +2,11 @@ import AppKit
 import Foundation
 import Sparkle
 
-// The Sparkle side of in-app updates, and the only file that imports it. The driver draws nothing:
-// Sparkle's own windows are never shown. Each callback becomes one `UpdateEvents` call,
-// and the island draws from `UpdateModel`.
+// The Sparkle side of in-app updates, the only file that imports it. Sparkle's windows are never shown:
+// each callback becomes one `UpdateEvents` call, and the island draws from `UpdateModel`.
 //
-// Environment: Sparkle starts its own helpers (`Autoupdate`, `Updater.app`) as launchd jobs, which
-// do not inherit Bellhop's environment, and Bellhop passes them nothing (the AGENTS.md environment
-// rule; read in Sparkle 2.10.1's SUInstallerLauncher.m).
+// Sparkle starts its helpers (`Autoupdate`, `Updater.app`) as launchd jobs, which do not inherit
+// Bellhop's environment, and Bellhop passes them nothing (Sparkle 2.10.1, SUInstallerLauncher.m).
 
 /// A stateless `SPUUserDriver`. `events` is weak: the island's owner keeps the model alive.
 @MainActor
@@ -112,8 +110,7 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
     }
 }
 
-/// One `SPUUpdater` for the running app. It never sets `automaticallyDownloadsUpdates`: nothing is
-/// downloaded before the user's first click.
+/// Never sets `automaticallyDownloadsUpdates`: nothing is downloaded before the user's first click.
 @MainActor
 final class SparkleEngine: UpdateEngine {
     private let updater: SPUUpdater
@@ -140,10 +137,8 @@ final class SparkleEngine: UpdateEngine {
 
 @MainActor
 enum Updates {
-    /// The updater for this app, or nil: no updater exists unless the bundle's own Info.plist carries
-    /// `SUFeedURL` and `SUPublicEDKey` and the process runs from an `.app` (`UpdateConfig`). A source
-    /// build has no feed, so nothing here is ever constructed for it.
-    /// `makeEngine` is the test seam: a test passes a fake, so no `SPUUpdater` is ever created there.
+    /// Nil unless the bundle's Info.plist has `SUFeedURL` and `SUPublicEDKey` and the process runs from
+    /// an `.app` (`UpdateConfig`). A test passes a fake `makeEngine`, so no `SPUUpdater` is made there.
     static func live(
         bundle: Bundle = .main,
         makeEngine: @MainActor (IslandUserDriver, Bundle) -> UpdateEngine = { SparkleEngine(driver: $0, bundle: $1) }

@@ -3,20 +3,16 @@ import Foundation
 
 /// Starts external programs and reports their results without waiting on the caller’s thread.
 enum Run {
-    /// Launches the executable and delivers its exit status and combined stdout and stderr on
-    /// the requested queue when the process exits. Returns false if it could not start.
+    /// Delivers the exit status and combined stdout and stderr on `queue` when the process exits. False if it
+    /// could not start.
     ///
-    /// By default the child inherits the app's environment and working directory and may run
-    /// forever. `environment` replaces the child's whole environment; `directory` is its working
-    /// directory; `timeout` sends it SIGTERM after that many seconds and SIGKILL `killGrace` seconds
-    /// after that if it is still running (the completion still arrives, with a non-zero status);
-    /// `handle` lets the caller end it early the same way; `discardStderr` sends stderr to the null device instead of the
-    /// captured text, so a caller that parses stdout never sees diagnostics in it. `outputLimit` is the most
-    /// bytes of output the caller will read (nil: no limit). Output over it is never read into memory and never
-    /// truncated: the completion gets no text and `outputTooLarge` as its status, unless the process already
-    /// failed, and then its own status. `schedule` arms the
-    /// `timeout` deadline (the default runs it on the watchdog queue after the delay); a test passes its
-    /// own to decide when the deadline fires.
+    /// By default the child inherits the environment and directory and may run forever. `environment` replaces
+    /// the whole environment. `timeout` sends SIGTERM, then SIGKILL `killGrace` seconds later if it is still
+    /// running (the completion still arrives, non-zero). `handle` ends it early the same way. `discardStderr`
+    /// keeps diagnostics out of parsed stdout.
+    /// Output over `outputLimit` is never read into memory or truncated: the completion gets no text and
+    /// `outputTooLarge`, or the process's own status if it failed. A test passes `schedule` to decide when the
+    /// `timeout` deadline fires.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
                          environment: [String: String]? = nil, directory: URL? = nil,
@@ -75,18 +71,16 @@ enum Run {
     /// The status a completion gets for a process that exited 0 with more output than `outputLimit`.
     static let outputTooLarge: Int32 = -2
 
-    /// How a `timeout` deadline is armed. A struct and not a bare closure, so a trailing completion
-    /// closure at a call site still binds to `completion`.
+    /// A struct, so a trailing completion closure at a call site still binds to `completion`.
     struct Schedule {
         let arm: (TimeInterval, DispatchWorkItem) -> Void
     }
 
-    /// Runs every timeout and SIGKILL escalation. Its own serial queue, never the main queue and
-    /// never a shared global one, so a stuck process is ended on time however busy the app is.
+    /// Its own serial queue, so a stuck process is ended on time however busy the main and global queues are.
     private static let watchdog = DispatchQueue(label: "bellhop.run.watchdog", qos: .userInitiated)
 
-    /// Lets a caller end a process it started with `detached`: SIGTERM first, then SIGKILL after the
-    /// grace if the process ignored it. Safe from any thread, before attachment, and after exit.
+    /// Ends a `detached` process: SIGTERM, then SIGKILL after the grace. Safe from any thread, before attachment
+    /// and after exit.
     final class Handle: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
