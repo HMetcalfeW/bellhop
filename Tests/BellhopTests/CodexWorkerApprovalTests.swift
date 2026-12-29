@@ -73,9 +73,14 @@ import Testing
             try CodexSpool.save(envelope, in: spool, home: home)
         }
 
-        func restart() -> SessionStore {
+        /// `watching` is when the new store starts to watch, as an event offset.
+        func restart(watching: Double? = nil) -> SessionStore {
             let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
             store.codexHome = home
+            if let watching {
+                let start = time + watching
+                store.clock = { t0.addingTimeInterval(start) }
+            }
             store.loadSpool(at: spool)
             return store
         }
@@ -1214,5 +1219,117 @@ import Testing
         deadlines.drain()
         #expect(store.sessions["root"]?.attention?.detail == "make")
         #expect(store.sessions["root"]?.waitingSubagentIDs.count == 1)
+    }
+
+    /// What a store passes on to the island: the phase a session moved to, or `review` for an escalation.
+    private final class Reports {
+        private(set) var all: [String] = []
+
+        init(_ store: SessionStore) {
+            store.onTransition = { [unowned self] session, _ in all.append("\(session.phase)") }
+            store.onWorkerReviewEscalation = { [unowned self] _ in all.append("review") }
+        }
+    }
+
+    @Test(arguments: [Approval.question, .permission], [false, true])
+    func aRestartedStoreReportsAWorkersNewRequest(approval: Approval, byRollout: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("UserPromptSubmit", 1, worker: nil))
+        let store = h.restart(watching: 10)
+        try #require(store.sessions["root"]?.phase == .working)
+        let reports = Reports(store)
+        // A rollout names its thread, so only a UUID there reads as a worker's.
+        let worker = byRollout ? "20202020-2020-2020-2020-202020202020" : "worker"
+        var tool = approval.tool
+        if byRollout { tool["transcript_path"] = try h.rollout(for: worker).path }
+
+        store.ingest(h.event("PermissionRequest", 11, worker: byRollout ? nil : worker, tool: tool))
+        #expect(store.sessions["root"]?.waitingSubagentIDs == [worker])
+        #expect(reports.all == ["attention"])
+        store.ingest(h.event("PostToolUse", 12, worker: byRollout ? nil : worker, tool: tool))
+        #expect(reports.all == ["attention", "working"])
+    }
+
+    @Test(arguments: [Approval.question, .permission], [false, true])
+    func aRestartedStoreIsQuietAboutARestoredRequest(approval: Approval, byRollout: Bool) throws {
+        for repeated in [false, true] {
+            let h = try Harness()
+            defer { h.clean() }
+            let worker = byRollout ? "20202020-2020-2020-2020-202020202020" : "worker"
+            var tool = approval.tool
+            if byRollout { tool["transcript_path"] = try h.rollout(for: worker).path }
+            try h.save(h.event("UserPromptSubmit", 1, worker: nil))
+            try h.save(h.event("PermissionRequest", 2, worker: byRollout ? nil : worker, tool: tool))
+            let store = h.restart(watching: 10)
+            try #require(store.sessions["root"]?.waitingSubagentIDs == [worker])
+            let reports = Reports(store)
+
+            if repeated {
+                store.ingest(h.event("PermissionRequest", 11, worker: byRollout ? nil : worker, tool: tool))
+                #expect(reports.all.isEmpty)
+            }
+            store.ingest(h.event("PostToolUse", 12, worker: byRollout ? nil : worker, tool: tool))
+
+            try #require(store.sessions["root"]?.phase == .working)
+            // A repeat can restamp a worker's request, so its answer may be passed on; nothing that alerts is.
+            #expect(reports.all.allSatisfy { repeated && $0 == "working" })
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aRestartedStoreReportsTheAnswerToANewPermission(byPath: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("UserPromptSubmit", 1, worker: nil))
+        let store = h.restart(watching: 10)
+        let reports = Reports(store)
+        var tool = Approval.permission.tool
+        if byPath { tool["transcript_path"] = codexWorkerThread }
+        store.ingest(h.event("PermissionRequest", 11, worker: byPath ? nil : "worker", tool: tool))
+        try #require(reports.all == ["attention"])
+        let answered = h.time + 12
+        store.clock = { t0.addingTimeInterval(answered) }
+
+        store.permissionAnswered(sessionID: "root", agentID: byPath ? nil : "worker",
+                                 transcriptPath: byPath ? codexWorkerThread : nil, tool: "Bash")
+
+        #expect(reports.all == ["attention", "working"])
+    }
+
+    @Test func aRestartedStoreReportsNoFinishWhenARestoredWorkerEnds() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.save(h.event("UserPromptSubmit", 1, worker: nil))
+        try h.save(h.event("PreToolUse", 2, tool: Approval.permission.tool))
+        try h.save(h.event("Stop", 3, worker: nil))
+        let store = h.restart(watching: 10)
+        try #require(store.sessions["root"]?.phase == .working)
+        let reports = Reports(store)
+
+        store.ingest(h.event("SubagentStop", 11))
+
+        try #require(store.sessions["root"]?.phase == .yourTurn)
+        #expect(reports.all.isEmpty)
+    }
+
+    /// The failure is stamped before both requests and delivered after them, so both outlive it.
+    @Test(arguments: [false, true])
+    func answeringTheLastQuestionEscalatesOnlyOverAFailure(failed: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        store.ingest(h.event("SessionStart", 0, worker: nil))
+        store.ingest(h.event("PermissionRequest", 2, tool: Approval.question.tool))
+        store.ingest(h.event("PermissionRequest", 3, worker: "sibling", tool: Approval.permission.tool))
+        if failed { store.ingest(h.event("StopFailure", 1, worker: nil, tool: ["error": "rate limited"])) }
+        try #require(store.sessions["root"]?.phaseForDisplay == .attention)
+        let reports = Reports(store)
+
+        store.ingest(h.event("PostToolUse", 4, tool: Approval.question.tool))
+
+        #expect(store.sessions["root"]?.isFailedBehindWorkerPermission == failed)
+        #expect(reports.all == (failed ? ["review"] : []))
     }
 }

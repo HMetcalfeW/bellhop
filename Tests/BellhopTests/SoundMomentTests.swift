@@ -25,10 +25,11 @@ private struct Rig {
         resolveWorktree: { $0 })
     private var tick = 0.0
 
-    init(mode: IslandMode = .collapsed, enabled: Bool = true) {
+    init(mode: IslandMode = .collapsed, enabled: Bool = true, phone: PhoneNotifications? = nil) {
         _ = TestEnv.support
         controller = IslandController(store: store, history: HistoryStore(preview: []), externalStore: signals,
-                                      codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+                                      codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage(),
+                                      phoneNotifications: phone)
         controller.runHooks = { _, _ in }
         controller.approvalHooks = fakeApprovalHooks()
         controller.localApproval = fakeLocalApproval()
@@ -77,8 +78,48 @@ private struct Rig {
             try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: time + offset, extra: extra),
                                 in: spool, home: home)
         }
+        // Read between the spool's events and the ones a test stamps after them, whatever the load takes.
+        store.clock = { at(time + 1.5) }
         store.loadSpool(at: spool)
         return time
+    }
+
+    /// Reads `events` from the spool into a Bellhop that has just started. They are stamped 1, 2, …, it
+    /// started watching at 100, and what is sent afterwards is stamped later than that.
+    mutating func restart(_ events: [(String, [String: Any])]) throws {
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let spool = home.appendingPathComponent("spool")
+        store.codexHome = home
+        store.clock = { at(100) }
+        for (index, (name, extra)) in events.enumerated() {
+            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: Double(index + 1), extra: extra),
+                                in: spool, home: home)
+        }
+        store.loadSpool(at: spool)
+        tick = 100
+    }
+
+    /// Hooks that found no socket after the first read of the spool; the read after the bind replays them.
+    mutating func replayLate(_ events: [(String, [String: Any])]) throws {
+        let spool = store.codexHome.appendingPathComponent("spool")
+        for (name, extra) in events {
+            tick += 1
+            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: tick, extra: extra),
+                                in: spool, home: store.codexHome)
+        }
+        store.loadSpool(at: spool)
+    }
+
+    /// F: the main turn fails. Q: one subagent asks a question. P: another asks for permission. Each keeps
+    /// its own stamp however late it arrives: the failure is the oldest, as it ends every request before it.
+    mutating func deliver(_ step: Character) {
+        let (name, ts, extra): (String, Double, [String: Any]) = switch step {
+        case "F": ("StopFailure", 10, ["turn_id": "turn", "error": "rate limited"])
+        case "Q": ("PermissionRequest", 11, workerQuestion("w1"))
+        default: ("PermissionRequest", 12, workerAsks("w2"))
+        }
+        tick = max(tick, ts)
+        store.ingest(agentEnvelope(name, session: "s", agent: "codex", ts: ts, extra: extra))
     }
 
     /// The main turn failed, then a subagent asked for permission: the row still shows the failure.
@@ -698,9 +739,9 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.played == ["Ping"])
     }
 
-    /// A worker's events never count as hearing from a restored session; a live main-thread one does.
+    /// A question asked after the restart is news whether or not the main thread has been heard since.
     @Test(arguments: [false, true])
-    func aRestoredReviewSoundsForAWorkersQuestionOnlyAfterTheMainThreadIsHeard(heard: Bool) throws {
+    func aRestoredReviewSoundsForAWorkersNewQuestion(heard: Bool) throws {
         var rig = Rig()
         let time = try rig.restoreWorkerReview()
         defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
@@ -714,7 +755,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
                                        extra: workerQuestion("w2")))
 
         try #require(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == false)
-        #expect(rig.played == (heard ? ["Ping"] : []))
+        #expect(rig.played == ["Ping"])
     }
 
     /// The escalation's peek starts when the request became real, so a prompt from during the review
@@ -1017,5 +1058,542 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(s?.runningSubagentCount == 0)
         #expect(s?.phase == .yourTurn)
         #expect(rig.played == ["Tink"])
+    }
+}
+
+/// What was asked, by the letters `Rig.deliver` takes.
+private func request(_ step: Character) -> [String: Any] {
+    step == "Q" ? workerQuestion("w1") : workerAsks("w2")
+}
+
+private let failedTurn: (String, [String: Any]) = ("StopFailure", ["turn_id": "turn", "error": "rate limited"])
+
+@MainActor
+@Suite struct SoundMomentHiddenFailureTests {
+    /// What is heard while the three arrive, in each order.
+    private static let arrivals: [(String, [String])] = [
+        ("FQP", ["Sosumi", "Ping"]), ("FPQ", ["Sosumi", "Sosumi", "Ping"]), ("QFP", ["Ping"]),
+        ("QPF", ["Ping"]), ("PFQ", ["Ping", "Sosumi", "Ping"]), ("PQF", ["Ping", "Ping"]),
+    ]
+
+    private func open(_ order: String) -> Rig {
+        var rig = Rig()
+        rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        rig.send("SessionStart", agent: "codex")
+        for step in order {
+            rig.later()
+            rig.deliver(step)
+        }
+        return rig
+    }
+
+    private func answer(_ step: Character, in rig: inout Rig) {
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", request(step))
+    }
+
+    /// A failure not heard while the requests arrived is heard when the question over it is answered,
+    /// and at no other time.
+    @Test(arguments: arrivals, [false, true])
+    func aFailureIsHeardOnceHoweverItsRequestsArrive(arrival: (String, [String]), permissionFirst: Bool) throws {
+        let (order, sounds) = arrival
+        var rig = open(order)
+        try #require(rig.store.sessions["s"]?.phaseForDisplay == .attention || order.hasSuffix("P"))
+        #expect(rig.played == sounds)
+
+        for step in permissionFirst ? "PQ" : "QP" {
+            let before = rig.played
+            answer(step, in: &rig)
+            let news = step == "Q" && !sounds.contains("Sosumi")
+            #expect(rig.played == before + (news ? ["Sosumi"] : []), "\(step) answered")
+            #expect((rig.controller.ui.mode == .peek) == news, "\(step) answered")
+        }
+        #expect(rig.store.sessions["s"]?.phase == .error)
+    }
+
+    @Test func answeringAQuestionOverAPendingReviewIsSilent() throws {
+        var rig = open("PQ")
+        let before = rig.played
+
+        answer("Q", in: &rig)
+
+        try #require(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
+        #expect(rig.played == before)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func aFailureUnderTwoQuestionsIsHeardWhenTheLastIsAnswered() throws {
+        var rig = open("PQ")
+        rig.later()
+        rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", agent: "codex", ts: 13,
+                                       extra: workerQuestion("w3")))
+        rig.later()
+        rig.deliver("F")
+        let before = rig.played
+
+        answer("Q", in: &rig)
+        #expect(rig.played == before)
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w3"))
+
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        #expect(rig.played == before + ["Sosumi"])
+        #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+    }
+
+    /// A failure restored from the spool gives way like one that was heard here.
+    @Test(arguments: [false, true])
+    func aPeekOnAKnownFailureGivesWayWhenItsQuestionIsAnswered(restored: Bool) throws {
+        var rig = Rig()
+        var closes: [DispatchWorkItem] = []
+        rig.controller.scheduleClose = { _, work in closes.append(work) }
+        rig.controller.uptime = { 100 }  // the next alert joins the peek rather than replacing it
+        if restored {
+            try rig.restart([("SessionStart", [:]), failedTurn, ("PermissionRequest", workerAsks("w2"))])
+            rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        } else {
+            rig.store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            rig.send("SessionStart", agent: "codex")
+            for step in "FPQ" {
+                rig.later()
+                rig.deliver(step)
+            }
+        }
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.later()
+        rig.send("PreToolUse", session: "b", askQuestion)
+        let ui = rig.controller.ui
+        try #require(ui.mode == .peek && ui.peekID == "s")
+        let before = rig.played
+        let (since, scheduled) = (ui.peekSince, closes.count)
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        #expect(ui.mode == .peek && ui.peekID == "b")
+        #expect(ui.peekSince == since)
+        #expect(closes.count == scheduled + 1)
+        #expect(rig.played == before)
+        #expect(rig.controller.soundStore.lastSilentSound == nil, "nothing asked for a second sound and was refused")
+    }
+
+    private func openPeekOnAnotherSession(_ rig: inout Rig) throws {
+        rig.controller.set(.collapsed, opener: .click)
+        rig.controller.uptime = { 100 }  // what arrives next joins the peek rather than replacing it
+        rig.later()
+        rig.send("PreToolUse", session: "b", askQuestion)
+        try #require(rig.controller.ui.peekID == "b")
+    }
+
+    /// What that peek counts: itself and the alerts new since it opened.
+    private func peekCount(_ rig: Rig) throws -> Int {
+        PeekPolicy.peekCount(shown: try #require(rig.store.sessions["b"]), since: rig.controller.ui.peekSince,
+                             in: rig.store.ordered(localWaiting: rig.controller.ui.approval.waiting))
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func clearingWhatWasOverAKnownFailureIsNotNewToAnotherPeek(restored: Bool, question: Bool) throws {
+        var rig = Rig()
+        if restored {
+            try rig.restart([("SessionStart", [:]), failedTurn, ("PermissionRequest", workerAsks("w2"))])
+        } else {
+            rig = open("FP")
+        }
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        let told = try #require(rig.store.sessions["s"]).peekAlertSince
+        if question {
+            rig.later()
+            rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        }
+        try openPeekOnAnotherSession(&rig)
+        try #require(try peekCount(rig) == 1)
+        let heard = rig.played
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", question ? workerQuestion("w1") : workerAsks("w2"))
+
+        #expect(rig.controller.ui.peekID == "b")
+        #expect(try peekCount(rig) == 1)
+        #expect(rig.store.sessions["s"]?.peekAlertSince == told, "back to when the failure was told")
+        #expect(rig.played == heard)
+
+        // What is asked next is new.
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", question ? workerQuestion("w3") : workerAsks("w3"))
+        #expect(try peekCount(rig) == 2)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func aQuestionAskedAndAnsweredDuringAnotherPeekLeavesAKnownFailureOld(restored: Bool, permission: Bool) throws {
+        var rig = Rig()
+        if restored {
+            let asked: [(String, [String: Any])] = permission ? [("PermissionRequest", workerAsks("w2"))] : []
+            try rig.restart([("SessionStart", [:]), failedTurn] + asked)
+        } else {
+            rig = open(permission ? "FP" : "F")
+        }
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try openPeekOnAnotherSession(&rig)
+        let alertSince = try #require(rig.store.sessions["s"]).peekAlertSince
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        try #require(rig.controller.ui.peekID == "b")
+        #expect(try peekCount(rig) == 2, "the question is new")
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+
+        #expect(rig.controller.ui.peekID == "b")
+        #expect(try peekCount(rig) == 1)
+        #expect(rig.store.sessions["s"]?.peekAlertSince == alertSince)
+    }
+
+    /// A new permission over a failure already heard sounds as that failure again, so it is a new alert.
+    @Test func aNewPermissionOverAKnownFailureIsNewToAnotherPeek() throws {
+        var rig = open("F")
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try openPeekOnAnotherSession(&rig)
+        try #require(try peekCount(rig) == 1)
+        rig.later()
+
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w2"))
+
+        #expect(rig.played.last == "Sosumi")
+        #expect(rig.controller.ui.peekID == "b")
+        #expect(try peekCount(rig) == 2)
+    }
+
+    @Test func thePeekForANewPermissionOverAKnownFailureStartsWithIt() throws {
+        var rig = open("F")
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.controller.set(.collapsed, opener: .click)
+        let failed = try #require(rig.store.sessions["s"]).peekAlertSince
+        rig.later()
+
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w2"))
+
+        try #require(rig.controller.ui.peekID == "s")
+        #expect(try #require(rig.controller.ui.peekSince) > failed)
+        #expect(rig.controller.ui.peekSince == rig.store.sessions["s"]?.peekAlertSince)
+    }
+
+    @Test(arguments: ["QF", "QPF"])
+    func answeringOverAnUnheardFailureIsNewToAnotherPeek(order: String) throws {
+        var rig = open(order)
+        try openPeekOnAnotherSession(&rig)
+        try #require(try peekCount(rig) == 1)
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", request("Q"))
+
+        #expect(rig.played.last == "Sosumi")
+        #expect(rig.controller.ui.peekID == "b")
+        #expect(try peekCount(rig) == 2)
+    }
+
+    /// A question in another session and a pending review in a third, for the shortcut to take turns with.
+    private func addWaitingSessions(_ rig: inout Rig) throws {
+        rig.send("PreToolUse", session: "b", askQuestion)
+        rig.send("SessionStart", session: "r", agent: "codex")
+        rig.send("PermissionRequest", session: "r", agent: "codex", workerAsks("w9"))
+        try #require(rig.store.sessions["r"]?.hasOnlyCodexWorkerPermissions == true)
+    }
+
+    private func press(_ cycle: inout WaitingSessionCycle, _ rig: Rig, _ count: Int = 1) -> [String] {
+        (0..<count).compactMap { _ in cycle.next(in: rig.store.ordered, localWaiting: [])?.id }
+    }
+
+    @Test(arguments: [false, true])
+    func answeringOverAKnownFailureIsNotANewWaitForTheShortcut(restored: Bool) throws {
+        var rig = Rig()
+        if restored {
+            try rig.restart([("SessionStart", [:]), failedTurn, ("PermissionRequest", workerAsks("w2"))])
+        } else {
+            rig = open("FP")
+        }
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try addWaitingSessions(&rig)
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        var cycle = WaitingSessionCycle()
+        try #require(press(&cycle, rig, 2) == ["s", "b"])
+        rig.later()
+
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+
+        try #require(rig.store.sessions["s"]?.isFailedBehindWorkerPermission == true)
+        #expect(press(&cycle, rig) == ["r"], "the review not yet visited goes first")
+    }
+
+    /// The opposite: a failure not heard before that the answer uncovers, and a question asked after it.
+    @Test(arguments: [true, false])
+    func aNewWaitOverAFailureIsNewToTheShortcut(uncovered: Bool) throws {
+        var rig = open(uncovered ? "QPF" : "FP")
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try addWaitingSessions(&rig)
+        if !uncovered {
+            rig.later()
+            rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        }
+        var cycle = WaitingSessionCycle()
+        try #require(press(&cycle, rig, 2) == ["s", "b"])
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+        if !uncovered {
+            rig.later()
+            rig.send("PermissionRequest", agent: "codex", workerQuestion("w3"))
+        }
+
+        #expect(press(&cycle, rig) == ["s"])
+    }
+}
+
+/// What a subagent asks, under its `agent_id` or, as an older Codex sends it, only its rollout path.
+private func asked(question: Bool, byPath: Bool, id: String = "w1") -> [String: Any] {
+    var event = question ? workerQuestion(id) : workerAsks(id)
+    if byPath {
+        event["agent_id"] = nil
+        event["transcript_path"] = codexWorkerThread
+    }
+    return event
+}
+
+@MainActor
+@Suite struct SoundMomentRestartTests {
+    private let started: (String, [String: Any]) = ("SessionStart", [:])
+    private let prompted: (String, [String: Any]) = ("UserPromptSubmit", ["prompt": "go", "turn_id": "turn"])
+
+    private func expectSilence(_ rig: Rig, sourceLocation: SourceLocation = #_sourceLocation) {
+        #expect(rig.played.isEmpty, sourceLocation: sourceLocation)
+        #expect(rig.controller.ui.mode == .collapsed, sourceLocation: sourceLocation)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func aSubagentsNewRequestAfterARestartIsAnnounced(question: Bool, byPath: Bool) throws {
+        var rig = Rig()
+        try rig.restart([started, prompted])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try #require(rig.store.sessions["s"]?.phase == .working)
+        expectSilence(rig)
+
+        rig.send("PermissionRequest", agent: "codex", asked(question: question, byPath: byPath))
+
+        #expect(rig.played == ["Ping"])
+        #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+    }
+
+    @Test(arguments: [false, true], ["PermissionRequest", "PostToolUse"])
+    func aRepeatOrAnswerOfARestoredRequestIsSilent(question: Bool, event: String) throws {
+        for byPath in [false, true] {
+            var rig = Rig()
+            let request = asked(question: question, byPath: byPath)
+            try rig.restart([started, prompted, ("PermissionRequest", request)])
+            defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+            try #require(rig.store.sessions["s"]?.phase == .attention)
+
+            rig.send(event, agent: "codex", request)
+
+            #expect((rig.store.sessions["s"]?.phase == .attention) == (event == "PermissionRequest"))
+            expectSilence(rig)
+        }
+    }
+
+    @Test func anotherPermissionOverARestoredReviewIsSilent() throws {
+        var rig = Rig()
+        try rig.restart([started, ("PermissionRequest", workerAsks("w1"))])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        rig.send("PermissionRequest", agent: "codex", workerAsks("w2"))
+
+        try #require(rig.store.sessions["s"]?.hasOnlyCodexWorkerPermissions == true)
+        expectSilence(rig)
+    }
+
+    @Test func answeringAQuestionAskedSinceTheRestartDismissesItsPeek() throws {
+        var rig = Rig()
+        try rig.restart([started, prompted])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        try #require(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+
+        try #require(rig.store.sessions["s"]?.phase == .working)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    /// Once the main session is heard from, the row is no longer restored, but its failure still is.
+    @Test func aRestoredFailureStaysSilentAfterTheMainSessionIsHeardFrom() throws {
+        var rig = Rig()
+        try rig.restart([started, failedTurn, ("PermissionRequest", workerAsks("w2"))])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        rig.send("SessionStart", agent: "codex", ["source": "compact"])
+        rig.send("PostToolUse", agent: "codex", request("P"))
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        expectSilence(rig)
+    }
+
+    /// Clearing what was restored uncovers a failure that was also there before.
+    @Test(arguments: ["Q", "P", "QP", "PQ"])
+    func aFailureFromBeforeTheRestartIsNeverAnnounced(cleared: String) throws {
+        var rig = Rig()
+        try rig.restart([started, failedTurn] + cleared.map { ("PermissionRequest", request($0)) })
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        expectSilence(rig)
+
+        for step in cleared {
+            rig.later()
+            rig.send("PostToolUse", agent: "codex", request(step))
+            expectSilence(rig)
+        }
+
+        #expect(rig.store.sessions["s"]?.phase == .error)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func aNewRequestOverARestoredFailureIsAnnouncedAndTheFailureIsNot(question: Bool, restoredPermission: Bool) throws {
+        var rig = Rig()
+        let restored = restoredPermission ? [("PermissionRequest", workerAsks("w2"))] : []
+        try rig.restart([started, failedTurn] + restored)
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        // A permission over a failure that is already over a permission changes nothing, restart or not.
+        let sounds = question ? ["Ping"] : restoredPermission ? [] : ["Sosumi"]
+
+        rig.send("PermissionRequest", agent: "codex", asked(question: question, byPath: false))
+
+        #expect(rig.played == sounds)
+        #expect((rig.controller.ui.mode == .peek) == !sounds.isEmpty)
+        for extra in [asked(question: question, byPath: false)] + (restoredPermission ? [workerAsks("w2")] : []) {
+            rig.controller.set(.collapsed, opener: .click)
+            rig.later()
+            rig.send("PostToolUse", agent: "codex", extra)
+            #expect(rig.played == sounds)
+            #expect(rig.controller.ui.mode == .collapsed)
+        }
+        #expect(rig.store.sessions["s"]?.phase == .error)
+    }
+
+    /// The finished turn of a restored session stays silent; only what a subagent asks is news.
+    @Test func aNewQuestionWhileARestoredTurnWaitsOnItsSubagentsIsAnnounced() throws {
+        var rig = Rig()
+        try rig.restart([prompted, ("PreToolUse", workerAsks("w1")), ("Stop", ["turn_id": "turn"])])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try #require(rig.store.sessions["s"]?.phase == .working)
+
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        #expect(rig.played == ["Ping"])
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+        rig.send("SubagentStop", agent: "codex", ["agent_id": "w1", "turn_id": "turn"])
+
+        try #require(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == ["Ping"])
+    }
+
+    /// A live event stamped before the spool was read: a hook stamps its event when it starts.
+    private func deliverEarly(_ name: String, _ extra: [String: Any], at ts: Double, to rig: Rig) {
+        rig.store.ingest(agentEnvelope(name, session: "s", agent: "codex", ts: ts, extra: extra))
+    }
+
+    /// Everything published for the session, once a later test alert has gone out.
+    private func published(to phone: ApprovalRig) async throws -> [String] {
+        try await phone.notifications.sendTestAlert()
+        await approvalSettle()
+        return phone.transport.published.compactMap(\.message).filter { $0 != "Bellhop test notification" }
+    }
+
+    @Test func aLiveFailureStampedBeforeTheSpoolWasReadIsAnnounced() async throws {
+        let phone = try ApprovalRig(start: false)
+        var rig = Rig(phone: phone.notifications)
+        try rig.restart([started, prompted])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try #require(rig.store.sessions["s"]?.phase == .working)
+
+        deliverEarly("StopFailure", failedTurn.1, at: 50, to: rig)
+
+        #expect(rig.played == ["Sosumi"])
+        #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+        #expect(try await published(to: phone) == ["Codex hit an error"])
+    }
+
+    /// The failure and the request over it both come from the spool: from before its first read, or written
+    /// after that by hooks that found no socket.
+    @Test(arguments: [false, true], [false, true])
+    func aReplayedFailureIsHeardOnlyIfItFollowedTheFirstRead(question: Bool, followed: Bool) async throws {
+        let phone = try ApprovalRig(start: false)
+        var rig = Rig(phone: phone.notifications)
+        let request = asked(question: question, byPath: false)
+        let failure = [failedTurn, ("PermissionRequest", request)]
+        if followed {
+            try rig.restart([started, prompted])
+            try rig.replayLate(failure)
+        } else {
+            try rig.restart([started, prompted] + failure)
+        }
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try #require(rig.store.sessions["s"]?.phase == .attention)
+        expectSilence(rig)
+
+        rig.send("PostToolUse", agent: "codex", request)
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(rig.played == (followed ? ["Sosumi"] : []))
+        #expect(try await published(to: phone) == (followed ? ["Codex hit an error"] : []))
+
+        // Once: a question asked and answered over it does not tell it again.
+        rig.later()
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w2"))
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w2"))
+        #expect(rig.played == (followed ? ["Sosumi", "Ping"] : ["Ping"]))
+    }
+
+    /// The socket can deliver an event the spool has already replayed.
+    @Test func aReplayedFailureDeliveredAgainStaysSilent() throws {
+        var rig = Rig()
+        try rig.restart([started, prompted, failedTurn])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        deliverEarly("StopFailure", failedTurn.1, at: 3, to: rig)
+        expectSilence(rig)
+
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(rig.played == ["Ping"])
+    }
+
+    @Test(arguments: [false, true])
+    func aLiveRequestStampedBeforeTheSpoolWasReadStaysSilentInARestoredSession(question: Bool) throws {
+        var rig = Rig()
+        try rig.restart([started, prompted])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+
+        deliverEarly("PermissionRequest", asked(question: question, byPath: false), at: 50, to: rig)
+
+        try #require(rig.store.sessions["s"]?.phase == .attention)
+        expectSilence(rig)
+    }
+
+    @Test func thePhoneHearsOnlyWhatIsNewAfterARestart() async throws {
+        let phone = try ApprovalRig(start: false)
+        var rig = Rig(phone: phone.notifications)
+        try rig.restart([started, failedTurn, ("PermissionRequest", workerAsks("w1"))])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.send("PostToolUse", agent: "codex", workerAsks("w1"))
+        #expect(try await published(to: phone) == [])
+
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w2"))
+        #expect(try await published(to: phone) == ["Codex needs you"])
+
+        // Answering it uncovers the failure from before the restart.
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w2"))
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(try await published(to: phone) == ["Codex needs you"])
     }
 }

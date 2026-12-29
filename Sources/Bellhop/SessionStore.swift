@@ -101,6 +101,9 @@ final class SessionStore {
     @ObservationIgnored private var timer: Timer?
     /// Replayed from the spool and not yet confirmed by a live event.
     @ObservationIgnored private var restored: Set<String> = []
+    /// When the spool was first read: what is older was there before Bellhop was watching, which no
+    /// session's own times can tell.
+    @ObservationIgnored private var watchingSince: Date?
     /// Per session, per background shell: consecutive prune ticks its process was not found.
     @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
     /// Removed by the user. Hidden until a prompt, a session start or a tool call says it is in use again.
@@ -856,7 +859,7 @@ final class SessionStore {
                 guard ts > (codexWorkerCutoffs[id] ?? .distantPast) else { return }
                 let previous = sessions[id]
                 let old = previous?.phase ?? .idle
-                let alert = !replay && accepted && !restored.contains(id)
+                let alert = !replay && accepted && reports(session, replacing: previous ?? session)
                 let escalated = alert && session.noteWorkerReviewEscalation(from: previous, at: ts)
                 sessions[id] = session
                 if !replay, accepted {
@@ -969,6 +972,11 @@ final class SessionStore {
         if Self.applyHookIdentity(envelope, to: &s) { pidStarts[id] = Self.pidStart(envelope) }
 
         s.apply(name, ev, at: ts)
+        // A failure spooled after the first read found no socket, and has not been heard.
+        if replay, s.failedAt != previous?.failedAt, let failedAt = s.failedAt,
+           failedAt <= watchingSince ?? .distantFuture {
+            s.replayedFailedAt = failedAt
+        }
         if replay, name == "Stop", AgentSession.agentID(ev) == nil { s.holdRestoredMainShells(stoppedAt: ts, now: clock()) }
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
         if s.agent == "codex" {
@@ -1120,11 +1128,11 @@ final class SessionStore {
             return
         }
         guard var s = sessions[sessionID] else { return }
-        let old = s.phase
+        let previous = s
         guard s.dropAnsweredPermission(from: agentID, transcriptPath: transcriptPath, tool: tool, at: clock())
         else { return }
         sessions[sessionID] = s
-        if old != s.phase, !restored.contains(sessionID) { onTransition?(s, old) }
+        if previous.phase != s.phase, reports(s, replacing: previous) { onTransition?(s, previous.phase) }
     }
 
     // MARK: Smart text
@@ -1526,7 +1534,7 @@ final class SessionStore {
                 !session.subagents.elementsEqual(previous.subagents, by: {
                 $0.startedAt == $1.startedAt
             }) else { continue }
-            let alert = id == rootID && !restored.contains(id)
+            let alert = id == rootID && reports(session, replacing: previous)
             let escalated = alert && session.noteWorkerReviewEscalation(from: previous, at: time)
             sessions[id] = session
             if alert, previous.phase != session.phase { onTransition?(session, previous.phase) }
@@ -1715,8 +1723,23 @@ final class SessionStore {
 
     private final class Flag: @unchecked Sendable { var value = false }
 
+    /// A restored session reports only what involves a request made since the spool was read. The
+    /// event that answers one counts too, so its peek and phone alert follow the row.
+    private func reports(_ session: AgentSession, replacing previous: AgentSession) -> Bool {
+        guard restored.contains(session.id) else { return true }
+        let since = watchingSince ?? .distantFuture
+        return session.hasRequest(after: since) || previous.hasRequest(after: since)
+    }
+
+    /// Marks the row and the caller's copy, which the peek is timed from.
+    func noteFailureAnnounced(_ session: inout AgentSession) {
+        sessions[session.id]?.noteFailureAnnounced()
+        session.noteFailureAnnounced()
+    }
+
     func loadSpool(at directory: URL = Paths.spool) {
         loadedSpool = directory
+        watchingSince = watchingSince ?? clock()
         if recoveringSpool {
             // Recovery may already have read a snapshot that predates a successful socket bind.
             spoolReload = directory
