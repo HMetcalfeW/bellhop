@@ -718,6 +718,76 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
 
 // MARK: - When a decision counts
 
+/// SplitMix64: a fixed seed gives the same sequences on every run.
+private struct ArmingDice: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// A touch that lasts for the whole opening, whatever it is on: the widest rule the card's touch
+/// has to stay inside.
+private struct PerOpenArming {
+    private var shownID: String?
+    private var shownFrame: CGRect?
+    private var shownSince: TimeInterval?
+    private var touch = false
+    private var focusOnCard = false
+    private var keptPointer: CGPoint?
+    private var hasBaseline = false
+
+    mutating func shown(id: String, frame: CGRect, at time: TimeInterval) {
+        if shownID != id || shownFrame != frame || shownSince == nil { shownSince = time }
+        if shownID != id {
+            touch = false
+            keptPointer = nil
+            hasBaseline = false
+        }
+        shownID = id
+        shownFrame = frame
+    }
+
+    mutating func hidden() {
+        shownID = nil
+        shownFrame = nil
+        shownSince = nil
+    }
+
+    mutating func opened(at time: TimeInterval, pointerOnScreen: CGPoint?) {
+        if shownID != nil { shownSince = time }
+        touch = false
+        focusOnCard = false
+        keptPointer = pointerOnScreen
+        hasBaseline = pointerOnScreen != nil
+    }
+
+    mutating func islandResized() { hasBaseline = false }
+
+    mutating func pointer(onScreen point: CGPoint, insideIsland: Bool) {
+        guard hasBaseline else {
+            keptPointer = point
+            hasBaseline = true
+            return
+        }
+        if insideIsland, point != keptPointer { touch = true }
+    }
+
+    mutating func touched(at time: TimeInterval) { touch = true }
+
+    mutating func focus(onCard: Bool) { focusOnCard = onCard }
+
+    func permits(id: String, input: ApprovalInput, at time: TimeInterval) -> Bool {
+        guard id == shownID, let since = shownSince, time - since >= ApprovalArming.delay else { return false }
+        return input != .chord || (touch && focusOnCard)
+    }
+}
+
 @Suite struct LocalApprovalArmingTests {
     private let frame = CGRect(x: 10, y: 20, width: 400, height: 90)
     private let elsewhere = CGPoint(x: 700, y: 500)
@@ -828,13 +898,15 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         #expect(!a.permits(id: "r1", input: .chord, at: 2))
     }
 
-    @Test func aChordWithBothIsPermittedAndFocusLeavingRefusesItAgain() {
+    @Test func focusLeavingTheCardDropsTheTouch() {
         var a = ready()
         #expect(a.permits(id: "r1", input: .chord, at: 2))
         a.focus(onCard: false)
         #expect(!a.permits(id: "r1", input: .chord, at: 2))
         a.focus(onCard: true)
-        #expect(a.permits(id: "r1", input: .chord, at: 2))
+        #expect(!a.permits(id: "r1", input: .chord, at: 2), "focus that comes back by itself is no move to the card")
+        a.touched(at: 3)
+        #expect(a.permits(id: "r1", input: .chord, at: 3))
     }
 
     @Test func openedClearsTouchAndFocus() {
@@ -864,19 +936,19 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
 
     // MARK: The pointer, always in screen coordinates
 
-    @Test func aSampleInsideAtTheOpenPositionIsNoTouchHoweverOftenRepeated() {
+    @Test func aSampleOnTheCardAtTheOpenPositionIsNoTouchHoweverOftenRepeated() {
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        for _ in 0..<50 { a.pointer(onScreen: elsewhere, insideIsland: true) }
+        for _ in 0..<50 { a.pointer(onScreen: elsewhere, onCard: true, byUser: true) }
         #expect(!a.permits(id: "r1", input: .chord, at: 5))
     }
 
-    @Test func aSampleAtAnotherPositionButOutsideTheIslandIsNoTouch() {
+    @Test func aSampleAtAnotherPositionButOffTheCardIsNoTouch() {
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        a.pointer(onScreen: there, insideIsland: false)
+        a.pointer(onScreen: there, onCard: false, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5))
     }
 
@@ -884,30 +956,200 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        a.pointer(onScreen: there, insideIsland: false)
+        a.pointer(onScreen: there, onCard: false, byUser: true)
         a.islandResized()
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5), "the island grew over a pointer that was outside")
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5), "and a pointer that stays put is still no touch")
-        a.pointer(onScreen: CGPoint(x: 702, y: 500), insideIsland: true)
-        #expect(a.permits(id: "r1", input: .chord, at: 5), "a move inside the island afterwards is one")
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 5), "a move on the card afterwards is one")
     }
 
-    @Test func aPointerThatMovesOntoTheIslandWithNoResizeIsATouch() {
+    @Test func anIslandMoveRestartsTheClock() {
+        var a = armed()
+        a.islandMoved(at: 5)
+        #expect(!a.isArmed(id: "r1", at: 5))
+        #expect(a.armsAt == 6)
+        #expect(!a.permits(id: "r1", input: .buttonClick, at: 5.999))
+        #expect(!a.permits(id: "r1", input: .accessibilityPress, at: 5.999))
+        #expect(a.permits(id: "r1", input: .buttonClick, at: 6))
+    }
+
+    @Test func aPointerTheIslandMovedUnderIsNoTouch() {
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        a.pointer(onScreen: there, insideIsland: false)
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: false, byUser: true)
+        a.islandMoved(at: 2)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 9), "the island moved over a pointer that was outside")
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 9), "and a pointer that stays put is still no touch")
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 9), "a move on the card afterwards is one")
+    }
+
+    @Test func aClickOffTheCardIsNoTouchAndAnArrowOntoItStaysThroughAnIslandMove() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.touched(at: 0.1)
+        a.focus(onCard: false)  // a click in the header
+        a.focus(onCard: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 2))
+        a.touched(at: 2)
+        a.focus(onCard: true)  // an arrow key onto the card
+        #expect(a.permits(id: "r1", input: .chord, at: 2))
+        a.islandMoved(at: 5)
+        a.focus(onCard: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 5.5))
+        #expect(a.permits(id: "r1", input: .chord, at: 6))
+    }
+
+    @Test func theFirstSampleAfterAnIslandMoveIsNoTouchWhereverItIs() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.islandMoved(at: 2)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 9), "the display change moved what a still pointer reads")
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 9))
+    }
+
+    enum Arrival: CaseIterable { case rowsReflow, islandResizes, islandMoves }
+
+    @Test(arguments: Arrival.allCases)
+    func aCardThatArrivesUnderAStillPointerIsNoTouch(_ arrival: Arrival) {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.pointer(onScreen: there, onCard: false, byUser: true)  // a move in the header
+        a.focus(onCard: false)
+        switch arrival {
+        case .rowsReflow: break
+        case .islandResizes: a.islandResized()
+        case .islandMoves: a.islandMoved(at: 2)
+        }
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        a.focus(onCard: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 9))
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
+        a.focus(onCard: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 9), "a real move on the card is a touch")
+    }
+
+    /// The controller's events, in any order. For the per-open touch every read of the pointer is a move,
+    /// and a move of the island or a pointer the system may have moved is no event, except for a
+    /// protected review, which takes a new pointer baseline.
+    @Test(arguments: [false, true])
+    func aTouchThatBelongsToTheCardPermitsNothingThePerOpenTouchRefused(protected: Bool) {
+        var dice = ArmingDice(state: protected ? 0x42 : 0x41)
+        let points = [elsewhere, there, CGPoint(x: 702, y: 500)]
+        var chords = 0, onlyBefore = 0
+        for sequence in 0..<4_000 {
+            var new = ApprovalArming(), old = PerOpenArming()
+            var time: TimeInterval = 0, steps: [String] = []
+            for _ in 0..<40 {
+                time += [0, 0.4, 1.1].randomElement(using: &dice)!
+                let point = points.randomElement(using: &dice)!
+                let flag = Bool.random(using: &dice)
+                let id = Int.random(in: 0..<8, using: &dice) == 0 ? "r2" : "r1"
+                switch Int.random(in: 0..<17, using: &dice) {
+                case 0:
+                    let shownAt = flag ? frame : frame.offsetBy(dx: 0, dy: 48)
+                    new.shown(id: id, frame: shownAt, at: time)
+                    old.shown(id: id, frame: shownAt, at: time)
+                    steps.append("shown \(id) \(shownAt.minY)")
+                case 1 where flag:
+                    new.hidden()
+                    old.hidden()
+                    steps.append("hidden")
+                case 2 where flag:
+                    let kept = Int.random(in: 0..<4, using: &dice) == 0 ? nil : point
+                    new.opened(at: time, pointerOnScreen: kept)
+                    old.opened(at: time, pointerOnScreen: kept)
+                    steps.append("opened \(kept?.x ?? 0)")
+                case 3:
+                    new.islandResized()
+                    old.islandResized()
+                    steps.append("resized")
+                case 4:
+                    new.islandMoved(at: time)
+                    if protected {
+                        new.islandResized()
+                        old.islandResized()
+                    }
+                    steps.append("moved")
+                case 5...8:
+                    let byUser = Bool.random(using: &dice)
+                    let onCard = flag && Bool.random(using: &dice)  // the card is part of the island
+                    new.pointer(onScreen: point, onCard: onCard, byUser: byUser)
+                    old.pointer(onScreen: point, insideIsland: flag)
+                    steps.append("sample \(point.x) \(flag) \(onCard) \(byUser)")
+                case 9, 10:
+                    new.touched(at: time, byVoiceOver: flag)
+                    old.touched(at: time)
+                    steps.append("touched \(flag)")
+                case 16:
+                    let read = flag ? point : nil
+                    new.pointerDisplaced(pointerOnScreen: read)
+                    steps.append("displaced \(read?.x ?? 0)")
+                default:
+                    let onCard = Int.random(in: 0..<4, using: &dice) != 0
+                    new.focus(onCard: onCard)
+                    old.focus(onCard: onCard)
+                    steps.append("focus \(onCard)")
+                }
+                for asked in ["r1", "r2"] {
+                    for input in [ApprovalInput.buttonClick, .accessibilityPress, .chord] {
+                        let now = new.permits(id: asked, input: input, at: time)
+                        let before = old.permits(id: asked, input: input, at: time)
+                        if now, !before {
+                            Issue.record("sequence \(sequence) permits \(input) for \(asked): \(steps)")
+                            return
+                        }
+                        if input == .chord, now { chords += 1 }
+                        if input == .chord, before, !now { onlyBefore += 1 }
+                    }
+                }
+            }
+        }
+        // The sequences reach both sides of the difference.
+        #expect(chords > 500, "\(chords)")
+        #expect(onlyBefore > 500, "\(onlyBefore)")
+    }
+
+    @Test func anIslandMoveWithNoRequestShownIsHarmless() {
+        var a = ApprovalArming()
+        a.islandMoved(at: 5)
+        #expect(a.armsAt == nil)
+        #expect(!a.permits(id: "r1", input: .buttonClick, at: 100))
+        a.shown(id: "r1", frame: frame, at: 200)
+        #expect(a.armsAt == 201)
+
+        var hidden = armed()
+        hidden.hidden()
+        hidden.islandMoved(at: 5)
+        #expect(hidden.armsAt == nil)
+        #expect(!hidden.permits(id: "r1", input: .buttonClick, at: 100))
+    }
+
+    @Test func aPointerThatMovesOntoTheCardWithNoResizeIsATouch() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointer(onScreen: there, onCard: false, byUser: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 5), "the card came to a pointer that did not move")
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
         #expect(a.permits(id: "r1", input: .chord, at: 5))
     }
 
-    @Test func aSampleInsideAtAnotherPositionIsATouch() {
+    @Test func aSampleOnTheCardAtAnotherPositionIsATouch() {
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
         #expect(a.permits(id: "r1", input: .chord, at: 5))
     }
 
@@ -915,8 +1157,8 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        a.pointer(onScreen: elsewhere, insideIsland: true)
-        a.pointer(onScreen: elsewhere, insideIsland: true)
+        a.pointer(onScreen: elsewhere, onCard: true, byUser: true)
+        a.pointer(onScreen: elsewhere, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5))
     }
 
@@ -924,20 +1166,20 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         var a = armed()
         a.opened(at: 0, pointerOnScreen: nil)
         a.focus(onCard: true)
-        a.pointer(onScreen: elsewhere, insideIsland: true)
+        a.pointer(onScreen: elsewhere, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5), "the first sample is the baseline")
-        a.pointer(onScreen: elsewhere, insideIsland: true)
+        a.pointer(onScreen: elsewhere, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5), "the same position again is no touch")
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
         #expect(a.permits(id: "r1", input: .chord, at: 5))
     }
 
-    @Test func aFirstSampleOutsideTheIslandIsTheBaselineToo() {
+    @Test func aFirstSampleOffTheCardIsTheBaselineToo() {
         var a = armed()
         a.opened(at: 0, pointerOnScreen: nil)
         a.focus(onCard: true)
-        a.pointer(onScreen: elsewhere, insideIsland: false)
-        a.pointer(onScreen: elsewhere, insideIsland: true)
+        a.pointer(onScreen: elsewhere, onCard: false, byUser: true)
+        a.pointer(onScreen: elsewhere, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 5))
     }
 
@@ -945,12 +1187,126 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         var a = armed()
         a.opened(at: 0, pointerOnScreen: elsewhere)
         a.focus(onCard: true)
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
         a.opened(at: 2, pointerOnScreen: there)
         a.focus(onCard: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 9))
-        a.pointer(onScreen: there, insideIsland: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
         #expect(!a.permits(id: "r1", input: .chord, at: 9), "the new open's position is the kept one")
+    }
+
+    // MARK: Only the user's own move is a pointer's touch
+
+    @Test(arguments: [CGPoint(x: 701, y: 500), CGPoint(x: -3000, y: 9)])
+    func aReadThatNoMouseMoveAskedForIsNoTouchWhereverItLands(_ spot: CGPoint) {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointer(onScreen: spot, onCard: true, byUser: false)
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: false)
+        a.islandResized()
+        a.pointer(onScreen: spot, onCard: true, byUser: false)
+        a.pointer(onScreen: CGPoint(x: 703, y: 500), onCard: true, byUser: false)
+        #expect(!a.permits(id: "r1", input: .chord, at: 5))
+    }
+
+    @Test func aReadThatSawTheSpotFirstDoesNotSwallowTheUsersMove() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointer(onScreen: there, onCard: true, byUser: false)
+        #expect(!a.permits(id: "r1", input: .chord, at: 5))
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 5))
+    }
+
+    /// The island moving, and a notification that moved nothing but finds the pointer somewhere the user
+    /// did not leave it: after either, the system may have put it there.
+    @Test(arguments: [false, true])
+    func aPointerTheSystemMayHaveMovedMustMoveTwice(islandMoved: Bool) {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        if islandMoved { a.islandMoved(at: 2) } else { a.pointerDisplaced(pointerOnScreen: there) }
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 9))
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 9))
+    }
+
+    @Test(arguments: [false, true])
+    func aPointersTouchIsDroppedThenAndAPressIsKept(islandMoved: Bool) {
+        func systemMoves(_ a: inout ApprovalArming) {
+            if islandMoved { a.islandMoved(at: 2) } else { a.pointerDisplaced(pointerOnScreen: CGPoint(x: 900, y: 500)) }
+        }
+        var pointed = armed()
+        pointed.opened(at: 0, pointerOnScreen: elsewhere)
+        pointed.focus(onCard: true)
+        pointed.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(pointed.permits(id: "r1", input: .chord, at: 9))
+        systemMoves(&pointed)
+        #expect(!pointed.permits(id: "r1", input: .chord, at: 9))
+
+        var pressed = ready()
+        systemMoves(&pressed)
+        #expect(pressed.permits(id: "r1", input: .chord, at: 9))
+
+        // The pointer moving on the card after a press does not turn it into the pointer's touch.
+        var both = ready()
+        both.pointer(onScreen: there, onCard: true, byUser: true)
+        systemMoves(&both)
+        #expect(both.permits(id: "r1", input: .chord, at: 9))
+    }
+
+    @Test func aPointerReadWhereTheUserLeftItKeepsItsTouch() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        for _ in 0..<3 { a.pointerDisplaced(pointerOnScreen: there) }
+        #expect(a.permits(id: "r1", input: .chord, at: 9))
+    }
+
+    @Test func aPointerReadWhereTheUserLeftItMakesItsNextMoveATouch() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.pointerDisplaced(pointerOnScreen: elsewhere)  // still where it was at the open
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 9))
+    }
+
+    /// What a notification reads is not taken for the user's position when none is known.
+    @Test func aNotificationWithNoLastPositionDoesNotMakeOne() {
+        var a = armed()
+        a.opened(at: 0, pointerOnScreen: elsewhere)
+        a.focus(onCard: true)
+        a.islandMoved(at: 2)
+        a.pointerDisplaced(pointerOnScreen: elsewhere)
+        a.pointer(onScreen: there, onCard: true, byUser: true)
+        #expect(!a.permits(id: "r1", input: .chord, at: 9))
+        a.pointer(onScreen: CGPoint(x: 702, y: 500), onCard: true, byUser: true)
+        #expect(a.permits(id: "r1", input: .chord, at: 9))
+    }
+
+    @Test(arguments: [false, true])
+    func aVoiceOverTouchIsTakenBackAsThePointersIs(islandMoved: Bool) {
+        func systemMoves(_ a: inout ApprovalArming) {
+            if islandMoved { a.islandMoved(at: 2) } else { a.pointerDisplaced(pointerOnScreen: there) }
+        }
+        var spoken = armed()
+        spoken.opened(at: 0, pointerOnScreen: elsewhere)
+        spoken.touched(at: 0.2, byVoiceOver: true)
+        spoken.focus(onCard: true)
+        spoken.pointerDisplaced(pointerOnScreen: elsewhere)
+        #expect(spoken.permits(id: "r1", input: .chord, at: 9), "nothing moved")
+        systemMoves(&spoken)
+        #expect(!spoken.permits(id: "r1", input: .chord, at: 9))
+
+        var pressed = ready()
+        pressed.touched(at: 0.3, byVoiceOver: true)
+        systemMoves(&pressed)
+        #expect(pressed.permits(id: "r1", input: .chord, at: 9), "the press before it stays a press")
     }
 }
 
