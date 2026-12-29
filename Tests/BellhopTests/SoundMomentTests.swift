@@ -1890,21 +1890,9 @@ private struct Cover: Sendable, CustomTestStringConvertible {
     }
 }
 
-/// What says a second failure came in a new turn.
-private enum NewTurnSign: CaseIterable {
-    case otherTurnID, cutoffOnTheFailure, promptAheadOfTheFailure
-    // These reach Bellhop after the failure.
-    case latePrompt, lateRelayedPrompt, lateClassifierPrompt, latePromptBehindAnotherRepeat, laterCutoff
-
-    var followsTheFailure: Bool {
-        ![.otherTurnID, .cutoffOnTheFailure, .promptAheadOfTheFailure].contains(self)
-    }
-}
-
-/// What leaves a second failure a repeat of the first.
-private enum NoNewTurn: CaseIterable {
-    case nothing, sameTurnID, oneTurnID, subagentsPrompt
-    case promptBeforeTheFirst, promptAfterTheSecond, cutoffBeforeTheFirst, cutoffAfterTheSecond
+/// The prompt of a second failed turn, delivered after its failure.
+private enum LatePrompt: CaseIterable {
+    case own, relayed, classifier, behindAnotherRepeat
 }
 
 /// One session, "s", whose events each carry their own stamp however late they are delivered.
@@ -1925,17 +1913,19 @@ private struct TurnRig {
         ingest("SessionStart", at: 1)
     }
 
-    func ingest(_ name: String, at ts: Double, _ extra: [String: Any] = [:], cutoff: Double? = nil) {
+    func ingest(_ name: String, at ts: Double, _ extra: [String: Any] = [:], replay: Bool = false) {
         var envelope = agentEnvelope(name, session: "s", agent: agent, ts: ts, extra: extra)
         if classifier { envelope["classifier"] = true }
-        envelope["codex_request_cutoff"] = cutoff.map { at($0).timeIntervalSince1970 }
-        rig.store.ingest(envelope)
+        phone.scheduler.advance(by: 3_600)  // past the phone's repeat limit, which would hide a second alert
+        rig.store.ingest(envelope, replay: replay)
     }
 
-    func fail(at ts: Double, turn: String? = nil, cutoff: Double? = nil) {
-        var extra: [String: Any] = ["error": "rate limited"]
-        extra["turn_id"] = turn
-        ingest("StopFailure", at: ts, extra, cutoff: cutoff)
+    func fail(at ts: Double, replay: Bool = false) {
+        ingest("StopFailure", at: ts, ["error": "rate limited"], replay: replay)
+    }
+
+    func prompt(at ts: Double, _ text: String = "go on", replay: Bool = false) {
+        ingest("UserPromptSubmit", at: ts, ["prompt": text], replay: replay)
     }
 
     /// A worker's question over the row, then its answer.
@@ -1948,10 +1938,9 @@ private struct TurnRig {
         agent == "codex" ? workerQuestion("w1") : askQuestion.merging(sub("a1")) { _, worker in worker }
     }
 
-    /// Past every cooldown and the phone's repeat limit, with the island closed again.
+    /// Past every cooldown, with the island closed again.
     func moveOn() {
         rig.later()
-        phone.scheduler.advance(by: 3_600)
         rig.controller.set(.collapsed, opener: .click)
     }
 
@@ -1971,41 +1960,24 @@ private struct TurnRig {
 @MainActor
 @Suite struct SoundMomentNewTurnFailureTests {
     @Test(arguments: [
-        ("codex", NewTurnSign.otherTurnID), ("codex", .cutoffOnTheFailure), ("codex", .promptAheadOfTheFailure),
-        ("codex", .latePrompt), ("codex", .lateRelayedPrompt), ("codex", .laterCutoff),
-        ("claude", .promptAheadOfTheFailure), ("claude", .latePrompt), ("claude", .lateRelayedPrompt),
-        ("claude", .lateClassifierPrompt), ("agy", .latePrompt),
-        ("codex", .latePromptBehindAnotherRepeat), ("claude", .latePromptBehindAnotherRepeat),
+        ("claude", LatePrompt.own), ("claude", .relayed), ("claude", .classifier), ("claude", .behindAnotherRepeat),
+        ("agy", .own),
     ])
-    fileprivate func aNewTurnsFailureIsAnnouncedOnce(agent: String, sign: NewTurnSign) async throws {
-        let row = try TurnRig(agent, classifier: sign == .lateClassifierPrompt)
+    fileprivate func aNewTurnsFailureIsAnnouncedOnce(agent: String, prompt: LatePrompt) async throws {
+        let row = try TurnRig(agent, classifier: prompt == .classifier)
         defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
-        let prompt = ["prompt": sign == .lateRelayedPrompt ? "<agent-message from=\"x\">done</agent-message>" : "go on"]
-        row.fail(at: 10, turn: sign == .otherTurnID ? "first" : nil)
+        let text = prompt == .relayed ? "<agent-message from=\"x\">done</agent-message>" : "go on"
+        row.fail(at: 10)
         let told = try row.session.peekAlertSince
         try #require(row.sounded == 1)
         try #require(try await row.phoneErrors() == 1)
         row.moveOn()
+        row.fail(at: 20)
+        if prompt == .behindAnotherRepeat { row.fail(at: 21) }
+        try #require(row.sounded == 1, "nothing says yet that it is not a repeat")
+        #expect(try row.session.peekAlertSince == told)
 
-        if sign == .promptAheadOfTheFailure {
-            row.ingest("Notification", at: 18)
-            row.ingest("UserPromptSubmit", at: 15, prompt)
-        }
-        row.fail(at: 20, turn: sign == .otherTurnID ? "second" : nil,
-                 cutoff: sign == .cutoffOnTheFailure ? 15 : nil)
-        if sign == .latePromptBehindAnotherRepeat { row.fail(at: 21) }
-        let deliverSign = {
-            if sign == .laterCutoff {
-                row.ingest("Notification", at: 16, cutoff: 15)
-            } else {
-                row.ingest("UserPromptSubmit", at: 19.9, prompt)
-            }
-        }
-        if sign.followsTheFailure {
-            try #require(row.sounded == 1, "nothing says yet that it is not a repeat")
-            #expect(try row.session.peekAlertSince == told)
-            deliverSign()
-        }
+        row.prompt(at: 19.9, text)
 
         #expect(row.sounded == 2)
         #expect(row.rig.controller.ui.mode == .peek && row.rig.controller.ui.peekID == "s")
@@ -2015,10 +1987,9 @@ private struct TurnRig {
         #expect(try await row.phoneErrors() == 2)
 
         row.moveOn()
-        if sign.followsTheFailure { deliverSign() }
+        row.prompt(at: 19.9, text)
         row.ingest("Notification", at: 24)
-        row.ingest("UserPromptSubmit", at: 23, prompt)
-        #expect(row.sounded == 2)
+        row.prompt(at: 23, text)
         #expect(try await row.phoneErrors() == 2)
         row.askAndAnswer(at: 30)
         try #require(try row.session.phase == .error)
@@ -2026,8 +1997,103 @@ private struct TurnRig {
         #expect(try row.session.peekAlertSince == retold)
     }
 
-    @Test(arguments: [("codex", NewTurnSign.latePrompt), ("claude", .latePrompt), ("codex", .laterCutoff)])
-    fileprivate func aNewTurnShownUnderAQuestionIsHeardWhenAnswered(agent: String, sign: NewTurnSign) async throws {
+    /// The prompts arrive before the failure they belong to, the one sent first arriving last.
+    @Test(arguments: ["claude", "agy"])
+    func aTurnAnOlderPromptTrailsStillMakesTheNextFailureNews(agent: String) async throws {
+        let row = try TurnRig(agent)
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.fail(at: 10)
+        let told = try row.session.peekAlertSince
+        try #require(try await row.phoneErrors() == 1)
+        row.moveOn()
+        row.ingest("Notification", at: 19)
+        row.prompt(at: 18)
+        row.prompt(at: 9)
+        try #require(row.sounded == 1)
+
+        row.fail(at: 20)
+
+        #expect(row.sounded == 2)
+        #expect(try row.session.peekAlertSince > told)
+        #expect(try await row.phoneErrors() == 2)
+        row.moveOn()
+        row.fail(at: 30)
+        #expect(row.sounded == 2)
+        #expect(try await row.phoneErrors() == 2)
+    }
+
+    /// Neither the failed turn's own prompt nor a subagent's begins a turn after it.
+    @Test(arguments: [("claude", false), ("claude", true), ("agy", false)])
+    func aPromptOfNoNewTurnLeavesARepeatSilent(agent: String, subagents: Bool) async throws {
+        let row = try TurnRig(agent)
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        let theirs = sub("a1").merging(["prompt": "go on"]) { _, new in new }
+        row.fail(at: 10)
+        let told = try row.session.peekAlertSince
+        try #require(try await row.phoneErrors() == 1)
+        row.moveOn()
+        row.ingest("Notification", at: 18)
+        if subagents { row.ingest("UserPromptSubmit", at: 15, theirs) } else { row.prompt(at: 9) }
+
+        row.fail(at: 20)
+        if subagents { row.ingest("UserPromptSubmit", at: 19.9, theirs) }
+
+        #expect(row.sounded == 1)
+        #expect(try row.session.phase == .error && row.session.peekAlertSince == told)
+        #expect(try await row.phoneErrors() == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func aLatePromptOlderThanTheFailureLeavesTheRowAlone(repeated: Bool) throws {
+        let row = try TurnRig("claude")
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.prompt(at: 5)
+        row.fail(at: 10)
+        if repeated { row.fail(at: 20) }
+        row.ingest("Notification", at: 25)
+        let before = try row.session
+        let played = row.rig.played
+
+        row.prompt(at: 3)
+
+        #expect(try row.session == before)
+        #expect(row.rig.played == played)
+    }
+
+    @Test(arguments: [false, true])
+    func aLatePromptOnAWorkingRowShowsNothing(repeated: Bool) async throws {
+        let row = try TurnRig("claude")
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.fail(at: 10)
+        try #require(try await row.phoneErrors() == 1)
+        if repeated { row.fail(at: 15) }
+        row.moveOn()
+        row.prompt(at: 20)
+        row.ingest("Notification", at: 22)
+        let before = try row.session
+        try #require(before.phase == .working)
+        let played = row.rig.played
+
+        row.prompt(at: 12)
+
+        let after = try row.session
+        #expect(after.phase == .working && after.phaseSince == before.phaseSince)
+        #expect(after.lastPrompt == before.lastPrompt)
+        #expect(row.rig.played == played && row.rig.controller.ui.mode == .collapsed)
+        #expect(try await row.phoneErrors() == 1)
+        row.moveOn()
+        row.fail(at: 30)
+        #expect(row.sounded == 2)
+        #expect(try await row.phoneErrors() == 2)
+        row.moveOn()
+        row.fail(at: 31)
+        #expect(row.sounded == 2)
+    }
+
+    /// A question over the row keeps its wait, and the failure is heard once it is answered. One answered
+    /// before the prompt arrives leaves the failure the later wait that began then.
+    @Test(arguments: ["claude", "agy"], [false, true])
+    func aNewTurnShownAroundAQuestionIsHeardOnce(agent: String, answeredFirst: Bool) async throws {
         let row = try TurnRig(agent)
         defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
         row.fail(at: 10)
@@ -2035,81 +2101,63 @@ private struct TurnRig {
         row.moveOn()
         row.fail(at: 20)
         row.ingest("PermissionRequest", at: 21, row.question)
-
-        if sign == .laterCutoff {
-            row.ingest("Notification", at: 16, cutoff: 15)
-        } else {
-            row.ingest("UserPromptSubmit", at: 19.9, ["prompt": "go on"])
-        }
-        try #require(try row.session.phase == .attention)
-        #expect(row.sounded == 1)
+        if answeredFirst { row.ingest("PostToolUse", at: 22, row.question) }
         row.moveOn()
-        row.ingest("PostToolUse", at: 22, row.question)
+        let since = try row.session.phaseSince
+        let played = row.rig.played
+        let sent = try await row.phoneErrors()
 
+        row.prompt(at: 19.9)
+
+        #expect(try row.session.phaseSince == since)
+        if !answeredFirst {
+            #expect(row.rig.played == played)
+            row.ingest("PostToolUse", at: 22, row.question)
+        }
         try #require(try row.session.phase == .error)
         #expect(row.sounded == 2)
-        #expect(try await row.phoneErrors() == 2)
+        #expect(try await row.phoneErrors() == sent + 1)
     }
 
-    @Test(arguments: [
-        ("codex", NoNewTurn.nothing), ("codex", .sameTurnID), ("codex", .oneTurnID),
-        ("codex", .promptBeforeTheFirst), ("codex", .promptAfterTheSecond),
-        ("codex", .cutoffBeforeTheFirst), ("codex", .cutoffAfterTheSecond),
-        ("claude", .nothing), ("claude", .subagentsPrompt), ("claude", .promptBeforeTheFirst),
-        ("claude", .promptAfterTheSecond), ("agy", .nothing),
-    ])
-    fileprivate func aRepeatStaysSilent(agent: String, sign: NoNewTurn) async throws {
-        let row = try TurnRig(agent)
-        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
-        let prompt = ["prompt": "go on"]
-        row.fail(at: 10, turn: [.sameTurnID, .oneTurnID].contains(sign) ? "turn" : nil)
-        let told = try row.session.peekAlertSince
-        try #require(row.sounded == 1)
-        try #require(try await row.phoneErrors() == 1)
-        row.moveOn()
-
-        row.fail(at: 20, turn: sign == .sameTurnID ? "turn" : nil)
-        switch sign {
-        case .nothing, .sameTurnID, .oneTurnID: break
-        case .subagentsPrompt: row.ingest("UserPromptSubmit", at: 19.9, sub("a1").merging(prompt) { _, new in new })
-        case .promptBeforeTheFirst: row.ingest("UserPromptSubmit", at: 9.9, prompt)
-        case .promptAfterTheSecond:
-            row.ingest("Notification", at: 22)
-            row.ingest("UserPromptSubmit", at: 21, prompt)
-        case .cutoffBeforeTheFirst: row.ingest("Notification", at: 16, cutoff: 9)
-        case .cutoffAfterTheSecond: row.ingest("Notification", at: 26, cutoff: 25)
-        }
-
-        #expect(row.sounded == 1)
-        #expect(try row.session.phase == .error && row.session.peekAlertSince == told)
-        #expect(try await row.phoneErrors() == 1)
-        row.askAndAnswer(at: 30)
-        try #require(try row.session.phase == .error)
-        #expect(row.sounded == 1)
-        #expect(try row.session.peekAlertSince == told)
-    }
-
-    /// Replays alert nobody, so the failure waits until it next comes into view.
-    @Test func aCutoffReadFromTheSpoolAlertsNobody() async throws {
+    /// The row has waited on a worker since before the failure under it, so that wait is not the failure's.
+    @Test func aNewTurnUnderAQuestionOpenSinceBeforeItsFailureLeavesTheWait() throws {
         let row = try TurnRig("codex")
         defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
         row.fail(at: 10)
-        try #require(try await row.phoneErrors() == 1)
+        row.ingest("PermissionRequest", at: 12, workerAsks("w1"))
+        row.ingest("StopFailure", at: 20, resumedFailure)
+        row.ingest("PermissionRequest", at: 21, workerQuestion("w2"))
+        try #require(try row.session.phaseForDisplay == .attention)
+        try #require(try row.session.phaseSince == at(12))
+
+        row.prompt(at: 19.9)
+
+        try #require(try row.session.hasKnownFailure == false)
+        #expect(try row.session.phaseSince == at(12))
+    }
+
+    /// What is replayed from before a restart alerts nobody, and a turn that began between two replayed
+    /// failures is no news about a live repeat of the newer one. That repeat's own late prompt is.
+    @Test(arguments: ["claude", "agy"])
+    func aReplayedNewTurnLeavesALiveRepeatSilent(agent: String) async throws {
+        let row = try TurnRig(agent)
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
         row.moveOn()
-        row.fail(at: 20)
+        row.fail(at: 10, replay: true)
+        row.fail(at: 20, replay: true)
+        row.prompt(at: 15, replay: true)
+        try #require(try row.session.phase == .error && row.session.hasReplayedFailure)
 
-        var late = agentEnvelope("Notification", session: "s", agent: "codex", ts: 16)
-        late["codex_request_cutoff"] = at(15).timeIntervalSince1970
-        row.rig.store.ingest(late, replay: true)
+        row.fail(at: 30)
+        row.prompt(at: 12)  // older than the failure that one repeats
 
-        try #require(try row.session.showsUnheardFailure)
+        #expect(row.rig.played.isEmpty && row.rig.controller.ui.mode == .collapsed)
+        #expect(try await row.phoneErrors() == 0)
+
+        row.prompt(at: 25)
+
         #expect(row.sounded == 1)
         #expect(try await row.phoneErrors() == 1)
-        row.ingest("PermissionRequest", at: 30, row.question)
-        row.moveOn()
-        row.ingest("PostToolUse", at: 31, row.question)
-        #expect(row.sounded == 2)
-        #expect(try await row.phoneErrors() == 2)
     }
 
     /// A worker's permission over the second failure sounds as that failure, so the prompt that shows it was
@@ -2124,49 +2172,25 @@ private struct TurnRig {
         try #require(row.sounded == 2)
         row.moveOn()
 
-        row.ingest("UserPromptSubmit", at: 19.9, ["prompt": "go on"])
+        row.prompt(at: 19.9)
         row.ingest("PostToolUse", at: 22, workerAsks("w1"))
 
         try #require(try row.session.phase == .error)
         #expect(row.sounded == 2)
     }
 
-    /// The new turn is named by the failure itself, or only by a prompt that arrives after it.
-    @Test(arguments: [false, true])
-    func afterARestartOnlyALiveNewTurnsFailureIsAnnounced(byPrompt: Bool) async throws {
-        let first = ("StopFailure", ["turn_id": byPrompt ? "" : "first", "error": "rate limited"] as [String: Any])
-        let second = ["turn_id": byPrompt ? "" : "second", "error": "rate limited"]
-        for replayed in [true, false] {
-            let phone = try ApprovalRig(start: false)
-            var rig = Rig(phone: phone.notifications)
-            try rig.restart([("SessionStart", [:]), first] + (replayed ? [("StopFailure", second)] : []))
-            defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
-            if !replayed { rig.send("StopFailure", agent: "codex", second) }
-            if byPrompt {
-                try #require(rig.played.isEmpty)
-                rig.deliver("UserPromptSubmit", at: replayed ? 2.5 : 100.5, ["prompt": "go on"])
-            }
-
-            try #require(rig.store.sessions["s"]?.phase == .error)
-            #expect(rig.played == (replayed ? [] : ["Sosumi"]))
-            #expect(rig.controller.ui.mode == (replayed ? .collapsed : .peek))
-            #expect(try await published(to: phone) == (replayed ? [] : ["Codex hit an error"]))
-        }
-    }
-
     /// A failure spooled after the first read found no socket and nobody heard it.
-    @Test func aNewTurnsFailureOverAnUnheardOneIsAnnounced() throws {
+    @Test func aFailureAfterAnUnheardOneIsAnnounced() throws {
         var rig = Rig()
-        try rig.restart([("SessionStart", [:]), failedTurn])
+        try rig.restart([("SessionStart", [:])], agent: "claude")
         defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
-        try rig.replayLate([("StopFailure", ["turn_id": "unheard", "error": "rate limited"])])
-        rig.send("Notification", agent: "codex")
+        try rig.replayLate([failedTurn], agent: "claude")
         try #require(rig.store.sessions["s"]?.showsUnheardFailure == true)
         #expect(rig.played.isEmpty)
 
-        rig.send("StopFailure", agent: "codex", ["turn_id": "live", "error": "rate limited"])
+        rig.send("StopFailure", failedTurn.1)
 
-        #expect(rig.played == ["Sosumi"])
+        #expect(rig.played == ["Basso"])
     }
 }
 

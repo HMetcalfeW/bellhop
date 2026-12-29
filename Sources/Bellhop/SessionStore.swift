@@ -919,8 +919,7 @@ final class SessionStore {
         let previous = sessions[id]
         let isNew = previous == nil
         let advancedCodexCutoff = advanceCodexCutoffs(envelope, id: id)
-        // Not `previous`: the envelope's cutoff may have changed the row already.
-        var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        var s = previous ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
         let oldSessionStartAt = s.lastSessionStartAt
         let oldRouteSnapshot = isNew ? nil : RouteSnapshot(s, pin: tuiPins[id])
         if let mainThreadPath { s.noteCodexMainThread(mainThreadPath) }
@@ -1190,12 +1189,10 @@ final class SessionStore {
 
     private func advanceCodexCutoffs(_ envelope: [String: Any], id: String) -> Bool {
         var changed = false
-        if let cutoff = CodexRootSpool.requestCutoff(in: envelope) {
-            sessions[id]?.noteTurnBegan(at: cutoff)  // a prompt that never arrived began one too
-            if cutoff > (codexRequestCutoffs[id] ?? .distantPast) {
-                codexRequestCutoffs[id] = cutoff
-                changed = true
-            }
+        if let cutoff = CodexRootSpool.requestCutoff(in: envelope),
+           cutoff > (codexRequestCutoffs[id] ?? .distantPast) {
+            codexRequestCutoffs[id] = cutoff
+            changed = true
         }
         if let interrupt = CodexRootSpool.interruptCutoff(in: envelope),
            interrupt > (codexWorkerCutoffs[id] ?? .distantPast) {

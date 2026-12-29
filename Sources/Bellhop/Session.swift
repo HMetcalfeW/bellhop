@@ -477,12 +477,11 @@ struct AgentSession: Identifiable, Equatable {
     var replayedFailedAt: Date?
     private(set) var announcedFailedAt: Date?
     private var failureAlertSince: Date?
-    private var failedTurnID: String?
     /// While the failure is taken for a repeat, when the one it repeats happened.
     private var repeatedFailureAt: Date?
-    /// When a main-thread turn last began, as told by a late prompt or a request cutoff. A prompt on time needs
-    /// no record: it takes the row out of Failed.
-    private var turnBeganAt: Date?
+    /// A main-thread turn began after the newest failure, as a prompt that arrived late says. A prompt on time
+    /// needs no record: it takes the row out of Failed.
+    private var turnFollowsFailure = false
 
     var hasReplayedFailure: Bool { failedAt != nil && failedAt == replayedFailedAt }
     var hasKnownFailure: Bool { hasReplayedFailure || failedAt != nil && failedAt == announcedFailedAt }
@@ -499,29 +498,27 @@ struct AgentSession: Identifiable, Equatable {
         (announcedFailedAt, failureAlertSince, repeatedFailureAt) = (failedAt, newestAlertSince, nil)
     }
 
-    /// A turn began at `ts`. Its prompt can arrive after its failure, or never, so a failure that was taken
-    /// for a repeat can turn out to be one nobody has heard.
-    mutating func noteTurnBegan(at ts: Date) {
-        turnBeganAt = max(turnBeganAt ?? ts, ts)
-        guard let repeatedFailureAt, let failedAt, ts > repeatedFailureAt, ts <= failedAt else { return }
-        (self.repeatedFailureAt, announcedFailedAt) = (nil, nil)
-        if phaseForDisplay == .error { phaseSince = max(phaseSince, failedAt) }
+    /// A prompt that arrived after newer events still began a turn, at `ts`. It says nothing of a failure it is
+    /// older than. One dated after it, and taken for a repeat, is a failure nobody has heard.
+    private mutating func noteLateTurn(at ts: Date) {
+        guard let failedAt, ts > repeatedFailureAt ?? failedAt else { return }
+        if ts > failedAt {
+            turnFollowsFailure = true
+        } else {
+            (repeatedFailureAt, announcedFailedAt) = (nil, nil)
+            // A question shown over the row keeps its own wait.
+            if phaseForDisplay == .error { phaseSince = max(phaseSince, failedAt) }
+        }
     }
 
-    /// When the failure the row has told happened, if one at `ts` only repeats it: no turn has begun since.
-    private func failureRepeated(in turn: String?, at ts: Date) -> Date? {
-        guard phaseForDisplay == .error, hasKnownFailure, let told = repeatedFailureAt ?? failedAt else { return nil }
-        if let turn, let failedTurnID, turn != failedTurnID { return nil }
-        if let turnBeganAt, turnBeganAt > told, turnBeganAt <= ts { return nil }
-        return told
-    }
-
-    /// The phase a change from `old` is reported as coming from. A row can come to show a failure nobody has
-    /// heard while it is in Failed throughout. A turn of work lay between, so it is reported as coming from that.
+    /// The phase a change from `old` is reported as coming from. A row can stay in Failed and come to show a
+    /// failure nobody has heard, a newer one or one no longer taken for a repeat, and a phase that has not
+    /// changed reports nothing. Such a failure is reported as coming from work: no alert for a failure reads
+    /// what came before it.
     func reportedPhase(from old: Phase, replacing previous: AgentSession) -> Phase {
-        let failedAgain = old == .error && phase == .error && !hasKnownFailure
+        let unheard = phase == .error && !hasKnownFailure
             && (previous.hasKnownFailure || previous.failedAt != failedAt)
-        return failedAgain ? .working : old
+        return unheard ? .working : old
     }
 
     private var newestAlertSince: Date {
@@ -804,7 +801,7 @@ extension AgentSession {
     /// held a secret.
     mutating func noteLatePrompt(_ ev: [String: Any], at ts: Date) {
         guard effectiveAgentID("UserPromptSubmit", ev) == nil else { return }
-        noteTurnBegan(at: ts)
+        noteLateTurn(at: ts)
         guard !classifierRun else { return }
         let prompt = ev["prompt"] as? String
         if ts > (promptJudgedAt ?? .distantPast) { judgeSecret(in: prompt, at: ts) }
@@ -1089,12 +1086,11 @@ extension AgentSession {
                 _ = endSubagent(agentID, at: ts)
                 break
             }
-            // Failing again in the same turn is no news to a row that reads Failed and has said so. Looked at
-            // before anything is cleared, while the row is still as it was shown.
-            let turn = (ev["turn_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let repeated = failureRepeated(in: turn, at: ts)
-            let toldSince = repeated == nil ? nil : peekAlertSince
+            // Failing again is no news to a row that reads Failed and has said so, unless a turn began since.
+            // Looked at before anything is cleared, while the row is still as it was shown.
             let readFailed = phaseForDisplay == .error
+            let repeated = readFailed && hasKnownFailure && !turnFollowsFailure ? repeatedFailureAt ?? failedAt : nil
+            let toldSince = repeated == nil ? nil : peekAlertSince
             tool = nil
             clearRequests(from: nil, at: ts)
             clearWorkerRequests(at: ts)
@@ -1103,7 +1099,7 @@ extension AgentSession {
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
             lastMessage = Self.clean(err)
             lastMessageTail = nil
-            (failedAt, failedTurnID, repeatedFailureAt) = (ts, turn, repeated)
+            (failedAt, repeatedFailureAt, turnFollowsFailure) = (ts, repeated, false)
             // Requests are dated against the newer failure, which is as known as the one it repeats.
             if let toldSince {
                 (announcedFailedAt, failureAlertSince) = (ts, toldSince)
