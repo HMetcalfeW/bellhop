@@ -108,7 +108,8 @@ enum StopResolution: Equatable, Sendable {
     case refused(RefusalReason)
 }
 
-/// The result of sending the one termination request. A session's process is never sent any other signal.
+/// How the one termination request ended, including when it was not sent. A session's process is never sent
+/// any other signal.
 enum SignalResult: Equatable, Sendable {
     case sent
     case gone

@@ -320,7 +320,8 @@ struct ApprovalDetail: Equatable {
     }
 
     /// ICU's confusable skeleton (UTS #39). A non-ASCII scalar or token whose skeleton is all ASCII can
-    /// read as ASCII, so it is never drawn as itself. Without the checker no non-ASCII scalar is.
+    /// read as ASCII, so it is never drawn as itself. Without the checker, no non-ASCII scalar is drawn as
+    /// itself.
     private enum Spoof {
         typealias Open = @convention(c) (UnsafeMutablePointer<Int32>) -> OpaquePointer?
         typealias Skeleton = @convention(c) (OpaquePointer?, UInt32, UnsafePointer<CChar>?, Int32,

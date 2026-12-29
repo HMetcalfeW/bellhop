@@ -892,6 +892,8 @@ enum Jumper {
         }
     }
 
+    /// Needs the pane variable, the CLI and exit 0 before it raises the host app, unlike `focusHostPane`, which
+    /// raises the app first.
     private static func focusHostPaneStrict(
         of s: AgentSession,
         bundle: String?,

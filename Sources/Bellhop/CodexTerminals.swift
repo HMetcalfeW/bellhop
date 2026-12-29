@@ -292,9 +292,9 @@ enum CodexTerminals {
         /// The creators found this sweep for probes that had none, for the caller to keep.
         var creators: [String: Identity] = [:]
         /// Per thread, when the earliest TUI outside its directories (or with an unreadable cwd) started,
-        /// if any. Such a TUI may hold the thread unnamed, so a creator supersedes the thread only if that
-        /// TUI started after the thread's last update. A TUI that started later than that update cannot have
-        /// resumed the thread without updating it.
+        /// if any. Such a TUI may hold the thread unnamed, so a newer thread with a known creator supersedes
+        /// this one only if that TUI started after this thread's last update. A TUI that started later than
+        /// that update cannot have resumed the thread without updating it.
         var earliestOutside: [String: Date] = [:]
         /// Per unpinned thread, the TUI a jump's lone-TUI guess would take. The store keeps the first one
         /// it sees, which tells a later stranger in the same directory apart.

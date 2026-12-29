@@ -101,8 +101,9 @@ extension SettingsModel {
         }
     }
 
-    /// The disc always sends `.back`, which the list's clip cannot swallow since it is never a row.
-    /// On `.back`, the model takes the step this returns.
+    /// The step Back takes: in the song library, out of an open playlist, then out of Playlists. Elsewhere it is
+    /// `.back` itself. The disc always sends `.back`, which the list's clip cannot swallow since it is never a
+    /// row, and the model performs this step.
     var backAction: SettingsAction {
         if let library = shownLibrary {
             if library.openPlaylist != nil { return .libraryPlaylists }

@@ -195,10 +195,11 @@ enum Installer {
         return hooks
     }
 
-    /// Sets `command` for each of `events`. An existing entry is rewritten where it stands, because
-    /// Codex keys trust by position and would distrust a user hook that moved. An event without one
-    /// gets a new last group, named in `appended`. A second entry in an event is dropped, as is one in
-    /// an event not in `events`.
+    /// Sets `command` on the entry `matching` selects, for each of `events`. An existing entry is
+    /// rewritten where it stands, because Codex keys trust by position and would distrust a user hook
+    /// that moved. An event without one gets a new last group, and its name is in `appended`. A second
+    /// matching entry in an event is dropped, as is a matching entry in an event not in `events`. Hooks
+    /// that do not match are kept.
     static func settingEntries(
         in hooks: [String: Any], events: [(name: String, timeout: Int)], command: String,
         matching: (Any) -> Bool

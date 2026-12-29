@@ -18,7 +18,7 @@
 # scripts/blocking-test-suites.txt one at a time. BlockingTestRulesTests fails until a new blocking suite is
 # listed there.
 #
-# Each pass must report passing at least its floor of tests, which catches the Command Line Tools trap
+# Each pass must report a passing run of at least its floor of tests, which catches the Command Line Tools trap
 # where plain `swift test` passes having run nothing (swift_pass adds the flags that avoid it).
 #
 # Environment:

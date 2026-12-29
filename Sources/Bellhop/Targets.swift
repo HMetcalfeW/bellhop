@@ -191,7 +191,8 @@ enum IslandTarget: Hashable {
         }
     }
 
-    /// Used where no published frame gives the region: keyboard activation and scrolling, and `TargetFrame`s in tests.
+    /// Used where no published frame gives the region: keyboard activation and scrolling, and any `TargetFrame`
+    /// made without one (the approval card, the Agents search field and tests).
     var fallbackScrollRegion: ScrollRegion? {
         switch self {
         case .jump, .sessionDetails, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss, .agentTree, .agentNode:

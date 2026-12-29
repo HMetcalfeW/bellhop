@@ -5,8 +5,8 @@ import Foundation
 extension HookState {
     /// `bellhop-hook codex-status` exit codes: 0 trusted, 1 not installed, 2 untrusted, 3 trusted but a
     /// host needs a reload, 4 trust unknown (no codex, RPC failed), 5 hooks.json unparseable or unwritable.
-    /// Anything else is a read failure. `outdated` means the status line ends `, outdated`: 0.1.0's
-    /// entries, which still work.
+    /// Anything else is a read failure. `outdated` means the `Codex hooks:` line contains `, outdated`, which
+    /// more text can follow. It marks 0.1.0's entries, which still work.
     static func codex(exitCode: Int32, output: String) -> HookState {
         let condition: Condition
         switch exitCode {
