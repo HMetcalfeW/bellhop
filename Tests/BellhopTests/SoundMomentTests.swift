@@ -2192,6 +2192,141 @@ private struct TurnRig {
 
         #expect(rig.played == ["Basso"])
     }
+
+    /// A second failure leaves a worker's permission open, and only the prompt that began its turn says it is
+    /// not a repeat. That prompt can arrive on either side of it. One older than the first failure says nothing.
+    @Test(arguments: [false, true], [18.0, 9])
+    func aNewTurnsFailureBehindAPermissionIsAnnouncedOnce(promptFirst: Bool, promptAt: Double) async throws {
+        let news = promptAt > 10
+        let row = try TurnRig("codex")
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.fail(at: 10)
+        try #require(try await row.phoneErrors() == 1)
+        row.moveOn()
+        row.ingest("PermissionRequest", at: 19, workerAsks("w1"))
+        try #require(row.sounded == 2)
+        let told = try row.session.peekAlertSince
+        row.moveOn()
+        if promptFirst {
+            row.ingest("Notification", at: 19.5)  // the main thread's, so the prompt is late here too
+            row.prompt(at: promptAt)
+        }
+        row.ingest("StopFailure", at: 20, resumedFailure)
+        if !promptFirst { row.prompt(at: promptAt) }
+
+        try #require(try row.session.isFailedBehindWorkerPermission)
+        #expect(row.sounded == (news ? 3 : 2))
+        #expect(row.rig.controller.ui.mode == (news ? .peek : .collapsed))
+        let retold = try row.session.peekAlertSince
+        #expect(retold == (news ? at(20) : told))
+
+        row.moveOn()
+        row.prompt(at: promptAt)
+        row.ingest("Notification", at: 24)
+        #expect(try await row.phoneErrors() == 1)
+        row.ingest("PostToolUse", at: 30, workerAsks("w1"))
+
+        try #require(try row.session.phase == .error)
+        #expect(row.sounded == (news ? 3 : 2))
+        #expect(row.rig.controller.ui.mode == .collapsed)
+        #expect(try row.session.peekAlertSince == retold)
+        // The phone hears of a failure under a permission once the permission goes.
+        if news { #expect(try await row.phoneErrors() == 2) }
+    }
+
+    /// A row whose failure, stamped 101, was spooled after the first read of the spool, so nobody has heard it.
+    private func replayedFailure(_ agent: String) throws -> TurnRig {
+        var row = try TurnRig(agent)
+        try row.rig.restart([("SessionStart", [:])], agent: agent)
+        try row.rig.replayLate([failedTurn], agent: agent)
+        try #require(try row.session.showsUnheardFailure)
+        try #require(row.rig.played.isEmpty && row.rig.controller.ui.mode == .collapsed)
+        return row
+    }
+
+    /// A hook spools its event before it sends it, so a failure can be replayed and then delivered live with
+    /// the same time, even behind a later event.
+    @Test(arguments: ["claude", "codex", "agy"], [false, true])
+    func aLiveCopyOfAReplayedFailureIsAnnouncedOnce(agent: String, overtaken: Bool) async throws {
+        let row = try replayedFailure(agent)
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        if overtaken { row.ingest("Notification", at: 102) }
+        try #require(row.sounded == 0)
+
+        row.ingest("StopFailure", at: 101, failedTurn.1)
+
+        #expect(row.sounded == 1)
+        #expect(row.rig.controller.ui.mode == .peek && row.rig.controller.ui.peekID == "s")
+        #expect(try await row.phoneErrors() == 1)
+
+        row.moveOn()
+        row.ingest("StopFailure", at: 101, failedTurn.1)
+
+        #expect(row.sounded == 1 && row.rig.controller.ui.mode == .collapsed)
+        #expect(try await row.phoneErrors() == 1)
+    }
+
+    /// Not an event of another kind, an older failure or a subagent's.
+    @Test(arguments: ["claude", "codex", "agy"])
+    func noOtherLiveEventAnnouncesAReplayedFailure(agent: String) async throws {
+        let row = try replayedFailure(agent)
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+
+        row.ingest("StopFailure", at: 50, failedTurn.1)
+        row.ingest("Notification", at: 101)
+        row.ingest("StopFailure", at: 102, failedTurn.1.merging(sub("a1")) { _, theirs in theirs })
+
+        try #require(try row.session.showsUnheardFailure)
+        #expect(row.rig.played.isEmpty && row.rig.controller.ui.mode == .collapsed)
+        #expect(try await row.phoneErrors() == 0)
+    }
+
+    /// Under a worker's permission the copy changes no phase, and is still the failure's first alert. A later
+    /// event of another kind is not, whether or not it overtakes the copy.
+    @Test(arguments: [101.0, 102])
+    func aLiveCopyOfAReplayedFailureBehindAPermissionIsAnnouncedOnce(otherEventAt: Double) async throws {
+        var row = try TurnRig("codex")
+        try row.rig.restart([("SessionStart", [:])])
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        try row.rig.replayLate([failedTurn, ("PermissionRequest", workerAsks("w1"))])
+        try #require(try row.session.isFailedBehindWorkerPermission && row.session.showsUnheardFailure)
+        row.ingest("Notification", at: otherEventAt)
+        try #require(row.rig.played.isEmpty && row.rig.controller.ui.mode == .collapsed)
+
+        row.ingest("StopFailure", at: 101, failedTurn.1)
+
+        try #require(try row.session.isFailedBehindWorkerPermission)
+        #expect(row.sounded == 1)
+        #expect(row.rig.controller.ui.mode == .peek && row.rig.controller.ui.peekID == "s")
+
+        row.moveOn()
+        row.ingest("StopFailure", at: 101, failedTurn.1)
+        row.ingest("PostToolUse", at: 103, workerAsks("w1"))
+
+        try #require(try row.session.phase == .error)
+        #expect(row.sounded == 1 && row.rig.controller.ui.mode == .collapsed)
+        #expect(try await row.phoneErrors() == 1)
+    }
+
+    /// A change of phase reports itself, so it is no escalation as well.
+    @Test func aFailureThatChangesThePhaseDoesNotAlsoEscalate() throws {
+        var working = AgentSession(id: "s", at: t0)
+        working.agent = "codex"
+        working.apply("UserPromptSubmit", ["prompt": "go"], at: at(1))
+        var failed = working
+        failed.apply("StopFailure", ["error": "rate limited"], at: at(2))
+        let worker = Subagent(id: "w1", type: "Check")
+        let request = CodexSubagents.Request(id: worker.id, time: at(3),
+                                             attention: .init(kind: .permission, title: "Allow Bash?"),
+                                             briefIdentity: UUID())
+        failed.replaceCodexSubagents([worker], requests: [request], questions: [], possiblyStaleWorkerIDs: [],
+                                     at: at(3))
+        try #require(failed.isFailedBehindWorkerPermission && failed.showsUnheardFailure)
+
+        let escalated = failed.noteWorkerReviewEscalation(from: working, at: at(3), liveFailure: at(2))
+
+        #expect(!escalated)
+    }
 }
 
 /// What a subagent asks, under its `agent_id` or, as an older Codex sends it, only its rollout path.

@@ -511,14 +511,19 @@ struct AgentSession: Identifiable, Equatable {
         }
     }
 
-    /// The phase a change from `old` is reported as coming from. A row can stay in Failed and come to show a
-    /// failure nobody has heard, a newer one or one no longer taken for a repeat, and a phase that has not
-    /// changed reports nothing. Such a failure is reported as coming from work: no alert for a failure reads
-    /// what came before it.
-    func reportedPhase(from old: Phase, replacing previous: AgentSession) -> Phase {
-        let unheard = phase == .error && !hasKnownFailure
-            && (previous.hasKnownFailure || previous.failedAt != failedAt)
-        return unheard ? .working : old
+    /// Whether the change from `previous` leaves on show a failure to announce: one nobody has heard, which was
+    /// taken for heard before or which the live event behind the change reports, `liveFailure` being when that
+    /// `StopFailure` happened. A failure read from the spool alerts nobody, so where its live copy follows, that
+    /// copy is its first alert, though the row already shows it.
+    private func hasFailureToAnnounce(after previous: AgentSession, liveFailure: Date?) -> Bool {
+        showsUnheardFailure && (previous.hasKnownFailure || failedAt == liveFailure)
+    }
+
+    /// The phase a change from `old` is reported as coming from. A row can stay in Failed and come to have a
+    /// failure to announce, and a phase that has not changed reports nothing. Such a failure is reported as
+    /// coming from work: no alert for a failure reads what came before it.
+    func reportedPhase(from old: Phase, replacing previous: AgentSession, liveFailure: Date?) -> Phase {
+        phase == .error && hasFailureToAnnounce(after: previous, liveFailure: liveFailure) ? .working : old
     }
 
     private var newestAlertSince: Date {
@@ -528,13 +533,17 @@ struct AgentSession: Identifiable, Equatable {
     }
 
     /// A new human-facing Mac alert can replace a pending review, or a failure shown over worker
-    /// permissions, and the last prompt going, however it goes, can uncover that failure, all without
-    /// changing the hook phase.
-    mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
+    /// permissions, the last prompt going, however it goes, can uncover that failure, and a failure to
+    /// announce can come to stand behind them, all without changing the hook phase.
+    mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date,
+                                             liveFailure: Date? = nil) -> Bool {
         guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
         let prompts = attentionForDisplay.attention != nil
+        // A change of phase reports itself, so a failure escalates only a row that already stood behind them.
         guard (previous.hasOnlyCodexWorkerPermissions || previous.isFailedBehindWorkerPermission) && prompts
-                || previous.phaseForDisplay == .attention && isFailedBehindWorkerPermission
+                || isFailedBehindWorkerPermission && (previous.phaseForDisplay == .attention
+                    || previous.isFailedBehindWorkerPermission
+                        && hasFailureToAnnounce(after: previous, liveFailure: liveFailure))
         else { return false }
         workerReviewEscalatedAt = time
         return true

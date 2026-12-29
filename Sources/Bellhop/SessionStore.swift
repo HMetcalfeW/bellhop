@@ -926,6 +926,8 @@ final class SessionStore {
         // Sticky: a session the classifier command started stays one, whichever event says so first.
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
+        // The row keeps the time of the `StopFailure` it shows, which tells whether that was this event.
+        let liveFailure = name == "StopFailure" ? ts : nil
         if ts < s.updatedAt {
             let applied = s.applyOvertakenAttention(name, ev, at: ts)
             if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
@@ -950,7 +952,9 @@ final class SessionStore {
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, !recoveredAttention { report(id, replacing: previous ?? s, at: ts, joined: joined) }
+            if !replay, !recoveredAttention {
+                report(id, replacing: previous ?? s, at: ts, liveFailure: liveFailure, joined: joined)
+            }
             return
         }
         metadataRevision += 1
@@ -1012,7 +1016,8 @@ final class SessionStore {
             bumpRoutingRevision(for: id)
         }
         let addedCodexRoot = s.agent == "codex" && sessions[id]?.agent != "codex"
-        let escalated = !replay && !recoveredAttention && s.noteWorkerReviewEscalation(from: previous, at: ts)
+        let escalated = !replay && !recoveredAttention
+            && s.noteWorkerReviewEscalation(from: previous, at: ts, liveFailure: liveFailure)
         sessions[id] = s
         if addedCodexRoot { syncCodexSubagents(at: ts) }
         let outcome: Bool? = switch (name, s.basePhase) {
@@ -1039,7 +1044,7 @@ final class SessionStore {
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitleAndDetails || refreshRevivedTitle,
                         includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
-        let from = previous.map { s.reportedPhase(from: old, replacing: $0) } ?? old
+        let from = previous.map { s.reportedPhase(from: old, replacing: $0, liveFailure: liveFailure) } ?? old
         if !replay, !recoveredAttention, from != s.phase { onTransition?(s, from) }
         if escalated { onWorkerReviewEscalation?(s) }
         // Process the phase change before onboarding presents its first-session peek.
@@ -1736,12 +1741,13 @@ final class SessionStore {
 
     /// Reports what a change did to a row, however it came about, `previous` being the row before all of
     /// it: a new phase, or else a new alert within attention.
-    private func report(_ id: String, replacing previous: AgentSession, at time: Date, joined: Set<String> = []) {
+    private func report(_ id: String, replacing previous: AgentSession, at time: Date, liveFailure: Date? = nil,
+                        joined: Set<String> = []) {
         guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return }
-        let from = session.reportedPhase(from: previous.phase, replacing: previous)
+        let from = session.reportedPhase(from: previous.phase, replacing: previous, liveFailure: liveFailure)
         if from != session.phase {
             onTransition?(session, from)
-        } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
+        } else if session.noteWorkerReviewEscalation(from: previous, at: time, liveFailure: liveFailure) {
             sessions[id] = session
             onWorkerReviewEscalation?(session)
         }
