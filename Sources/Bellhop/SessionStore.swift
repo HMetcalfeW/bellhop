@@ -953,7 +953,7 @@ final class SessionStore {
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, applied != .ignored, !recoveredAttention, !restored.contains(id) {
+            if !replay, applied != .ignored, !recoveredAttention, reports(s, replacing: previous ?? s) {
                 if old != s.phase {
                     onTransition?(s, old)
                 } else if var current = sessions[id], current.noteWorkerReviewEscalation(from: previous, at: ts) {

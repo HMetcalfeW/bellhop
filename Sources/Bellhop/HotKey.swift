@@ -103,9 +103,9 @@ enum KeyPolicy {
 /// straight back. A session is new until visited for its current wait, and again if its review becomes a request.
 /// New ones go first, then the one visited longest ago; the one visited last gives way to any other in the choice.
 struct WaitingSessionCycle {
-    // Not a place in the list, which would skip sessions when one moves. A wait is new when its alert time
-    // moves forward, as it does for a session that asks again or escalates, and not when it falls back, as a
-    // known failure's does once a question over it is answered. A live card moves no time, hence `review`.
+    // Not a place in the list, which would skip sessions when one moves. A wait is told apart by its
+    // alert time, so a session that asks again or escalates is new. A known failure's time falls back once
+    // a question over it is answered, which is no new wait. A live card moves no time, hence `review`.
     private var visits: [String: (wait: Date, review: Bool, press: Int)] = [:]
     private var presses = 0
 
@@ -116,14 +116,16 @@ struct WaitingSessionCycle {
         func isReview(_ session: AgentSession) -> Bool {
             RowText.isUnconfirmedWorkerPermission(session, localWaiting: localWaiting)
         }
-        // A request left as a review stays visited, and is from then on measured by the review's own time.
+        // A request left as a review stays visited, even where its alert time falls back.
         for session in waiting where isReview(session) {
             guard let visit = visits[session.id], !visit.review, session.peekAlertSince <= visit.wait else { continue }
             visits[session.id] = (session.peekAlertSince, true, visit.press)
         }
         func isNew(_ session: AgentSession) -> Bool {
             guard let visit = visits[session.id] else { return true }
-            return session.peekAlertSince > visit.wait || visit.review && !isReview(session)
+            let since = session.peekAlertSince
+            let fellBack = since < visit.wait && session.phaseForDisplay == .error && session.hasKnownFailure
+            return since != visit.wait && !fellBack || visit.review && !isReview(session)
         }
         func age(_ session: AgentSession) -> (Int, Int) { (isNew(session) ? 0 : 1, visits[session.id]?.press ?? 0) }
         let tiers = [waiting.filter { !isReview($0) },

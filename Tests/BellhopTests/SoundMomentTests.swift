@@ -86,28 +86,35 @@ private struct Rig {
 
     /// Reads `events` from the spool into a Bellhop that has just started. They are stamped 1, 2, …, it
     /// started watching at 100, and what is sent afterwards is stamped later than that.
-    mutating func restart(_ events: [(String, [String: Any])]) throws {
-        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let spool = home.appendingPathComponent("spool")
-        store.codexHome = home
+    mutating func restart(_ events: [(String, [String: Any])], agent: String = "codex") throws {
+        store.codexHome = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         store.clock = { at(100) }
         for (index, (name, extra)) in events.enumerated() {
-            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: Double(index + 1), extra: extra),
-                                in: spool, home: home)
+            try spool(agentEnvelope(name, session: "s", agent: agent, ts: Double(index + 1), extra: extra))
         }
-        store.loadSpool(at: spool)
+        store.loadSpool(at: store.codexHome.appendingPathComponent("spool"))
         tick = 100
     }
 
     /// Hooks that found no socket after the first read of the spool; the read after the bind replays them.
-    mutating func replayLate(_ events: [(String, [String: Any])]) throws {
-        let spool = store.codexHome.appendingPathComponent("spool")
+    /// The clock has moved on by then, and still only the first read says what was there before.
+    mutating func replayLate(_ events: [(String, [String: Any])], agent: String = "codex") throws {
         for (name, extra) in events {
             tick += 1
-            try CodexSpool.save(agentEnvelope(name, session: "s", agent: "codex", ts: tick, extra: extra),
-                                in: spool, home: store.codexHome)
+            try spool(agentEnvelope(name, session: "s", agent: agent, ts: tick, extra: extra))
         }
-        store.loadSpool(at: spool)
+        store.clock = { at(200) }
+        store.loadSpool(at: store.codexHome.appendingPathComponent("spool"))
+    }
+
+    /// Saves an event as its hook does. Claude's spool keeps only a session's last one.
+    private func spool(_ envelope: [String: Any]) throws {
+        let spool = store.codexHome.appendingPathComponent("spool")
+        if envelope["agent"] as? String == "codex" {
+            return try CodexSpool.save(envelope, in: spool, home: store.codexHome)
+        }
+        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: envelope).write(to: spool.appendingPathComponent("s.json"))
     }
 
     /// F: the main turn fails. Q: one subagent asks a question. P: another asks for permission. Each keeps
@@ -1071,7 +1078,7 @@ private let failedTurn: (String, [String: Any]) = ("StopFailure", ["turn_id": "t
 @MainActor
 @Suite struct SoundMomentHiddenFailureTests {
     /// What is heard while the three arrive, in each order.
-    private static let arrivals: [(String, [String])] = [
+    private nonisolated static let arrivals: [(String, [String])] = [
         ("FQP", ["Sosumi", "Ping"]), ("FPQ", ["Sosumi", "Sosumi", "Ping"]), ("QFP", ["Ping"]),
         ("QPF", ["Ping"]), ("PFQ", ["Ping", "Sosumi", "Ping"]), ("PQF", ["Ping", "Ping"]),
     ]
@@ -1595,5 +1602,102 @@ private func asked(question: Bool, byPath: Bool, id: String = "w1") -> [String: 
         rig.send("PostToolUse", agent: "codex", workerQuestion("w2"))
         try #require(rig.store.sessions["s"]?.phase == .error)
         #expect(try await published(to: phone) == ["Codex needs you"])
+    }
+
+    /// With phone approval on, "needs you" waits, and may still be waiting when the question is answered.
+    @Test func aQueuedPhoneAlertIsDroppedWhenItsAnswerUncoversARestoredFailure() async throws {
+        let phone = try ApprovalRig(approval: ["codex": true], start: false)
+        var rig = Rig(phone: phone.notifications)
+        try rig.restart([started, failedTurn])
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.send("PermissionRequest", agent: "codex", workerQuestion("w1"))
+        try #require(await approvalEventually { phone.scheduler.sleeperCount == 1 })
+
+        rig.send("PostToolUse", agent: "codex", workerQuestion("w1"))
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        phone.scheduler.advance(by: PhoneNotifications.approvalGrace)
+
+        #expect(try await published(to: phone) == [])
+    }
+
+    /// A live event stamped just before the replayed one that was delivered ahead of it.
+    private func overtaken(_ name: String, _ extra: [String: Any], agent: String, in rig: Rig) throws {
+        let ts = try #require(rig.store.sessions["s"]).updatedAt.timeIntervalSince(t0) - 0.5
+        rig.store.ingest(agentEnvelope(name, session: "s", agent: agent, ts: ts, extra: extra))
+    }
+
+    /// What the rebind replays ahead of it: a tool call that asks nothing.
+    private func unrelatedCall(_ agent: String) -> (String, [String: Any]) {
+        ("PreToolUse", agent == "claude" ? inside("a2") : ["tool_name": "Read", "turn_id": "turn"])
+    }
+
+    /// A Claude subagent's request, or one of the Codex main thread.
+    @Test(arguments: ["claude", "codex"])
+    func anOvertakenNewRequestInARestoredSessionIsAnnounced(agent: String) throws {
+        var rig = Rig()
+        try rig.restart([prompted], agent: agent)
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.send("UserPromptSubmit", agent: agent, prompted.1)
+        try rig.replayLate([unrelatedCall(agent)], agent: agent)
+        expectSilence(rig)
+
+        try overtaken("PermissionRequest", agent == "claude" ? subagentAsks(agent) : askQuestion,
+                      agent: agent, in: rig)
+
+        #expect(rig.played == [agent == "claude" ? "Glass" : "Ping"])
+        #expect(rig.controller.ui.mode == .peek && rig.controller.ui.peekID == "s")
+    }
+
+    @Test func anOvertakenAnswerOfARestoredRequestIsNotReported() throws {
+        var rig = Rig()
+        try rig.restart([("PermissionRequest", subagentAsks("claude"))], agent: "claude")
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        try rig.replayLate([unrelatedCall("claude")], agent: "claude")
+        var reports = 0
+        let report = rig.store.onTransition
+        rig.store.onTransition = { reports += 1; report?($0, $1) }
+
+        try overtaken("PostToolUse", subagentAsks("claude"), agent: "claude", in: rig)
+
+        try #require(rig.store.sessions["s"]?.phase == .working)
+        #expect(reports == 0)
+        expectSilence(rig)
+    }
+
+    /// The last subagent's end finishes the turn, with nothing asked since the restart.
+    @Test func anOvertakenSubagentStopThatFinishesARestoredTurnIsSilent() throws {
+        var rig = Rig()
+        try rig.restart([("SubagentStart", inside("a1"))], agent: "claude")
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.send("UserPromptSubmit", prompted.1)
+        try rig.replayLate([("Stop", snapshot(["a1"]))], agent: "claude")
+        try #require(rig.store.sessions["s"]?.phase == .working)
+
+        try overtaken("SubagentStop", sub("a1"), agent: "claude", in: rig)
+
+        try #require(rig.store.sessions["s"]?.phase == .yourTurn)
+        expectSilence(rig)
+    }
+
+    /// The question's phone alert is still queued, so reporting the answer drops it.
+    @Test func anOvertakenAnswerThatUncoversARestoredFailureDoesNotAnnounceIt() async throws {
+        let phone = try ApprovalRig(start: false)
+        var rig = Rig(phone: phone.notifications)
+        try rig.restart([failedTurn], agent: "claude")
+        defer { try? FileManager.default.removeItem(at: rig.store.codexHome) }
+        rig.send("PermissionRequest", subagentAsks("claude"))
+        try #require(await approvalEventually { phone.scheduler.sleeperCount == 1 })
+        try rig.replayLate([unrelatedCall("claude")], agent: "claude")
+        try #require(rig.played == ["Glass"])
+        rig.controller.set(.collapsed, opener: .click)
+        rig.later()
+
+        try overtaken("PostToolUse", subagentAsks("claude"), agent: "claude", in: rig)
+        phone.scheduler.advance(by: PhoneNotifications.approvalGrace)
+
+        try #require(rig.store.sessions["s"]?.phase == .error)
+        #expect(rig.played == ["Glass"])
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(try await published(to: phone) == [])
     }
 }
