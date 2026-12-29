@@ -10,8 +10,8 @@ struct ClipSpec: Equatable {
     var length: TimeInterval
     var fade: TimeInterval
 
-    /// Pulls every field into range for a source of `duration` seconds. One fade value
-    /// serves both ends, so it is capped at half the length.
+    /// Clamps to a source of `duration` seconds. The one fade serves both ends, so
+    /// it is capped at half.
     func clamped(to duration: TimeInterval) -> ClipSpec {
         let room = max(0, duration)
         let len = min(max(length, Self.minLength), min(Self.maxLength, room))
@@ -45,8 +45,7 @@ enum ClipError: Error, Equatable {
 }
 
 enum ClipMaker {
-    /// The first matching problem for what the asset reports, or nil when it can be clipped.
-    /// Protection is checked first: protected files also report as unreadable.
+    /// Protection is checked first, since protected files also report as unreadable.
     static func classify(readable: Bool, protected: Bool, audioTracks: Int,
                          duration: TimeInterval) -> ClipError? {
         if protected { return .protected }
@@ -77,8 +76,8 @@ enum ClipMaker {
         return .success(Double(file.length) / file.processingFormat.sampleRate)
     }
 
-    /// Reads the window, applies the envelope to the PCM, writes AAC to `dest` and returns
-    /// the clip's length. A failure leaves no file at `dest` and no partial file beside it.
+    /// Writes the faded window as AAC and returns its length. A failure leaves `dest` as it was,
+    /// with no partial file.
     static func export(source: URL, spec: ClipSpec, to dest: URL) throws -> TimeInterval {
         let file: AVAudioFile
         do { file = try AVAudioFile(forReading: source) } catch { throw ClipError.unreadable }

@@ -26,16 +26,14 @@ struct SoundGate {
     private var stamps: [String: TimeInterval] = [:]
     private var sounding: (priority: Int, until: TimeInterval)?
 
-    /// In order: the same bucket and moment sounded less than the cooldown ago, drop; a
-    /// higher-priority moment is still sounding, drop without stamping; otherwise admit.
-    /// The caller plays, then calls `started`.
+    /// Checks the cooldown, then a higher-priority sound still playing. Records no time: the
+    /// caller calls `started`.
     func suppression(bucket: String, moment: SoundMoment, at t: TimeInterval) -> SoundSilenceReason? {
         if let last = stamps[Self.key(bucket, moment)], t - last < moment.cooldown { return .cooldown }
         if let sounding, sounding.until > t, sounding.priority > moment.priority { return .higherPriority }
         return nil
     }
 
-    /// Stamps the cooldown and records what is now sounding.
     mutating func started(bucket: String, moment: SoundMoment, at t: TimeInterval,
                           lasting: TimeInterval) {
         stamps[Self.key(bucket, moment)] = t
@@ -129,8 +127,8 @@ final class SoundPlayer {
         return SoundCheckResult(volume: volume, outcome: outcome)
     }
 
-    /// Settings: hear a choice at the volume it would have for this moment. Ignores the master
-    /// switch and the gate. Silence and missing files just stop the previous preview.
+    /// Ignores the master switch and the gate. Silence or a missing file just stops
+    /// the previous preview.
     func preview(_ c: SoundChoice, as moment: SoundMoment) {
         guard let url = url(for: c) else {
             stopPreview()
@@ -168,15 +166,14 @@ final class SoundPlayer {
 
     // MARK: Pieces
 
-    /// Opens the file and prepares it to play without playing it.
     @discardableResult
     static func prepare(_ url: URL) -> Bool {
         guard let p = try? AVAudioPlayer(contentsOf: url) else { return false }
         return p.prepareToPlay()
     }
 
-    /// Clamps a request to the file: inside its length, at most `maxDuration`, with the tail
-    /// fade added only when the cap cut the sound short. Nil when nothing is left to play.
+    /// The part to play: inside the file and at most `maxDuration` long. `tailFade` is added only when that
+    /// cap cut it short. Nil when there is nothing to play.
     static func plan(for r: PlayRequest, fileDuration: TimeInterval) -> Plan? {
         let start = min(max(r.start, 0), fileDuration)
         let available = fileDuration - start
@@ -216,8 +213,7 @@ final class SoundPlayer {
 
 // MARK: - AVFoundation output
 
-/// A new `AVAudioPlayer` per sound, so it follows whatever the default output device is at
-/// that moment. Fades and the stop are scheduled on the main queue.
+/// One `AVAudioPlayer` per sound, so it follows the current default output. Fades and stop run on main.
 final class AVSoundOutput: SoundOutput {
     private var player: AVAudioPlayer?
     private var scheduled: [DispatchWorkItem] = []

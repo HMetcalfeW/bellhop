@@ -3,17 +3,16 @@ import Foundation
 import FoundationModels
 #endif
 
-// The On-Device provider: Apple's on-device language model behind a small seam, so every rule here
-// is tested with a fake and no test calls the real model. It names sessions and nothing else.
-// FoundationModels is compiled in only when the SDK has it and is loaded weakly, so the app still
-// launches on a macOS that lacks it; only `OnDeviceModels.live()` checks the running system.
+// The On-Device provider: Apple's on-device model behind a seam, so tests use a fake and never call
+// the real one. It names sessions and nothing else. FoundationModels is compiled in only when the SDK
+// has it and is loaded weakly, so the app still launches on a macOS without it. Only
+// `OnDeviceModels.live()` checks the running system.
 
 /// Whether the model can answer right now. Read before every request, never stored.
 enum OnDeviceStatus: Equatable, CaseIterable {
     case available, appleIntelligenceOff, notEligible, notReady, needsMacOS26, notInBuild
 }
 
-/// Why a request got no usable reply.
 enum OnDeviceError: Equatable, CaseIterable {
     case contextTooLong, guardrail, refusal, language, decoding, rateLimited, concurrent,
          assetsUnavailable, other
@@ -40,8 +39,8 @@ struct OnDeviceClassifier: SmartClassifier {
         Example reply: Fix login redirect loop
         Reply with the title only, on a single line.
         """
-    /// The model's context window is small, and one CJK character or emoji can cost more than a
-    /// token, so text that is mostly outside ASCII gets half the room.
+    /// The context window is small, and one CJK character or emoji can cost more than a token, so
+    /// text with many characters outside ASCII gets half the room.
     static let promptLimit = 2_800
     static let nonASCIIPromptLimit = 1_400
 
@@ -49,8 +48,7 @@ struct OnDeviceClassifier: SmartClassifier {
     var timeout: TimeInterval = OnDeviceClassifier.timeout
     var sleep: @Sendable (TimeInterval) async -> Void = { try? await Task.sleep(for: .seconds($0)) }
 
-    /// A title request is answered; any other task is a no-result without touching the model, so a
-    /// caller that routes a turn line here gets an empty reply and nothing is sent.
+    /// Titles only: any other task returns no result without touching the model.
     func classify(_ request: SmartRequest) async -> Result<String, SmartFailure> {
         guard request.task == .title, !Task.isCancelled, let prompt = Self.prompt(for: request),
               model.status() == .available else { return .success("") }
@@ -62,10 +60,9 @@ struct OnDeviceClassifier: SmartClassifier {
         }
     }
 
-    /// The model sometimes writes several titles on separate lines, or a title and then a sentence or
-    /// a labelled repeat. The first non-empty line is the title it meant; the rest would only push a
-    /// good title over the length limit. A first line that is itself a label or chatter is kept as
-    /// written, so the caller's own rules reject it.
+    /// The model sometimes adds more lines (other titles, a sentence), so the first non-empty one is
+    /// the title. A first line that is a label or chatter is kept as written, so the caller's rules
+    /// reject it.
     static func firstLine(of text: String) -> String {
         for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -74,9 +71,9 @@ struct OnDeviceClassifier: SmartClassifier {
         return ""
     }
 
-    /// What each failure means to the caller. A reply the model would not or could not give is
-    /// "no result": asking again with the same text gets the same answer. Rate limits and a missing
-    /// download are about the moment, so they are failures the caller retries later.
+    /// A reply the model would not or could not give is "no result", since the same text gets the
+    /// same answer. Rate limits and a missing download pass with time, so they are failures, which
+    /// count towards the caller's pause.
     static func result(for error: OnDeviceError) -> Result<String, SmartFailure> {
         switch error {
         case .contextTooLong, .guardrail, .refusal, .language, .decoding, .other: return .success("")

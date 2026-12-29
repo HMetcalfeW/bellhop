@@ -1,7 +1,6 @@
 import BellhopSupport
 import Foundation
 
-/// The audit events, and only those.
 enum RelayAuditEvent: String, CaseIterable {
     case paired, unpaired, paused, resumed
     case approvalOn = "approval_on"
@@ -134,10 +133,9 @@ final class RelayAudit: @unchecked Sendable {
         (0x61...0x7A).contains(byte) || (0x30...0x39).contains(byte) || byte == 0x5F
     }
 
-    /// An empty or missing value is omitted. With `prefix` a longer value is first cut to `limit`
-    /// (a session id keeps its first 8 characters). The kept value is written as itself only if it
-    /// is within `limit` and made of `allowed`; anything else is written as `invalid`, because it
-    /// is not an id.
+    /// nil when empty or missing. With `prefix` a longer value is first cut to `limit` (a session
+    /// id keeps 8 characters). Written as is only if it is within `limit` and every byte
+    /// passes `allowed`. Otherwise `invalid` is written.
     private static func clean(_ value: String?, allowed: (UInt8) -> Bool, limit: Int, prefix: Bool = false) -> String? {
         guard let value, !value.isEmpty else { return nil }
         let kept = prefix ? String(value.prefix(limit)) : value

@@ -1,7 +1,6 @@
 import BellhopSupport
 import Foundation
 
-/// One row of the New Task model list.
 struct TaskModelOption: Equatable {
     let id: String?        // nil is Default: no flag is passed
     let name: String       // "Default · Fable", "Opus", "GPT-6.2-Sol", or the ID itself
@@ -27,9 +26,9 @@ struct ClaudeModelSettings: Equatable {
     /// Files larger than this count as absent.
     static let fileLimit = 1_000_000
 
-    /// Merges the files, highest precedence first. `model` and `available` come from the first file
-    /// that has them; `denied` is the union. A missing or unreadable file, invalid JSON, a file over
-    /// 1 MB, or a key of the wrong type counts as absent.
+    /// Merges the files, highest precedence first: the first wins for `model` and `available`,
+    /// `denied` is the union. An `ANTHROPIC_MODEL` in any file's `env` beats every `model` key. A
+    /// missing, unreadable, invalid or over 1 MB file, or a wrong-typed key, counts as absent.
     static func read(_ files: [URL], open: FileOpener = systemOpen) -> ClaudeModelSettings {
         var result = ClaudeModelSettings()
         var environmentModel: String?
@@ -145,10 +144,9 @@ enum ClaudeModelCatalog {
     /// Every value `claude --effort` lists (`claude --help`, 2.1.339).
     static let allEfforts = ["low", "medium", "high", "xhigh", "max"]
 
-    /// `settings.json` choices for the model, `availableModels` and `deniedModels` are documented
-    /// at https://docs.claude.com/en/docs/claude-code/model-config (the value shapes of the two
-    /// lists and the per-alias effort table were not re-checked against that page for this build;
-    /// the matching below is Bellhop's own rule).
+    /// The settings are documented at https://docs.claude.com/en/docs/claude-code/model-config. The
+    /// list shapes and per-alias effort table are not re-checked against that page, and the
+    /// matching is Bellhop's own.
     static func options(_ settings: ClaudeModelSettings, custom: String?) -> Options {
         var models = [TaskModelOption(id: nil, name: defaultName(settings), efforts: efforts(for: nil, settings: settings))]
         var seen = Set<String>()
@@ -211,8 +209,7 @@ enum ClaudeModelCatalog {
         return layer.byModel[String(model.dropLast(suffix.count + 1))]
     }
 
-    /// Whether a typed or remembered ID may be used: not denied, and under an allow-list only if it
-    /// is one of the entries.
+    /// True when `id` is not denied and, if there is an allow-list, is one of its entries.
     static func allowsCustom(_ id: String, settings: ClaudeModelSettings) -> Bool {
         if isDenied(id, settings) { return false }
         guard let available = settings.available else { return true }
@@ -220,9 +217,9 @@ enum ClaudeModelCatalog {
     }
 
     /// Highest precedence first: the folder's `.claude/settings.local.json`, its
-    /// `.claude/settings.json`, then the user's. The user's file is under `BELLHOP_HOME` when that
-    /// is set and not empty, else under `home`; the same rule as the hook installer, which lives in
-    /// the hook target and cannot be imported here. `BELLHOP_HOME` is the only key read.
+    /// `.claude/settings.json`, then the user's. The user's is under `BELLHOP_HOME` (the only key
+    /// read) when that is set and not empty, else under `home`. The hook installer has the same rule, in a target
+    /// this one cannot import.
     static func settingsFiles(folder: String?, environment: [String: String], home: URL) -> [URL] {
         let override = environment["BELLHOP_HOME"] ?? ""
         let base = override.isEmpty ? home : URL(fileURLWithPath: override, isDirectory: true)
@@ -240,15 +237,14 @@ enum ClaudeModelCatalog {
         return TaskModelOption.defaultName(ModelNames.display(id))
     }
 
-    /// Lower case, `[1m]` dropped.
     private static func normalize(_ entry: String) -> String {
         var s = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if s.hasSuffix("[1m]") { s.removeLast(4) }
         return s
     }
 
-    /// Deny wins over allow. Denying any model of a family hides the alias, because Bellhop cannot
-    /// know which version the alias resolves to.
+    /// Deny wins. Denying any model of a family hides its alias, since Bellhop cannot know
+    /// what it resolves to.
     private static func isDenied(_ id: String, _ settings: ClaudeModelSettings) -> Bool {
         let target = normalize(id)
         let targetFamily = ClaudeModelAliases.family(of: target)
@@ -261,8 +257,8 @@ enum ClaudeModelCatalog {
         }
     }
 
-    /// Entries come from settings files, including a project's, so only the shape `--model` can
-    /// safely take is listed (1 to 128 ASCII characters, no leading dash).
+    /// Settings files, a project's included, are untrusted: only what `--model` can
+    /// safely take is listed.
     private static func isSafeID(_ id: String) -> Bool {
         guard (1...128).contains(id.utf8.count), let first = id.unicodeScalars.first,
               first.isASCII, first.properties.isAlphabetic || ("0"..."9").contains(first) else { return false }
@@ -286,9 +282,9 @@ struct CodexModel: Equatable {
     }
 }
 
-/// The models of the signed-in account (from `model/list`) or, when that did not answer, the
-/// catalog built into the installed Codex, read through `bellhop-hook codex-models`.
-/// Everything is reported on the queue the runner delivers on (the main queue in the app).
+/// The signed-in account's models, else the installed Codex's built-in catalog, via
+/// `bellhop-hook codex-models`. Everything is reported on the runner's queue (the
+/// main queue in the app).
 final class CodexModelCatalog {
     typealias Runner = (_ executable: String, _ args: [String],
                         _ completion: @escaping (Int32, String) -> Void) -> Void
@@ -296,7 +292,6 @@ final class CodexModelCatalog {
     /// Which list answered: the account's own, or the built-in fallback.
     enum Source: Equatable { case account, bundled }
 
-    /// Shown with the list when the built-in fallback answered.
     static let bundledNote = "Built-in list. Your account's models didn't load."
 
     /// A loaded list changes only when the CLI is updated.
@@ -325,7 +320,7 @@ final class CodexModelCatalog {
         self.now = now
     }
 
-    /// Runs `<binary> codex-models` unless a run is in flight (and not forced) or the cache is fresh.
+    /// Unless forced, skips while a run is in flight or the last result, a list or a failure, is recent.
     func refresh(force: Bool = false) {
         if !force {
             if state == .loading { return }
@@ -357,13 +352,12 @@ final class CodexModelCatalog {
         onChange?()
     }
 
-    /// The account's default model. Only an `account` answer names one: the built-in catalog does
-    /// not say which model the user's configuration selects, so Default stays whatever the CLI resolves.
+    /// Only an `account` answer names a default: the built-in catalog does not know the
+    /// user's configuration.
     var defaultModel: CodexModel? {
         source == .account ? models.first(where: \.isDefault) : nil
     }
 
-    /// The status line for a list that is showing the fallback; nil otherwise.
     var statusNote: String? { state != .loading && source == .bundled ? Self.bundledNote : nil }
 
     private struct Contract: Decodable {
@@ -390,9 +384,9 @@ final class CodexModelCatalog {
         let models: [Entry]
     }
 
-    /// `{"v": 1, "source": "account" | "bundled", "models": [{"id", "name", "efforts", "isDefault"?}]}`.
-    /// Nil when it is not version 1 or does not parse. A missing or unknown source counts as
-    /// `bundled`, and `isDefault` is honoured only for `account`; the first flagged entry wins.
+    /// `{"v": 1, "source": "account" | "bundled", "models": [{"id", "name", "efforts", "isDefault"?}]}`,
+    /// else nil. A missing or unknown source counts as `bundled`. Only `account` honours `isDefault`,
+    /// first flagged wins.
     static func decodeAnswer(_ output: String) -> (source: Source, models: [CodexModel])? {
         guard let contract = try? JSONDecoder().decode(Contract.self, from: Data(output.utf8)),
               contract.v == 1 else { return nil }

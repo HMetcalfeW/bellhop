@@ -1,9 +1,7 @@
 import SwiftUI
 
-// The first-run guide the island's empty list shows. It draws
-// `SetupGuide` and nothing else: every word, dot and button comes from the model, and every click is a
-// `.setup(...)` target the controller routes. Built from the settings kit, so "Connect" here and the
-// switch on Settings → Hooks look like the same thing, which they are.
+// The first-run guide in the island's empty list. Everything comes from `SetupGuide`, and every click
+// is a `.setup` target. It uses the settings kit since "Connect" does what Settings → Hooks does.
 
 struct SetupGuideView: View {
     let guide: SetupGuide
@@ -181,8 +179,8 @@ private struct SetupLoginRowView: View {
     }
 }
 
-/// Labels the lead and, when `SetupVoiceOver` says so after a command, moves VoiceOver to it. The focus
-/// is live only: ImageRenderer drops a view that asks for accessibility focus.
+/// Moves VoiceOver to the lead when `SetupVoiceOver` says so. Live only: ImageRenderer drops a view
+/// that asks for accessibility focus.
 private struct MovesVoiceOverOnChange: ViewModifier {
     let guide: SetupGuide
     @Environment(\.bellhopSnapshot) private var snapshot

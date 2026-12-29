@@ -1,11 +1,10 @@
 import BellhopSupport
 import Foundation
 
-// The switch that lets Bellhop show an agent's permission requests in the island, and the one
-// function that keeps the agent's config in step with it. A local preference like "Open on hover":
-// it grants nothing by itself and works without a phone pairing, so it lives in UserDefaults and
-// not in the Keychain record. The Approval, Relay and Phone files hold no UserDefaults on purpose;
-// this type stays outside them and the coordinator is handed it as a closure.
+// The switch for showing an agent's permission requests in the island, and the one function that keeps the
+// agent's config in step. It grants nothing by itself and works without a phone pairing, so it lives in
+// UserDefaults, not the Keychain record. The Approval, Relay and Phone files hold no UserDefaults on
+// purpose: the coordinator gets this as a closure.
 
 /// One switch per agent, off until the user turns it on. A missing value, a value of another type
 /// (a stored 1 included) and an agent without an approval hook all read as off.
@@ -60,9 +59,8 @@ struct LocalApprovalState: Equatable {
     /// The hook entry is being changed and the row says so. The switch waits only while turning off;
     /// turning on can be called off.
     var running: Set<AgentID> = []
-    /// Any change of the hook entry in flight, shown or not (the one after a hooks command touches the
-    /// entry without a word on the row). The agent's hook switch waits for it, because the installers
-    /// rewrite the same file and take no lock.
+    /// Any hook entry change in flight, shown on the row or not. The agent's hook switch waits for it,
+    /// because the installers rewrite the same file and take no lock.
     var syncing: Set<AgentID> = []
     /// The last change did not take and the switch went back off.
     var failed: Set<AgentID> = []
@@ -150,8 +148,9 @@ struct ApprovalHooks: ApprovalHooking {
     /// does not wait for ever. Only the exit code is logged: the output names files in the owner's config.
     static func runner(binary: String = Paths.hookBinary.path) -> Runner {
         { arguments, completion in
-            // Inherits the app's environment on purpose: the installer finds ~/.claude and ~/.codex through
-            // HOME, CODEX_HOME and BELLHOP_HOME, and reads nothing else from it.
+            // Inherits the app's environment on purpose: the installer reads BELLHOP_HOME from it and, for Codex,
+            // CODEX_HOME and BELLHOP_CODEX. It passes `codex app-server` only an allow-listed part, HOME and PATH
+            // among them.
             Run.detached(binary, arguments, timeout: 60) { code, output in
                 if code != 0 { NSLog("Bellhop: \(arguments.joined(separator: " ")) failed (\(code))") }
                 completion(code, output)

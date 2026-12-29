@@ -98,7 +98,6 @@ push_other() {
   git -C "$dir/other" push -q origin main
 }
 
-# A failing first-ever install removes the newly created worktree, emits no receipt and drops the lock.
 FAKE_BUILD_FAILS=1 install
 check "a failing first install exits non-zero" test "$code" -ne 0
 check "a failing first install removes the newly created worktree" test ! -e "$dir/install-main"
@@ -107,7 +106,6 @@ check "a failing first install writes no state file" test ! -e "$STATE"
 check "a failing first install releases the lock" test ! -e "$LOCK"
 rm -f "$dir/build.log" "$dir/lock-at-build.log"
 
-# First install: creates the detached install worktree at origin/main and builds there under the lock.
 first_sha="$(git -C "$dir/proj" rev-parse origin/main)"
 install
 check "first install succeeds" test "$code" -eq 0
@@ -124,7 +122,6 @@ check "install held the lock with its own pid during build.sh" bash -c '
 check "install releases the lock after success" test ! -e "$LOCK"
 check "no .workstreams means no log line" test ! -e "$dir/proj/.workstreams"
 
-# A newer origin/main: the install worktree moves, a clean main checkout fast-forwards, the log is appended.
 push_other second
 second_sha="$(git -C "$dir/other" rev-parse HEAD)"
 mkdir "$dir/proj/.workstreams"
@@ -136,7 +133,6 @@ check "a clean main checkout is fast-forwarded" test "$(git -C "$dir/proj" rev-p
 check "the install is logged in the queue" grep -q 'installed .* (second)$' "$dir/proj/.workstreams/installed.log"
 check "builds ran twice so far" test "$(builds)" -eq 2
 
-# A main checkout with local changes or on another branch is left alone.
 push_other third
 echo dirty >> "$dir/proj/second.txt"
 install
@@ -150,7 +146,6 @@ install
 check "a main checkout on another branch is left as is" has "Main checkout left as is (branch 'topic'"
 git -C "$dir/proj" checkout -q main
 
-# Refusals build nothing: tracked local changes and untracked files in $wt are both refused.
 before="$(builds)"
 echo local >> "$dir/install-main/second.txt"
 install
@@ -171,7 +166,6 @@ check "an untracked refusal with showUntrackedFiles=no builds nothing" test "$(b
 git -C "$dir/install-main" config --unset status.showUntrackedFiles
 rm "$dir/install-main/stray.swift"
 
-# An install worktree at a commit that is not on origin/main is refused unless forced.
 git -C "$dir/install-main" commit -q --allow-empty -m "local only"
 local_sha="$(git -C "$dir/install-main" rev-parse HEAD)"
 install
@@ -207,7 +201,6 @@ check "the recorded state refusal builds nothing" test "$(builds)" -eq "$before"
 install --force
 check "--force updates the recorded state file on success" test "$code" -eq 0 -a "$(cat "$STATE")" = "$(git -C "$dir/proj" rev-parse origin/main)"
 
-# Removing $wt does not bypass the recorded state file guard.
 printf '%s\n' "$local_sha" > "$STATE"
 git -C "$dir/proj" worktree remove --force "$dir/install-main"
 before="$(builds)"
@@ -219,7 +212,6 @@ check "absent worktree refusal does not recreate the worktree" test ! -e "$dir/i
 install --force
 check "--force recreates an absent worktree and updates recorded state" test "$code" -eq 0 -a -d "$dir/install-main" -a "$(cat "$STATE")" = "$(git -C "$dir/proj" rev-parse origin/main)"
 
-# An empty, corrupt, unknown, or unreadable state file fails closed unless --force is given.
 before="$(builds)"
 : > "$STATE"
 install
@@ -240,8 +232,6 @@ check "no corrupt or unreadable state check ran build.sh" test "$(builds)" -eq "
 install --force
 check "--force recovers from an unreadable state file" test "$code" -eq 0 -a "$(cat "$STATE")" = "$(git -C "$dir/proj" rev-parse origin/main)"
 
-# A symlinked state file pointing at a directory is unlinked and replaced with a regular file under
-# --force, leaving the target directory untouched.
 mkdir -p "$dir/state-target-dir"
 rm -f "$STATE"
 ln -s "$dir/state-target-dir" "$STATE"
@@ -251,7 +241,6 @@ install --force
 check "--force replaces a symlinked state file with a regular file" test "$code" -eq 0 -a -f "$STATE" -a ! -L "$STATE"
 check "replacing a symlinked state file leaves the target directory empty" test -z "$(ls -A "$dir/state-target-dir")"
 
-# A failing upgrade build leaves $wt at the previous installed commit and logs nothing.
 prev_sha="$(git -C "$dir/install-main" rev-parse HEAD)"
 push_other fifth
 fifth_sha="$(git -C "$dir/other" rev-parse HEAD)"
@@ -263,8 +252,6 @@ check "a failing upgrade restores the install worktree to the previously install
 check "a failing upgrade leaves the recorded state file unchanged" test "$(cat "$STATE")" = "$prev_sha"
 check "a failing upgrade emits no installed_sha receipt" stdout_lacks "installed_sha="
 
-# --require-ancestor: passes for ancestors (including freshly fetched origin/main commits), fails for
-# non-ancestors and unknown commits, and is never bypassed by --force.
 install --require-ancestor "$fifth_sha"
 check "--require-ancestor passes for a freshly fetched origin/main commit" test "$code" -eq 0
 check "--require-ancestor emits full-40-hex installed_sha" stdout_has_line "installed_sha=$fifth_sha"
@@ -300,7 +287,6 @@ install --require-ancestor "$tree_sha"
 check "--require-ancestor refuses a tree SHA (not a commit)" test "$code" -ne 0
 check "--require-ancestor tree SHA builds nothing" test "$(builds)" -eq "$before"
 
-# Concurrency and stale-lock handling.
 before="$(builds)"
 mkdir -p "$LOCK"
 echo "$holder_pid" > "$LOCK/pid"
@@ -310,7 +296,6 @@ check "a live lock refusal says another install-main run is active" has "another
 check "a live lock refusal builds nothing" test "$(builds)" -eq "$before"
 check "a live lock is left in place" test -d "$LOCK" -a "$(cat "$LOCK/pid")" = "$holder_pid"
 
-# A symlinked BELLHOP_INSTALL_WORKTREE leaf shares the physical target's lock and state file.
 ln -s "$dir/install-main" "$dir/wt-symlink"
 BELLHOP_INSTALL_WORKTREE="$dir/wt-symlink" install
 check "a symlinked worktree leaf collides with the physical target's live lock" test "$code" -ne 0
@@ -328,7 +313,6 @@ before="$(builds)"
 mkdir -p "$LOCK"
 echo "$holder_pid" > "$LOCK/pid"
 
-# If ps itself fails, treat the lock holder as live (fail closed).
 mkdir -p "$dir/fake-ps-fail"
 printf '#!/bin/bash\nexit 1\n' > "$dir/fake-ps-fail/ps"
 chmod +x "$dir/fake-ps-fail/ps"
@@ -338,21 +322,18 @@ check "a failing ps fails closed and respects the lock" test "$code" -ne 0
 check "a failing ps builds nothing" test "$(builds)" -eq "$before"
 check "a failing ps leaves the lock intact" test -d "$LOCK"
 
-# Stale lock (dead pid) is taken over and cleaned up.
 echo "$dead_pid" > "$LOCK/pid"
 install
 check "a stale lock with a dead pid is taken over" test "$code" -eq 0
 check "a stale lock takeover is reported" has "Removing the install-main lock left by a finished run"
 check "the lock is removed after a stale takeover" test ! -e "$LOCK"
 
-# Stale lock (reused pid running an unrelated process) is taken over.
 mkdir -p "$LOCK"
 echo "$other_pid" > "$LOCK/pid"
 install
 check "a lock held by a reused non-install-main pid is taken over" test "$code" -eq 0
 check "the reused-pid lock is removed after success" test ! -e "$LOCK"
 
-# Fresh pidless lock is respected; old pidless lock is taken over.
 before="$(builds)"
 mkdir -p "$LOCK"
 install
@@ -364,19 +345,16 @@ install
 check "an old pidless lock is taken over" test "$code" -eq 0
 check "an old pidless lock is removed after success" test ! -e "$LOCK"
 
-# A second app copy is mentioned, not touched.
 mkdir "$dir/second-copy"
 BELLHOP_OTHER_APP="$dir/second-copy" install
 check "a second app copy is noted" has "$dir/second-copy (a release or Homebrew copy) also exists"
 check "a second app copy is left in place" test -d "$dir/second-copy"
 
-# Never inside a sandbox.
 before="$(builds)"
 CODEX_SANDBOX=seatbelt install
 check "refused inside the Codex sandbox" test "$code" -eq 3
 check "the sandbox refusal builds nothing" test "$(builds)" -eq "$before"
 
-# Strict CLI argument parsing: unknown options, extra args, duplicates, and malformed SHAs exit 2.
 before="$(builds)"
 install --bogus
 check "an unknown option is a usage error" test "$code" -eq 2
@@ -401,8 +379,6 @@ check "--require-ancestor with too-short hex is a usage error" test "$code" -eq 
 install --require-ancestor "$first_sha" --require-ancestor "$second_sha"
 check "duplicate --require-ancestor is a usage error" test "$code" -eq 2
 
-# Invalid BELLHOP_INSTALL_WORKTREE values (dot paths, main checkout, or a symlink to main) exit 2
-# without modifying the main checkout.
 ln -s "$dir/proj" "$dir/proj-link"
 BELLHOP_INSTALL_WORKTREE=. install
 check "BELLHOP_INSTALL_WORKTREE=. is rejected with exit 2" test "$code" -eq 2

@@ -17,11 +17,9 @@ trap cleanup EXIT
 fakes="$dir/fakes"
 mkdir -p "$fakes"
 
-# pgrep: only `pgrep -u UID -x NAME`; requires -u (exit 2 otherwise) and logs its args. It lists
-# pids like the real one: 1001 (the island) while FAKE_MODE says it lives, plus 2002 (a render that
-# never exits) when FAKE_RENDER is set, and exits 1 when it lists nothing. FAKE_MODE=exits_after_N
-# lives for N polls; sigkill_only lives until kill -KILL; never_dies lives; launched lives once the
-# fake open succeeded; anything else is not running.
+# The fake pgrep accepts only `-u UID -x NAME`, and logs its args. It lists 1001 (the island) while FAKE_MODE
+# keeps it alive, and 2002 (a render that never exits) with FAKE_RENDER. FAKE_MODE: exits_after_N, sigkill_only,
+# never_dies or launched (alive after a successful fake open). Anything else is not running.
 cat > "$fakes/pgrep" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$FAKE_DIR/pgrep.log"
@@ -102,33 +100,27 @@ has() { case "$out" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
 logged_kill() { grep -q -- '^-KILL ' "$dir/kill.log" 2>/dev/null; }
 kills() { cat "$dir/kill.log" 2>/dev/null; }
 
-# stop: nothing running is success, with no signal at all.
 run none 0 stop
 check "stop with nothing running succeeds" test "$code" -eq 0
 check "stop with nothing running sends no signal" test -z "$(kills)"
 
-# stop: only the current user's processes, matched by exact name, signalled by pid.
 run exits_after_2 0 stop
 check "stop lists islands for the user and exact name" grep -qx -- '-u 4242 -x bellhop-fake' "$dir/pgrep.log"
 check "stop signals the island by pid" test "$(kills)" = "-TERM 1001"
 check "stop never kills by name" test ! -e "$dir/pkill.log"
 
-# stop: process exits on SIGTERM after a few polls, so no SIGKILL.
 run exits_after_3 0 stop
 check "stop waits for slow exit" test "$code" -eq 0 -a "$(polls)" -ge 4
 check "stop does not SIGKILL a process that exits" test "$(kills)" = "-TERM 1001"
 
-# stop: process ignores SIGTERM, gets SIGKILL.
 run sigkill_only 0 stop
 check "lingering process is killed" test "$code" -eq 0
 check "lingering process got SIGKILL" logged_kill
 
-# stop: process survives even SIGKILL.
 run never_dies 0 stop
 check "unkillable process fails stop" test "$code" -ne 0
 check "unkillable process is reported" has "still running"
 
-# stop: an island that exits before the signal arrives is not an error.
 FAKE_KILL_FAILS=1 run exits_after_1 0 stop
 check "a process gone before the signal does not fail stop" test "$code" -eq 0
 
@@ -144,14 +136,12 @@ check "a vanished pid is probed with signal 0" grep -qx -- '-0 1001' "$dir/kill.
 check "a vanished pid gets no TERM or KILL" bash -c '! grep -Eq -- "^-(TERM|KILL) " "$1"' _ "$dir/kill.log"
 check "stop succeeds when the listed pid vanished" test "$code" -eq 0
 
-# stop: a snapshot render beside an island is spared and never waited for.
 FAKE_RENDER=1 run exits_after_2 0 stop
 check "stop with a render running succeeds" test "$code" -eq 0
 check "stop signals only the island" test "$(kills)" = "-TERM 1001"
 check "stop does not wait for the render" test "$(polls)" -le 4
 check "stop with a render does not report SIGKILL" bash -c '! grep -q SIGKILL <<< "$1"' _ "$out"
 
-# stop: only a render running means nothing to stop.
 FAKE_RENDER=1 run none 0 stop
 check "stop with only a render running succeeds" test "$code" -eq 0
 check "stop with only a render running sends no signal" test -z "$(kills)"
@@ -162,42 +152,35 @@ run launched 0 start /fake/Bellhop.app
 check "open succeeding first try launches once" test "$code" -eq 0 -a "$(opens)" -eq 1
 check "start lists the user's processes by exact name" grep -qx -- '-u 4242 -x bellhop-fake' "$dir/pgrep.log"
 
-# start: a process with the right name at a different path does not count.
 FAKE_PROC_CMD=/work/.build/release/bellhop-fake run launched 0 start /fake/Bellhop.app
 check "same name at another path does not satisfy start" test "$code" -ne 0
 check "same name at another path prints message" has "did not start"
 
-# start: a snapshot render of the installed app does not count as the island running.
 FAKE_PROC_CMD="/fake/Bellhop.app/Contents/MacOS/bellhop-fake --snapshot /work/shots" run launched 0 start /fake/Bellhop.app
 check "a render at the installed path does not satisfy start" test "$code" -ne 0
 check "a render at the installed path prints message" has "did not start"
 
-# start: open fails twice, then works.
 run launched 2 start /fake/Bellhop.app
 check "open retried until success" test "$code" -eq 0 -a "$(opens)" -eq 3
 
-# start: open always fails.
 run launched 99 start /fake/Bellhop.app
 check "open always failing exits non-zero" test "$code" -ne 0
 check "open failure prints message" has "did not start; run: open /fake/Bellhop.app"
 check "open failure stops after 3 tries" test "$(opens)" -eq 3
 
-# start: open succeeds but the process never appears.
 FAKE_NO_LAUNCH=1 run launched 0 start /fake/Bellhop.app
 check "process never appearing exits non-zero" test "$code" -ne 0
 check "process never appearing prints message" has "did not start"
 
-# usage errors.
 run launched 0 start
 check "start without path is a usage error" test "$code" -ne 0
 run launched 0 bogus
 check "unknown subcommand is a usage error" test "$code" -ne 0
 
-# stop against real pgrep, ps and kill: throwaway bash processes under a made-up name stand in
-# for the island and a snapshot render. The name is at most 16 characters because pgrep -x
-# compares the kernel's truncated process name, and it is a symlink because a copied platform
-# binary fails its signature check. `read` on a FIFO waits without a child process, so killing
-# the stand-in leaves nothing behind.
+# Runs `stop` against the real pgrep, ps and kill. Throwaway bash processes stand in for the island and a render,
+# under a made-up name of at most 16 characters (pgrep -x compares the kernel's truncated name), run through a
+# symlink (a copied platform binary fails its signature check). `read` on a FIFO waits with no child, so killing a
+# stand-in leaves nothing behind.
 real_name="bhrt-$$"
 real_exe="$dir/$real_name"
 ln -s /bin/bash "$real_exe"

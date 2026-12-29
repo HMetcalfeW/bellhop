@@ -3,11 +3,10 @@ import Darwin
 import Foundation
 
 extension HookState {
-    /// What `bellhop-hook codex-status` said, from its exit code: 0 trusted, 1 not installed, 2
-    /// untrusted, 3 trusted but a host needs a reload, 4 trust unknown (no codex, RPC failed), 5
-    /// hooks.json unparseable or unwritable. Anything else (a crash, the binary missing) is a read
-    /// failure. `outdated` is whether the status line was marked `, outdated`: 0.1.0's entries,
-    /// which still work.
+    /// `bellhop-hook codex-status` exit codes: 0 trusted, 1 not installed, 2 untrusted, 3 trusted but a
+    /// host needs a reload, 4 trust unknown (no codex, RPC failed), 5 hooks.json unparseable or unwritable.
+    /// Anything else is a read failure. `outdated` means the `Codex hooks:` line contains `, outdated`, which
+    /// more text can follow. It marks 0.1.0's entries, which still work.
     static func codex(exitCode: Int32, output: String) -> HookState {
         let condition: Condition
         switch exitCode {
@@ -37,8 +36,8 @@ final class CodexHooks: HookDriving {
     /// `codex-status` starts `codex app-server`, so a result is reused for this long.
     static let refreshInterval: TimeInterval = 5 * 60
 
-    /// Outer deadline for `bellhop-hook codex-*`: exceeds `codex app-server`'s 20 s RPC deadline
-    /// plus its close grace so the helper can close its child cleanly before being stopped.
+    /// Longer than `codex app-server`'s 20 s RPC deadline plus close grace, so the helper can close its
+    /// child before being stopped.
     static let commandTimeout: TimeInterval = 25
 
     /// The parent environment keys `bellhop-hook codex-*` reads directly or forwards to `codex app-server`.
@@ -74,7 +73,6 @@ final class CodexHooks: HookDriving {
     }
 
     private(set) var state = HookState()
-    /// Called after `state` changes.
     var onChange: (() -> Void)?
     /// Called once when an install or uninstall command ends, whatever state it leaves.
     var onFinish: (() -> Void)?
@@ -129,12 +127,10 @@ final class CodexHooks: HookDriving {
         }
     }
 
-    /// Re-checks the hooks. Does nothing while an install or uninstall runs, and reuses the last
-    /// status check when it is under `refreshInterval` old unless `force`, or unless the file
-    /// pre-check now disagrees with the state: the file had no hooks last time (so the state is
-    /// "not installed") and mentions ours now. A file that mentions our binary but still reports
-    /// "not installed" (an entry from another app path) stays throttled. The pre-check is free and
-    /// always runs.
+    /// Does nothing while an install or uninstall runs. A status check under `refreshInterval` old is
+    /// reused unless `force`, or the file had no hooks then and mentions ours now. A file that mentions our
+    /// binary but reports "not installed" (another app path) stays throttled. The file pre-check is free
+    /// and always runs.
     func refresh(force: Bool = false) {
         guard operations == 0 else { return }
         let file = hooksURL()

@@ -23,8 +23,7 @@ struct HistoryEntry: Identifiable, Equatable {
     var project: String { cwd.isEmpty ? "session" : (cwd as NSString).lastPathComponent }
 }
 
-/// Decides when a background scan may start, so a request that arrives mid-scan is
-/// remembered instead of dropped. Pure, so the race is testable without timing.
+/// Remembers a request that arrives mid-scan instead of dropping it. Pure, so the race is testable.
 struct ScanGate {
     private var scanning = false
     private var pending = false
@@ -57,13 +56,11 @@ struct ScanCache {
     var entries: [String: (mtime: Date, entry: HistoryEntry?)] = [:]
 }
 
-/// Recent sessions, newest first. Rescans in the background on start, when the island
-/// opens and when a session ends; there is no polling.
+/// Rescans in the background on start, on island open and when a session ends, never by polling.
 @Observable
 final class HistoryStore {
     private var loaded: [HistoryEntry] = []
-    /// What Recent shows: the sessions on disk, less any that are still running. Clicking one of
-    /// those would start a second `claude --resume` beside the open session.
+    /// Running sessions are left out: clicking one would start a second `claude --resume` beside it.
     var entries: [HistoryEntry] {
         let running = hidden()
         return running.isEmpty ? loaded : loaded.filter { !running.contains($0.id) }
@@ -77,8 +74,7 @@ final class HistoryStore {
     @ObservationIgnored private var touched: Set<String> = []
     @ObservationIgnored private let claudeRoot: URL
     @ObservationIgnored private let codexDB: URL?
-    /// A smart title for a session id, which replaces the transcript's own title in the list. Read on
-    /// the main queue; nil until the smart text service is wired.
+    /// Replaces the transcript's title. Read on the main queue, nil until smart text is wired.
     @ObservationIgnored var titleOverride: ((String) -> String?)?
 
     static let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects", isDirectory: true)
@@ -108,8 +104,8 @@ final class HistoryStore {
         refresh()
     }
 
-    /// `touched` is the id of a session that just ended: its transcript grew without its
-    /// directory's mtime changing, so that directory is re-listed regardless.
+    /// `touched` is a session that just ended. Its transcript grew without changing the directory's mtime,
+    /// so that directory is re-listed anyway.
     func refresh(touched id: String? = nil) {
         guard !isPreview else { return }
         if let id { touched.insert(id) }
@@ -134,7 +130,6 @@ final class HistoryStore {
         }
     }
 
-    /// The entries with each smart title in place of the title the scan read. An entry without one keeps its own.
     static func applying(titleOverride: ((String) -> String?)?, to entries: [HistoryEntry]) -> [HistoryEntry] {
         guard let titleOverride else { return entries }
         return entries.map { entry in
@@ -145,7 +140,6 @@ final class HistoryStore {
         }
     }
 
-    /// Mixed agents, newest first, capped.
     static func merge(_ a: [HistoryEntry], _ b: [HistoryEntry], limit: Int = limit) -> [HistoryEntry] {
         Array((a + b).sorted { $0.lastActive > $1.lastActive }.prefix(limit))
     }
@@ -164,9 +158,8 @@ final class HistoryStore {
         }
     }
 
-    /// Synchronous scan of `root` (one directory per project, one `.jsonl` per session).
-    /// A directory whose mtime is unchanged is not re-listed unless it holds a `touched`
-    /// transcript; unchanged files are not re-parsed.
+    /// `root` has a directory per project and a `.jsonl` per session. A directory with an unchanged mtime is not
+    /// re-listed unless a transcript in it was `touched`, and unchanged files are not re-parsed.
     static func scan(root: URL, cache: ScanCache, touched: Set<String> = []) -> ([HistoryEntry], ScanCache) {
         let fm = FileManager.default
         var next = ScanCache()
@@ -210,7 +203,7 @@ final class HistoryStore {
         return contents.filter { $0.pathExtension == "jsonl" }.map { ($0, mtime($0) ?? .distantPast) }
     }
 
-    /// Pulls cwd, title and first prompt out of a transcript's head and tail chunks.
+    /// An entry read from a transcript's head and tail chunks only.
     static func parse(_ url: URL, mtime: Date) -> HistoryEntry? {
         let id = url.deletingPathExtension().lastPathComponent
         let head = Transcript.head(url)

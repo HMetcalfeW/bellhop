@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
-# Create (or with --remove, delete) a stable local code-signing identity for Bellhop.
+# Create (or with --remove, delete) a stable local code-signing identity for Bellhop. An ad-hoc signature's
+# designated requirement changes on every rebuild, so TCC (Automation) grants would not stick.
 #
-# Why: ad-hoc signing makes the designated requirement a cdhash, which changes on every
-# rebuild, so TCC (Automation) grants don't stick. A self-signed identity gives the
-# requirement `identifier "dev.bellhop.app" and certificate leaf = H"<cert hash>"`, which
-# is the same for every build.
-#
-# Everything lives in a dedicated keychain so the login keychain is never touched.
-#
-# Trade-off: an identity that scripts can sign with unattended can be used by any process running
-# as you. A binary signed with it is treated by macOS as Bellhop and inherits whatever you granted
-# Bellhop. So the key stays in its own keychain, the certificate is trusted for code signing in the
-# user domain only, it means nothing on any other Mac, and release builds never use it (they sign
-# with a Developer ID, see scripts/release.sh).
+# Trade-off: any process running as you can sign with this identity, and macOS then treats that binary as
+# Bellhop, with what you granted it. So the key stays in its own keychain (never the login keychain), trust
+# is for code signing in the user domain only, it means nothing on another Mac, and releases never use it.
 #
 # Env overrides (mainly for testing):
 #   BELLHOP_SIGN_KEYCHAIN  keychain path   (default ~/Library/Keychains/bellhop-signing.keychain-db)

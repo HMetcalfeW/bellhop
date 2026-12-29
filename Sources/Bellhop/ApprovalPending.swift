@@ -1,9 +1,8 @@
 import Foundation
 
-// The pending table of the approval path.
-// A value type with no I/O and no tasks: every time is a parameter, and every check of a reply is
-// `ReplyVerifier.check`. The table only keeps the books around it: single use, expiry, strikes,
-// at most one acknowledgement per request id, and the flood window.
+// The approval path's pending table. No I/O or tasks: times are parameters and every reply check
+// is `ReplyVerifier.check`. The table keeps single use, expiry, strikes, at most one
+// acknowledgement per request id, and the flood window.
 
 struct ApprovalPending {
     /// What the audit log needs about a request, and nothing the phone signed.

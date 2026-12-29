@@ -5,8 +5,8 @@ import Foundation
 enum ModelNames {
     private static let families: Set<String> = ["opus", "sonnet", "haiku", "fable"]
 
-    /// "claude-sonnet-5-5" -> "Sonnet 5.5"; a bare alias ("opus") is capitalized; any other id is
-    /// shown trimmed and unchanged ("gpt-6.2-sol"); blank or nil is nil.
+    /// A Claude model id or bare alias as a display name. Any other id comes back trimmed and
+    /// unchanged. Blank or nil is nil.
     static func display(_ id: String?) -> String? {
         guard let raw = id?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         let lower = raw.lowercased()
@@ -30,8 +30,6 @@ enum ModelNames {
 }
 
 enum Harness {
-    /// Which harness runs a session: Claude Code, Antigravity CLI, or Codex as the terminal client,
-    /// the VS Code extension, or (origin not known) plain "Codex".
     static func label(agent: String, origin: CodexOrigin) -> String {
         switch agent {
         case "claude": return "Claude Code"

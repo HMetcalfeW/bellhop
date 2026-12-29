@@ -6,8 +6,8 @@ enum IslandGradient {
         case list, peek, notch
     }
 
-    /// Geometry stays in points. A request also records the destination scale so moving to a
-    /// different display can replace the image without changing layout.
+    /// Geometry is in points. The destination scale is recorded so a move to another
+    /// display replaces the image.
     struct Request: Hashable, Sendable {
         let width: Double
         let height: Double
@@ -100,8 +100,7 @@ enum IslandGradient {
         UInt8(min(max(channel, 0), 255).rounded(.toNearestOrEven))
     }
 
-    // Separable parts of the approved renderField study. Keeping the curved profiles in points
-    // preserves the thin fold and rim at every destination scale.
+    // Terms that depend only on the column. Curved profiles in points keep the thin fold and rim at every scale.
     private struct Column {
         let u, side, cornerRun, spread, wing, crest, glare: Double
         let base, light, shadow, far, top, fan, mistBase, mistLight, mistShadow, corridor: Double
@@ -188,7 +187,7 @@ enum IslandGradient {
                 guard !Task.isCancelled else { return false }
                 let row = Row(y: y, request: request)
                 for column in columns {
-                    // Fixed one-level dither matches the study and keeps stationary frames identical.
+                    // A fixed one-level dither keeps stationary frames identical.
                     seed = seed &* 1_664_525 &+ 1_013_904_223
                     let dither = Double(seed >> 8) / 16_777_216 - 0.5
                     let color = sample(column, row, dither: dither)

@@ -1,8 +1,8 @@
 import CoreGraphics
 import SwiftUI
 
-// Classic uses flat black, with text in white at four levels. State colour belongs to the state
-// dots, short status labels on gradient rows, the count in the collapsed island and the amber decision bell:
+// Classic is flat black with white text at four levels. State colour belongs to the state dots, short
+// status labels on gradient rows, the count in the collapsed island and the amber decision bell:
 //
 //   needs you  amber   · you have a decision to make
 //   your turn  green   · the agent is done and waiting for you
@@ -12,8 +12,7 @@ import SwiftUI
 //
 // Opt-in island backdrops, palette samples, settings root tiles and provider icons may also use hue.
 //
-// Every colour, level and fill lives here. No other file but Snapshot contains a hex literal or a
-// white opacity.
+// Add new colours, text levels and fills here, not in a view.
 
 extension Color {
     init(hex: String) {
@@ -28,10 +27,9 @@ extension Color {
     }
 }
 
-/// White at one of the four text levels. Views use the increased opacity when Increase Contrast
-/// is on. Otherwise, an active gradient uses the gradient opacity when set, with `nil` falling
-/// back to normal. A Canvas or Core Animation layer uses `color(increased:)` or
-/// `hexOnBlack(increased:)` directly.
+/// White at one of the four levels. Views take `increased` under Increase Contrast. Otherwise over a
+/// gradient they use `gradient`, or `normal` when it is nil. A Canvas or layer calls
+/// `color(increased:)` or `hexOnBlack(increased:)`.
 struct TextLevel: ShapeStyle {
     let normal: Double
     let increased: Double
@@ -55,8 +53,7 @@ struct TextLevel: ShapeStyle {
     }
 }
 
-/// A fill with its own Increase Contrast value. Views use it as a `ShapeStyle`; a Canvas picks
-/// `color(increased:)` itself.
+/// A fill with its own Increase Contrast value. A Canvas picks `color(increased:)` itself.
 struct ContrastFill: ShapeStyle {
     let normal: Color
     let increased: Color
@@ -141,8 +138,7 @@ enum Theme {
     static let glanceTitle = TextLevel(normal: text1.normal, increased: text1.increased, gradient: 0.90)
     static let glanceActivity = TextLevel(normal: text2.normal, increased: text2.increased, gradient: 0.75)
     static let glanceMetadata = TextLevel(normal: text3.normal, increased: text3.increased, gradient: 0.70)
-    /// A field's name on the approval card. On a gradient `text2` is too close to the request's own
-    /// text to tell the two apart.
+    /// A field name on the approval card: on a gradient `text2` is too close to the request's own text.
     static let approvalFieldName = TextLevel(normal: text2.normal, increased: text2.increased, gradient: text3.gradient)
     /// Never text: the peek fuse, waveform bars outside the clip window.
     static let text4 = TextLevel(normal: 0.28, increased: 0.46, gradient: nil)
@@ -150,26 +146,23 @@ enum Theme {
 
     /// Hover and keyboard highlight: one step over whatever surface the row sits on.
     static let fillHover = Color.white.opacity(0.06)
-    /// The settings group's surface on black (`#1C1C1E`, iOS's dark grouped cell). Also the text
-    /// field, the segmented track, the header discs, a button on black and the fallback icon tile.
+    /// The settings group's surface on black (`#1C1C1E`), shared by other raised controls there.
     static let fillRaisedHex = "1C1C1E"
     static let fillRaised = Color(hex: fillRaisedHex)
     static let islandGradientSettingsGroup = fillRaised.opacity(0.78)
-    /// The overview strip's viewport. Controls on a group use `fillControl` instead, because
-    /// `#2C2C2E` disappears on a group.
+    /// The overview strip's viewport. On a group use `fillControl`, since `#2C2C2E` disappears there.
     static let fillStrong = Color(hex: "2C2C2E")
     /// The clip window over the waveform.
     static let fillWindow = Color.white.opacity(0.10)
     /// Between rows of a group; one step brighter under Increase Contrast.
     static let hairline = ContrastFill(normal: .white.opacity(0.10), increased: .white.opacity(0.20))
 
-    /// One step above a group, as the group is above black: the off switch's track, the selected
-    /// segment, a key cap, the slider track and a button inside a group.
+    /// One step above a group: off switch track, selected segment, key cap, slider track, group button.
     static let fillControl = ContrastFill(normal: Color(hex: fillControlHex), increased: Color(hex: fillControlIncreasedHex))
     static let fillControlHex = "3A3A3C"
     static let fillControlIncreasedHex = "48484A"
-    /// The on switch's track: graphite, with a white knob. The same under Increase Contrast, where
-    /// a lighter track would cost the knob its contrast.
+    /// Graphite under a white knob. The same under Increase Contrast, where a lighter track
+    /// would cost contrast.
     static let fillSwitchOnHex = "8E8E93"
     static let fillSwitchOn = Color(hex: fillSwitchOnHex)
     /// The switch's knob, on and off.
@@ -177,9 +170,8 @@ enum Theme {
     /// A fallback glyph's tile inside a group.
     static let fillTileHex = "636366"
     static let fillTile = Color(hex: fillTileHex)
-    /// The approval card's Deny button: a step above `fillControl` so it reads as a live control
-    /// beside the card's quiet text link, and one step brighter again under Increase Contrast
-    /// (white text on it stays above 4.5:1).
+    /// Deny: above `fillControl`, so it reads as live beside the quiet text link, and brighter under
+    /// Increase Contrast (white text on it stays above 4.5:1).
     static let fillDeny = ContrastFill(normal: Color(hex: fillTileHex), increased: Color(hex: fillDenyIncreasedHex))
     static let fillDenyIncreasedHex = "727276"
 

@@ -1,15 +1,13 @@
 import Foundation
 
-/// How an agent's native hook payload becomes the event Bellhop sends and spools. The canonical
-/// form is Claude Code's hook schema v1; a dialect only maps into it, then every agent shares the
-/// trimming and the spool rule.
+/// Maps an agent's hook payload to the canonical form, Claude Code's hook schema v1. Trimming and the
+/// spool rule are then shared.
 public enum HookDialect: Equatable, Sendable {
     /// Claude Code's hook schema v1: the canonical form. Codex writes it too.
     case claudeV1
     /// Antigravity CLI's hooks: camelCase protojson payloads that need mapping, and a reply on stdout.
     case agy
 
-    /// Nil for an agent Bellhop has no hook dialect for.
     public static func of(_ agent: AgentID) -> HookDialect? {
         switch agent {
         case .claude, .codex: .claudeV1
@@ -18,8 +16,7 @@ public enum HookDialect: Equatable, Sendable {
         }
     }
 
-    /// The native payload as a canonical v1 event, trimmed for the wire and the spool. Nil drops the
-    /// event: nothing is sent and nothing is spooled. `.claudeV1` never drops.
+    /// Nil drops the event, neither sent nor spooled. `.claudeV1` never drops.
     public func event(from payload: [String: Any]) -> [String: Any]? {
         canonical(payload).map(Self.trimmed)
     }
@@ -30,11 +27,9 @@ public enum HookDialect: Equatable, Sendable {
         return (Self.trimmed(event), Self.wholeQuestionEllipses(in: event))
     }
 
-    /// What the hook prints on stdout for this native payload, or nil to print nothing. Antigravity
-    /// parses stdout as JSON and treats `{}` on a decision-bearing event as an allow, so only the
-    /// events hooks.md lists as non-deciding get a reply; `PreToolUse` and any name Bellhop does not
-    /// know get no output at all (an empty reply fails open and leaves its own prompt in place).
-    /// Claude can add hook stdout to the model's context, so it gets none.
+    /// Stdout for this payload. Antigravity reads `{}` on a deciding event as an allow, so only events
+    /// hooks.md lists as non-deciding get one. `PreToolUse` and unknown names get nothing, which leaves
+    /// Antigravity's own prompt. Claude can add hook output to the model's context, so it gets none.
     public func reply(to payload: [String: Any]) -> String? {
         switch self {
         case .claudeV1: nil
@@ -46,14 +41,11 @@ public enum HookDialect: Equatable, Sendable {
         }
     }
 
-    /// What to do with the spool file of one event.
     public enum Spool: Equatable, Sendable {
         case write(String), remove(String), skip
     }
 
-    /// The spool file an event writes or removes, by its canonical `session_id` and `hook_event_name`.
-    /// An id that is not a plain name (separators, dots, spaces) gets no file, so it cannot leave the
-    /// spool directory.
+    /// An id that is not a plain name gets no file, so it cannot leave the spool directory.
     public static func spool(for event: [String: Any]) -> Spool {
         let id = event["session_id"] as? String ?? ""
         guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
@@ -73,14 +65,11 @@ public enum HookDialect: Equatable, Sendable {
 
     // MARK: Antigravity
 
-    /// An allowlist mapping: only the fields below reach the canonical event, so transcript paths,
-    /// workspace lists and counters never leave the agy process's payload.
+    /// An allowlist, so transcript paths, workspace lists and counters never leave agy's payload.
     private static func agyEvent(_ payload: [String: Any]) -> [String: Any]? {
         guard let id = payload["conversationId"] as? String, !id.isEmpty else { return nil }
-        // A subagent conversation emits its own SessionStart, PreInvocation and Stop, with its own
-        // conversationId and the parent's conversationId as rootConversationId (observed live); a row
-        // for it would be wrong. hooks.md's common fields do not list the field; the name is the
-        // protojson spelling.
+        // A subagent conversation sends its own events, with the parent's id as `rootConversationId` (observed
+        // live, not in hooks.md's common fields). It must not get a row.
         if let root = payload["rootConversationId"] as? String, !root.isEmpty, root != id { return nil }
         guard let name = payload["hookEventName"] as? String else { return nil }
 
@@ -117,10 +106,9 @@ public enum HookDialect: Equatable, Sendable {
             case "USER_CANCELED":
                 event["hook_event_name"] = "Interrupt"
             default:
-                // Antigravity ends the main loop while a subagent or background command still runs and
-                // wakes the agent again when it finishes; only the last Stop reports fullyIdle true. A
-                // background process that never ends (a dev server) keeps the row working until it ends
-                // or the session process exits. An absent or non-boolean value keeps the Stop.
+                // Antigravity stops its main loop while a subagent or background command runs, and only the
+                // last Stop has fullyIdle true. So a dev server keeps the row working until it or the session
+                // exits. An absent or non-boolean value keeps the Stop.
                 if isFalse(payload["fullyIdle"]) { return nil }
                 event["hook_event_name"] = "Stop"
             }
@@ -136,7 +124,6 @@ public enum HookDialect: Equatable, Sendable {
         return number.doubleValue == 0
     }
 
-    /// True only for a JSON boolean false; the number 0 and the string "false" are not.
     private static func isFalse(_ value: Any?) -> Bool {
         guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
         return !number.boolValue
@@ -217,24 +204,18 @@ public enum HookDialect: Equatable, Sendable {
         return event
     }
 
-    /// Set to true on the event when the full final message held a secret and the hook cut it; absent
-    /// otherwise. It carries a verdict only, never any text.
+    /// True only when a cut final message held a secret or was too long to scan, else absent. A verdict, never text.
     public static let hadSecretKey = "last_assistant_message_had_secret"
 
-    /// The links of the pull requests a finished command opened, one to five strings; absent when there
-    /// are none. It carries links only, never other text of the command's output.
+    /// One to five links of the pull requests a command opened, never other output. Absent when none.
     public static let openedPullRequestsKey = "opened_pull_requests"
 
-    /// The most UTF-16 units of a final message the hook scans, the unit the pattern engine works in. The hook
-    /// has three seconds before its alarm ends it without sending anything. Scanning stops at the first
-    /// match, so the cost is that of a message with no secret. Measured on the release build at 200,000 units,
-    /// the slowest messages found take 0.35 s (a run of `A=`) and ordinary, accented, CJK, emoji and
-    /// combining-mark text 0.03 to 0.13 s, linear in length. Adding the slowest message for each rule
-    /// together, which no single message can reach, gives about 1 s at this limit. A message past it is not
-    /// scanned and counts as holding a secret, which only costs the model summary for a message of that size.
-    ///
-    /// The limit must also stay under about 350,000 units: past roughly 380,000 name characters in a row the
-    /// key-and-value rule's lookahead runs out of engine stack and quietly finds nothing.
+    /// The most UTF-16 units (the pattern engine's unit) of a final message the hook scans. A longer one
+    /// counts as holding a secret, which only costs its model summary. Measured on the release build, cost is
+    /// linear: at this limit the slowest message found takes 0.35 s, and every rule's worst case added
+    /// together about 1 s, inside the hook's 3-second alarm, after which it sends nothing. Stay under about
+    /// 350,000: past roughly 380,000 name characters in a row, the key-and-value rule's lookahead runs out of
+    /// engine stack and silently finds nothing.
     static let judgeLimit = 200_000
 
     /// Judged as the app judges text (`Redactor.prepared`), so a secret split by a zero-width character or a

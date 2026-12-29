@@ -25,9 +25,8 @@ enum ShellLiveness {
         var startedAt: Date?
     }
 
-    /// The one owner that could have launched a process started at `startedAt` (nil: unknown), else
-    /// nil. An agent that started after the process cannot have launched it, and a guess between two
-    /// candidates would be a coin toss.
+    /// The one owner that could have launched a process started at `startedAt` (nil: unknown). nil when none or
+    /// several could have: an agent that started later cannot have, and two candidates would be a guess.
     static func owner(among owners: [Owner], startedAt: Date?) -> String? {
         let eligible = owners.filter { owner in
             guard let started = startedAt, let agentStart = owner.startedAt else { return true }
@@ -65,10 +64,10 @@ enum ShellLiveness {
         return probe(shell.command).map { commandLine.contains($0) } == true
     }
 
-    /// Background shells found running that no hook announced: a turn ended, so a Claude command
-    /// shell still under the session is background work, unless it is a running subagent's last
-    /// `foreground` Bash call (whole text). Only one started within `within` of `now` and that no `known` shell
-    /// already covers. Each is put down to its `owner(among:startedAt:)`, and holds only with one.
+    /// After a turn ends, a Claude command shell still under the session is background work no hook announced,
+    /// unless it is a running subagent's last `foreground` Bash call (whole text). Returns only shells started
+    /// within `within` of `now` and not already `known`. Each is given its `owner(among:startedAt:)`. One with
+    /// no owner is listed with `holds` false.
     static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owners: [Owner],
                          foreground: Set<String> = [], now: Date, within: TimeInterval) -> [BackgroundShell] {
         var found: [BackgroundShell] = []
