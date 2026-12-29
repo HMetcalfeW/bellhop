@@ -1,7 +1,8 @@
 import CoreFoundation
 import Foundation
 
-// In-memory projection of the existing Codex usage helper's stdout.
+// The result of one idle quota check. `bellhop-hook codex-usage` writes it to stdout, and the app
+// keeps it in memory only.
 package struct IdleUsageReply: Codable {
     private let windows: [LimitWindow]
     private let seenAt: Date

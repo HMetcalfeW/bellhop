@@ -12,12 +12,13 @@ protocol MusicLibraryReading {
 }
 
 enum MusicLibraryError: Error, Equatable {
-    /// The running bundle has no `NSAppleMusicUsageDescription`: reading would be a privacy leak.
+    /// No `NSAppleMusicUsageDescription` in the bundle: macOS kills a process that reads
+    /// the library without it.
     case needsBundle
 }
 
-/// Browses the user's Music library. Reads only when the tab asks (`access()`), never in bulk
-/// at launch, and never sends anything anywhere.
+/// Reads only when the tab asks (`access()`), never in bulk at launch, and never
+/// sends anything anywhere.
 final class MusicLibrary: SongLibrary {
     static let needsBundleMessage = "Run the bundled Bellhop app to browse your library"
     static let deniedMessage = "Bellhop can't read your Music library. Allow it in Privacy & Security > Media & Apple Music."
@@ -109,8 +110,8 @@ struct RawMusicPlaylist {
 }
 
 enum MusicSnapshotBuilder {
-    /// Songs only (cloud-only included: the audio never comes from the file), sorted by title;
-    /// playlists other than the primary library and folders, each keeping its own order.
+    /// Cloud-only songs are kept, and use Apple's preview. The playlists do not include the
+    /// primary library or folders.
     static func build(items: [RawMusicItem], playlists: [RawMusicPlaylist]) -> MusicSnapshot {
         let songs = items.filter { $0.isSong && !$0.title.isEmpty }.map { item -> LibrarySong in
             LibrarySong(id: item.id, title: item.title, artist: item.artist ?? "",

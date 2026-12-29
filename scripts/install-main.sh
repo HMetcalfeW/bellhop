@@ -2,17 +2,14 @@
 # Install origin/main on this Mac, from the shared detached install worktree.
 #   scripts/install-main.sh [--force] [--require-ancestor SHA]
 #
-# Steps: acquire the install-main lock; fetch origin/main; verify --require-ancestor (if given) and
-# refuse if the build installed last is not an ancestor of origin/main (installing would drop fixes
-# the Mac already has) unless --force; move the install worktree to origin/main; run
-# scripts/build.sh install (which stages and verifies a copy, stops Bellhop, swaps it into
-# ~/Applications/Bellhop.app and restores the old app if anything fails); roll back the install
-# worktree if the build fails; record the installed SHA; fast-forward the main checkout when it is
-# clean and on main; emit `installed_sha=<40-hex>` inside the lock.
-# Host only: it replaces and relaunches the user's running app.
-# The everyday app on the dev Mac is this source build in ~/Applications; the Homebrew cask copy is not used.
-# Env: BELLHOP_INSTALL_WORKTREE (default: <main checkout>-worktrees/install-main)
-#      BELLHOP_OTHER_APP (default /Applications/Bellhop.app): a second copy to warn about
+# Moves that worktree to origin/main and runs `scripts/build.sh install` there, which restores the old app if
+# anything fails. A failed build also puts the worktree back, or removes it if this run created it. On success it
+# records the installed SHA, fast-forwards a clean main checkout that is on main and prints
+# `installed_sha=<40-hex>` under the lock.
+# Refuses if the last installed build is not on origin/main, because installing would drop fixes the Mac has.
+# --force skips that check, never --require-ancestor. Host only: it relaunches the user's running app.
+# Env: BELLHOP_INSTALL_WORKTREE (default <main checkout>-worktrees/install-main) and BELLHOP_OTHER_APP
+# (default /Applications/Bellhop.app), a second copy to warn about.
 set -euo pipefail
 
 if [ -n "${CODEX_SANDBOX:-}" ]; then
@@ -87,8 +84,7 @@ if [ "$wt" = / ] || [ "$wt" = "$main" ]; then
   echo "error: invalid BELLHOP_INSTALL_WORKTREE: ${BELLHOP_INSTALL_WORKTREE:-}" >&2
   exit 2
 fi
-# Separate from build.sh's ~/Applications/.bellhop-install.lock so install-main serializes
-# checkout, build and receipt emission without colliding with or deadlocking build.sh install.
+# Not build.sh's install lock, which the `build.sh install` below takes itself.
 LOCK="$lock_parent/.${wt_name}.lock"
 STATE_FILE="$lock_parent/.${wt_name}.installed-sha"
 
@@ -133,8 +129,8 @@ lock_holder_alive() {
   esac
 }
 
-# Serialize checkout, build and receipt emission on $wt. The lock holds its owner's pid so a lock
-# left by a killed run can be distinguished from a live one and taken over atomically by rename.
+# The lock holds its owner's pid, so a killed run's lock can be told from a live one and taken over by an
+# atomic rename.
 acquire_lock() {
   local holder moved
   mkdir -p "$lock_parent"
@@ -176,8 +172,7 @@ if ! [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 
-# --force relaxes only the previously installed ancestry guard; an explicit --require-ancestor
-# always remains enforced.
+# --force never relaxes an explicit --require-ancestor.
 if [ -n "$require_ancestor" ]; then
   req_commit="$(git -C "$main" rev-parse --verify --quiet "${require_ancestor}^{commit}" 2>/dev/null)" || {
     echo "Required ancestor $require_ancestor is not a known commit." >&2
@@ -189,8 +184,7 @@ if [ -n "$require_ancestor" ]; then
   fi
 fi
 
-# Enforce the recorded installed SHA guard regardless of whether $wt still exists on disk, and
-# fail closed if an existing state file cannot be read or does not contain a known commit SHA.
+# Applies even if $wt is gone, and fails closed on a state file that cannot be read or names no known commit.
 if [ -z "$force" ] && { [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; }; then
   recorded="$(cat "$STATE_FILE" 2>/dev/null)" || {
     echo "Previously installed build state $STATE_FILE could not be read. Use --force to install anyway." >&2

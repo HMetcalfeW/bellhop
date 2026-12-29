@@ -5,10 +5,9 @@ import Foundation
 
 enum StatusLineState: Int32 { case installed, absent, custom, unavailable }
 
-/// What Claude Code's and Antigravity's usage status lines share: the capture that records a usage
-/// reading, and the install, status and uninstall of the `statusLine` key in the agent's settings
-/// file. A settings file is the user's: only that key changes, a backup comes first, and another
-/// status line is never replaced.
+/// The usage status lines of Claude Code and Antigravity: capture, install, status and uninstall. In
+/// the user's settings only `statusLine` changes value, though the file is written again, so layout
+/// and key order change. A backup comes first, and another status line is never replaced.
 struct StatusLineTap {
     /// The hook subcommand the status line runs, and the agent name in the usage ping and file name.
     let argument: String

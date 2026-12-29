@@ -1,9 +1,7 @@
 name: Lint
 
-# Cheap static checks on a Linux runner: shellcheck, actionlint, the banned-content scan, and the
-# tests of those checks (the `portable` stages of scripts/test.sh, which the macOS jobs leave out).
-# This job runs on every PR, and the macOS jobs behind "Swift and hook tests" on every PR that changes
-# more than docs.
+# Cheap checks on Linux for every PR: shellcheck, actionlint, the banned-content scan and
+# `scripts/test.sh portable`, which the macOS jobs leave out.
 on:
   pull_request:
     branches: [main]
@@ -27,9 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install shellcheck and actionlint
-        # Pinned releases, each verified against a sha256 recorded here. The hashes match the
-        # digests GitHub publishes for the release assets. To bump a tool, change the version and
-        # the hash together.
+        # Releases are pinned by the sha256 GitHub publishes. Bump the version and the hash together.
         shell: bash
         env:
           SHELLCHECK_VERSION: v0.12.0
@@ -65,12 +61,10 @@ jobs:
         shell: bash
         run: actionlint
       - name: Banned content
-        # Runs even if an earlier check failed, so each reports on its own; the job still fails if any does.
         if: ${{ !cancelled() }}
         shell: bash
         run: scripts/check-banned.sh
       - name: Tests of the checks
-        # Runs even if an earlier check failed, so each reports on its own; the job still fails if any does.
         if: ${{ !cancelled() }}
         shell: bash
         run: scripts/test.sh portable

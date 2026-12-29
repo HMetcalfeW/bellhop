@@ -1,12 +1,10 @@
 import Darwin
 
-/// A `sockaddr_un` for a filesystem path, built once for the app's two listeners and the hook's
-/// client. `sun_path` is a short fixed buffer, so a path that does not fit with its terminating NUL
-/// has no address: a truncated one would bind or connect somewhere else.
+/// A path that does not fit `sun_path` with its NUL has no address: truncated, it
+/// would bind or connect somewhere else.
 public struct UnixSocketAddress {
     private let storage: sockaddr_un
 
-    /// The longest path, in bytes, that fits.
     public static var maxPathBytes: Int { MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1 }
 
     public init?(path: String) {
@@ -21,12 +19,12 @@ public struct UnixSocketAddress {
         storage = addr
     }
 
-    /// `bind(2)` on `fd`; returns its result, with `errno` as the call left it.
+    /// Leaves `errno` as `bind(2)` set it.
     public func bind(_ fd: Int32) -> Int32 {
         withSockaddr { Darwin.bind(fd, $0, $1) }
     }
 
-    /// `connect(2)` on `fd`; returns its result, with `errno` as the call left it.
+    /// Leaves `errno` as `connect(2)` set it.
     public func connect(_ fd: Int32) -> Int32 {
         withSockaddr { Darwin.connect(fd, $0, $1) }
     }

@@ -1,14 +1,13 @@
 import AppKit
 import Foundation
 
-// The smart text service: it watches live session events, decides when a title or a finished-turn
-// line is worth a request, runs the request through the chosen provider under the limits, and
-// writes the result back to the store. It owns the cache, the daily counter, the breaker and the
-// hard stops.
+// Watches live session events, decides when a title or a finished-turn line is worth a request, runs it through
+// the chosen provider under the limits and writes the result to the store. Owns the cache, the daily counter,
+// the breaker and the hard stops.
 //
-// Nothing here reads the clock, the Keychain or the network directly: the clock, the secret store,
-// the transport, the classifier factory, the system model, the clipboard and the delayed call are
-// all injected, so a test drives every rule without waiting. Nothing here logs or stores a prompt, a reply or a key.
+// The clock, Keychain, network, model and clipboard are injected, so a test drives every rule without waiting.
+// Nothing here logs a prompt, a reply or a key, or stores a prompt. A key is stored only in the Keychain item
+// (the preferences keep its last four characters), and `smart-titles.json` holds only titles and counters.
 
 /// What the live classifier is built from, read from the preferences at the moment a request starts.
 struct SmartClassifierConfig {
@@ -185,7 +184,6 @@ final class SmartTextService {
     /// A Send Test Request that waits for the one slot a provider that answers one request at a time has.
     private var slotWaiters: [CheckedContinuation<Void, Never>] = []
 
-    /// A Send Test Request is parked until the provider's slot frees.
     var testWaitsForSlot: Bool { !slotWaiters.isEmpty }
 
     private var refusal: Refusal?
@@ -257,13 +255,11 @@ final class SmartTextService {
         return state
     }
 
-    /// The Settings root row's value.
     var status: SmartLine { SmartCopy.rootValue(settingsState) }
 
     /// Requests sent today, tests included.
     var requestsToday: Int { dayString() == usageDay ? usageCount : 0 }
 
-    /// Requests waiting for a free slot.
     var waitingCount: Int { waiting.count }
 
     var cachedResults: Int { cache.count }
@@ -495,8 +491,8 @@ final class SmartTextService {
 
     // MARK: Live events
 
-    /// A live hook event reached the store. Replay at launch never comes here. A session Bellhop's own
-    /// classifier command started is nobody's work to name or sum up.
+    /// Live hook events only, never the replay at launch. A session Bellhop's own classifier command started
+    /// is not named or summed up.
     func sessionEvent(_ session: AgentSession, _ event: String) {
         guard !session.classifierRun, prefs.provider != .off else { return }
         dropTitleOvertakenByAuthored(session)
@@ -521,9 +517,8 @@ final class SmartTextService {
         }
     }
 
-    /// The user renamed the session, or the agent named it (a Claude `ai-title`, a Codex thread name), after
-    /// a smart title was written: that title wins for good, so the cached one must not come back through
-    /// Recents.
+    /// A name from the user or the agent (a Claude `ai-title`, a Codex thread name) wins for good, so the
+    /// cached smart title is dropped and cannot come back through Recents.
     private func dropTitleOvertakenByAuthored(_ session: AgentSession) {
         guard !Self.isUntitled(session), titles[session.id] != nil else { return }
         titles[session.id] = nil
@@ -732,11 +727,11 @@ final class SmartTextService {
         if taskRuns[other]?.command == command { taskRuns[other]?.otherSucceeded = true }
     }
 
-    /// A hard stop holds until the key, model or command changes or a test passes. Anything else
-    /// counts toward the breaker, which pauses requests for five minutes after three in a row. A
-    /// command that fails one task three times while the other task has worked loses only that task.
-    /// A failed test has no task: it counts toward the run and nothing else. A pause or a hard stop ends the
-    /// per-task counts too: they must not outlive the failures that made them.
+    /// A hard stop holds until the key, model, command or provider changes or a test passes. Other failures count
+    /// toward the breaker: three in a row pause requests for five minutes. A command failing one task three times
+    /// while the other has worked loses only that task. A failed test has no task, so it counts only toward the
+    /// three in a row. A pause or a hard stop ends the per-task counts, which must not outlive the failures behind
+    /// them.
     private func record(_ failure: SmartFailure, for task: SmartTask? = nil, command: CommandStamp? = nil) {
         if failure.isHardStop {
             setHardStop(failure)
@@ -752,8 +747,8 @@ final class SmartTextService {
         waiting.removeAll()
     }
 
-    /// A refusal is not replaced by the reply to a request already sent: the key would be read again, and
-    /// macOS would ask again.
+    /// A Keychain refusal is not replaced by the reply to a request already sent: the key would be read again,
+    /// and macOS would ask again.
     private func setHardStop(_ failure: SmartFailure) {
         guard hardStop != .keyAccessDenied else { return }
         hardStop = failure

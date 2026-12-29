@@ -1,28 +1,19 @@
 import Foundation
 
-// Codex's app-server replies, projected onto the catalog. Pure: parsed replies in,
-// a `HarnessSnapshot` out. No file is opened and no process started; the RPC calls belong to the hook.
+// Codex app-server replies in, a `HarnessSnapshot` out. No files or processes.
 //
-// A `config/read` reply carries MCP server `env` and headers, instructions and provider definitions.
-// This code reads only the paths the catalog names, and a `presence` or `count` row yields `.present`
-// or `.count` and never the value. Nothing else from a reply is held, so there is nothing to leak.
+// A `config/read` reply carries secrets (MCP `env` and headers, instructions, providers). Only the
+// catalog's paths are taken from it, and `presence` and `count` rows never keep the value.
 
 public enum CodexConfigProjection {
-    /// `configRead`: the `result` of `config/read` called with `includeLayers`. `models`: the `data`
-    /// of `model/list`, or empty. `profiles`: the `data` of `permissionProfile/list`, or empty.
-    /// `requirements`: the `result` of `configRequirements/read`, or nil when the call failed, which
-    /// makes the snapshot blind to "requirements": no answer is not "there are none". A
-    /// dictionary with no `requirements` member is taken as the requirements object itself, so a
-    /// caller that unwraps the reply cannot silently drop the restrictions. `fileNames`: names found
-    /// in a folder of the Codex home, keyed by the directory the catalog row names (`agents`,
-    /// `rules`); the hook lists them and this code opens nothing.
+    /// `configRead` is `config/read` with `includeLayers`, and `models` and `profiles` are the `data` of
+    /// their list calls. Nil `requirements` (a failed call) makes the snapshot blind to them, which is not
+    /// "none". A dictionary without a `requirements` member is read as that object, so unwrapping cannot
+    /// drop the restrictions. `fileNames` is keyed by the row's folder (`agents`, `rules`).
     ///
-    /// Nil when `configRead` is not the documented shape, including a `user` layer or origin that
-    /// carries a profile: Bellhop's app-server never gets `--profile`, so Codex reports none (exit 5).
-    ///
-    /// Encodings a reader of the snapshot needs: an `enabledMembers` row is a `.list` of
-    /// `"on:<name>"` and `"off:<name>"`; a granular `approval_policy` reads `.string("granular")`;
-    /// `tui.notifications` set to a list of events reads `.list`.
+    /// Nil for an unknown shape, including a profile on a `user` layer or origin, which Bellhop never asks
+    /// for (exit 5). `enabledMembers` readings are `"on:<name>"` or `"off:<name>"`, and a granular
+    /// `approval_policy` reads "granular".
     public static func snapshot(configRead: [String: Any], models: [[String: Any]], profiles: [[String: Any]],
                                 requirements: [String: Any]?, fileNames: [String: [String]],
                                 cwd: String?, fileExists: (String) -> Bool = { _ in true }) -> HarnessSnapshot? {
@@ -41,10 +32,8 @@ public enum CodexConfigProjection {
             blind: requirements == nil ? ["requirements"] : [])
     }
 
-    /// What a Codex home that does not exist reads as: its `config.toml` is missing and nothing is
-    /// set. Starting `codex app-server` would create the home and its databases, so the hook builds
-    /// this instead when it finds no home folder. No system or managed layer and no requirements were
-    /// asked for, so the snapshot says it is blind to "managed", which covers the requirements too.
+    /// For a missing Codex home, which starting the app-server would create. Nothing was asked, so the
+    /// snapshot is blind to "managed", which covers requirements too.
     public static func notSetUp(userFile: String, cwd: String?) -> HarnessSnapshot {
         let empty: [String: Any] = ["config": [String: Any](), "origins": [String: Any]()]
         var result = snapshot(configRead: empty, models: [], profiles: [], requirements: nil,
@@ -102,9 +91,8 @@ public enum CodexConfigProjection {
                               allowed: boolean(entry["allowed"]) == true)
     }
 
-    /// Only the four allow-lists are copied. A wrongly typed list reads as an empty one, which allows
-    /// nothing, so a reply Bellhop misreads restricts more and never less. With none of the four set
-    /// there is nothing to apply, and the result is nil.
+    /// Only the four allow-lists are copied. If none is set, the result is nil. A wrongly typed list reads as
+    /// empty, which allows nothing.
     private static func requirements(_ reply: [String: Any]) -> HarnessRequirements? {
         let object: Any? = reply.keys.contains("requirements") ? reply["requirements"] : reply
         guard let object = object as? [String: Any] else { return nil }
@@ -145,7 +133,7 @@ private struct Source {
     let layer: HarnessLayer?
     let file: String?
 
-    /// Each layer name maps to one `HarnessLayer`. A `user` name with a profile is refused: Bellhop never passes `--profile`.
+    /// A `user` name with a profile is refused: Bellhop never passes `--profile`.
     init(_ name: Any?) throws {
         guard let name = name as? [String: Any], let type = name["type"] as? String else { throw NotUnderstood() }
         func file(_ key: String) throws -> String {
@@ -208,8 +196,6 @@ private struct Reply {
         return user?.version.map(CodexConfigProjection.clean) ?? ""
     }
 
-    /// The layers that have a file, as `files`. A layer with a `disabledReason` is listed as disabled;
-    /// otherwise a file that is not there is "missing".
     func files(fileExists: (String) -> Bool) -> [HarnessFile] {
         layers.compactMap { layer in
             guard let kind = layer.source.layer, let path = layer.source.file, path.hasPrefix("/") else { return nil }
@@ -295,8 +281,7 @@ private struct Reply {
 
     private enum Origin { case layer(HarnessLayer), defaults, unknown }
 
-    /// The layer `origins` names for the path, or for the longest prefix of it that has an entry.
-    /// `origins` has one entry per leaf, so a path that is a table has none and is `.unknown`.
+    /// Uses the longest prefix with an entry. `origins` lists leaves only, so a table path is `.unknown`.
     private func origin(of path: [HarnessPathPart], instance: String?) throws -> Origin {
         var keys = path.map { part -> String in
             switch part {

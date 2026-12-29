@@ -2,11 +2,10 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// `bellhop-hook await` and `bellhop-hook codex-await`: the second, separate PermissionRequest hook
-/// that asks the Bellhop app whether the island or the phone has answered. It never decides anything
-/// itself: the only way it prints a verdict is an exact `{"d":"allow"}` or `{"d":"deny"}` line from a
-/// peer that is this user's own Bellhop executable. Every other path (no app, wrong peer, bad reply,
-/// timeout, any error) prints nothing and exits 0, so the agent shows its normal prompt.
+/// `await` and `codex-await`: a second PermissionRequest hook that asks the app for the island's or
+/// phone's answer. It prints a verdict only for an exact `{"d":"allow"}` or `{"d":"deny"}` line from
+/// this user's own Bellhop executable. Every other path, errors included, prints nothing and exits 0, so
+/// the agent shows its own prompt.
 enum Await {
     static let allowOutput =
         #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
@@ -20,9 +19,8 @@ enum Await {
 
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
 
-    /// What the request carries. Codex's also names its transcript, which is how the app tells one Codex
-    /// worker's request from another's: a worker sends the parent's `session_id` and no `agent_id`.
-    /// Claude names a subagent itself, so its request carries no path.
+    /// Codex also sends its transcript path: a worker's request has the parent's `session_id` and no
+    /// `agent_id`, so the app tells workers apart by it. Claude names subagents itself.
     static func eventFields(for agent: AgentID) -> [String] {
         agent == .codex ? eventFields + ["transcript_path"] : eventFields
     }
@@ -118,10 +116,9 @@ enum Await {
 
     // MARK: Pure parts
 
-    /// Whether parsing `json` may drop a U+FEFF. `JSONSerialization` drops one that begins a string,
-    /// so a name can take another's place and a value can read as one it is not. A quote inside a
-    /// string, followed by a mark, matches too, which only refuses more. The parser also reads UTF-16
-    /// and UTF-32, which this cannot search, and both always hold a zero byte.
+    /// `JSONSerialization` drops a U+FEFF that begins a string, which can change a name or a value. A
+    /// mark after a quote inside a string matches too, which only refuses more. This search does not work on
+    /// UTF-16 or UTF-32, but both always hold a zero byte, so any zero byte counts too.
     static func mayLoseAMark(_ json: Data) -> Bool {
         let afterQuotes = json.split(separator: UInt8(ascii: "\""), omittingEmptySubsequences: false).dropFirst()
         return json.contains(0) || afterQuotes.contains { text in
@@ -130,9 +127,8 @@ enum Await {
         }
     }
 
-    /// Whether parsing `json` into `parsed` dropped a repeated name. `JSONSerialization` keeps the
-    /// first of two and most parsers keep the last, so what is left may not be what runs. Outside
-    /// strings, JSON has one colon for each name.
+    /// `JSONSerialization` keeps the first of a repeated name and most parsers keep the last, so what is
+    /// shown may not be what runs. Detected by count: outside strings, JSON has one colon per name.
     static func losesARepeatedName(_ json: Data, parsed: Any) -> Bool {
         var colons = 0
         var inString = false
@@ -159,8 +155,7 @@ enum Await {
         return 0
     }
 
-    /// One request line, newline-terminated, or nil when it cannot be built. A `partial` payload
-    /// lost something in parsing, so it is sent as an oversize one is.
+    /// A `partial` payload lost something in parsing, so it is sent as an oversize one is.
     static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any], partial: Bool) -> Data? {
         var event: [String: Any] = [:]
         var oversize = partial
@@ -193,8 +188,7 @@ enum Await {
         return data
     }
 
-    /// The hook output for one reply line. Exact bytes only: anything else (extra keys, other
-    /// values, whitespace, garbage) is no answer.
+    /// Exact bytes only. Extra keys, other values, whitespace or garbage are no answer.
     static func output(forReply line: Data) -> String? {
         switch String(decoding: line, as: UTF8.self) {
         case DecisionWire.allowReply: return allowOutput
@@ -205,8 +199,8 @@ enum Await {
 
     // MARK: Process and socket edges
 
-    /// The agent's pid and tty, found the way hook mode finds them: the first ancestor that is not
-    /// a shell.
+    /// The first ancestor that is not a shell, as in hook mode. A `BELLHOP_PID` override changes only the pid
+    /// here, not the terminal.
     static func agentProcess(environment: [String: String]) -> (pid: Int, tty: String) {
         let agent = ProcessTree.firstNonShell(from: getppid())
         var pid = Int(agent?.pid ?? 0)
@@ -228,8 +222,8 @@ enum Await {
         return fd
     }
 
-    /// The peer of a connected socket, as the kernel names it: an audit token, which carries the
-    /// pid, the effective uid and a pid version that changes on every exec and is never reused.
+    /// The kernel names a socket peer by audit token: pid, effective uid and a pid version that changes
+    /// on every exec and is never reused.
     struct Peer {
         let token: audit_token_t
         var euid: UInt32 { field(1) }
@@ -250,14 +244,11 @@ enum Await {
     /// `LOCAL_PEERTOKEN` (sys/un.h), which the Swift overlay does not export.
     static let localPeerToken: Int32 = 0x006
 
-    /// The peer if it is this user's own `expected` executable, and the only process that holds the
-    /// listening socket; else nil.
+    /// The peer, if it is this user's `expected` executable and the only holder of the listening socket.
     ///
-    /// What the kernel reports as the peer (`LOCAL_PEERPID`, `LOCAL_PEERTOKEN`) is whoever called
-    /// `listen`, not whoever calls `accept`. A same-user process can listen, fork, and `exec` the
-    /// expected binary in the parent while the child keeps answering: pid, path, uid and pid
-    /// version all name the genuine app. So the listener is also looked up by its bound name, and
-    /// any other process holding it fails the check.
+    /// The kernel reports whoever called `listen`, not `accept`. A same-user process can listen, fork
+    /// and `exec` the expected binary in the parent while the child keeps answering, and pid, path, uid
+    /// and pid version all look genuine. So any other holder of the socket's name fails the check.
     static func verifiedPeer(_ fd: Int32, expected: String, socketPath: String) -> Peer? {
         var uid: uid_t = 0
         var gid: gid_t = 0
@@ -334,7 +325,6 @@ enum Await {
         }
     }
 
-    /// The one reply line the app sends, or nil when there is no verified answer; see
-    /// `ReplyReader.read` for the rule.
+    /// See `ReplyReader.read` for what counts.
     static func readReply(_ fd: Int32) -> Data? { ReplyReader.read(fd) }
 }

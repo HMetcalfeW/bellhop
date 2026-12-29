@@ -1,11 +1,10 @@
 import CoreGraphics
 import Foundation
 
-// Presence and clock for the phone relay.
-// Public APIs only; no Accessibility or Input Monitoring permission is used.
+// Presence and clock for the phone relay. Public APIs only, no Accessibility or Input
+// Monitoring permission.
 
 struct SystemPresence: PresenceSource {
-    /// Away = screen locked, or display asleep, or no input for at least `threshold` seconds.
     func isAway(threshold: TimeInterval) -> Bool {
         if Self.screenIsLocked() { return true }
         if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return true }
@@ -24,8 +23,8 @@ struct SystemPresence: PresenceSource {
     }
 }
 
-/// Wall time for display; `uptime` is CLOCK_MONOTONIC, which keeps counting through sleep, so a
-/// request cannot outlive its expiry by sleeping the Mac.
+/// Wall time is for display. `uptime` counts through sleep, so sleeping the Mac cannot
+/// stretch a request's expiry.
 struct SystemRelayClock: RelayClock {
     var now: Date { Date() }
     var uptime: TimeInterval { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }

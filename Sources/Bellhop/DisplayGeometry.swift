@@ -1,14 +1,13 @@
 import AppKit
 
-/// What the island needs to know about one display, as plain values, so choosing a display and
-/// placing the island on it can be tested without a real `NSScreen`.
+/// One display as plain values, so island placement is testable without an `NSScreen`.
 struct DisplayInfo: Equatable {
     /// The whole display, in global coordinates.
     var frame: CGRect
     /// The display less the menu bar and the Dock.
     var visibleFrame: CGRect
-    /// The camera housing's height (`safeAreaInsets.top`); 0 on a display without one. A notched
-    /// panel that is mirrored reports none, so it counts as a display without a notch.
+    /// Camera housing height, 0 without one. A mirrored notched panel reports none, so it
+    /// counts as notchless.
     var safeAreaTop: CGFloat = 0
     /// The width of the menu bar to the left and right of the housing, when there is one.
     var auxiliaryLeftWidth: CGFloat?
@@ -20,8 +19,8 @@ struct DisplayInfo: Equatable {
     var hasNotch: Bool { safeAreaTop > 0 && auxiliaryLeftWidth != nil && auxiliaryRightWidth != nil }
 }
 
-/// How Bellhop presents itself on a display. The notch island lives in the camera housing; any
-/// other display gets a menu bar item, and the panel only appears under it on a click or a peek.
+/// The notch island lives in the camera housing. Other displays get a menu bar item, and a
+/// panel on click or peek.
 enum Presentation: Equatable {
     case notch
     case statusItem
@@ -30,8 +29,8 @@ enum Presentation: Equatable {
 /// Where the island sits on a display, and the "notch" box its layout is built around.
 struct IslandPlacement: Equatable {
     var presentation: Presentation
-    /// The box the header, peek and settings are laid out around. With no camera housing it is a
-    /// zero-width box that is only a header height.
+    /// The notch the header, peek and settings lay out around. With no camera housing it has zero width and is one
+    /// header high.
     var notch: CGSize
     /// The island's horizontal centre, in global coordinates.
     var centerX: CGFloat
@@ -47,18 +46,16 @@ enum DisplayGeometry {
     /// The least gap between the open island and the screen's side edges.
     static let edgeMargin: CGFloat = 8
 
-    /// The display the island lives on: the one with a camera housing (the built-in display), else
-    /// the first, which macOS keeps as the display that carries the menu bar. Never the display
-    /// that has keyboard focus. Mirrored displays are one entry in `screens`. Nil when macOS
-    /// reports no display at all; the caller then keeps the geometry it has.
+    /// The display with a camera housing, else the first (it carries the menu bar), never the
+    /// keyboard focus one. Mirrored displays are one entry. Nil: macOS reports no display, so the
+    /// caller keeps its geometry.
     static func chooseScreen(screens: [DisplayInfo]) -> Int? {
         if let notched = screens.firstIndex(where: \.hasNotch) { return notched }
         return screens.isEmpty ? nil : 0
     }
 
-    /// The island's box and anchor on `display`. A notched display keeps the island flush with the
-    /// screen's top, centred on the housing. Any other display gets the status-item presentation;
-    /// its placement is the fallback (centred, under the menu bar) for when the item has no frame.
+    /// On a notched display, flush with the top and centred on the housing. Other displays use the
+    /// status item, and this placement is the fallback for when the item has no frame.
     static func placement(on display: DisplayInfo) -> IslandPlacement {
         if display.hasNotch, let left = display.auxiliaryLeftWidth, let right = display.auxiliaryRightWidth {
             let width = display.frame.width - left - right
@@ -77,10 +74,9 @@ enum DisplayGeometry {
         )
     }
 
-    /// The panel's frame under a status item whose button window is at `anchor`: the island's
-    /// centre under the item, kept `edgeMargin` inside the display's sides, its top at the bottom
-    /// of the menu bar (or the screen's top while the bar is hidden). Nil when no display's menu bar holds
-    /// the item, for example while its window has not been placed yet.
+    /// The panel under a status item: centred on it, `edgeMargin` inside the sides, top at
+    /// the menu bar's bottom (the screen's top while it is hidden). Nil when no display's
+    /// menu bar holds the item yet.
     static func anchoredFrame(anchor: CGRect, panel: CGSize, bodyWidth: CGFloat, displays: [DisplayInfo]) -> CGRect? {
         guard !anchor.isEmpty,
               let display = displays.first(where: { $0.frame.minX <= anchor.midX && anchor.midX < $0.frame.maxX

@@ -1,9 +1,7 @@
 import Foundation
 
-/// Finds Codex TUIs that have no row yet. Bellhop learns of a Codex thread from its hooks, but a
-/// resumed thread sends none until its first prompt, so a TUI that is running and idle is invisible.
-/// The process table says which TUIs run and Codex's own state database says which thread each
-/// holds. Read-only: nothing is signalled and nothing is written.
+/// Finds Codex TUIs with no row yet: a resumed thread sends no hook until its first prompt. The process table says
+/// which TUIs run and Codex's state database which thread each holds. Read-only: nothing is signalled or written.
 enum CodexDiscovery {
     /// What discovery reads from Codex's state database; tests feed a temp database.
     struct Threads {
@@ -49,12 +47,10 @@ enum CodexDiscovery {
         return args.contains(where: subcommands.contains) ? .other : .plain
     }
 
-    /// The TUIs among `processes` that hold a thread nobody has a row for. `taken` holds the lowercased
-    /// ids that already have a row or that the owner removed; `handled` the processes that already made
-    /// one, so a row that goes away (superseded, removed) is not made again while its process runs.
-    /// A resume names its thread. A plain `codex` gets the newest thread of its directory created after
-    /// it started, and only when nothing else could own it: a thread that is missing, or that two
-    /// TUIs could each have made, is skipped rather than guessed.
+    /// TUIs holding a thread with no row. `taken` is the lowercased ids that have a row or that the owner removed.
+    /// `handled` is the processes that already made one, so a row that goes away is not made again while its
+    /// process runs. A resume names its thread. A plain `codex` gets the newest thread in its directory created
+    /// after it started, and is skipped, not guessed, when that is missing or two TUIs could have made it.
     static func discover(processes: [CodexTerminals.Proc], taken: Set<String>,
                          handled: Set<CodexTerminals.Identity>, threads: Threads) -> [Found] {
         let tuis = CodexTerminals.distinctTUIs(in: processes).sorted { $0.started > $1.started }

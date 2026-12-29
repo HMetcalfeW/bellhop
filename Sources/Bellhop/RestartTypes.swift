@@ -1,9 +1,8 @@
 import BellhopSupport
 import Foundation
 
-// The values and seams that the restart model and the stop engine meet at. Nothing here decides
-// anything: the model owns the rules and the state machine, the engine owns the process table and
-// the one signal, and each is tested against fakes of these seams.
+// The values and seams where the restart model meets the stop engine. Nothing here decides anything: the
+// model owns the rules and states, and the engine owns the process table and the one signal.
 
 /// One settings write that open sessions may not have picked up yet. It names what changed and
 /// never its value: Bellhop keeps no copy of a harness setting.
@@ -29,13 +28,10 @@ enum Verdict: Equatable, Sendable {
 }
 
 enum BusyReason: Equatable, Sendable {
-    /// Another restart is stopping or resuming; only one runs at a time.
     case otherRestart
-    /// An approval or a question is waiting for the owner.
     case needsYou
     /// A turn is running, or a foreground agent call is outstanding.
     case working
-    /// Running subagents, by count.
     case subagents(Int)
     /// A background shell, or a subagent or main shell that is resuming.
     case background
@@ -85,9 +81,9 @@ struct StopRequest: Equatable, Sendable {
 struct StopTarget: Equatable, Sendable {
     var pid: Int32
     var started: Date
-    /// The command name and terminal the identity check read from the kernel. Both are required: the
-    /// process must still show both just before the signal and while it is waited for, and a target
-    /// with no name or no real terminal is never signalled.
+    /// The command name and terminal the identity check read from the kernel. The process must still show
+    /// both just before the signal, and a target with no name or no real terminal is never signalled. After
+    /// the signal, a reading that does not match them keeps the wait going.
     var comm: String
     var tty: String
     /// The executable the kernel resolved the process to; the process must still show it at the signal.
@@ -112,12 +108,11 @@ enum StopResolution: Equatable, Sendable {
     case refused(RefusalReason)
 }
 
-/// What the one termination request said. The only signal Bellhop sends is a termination request.
+/// How the one termination request ended, including when it was not sent. A session's process is never sent
+/// any other signal.
 enum SignalResult: Equatable, Sendable {
     case sent
-    /// No such process: it already exited.
     case gone
-    /// The system said not permitted.
     case denied
     /// Bellhop's own last look said no, so nothing was sent.
     case refused
@@ -138,7 +133,6 @@ enum StopOutcome: Equatable, Sendable {
     case refused(RefusalReason)
     /// Still running at the deadline. Nothing else is sent.
     case didNotExit
-    /// The system refused the signal.
     case denied
 }
 
@@ -155,9 +149,7 @@ enum RestartFailure: Equatable, Sendable {
     case resume(JumpIssue)
 }
 
-/// Where one session's restart stands.
 enum RestartProgress: Equatable, Sendable {
-    /// The owner clicked Restart and has not yet confirmed.
     case confirming
     case stopping
     case resuming
@@ -192,8 +184,10 @@ struct SessionStopIO {
     /// signal number on purpose: no other signal can be expressed through this seam. Returns at once;
     /// it does not wait for the exit.
     var signalTerm: @Sendable (StopTarget) -> SignalResult
-    /// Whether the target is still running: the same pid and the same start time. A reused pid, or
-    /// no process, is false. Reads the kernel, so it is cheap and safe on the main thread.
+    /// Whether the target is still running. False only when it is certainly gone: no process, one that has
+    /// exited but is not reaped, or a reused pid with another start time. A reading that fails or cannot be
+    /// matched is true, so nothing is resumed on a guess. Reads the kernel, so it is cheap and safe on the
+    /// main thread.
     var isSame: @Sendable (StopTarget) -> Bool
     /// Runs the closure after the interval, on the main thread. The poll waits through it and
     /// never reads a clock, so a test steps time by hand.

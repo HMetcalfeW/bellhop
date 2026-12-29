@@ -3,7 +3,6 @@ import Foundation
 /// Runs one agent's hook commands and holds the last state. Called and calling back on the main queue.
 protocol HookDriving: AnyObject {
     var state: HookState { get }
-    /// Called after `state` changes.
     var onChange: (() -> Void)? { get set }
     /// Called once when an install or removal ends, whatever state it leaves.
     var onFinish: (() -> Void)? { get set }
@@ -50,8 +49,8 @@ final class CommandHookDriver: HookDriving {
     private let runner: Runner
     /// Bumped by each `status` request, so only the latest answer is applied.
     private var epoch = 0
-    /// Set when an install or removal has finished and its fresh status is on the way: whichever
-    /// status answer arrives next ends the command, even if a later read superseded the first.
+    /// Set from when an install or removal finishes until its fresh status arrives: the next status
+    /// answer ends the command, even if a later read superseded the first.
     private var endsRunning = false
 
     init(_ commands: HookCommands, run: @escaping Runner) {
@@ -105,10 +104,9 @@ final class CommandHookDriver: HookDriving {
 // MARK: - Claude
 
 extension HookState {
-    /// Parses `Bellhop hooks: n/m events installed`. The exit code is deliberately ignored when the
-    /// line parses: `status` exits 1 for "some but not all", which is a count, not a failure. Output
-    /// that does not parse (including the installer's `Could not parse ...settings.json`) is a read
-    /// failure; `previous` supplies the count to carry.
+    /// Parses `Bellhop hooks: n/m events installed`. A parsed line wins over the exit code, since
+    /// `status` exits 1 for "some but not all". Unparsed output (including
+    /// `Could not parse ...settings.json`) is a read failure that carries `previous`'s count.
     static func claude(output: String, exitCode: Int32, previous: HookState = HookState()) -> HookState {
         let outdated = claudeOutdated(output: output)
         guard let (count, total) = claudeCount(in: output) else {
@@ -126,9 +124,9 @@ extension HookState {
                   connectFailure: ConnectFailure(output: output))
     }
 
-    /// Whether `status` said the entries are in the bare form 0.1.0 wrote: they count as installed
-    /// (the line above reads 13/13) and still work, but would break if Bellhop were deleted. A line
-    /// of its own, so nothing that reads the count changes.
+    /// Whether `status` said the entries are in the bare form 0.1.0 wrote: they count as installed and
+    /// work, but would break if Bellhop were deleted. It is on a separate line, so reading the count is
+    /// unaffected.
     static func claudeOutdated(output: String) -> Bool {
         output.split(whereSeparator: \.isNewline).contains {
             $0.trimmingCharacters(in: .whitespaces).hasPrefix("Bellhop hooks: outdated")
@@ -159,10 +157,9 @@ extension HookState {
 // MARK: - Antigravity
 
 extension HookState {
-    /// The exit code of `bellhop-hook agy-status`: 0 installed as this build writes it, 1 not
-    /// installed (no such hook, or the name is someone else's), 2 Bellhop's but different (a missing
-    /// event, another app path, switched off), 5 hooks.json unreadable. Anything else (a crash, the
-    /// binary missing) is a read failure.
+    /// `bellhop-hook agy-status` exit codes: 0 installed as this build writes it, 1 not installed (no
+    /// hook, or the name is someone else's), 2 Bellhop's but different (missing event, other app path,
+    /// switched off), 5 hooks.json unreadable. Anything else is a read failure.
     static func agy(exitCode: Int32) -> HookState {
         switch exitCode {
         case 0: HookState(condition: .installed)
@@ -172,10 +169,9 @@ extension HookState {
         }
     }
 
-    /// The state after `agy-install` or `agy-uninstall` exited with `exitCode` other than 0: 6 is the
-    /// name `"bellhop"` taken by a hook that is not Bellhop's (only an install answers this;
-    /// `agy-status` reports that file as not installed), anything else (5 unreadable or not JSON, a
-    /// crash, the binary missing) is a read failure.
+    /// The state after `agy-install` or `agy-uninstall` failed. 6 (install only; `agy-status` reports
+    /// it as not installed) means another hook has taken the name `"bellhop"`. Anything else is a read
+    /// failure.
     static func agyFailure(exitCode: Int32) -> HookState {
         HookState(condition: exitCode == 6 ? .nameTaken : .failed(.read))
     }

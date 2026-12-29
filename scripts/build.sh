@@ -26,11 +26,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Runs from the exit trap when the install failed after the running app was stopped: puts the old
-# bundle back and starts it, so the owner is never left without a working Bellhop. If the failed
-# copy cannot be cleared from $DEST, or the old bundle cannot be moved back, the old bundle stays in
-# $old_root (moving it into a surviving $DEST would nest it inside the broken bundle) and the error
-# says where.
+# Runs from the exit trap when an install failed after the app was stopped: restores and starts the old
+# bundle. If the failed copy cannot be cleared from $DEST, or the move back fails, the old bundle stays in
+# $old_root (a surviving $DEST would swallow it) and the error says where.
 restore_old_app() {
   echo "error: the install failed after Bellhop was stopped; restoring the previous app" >&2
   if [ -n "$old_root" ] && [ -d "$old_root/Bellhop.app" ]; then
@@ -61,10 +59,8 @@ lock_holder_alive() {
   case "$cmd" in *scripts/build.sh*) return 0 ;; *) return 1 ;; esac
 }
 
-# One install at a time, from before the build to the swap: the build writes the shared build/
-# directory, and two runs would also stop and swap the same bundle under each other. A plain build
-# takes no lock, and the checkout scripts/install-main.sh does first is not covered. The lock holds
-# its owner's pid, so a lock left by a killed run is told apart from a live one.
+# One install at a time, build to swap: two would share build/ and swap the same bundle. A plain build and
+# install-main.sh's checkout are not covered. The lock holds its owner's pid to tell a killed run from a live one.
 acquire_install_lock() {
   local holder moved
   if ! mkdir "$LOCK" 2>/dev/null; then
@@ -94,9 +90,8 @@ acquire_install_lock() {
   echo $$ > "$LOCK/pid"
 }
 
-# Takes the lock, then reports and sweeps what earlier runs left. Under the lock no other install is
-# staging, so staging directories are debris. A kept previous app (see restore_old_app) is only
-# reported: it may be the sole copy of a working app.
+# Takes the lock, then sweeps staging directories, which can only be debris under it. A kept previous app
+# (see restore_old_app) is only reported: it may be the sole working copy.
 begin_install() {
   mkdir -p "$APPS_DIR"
   acquire_install_lock
@@ -129,19 +124,17 @@ if grep -Fq "\"$SIGN_NAME\"" <<<"$ids"; then
 else
   SIGN="-"; echo "Signing ad-hoc (run scripts/make-signing-identity.sh for a stable identity)"
 fi
-# The hardened runtime (as in scripts/release.sh, minus --timestamp, which needs Apple's server)
-# stops other processes from injecting code into the app and acting with its permissions. The
-# entitlement lets the app drive the terminal with Apple Events (tab focus, resume and launch scripts).
+# The hardened runtime (as in release.sh, without --timestamp, which needs Apple's server) stops other
+# processes injecting code to act with the app's permissions. The entitlement lets the app drive the
+# terminal with Apple Events.
 #
-# Sparkle.framework came from SwiftPM with its own ad-hoc signature, so it is re-signed here, inside
-# out and never with --deep (Sparkle's documented order, as in scripts/release.sh). Each part keeps
-# its own identifier; Downloader.xpc keeps the entitlements it ships with.
+# Sparkle.framework arrives ad-hoc signed, so it is re-signed inside out, in the order Sparkle gives, never
+# with --deep. Parts keep their identifiers, and Downloader.xpc keeps its entitlements.
 #
-# Library validation, which the hardened runtime turns on, loads a non-system library only if it has
-# the same Team ID as the app. A self-signed or ad-hoc signature has no Team ID, so a local build can
-# never pass that check, however the framework is signed. The app therefore gets the release
-# entitlements plus disable-library-validation, generated here so the two sets cannot drift. Release
-# builds sign with a Developer ID that has a Team ID and keep Resources/Release.entitlements alone.
+# Library validation, which the hardened runtime turns on, loads a non-system library only if it has the app's
+# Team ID, which a self-signed or ad-hoc signature lacks. So local builds add disable-library-validation to the
+# release entitlements, generated here so the two cannot drift. Release builds use Resources/Release.entitlements
+# alone.
 sparkle_dir="$APP/Contents/Frameworks/Sparkle.framework"
 sparkle_parts=(
   "$sparkle_dir/Versions/B/XPCServices/Installer.xpc"
@@ -163,11 +156,9 @@ plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool true
 codesign --force --sign "$SIGN" --identifier dev.bellhop.app --options runtime \
   --entitlements "$DEV_ENTITLEMENTS" "$APP"
 
-# Under the lock begin_install took, copies the built bundle next to the destination, proves the
-# copy is whole and signed, and only then stops the app and swaps it in with renames on one volume.
-# Any failure before the stop leaves the running app alone; any failure after it restores the old
-# bundle (see restore_old_app). The Info.plist test is cheap and independent of codesign's rules,
-# and a missing one is exactly how a partial copy shows up.
+# Under the lock, copies the bundle next to $DEST, checks the copy is whole and signed, then stops the app
+# and swaps by rename. A failure before the stop leaves the app running, one after it restores the old
+# bundle. A missing Info.plist is how a partial copy shows.
 install_app() {
   stage_root="$(mktemp -d "$APPS_DIR/.Bellhop.app.install.XXXXXX")"
   local staged="$stage_root/Bellhop.app"
@@ -196,10 +187,8 @@ install_app() {
   fi
 }
 
-# dyld rejects a bundle whose libraries fail validation, and only at launch. Before an install
-# replaces the working app, rendering the snapshots (the one safe way to run the app: it exits and
-# starts no island) proves the new bundle loads. A plain build never launches, so sandboxes and
-# headless sessions can still build.
+# A bundle that fails library validation is rejected by dyld only at launch, so an install first renders the
+# snapshots (the one safe way to run the app). A plain build never launches, so sandboxes can build.
 if [ "${1:-}" = "install" ]; then
   launch_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-launch-check.XXXXXXXX")"
   if ! launch_out="$("$APP/Contents/MacOS/Bellhop" --snapshot "$launch_dir" 2>&1)"; then

@@ -70,7 +70,6 @@ check "new refuses an existing worktree path" test "$code" -ne 0
 wt new alpha
 check "new without a branch is a usage error" test "$code" -ne 0
 
-# role: a detached copy that carries the staged diff.
 echo staged > "$wts/alpha/staged.txt"
 git -C "$wts/alpha" add staged.txt
 wt role alpha review
@@ -80,13 +79,11 @@ check "role carries the staged diff" test "$(cat "$wts/alpha-review/staged.txt")
 wt role nosuch review
 check "role of a missing worktree fails" test "$code" -ne 0
 
-# list: states.
 wt list
 check "list shows the worktrees" has "$wts/alpha-review"
 check "list marks a dirty worktree" bash -c 'grep -E "alpha .*dirty" <<<"$1" >/dev/null' _ "$out"
 check "list marks a worktree whose content is on main" bash -c 'grep -E "alpha-review .*landed" <<<"$1" >/dev/null' _ "$out"
 
-# clean: a dry run removes nothing.
 wt clean alpha-review
 check "a role tree still holding the staged diff is refused" has "--save-dirty"
 git -C "$wts/alpha" reset -q
@@ -97,14 +94,13 @@ wt clean alpha-review
 check "dry run succeeds" test "$code" -eq 0
 check "dry run says so" has "dry run"
 check "dry run removes nothing" exists "$wts/alpha-review"
-# clean: --apply removes it, keeps the branch.
+
 wt clean alpha-review --apply
 check "apply removes a landed clean worktree" test "$code" -eq 0 -a ! -e "$wts/alpha-review"
 wt clean alpha --apply
 check "apply removes the branch worktree too" absent "$wts/alpha"
 check "apply keeps the local branch" bash -c 'git -C "$1" rev-parse --verify -q refs/heads/feat/alpha >/dev/null' _ "$dir/proj"
 
-# clean: a dirty tree is refused without --save-dirty, and kept.
 wt new dirty feat/dirty
 echo changed >> "$wts/dirty/a.txt"
 wt clean dirty --apply
@@ -112,12 +108,12 @@ check "dirty tree without --save-dirty is refused" test "$code" -ne 0
 check "dirty refusal names --save-dirty" has "--save-dirty"
 check "dirty tree is still there" exists "$wts/dirty"
 check "no patch was written by the refusal" absent "$wts/_removed-patches"
-# clean: --save-dirty without --apply writes nothing.
+
 wt clean dirty --save-dirty
 check "save-dirty dry run says it would save" has "Would save local changes"
 check "save-dirty dry run keeps the tree" exists "$wts/dirty"
 check "save-dirty dry run writes no patch" absent "$wts/_removed-patches"
-# clean: --save-dirty --apply saves the patch first, then removes.
+
 wt clean dirty --save-dirty --apply
 check "save-dirty apply succeeds" test "$code" -eq 0
 check "save-dirty apply removes the tree" absent "$wts/dirty"
@@ -125,7 +121,6 @@ patch="$(find "$wts/_removed-patches" -name 'dirty-*.patch' | head -n 1)"
 check "the patch holds the local change" grep -q '^+changed' "$patch"
 check "the base commit is recorded" test -s "${patch%.patch}.base"
 
-# clean: untracked files are refused.
 wt new untracked feat/untracked
 echo x > "$wts/untracked/new.txt"
 wt clean untracked --apply
@@ -136,7 +131,6 @@ rm "$wts/untracked/new.txt"
 wt clean untracked --apply
 check "removed once the untracked file is gone" absent "$wts/untracked"
 
-# clean: a HEAD whose content is not on origin/main is refused.
 wt new unlanded feat/unlanded
 echo unique > "$wts/unlanded/unique.txt"
 git -C "$wts/unlanded" add unique.txt
@@ -168,7 +162,7 @@ git -C "$wts/rolelocal" commit -q -m local
 wt role rolelocal review
 wt clean rolelocal-review --apply
 check "a role checkout of a local branch is cleaned" test "$code" -eq 0 -a ! -e "$wts/rolelocal-review"
-# ... but a detached commit that no ref contains is refused.
+
 wt new orphan feat/orphan
 git -C "$wts/orphan" checkout -q --detach
 echo orphan > "$wts/orphan/orphan.txt"
@@ -179,7 +173,6 @@ check "a detached commit on no ref is refused" test "$code" -ne 0
 check "the orphan refusal says why" has "is on no branch"
 check "the orphan tree is still there" exists "$wts/orphan"
 
-# clean: skips a tree with a live process in it, and still cleans the others.
 wt new busy feat/busy
 wt new idle feat/idle
 (cd "$wts/busy" && exec sleep 120) &
@@ -200,7 +193,6 @@ wait "${bg_pids[0]}" 2>/dev/null || true
 wt clean busy --apply
 check "the busy tree is cleaned once the process is gone" absent "$wts/busy"
 
-# clean: never the main checkout, the install worktree, or an unregistered path.
 wt clean "$dir/proj" --apply
 check "the main checkout is never cleaned" test "$code" -ne 0 -a -d "$dir/proj/.git"
 wt new install-main feat/install
@@ -213,14 +205,12 @@ check "an unregistered refusal says why" has "Not a registered worktree"
 wt clean
 check "clean without names is a usage error" test "$code" -ne 0
 
-# clean: a locked worktree is refused.
 wt new locked feat/locked
 git -C "$dir/proj" worktree lock "$wts/locked"
 wt clean locked --apply
 check "a locked worktree is refused" test "$code" -ne 0 -a -d "$wts/locked"
 git -C "$dir/proj" worktree unlock "$wts/locked"
 
-# clean: --apply is refused inside the Codex sandbox, the dry run is not.
 CODEX_SANDBOX=seatbelt wt clean locked --apply
 check "apply is refused under CODEX_SANDBOX" has "denied inside the Codex sandbox"
 check "apply under CODEX_SANDBOX removes nothing" exists "$wts/locked"
@@ -228,7 +218,6 @@ git -C "$dir/proj" worktree lock "$wts/locked"
 CODEX_SANDBOX=seatbelt wt clean locked
 check "a dry run is not blocked by CODEX_SANDBOX" has "Locked"
 
-# clean: fails closed when lsof exits non-zero, prints nothing, or awk exits with an error (>1).
 wt new lsoferr feat/lsoferr
 mkdir -p "$dir/fake-lsof-fail" "$dir/fake-lsof-empty" "$dir/fake-awk-fail"
 printf '#!/bin/bash\nexit 1\n' > "$dir/fake-lsof-fail/lsof"

@@ -1,5 +1,4 @@
-/// What the phone-approval hook (`bellhop-hook await`) and the app's decision server agree on, in
-/// one place so the two programs cannot drift apart.
+/// What `bellhop-hook await` and the app's decision server share, so the two cannot drift apart.
 public enum DecisionWire {
     /// The decision socket's file name, inside Bellhop's support folder.
     public static let socketName = "decide.sock"
@@ -12,13 +11,11 @@ public enum DecisionWire {
     /// The two reply bodies, exactly as the hook accepts them; anything else is no answer.
     public static let allowReply = #"{"d":"allow"}"#
     public static let denyReply = #"{"d":"deny"}"#
-    /// What the app writes: a reply body and its newline.
     public static let allowLine = allowReply + "\n"
     public static let denyLine = denyReply + "\n"
 
-    /// The seconds that must stay ordered `expiry < selfAlarm < hookTimeout`: the app gives up on a
-    /// request first, the waiting hook's own alarm ends it next, and the agent's timeout for the
-    /// hook entry comes last.
+    /// Seconds, ordered `expiry < selfAlarm < hookTimeout`: the app gives up first, then the hook's
+    /// own alarm ends it, and the agent's timeout for the hook entry comes last.
     public struct Timing: Equatable, Sendable {
         public let expiry: Int
         public let selfAlarm: Int

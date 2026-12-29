@@ -2,8 +2,7 @@ import Foundation
 
 /// Finds a live session's title outside the hook stream. Installed as `SessionStore.titleLookup`.
 enum TitleLookup {
-    /// Claude: the newest `ai-title` in the transcript (only a `.jsonl` path is read).
-    /// Codex: the thread's `name` from Codex's state database; the title Codex generated is `generated`.
+    /// Claude: the newest `ai-title` (only a `.jsonl` path is read). Codex: the thread's `name` in its database.
     static func resolve(agent: String, id: String, transcriptPath: String?) -> String? {
         resolve(agent: agent, id: id, transcriptPath: transcriptPath, db: CodexHistory.defaultDB)
     }
@@ -24,8 +23,7 @@ enum TitleLookup {
         return found
     }
 
-    /// Codex: the title the agent generated for the thread, unless it is a message another program relayed.
-    /// Installed as `SessionStore.generatedTitleLookup`. Claude has none: its `ai-title` is a title.
+    /// Codex's generated title, unless it is a message another program relayed. Claude has none.
     static func generated(agent: String, id: String, transcriptPath: String?) -> String? {
         generated(agent: agent, id: id, transcriptPath: transcriptPath, db: CodexHistory.defaultDB)
     }
@@ -41,14 +39,12 @@ enum TitleLookup {
         var originator: String?
         /// The directory the Codex TUI was launched in, from the rollout's `session_meta`.
         var launchCwd: String?
-        /// The branch the transcript's first entry or Codex's database recorded: where the session
-        /// started. The fallback when the live checkout cannot be read.
+        /// The branch the session started on, used when the live checkout cannot be read.
         var branch: String?
     }
 
-    /// Claude: the newest assistant model in the transcript tail. Codex: the thread's model and
-    /// the rollout's originator and launch directory (the hook's own rollout path first, else the database's).
-    /// Installed as `SessionStore.detailsLookup`.
+    /// Claude: the model in the transcript tail. Codex: the thread's model, plus the rollout's originator and
+    /// launch directory (the hook's own rollout path first, else the database's).
     static func details(agent: String, id: String, transcriptPath: String?) -> Details? {
         details(agent: agent, id: id, transcriptPath: transcriptPath, db: CodexHistory.defaultDB)
     }

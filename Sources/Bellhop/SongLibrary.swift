@@ -3,8 +3,8 @@ import Foundation
 struct LibrarySong: Identifiable, Equatable {
     let id: String; let title: String; let artist: String
     let album: String?; let durationMs: Int?; let isrc: String?
-    /// A DRM-free audio file on this Mac, when the library has one. It is preferred over the
-    /// catalog preview; a remote library leaves it nil.
+    /// A DRM-free local file, if any. A picked song plays it, or Apple's preview when there is no file
+    /// or it is unreadable.
     var fileURL: URL? = nil
 }
 
@@ -19,8 +19,8 @@ enum LibraryAccess: Equatable {
     case blocked(String, LibraryAction?)  // why, and what the user can do about it
 }
 
-/// A browsable source of songs. Audio never comes from a library: a picked song is matched to
-/// Apple's preview (or its own DRM-free file) and clipped locally.
+/// A browsable source of songs. A picked one is clipped on this Mac, from its DRM-free
+/// file or Apple's preview.
 protocol SongLibrary: AnyObject {
     var id: String { get }       // "appleMusic"
     var title: String { get }    // tab label

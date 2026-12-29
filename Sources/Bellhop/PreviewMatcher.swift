@@ -1,10 +1,9 @@
 import Foundation
 
-/// Decides whether a catalog result is the same song as a library song. Deliberately strict:
-/// a wrong match plays the wrong song, and the clip editor shows what was matched.
+/// Deliberately strict: a wrong match plays the wrong song. The clip editor shows what was matched.
 enum PreviewMatcher {
-    /// Lowercases, folds diacritics, and drops bracketed parts, anything after " - ", "feat."
-    /// tails; "&" becomes "and" and punctuation goes.
+    /// Lowercases, folds diacritics, and drops bracketed parts, anything after " - " and "feat." tails.
+    /// "&" becomes "and" and punctuation goes. Bracketed text stays when nothing else is left.
     static func normalize(_ s: String) -> String {
         let stripped = clean(s, dropBrackets: true)
         return stripped.isEmpty ? clean(s, dropBrackets: false) : stripped

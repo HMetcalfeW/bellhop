@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Tests scripts/ci-changes.sh: which changed paths need the macOS suite, and which need the stages that
-# test the test runner. The stdin cases pipe real
-# `git diff -z` style input (NUL separated). The --diff cases run against a throwaway git repo in a
-# temp dir, never this repository.
+# Tests scripts/ci-changes.sh. The stdin cases pipe NUL-separated input, the --diff cases use a throwaway repo.
 #   scripts/test-ci-changes.sh
 # BELLHOP_CI_CHANGES_SCRIPT points at another copy of the script, to prove a test fails without a rule.
 set -euo pipefail
@@ -38,12 +35,10 @@ expect_runner() {
   else bad "$desc (wanted runner_tests=$want, got: $got)"; fi
 }
 
-# Docs only: the suite is skipped.
 expect false "a docs-only PR (one markdown file under docs/)" docs/smart-titles.md
 expect false "docs-only: several allowlisted files" docs/TODO.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md MAINTAINERS.md
 expect false "docs-only: the wire protocol text" docs/remote/PROTOCOL.md
 
-# Code, and anything that is not on the allowlist: the suite runs.
 expect true "a code PR (Swift source)" Sources/Bellhop/App.swift
 expect true "a code PR (a test)" Tests/BellhopTests/SetupFlowTests.swift
 expect true "a script change" scripts/test.sh
@@ -67,7 +62,6 @@ expect true "ARCHITECTURE.md" ARCHITECTURE.md
 expect true "a README-only PR" README.md
 expect true "README plus docs" README.md docs/TODO.md
 
-# Mixed lists: one code path decides, wherever it sits in the list.
 expect true "docs then code" docs/TODO.md Sources/Bellhop/App.swift
 expect true "code then docs" Sources/Bellhop/App.swift docs/TODO.md
 expect true "code between docs" CONTRIBUTING.md Package.swift SECURITY.md

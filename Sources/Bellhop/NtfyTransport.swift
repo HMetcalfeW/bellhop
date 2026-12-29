@@ -31,9 +31,8 @@ final class NtfyTransport: AlertTransport {
     private let publishDeadline: TimeInterval
     private let streamEnded: (@Sendable () -> Void)?
 
-    /// `publishTimeout` is a publish's idle limit and, unless `publishDeadline` says otherwise, its overall one.
-    /// `streamEnded` runs when a stream's body has been read to its end or has failed, just before the stream
-    /// finishes; a test uses it to know every line is already in the buffer.
+    /// `publishTimeout` is a publish's idle limit and, unless `publishDeadline` is given, its overall one.
+    /// `streamEnded` runs just before a stream finishes, so a test knows every line is already buffered.
     init(server: URL, token: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
          publishTimeout: TimeInterval = NtfyTransport.publishTimeout, publishDeadline: TimeInterval? = nil,
          streamEnded: (@Sendable () -> Void)? = nil) throws {
@@ -123,8 +122,7 @@ final class NtfyTransport: AlertTransport {
         return request
     }
 
-    /// The session configuration a publish runs under: `publishTimeout` as its request (idle) timeout and
-    /// `publishDeadline` as its resource (overall) timeout. Internal so a test can read both.
+    /// A publish's configuration. Internal so a test can read its idle and overall timeouts.
     var publishConfiguration: URLSessionConfiguration {
         Self.makeConfiguration(base: configuration, timeout: publishTimeout, total: publishDeadline)
     }

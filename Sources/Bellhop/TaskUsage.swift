@@ -4,8 +4,7 @@ import Darwin
 import Foundation
 import Observation
 
-/// Whose usage the island's strip can draw. Not `TaskHarness`: that is the New task launcher's list,
-/// and Antigravity has a usage line without being something a task launches in.
+/// Whose usage the strip can draw. Unlike `TaskHarness`, it has Antigravity, which New task cannot launch.
 enum UsageSource: String, CaseIterable {
     case claude, codex, agy
 
@@ -29,8 +28,8 @@ extension TaskHarness {
     }
 }
 
-/// How the app drives one agent's usage status line through `bellhop-hook`: the throttled read, the
-/// install or removal, and the revision that discards an answer an install or removal has overtaken.
+/// Drives one agent's status line through `bellhop-hook`. A revision counter drops an answer that
+/// an install or removal has overtaken.
 final class StatusLineControl {
     typealias Status = TaskUsage.ClaudeStatus
 
@@ -48,30 +47,30 @@ final class StatusLineControl {
         self.disabledMarker = disabledMarker
     }
 
-    /// Asks the installer what the status line holds. Throttled to once a minute unless `force`d;
-    /// `deliver` hears the answer, and never one an install or removal has overtaken.
+    /// Throttled to once a minute unless `force`d. `deliver` never hears an answer an install
+    /// or removal overtook.
     func read(hook: URL, now: Date, force: Bool, timeout: TimeInterval? = nil, deliver: @escaping (Status) -> Void) {
         guard !changing else { return }
         guard force || (lastReadAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
         lastReadAt = now
         let started = revision
-        // Inherits the app's environment on purpose: the hook finds the agent's settings and Bellhop's
-        // support folder through HOME and BELLHOP_HOME, and reads nothing else from it.
+        // Inherits the environment on purpose: the hook reads only BELLHOP_HOME from it, which overrides the home
+        // folder.
         Run.detached(hook.path, ["\(argument)-status"], timeout: timeout) { [weak self] code, _ in
             guard let self, !self.changing, self.revision == started else { return }
             deliver(Status(rawValue: code) ?? .unavailable)
         }
     }
 
-    /// Installs or removes the status line, then reads what the settings file really holds: `deliver`
-    /// gets that state and whether the command did what was asked.
+    /// `deliver` gets what the settings file really holds afterwards, and whether the
+    /// command did what was asked.
     func change(install: Bool, hook: URL, clock: @escaping () -> Date,
                 deliver: @escaping (_ status: Status, _ succeeded: Bool) -> Void) {
         guard !changing else { return }
         revision += 1
         changing = true
-        // Inherits the app's environment on purpose: the hook finds the agent's settings and Bellhop's
-        // support folder through HOME and BELLHOP_HOME, and reads nothing else from it.
+        // Inherits the environment on purpose: the hook reads only BELLHOP_HOME from it, which overrides the home
+        // folder.
         Run.detached(hook.path, ["\(argument)-\(install ? "install" : "uninstall")"]) { [weak self] code, _ in
             guard let self else { return }
             // Same environment as above, for the same reason.
@@ -139,7 +138,7 @@ final class TaskUsage {
     private(set) var readings: [UsageSource: UsageReading] = [:]
     private(set) var claudeStatus: ClaudeStatus?
     private(set) var agyStatus: ClaudeStatus?
-    /// Whether the island shows Codex's line. A display preference; The Usage & Costs settings page owns it.
+    /// Whether the island shows Codex's line. A display preference that the Usage & Costs page owns.
     var showCodex: Bool {
         didSet {
             guard showCodex != oldValue else { return }
@@ -184,8 +183,7 @@ final class TaskUsage {
     private static let claudeCostCapacity = 128
     private var claudeFailure: Date?
     @ObservationIgnored private var lastClaudeStop: Date?
-    /// Called with every status the hook reports from a read (not from an install or removal, which
-    /// answer their own caller), so Settings stays in step with what the island sees.
+    /// Called for status reads only (installs and removals answer their caller), so Settings stays in step.
     @ObservationIgnored var onClaudeStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored var onAgyStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored var onClaudeCostConsent: ((Bool) -> Void)?
@@ -374,8 +372,7 @@ final class TaskUsage {
 
     func refreshAgyReading() { refreshReading(of: .agy) }
 
-    /// Reads the file the agent's status line wrote, and drops the reading while the agent's usage is
-    /// switched off.
+    /// Drops the reading while the agent's usage is switched off.
     private func refreshReading(of source: UsageSource) {
         guard let control = statusLines[source], !control.changing else { return }
         let revision = control.revision
@@ -395,9 +392,8 @@ final class TaskUsage {
         }
     }
 
-    /// Installs or removes Bellhop's Claude status line, then reads what the settings file really
-    /// holds: `completion` gets that state and whether the command did what was asked. A user's own
-    /// status line is never replaced (the installer reports `.custom`), so there is nothing to restore.
+    /// `completion` gets what the settings file really holds. A user's own status line is never replaced
+    /// (`.custom`), so there is nothing to restore.
     func setClaudeStatusLine(install: Bool, onCostRevoked: () -> Void = {},
                              completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
         if !install {
@@ -532,8 +528,7 @@ final class TaskUsage {
         readings[source] = reading
     }
 
-    /// Whether the island shows this agent's usage at all. Claude's and Antigravity's are on while their
-    /// status line is installed; Codex's is the preference.
+    /// Claude's and Antigravity's are on while their status line is installed. Codex's is a preference.
     func shows(_ source: UsageSource) -> Bool {
         switch source {
         case .claude: claudeStatus == .installed

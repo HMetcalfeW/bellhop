@@ -2,8 +2,7 @@ import BellhopSupport
 import Darwin
 import Foundation
 
-/// `bellhop-hook notify`: publishes one level-triggered `bellhop.external.v1` snapshot
-/// (either a single notice or `--clear` with `notices: []`) to Bellhop's `external.sock`.
+/// `bellhop-hook notify`: publishes one level-triggered snapshot: a single notice, or none with `--clear`.
 enum ExternalNotify {
     static var socketPath: String {
         let support = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
@@ -79,9 +78,8 @@ enum ExternalNotify {
         }
     }
 
-    /// Opens and connects a fresh `AF_UNIX` stream socket. On `EINTR`, `connect(2)` leaves the
-    /// descriptor's connection state unspecified in POSIX, so the interrupted descriptor is
-    /// closed and retried on a new socket until the active `SIGALRM` deadline fires.
+    /// POSIX leaves a socket's state unspecified after `EINTR` from `connect`, so each retry
+    /// uses a new one, until `SIGALRM`.
     private static func connectSocket(to address: UnixSocketAddress) -> Result<Int32, ConnectFailure> {
         while true {
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
