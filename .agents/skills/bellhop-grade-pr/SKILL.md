@@ -14,12 +14,13 @@ SHA**. If anyone pushes, start again at step 1.
 | Merges cleanly with main | `git merge-tree --write-tree origin/main "$head"` exits 0 |
 | Hosted checks | `Swift and hook tests` and `Static checks` both conclude `success` for this PR and `$head`; for a docs-only change `Swift and hook tests` is skipped by design (see below) |
 | `local-gate` while required | `scripts/gate.sh --post-status` succeeds and posts the status on `$head` |
-| Independent review | no high findings open |
+| Independent review | no finding open, low ones included |
 | UI renders inspected for UI changes | use the `bellhop-snapshots` skill to render from `$head` locally and view every new and affected image |
 
 Follow live branch protection during cutover or rollback. See [MAINTAINERS.md](../../../MAINTAINERS.md)
-for the owner's procedure. The session that merges verifies the independent review has no open high
-findings, every conversation is resolved and any required maintainer approval is present.
+for the owner's procedure. The session that merges verifies the independent review has no open
+finding, low ones included, every conversation is resolved and any required maintainer approval is
+present.
 
 Docs-only exception: when the `Which checks apply` job reports a docs-only change, `Swift and hook
 tests` is skipped by design, GitHub reports the skipped job as a success, and that skip counts as a
@@ -111,11 +112,10 @@ the brief:
 - UI follows the Design section of AGENTS.md; new shots have committed PNGs in `docs/screens`.
 
 Post it with `gh pr comment "$n" --body-file <review.md>`. Use `Review (<session>) of <short head> — <status>`
-as the first line. Use **Changes requested** for open high or medium findings, related lows per
-step 6, or failed checks that need code changes. These required fixes take precedence over pending
-checks. Use **Checks pending** when grading requirements are outstanding and no required fixes
-remain. Use **Review complete** once all grading requirements pass on that head and no required
-fixes remain.
+as the first line. Use **Changes requested** for any open finding, low ones included (see step 6),
+or failed checks that need code changes. These required fixes take precedence over pending checks.
+Use **Checks pending** when grading requirements are outstanding and no required fixes remain. Use
+**Review complete** once all grading requirements pass on that head and no required fixes remain.
 Name any required fixes or pending prerequisites in the comment.
 Comments show under the account owner's name, so also put the comment URL in the item's Next step
 with `ws next <id> "<status>: <comment URL>"`. Only the claim's holder can change the Next step or the
@@ -130,9 +130,10 @@ the workstream entry with the new status. For a new head, start at step 1 and gr
 
 ## 6. Fixes
 
-High findings block. Related lows go into the same PR and unrelated ones become queue items. After
-the fix push, go back to step 1 for the new head's checks and visual evidence. A re-grade may cover
-only the fix diff plus the gates.
+Every open finding blocks, low ones included, and its fix goes into the same PR. A finding goes to
+the owner, once and with a recommendation, only when its fix would widen the PR's scope or the
+reviewer calls it a limit of a heuristic check. After the fix push, go back to step 1 for the new
+head's checks and visual evidence. A re-grade may cover only the fix diff plus the gates.
 
 ## 7. Ready, merge, verify
 
