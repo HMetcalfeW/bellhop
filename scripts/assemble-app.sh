@@ -27,9 +27,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# SwiftPM leaves absolute toolchain directories in the binary's rpaths, and dyld tries rpaths in
-# order, so @rpath/Sparkle.framework would be looked up in the toolchain before the app's own
-# Frameworks. Keep /usr/lib/swift (the Swift runtime in the OS) and the relative entries, delete the rest.
+# SwiftPM leaves absolute toolchain rpaths, which dyld would search for Sparkle before the app's own
+# Frameworks. Keep /usr/lib/swift (the OS's Swift runtime) and relative entries, delete the rest.
 list_rpaths() {
   local binary="$1" arch="${2:-}"
   if [ -n "$arch" ]; then
@@ -92,10 +91,9 @@ $listing
 LIST
 }
 
-# Verify @executable_path/../Frameworks in every slice and strip absolute non-system rpaths.
-# Multi-arch binaries are checked slice by slice; if any slice still carries a stray absolute rpath,
-# each slice is thinned, scrubbed independently (so slice-specific rpaths do not fail
-# install_name_tool on another slice), and recombined with lipo.
+# Requires @executable_path/../Frameworks in every slice and strips absolute non-system rpaths. If any slice
+# has one, a multi-arch binary is thinned and scrubbed slice by slice, so a slice-specific rpath cannot fail
+# install_name_tool on another slice.
 scrub_rpaths() {
   local binary="$1" archs_out arch listing needs_scrub=0 slice_work slice
   local -a archs=() slices=()
@@ -142,8 +140,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$1"
 APP="$2"
 
-# Strip trailing slashes so existence checks, dirname, and sibling staging ($APP.partial) operate
-# on the bundle path itself rather than a path inside it.
+# Strip trailing slashes, or $APP.partial would land inside the bundle.
 while [ "${#APP}" -gt 1 ] && [ "${APP%/}" != "$APP" ]; do
   APP="${APP%/}"
 done

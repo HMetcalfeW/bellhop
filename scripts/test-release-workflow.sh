@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Static checks for .github/workflows/release.yml. The workflow itself only runs on a tag push, so
-# these guard its safety properties. Each check also runs against a broken copy, so a check that
-# stops checking fails here. Plain grep and awk: PyYAML is not on macOS by default.
+# Static checks of release.yml's safety properties, since that workflow only runs on a tag push. Each check
+# also runs against a broken copy. grep and awk, as macOS has no PyYAML.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,7 +16,6 @@ check_workflow() {
   local file="$1" problems=0 line
   problem() { echo "  $*"; problems=1; }
 
-  # Trigger: pushed vX.Y.Z tags and nothing else.
   local trigger
   trigger="$(awk '/^on:/ {on=1; next} /^[^ #]/ {on=0} on' "$file")"
   grep -qF "tags: ['v[0-9]+.[0-9]+.[0-9]+']" <<<"$trigger" || problem "trigger is not the vX.Y.Z tag filter"
@@ -61,18 +59,15 @@ check_workflow() {
   # GitHub rejects the whole file (a failed run with no jobs) if job-level env uses the runner context.
   ! grep -Eq '^      [A-Z_]+: .*\$\{\{ *runner\.' "$file" || problem "job-level env uses the runner context, which GitHub rejects"
 
-  # The tap auth header is masked and reaches git through its environment, not its arguments.
   grep -Fq 'echo "::add-mask::$header"' "$file" || problem "the tap auth header is not masked"
   grep -Fq 'GIT_CONFIG_VALUE_0="Authorization: Basic $header"' "$file" || problem "the tap auth header is not passed through GIT_CONFIG_VALUE_0"
   ! grep -Fq 'http.extraheader=' "$file" || problem "the tap auth header is in a git argument"
 
-  # Tag and version guards.
   grep -Fq '[[ "$TAG" =~ ^v((0|' "$file" || problem "the tag pattern is not anchored"
   grep -Fq '))$ ]]' "$file" || problem "the tag pattern has no end anchor"
   grep -Fq '[ "$plist_version" = "$version" ]' "$file" || problem "the tag is not compared with the Info.plist version"
   [ "$(grep -Fc '[ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]' "$file")" -ge 2 ] || problem "the checkout commit is not checked in both jobs"
 
-  # Secrets: only the documented names, each passed as `NAME: ${{ secrets.NAME }}` in a step env.
   local used
   used="$(grep -o 'secrets\.[A-Z0-9_]*' "$file" | sed 's/^secrets\.//' | sort -u | tr '\n' ' ')"
   [ "$used" = "$(printf '%s ' $expected_secrets)" ] || problem "secrets used differ from the documented list: $used"
@@ -81,7 +76,6 @@ check_workflow() {
       problem "secret not passed as a plain step env entry: $line"
   done < <(grep 'secrets\.' "$file")
 
-  # The guards run before the first step that sees a secret.
   local guard first_secret
   guard="$(grep -n 'git merge-base --is-ancestor' "$file" | head -1 | cut -d: -f1)"
   first_secret="$(grep -n 'secrets\.' "$file" | head -1 | cut -d: -f1)"
@@ -128,7 +122,6 @@ Update the Homebrew tap'
   actual_order="$(awk '/^      - name: / {print substr($0, 15)}' <<<"$release_job" | grep -Fx "$expected_order")"
   [ "$actual_order" = "$expected_order" ] || problem "the build, signing, publication, feed check and tap steps are out of order"
 
-  # The cleanup step runs on failure and removes the keychain and the key files.
   local cleanup
   cleanup="$(awk '/^      - name: Remove the keychain/ {on=1; print; next} /^      - / {on=0} on' "$file")"
   grep -Eq '^        if: always\(\)$' <<<"$cleanup" || problem "cleanup step is missing if: always()"

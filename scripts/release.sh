@@ -109,8 +109,7 @@ arm_bin="$(swift build -c release --triple "$arm_target" --show-bin-path)"
 swift build -c release --triple "$intel_target"
 intel_bin="$(swift build -c release --triple "$intel_target" --show-bin-path)"
 
-# Scrub and verify rpaths on each thin slice before lipo so slice-specific rpaths are handled per
-# architecture without mutating SwiftPM's build products.
+# Scrub each slice before lipo, as rpaths can differ by slice. SwiftPM's build products stay untouched.
 mkdir -p "$stage/thin/arm64" "$stage/thin/x86_64" "$stage/universal"
 cp "$arm_bin/Bellhop" "$stage/thin/arm64/Bellhop"
 cp "$intel_bin/Bellhop" "$stage/thin/x86_64/Bellhop"
@@ -236,16 +235,14 @@ check_update_contents "$extracted"
 xcrun stapler validate "$extracted"
 spctl --assess --type execute --verbose "$extracted"
 
-# The GitHub release's notes: how to install and what to do first, for the owner to publish with
-# `gh release create ... --notes-file`. This script never publishes anything itself.
+# Release notes for the owner's `gh release create ... --notes-file`. This script publishes nothing.
 printf '%s\n' '## Install' '' '```sh' 'brew install --cask hmetcalfew/bellhop/bellhop' '```' '' \
   'Open Bellhop, then click Connect in the island at the top of your screen.' '' \
   'When Bellhop 0.3.0 or later offers an update, choose **Update & Restart** in the island or in Settings → About.' '' \
   'From an earlier version, upgrade once with `brew upgrade --cask hmetcalfew/bellhop/bellhop` or download the ZIP below and replace the app.' \
   'Plain `brew upgrade` skips this cask because Bellhop provides its own updates.' > "$stage/$notes"
 
-# The checksum covers the archive that passed every check above, with a bare file name so
-# `shasum -a 256 -c` works from the directory the two files are downloaded to.
+# A bare file name, so `shasum -a 256 -c` works wherever the two files are downloaded.
 (cd "$stage" && shasum -a 256 "$archive" > "$checksum")
 
 # Link into the output directory so a competing publication cannot replace any of the files.

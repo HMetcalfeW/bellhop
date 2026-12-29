@@ -22,13 +22,10 @@ REQUIRED = (
     "Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle",
 )
 
-# The cask's `uninstall script:` runs this with `sh -c`, the hook program's path as $1. Homebrew runs
-# the same stanza when it replaces the old version on `brew upgrade` or `brew reinstall`, and gives
-# the script no way to tell, so it looks at its parent and grandparent (Homebrew's ruby, which runs
-# it directly) and acts only when one of them is `brew.rb uninstall`. Anything else (an upgrade, a reinstall, a Homebrew that names its processes
-# differently) leaves the hooks alone: they guard themselves and do nothing once the program is
-# gone, and disconnecting every user on every upgrade is the worse mistake. No single quotes or
-# backslashes: it sits inside a single-quoted Ruby string.
+# The cask's `uninstall script:` runs this with `sh -c`, the hook's path as $1. Homebrew runs it on upgrade
+# and reinstall too, so it acts only when its parent or grandparent is `brew.rb uninstall`. Otherwise the
+# hooks stay: they do nothing once the program is gone, and disconnecting everyone on each upgrade is worse.
+# No single quotes or backslashes, as it sits in a single-quoted Ruby string.
 UNINSTALL_SCRIPT = (
     'hook="$1"; [ -x "$hook" ] || exit 0; pid=$$; n=0; '
     'while [ "$n" -lt 2 ]; do '

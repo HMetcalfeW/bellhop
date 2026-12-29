@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Tests scripts/test.sh against a fake swift and fake stage scripts (BELLHOP_TEST_SWIFT and
-# BELLHOP_TEST_STAGE_DIR). Never builds, never runs the real suite, never touches the real homes.
-# With --caller-env it runs only caller_env_cases, as its own nested run does.
+# Tests scripts/test.sh with a fake swift and fake stage scripts: no build, no real suite, no real homes.
+# --caller-env runs only caller_env_cases, as its own nested run does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 only_caller_env=0
@@ -26,14 +25,8 @@ dir="$(cd "$dir" && pwd)"
 fakes="$dir/fakes"
 mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
 
-# Fake swift: logs its args and homes. `test` prints FAKE_SWIFT_OUTPUT (printf %b, so it can hold
-# glyph bytes), with no trailing newline when FAKE_SWIFT_NO_NEWLINE is set, and exits FAKE_SWIFT_EXIT, after sending test.sh the signal named in
-# FAKE_SWIFT_KILL. The call with --no-parallel is pass B and reads FAKE_SWIFT_OUTPUT_B, FAKE_SWIFT_EXIT_B,
-# FAKE_SWIFT_EVENTS_B, FAKE_SWIFT_KILL_B and FAKE_SWIFT_SILENT_B instead, so a signal or a silence
-# can be put in pass B alone; its arguments go to test.args.B, and every other call's to test.args.
-# `build` fails when FAKE_BUILD_FAILS is set. With FAKE_SWIFT_SILENT (or _B) set, `test`
-# stays alive and silent after the signal until it is stopped, and records its pid in silent.pid; `build`
-# does the same with FAKE_BUILD_SILENT set, signalling test.sh with FAKE_BUILD_KILL.
+# Fake swift: logs its args and homes. FAKE_SWIFT_* and FAKE_BUILD_* set its output, exit status, silence and
+# the signal it sends test.sh. Pass B (--no-parallel) reads the _B variants and logs to test.args.B.
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
@@ -73,11 +66,9 @@ case "$1" in
   *) echo "unexpected swift $*" >&2; exit 9 ;;
 esac
 STUB
-# Fake mount, detach and rm for test.sh's cleanup. mount lists FAKE_MOUNTS mounts, under the temp home
-# (HOME at cleanup) and not: 1 = two nested under it (outer listed first), a lookalike prefix and one
-# elsewhere; canon = one under the home spelled the other way (/private/var vs /var). detach logs its
-# args and whether the home still exists, and fails a plain detach when FAKE_DETACH_PLAIN_FAILS is set, every detach when FAKE_DETACH_FAILS is.
-# rm fails with noise when FAKE_RM_FAILS is set, else is the real rm.
+# Fake mount, detach and rm for the cleanup. FAKE_MOUNTS=1 lists two nested mounts under the temp HOME
+# (outer first), a lookalike prefix and one elsewhere. canon lists one under the other /var spelling.
+# FAKE_DETACH_FAILS, FAKE_DETACH_PLAIN_FAILS and FAKE_RM_FAILS make them fail.
 cat > "$fakes/mount" <<'STUB'
 #!/bin/bash
 echo "/dev/disk1s1 on / (apfs, local, journaled)"
@@ -107,11 +98,9 @@ if [ -n "${FAKE_RM_FAILS:-}" ]; then
 fi
 exec /bin/rm "$@"
 STUB
-# Fake stage scripts: one per `bash "$stages/test-*.sh"` stage in test.sh (read from it, so a new
-# stage needs no edit here), each logging the homes it ran under and the TMPDIR it saw (the guard
-# gives its command a directory of its own), and failing when FAKE_FAIL_STAGE names it. The stage that
-# FAKE_SILENT_STAGE names stays alive and silent after sending test.sh the signal in FAKE_STAGE_KILL,
-# and records its pid in silent.pid. test-task-hook.py is the one python stage, faked below.
+# Fake stage scripts, one per `bash "$stages/test-*.sh"` line read from test.sh. Each logs its homes and
+# TMPDIR. FAKE_FAIL_STAGE fails one. FAKE_SILENT_STAGE signals test.sh with FAKE_STAGE_KILL and stays
+# silent. test-task-hook.py, the python stage, is faked below.
 shell_stages=()
 # shellcheck disable=SC2016  # the $stages in the pattern is text to match, not an expansion
 while IFS= read -r name; do shell_stages+=("$name"); done \
@@ -196,17 +185,10 @@ stage_count() { if [ -f "$dir/stages.log" ]; then wc -l < "$dir/stages.log" | tr
 
 prov="$dir/provided-home"
 
-# The cases whose result can depend on what the caller's environment holds. The nested run at the end of
-# this file fills that environment with another test.sh's variables and runs only these, and between
-# them they read every variable it sets:
-#   a green run: HOME, the floor, the SwiftPM flags, the fake swift, stages and rm, whether homes are
-#     provided, and anything that tells a fake to fail a stage or a removal or to list a mount;
-#   a run with fake mounts: which mount and detach commands were used;
-#   a run with provided homes: all four home variables.
-# Every other case starts from the same `unset` above and the same run().
+# Cases whose result can depend on the caller's environment. The nested run at the end fills it with another
+# test.sh's variables and runs only these, so between them they must read every variable it sets.
 caller_env_cases() {
   local caller="$dir/caller-home" rm_flag
-  # (a) A count above the floor passes, every stage runs once, and each reports a line.
   run
   check "all green exits 0" test "$code" -eq 0
   check "all green says so" has "all stages passed"
@@ -220,7 +202,6 @@ caller_env_cases() {
   check "the summary table follows the per-stage lines" grep -qx '== summary' <<<"$out"
   check "the hook binary is built before the hook stages" grep -q "^build|build --product bellhop-hook|" "$dir/swift.log"
 
-  # (f) Stages run under throwaway homes, not the caller's, and the homes are removed afterwards.
   check "stages do not run under the caller's HOME" test "$(grep -c "|$caller" "$dir/stages.log" || true)" -eq 0
   check "every stage gets a HOME under TMPDIR" test "$(grep -c "^[^|]*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/stages.log")" -eq "$n_stages"
   check "BELLHOP_HOME and CODEX_HOME sit under that HOME" grep -Eq "^test-release\\.sh\\|($dir/tmp/[^|]*)\\|\\1/bellhop\\|\\1/codex\\|\\1\$" "$dir/stages.log"
@@ -251,7 +232,6 @@ caller_env_cases() {
   esac
   check "rm never crosses a mount point ($rm_flag)" grep -q "^$rm_flag $dir/tmp/bellhop-test-home\\." "$dir/rm.log"
 
-  # (g) Homes made by the gate are used as given, and none are created.
   mkdir -p "$prov"
   RUN_HOME="$prov"
   RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
@@ -287,7 +267,6 @@ FAKE_SWIFT_OUTPUT="Test run with 1 test in 1 suite passed after 0.1 seconds.
 $GOOD" run unit
 check "the last count line of a pass wins" has "swift test pass A ran 6870 tests"
 
-# (b) Zero tests, or no count line at all, fails the Swift stage and the run.
 FAKE_SWIFT_OUTPUT="Test run with 0 tests in 0 suites passed after 0.0 seconds." run unit
 check "zero tests exits non-zero" test "$code" -ne 0
 check "zero tests in a pass says that pass ran nothing" has "swift test pass A ran 0 tests: a pass that runs nothing is not a pass"
@@ -299,7 +278,7 @@ check "no count line still runs the later stages" test "$(stage_count)" -eq "$n_
 FAKE_SWIFT_OUTPUT="" run unit
 check "empty swift output exits non-zero" test "$code" -ne 0
 
-# (c) Below a floor fails. Each pass has its own, so that neither can lose most of its tests behind the
+# Below a floor fails. Each pass has its own, so that neither can lose most of its tests behind the
 # other, and BELLHOP_TEST_MIN_TESTS replaces both with one floor on their sum.
 tests_passed() { echo "Test run with $1 tests in 9 suites passed after 1.2 seconds."; }
 FAKE_SWIFT_OUTPUT="$(tests_passed 6200)" FAKE_SWIFT_OUTPUT_B="$(tests_passed 560)" run unit
@@ -418,9 +397,8 @@ FAKE_SWIFT_OUTPUT="$suite_failure" FAKE_SWIFT_EXIT=1 run unit
 check "CI links a failed suite to its verified declaration when issue locations are absent" \
   test "$(grep '^::error' <<<"$out")" = "::error file=Tests/$test_file,line=$suite_line::Swift Testing reported a failed suite.
 ::error::Failed test stages: swift tests. swift test pass A exited 1."
-# A type without @Suite is not linked, even inside a suite. The types are in a throwaway tree, so that
-# no real one gaining the attribute can change the result; a copy of test.sh scans that tree because it
-# finds Tests/ from its own location.
+# A type without @Suite is not linked, even inside a suite. The fixtures are in a throwaway tree, scanned by
+# a copy of test.sh, so a real type gaining the attribute cannot change the result.
 fixture="$dir/fixture"
 mkdir -p "$fixture/scripts" "$fixture/Tests/BellhopTests"
 cp scripts/test.sh scripts/hang-guard.sh scripts/blocking-test-suites.txt "$fixture/scripts/"
@@ -519,7 +497,6 @@ RUN_ENV=()
 FAKE_SWIFT_EVENTS="$swift_events" FAKE_SWIFT_OUTPUT="$console_issues" FAKE_SWIFT_EXIT=1 run unit
 check "local Swift failure emits no annotations" test -z "$(grep '^::error' <<<"$out")"
 
-# (d) A focused run needs only one test, runs only the Swift stage, and passes the filter on.
 FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
 check "unit --filter with 3 tests exits 0" test "$code" -eq 0
 check "unit --filter shows the floor of 1" has "swift test ran 3 tests (floor 1)"
@@ -544,7 +521,6 @@ run hook
 check "hook runs the two hook stages only" test "$(stage_count)" -eq 2
 check "hook does not run swift test" test "$(grep -c '^test|' "$dir/swift.log" || true)" -eq 0
 
-# (d2) A focused run is one process: no --skip, no --no-parallel, one swift test call.
 FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
 check "unit --filter runs swift test once" test "$(grep -c '^test|' "$dir/swift.log")" -eq 1
 check "unit --filter passes neither --skip nor --no-parallel" test "$(grep -cxE -e '--skip|--no-parallel' "$dir/test.args" || true)" -eq 0
@@ -556,7 +532,7 @@ run hook
 check "hook does not read the blocking list" test "$code" -eq 0
 RUN_ENV=()
 
-# (d3) The full Swift stage is two processes against one build: pass A skips the blocking suites, pass B
+# The full Swift stage is two processes against one build: pass A skips the blocking suites, pass B
 # runs only them, one test at a time. The regex comes from the list and matches whole suite names.
 suite_list="$dir/suites.txt"
 printf '# heading\n\nFoo\n  Bar  # trailing\n   \n#Gamma\nBaz_2\n' > "$suite_list"
@@ -587,7 +563,6 @@ check "the regex does not match a longer name" bash -c '! echo "BellhopTests.Foo
 check "the regex does not match a name that only ends the same" bash -c '! echo "BellhopTests.SuperFoo/test()" | grep -qE -- "$1"' _ "$re"
 check "the regex does not match a test function of that name" bash -c '! echo "BellhopTests.Other/Foo()" | grep -qE -- "$1"' _ "$re"
 
-# Both counts are summed, and each pass needs a passing count line of its own.
 FAKE_SWIFT_OUTPUT_B="Build complete!" run
 check "a pass B with no count line exits non-zero" test "$code" -ne 0
 check "a pass B with no count line names pass B" has "swift test pass B printed no \"Test run with N tests\" line"
@@ -676,7 +651,6 @@ check "the default list has a regex alternative for every name in it" bash -c '
   r="$(grep -F -- "\\.(" "$1" | head -n 1)"
   [ "$n" -gt 10 ] && [ "$(tr -cd "|" <<<"$r" | wc -c | tr -d " ")" -eq "$((n - 1))" ]' _ "$dir/test.args"
 
-# (e) A failing stage no longer hides the later ones.
 FAKE_FAIL_STAGE=test-hook.sh run
 check "a failing stage exits non-zero" test "$code" -ne 0
 check "the failing stage is reported FAIL" has "== hook: FAIL ("
@@ -704,7 +678,6 @@ check "the task-hook stage is NOT RUN after a failed build" has "== task-hook: N
 check "the hook test never ran against a stale binary" never_ran test-hook.sh
 check "later stages still ran after a failed build" ran test-release.sh
 
-# (f) The temp homes go away after a failing run too, and after detaching what was mounted under them.
 FAKE_FAIL_STAGE=test-hook.sh run
 check "the temp home is removed after a failing run" test -z "$(ls -A "$dir/tmp")"
 
@@ -713,7 +686,7 @@ mkdir -p "$prov_early"
 FAKE_MOUNTS=1 FAKE_DETACH_PLAIN_FAILS=1 run
 check "a failed plain detach is retried with -force" test "$(grep -c '^detach -force ' "$dir/detach.log")" -eq 2
 check "a forced detach lets the run exit 0" test "$code" -eq 0
-# A detach that fails both ways prints no note, leaves the removal to warn once, and keeps the status.
+
 FAKE_MOUNTS=1 FAKE_DETACH_FAILS=1 FAKE_RM_FAILS=1 run
 check "a detach that fails both ways is tried plain and forced for each mount" test "$(detach_count)" -eq 4
 check "a detach that fails both ways prints no detached note" lacks "note: detached"
@@ -737,7 +710,6 @@ check "provided homes print no cleanup warning" lacks "could not remove"
 RUN_ENV=()
 RUN_HOME=""
 
-# A removal that fails prints one warning and never changes the exit status.
 FAKE_RM_FAILS=1 run
 check "a passing run still exits 0 when removal fails" test "$code" -eq 0
 check "a passing run still says all stages passed" has "all stages passed"
@@ -750,13 +722,11 @@ check "a failing run still warns once" test "$(grep -c '^warning: could not remo
 FAKE_RM_FAILS=1 FAKE_SWIFT_KILL=TERM run
 check "SIGTERM keeps exit 143 when removal fails" test "$code" -eq 143
 
-# A BELLHOP_TEST_REAL_HOME that is already set is kept.
 RUN_ENV=(BELLHOP_TEST_REAL_HOME=/already/set)
 run
 check "an already-set BELLHOP_TEST_REAL_HOME is kept" test "$(grep -cx /already/set "$dir/realhome.log")" -eq "$n_shell"
 RUN_ENV=()
 
-# No swift log is left behind, after a pass, a failure, or a signal.
 check "no swift log remains after a passing run" test -z "$(ls -A "$dir/tmp")"
 FAKE_SWIFT_EXIT=1 run
 check "no swift log remains after a failing run" test -z "$(ls -A "$dir/tmp")"
@@ -776,13 +746,8 @@ FAKE_SWIFT_KILL=HUP run
 check "SIGHUP exits 129" test "$code" -eq 129
 check "SIGHUP leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
 
-# A signal sent to test.sh alone (not to its process group) while swift test is running and silent:
-# test.sh must pass it on, stop swift test and exit with the signal's status, leaving no temp file and
-# no fake behind. Bash holds a trap back while a foreground command runs, so a test.sh that waits on
-# the guard in the foreground does not act until swift test ends. The fake is silent and never prints
-# the run marker, so nothing ends it but the signal; the case runs under a guard of its own so that a
-# test.sh that does not react fails the check, instead of hanging this file, once the guard has seen
-# no output for BELLHOP_TEST_HANG_SECONDS.
+# A signal to test.sh alone while swift test is silent must be passed on and leave nothing behind. A
+# foreground wait would hold bash's trap back, so the case runs under its own guard and cannot hang this file.
 running() { # PID: alive and not a zombie
   local state
   kill -0 "$1" 2>/dev/null || return 1
@@ -811,8 +776,7 @@ RUN_WRAP=()
 RUN_ENV=()
 
 # The same for a script stage: a signal to test.sh alone while a stage is silent stops the stage, and
-# no later stage runs. The case runs under a guard of its own so that a test.sh that does not react
-# fails the check instead of hanging this file.
+# no later stage runs. It too runs under a guard of its own, so this file cannot hang.
 for spec in $silent_specs; do
   sig="${spec%%:*}"
   want="${spec#*:}"
@@ -830,9 +794,8 @@ done
 RUN_WRAP=()
 RUN_ENV=()
 
-# The hook build is guarded too: a signal to test.sh alone while the build is silent stops the build
-# at once, and no hook stage runs. The build never prints "Build complete", so the guard does not
-# count its silence: only the signal can end it.
+# The hook build too: a signal stops it at once and no hook stage runs. It never prints "Build complete", so
+# only the signal can end it.
 for spec in $silent_specs; do
   sig="${spec%%:*}"
   want="${spec#*:}"
@@ -850,10 +813,8 @@ done
 RUN_WRAP=()
 RUN_ENV=()
 
-# The same two ways of ending, in pass B, which runs after pass A has passed: a signal to test.sh alone
-# (with the fake swift test silent, under a guard of its own, as for pass A) and a pass B that goes
-# silent after its run has started. Pass B is where the blocking suites run, so its cleanup is its own
-# path: pass A's log and event file are already finished when it starts.
+# The same for pass B, after pass A passed: a signal, and a silence once the run has started. Pass B has its
+# own cleanup path, as pass A's log and event file are finished by then.
 # shellcheck disable=SC2329
 pass_b_reached() { [ -f "$dir/test.args.B" ]; }
 for spec in $silent_specs; do
@@ -912,7 +873,7 @@ check "a failed stage setup without a signal does not stop the run" has "== hang
 check "a failed stage setup without a signal exits 1" test "$code" -eq 1
 RUN_ENV=()
 
-# (g) Provided homes get no swift log, and each of the four has to be set.
+# Provided homes get no swift log, and each of the four has to be set.
 RUN_HOME="$prov"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
 FAKE_SWIFT_EXIT=1 run
@@ -930,14 +891,12 @@ check "nothing ran after the empty-variable error" test "$(stage_count)" -eq 0
 RUN_ENV=()
 RUN_HOME=""
 
-# BELLHOP_SWIFTPM_FLAGS reaches both the test and the hook build calls.
 RUN_ENV=(BELLHOP_SWIFTPM_FLAGS=--disable-sandbox)
 run
 check "BELLHOP_SWIFTPM_FLAGS reaches swift test" grep -q "^test|test --disable-sandbox" "$dir/swift.log"
 check "BELLHOP_SWIFTPM_FLAGS reaches the hook build" grep -q "^build|build --disable-sandbox --product bellhop-hook" "$dir/swift.log"
 RUN_ENV=()
 
-# (h) Usage errors.
 run --bogus
 check "an unknown option is a usage error" test "$code" -eq 2
 run bogus
@@ -970,9 +929,8 @@ run mac --skip-runner-tests extra
 check "an argument after --skip-runner-tests is a usage error" test "$code" -eq 2
 check "it runs nothing either" test "$(stage_count)$([ -e "$dir/swift.log" ] && echo swift)" = 0
 
-# (i) Stage groups. The hosted macOS jobs run `mac` between them and the hosted Linux job runs `portable`;
-# together the two groups must be exactly `all`, with no stage in both and none lost. The portable three are
-# pinned by name here, and test-ci-workflows.sh pins which job runs which group.
+# Stage groups: `mac` and `portable` (the hosted macOS and Linux jobs) must add up to `all`, with no
+# stage twice or lost. test-ci-workflows.sh pins which job runs which group.
 portable_stages="test-check-banned.sh
 test-ci-changes.sh
 test-ci-workflows.sh"
@@ -1064,10 +1022,8 @@ disk_stages="$(printf '%s\n' "$disk_list" test-task-hook.py | sort)"
 check "the stages mac and portable ran, together, are every test script on disk" \
   test "$(printf '%s\n%s\n' "$mac_ran" "$portable_ran" | sort)" = "$disk_stages"
 
-# The hosted workflow splits `mac` over two macOS jobs, one for `unit` and one for `scripts`. A stage in
-# neither never runs there, and one in both runs twice. The rows are read from the output, so that the
-# Swift stage and the hook build, which are not stage scripts, are counted too.
-# stage_rows: the stages the last run reported, one name per line, in the order they ran.
+# The hosted workflow splits `mac` into `unit` and `scripts`: a stage in neither never runs, one in both runs
+# twice. stage_rows reads the reported names, so the Swift stage and hook build count too.
 stage_rows() { sed -n 's/^== \(.*\): [A-Z ]*[ ][(].*$/\1/p' <<<"$out"; }
 run mac
 mac_rows="$(stage_rows)"
@@ -1110,9 +1066,8 @@ check "a failed hook build fails the scripts group" test "$code" -eq 1
 check "a failed hook build leaves the hook stages not run, and the rest still run" \
   test "$(grep -x 'FAILED: .*' <<<"$out")$(never_ran test-hook.sh && ran test-release.sh && ran test-hang-guard.sh && echo ,rest-ran)" = "FAILED: hook build, task-hook, hook,rest-ran"
 
-# Self-check: caller_env_cases again, started the way a nested run is, with the caller's environment full
-# of another test.sh's homes and BELLHOP_TEST_* values. They must still pass.
-# One dot per line of the nested run, so that the guard test.sh runs this script under sees output.
+# Self-check: caller_env_cases again in a nested run, with the caller's environment full of another test.sh's
+# homes and BELLHOP_TEST_* values. A dot per line keeps the guard around this script seeing output.
 nested=0
 mkdir -p "$dir/nested-home/bellhop" "$dir/nested-home/codex"
 BELLHOP_TEST_REAL_HOME=/somewhere/else BELLHOP_TEST_HOMES_PROVIDED=1 \

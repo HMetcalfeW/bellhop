@@ -1,26 +1,22 @@
 name: Re-run on runner loss
 
-# A macOS job that is never given a runner ends as a failure after 15 minutes with no steps, no log,
-# and the annotation "The job was not acquired by Runner of type hosted even after multiple
-# attempts". Nothing is wrong with the code, so re-run the jobs that did not pass, and those that
-# depend on them, at most twice (three attempts in total). A job that passed is kept, because running
-# it again costs a macOS slot and many minutes. A run with a job that ran steps and really failed is
-# left alone, and so is a pull request run for a commit that is no longer the PR's head, or a push run
-# that a newer push run has followed.
+# A macOS job never given a runner fails with no steps and the annotation "The job was not acquired by Runner
+# of type hosted even after multiple attempts". Re-run the jobs that did not pass (and their dependents), at
+# most twice (three attempts in total). Passed jobs are kept, as each costs a macOS slot. Left alone: a run
+# with a job that ran steps and failed, a PR run whose commit is no longer the head, and a push run that a
+# newer one followed.
 #
-# SECURITY. workflow_run runs in the base repository with a write token, even for runs started by
-# fork PRs. So this workflow checks nothing out, runs nothing from the PR, uses no third-party
-# action, and puts no event text into the script. Only numbers, a commit SHA and fixed words reach
-# the script, through env, and the script validates every one. Branch names and titles never do. Keep it that way: do not add a checkout, and
-# do not write ${{ ... }} inside the run block.
+# SECURITY. workflow_run runs in the base repository with a write token, even for fork PRs. So this workflow
+# checks nothing out, runs nothing from the PR and uses no third-party action. Only numbers, a commit SHA and
+# fixed words reach the script, through env, and it validates every one. Branch names and titles never do.
+# Keep it that way: no checkout, and no ${{ ... }} inside the run block.
 on:
   workflow_run:
     workflows: ["macOS tests"]
     types: [completed]
 
-# Least privilege. actions: write re-runs jobs (and reads runs and jobs); checks: read lists a
-# check run's annotations; pull-requests: read looks up a PR's current head commit. Every other
-# scope is none.
+# Least privilege. actions: write re-runs jobs, checks: read lists annotations, pull-requests: read finds a
+# PR's head. Nothing else.
 permissions:
   actions: write
   checks: read
@@ -42,16 +38,14 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-          # A commit SHA, a JSON array of PR numbers and a parallel array of the ids of the
-          # repositories those PRs target ([] for push and schedule runs). Fork-PR runs list no
-          # pull requests, so they are always re-run (accepted: re-running a superseded fork run
-          # could, in a small window, cancel the newer run).
+          # The commit SHA, PR numbers and those PRs' target repository ids ([] for push and schedule runs). Fork PR
+          # runs list no PRs, so they are always re-run (accepted: re-running a superseded one could, in a small
+          # window, cancel the newer run).
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           PR_NUMBERS: ${{ toJSON(github.event.workflow_run.pull_requests.*.number) }}
           PR_BASE_REPO_IDS: ${{ toJSON(github.event.workflow_run.pull_requests.*.base.repo.id) }}
           REPO_ID: ${{ github.repository_id }}
-          # The event name (a fixed word), the run's number within its workflow and the workflow's
-          # id, to tell whether a newer push run exists.
+          # The event name, run number and workflow id, to tell whether a newer push run exists.
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
@@ -63,9 +57,8 @@ jobs:
           MAX_ATTEMPTS=3
           # Jobs that ended badly without running a single step.
           ZERO_STEP_JOBS='.jobs[] | select((.steps // []) | length == 0) | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .id'
-          # Jobs that ran steps and then really failed. `gh run rerun --failed` would retry them too.
-          # "Swift and hook tests" only gathers the macOS jobs' result, so it runs steps and fails when
-          # one of them lost its runner: it is not a failure of its own.
+          # Jobs that ran steps and really failed, which `gh run rerun --failed` would retry too. "Swift and hook
+          # tests" is left out: it only repeats that a macOS job did not pass.
           REAL_FAILURE_JOBS='.jobs[] | select(.name != "Swift and hook tests") | select((.steps // []) | length > 0) | select(.conclusion == "failure" or .conclusion == "timed_out") | .id'
           # True when any annotation says the runner was never acquired.
           RUNNER_LOSS_NOTE='[.[][]] | any((.message // "") | contains("was not acquired by Runner"))'
@@ -132,12 +125,9 @@ jobs:
             exit 0
           fi
 
-          # A pull request run whose commit is no longer the head of any of its PRs is superseded:
-          # a newer push already has its own run. A run with no PR (push, schedule, fork PR) passes
-          # this check; a push run must also pass the push rule below. If a PR's head cannot be read
-          # (API error, odd response), fail closed: say so and do not re-run, rather than guess.
-          # Only PRs that target this repository count, paired with their numbers by index. If the
-          # two arrays differ in length, nothing can be trusted, so treat it as "no PR listed".
+          # Superseded if the run's commit is no longer the head of any of its PRs. A run with no PR (push, schedule,
+          # fork) passes here. Fail closed: an unreadable PR head means no re-run. Only PRs targeting this repository
+          # count, paired by index, and arrays of different length mean "no PR listed".
           prs=""
           if [ "$(jq 'length' <<<"$PR_NUMBERS")" -eq "$(jq 'length' <<<"$PR_BASE_REPO_IDS")" ]; then
             prs="$(jq -r --argjson ids "$PR_BASE_REPO_IDS" --argjson repo "$REPO_ID" \
@@ -165,12 +155,10 @@ jobs:
             fi
           fi
 
-          # Push runs share one concurrency group, where the latest arrival replaces the pending run.
-          # A re-run of an older one would arrive last and cancel the run of a newer commit, so it
-          # is left failed. A list that cannot be read, or does not reach this run, fails the step
-          # rather than guess. The branch is the one macos-tests.yml runs on push.
-          # Accepted window: a push can land between this list and the re-run, and near-simultaneous
-          # arrivals have no guaranteed order; the nightly run is the backstop.
+          # Push runs share one concurrency group, where a re-run of an older one would arrive last and cancel a newer
+          # commit's run, so it is left failed. A run list that cannot be read or does not reach this run fails the step.
+          # The branch is the one macos-tests.yml runs on push. Accepted: a push can land between the list and the
+          # re-run, and arrival order is not guaranteed. The nightly run is the backstop.
           if [ "$RUN_EVENT" = push ]; then
             runs_json="$(gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs?event=push&branch=main&per_page=20")" ||
               { echo "::error::could not list push runs; not re-running run $RUN_ID"; exit 1; }

@@ -1,23 +1,13 @@
 #!/usr/bin/env bash
-# Fails when tracked files contain content AGENTS.md bans.
+# Fails when tracked files hold content AGENTS.md bans.
 #   scripts/check-banned.sh [repo-root]
-#
-# (a) The permission-skipping flags must never appear in the app's sources or in the scripts that
-#     build commands, written as a string or as argv array elements. Tests, which assert the flags
-#     are rejected, and this script are exempt. A line may carry an exemption only if it is also
-#     pinned in ALLOWLIST below, which takes an edit to this file and so the owner's review.
-# (b) AI-attribution strings must not appear in any tracked file except the documents that state
-#     the rule (AGENTS.md) and this check and its test.
+# (a) Permission-skipping flags in the app's sources or scripts (tests and this script are exempt).
+# (b) AI-attribution strings in any tracked file but AGENTS.md, this check and its test.
 # (c) Vendor icons.
-# (d) Signals, a tripwire (see its comment below). The one place Bellhop may signal another process is
-#     Sources/Bellhop/SessionStop.swift: exactly one pinned `kill(pid, Darwin.SIGTERM)` behind pinned guards,
-#     and no other signal, process group or process-ending API in that file. Every other signalling
-#     spelling the check knows, anywhere in Sources/, is a pinned existing use (SIGNAL_PINS), so a new
-#     one fails until the owner edits this file.
+# (d) Code that signals a process (a tripwire, see below).
 #
-# Reads tracked files only (git grep), so build output and untracked scratch never trip it. Every
-# search is `--text`: a `-diff` or `binary` line in .gitattributes would otherwise make git grep skip
-# the file as binary, and a banned flag could be hidden that way.
+# Reads tracked files only. Every git grep is `--text`, or a `-diff` or `binary` line in .gitattributes
+# could hide a banned flag.
 set -euo pipefail
 
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -26,10 +16,8 @@ if ! git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   exit 2
 fi
 
-# Single-line patterns (git grep -E). Any flag that merely contains one of the long names is banned,
-# so `--allow-dangerously-skip-permissions` trips too. `-a never` is matched as its own words, with
-# any run of spaces or tabs, or `=`, or none, between them; it must not sit inside a longer word or
-# option ("-ra never", "--a never") and `never` must not be the start of a longer word ("never-ending").
+# git grep -E. A flag that contains a long name trips too (`--allow-dangerously-skip-permissions`). `-a never`
+# matches with spaces, tabs, `=` or nothing between, but not inside a longer word ("-ra never", "never-ending").
 FLAG_RE='dangerously-skip-permissions|dangerously-bypass-approvals-and-sandbox|--permission-mode'
 APPROVAL_RE='(^|[^[:alnum:]_-])-a([[:space:]]+|=)?never([^[:alnum:]_-]|$)'
 ASK_RE='--ask-for-approval([[:space:]]+|=)never([^[:alnum:]_-]|$)'
@@ -38,10 +26,8 @@ ASK_RE='--ask-for-approval([[:space:]]+|=)never([^[:alnum:]_-]|$)'
 POLICY_RE='approval_policy[[:space:]]*=[[:space:]]*[\\"'"'"']*never([^[:alnum:]_-]|$)'
 SINGLE_LINE_RE="$FLAG_RE|$APPROVAL_RE|$ASK_RE|$POLICY_RE"
 
-# Argv built as separate array elements, in any quote style, with any whitespace (newlines too)
-# between them: "-a", "never" and "--ask-for-approval", "never". Perl reads each file whole, so the
-# elements may sit on different lines. Not caught: a comment, or any other token, between the two
-# elements, and an argument list assembled by concatenation or from variables.
+# Argv as separate array elements, in any quotes and whitespace (Perl reads whole files, so newlines too).
+# Not caught: anything else between the two, or a list built by concatenation or from variables.
 ARGV_RE='["'"'"'`](-a|--ask-for-approval)["'"'"'`]\s*,\s*["'"'"'`]never["'"'"'`]'
 
 failed=0
@@ -49,13 +35,9 @@ allowed=0
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# THE ALLOWLIST. A flag line is exempt only if BOTH hold: the line itself ends in the comment
-#   // check-banned: allow <reason>     (or `#` in shell and Python), after the banned text, so the
-#                                        exemption is visible where it is used, and
-# its file and exact text (leading and trailing whitespace trimmed, marker comment included) are
-# pinned here. A marked line that is not pinned fails. Adding an entry is a change to this control
-# file: it needs the owner, who is named in a comment on the entry with the date and the reason.
-# Entry format: path, a TAB, the exact line text.
+# THE ALLOWLIST. A flag line is exempt only if it ends in `// check-banned: allow <reason>` (or `#`) after
+# the banned text, and its file and trimmed text are pinned here. A marked line that is not pinned fails.
+# Adding an entry needs the owner, named in a comment on it with the date and reason. Entry: path, TAB, text.
 ALLOWLIST=(
   # Approved by the owner on 2026-12-10: the snapshot fixture that fills the custom-model field with
   # a value the app refuses, so the picture shows the refusal message. Not a command Bellhop builds.
@@ -122,14 +104,12 @@ scan() { # label, then git grep arguments
   fi
 }
 
-# The scope of the flag checks: the app's sources and the scripts, minus tests and this script.
-# The includes are case-insensitive, because APFS is: `sources/App/Run.swift` is the same file there.
-# The excludes stay case-sensitive, so a case variant of an exempt name is scanned, not skipped.
+# The app's sources and the scripts, minus tests and this script. Includes ignore case, as APFS does.
+# Excludes are case-sensitive, so a case variant of an exempt name is still scanned.
 FLAG_SCOPE=(':(icase)Sources' ':(icase)scripts/*.sh' ':(icase)scripts/*.py' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
 
-# git grep reads a symlink as its target path and does not enter a submodule, so a flag could sit
-# behind either. Neither belongs in the scope: fail on any entry of mode 120000 or 160000.
-# The files the multi-line pass reads are the regular ones from the same listing.
+# git grep reads a symlink as its target path and skips submodules, so a flag could hide behind either: fail
+# on mode 120000 or 160000. The multi-line pass reads the regular files of the same listing.
 scope_files=()
 while IFS= read -r -d '' entry; do
   mode="${entry%% *}"
@@ -206,11 +186,9 @@ if [ -n "$kept" ]; then
   failed=1
 fi
 
-# (c) Vendor icons. AGENTS.md: "No third-party logos ... Never commit a `--local-icons` render or a
-# vendor icon file." A local-icons render is a PNG named like any other shot, so it cannot be found
-# from tracked files. What can be found: the app reads vendor icons only from the extension folders
-# and app bundles below (Sources/Bellhop/Marks.swift, AgentIcon.order), so a tracked path carrying
-# one of those ids is a copied vendor icon, and Bellhop's own icon is the only .icns that belongs.
+# (c) Vendor icons. A --local-icons render looks like any other shot, so it cannot be found. Copied icons can:
+# the app reads them only from the folders and bundles below (AgentIcon.order), so a tracked path naming one
+# is a vendor icon, and Bellhop's own is the only .icns that belongs.
 vendor_hits=""
 while IFS= read -r -d '' file; do
   case "$file" in
@@ -226,25 +204,17 @@ if [ -n "$vendor_hits" ]; then
   failed=1
 fi
 
-# (d) Signals. A tripwire for review, not a proof: it reads the text of the tracked files under
-# Sources/ and recognises the ways to signal or end a process that it knows (a `kill(` call even split
-# over lines or with a comment inside, a bare `kill` that could be a function value, `Darwin.kill`,
-# `syscall`, `SYS_kill`, `dlsym`, `@_silgen_name`, `pthread_kill`, `proc_signal_with_audittoken`,
-# `proc_terminate`, `task_terminate`, `ptrace`, `sigqueue`, `pkill`, `killall`, `killpg`,
-# `/bin/kill`, a quoted "kill", a shell `kill -N`, `forceTerminate`, and `.terminate`, `.interrupt` or
-# `.suspend` on anything but `NSApp.terminate(nil)`; and any declaration, alias or shadowing of a
-# `SIG...` name). Code can still be written that none of these see, so a review reads every change to
-# Sources/ for signalling too. Tests/ and scripts/ are not read: they signal their own fake children
-# and would need an exception for each. Every hit must be an existing, pinned line (SIGNAL_PINS: path
-# and exact text, once each), and a pin whose line is gone, or whose file is gone, is stale and fails.
-# Adding a pin is a change to this control file and needs the owner.
+# (d) Signals. A tripwire for review, not a proof: it knows only the spellings below, in tracked files under
+# Sources/, so a review still reads every change there for signalling. Tests/ and scripts/ signal their own
+# fakes and are not read. Every hit must be pinned in SIGNAL_PINS (path and exact text, once each), a stale
+# pin fails, and adding a pin needs the owner.
 #
-# The one place that may signal is Sources/Bellhop/SessionStop.swift, and only as the pinned blocks
-# say: the guard that refuses pid 0, 1, a negative pid and Bellhop itself, the identity look (`gate`),
-# the last look (`decide`, with its `own:` default), the mapping of its answer and of the call's result,
-# and the signal itself, exactly one `kill(pid, Darwin.SIGTERM)` right after `decide` is asked. That file has no block comment (which could wrap a pinned line), names no other
-# signal, and uses SIGTERM once. Nothing else in Sources/ names `signalTerm` except one pinned line.
-# A read, git or perl failure, or a missing SessionStop.swift, fails the check closed.
+# Apart from those pinned uses, only SessionStop.swift may signal, and only as STOP_BLOCKS pins it: the guard
+# refusing pid 0, 1, a negative pid and Bellhop itself, the identity look, the last look, and exactly one
+# `kill(pid, Darwin.SIGTERM)` right after it. That file has no block comment (which could wrap a pinned line),
+# names no other signal or process-ending API and uses SIGTERM once. Nothing else in Sources/ names
+# `signalTerm` or `liveSignal` but one pinned line. A read, git or perl failure, or a missing
+# SessionStop.swift, fails the check.
 STOP_FILE='Sources/Bellhop/SessionStop.swift'
 SIGNAL_PINS=(
   $'Sources/Bellhop/SessionStore.swift\t!(kill(pid, 0) != 0 && errno == ESRCH)'
@@ -382,7 +352,7 @@ my @spellings = (
   qr/(?<![A-Za-z0-9_.])`?SIG[A-Z0-9]+`?\s*(?::|=(?!=))/,
   qr/\b(?:let|var|func|typealias|case|static|class|struct|enum)\s+`?SIG[A-Z0-9]+`?\b/,
 );
-# Only the stop file may hold any of these, and not even that file does.
+# Refused in the stop file only. Other files may use these.
 my @stop_only = (
   qr/(?<![A-Za-z0-9_.])raise\s*\(/, qr/NSRunningApplication/, qr/\bProcess\s*\(/, qr/NSTask/, qr/posix_spawn/,
   qr/\bpopen\b/, qr/(?<![A-Za-z0-9_.])system\s*\(/, qr/\bexec[lv]p?e?\s*\(/, qr/\/\*/,
@@ -491,12 +461,9 @@ fi
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
 
-# A trailer is the token, a colon and anything after it ("Co-Authored-By: Name <a@b>"), in any case
-# and with any value: a name, a quoted name, "[bot]", an emoji. The bare token without a colon is
-# prose that names the rule, as is a settings key such as includeCoAuthoredBy. "Generated with" is
-# matched as the plain phrase, case-sensitively: attribution takes many forms ("Generated with
-# [Tool](url)", "...with Claude Code", "...with the help of ..."), so a narrower pattern would miss
-# some. The lower-case "generated with" is ordinary prose and is left alone.
+# A trailer is the token, a colon and any value, in any case. The bare token is prose naming the rule, as is
+# includeCoAuthoredBy. "Generated with" is matched as a case-sensitive phrase, since attribution takes many
+# forms. Lower-case "generated with" is ordinary prose.
 scan "Co-Authored-By trailer (AGENTS.md: Git and PRs)" \
   -i -E -e 'Co-Authored-By[[:space:]]*:[[:space:]]*[^[:space:]]' -- . "${EXEMPT[@]}"
 scan "'Generated with' attribution (AGENTS.md: Git and PRs)" \

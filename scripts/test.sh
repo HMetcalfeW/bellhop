@@ -1,86 +1,35 @@
 #!/usr/bin/env bash
 # Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
-#   scripts/test.sh                       everything (the same as `all`); what scripts/gate.sh and a local run use
-#   scripts/test.sh mac                   every stage except the three portable ones: what runs on macOS
-#   scripts/test.sh mac --skip-runner-tests
-#                                         `mac` without test-entry and hang-guard, which test only this script and
-#                                         scripts/hang-guard.sh; for a pull request that changes nothing they read
-#                                         (scripts/ci-changes.sh decides). Every other run keeps them.
-#   scripts/test.sh scripts [--skip-runner-tests]
-#                                         `mac` without the Swift tests
-#   scripts/test.sh portable              only check-banned, ci-workflows and ci-changes: no swift, nothing macOS-only,
-#                                         so the hosted Linux job "Static checks" runs it
-#   scripts/test.sh unit                  Swift tests only
-#   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs, in one process
+#   scripts/test.sh                       everything (`all`); what scripts/gate.sh and a local run use
+#   scripts/test.sh mac                   all but the portable stages: what CI runs on macOS
+#   scripts/test.sh scripts               `mac` without the Swift tests
+#   scripts/test.sh portable              check-banned, ci-workflows and ci-changes: no Swift, runs on Linux
+#   scripts/test.sh unit [--filter PATTERN]   Swift tests only; --filter runs the matching ids in one process
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, sign-update,
-#    check-newer-release, relaunch, build, cask, gate, worktree, install-main, check-banned,
-#    ci-workflows, ci-changes, test-entry, hang-guard)
+# `mac` and `scripts` take --skip-runner-tests, which leaves out test-entry and hang-guard (they test only
+# this script and hang-guard.sh). A new stage belongs to `mac` unless it is proven on a hosted Linux
+# runner; scripts/test-test-entry.sh pins the groups.
 #
-# `mac` and `portable` together are exactly `all`, with no stage in both: the three portable stages test
-# scripts that behave the same on Linux (and already run there), so the macOS jobs leave them out, while every
-# stage that tests a script run on macOS in production stays in `mac`. A new stage belongs to `mac` unless
-# it is proven on a hosted Linux runner.
+# Exit status: 1 if a stage failed or was not run (one failure does not stop the rest), 2 for a usage error
+# or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
 #
-# `unit` and `scripts` together are exactly `mac`, with no stage in both: the hosted workflow runs one
-# macOS job for each, so a stage of `mac` that is in neither never runs there.
-# scripts/test-test-entry.sh pins these lists.
+# A full Swift run is two processes over one build, as tests that block a thread can leave Swift Testing's
+# pool with no free thread: pass A runs in parallel, then pass B runs the suites in
+# scripts/blocking-test-suites.txt one at a time. BlockingTestRulesTests fails until a new blocking suite is
+# listed there.
 #
-# Every script stage, and swift test, runs under scripts/hang-guard.sh as a background job whose
-# output goes through a fifo to tee, so that a signal sent to this script alone is acted on at once.
+# Each pass must report passing at least its floor of tests, which catches the Command Line Tools trap
+# where plain `swift test` passes having run nothing (swift_pass adds the flags that avoid it).
 #
-# Every stage runs even when an earlier one fails. Each stage ends with one "== name: PASS|FAIL (Ns)"
-# line, a summary table closes the run, and the exit status is non-zero if any stage failed or was
-# not run (the two hook stages need the hook build, and show NOT RUN if it fails).
-#
-# The Swift stage runs `swift test` twice against one build, in two processes, so that a test that
-# blocks a thread cannot starve the rest of the suite. Each process has its own cooperative thread
-# pool and main thread: tests that wait synchronously on a socket, a child process, a semaphore or
-# the main queue are slow to schedule, and several of them at once on a small runner leave the pool
-# that Swift Testing itself runs on with no free thread.
-#   pass A  every test except the suites named in scripts/blocking-test-suites.txt, in parallel
-#   pass B  only those suites, one test at a time (--no-parallel)
-# Pass B runs even when pass A fails. Each pass has its own log, event file, exit status and hang
-# guard, and every message names its pass. A new test file that blocks a thread has to list its
-# suites in that file; Tests/BellhopTests/BlockingTestRulesTests.swift fails until it does.
-# The list holds one Swift Testing suite name per line; `#` starts a comment and blank lines are
-# ignored. test.sh turns it into one regex that matches a whole suite name, so `Foo` does not match
-# `FooBar`, against the id Swift Testing prints, `Module.Suite/test()`.
-#
-# The Swift stage also fails unless each pass has a "Test run with N tests" line that says "passed"
-# with N of at least that pass's floor (see default_floor_a and default_floor_b below).
-# BELLHOP_TEST_MIN_TESTS (at least 1) replaces both with one floor on the sum of the two counts, and
-# each pass then needs only 1. A focused run (--filter) is one process with a floor of 1. A run that
-# prints a failed count fails. This catches the Command Line Tools trap where `swift test` passes
-# having run nothing.
-#
-# Homes: every stage runs under a throwaway HOME, CFFIXED_USER_HOME, BELLHOP_HOME and CODEX_HOME in
-# a temp dir that is removed on exit, so a run never reads the owner's ~/.claude or ~/.codex.
-# scripts/gate.sh sets BELLHOP_TEST_HOMES_PROVIDED=1 with its own homes (kept for inspection); test.sh
-# then uses those four variables as given, and exits 2 if one is empty.
-# BELLHOP_TEST_REAL_HOME holds the caller's original HOME (set before the redirect, and left alone
-# if already set or if the homes are provided). Its one use is scripts/test-hook.sh finding the
-# bundled Codex binary under .vscode/extensions; nothing reads anything else from it.
-#
-# BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
-# call here. In a sandbox that blocks SwiftPM's nested sandbox, use BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
-#
-# BELLHOP_TEST_HANG_SECONDS (default 300) is how long each swift test pass and each script stage may print nothing
-# before scripts/hang-guard.sh stops it, names the tests that did not finish and exits 124. For swift
-# test, silence is counted from "Test run started", not from the start of the build; for a script
-# stage, from its start. The hook build is guarded only for signals: silence before its "Build complete"
-# is not counted, on purpose, because a quiet cold build is healthy.
-#
-# With only the Command Line Tools (no Xcode), Swift Testing lives in a private
-# Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
-# silently runs nothing. The extra flags below fix that; with Xcode they are harmless.
-#
-# Test seams (scripts/test-test-entry.sh): BELLHOP_TEST_SWIFT (default swift), BELLHOP_TEST_BLOCKING_LIST
-# (default scripts/blocking-test-suites.txt), BELLHOP_TEST_STAGE_DIR (default scripts), the directory the
-# stage scripts are read from, and the
-# cleanup commands BELLHOP_TEST_MOUNT (lists mounts, default mount), BELLHOP_TEST_DETACH (default
-# hdiutil) and BELLHOP_TEST_RM (default rm). Before the temp home is removed, any mount under it
-# is detached; a removal that still fails prints one warning and never changes the exit status.
+# Environment:
+#   BELLHOP_TEST_MIN_TESTS        one floor on the sum of both passes, instead of one each
+#   BELLHOP_TEST_HANG_SECONDS     silence before hang-guard.sh stops a stage with exit 124 (default 300)
+#   BELLHOP_SWIFTPM_FLAGS         extra SwiftPM flags; --disable-sandbox inside a sandbox
+#   BELLHOP_TEST_HOMES_PROVIDED=1 use the given HOME, CFFIXED_USER_HOME, BELLHOP_HOME and CODEX_HOME, as
+#                                 gate.sh does; otherwise every stage gets throwaway ones, which keep a run
+#                                 away from the owner's real ~/.claude and ~/.codex
+#   BELLHOP_TEST_REAL_HOME        the caller's HOME, only for test-hook.sh to find a bundled Codex
+#   Test seams: BELLHOP_TEST_SWIFT, _BLOCKING_LIST, _STAGE_DIR, _MOUNT, _DETACH and _RM
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage="Usage: scripts/test.sh [all|mac|portable|unit|hook|scripts] [--filter PATTERN, unit only] [--skip-runner-tests, mac and scripts only]"
@@ -100,7 +49,7 @@ elif [ "${1:-}" = --skip-runner-tests ]; then
 fi
 [ $# -eq 0 ] || { echo "$usage" >&2; exit 2; }
 case "$what" in all|mac|portable|unit|hook|scripts) ;; *) echo "$usage" >&2; exit 2 ;; esac
-# Which groups of stages this run covers.
+
 run_swift=0 run_hook=0 run_mac=0 run_portable=0
 case "$what" in all|mac|unit) run_swift=1 ;; esac
 case "$what" in all|mac|hook|scripts) run_hook=1 ;; esac
@@ -109,10 +58,8 @@ case "$what" in all|portable) run_portable=1 ;; esac
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
 swift_cmd="${BELLHOP_TEST_SWIFT:-swift}"
 stages="${BELLHOP_TEST_STAGE_DIR:-scripts}"
-# The default floors of the two passes of a full run, about 10% under what each runs in CI, so that a
-# pass which loses most of its tests fails even when the other one is large. To choose new ones, take N
-# from the "swift test pass A ran N tests" line (and pass B's) of a recent hosted run on main and round
-# 0.9 * N down.
+# Default floors, one per pass so that a large pass cannot hide a small one that lost its tests. To renew
+# them, take 90% of each "ran N tests" line of a recent hosted run on main.
 default_floor_a=6200
 default_floor_b=560
 floor_a=1
@@ -163,9 +110,8 @@ mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
 detach_cmd="${BELLHOP_TEST_DETACH:-hdiutil}"
 rm_cmd="${BELLHOP_TEST_RM:-rm}"
 
-# Detach every mount at or under the temp home, deepest first. Xcode tools run with HOME redirected
-# can mount a disk image (the Metal toolchain) under $HOME/Library/Developer, and rm cannot remove
-# a mounted image. Matches both spellings of the path (/var/... and /private/var/...).
+# Detaches every mount under the temp home, deepest first: Xcode tools with HOME redirected can mount a
+# disk image there (the Metal toolchain), which rm cannot remove. Matches /var and /private/var.
 detach_mounts_under() { # DIR
   local dir="$1" canon prefixes mp p hit list
   canon="$(cd "$dir" && pwd -P)" || canon="$dir"
@@ -192,8 +138,7 @@ detach_mounts_under() { # DIR
   done <<<"$list"
 }
 
-# Removes the temp home. Never changes the run's result: a failure is one warning line, not rm's
-# own output, which can run to hundreds of lines.
+# Removes the temp home. A failure is one warning line and never changes the run's result.
 remove_tmp_home() {
   local errs n rm_flags
   detach_mounts_under "$tmp_home"
@@ -209,8 +154,8 @@ remove_tmp_home() {
   echo "warning: could not remove the temp home $tmp_home ($n error lines from rm); the run's result is unchanged" >&2
 }
 
-# Passes SIGNAL to the guard and waits for it, then ends tee, so that nothing is still writing to the
-# temp files when they are removed. The guard stops its command before it exits.
+# Signals the guard and waits for it (it stops its command first), then ends tee, so nothing still writes
+# to the temp files when they are removed.
 stop_guard() { # SIGNAL
   if [ -n "$guard_pid" ]; then
     kill "-$1" "$guard_pid" 2>/dev/null || true
@@ -242,10 +187,8 @@ cleanup() {
   [ -z "$tmp_home" ] || remove_tmp_home || true
   exit "$status"
 }
-# Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too. The guard
-# runs in the background and is waited for, because bash holds a trap back while a foreground
-# command runs: a signal sent to this script alone would wait for the whole Swift run. `wait`
-# returns at once for a trapped signal.
+# Signals exit through the EXIT trap, so the temp files are removed. The guard runs in the background
+# because bash holds a trap back while a foreground command runs.
 trap cleanup EXIT
 install_traps() {
   trap 'stop_guard HUP; exit 129' HUP
@@ -259,8 +202,7 @@ hold_traps() {
   trap 'pending_sig=INT' INT
   trap 'pending_sig=TERM' TERM
 }
-# Acts on a signal noted while tee and the guard were being started. Every exit from that interval
-# comes through here, the failure branches included, so that a signal is never lost.
+# Acts on a signal noted meanwhile. Every exit from that interval comes through here, failures included.
 settle_signal() {
   install_traps
   case "$pending_sig" in
@@ -314,11 +256,9 @@ leave_out() { # NAME: a stage skipped on request is shown, and is not a failure
 # A message on its own line even when swift's last output had no trailing newline.
 note() { printf '\n%s\n' "$*"; }
 
-# guarded LOG GUARD_ARGS...: runs scripts/hang-guard.sh GUARD_ARGS... and sets guard_code to its
-# status; the output goes to the terminal and a copy to LOG. The guard's output goes through a fifo
-# to tee so that the guard itself is the background job: its pid is what a signal is passed to, and
-# its status is the command's. Job control (set -m) gives it a process group of its own and a
-# SIGINT that is not ignored. Returns non-zero when the job could not be set up.
+# guarded LOG GUARD_ARGS...: runs hang-guard.sh, copies its output to LOG and sets guard_code. The fifo to
+# tee keeps the guard itself the background job, so a signal reaches it and its status is kept. set -m
+# gives it its own process group and a SIGINT that is not ignored. Non-zero if the setup failed.
 guarded() {
   local log="$1"
   shift
@@ -339,8 +279,7 @@ guarded() {
   tee_pid=""
   rm -rf "$fifo_dir"; fifo_dir=""
 }
-# A script stage: the same job, fifo and trap path as swift test, so every stage can be stopped by
-# a signal and by the guard.
+# A script stage takes the same path as swift test, so a signal or the guard can stop it.
 guarded_stage() { guarded /dev/null -- "$@" || return 1; return "$guard_code"; }
 
 # Prefer Swift Testing's source fields. Older or incomplete event streams can fall back to
@@ -509,11 +448,9 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
 PY
 }
 
-# One swift test process, streamed to the terminal and kept in a temp file to read the count from.
-# swift_pass SLOT LABEL MIN SHOW_FLOOR SWIFT_TEST_ARGS...: the result goes in the pass_* slot. Returns
-# non-zero, with pass_failure set, when the process failed, printed no passing count line or ran
-# fewer than MIN tests. SHOW_FLOOR=1 puts the floor in the count message. Only a focused run (--filter)
-# asks for that: it is one process, and its floor is always 1.
+# swift_pass SLOT LABEL MIN SHOW_FLOOR SWIFT_TEST_ARGS...: one swift test process, its result in the pass_*
+# slot. Non-zero, with pass_failure set, if it failed, printed no passing count or ran under MIN.
+# SHOW_FLOOR=1 (focused runs only) puts the floor in the count message.
 swift_pass() {
   local i="$1" label="$2" min="$3" show_floor="$4" code count last
   shift 4
@@ -526,22 +463,22 @@ swift_pass() {
   pass_log[i]=""
   pass_events[i]=""
   pass_failure[i]="$label could not start."
+  # With only the Command Line Tools, Swift Testing sits in a Frameworks directory SwiftPM does not search,
+  # and plain `swift test` runs nothing.
   if [ -d "$CLT/Frameworks/Testing.framework" ]; then
     flags=(-Xswiftc -F"$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
   pass_log[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || { pass_log[i]=""; return 1; }
-  # swift test prints in large blocks when stdout is a pipe, so the guard watches Swift Testing's
-  # event file, which is written as the events happen. A hang exits 124 and names the tests.
+  # swift test prints in big blocks into a pipe, so the guard watches the event file instead.
   pass_events[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || { pass_events[i]=""; return 1; }
   guarded "${pass_log[i]}" --after 'Test run started' --events "${pass_events[i]}" -- \
     "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} "$@" ${flags[@]+"${flags[@]}"} \
     --event-stream-output-path "${pass_events[i]}" --event-stream-version 0 || return 1
   code=$guard_code
   pass_exit[i]=$code
-  # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
-  # it carries no colour codes) and drop thousands separators.
+  # The last "Test run with 2870 tests" line (no colour codes when piped), without thousands separators.
   last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "${pass_log[i]}" | tail -n 1 || true)"
   count="$(grep -Eo 'with [0-9,]+' <<<"$last" | tr -dc '0-9' || true)"
   if [ "$code" -ne 0 ]; then
@@ -592,9 +529,8 @@ join_pass_failures() {
   printf '%s' "$text"
 }
 
-# The Swift tests. A focused run is one process. The full run is pass A (everything but the blocking
-# suites, in parallel) and pass B (those suites, one at a time), both against one build. Pass B runs
-# even when pass A fails, so that one run shows every failure.
+# The full run is pass A (all but the blocking suites) and pass B (those, one at a time) on one build.
+# B runs even when A fails, so one run shows every failure.
 unit_stage() {
   local a=0 b=0 sum
   swift_failure="swift test could not start."

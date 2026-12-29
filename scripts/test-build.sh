@@ -21,9 +21,8 @@ mkdir -p "$sparkle/XPCServices/Installer.xpc" "$sparkle/XPCServices/Downloader.x
 : > "$sparkle/Sparkle"
 : > "$sparkle/Autoupdate"
 ln -s B "$dir/bin/Sparkle.framework/Versions/Current"
-# The fake app binary logs how it was run, including the --snapshot directory it was given, which
-# must exist while it runs. FAKE_LAUNCH_FAILS=1 makes it die as dyld does when
-# library validation rejects a framework.
+# The fake app logs how it ran, including its --snapshot directory, which must exist then.
+# FAKE_LAUNCH_FAILS=1 makes it die as dyld does when library validation rejects a framework.
 cat > "$dir/bin/Bellhop" <<'STUB'
 #!/bin/bash
 echo "launch $*" >> "$FAKE_DIR/calls.log"
@@ -125,9 +124,8 @@ echo "codesign sign=$sign id=$id options=$opts entitlements=$ent${keep:+ preserv
 [ -z "${FAKE_CODESIGN_FAILS:-}" ] || [ "${FAKE_CODESIGN_FAILS}" != "${id#dev.bellhop.}" ] || { echo "fake codesign: signing failed" >&2; exit 1; }
 STUB
 
-# ditto: SRC DST copy only. FAKE_DITTO_FAILS=1 makes a copy anywhere under ~/Applications die half
-# way with "Operation not permitted", leaving a partial bundle behind. FAKE_DITTO_DROPS_PLIST=1 makes
-# it exit 0 but leave out Contents/Info.plist, a silent partial copy.
+# ditto: SRC DST only. FAKE_DITTO_FAILS=1 dies half way into ~/Applications, leaving a partial bundle.
+# FAKE_DITTO_DROPS_PLIST=1 exits 0 without Contents/Info.plist.
 cat > "$fakes/ditto" <<'STUB'
 #!/bin/bash
 echo "ditto $*" >> "$FAKE_DIR/calls.log"
@@ -142,10 +140,9 @@ cp -R "$1" "$2"
 exit 0
 STUB
 
-# mv and rm run the real tool and log the calls that touch the install siblings. FAKE_MV_FAILS is a
-# comma list: swap fails moving the staged copy into place, aside fails moving the installed app
-# out of the way of the previous one, restore fails moving the previous app back. FAKE_RM_FAILS=old
-# fails removing the old bundle; dest removes part of the installed app and then fails.
+# mv and rm: the real tools, logging calls on install siblings. FAKE_MV_FAILS (comma list): swap fails moving
+# the staged copy in, aside moving the installed app out, restore moving the previous app back.
+# FAKE_RM_FAILS: old fails removing the old bundle, dest removes part of the installed app and fails.
 cat > "$fakes/mv" <<'STUB'
 #!/bin/bash
 echo "mv $*" >> "$FAKE_DIR/calls.log"
@@ -226,11 +223,10 @@ code=0
 
 APPS="$dir/home/Applications"
 LOCK="$APPS/.bellhop-install.lock"
-# build ARGS... : fresh state, runs the copied build.sh in the throwaway project with fakes first on PATH.
-# SEED_OLD=1 first installs a previous app marked "old"; SEED_LOCK=live|stale leaves an install lock held
-# by a running build (live), a running non-build (reused), a finished process (stale), or by nobody
-# (nopid-old, nopid-fresh by directory age); SEED_KEPT_OLD=1 leaves a previous app kept by a failed
-# install; SEED_STALE_STAGE=1 leaves a staging directory from a killed run.
+# build ARGS...: fresh state, runs the copied build.sh with the fakes. SEED_OLD=1 installs a previous app
+# first. SEED_LOCK leaves a lock held by a running build (live), a running non-build (reused), a finished
+# process (stale) or nobody (nopid-old, nopid-fresh, by directory age). SEED_KEPT_OLD and SEED_STALE_STAGE
+# leave what a failed or killed run would.
 build() {
   rm -rf "$dir/calls.log" "$proj/build" "$APPS" "$dir"/signed-with-*.entitlements "$dir"/lock-at-*.log
   : > "$dir/calls.log"
@@ -277,9 +273,8 @@ ordered() {
   [ "$a" -gt 0 ] && [ "$b" -gt 0 ] && [ "$a" -lt "$b" ]
 }
 
-# With the stable identity: every signature carries the hardened runtime, and Sparkle's parts are
-# signed with the app's identity first, inside out, as scripts/release.sh does. The app's dev
-# entitlements, not the matching identity, are what let it load them.
+# With the stable identity every signature has the hardened runtime, and Sparkle's parts are signed first,
+# inside out, as release.sh does. The dev entitlements, not the matching identity, let the app load them.
 SP="build/Bellhop.app/Contents/Frameworks/Sparkle.framework"
 FAKE_IDENTITY=1 build
 check "build with the identity succeeds" test "$code" -eq 0
@@ -324,7 +319,6 @@ check "a plain build does not relaunch" calls_lack "relaunch"
 check "a plain build does not install" test ! -e "$dir/home/Applications"
 check "a plain build does not sign without the runtime" calls_lack "options= "
 
-# Without the identity: ad hoc, with the same hardened-runtime flags.
 build
 check "build without the identity succeeds" test "$code" -eq 0
 check "build says it is signing ad hoc" has "Signing ad-hoc"
@@ -336,10 +330,8 @@ check "ad hoc signs the hook before the app" ordered 'id=dev.bellhop.hook' 'id=d
 check "ad hoc signs Sparkle's parts ad hoc too" calls_have "codesign sign=- id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
 check "ad hoc build signs five Sparkle parts, the hook and the app" test "$(codesigns)" -eq 7
 
-# The launch check runs only for install: the signed bundle's own binary as --snapshot into a temp
-# dir under TMPDIR, after every signature and before the running app is stopped. A plain build never
-# launches. A bundle that dyld rejects fails the install before anything is stopped or replaced.
-# launched_dir: the --snapshot directory the fake app was given, or nothing.
+# The launch check runs only for install: the signed binary with --snapshot into a TMPDIR directory, after
+# every signature and before the running app is stopped. launched_dir: that directory, or nothing.
 launched_dir() { sed -n 's/^launch --snapshot //p' "$dir/calls.log" | head -1; }
 FAKE_IDENTITY=1 build
 check "a plain build succeeds" test "$code" -eq 0
@@ -370,7 +362,6 @@ check "a failing launch removes its dir" test -n "$(launched_dir)" -a ! -e "$(la
 check "a failing launch leaves nothing in TMPDIR" test -z "$(ls -A "$dir/tmp")"
 check "a failing launch releases the install lock" test ! -e "$LOCK"
 
-# A failing codesign fails the build, and nothing is reported as built or installed.
 FAKE_IDENTITY=1 FAKE_CODESIGN_FAILS=app build install
 check "a failing app signature fails the build" test "$code" -ne 0
 check "a failing app signature is not reported as built" lacks "Built "
@@ -383,7 +374,6 @@ check "a failing hook signature fails the build" test "$code" -ne 0
 check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 6
 check "a failing hook signature is not reported as built" lacks "Built "
 
-# install, first install with nothing to replace: stage, verify, stop, move into place, start.
 STAGE_RE="$APPS/.Bellhop.app.install."
 FAKE_IDENTITY=1 build install
 check "install succeeds" test "$code" -eq 0
@@ -398,8 +388,6 @@ check "a first install moves nothing aside" calls_lack "mv $APPS/Bellhop.app"
 check "a first install leaves no install siblings" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')"
 check "install releases its lock" test ! -e "$LOCK"
 
-# Replacing an existing app, the order is: stage, verify, stop, move the old aside, move the new in,
-# start, remove the old copy. The old bundle is gone and the new one is in place.
 SEED_OLD=1 FAKE_IDENTITY=1 build install
 check "a replacing install succeeds" test "$code" -eq 0
 check "the new bundle is in place" test -x "$APPS/Bellhop.app/Contents/MacOS/bellhop-hook"
@@ -415,8 +403,6 @@ check "no install siblings are left after success" test -z "$(find "$APPS" -mind
 check "the lock is released after success" test ! -e "$LOCK"
 check "no launch-check dir is left in TMPDIR after an install" test -z "$(ls -A "$dir/tmp")"
 
-# A ditto that dies half way with a permission error: the running app is never stopped, the destination keeps the old
-# app, the staging copy is removed, and the build fails with ditto's own error shown.
 relaunch_seq() { grep '^relaunch ' "$dir/calls.log" | sed 's/^relaunch //' | tr '\n' '|'; }
 old_kept() { [ "$(cat "$APPS/Bellhop.app/Contents/Info.plist")" = old ]; }
 no_siblings() { [ -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')" ]; }
@@ -433,7 +419,6 @@ check "a failing ditto is not reported as installed" lacks "Installed and launch
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_DITTO_FAILS=1 build install
 check "a failing ditto never reaches verification" calls_lack "codesign-verify"
 
-# A copy that fails verification is treated the same way.
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_VERIFY_FAILS=1 build install
 check "a failing verification fails the install" test "$code" -ne 0
 check "a failing verification shows codesign's error" has "a sealed resource is missing or invalid"
@@ -444,7 +429,6 @@ check "a failing verification removes the staging directory" no_siblings
 check "a failing verification releases the lock" test ! -e "$LOCK"
 check "a failing verification is not reported as installed" lacks "Installed and launched"
 
-# The swap fails after the app was stopped: the old bundle is put back and started again.
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_MV_FAILS=swap build install
 check "a failing swap fails the install" test "$code" -ne 0
 check "a failing swap shows the mv error" has "Operation not permitted"
@@ -458,7 +442,6 @@ check "a failing swap leaves no install siblings" no_siblings
 check "a failing swap releases the lock" test ! -e "$LOCK"
 check "a failing swap is not reported as installed" lacks "Installed and launched"
 
-# The new app will not start: it is moved out, the old bundle comes back and starts.
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_START_FAILS_FIRST=1 build install
 check "a failing start fails the install" test "$code" -ne 0
 check "a failing start restores the old bundle" old_kept
@@ -492,14 +475,12 @@ check "the previous app is not nested in the broken bundle" test ! -e "$APPS/Bel
 check "the broken bundle is not started as if restored" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 1
 check "an uncleared destination never deletes the kept app" calls_lack "rm -rf $APPS/.Bellhop.app.old."
 
-# The lock is held through the stop, by the build that stopped the app.
 FAKE_IDENTITY=1 build install
 check "the lock holds the build's pid while the app is stopped" test -s "$dir/lock-at-stop.log" -a "$(sed -n 's/^lock=\([0-9]*\) build=.*/\1/p' "$dir/lock-at-stop.log")" = "$(sed -n 's/^.* build=//p' "$dir/lock-at-stop.log")"
 check "the lock was held through the whole build" test "$(grep -c held "$dir/lock-at-swift.log")" -eq 2
 FAKE_IDENTITY=1 build
 check "a plain build takes no lock" test ! -e "$dir/lock-at-swift.log"
 
-# A copy that exits cleanly but lacks Info.plist is refused by the build's own check.
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_DITTO_DROPS_PLIST=1 build install
 check "a copy without Info.plist fails the install" test "$code" -ne 0
 check "a copy without Info.plist is named" has "has no Info.plist"
@@ -507,14 +488,12 @@ check "a copy without Info.plist never stops the running app" calls_lack "relaun
 check "a copy without Info.plist leaves the old app in place" old_kept
 check "a copy without Info.plist leaves no install siblings" no_siblings
 
-# The old copy cannot be removed after a good install: the install still succeeds, loudly.
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_RM_FAILS=old build install
 check "a stuck old-copy removal does not fail a working install" test "$code" -eq 0
 check "a stuck old-copy removal is reported in full" has "Operation not permitted"
 check "a stuck old-copy removal warns" has "could not remove the previous app"
 check "the new bundle is still in place after that warning" test -x "$APPS/Bellhop.app/Contents/MacOS/bellhop-hook"
 
-# One install at a time: a lock held by a running install stops the second one before it does anything.
 SEED_OLD=1 SEED_LOCK=live FAKE_IDENTITY=1 build install
 check "an install under a live lock fails" test "$code" -ne 0
 check "the live lock is named in the error" has "another install is running"
@@ -523,12 +502,12 @@ check "an install under a live lock copies nothing" calls_lack "ditto build/Bell
 check "an install under a live lock stops nothing" calls_lack "relaunch"
 check "an install under a live lock leaves the app alone" old_kept
 check "an install under a live lock leaves the other install's lock" test -d "$LOCK"
-# A lock left by a run that is gone is taken over.
+
 SEED_OLD=1 SEED_LOCK=stale FAKE_IDENTITY=1 build install
 check "an install under a stale lock succeeds" test "$code" -eq 0
 check "a stale lock is reported" has "Removing the install lock left by a finished run"
 check "the stale lock is released at the end" test ! -e "$LOCK"
-# A lock whose pid the system reused for something that is not a build is stale.
+
 SEED_OLD=1 SEED_LOCK=reused FAKE_IDENTITY=1 build install
 check "a lock held by a reused pid is taken over" test "$code" -eq 0
 check "a lock held by a reused pid is reported" has "Removing the install lock left by a finished run"
@@ -548,25 +527,25 @@ check "a swapped lock is handed back with its owner's pid" test "$(cat "$LOCK/pi
 check "a swapped lock leaves no stale-lock sibling" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.bellhop-install.lock.*')"
 check "a swapped lock builds nothing" calls_lack "swift "
 check "a swapped lock leaves the app alone" old_kept
-# A pidless lock that is brand new by the time it is moved is handed back too.
+
 SEED_OLD=1 SEED_LOCK=nopid-old FAKE_LOCK_RACE=fresh FAKE_IDENTITY=1 build install
 check "a pidless lock found fresh after the rename fails the install" test "$code" -ne 0
 check "a pidless lock found fresh after the rename is handed back" test -d "$LOCK"
 check "a pidless lock found fresh leaves no stale-lock sibling" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.bellhop-install.lock.*')"
 check "a pidless lock found fresh builds nothing" calls_lack "swift "
-# A lock with no pid is stale only once its directory is old enough.
+
 SEED_OLD=1 SEED_LOCK=nopid-old FAKE_IDENTITY=1 build install
 check "an old lock without a pid is taken over" test "$code" -eq 0
 SEED_OLD=1 SEED_LOCK=nopid-fresh FAKE_IDENTITY=1 build install
 check "a fresh lock without a pid is respected" test "$code" -ne 0
 check "a fresh lock without a pid is named" has "another install is running"
 check "a fresh lock without a pid is left in place" test -d "$LOCK"
-# A kept previous app from an earlier failed install is reported, never deleted.
+
 SEED_OLD=1 SEED_KEPT_OLD=1 FAKE_IDENTITY=1 build install
 check "an install reports a kept previous app" has "kept by an earlier failed install is at $APPS/.Bellhop.app.old.KEPT"
 check "an install leaves the kept previous app alone" test "$(cat "$APPS/.Bellhop.app.old.KEPT/Bellhop.app/marker")" = old
 check "an install beside a kept previous app still succeeds" test "$code" -eq 0
-# A staging directory left by a killed run is swept, not accumulated.
+
 SEED_STALE_STAGE=1 FAKE_IDENTITY=1 build install
 check "an install sweeps a killed run's staging directory" no_siblings
 check "an install after a killed run succeeds" test "$code" -eq 0

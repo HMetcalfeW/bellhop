@@ -73,9 +73,8 @@ for arch in arm64 x86_64; do
   done
 done
 
-# A Sparkle.framework with the real layout: Versions/B, Versions/Current and the top-level symlinks,
-# and the five executables the release checks. With a working toolchain they are universal, as in
-# Sparkle's own binary, so the script's lipo calls run for real in the real-lipo case.
+# A Sparkle.framework with the real layout and the five executables the release checks. With a working
+# toolchain they are universal, so the script's lipo calls run for real in the real-lipo case.
 sparkle_fixture="$test_dir/sparkle/Sparkle.framework"
 sparkle_rel=(Sparkle Autoupdate Updater.app/Contents/MacOS/Updater
   XPCServices/Installer.xpc/Contents/MacOS/Installer XPCServices/Downloader.xpc/Contents/MacOS/Downloader)
@@ -528,7 +527,7 @@ done
   fail 'SUAllowsAutomaticUpdates is not false in the source plist'
 [ "$(plutil -extract SUSignedFeedFailureExpirationInterval raw -expect integer Resources/Info.plist)" = 0 ] ||
   fail 'SUSignedFeedFailureExpirationInterval is not the number 0 in the source plist'
-# Sparkle ships whole: the symlinks survive the ZIP, the licence is in the bundle, both slices are present.
+
 framework="$app/Contents/Frameworks/Sparkle.framework"
 [ "$(readlink "$framework/Versions/Current")" = B ] || fail 'Versions/Current is not a symlink to B in the archive'
 for link in Sparkle Autoupdate Updater.app XPCServices Resources Headers; do
@@ -661,7 +660,6 @@ done
   fail 'fixture lipo rejected the real -archs syntax'
 [ ! -e "$case_dir/forbidden" ] || fail 'fixture lipo self-check hit a forbidden command'
 
-# Thin slices with architecture-specific absolute rpaths scrub cleanly before lipo.
 new_case asymmetric-rpaths
 run_release 1.2.3 45 || fail 'release with slice-specific rpaths failed'
 [ ! -e "$case_dir/forbidden" ] || fail 'asymmetric-rpaths hit a forbidden command'
@@ -671,7 +669,6 @@ grep -Fq '<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLi
 grep -Fq '<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-x86_64/macosx><STAGE/thin/x86_64/Bellhop>' "$case_dir/trace" ||
   fail 'x86_64 thin slice did not delete its x86_64-only rpath'
 
-# Missing @executable_path/../Frameworks in even one slice fails closed before lipo or signing.
 new_case missing-frameworks-x86_64
 expect_failure '@executable_path/../Frameworks' 1.2.3 45
 assert_release_entries 0
@@ -691,7 +688,6 @@ if [ "$real_lipo" = 1 ]; then
       fail "$executable is not universal: $archs"
     xcrun lipo "$universal" -verify_arch arm64 x86_64 || fail "$executable failed real lipo -verify_arch"
   done
-  # SwiftPM's absolute toolchain rpaths are gone from every slice, and the app's Frameworks directory stays.
   for arch in arm64 x86_64; do
     rpaths="$(xcrun otool -arch "$arch" -l "$fixture/unpacked/Bellhop.app/Contents/MacOS/Bellhop" |
       awk '$1 == "cmd" { r = ($2 == "LC_RPATH") } r && $1 == "path" { print $2 }')"
@@ -748,7 +744,6 @@ $rpaths
     done <<< "$rpaths"
   done
 
-  # Real universal binary where arm64 has Frameworks rpath but x86_64 does not: must fail closed.
   new_case real-lipo-assemble-missing-frameworks
   mkdir -p "$case_dir/bin" "$case_dir/out"
   clang -arch x86_64 -o "$case_dir/x86_64-no-fw" "$test_dir/tiny.c" -Wl,-rpath,/usr/lib/swift
@@ -766,7 +761,6 @@ $rpaths
   [ -z "$(ls -A "$case_dir/out")" ] || fail 'failed universal assembly left artifacts on disk'
 fi
 
-# The release must come from committed code.
 new_case dirty-tracked
 printf '\n' >> "$fixture/Resources/Info.plist"
 expect_failure 'uncommitted changes' 1.2.3 45
@@ -828,7 +822,6 @@ expect_failure 'The release requires Resources/AppIcon.icns.' 1.2.3 45
 [ ! -s "$case_dir/trace" ] || fail 'invalid inputs reached build or signing tools'
 assert_release_entries 0
 
-# The update key and the feed URL are checked before anything is built.
 new_case no-update-key
 plutil -remove SUPublicEDKey "$fixture/Resources/Info.plist"
 git_in "$fixture" commit -q -am 'Drop the update key'
@@ -875,7 +868,6 @@ expect_failure 'SUFeedURL' 1.2.3 45
 [ ! -s "$case_dir/trace" ] || fail 'a source feed URL reached build or signing tools'
 assert_release_entries 0
 
-# assemble-app.sh refuses a bin directory without the framework, and leaves no half-built app.
 new_case assemble-no-framework
 mkdir "$case_dir/bin"
 : > "$case_dir/bin/Bellhop"
@@ -887,7 +879,6 @@ fi
 grep -Fq 'Sparkle.framework' "$case_dir/output.log" || fail 'assemble-app.sh did not name the missing framework'
 [ ! -e "$case_dir/Bellhop.app" ] || fail 'assemble-app.sh left a half-built app'
 
-# A step that fails midway leaves neither the app nor its work directory.
 new_case assemble-ditto-fails
 mkdir "$case_dir/bin"
 : > "$case_dir/bin/Bellhop"
@@ -901,7 +892,6 @@ fi
 grep -Fq 'Fixture ditto failed.' "$case_dir/output.log" || fail 'assemble-app.sh hid the ditto failure'
 [ -z "$(ls -A "$case_dir/out")" ] || fail 'a failed assembly left files beside the app path'
 
-# An app that already exists is refused and left alone.
 new_case app-exists
 mkdir -p "$case_dir/bin" "$case_dir/Bellhop.app"
 : > "$case_dir/Bellhop.app/keep"
@@ -912,7 +902,7 @@ if env -i PATH="$tools" RELEASE_TEST_MODE=app-exists RELEASE_TEST_TRACE="$case_d
   fail 'assemble-app.sh replaced an existing app'
 fi
 [ -e "$case_dir/Bellhop.app/keep" ] && [ ! -e "$case_dir/Bellhop.app.partial" ] || fail 'a refused assembly changed the disk'
-# An existing app with a trailing slash is refused the same way.
+
 if env -i PATH="$tools" RELEASE_TEST_MODE=app-exists RELEASE_TEST_TRACE="$case_dir/trace" \
     RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
     "$case_dir/bin" "$case_dir/Bellhop.app/" > "$case_dir/output.log" 2>&1; then

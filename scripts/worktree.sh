@@ -30,9 +30,8 @@ canonical_path() {
   printf '%s\n' "$p"
 }
 
-# Directories that some process is using as its working directory (agent sessions, shells, builds).
-# Returns non-zero if lsof fails or reports nothing (on a healthy system lsof sees at least itself),
-# so callers fail closed instead of treating an lsof error as idle.
+# Directories some process has as its cwd. Non-zero if lsof fails or lists nothing (it should at least see
+# itself), so callers fail closed instead of treating an error as idle.
 active_cwds() {
   local raw cwds
   raw="$(lsof -nP -d cwd -Fn 2>/dev/null)" || return 1
@@ -67,9 +66,8 @@ landed() {
   head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 1
   landed_commit "$head"
 }
-# safe_head PATH: HEAD survives the removal when a local branch or remote-tracking ref contains it
-# (a role checkout of an unmerged item) or its content is on origin/main. The branch the worktree
-# has checked out does not count for itself: its unpushed commits are the work.
+# HEAD survives removal if a local branch or remote-tracking ref holds it, or its content is on origin/main.
+# The worktree's own branch does not count: its unpushed commits are the work.
 safe_head() {
   local own refs ref
   own="$(git -C "$1" symbolic-ref -q HEAD || true)"
@@ -121,10 +119,8 @@ cmd_list() {
   done
 }
 
-# clean_one PATH SAVE APPLY: refuse unless the worktree is registered and unlocked, no process
-# runs in it, it has no untracked files, its HEAD is on another branch or ref or its content is on origin/main, and any local
-# changes are saved as a patch first (SAVE=1). Runs in a subshell under `||`, where set -e is
-# off, so every step that can fail ends in `|| die`.
+# clean_one PATH SAVE APPLY: the header's checks, and the worktree must be registered and unlocked. Local
+# changes need SAVE=1. Runs under `||`, where set -e is off, so every step that can fail ends in `|| die`.
 clean_one() {
   local path="$1" save="$2" apply="$3" phys rec stamp wip active_rc untracked tracked_dirty
   phys="$(canonical_path "$path")" || die "Could not resolve path: $path"

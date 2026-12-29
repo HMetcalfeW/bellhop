@@ -57,9 +57,8 @@ err_lacks() { ! err_has "$1"; }
 err_empty() { [ -z "$err" ]; }
 # shellcheck disable=SC2329
 not() { ! "$@"; }
-# running PID: 0 running, 1 not running, 2 cannot tell. A process that has exited but is not yet
-# reaped by its parent (a child of this script, say) is a zombie: kill -0 still succeeds, so the
-# state decides. When `ps` fails the state is unknown, unless the process is gone by then.
+# running PID: 0 running, 1 not running, 2 cannot tell (ps failed). kill -0 succeeds on a zombie, so the
+# state decides.
 # shellcheck disable=SC2329  # invoked through alive and gone
 running() { # PID
   local state
@@ -69,8 +68,7 @@ running() { # PID
 }
 # shellcheck disable=SC2329
 alive() { running "$(cat "$dir/$1.pid")"; }
-# A helper counts as gone only if it was recorded with a valid pid, was alive when it was recorded,
-# and is definitely not running now: a `ps` that fails does not make a process gone.
+# Gone means recorded with a valid pid, alive when recorded, and definitely not running now.
 # shellcheck disable=SC2329
 gone() {
   local pid state=0
@@ -80,8 +78,7 @@ gone() {
   running "$pid" || state=$?
   [ "$state" -eq 1 ]
 }
-# Ends each named helper by its exact pid and forgets it, so a case that failed cannot leave a
-# helper running or hide it from the cleanup.
+# Ends each named helper by its exact pid and forgets it, so a failed case cannot leave one running.
 forget() { # NAME...
   local name pid
   for name in "$@"; do
@@ -105,9 +102,8 @@ echo "$2" > "$FAKE_DIR/$1.pid"
 STUB
 chmod +x "$fakes/record"
 
-# A fake whose output is the Swift Testing shape and which then goes quiet with a grandchild. The
-# fakes end in `exec sleep`, so the pid they record is the process that sleeps and ending it by pid
-# leaves nothing of the fake behind.
+# Swift Testing output, then silence, with a grandchild. The fakes end in `exec sleep`, so killing the
+# recorded pid leaves nothing behind.
 cat > "$fakes/hang" <<'STUB'
 #!/bin/bash
 "$FAKE_DIR/fakes/record" fake $$
@@ -132,9 +128,8 @@ cat > "$fakes/exit3" <<'STUB'
 echo "about to fail"
 exit 3
 STUB
-# Silent, then prints the marker and finishes: after FAKE_SILENCE seconds, or, when FAKE_HOLD names a
-# file, once that file exists. The held form is bounded (60 s) so a guard that never fires ends the
-# run with status 0 instead of hanging this test.
+# Silent, then the marker: after FAKE_SILENCE seconds, or once FAKE_HOLD's file exists (at most 60 s, so a
+# guard that never fires ends with status 0 instead of hanging this test).
 cat > "$fakes/slow-build" <<'STUB'
 #!/bin/bash
 if [ -n "${FAKE_HOLD:-}" ]; then
@@ -157,7 +152,6 @@ sleep 300
 STUB
 chmod +x "$fakes"/*
 
-# 1. A command that passes: status 0, both streams relayed to stdout, nothing of the guard's own.
 run 5 -- "$fakes/talk"
 check "a passing command exits 0" code_is 0
 check "its stdout is relayed" out_has "to stdout"
@@ -165,12 +159,10 @@ check "its stderr is relayed to stdout" out_has "to stderr"
 check "the guard prints nothing of its own" err_empty
 check "the guard prints no FAIL line" err_lacks "FAIL"
 
-# 2. A failing command's status passes through.
 run 5 -- "$fakes/exit3"
 check "a failing command's status passes through" code_is 3
 check "a failing command's output is relayed" out_has "about to fail"
 
-# 3. A hang: exit 124, the unfinished tests named, the whole group gone.
 run 2 --after "Test run started" -- "$fakes/hang"
 check "a hang exits 124" code_is 124
 check "a hang says how long it was silent" err_has "FAIL: no output for 2 s"
@@ -182,7 +174,6 @@ check "the command is gone when the guard returns" gone fake
 check "its grandchild is gone when the guard returns" gone grandchild
 check "the output before the hang was relayed" out_has "Test b() started."
 
-# 4. Silence before the marker does not count.
 FAKE_SILENCE=3 run 1 --after "Test run started" -- "$fakes/slow-build"
 check "silence before the marker is not a hang" code_is 0
 check "the marker was relayed" out_has "Test run started."
@@ -200,22 +191,18 @@ err="$(cat "$dir/err")"
 check "without --after the same silence is a hang" code_is 124
 check "without --after the hang is reported" err_has "FAIL: no output for 1 s"
 
-# 5. A line every 0.2 s outlasts a 3 s limit.
 run 3 -- "$fakes/steady"
 check "steady output for longer than the limit is not a hang" code_is 0
 check "steady output is relayed to the end" out_has "progress 20"
 
-# 6. No Swift Testing lines: the last 20 lines are the report. The fake is a new file, and the first run of
-# a new file can take over a second to start on a busy Mac. The limit counts from the launch, so a 1 s limit
-# can end the run before the fake has printed a line and leave the report empty. Five seconds leaves room
-# for that start and still cuts off the fake's 300 s sleep.
+# No Swift Testing lines: the last 20 lines are the report. 5 s, because a new file's first run can take
+# over a second to start on a busy Mac, and a 1 s limit could leave the report empty.
 run 5 -- "$fakes/plain-hang"
 check "a hang without Swift Testing lines exits 124" code_is 124
 check "the last line is in the report" err_has "fakeline-25"
 check "the twentieth line from the end is in the report" err_has "fakeline-06"
 check "older lines are not in the report" err_lacks "fakeline-05"
 
-# 7. Usage errors.
 run 5
 check "no command is a usage error" code_is 2
 run 5 --
@@ -232,7 +219,7 @@ run "" -- "$fakes/talk"
 check "an empty limit is a usage error" code_is 2
 check "a usage error says what to pass" err_has "BELLHOP_TEST_HANG_SECONDS"
 
-# 8. Wiring: scripts/test.sh runs swift through the guard, and every script stage too.
+# Wiring: scripts/test.sh runs swift through the guard, and every script stage too.
 mkdir -p "$fakes/bin"
 cat > "$fakes/bin/swift" <<'STUB'
 #!/bin/bash
@@ -275,11 +262,8 @@ check "test.sh runs test-task-hook.py through the guard" grep -qF 'guarded_stage
 # shellcheck disable=SC2016
 check "test.sh runs this test in the full run" grep -qE 'stage "hang-guard" guarded_stage bash "\$stages/test-hang-guard.sh"' "$TEST_SH"
 
-# 9. A signal to the guard stops the group the same way. The guard is started with job control so it
-# has its own process group, as a shell job has. INT-GROUP signals the guard's whole group, as a
-# terminal's Ctrl-C does; the command is in another group.
-# A shell started in the background (a job of a script, cron) has SIGINT ignored, and job control does
-# not undo that, so the guard would never see it: the INT cases are skipped there and the rest run.
+# A signal to the guard stops the group too. INT-GROUP signals the guard's own group, as Ctrl-C would. A
+# shell started in the background ignores SIGINT even with job control, so the INT cases are skipped there.
 if [ "$(bash -c 'kill -INT $$; echo ignored' 2>/dev/null)" = ignored ]; then
   sigint_ignored=1
   echo "SKIP SIGINT and SIGINT-GROUP cases: SIGINT is ignored in this environment"
@@ -315,9 +299,8 @@ for spec in TERM HUP INT INT-GROUP; do
   check "SIG$spec stops its grandchild" gone grandchild
 done
 
-# 10. swift test holds its console output back when stdout is a pipe; the event file is the live
-# signal. The fake buffers its console output the same way (python, no flush) and writes events as
-# they happen. It also starts a child in its own session, as swiftpm-testing-helper does.
+# swift test buffers console output into a pipe, so the event file is the live signal. The fake does the
+# same, and starts a child in its own session as swiftpm-testing-helper does.
 cat > "$fakes/buffered" <<'STUB'
 #!/usr/bin/env python3
 import json
@@ -393,9 +376,7 @@ check "events keep a run alive while the console is silent" code_is 0
 run 5 --events
 check "--events without a file is a usage error" code_is 2
 
-# 11. A report that cannot be built must not decide the exit status or leave the command running.
-# The events hold records that are not JSON objects, one with a payload that is not an object, and
-# an issue the run recorded before it hung.
+# A report that cannot be built must not decide the exit status or leave the command running.
 cat > "$fakes/garbled" <<'STUB'
 #!/bin/bash
 "$FAKE_DIR/fakes/record" fake $$
@@ -429,7 +410,6 @@ check "a recorded issue names its test" err_has "b(): Expectation failed"
 check "a recorded issue gives its location" err_has "/src/F.swift:7"
 check "a known issue is not printed" err_lacks "expected failure text"
 
-# A reader that fails outright: the command is already gone when the report runs, and the exit is 124.
 mkdir -p "$fakes/pybin"
 cat > "$fakes/pybin/python3" <<'STUB'
 #!/bin/bash
@@ -448,7 +428,6 @@ check "a failing report reader leaves no grandchild" gone grandchild
 check "the command is stopped before the report runs" grep -qx gone "$dir/py.state"
 check "a failing report still says it was a hang" err_has "FAIL: no output for 2 s"
 
-# Many issues are capped.
 cat > "$fakes/many-issues" <<'STUB'
 #!/bin/bash
 "$FAKE_DIR/fakes/record" fake $$
@@ -468,9 +447,8 @@ check "the 20th issue is printed" err_has "issue-number-20-end"
 check "the 21st issue is not printed" err_lacks "issue-number-21-end"
 check "the report says how many were left out" err_has "and 10 more"
 
-# 12. The guard gives the command its own short TMPDIR and, however the guard ends, stops every
-# process whose command line names that directory, then removes it. A helper started detached is
-# not in the command's process tree, so only its temp path ties it to the run.
+# The command gets its own short TMPDIR. However the guard ends, it stops every process naming it in its
+# command line (nothing else ties a detached helper to the run) and removes it.
 cat > "$fakes/detach" <<'STUB'
 #!/bin/bash
 echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
@@ -504,7 +482,6 @@ sleep 1001 &
 echo $! > "$dir/bystander.pid"
 disown
 
-# (a) A normal end: the detached helper is gone, the directory is removed, the status is the command's.
 forget detached fake
 rm -f "$dir/tmpdir"
 run 5 -- "$fakes/detach"
@@ -518,7 +495,6 @@ check "a detached helper: a failing command's status passes through" code_is 3
 check "a detached helper is gone after a failing end" gone detached
 check "the run directory is removed after a failing end" run_dir_gone
 
-# (b) A hang: 124, the detached helper gone, the directory removed.
 forget detached fake
 rm -f "$dir/tmpdir"
 FAKE_HANG=1 run 1 -- "$fakes/detach"
@@ -526,7 +502,6 @@ check "a hang with a detached helper exits 124" code_is 124
 check "a detached helper is gone after a hang" gone detached
 check "the run directory is removed after a hang" run_dir_gone
 
-# (c) A signal to the guard: the signal's status, the detached helper gone, the directory removed.
 for sig in TERM HUP INT; do
   ! skip_int "$sig" "SIG$sig with a detached helper" || continue
   forget detached fake
@@ -547,7 +522,6 @@ for sig in TERM HUP INT; do
   check "SIG$sig removes the run directory" run_dir_gone
 done
 
-# (d) The command sees its own short TMPDIR, not the caller's.
 forget detached fake
 rm -f "$dir/tmpdir"
 run 5 -- "$fakes/detach"
@@ -555,11 +529,10 @@ check "the command's TMPDIR is under /tmp/bellhop-run." run_dir_is_ours
 check "the command's TMPDIR is short enough for a Unix socket path" run_dir_is_short
 check "the command's TMPDIR is not the caller's" run_dir_is_not_callers
 
-# (e) A process that does not name the run directory is left alone.
 check "a process outside the run is not stopped" kill -0 "$(cat "$dir/bystander.pid")"
 kill "$(cat "$dir/bystander.pid")" 2>/dev/null || true
 
-# 13. The helper checks themselves: a helper that was never recorded, or recorded with an empty or
+# The helper checks themselves: a helper that was never recorded, or recorded with an empty or
 # invalid pid, is not "gone", and a live one is not either.
 forget never probe
 check "a helper that was never recorded is not gone" not gone never
@@ -577,7 +550,7 @@ kill -KILL "$probe_pid"
 wait "$probe_pid" 2>/dev/null || true
 check "a recorded helper that has ended is gone" gone probe
 forget probe
-# A `ps` that fails does not make a live process gone, and a process that is gone stays gone.
+
 mkdir -p "$fakes/psfail"
 cat > "$fakes/psfail/ps" <<'STUB'
 #!/bin/bash
@@ -604,9 +577,8 @@ wait "$probe_pid" 2>/dev/null || true
 check "a process that has ended is gone even when ps fails" with_failing_ps gone probe
 forget probe
 
-# 14. Cleanup stays inside the run. A process that names the run directory but has a live parent
-# outside the run, and one that names a lookalike path, must survive; an orphan that names the
-# directory must not. The test starts them once the command has said what its directory is.
+# Cleanup stays inside the run: a process naming the run directory with a live parent outside it, and one
+# naming a lookalike path, must survive. An orphan naming it must not.
 cat > "$fakes/bystand" <<'STUB'
 #!/bin/bash
 echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
@@ -641,7 +613,7 @@ check "a process that names the run directory and has a live parent outside the 
 check "an orphan that names a lookalike path survives" alive lookalike
 forget live lookalike orphan
 
-# 15. A failing ps costs the descendant list and nothing else: the group is still stopped and the
+# A failing ps costs the descendant list and nothing else: the group is still stopped and the
 # exit status stays 124 or the signal's.
 forget fake grandchild
 PATH="$fakes/psfail:$PATH" run 2 --after "Test run started" -- "$fakes/hang"
@@ -670,9 +642,8 @@ for sig in TERM HUP INT; do
 done
 forget fake grandchild
 
-# 16. A signal that arrives after the command is launched and before the guard has noted its group
-# is still acted on. The guard is copied with a line that records the group and signals the guard
-# itself just before that note.
+# A signal between the launch and the guard noting the command's group is still acted on. A copy of the
+# guard signals itself just before that note.
 # shellcheck disable=SC2016  # the inserted text is for the copy to expand
 insert_before() { # LINE TEXT OUTFILE
   local line
@@ -694,9 +665,8 @@ check "a signal before the group is noted exits 143" code_is 143
 check "a signal before the group is noted still stops the command's group" gone leader
 forget fake grandchild leader
 
-# 17. A helper that a shutting-down command starts after the first descendant list is stopped too.
-# The fake starts it in a session of its own, from its TERM handler, and keeps running until it is killed.
-# It says "ready" once the handler is in place, and the guard counts silence from then.
+# A helper that a shutting-down command starts (from its TERM handler, in its own session) after the
+# first descendant list is stopped too. The guard counts silence from the fake's "ready".
 cat > "$fakes/forker" <<'STUB'
 #!/usr/bin/env python3
 import os
@@ -736,11 +706,8 @@ check "the command is gone" gone fake
 check "a helper started during the stop is gone" gone helper
 forget fake helper
 
-# 18. A command that ends during the last tick of the limit has not hung. The sleep the guard takes
-# between ticks is replaced for its fifth call by one that lets the command end and be reaped first.
-# The command says explicitly whether it found its process group: a lookup that fails is a failed
-# check, never a wait for a file that will not come. With FAKE_SLEEP_FAIL the same sleep then fails,
-# as a sleep that cannot fork does.
+# A command that ends during the last tick has not hung: the guard's fifth sleep waits until it is reaped
+# (then fails under FAKE_SLEEP_FAIL). A failed group lookup fails a check instead of waiting.
 mkdir -p "$fakes/sleepbin"
 cat > "$fakes/sleepbin/sleep" <<'STUB'
 #!/bin/bash
@@ -775,13 +742,13 @@ check "the fifth tick was the one the command ended in" test "$(cat "$dir/sleeps
 check "the command found its process group" found_its_group
 check "a command that ends in the last tick exits with its own status" code_is 0
 check "a command that ends in the last tick is not called a hang" err_lacks "FAIL"
-# A failed lookup ends the fixture and fails the check; it cannot leave the guard waiting.
+
 rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
 PATH="$fakes/sleepbin:$fakes/psfail:$PATH" run 1 -- "$fakes/finish-late"
 check "a failed group lookup is a failed check" not found_its_group
 check "a failed group lookup still ends the run" test -s "$dir/sleeps"
 
-# 19. A run-started or test-started record in the event file arms the guard when the console has no
+# A run-started or test-started record in the event file arms the guard when the console has no
 # marker text, whatever the JSON spacing. Events with neither leave it unarmed.
 cat > "$fakes/structured" <<'STUB'
 #!/bin/bash
@@ -814,7 +781,7 @@ FAKE_RECORDS=none FAKE_SILENCE=3 FAKE_EVENTS="$dir/events.jsonl" run 1 --after "
 check "events without a run-started or test-started record leave the guard unarmed" code_is 0
 forget fake
 
-# 20. A failure inside the guard stops the command and everything it started before the guard ends,
+# A failure inside the guard stops the command and everything it started before the guard ends,
 # so a reader of the guard's output (test.sh's tee on a fifo) is never left waiting.
 cat > "$fakes/quiet" <<'STUB'
 #!/bin/bash
@@ -879,15 +846,13 @@ check "a hang whose diagnostics cannot be written stops its grandchild" gone gra
 check "a hang whose diagnostics cannot be written removes the run directory" run_dir_gone
 forget fake grandchild
 
-# A command that had already ended keeps its own status when the guard then fails.
 rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
 FAKE_EXIT=3 FAKE_SLEEP_FAIL=1 PATH="$fakes/sleepbin:$PATH" run 60 -- "$fakes/finish-late"
 check "the failing sleep came after the command ended" test "$(cat "$dir/sleeps")" -eq 5
 check "a command that ended before the guard failed keeps its status" code_is 3
 
-# 21. A command that ends by itself and leaves a process in its group behind: the guard stops it, so
-# nothing outlives the run, and the command's status and relayed output are kept. One leftover ends on
-# TERM; the other ignores it and needs KILL.
+# A command that ends and leaves processes in its group: the guard stops them (one ends on TERM, one
+# needs KILL) and keeps the command's status and output.
 cat > "$fakes/straggler" <<'STUB'
 #!/bin/bash
 echo "before the end"
@@ -912,9 +877,8 @@ check "the helper it left behind is gone after a failing end" gone straggler
 check "the helper that ignores TERM is gone after a failing end" gone stubborn
 forget straggler stubborn
 
-# 22. On macOS a hang is sampled before the command is stopped. `sample` is replaced through
-# BELLHOP_HANG_SAMPLE and `uname` through PATH, so no real process is sampled and the cases run on any
-# system. The fake `sample` has the real syntax, `sample <pid> <duration> [-file <file>]`, and refuses anything else.
+# On macOS a hang is sampled before the command is stopped. `sample` (BELLHOP_HANG_SAMPLE) and `uname`
+# (PATH) are fakes, so no real process is sampled and the cases run anywhere.
 mkdir -p "$fakes/darwin" "$fakes/linux"
 cat > "$fakes/darwin/uname" <<'STUB'
 #!/bin/bash
@@ -985,7 +949,6 @@ sample_not_taken() { [ ! -e "$dir/sample.args" ]; }
 no_sample_files() { local f; for f in "$dir"/bellhop-hang-sample.*; do [ ! -e "$f" ] || return 1; done; }
 reset_sample() { rm -rf "$dir/sample.args" "$dir/sample.state" "$dir/strays"; forget fake helper sampler; }
 
-# (a) A silence stop samples the test process, not the driver, between markers and before the report.
 reset_sample
 TMPDIR="$dir" PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
 check "a sampled hang still exits 124" code_is 124
@@ -1003,7 +966,6 @@ check "a sampled hang prints no skip line" err_lacks "sample skipped"
 check "the sample's temporary file is removed" no_sample_files
 check "the sample leaves no copy of its report outside the run" no_strays
 
-# (b) The duration is BELLHOP_HANG_SAMPLE_SECONDS, and only a positive integer is accepted.
 reset_sample
 PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BELLHOP_HANG_SAMPLE_SECONDS=3 run 2 --after "Test run started" -- "$fakes/test-driver"
 check "the sample duration can be set" sample_args_are 3
@@ -1014,7 +976,6 @@ check "a sample duration usage error names the variable" err_has "BELLHOP_HANG_S
 BELLHOP_HANG_SAMPLE_SECONDS=0 run 5 -- "$fakes/talk"
 check "a zero sample duration is a usage error" code_is 2
 
-# (c) A sample that fails costs one line: the exit status and the report are unchanged.
 reset_sample
 FAKE_SAMPLE=fail PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
 check "a failing sample still exits 124" code_is 124
@@ -1025,7 +986,6 @@ check "a failing sample still names the unfinished test" err_has "Test b()"
 check "a failing sample still stops the command" gone fake
 check "a failing sample still stops the test process" gone helper
 
-# (d) A missing sample costs one line.
 reset_sample
 PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$dir/no-such-sample" run 2 --after "Test run started" -- "$fakes/test-driver"
 check "a missing sample still exits 124" code_is 124
@@ -1033,8 +993,8 @@ check "a missing sample is reported" err_has "sample skipped: '$dir/no-such-samp
 check "a missing sample still gives the unfinished-test report" err_has "Test b()"
 check "a missing sample still stops the test process" gone helper
 
-# (e) With no test process under the command (the swift driver alone, or another stage), nothing is
-# sampled, and the report is the one it always was.
+# With no test process under the command (the swift driver alone, or another stage), nothing is
+# sampled, and the report is unchanged.
 reset_sample
 PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/hang"
 check "a hang with no test process exits 124" code_is 124
@@ -1050,7 +1010,6 @@ check "a hang with a failing ps takes no sample" sample_not_taken
 check "a hang with a failing ps says the sample was skipped" err_has "sample skipped"
 forget fake helper
 
-# (f) Not on macOS: no sample, no line.
 reset_sample
 PATH="$fakes/linux:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
 check "a hang off macOS exits 124" code_is 124
@@ -1059,7 +1018,6 @@ check "a hang off macOS prints nothing about a sample" err_lacks "sample"
 check "a hang off macOS still names the unfinished test" err_has "Test b()"
 check "a hang off macOS still stops the test process" gone helper
 
-# (g) No hang, no sample: a command that ends by itself, and a signal stop.
 reset_sample
 PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 5 -- "$fakes/talk"
 check "a command that ends by itself is not sampled" sample_not_taken
@@ -1083,7 +1041,6 @@ check "a signal stop prints nothing about a sample" err_lacks "sample"
 check "a signal stop stops the test process" gone helper
 forget fake helper
 
-# (h) A long sample is cut at 2000 lines, and says how many were left out.
 reset_sample
 FAKE_SAMPLE=many PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" run 2 --after "Test run started" -- "$fakes/test-driver"
 check "a long sample still exits 124" code_is 124
@@ -1093,7 +1050,7 @@ check "a long sample says how many lines were left out" err_has "and 100 more li
 check "a long sample still closes its markers" err_has "): end ---"
 check "a long sample is followed by the report" in_order "): end ---" "Started and not finished:"
 
-# (i) A sample that does not finish is killed ten seconds after its duration, and the hang is still
+# A sample that does not finish is killed ten seconds after its duration, and the hang is still
 # stopped and reported.
 reset_sample
 FAKE_SAMPLE=hang PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BELLHOP_HANG_SAMPLE_SECONDS=1 run 2 --after "Test run started" -- "$fakes/test-driver"
@@ -1104,7 +1061,6 @@ check "a sample that does not finish still gives the report" err_has "Test b()"
 check "a sample that does not finish still stops the test process" gone helper
 reset_sample
 
-# (j) A signal that arrives while the sample runs stops the sample and removes its temporary file.
 set -m
 TMPDIR="$dir" PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" FAKE_SAMPLE=hang BELLHOP_TEST_HANG_SECONDS=1 FAKE_DIR="$dir" \
   "$GUARD" --after "Test run started" -- "$fakes/test-driver" >"$dir/out" 2>"$dir/err" </dev/null &

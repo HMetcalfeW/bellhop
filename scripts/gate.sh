@@ -1,33 +1,26 @@
 #!/usr/bin/env bash
-# Local verification for the checkout it runs in:
-#   1. release build from a fresh build path, failing on any compiler warning
-#   2. scripts/test.sh (everything) under throwaway homes, RUNS times; a run whose log has no
-#      "Test run with N tests ... passed" line fails the gate
-#   3. a snapshot render from that release binary (`Bellhop --snapshot`), listing images that are
-#      new or stale against docs/screens. Changed images are for you to open and look at.
+# Local verification of the checkout it runs in: a release build from a fresh build path with no compiler
+# warnings, scripts/test.sh RUNS times under throwaway homes, and a `--snapshot` render whose new or stale
+# images (against docs/screens) you then open and look at.
 #
-#   scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]     NEW_DIR defaults to a new temp dir; N is 1 to 999, default 1
+#   scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]     N is 1 to 999, default 1
 #
-# The release build uses its own build path because SwiftPM prints a warning only when it
-# compiles the file, so a cached .build can hide warnings. Expect a full release compile.
-# In a sandboxed agent that blocks SwiftPM's nested sandbox, set BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
-# Exit 0 only when every step passed. Logs and renders stay in NEW_DIR. It must not exist yet, or be
-# empty, with or without --post-status: SwiftPM prints a warning only when it compiles a file, so a rerun
-# into an old NEW_DIR (and the release build in it) reports 0 warnings for code that has them.
+# NEW_DIR (default a new temp dir) keeps the logs, renders and build. It must be new or empty: SwiftPM warns
+# only when it compiles a file, so a cached build would hide warnings. In a sandbox, set
+# BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
 #
-# Use --post-status while live protection requires `local-gate`, during transition or rollback.
-# It records `success` on HEAD once every step passed, or `failure` naming the step that failed.
-# A step cut short by Ctrl-C or SIGTERM, status 130 or 143, posts nothing and exits with it.
-# A status describes one commit, so the run refuses (exit 2, before anything is built) when
-# `git status` prints anything or cannot run, when --out (or TMPDIR, with no --out) is inside the
-# checkout (its logs would count as changes), and when a test seam is set without the fake gh. It posts no `success` (exit 1) when
-# HEAD moved or the tree got unclean while it ran. Run it in a clean checkout of the exact commit to
-# merge. The repository comes from `gh repo view`, so gh must be logged in. A run that was asked to
-# post and could not exits 1 even when every step passed.
+# Exit status: 0 when every step passed, 1 when a step failed, 2 for a usage error or a refused run.
 #
-# Test seams (scripts/test-gate.sh only, never with a real post): BELLHOP_GATE_SWIFT (default swift),
-# BELLHOP_GATE_TEST (default scripts/test.sh) and BELLHOP_GATE_GH (default gh). The test command gets
-# BELLHOP_TEST_HOMES_PROVIDED=1 and the four homes.
+# --post-status sets `local-gate` on HEAD (success, or failure naming the step), for while live protection
+# requires it. Run it in a clean checkout of the exact commit to merge, with gh logged in.
+#   - Refused (exit 2, before anything is built) if `git status` prints anything or fails, if the output
+#     directory (--out, or TMPDIR without it) is inside the checkout, or if a test seam is set without the
+#     fake gh.
+#   - No `success` (exit 1) if HEAD moved or the tree got unclean during the run.
+#   - Ctrl-C or SIGTERM (status 130, 143) posts nothing and exits with that status.
+#   - A failed post exits 1 even when every step passed.
+#
+# Test seams (scripts/test-gate.sh only): BELLHOP_GATE_SWIFT, BELLHOP_GATE_TEST and BELLHOP_GATE_GH.
 set -euo pipefail
 
 usage() { echo "Usage: scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]   (NEW_DIR must not exist yet, or be empty)" >&2; exit 2; }
@@ -45,8 +38,7 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
-# No leading zero: the loop below reads RUNS as arithmetic, where "00" is zero runs (the test stage
-# would be skipped) and "08" is an error.
+# No leading zero: arithmetic reads "00" as zero runs and "08" as an error.
 case "$runs" in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) echo "--runs needs a number from 1 to 999" >&2; exit 2 ;; esac
 # BELLHOP_GATE_SWIFT and BELLHOP_GATE_TEST replace the real build and tests, so a status posted over
 # them would vouch for a commit that was never built or tested. Only a fake gh makes that harmless.
@@ -59,14 +51,12 @@ cd "$(dirname "$0")/.."
 # `--untracked-files=normal` keeps a caller's status.showUntrackedFiles=no from hiding new files.
 tree_status() { git status --porcelain --untracked-files=normal; }
 if tree="$(tree_status)"; then tree_known=1; else tree_known=0; fi
-# HEAD is read here, before anything is created, so a repository whose HEAD cannot be read is refused
-# with nothing left behind, with or without --post-status.
+# Read before anything is created, so an unreadable HEAD is refused with nothing left behind.
 head="$(git rev-parse HEAD)" || {
   echo "could not read HEAD (git rev-parse HEAD failed): run the gate in a git checkout that has a commit" >&2
   exit 2; }
 if [ "$post_status" -eq 1 ]; then
-  # Checked before the output directory exists, so a refusal leaves nothing behind. A git that cannot
-  # say is not a clean tree.
+  # Before the output directory exists, so a refusal leaves nothing. A git that cannot say is not clean.
   [ "$tree_known" -eq 1 ] || { echo "--post-status could not inspect the working tree (git status failed)" >&2; exit 2; }
   [ -z "$tree" ] || {
     echo "--post-status needs a clean tree (git status --porcelain must print nothing): a status describes one commit. Commit or remove the changes, then run again." >&2
@@ -76,12 +66,11 @@ swift_cmd="${BELLHOP_GATE_SWIFT:-swift}"
 test_cmd="${BELLHOP_GATE_TEST:-scripts/test.sh}"
 gh_cmd="${BELLHOP_GATE_GH:-gh}"
 
-# The output directory is decided before anything is created, so a refusal leaves nothing behind. It must
-# be new or empty (a rerun into an old release build says "0 warnings" whatever the code does, and old
-# renders and logs would pass for new ones). With --post-status it must also lie outside the checkout,
-# whose logs would count as changes to the commit the status names.
-# Prints the nearest existing ancestor of $1 (or $1 itself) as a physical path. Fails when that is not a
-# directory, or when a `.` or `..` comes below it: neither says where a mkdir would put the directory.
+# The output directory is decided before anything is created, so a refusal leaves nothing behind. It must be
+# new or empty, or old logs, renders and builds would pass for new ones. With --post-status it must also be
+# outside the checkout, as logs inside it would count as changes.
+# nearest_dir DIR prints the nearest existing ancestor of DIR as a physical path. It fails if that is not a
+# directory or a `.` or `..` comes below it, since mkdir's target is then unclear.
 nearest_dir() {
   local p="$1" rest=""
   while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
@@ -141,12 +130,9 @@ echo "Gate for $head$dirty; logs in $out"
 # Records the result as the `local-gate` commit status on $head. Prints why and returns 1 when it cannot.
 post_result() { # STATE DESCRIPTION
   local state="$1" description="$2" repo why
-  # gh keeps this script's whole environment, unlike the test command: it finds its login through
-  # GH_TOKEN or its config directory under the real HOME, and cannot post without one. Nothing here
-  # prints the environment, and only gh's own error text is shown.
-  # GitHub rejects a description over 140 characters. Each one here is fixed text plus a few small
-  # numbers (run counts of up to three digits, a test count of up to 11 characters), and
-  # scripts/test-gate.sh checks the length of every one it posts.
+  # gh keeps the whole environment, unlike the test command: it needs GH_TOKEN or its config under the real
+  # HOME. Nothing here prints the environment, only gh's error text. GitHub rejects descriptions over 140
+  # characters, and test-gate.sh checks each one posted.
   if repo="$("$gh_cmd" repo view --json nameWithOwner --jq .nameWithOwner 2>"$out/gh-error.log")" \
      && "$gh_cmd" api -X POST "repos/$repo/statuses/$head" -f state="$state" -f context=local-gate \
           -f description="$description" >/dev/null 2>"$out/gh-error.log"; then
@@ -158,9 +144,8 @@ post_result() { # STATE DESCRIPTION
   return 1
 }
 
-# Ends the run for a failed step. With --post-status it first posts a failure naming the step, best
-# effort: a problem posting is reported but never replaces the step's own failure. STATUS is the
-# failed command's exit status, when it has one.
+# Ends the run for a failed step, first posting a failure with --post-status. A failed post is reported but
+# never replaces the step's failure. STATUS is the command's exit status, if any.
 fail_gate() { # STEP [STATUS]
   if [ "$post_status" -eq 1 ]; then
     # Ctrl-C or a kill says nothing about the commit, so it posts nothing and passes its status on.
@@ -196,10 +181,9 @@ for ((run = 1; run <= runs; run++)); do
   if [ "$rc" -ne 0 ]; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; fail_gate "tests failed (run $run of $runs)" "$rc"
   fi
-  # A positive count as Swift Testing prints it, plain digits ("4683") or comma-grouped ("4,683"), at
-  # most 11 characters. "0", "04683", a lone comma or a long run of digits is not a count the status
-  # could vouch for. test.sh runs `swift test` as two processes, each with its own count line, so the
-  # run's count is the sum of every passing count line.
+  # The count in a passing line is plain ("4683") or comma-grouped ("4,683"), at most 11 characters, with no
+  # leading zero, so "0 tests" never counts. test.sh runs two processes, so the total is the sum of every such
+  # line.
   count_lines="$(grep -Eo 'Test run with ([1-9][0-9]{0,8}|[1-9][0-9]{0,2}(,[0-9]{3}){1,2}) tests?[^.]*passed' "$out/test-$run.log" || true)"
   [ -n "$count_lines" ] || {
     tail -n 40 "$out/test-$run.log"
