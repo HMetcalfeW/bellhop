@@ -408,8 +408,6 @@ final class IslandController: NSObject {
     private var voiceOverOnCard = false
     /// When each waiting request first showed.
     private var approvalSeen: [String: Date] = [:]
-    /// When each session's last announced failure happened.
-    private var announcedFailures: [String: Date] = [:]
     /// When each alert-eligible external notice arrived for peek series freshness.
     private(set) var externalPeekArrivalTimes: [ExternalNoticeKey: Date] = [:]
     private var externalStoreEpoch = 0
@@ -844,15 +842,26 @@ final class IslandController: NSObject {
         store.onTransition = { [weak self] session, old in
             guard let self else { return }
             if let phoneNotifications = self.phoneNotifications {
-                MainActor.assumeIsolated { _ = phoneNotifications.transition(session, from: old) }
+                let restoredFailure = session.phase == .error && session.hasReplayedFailure
+                MainActor.assumeIsolated {
+                    if restoredFailure {
+                        phoneNotifications.sessionRemoved(session.id)
+                    } else {
+                        _ = phoneNotifications.transition(session, from: old)
+                    }
+                }
             }
             self.transition(session, from: old)
         }
         store.onWorkerReviewEscalation = { [weak self] session in
             guard let self else { return }
             // The raw phase stays `.attention`, so `transition` never hears this.
+            var session = session
             let failed = session.phaseForDisplay == .error
-            if failed { self.announcedFailures[session.id] = session.failedAt }
+            if failed {
+                if session.hasKnownFailure { return self.handOverKnownFailure(session) }
+                self.store.noteFailureAnnounced(&session)
+            }
             self.sounds.play(agent: session.agent, moment: failed ? .error : .attention)
             self.presentSessionAlert(session, urgent: true)
         }
@@ -2019,15 +2028,7 @@ final class IslandController: NSObject {
     func transition(_ s: AgentSession, from old: Phase) {
         let new = s.phase
         // A request that stayed open over a failure brings the same failure back when it clears.
-        // That failure still stands, so a peek of this session runs its own time, unless a more
-        // urgent alert joined it while the request was open.
-        if new == .error, s.failedAt != nil, announcedFailures[s.id] == s.failedAt {
-            if !ui.privacy.masksDetails, !isApprovalBlockingExternalNavigation(nil),
-               ui.mode == .peek, ui.peekSubject == .session(s.id) {
-                handOverPeek(from: s, at: now)
-            }
-            return
-        }
+        if new == .error, s.hasKnownFailure { return handOverKnownFailure(s) }
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
             // Whatever we were announcing has been dealt with.
@@ -2036,9 +2037,19 @@ final class IslandController: NSObject {
         }
         // A worker's permission over a failure keeps the Failed heading, so it sounds as that failure.
         let shown = s.phaseForDisplay
-        if shown == .error { announcedFailures[s.id] = s.failedAt }
+        var s = s
+        if shown == .error { store.noteFailureAnnounced(&s) }
         if let moment = SoundMoment(phase: shown, from: old) { sounds.play(agent: s.agent, moment: moment) }
         presentSessionAlert(s, urgent: new == .attention || new == .error)
+    }
+
+    /// A known failure still stands, so a peek of this session runs its own time, unless a more
+    /// urgent alert joined it while the request was open.
+    private func handOverKnownFailure(_ s: AgentSession) {
+        if !ui.privacy.masksDetails, !isApprovalBlockingExternalNavigation(nil),
+           ui.mode == .peek, ui.peekSubject == .session(s.id) {
+            handOverPeek(from: s, at: now)
+        }
     }
 
     private func presentSessionAlert(_ s: AgentSession, urgent: Bool) {
@@ -2144,7 +2155,6 @@ final class IslandController: NSObject {
     func sessionRemoved(_ id: String) {
         if ui.permissionReview?.sessionID == id { set(.collapsed) }
         holdFilteredSelection(of: id)
-        announcedFailures[id] = nil
         ui.sessionDetails.removeValue(forKey: id)
         if ui.returnBrief.inspection?.id == id { returnToBriefing() }
         if ui.hovered?.sessionDetailsID == id {

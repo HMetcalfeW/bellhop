@@ -116,6 +116,20 @@ swift build -c release                # must finish with zero warnings (CI fails
   `CODEX_HOME`). Never log or persist the environment. A child that inherits it needs a comment saying why.
 - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
+- **Local approval is opt-in and never auto-allows.** Allow and Deny in the island are off by default,
+  per agent. Bellhop sends `allow` to a hook only for a click on Allow, an accessibility press of it, or
+  Command-Return after the pointer, keyboard focus or VoiceOver focus has moved to the card inside the
+  island, and only in an island the user opened by a click or the hot key, for a request whose tool,
+  working directory and whole request as rendered have been on screen and unmoved for a second. That
+  move must be the user's own and made since the island was last opened: opening the island, the island
+  moving under a still pointer, and VoiceOver focus that Bellhop placed are not moves. The decision is
+  bound to the request id the card was armed for. Only allowlisted characters are drawn as themselves;
+  the rest are written as escapes, and a request that cannot be rendered whole inside its box can be
+  denied, never allowed. No global shortcut, plain Return, hover, peek, timer, rule, default or
+  remembered answer ever decides. Bellhop sends only the bare `allow` or `deny`: never `updatedInput`,
+  `updatedPermissions` or `interrupt`. Every other end produces no decision and leaves the request with
+  the agent's own prompt. Shell commands are approvable here because the person is at the Mac; they stay
+  unapprovable from the phone. Do not weaken any of this without the owner's say-so.
 - **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json`,
   `~/.claude/settings.json`, `~/.gemini/config/hooks.json` or `~/.gemini/antigravity-cli/settings.json`, and
   don't run `bellhop-hook install`/`codex-install`/`agy-install`/`agy-statusline-install` against real
@@ -245,12 +259,17 @@ swift build -c release                # must finish with zero warnings (CI fails
   could not release.
 - **The grade** (the `bellhop-grade-pr` skill) requires both successful hosted jobs, including a
   warning-free release build and the full macOS test suite, any live `local-gate` requirement, an
-  independent review with no open high findings, and visual inspection for UI changes. Run the full
-  macOS suite twice for changes that touch timing. A reviewer is never the agent that wrote the code.
-- A host Claude session squash-merges a graded, ready PR once the checks required by live branch
-  protection pass, pinned to the graded head (`--match-head-commit`). Codex sessions hand merges to a host
-  session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
-  comments show the owner's account, and link the review from the queue item.
+  independent review with no open finding, low ones included, and visual inspection for UI changes. A
+  finding goes to the owner, once and with a recommendation, only when its fix would widen the PR's
+  scope or the reviewer calls it a limit of a heuristic check, and it stays open until the review
+  comment records the owner's decision. The review gives a score out of 100 for the complete diff. Run the
+  full macOS suite twice for changes that touch timing. A reviewer is never the agent that wrote the code.
+- Agents merge here, under the merging rule and definition of done in the user-level `playbook` skill. The
+  merges that rule leaves to the owner stay with the owner. A host Claude session squash-merges a graded,
+  ready PR once the checks required by live branch protection pass, pinned to the graded head
+  (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR comments that
+  start with the reviewer's tool and role, because `gh` comments show the owner's account, and link the
+  review from the queue item.
 - **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
 - **The everyday app is the source build in `~/Applications`**, installed after each merge that
   changes `Sources/`, `Resources/` or `Package.swift` by running `scripts/install-main.sh` on the
