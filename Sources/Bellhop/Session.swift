@@ -474,7 +474,7 @@ struct AgentSession: Identifiable, Equatable {
     private var workerReviewEscalatedAt: Date?
     private(set) var failedAt: Date?
     /// The failure replayed from before the spool was first read, and the one last announced.
-    var replayedFailedAt: Date?
+    private(set) var replayedFailedAt: Date?
     private(set) var announcedFailedAt: Date?
     private var failureAlertSince: Date?
     /// While the failure is taken for a repeat, when the one it repeats happened.
@@ -495,19 +495,24 @@ struct AgentSession: Identifiable, Equatable {
 
     /// The failure is being told, by the newest alert over it.
     mutating func noteFailureAnnounced() {
-        (announcedFailedAt, failureAlertSince, repeatedFailureAt) = (failedAt, newestAlertSince, nil)
+        (announcedFailedAt, failureAlertSince) = (failedAt, newestAlertSince)
+    }
+
+    /// The failure was there before the spool was first read, which makes it known whatever it repeats.
+    mutating func noteFailureReplayed() {
+        (replayedFailedAt, repeatedFailureAt) = (failedAt, nil)
     }
 
     /// A prompt that arrived after newer events still began a turn, at `ts`. It says nothing of a failure it is
-    /// older than. One dated after it, and taken for a repeat, is a failure nobody has heard.
+    /// older than. One dated after it, and taken for a repeat, is a failure nobody has heard. Codex's hooks report
+    /// no failed turn, so its prompts have none to tell apart.
     private mutating func noteLateTurn(at ts: Date) {
-        guard let failedAt, ts > repeatedFailureAt ?? failedAt else { return }
+        guard !isCodexSession, let failedAt, ts > repeatedFailureAt ?? failedAt else { return }
         if ts > failedAt {
             turnFollowsFailure = true
         } else {
             (repeatedFailureAt, announcedFailedAt) = (nil, nil)
-            // A question shown over the row keeps its own wait.
-            if phase == .error { phaseSince = max(phaseSince, failedAt) }
+            phaseSince = max(phaseSince, failedAt)  // a request made since keeps its own wait
         }
     }
 
@@ -1105,8 +1110,8 @@ extension AgentSession {
             if let toldSince {
                 (announcedFailedAt, failureAlertSince) = (ts, toldSince)
             } else if phase == .error {
-                // Another failure to wait on, though the phase does not change. A Codex worker's request can have
-                // been answered at a later time than this, and the wait must not move back.
+                // Another failure to wait on, though the phase does not change. An answer given in Bellhop is timed
+                // when it is given, which can be later than this, and the wait must not move back.
                 phaseSince = max(phaseSince, ts)
             }
             setPhase(.error, at: ts)

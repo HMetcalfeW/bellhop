@@ -1928,14 +1928,14 @@ private struct TurnRig {
         ingest("UserPromptSubmit", at: ts, ["prompt": text], replay: replay)
     }
 
-    /// A worker's question over the row, then its answer.
+    /// A subagent's question over the row, then its answer.
     func askAndAnswer(at ts: Double) {
         ingest("PermissionRequest", at: ts, question)
         ingest("PostToolUse", at: ts + 1, question)
     }
 
     var question: [String: Any] {
-        agent == "codex" ? workerQuestion("w1") : askQuestion.merging(sub("a1")) { _, worker in worker }
+        askQuestion.merging(sub("a1")) { _, worker in worker }
     }
 
     /// Past every cooldown, with the island closed again.
@@ -2151,24 +2151,7 @@ private struct TurnRig {
         #expect(try await row.phoneErrors() == sent + 1)
     }
 
-    /// The row has waited on a worker since before the failure under it, so that wait is not the failure's.
-    @Test func aNewTurnUnderAQuestionOpenSinceBeforeItsFailureLeavesTheWait() throws {
-        let row = try TurnRig("codex")
-        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
-        row.fail(at: 10)
-        row.ingest("PermissionRequest", at: 12, workerAsks("w1"))
-        row.ingest("StopFailure", at: 20, resumedFailure)
-        row.ingest("PermissionRequest", at: 21, workerQuestion("w2"))
-        try #require(try row.session.phaseForDisplay == .attention)
-        try #require(try row.session.phaseSince == at(12))
-
-        row.prompt(at: 19.9)
-
-        try #require(try row.session.hasKnownFailure == false)
-        #expect(try row.session.phaseSince == at(12))
-    }
-
-    /// The same where a background subagent asks and the main turn fails under it.
+    /// A background subagent has waited since before the main turn failed, so that wait is not the failure's.
     @Test(arguments: ["claude", "agy"], [false, true])
     func aFailureUnderAnOpenQuestionLeavesTheWait(agent: String, failedBefore: Bool) throws {
         let row = try TurnRig(agent)
@@ -2193,18 +2176,18 @@ private struct TurnRig {
 
     /// What is replayed from before a restart alerts nobody, and a turn that began between two replayed
     /// failures is no news about a live repeat of the newer one. That repeat's own late prompt is.
-    @Test(arguments: ["claude", "agy"])
-    func aReplayedNewTurnLeavesALiveRepeatSilent(agent: String) async throws {
+    @Test(arguments: ["claude", "agy"], [false, true])
+    func aReplayedNewTurnLeavesALiveRepeatSilent(agent: String, promptReplayed: Bool) async throws {
         let row = try TurnRig(agent)
         defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
         row.moveOn()
         row.fail(at: 10, replay: true)
         row.fail(at: 20, replay: true)
-        row.prompt(at: 15, replay: true)
+        if promptReplayed { row.prompt(at: 15, replay: true) }
         try #require(try row.session.phase == .error && row.session.hasReplayedFailure)
 
         row.fail(at: 30)
-        row.prompt(at: 12)  // older than the failure that one repeats
+        row.prompt(at: 15)  // older than the failure that one repeats
 
         #expect(row.rig.played.isEmpty && row.rig.controller.ui.mode == .collapsed)
         #expect(try await row.phoneErrors() == 0)
@@ -2213,25 +2196,6 @@ private struct TurnRig {
 
         #expect(row.sounded == 1)
         #expect(try await row.phoneErrors() == 1)
-    }
-
-    /// A worker's permission over the second failure sounds as that failure, so the prompt that shows it was
-    /// not a repeat has nothing left to tell.
-    @Test func aLatePromptAfterTheFailureSoundedAgainIsSilent() throws {
-        let row = try TurnRig("codex")
-        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
-        row.fail(at: 10)
-        row.moveOn()
-        row.fail(at: 20)
-        row.ingest("PermissionRequest", at: 21, workerAsks("w1"))
-        try #require(row.sounded == 2)
-        row.moveOn()
-
-        row.prompt(at: 19.9)
-        row.ingest("PostToolUse", at: 22, workerAsks("w1"))
-
-        try #require(try row.session.phase == .error)
-        #expect(row.sounded == 2)
     }
 
     /// A failure spooled after the first read found no socket and nobody heard it.
@@ -2248,63 +2212,42 @@ private struct TurnRig {
         #expect(rig.played == ["Basso"])
     }
 
-    /// Behind a worker's permission a second failure looks the same, and only the prompt that began its turn says
-    /// it is not a repeat. It is heard once the permission goes. A prompt older than the first failure says nothing.
-    @Test(arguments: [false, true], [18.0, 9])
-    func aNewTurnsFailureBehindAPermissionIsAnnouncedWhenItGoes(promptFirst: Bool, promptAt: Double) async throws {
+    /// Codex's hooks report no failed turn, so its prompts say nothing of a failure.
+    @Test func aLateCodexPromptLeavesARepeatSilent() throws {
         let row = try TurnRig("codex")
         defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
         row.fail(at: 10)
-        try #require(try await row.phoneErrors() == 1)
-        row.moveOn()
         row.ingest("PermissionRequest", at: 19, workerAsks("w1"))
-        try #require(row.sounded == 2)
         row.moveOn()
-        if promptFirst {
-            row.ingest("Notification", at: 19.5)  // the main thread's, so the prompt is late here too
-            row.prompt(at: promptAt)
-        }
         row.ingest("StopFailure", at: 20, resumedFailure)
-        if !promptFirst { row.prompt(at: promptAt) }
+        let (sounded, told) = (row.sounded, try row.session.peekAlertSince)
 
-        try #require(try row.session.isFailedBehindWorkerPermission)
-        #expect(row.sounded == 2 && row.rig.controller.ui.mode == .collapsed)
-        #expect(try row.session.phaseSince == at(19))
-
-        row.ingest("PostToolUse", at: 30, workerAsks("w1"))
-
-        let news = promptAt > 10
-        try #require(try row.session.phase == .error)
-        #expect(row.sounded == (news ? 3 : 2))
-        #expect(row.rig.controller.ui.mode == (news ? .peek : .collapsed))
-        if news { #expect(try await row.phoneErrors() == 2) }
-    }
-
-    /// A worker's clock is its own, so its request can be asked and answered at later times than a failure that
-    /// arrives after it. The waiting shortcut takes only a later wait than the one it visited for a new one.
-    @Test func aNewTurnsFailureNeverMovesTheWaitBack() throws {
-        let row = try TurnRig("codex")
-        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
-        row.fail(at: 10)
-        row.ingest("PermissionRequest", at: 30, workerAsks("w1"))
-        let visited = try row.session.peekAlertSince
-        row.ingest("PostToolUse", at: 31, workerAsks("w1"))
-        row.moveOn()
-        let sounded = row.sounded
-        row.ingest("Notification", at: 19)
         row.prompt(at: 18)
 
-        row.fail(at: 20)
+        #expect(try row.session.peekAlertSince == told)
+        row.ingest("PostToolUse", at: 30, workerAsks("w1"))
+        try #require(try row.session.phase == .error)
+        #expect(row.sounded == sounded)
+    }
 
-        #expect(row.sounded == sounded + 1)
-        #expect(try row.session.phaseSince == at(31))
-
+    /// An answer given in Bellhop is timed when it is given, which can be later than a failure on its way.
+    @Test func aNewTurnsFailureNeverMovesTheWaitBack() throws {
+        let row = try TurnRig("claude")
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.fail(at: 10)
+        row.ingest("Notification", at: 12)
+        row.prompt(at: 11)
+        row.ingest("PermissionRequest", at: 13, subagentAsks("claude"))
         row.moveOn()
-        row.ingest("PermissionRequest", at: 25, workerAsks("w2"))
+        row.rig.store.clock = { at(15) }
+        row.rig.store.permissionAnswered(sessionID: "s", agentID: "a1", transcriptPath: nil, tool: "Bash")
+        try #require(try row.session.phase == .error && row.session.phaseSince == at(15))
+        try #require(row.sounded == 1)
 
-        try #require(try row.session.isFailedBehindWorkerPermission)
-        #expect(row.sounded == sounded + 2)
-        #expect(try row.session.peekAlertSince > visited)
+        row.fail(at: 14)
+
+        #expect(row.sounded == 2)
+        #expect(try row.session.phaseSince == at(15))
     }
 
     /// A row whose failure, stamped 101, was spooled after the first read of the spool, so nobody has heard it.

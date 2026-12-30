@@ -970,7 +970,7 @@ final class SessionStore {
         // A failure spooled after the first read found no socket, and has not been heard.
         if replay, s.failedAt != previous?.failedAt, let failedAt = s.failedAt,
            failedAt <= watchingSince ?? .distantFuture {
-            s.replayedFailedAt = failedAt
+            s.noteFailureReplayed()
         }
         if replay, name == "Stop", AgentSession.agentID(ev) == nil { s.holdRestoredMainShells(stoppedAt: ts, now: clock()) }
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
