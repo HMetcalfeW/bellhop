@@ -545,7 +545,8 @@ struct AgentSession: Identifiable, Equatable {
                     || previous.isFailedBehindWorkerPermission
                         && hasFailureToAnnounce(after: previous, liveFailure: liveFailure))
         else { return false }
-        workerReviewEscalatedAt = time
+        // Events can arrive out of order, and the waiting shortcut takes a wait for new only if its time moved.
+        workerReviewEscalatedAt = max(time, previous.peekAlertSince.addingTimeInterval(0.001))
         return true
     }
 
@@ -1113,7 +1114,7 @@ extension AgentSession {
             if let toldSince {
                 (announcedFailedAt, failureAlertSince) = (ts, toldSince)
             } else if readFailed {
-                phaseSince = ts  // another failure to wait on, though the phase may not change
+                phaseSince = max(phaseSince, ts)  // another failure to wait on, though the phase may not change
             }
             setPhase(.error, at: ts)
 

@@ -50,10 +50,12 @@ final class SessionStore {
     @ObservationIgnored private(set) var liveSessionHookAgents: Set<AgentID> = []
     @ObservationIgnored private var hookReceiptRevisions: [AgentID: Int] = [:]
 
-    /// Called after a live event moves a session to a new phase.
+    /// Called after a live event moves a session to a new phase, or gives one that stays in Failed a failure to
+    /// announce, which is passed as coming from `.working`.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
     /// A live Mac alert while the phase stays `.attention`: a pending worker review gives way to a prompt or a
-    /// failure, a failure over worker permissions gives way to a prompt, or a question over such a failure goes.
+    /// failure, a failure over worker permissions gives way to a prompt, a question over such a failure goes, or
+    /// such a failure turns out to be one to announce.
     @ObservationIgnored var onWorkerReviewEscalation: ((AgentSession) -> Void)?
     /// Called at the end of a live event (never during replay) with the session as it now stands and the
     /// hook event's name. Smart text is the only user.

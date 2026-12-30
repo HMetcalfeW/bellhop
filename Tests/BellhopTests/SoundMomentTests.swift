@@ -2195,15 +2195,18 @@ private struct TurnRig {
 
     /// A second failure leaves a worker's permission open, and only the prompt that began its turn says it is
     /// not a repeat. That prompt can arrive on either side of it. One older than the first failure says nothing.
-    @Test(arguments: [false, true], [18.0, 9])
-    func aNewTurnsFailureBehindAPermissionIsAnnouncedOnce(promptFirst: Bool, promptAt: Double) async throws {
+    /// The worker's clock is its own, so its permission can be stamped after a failure that arrives later.
+    @Test(arguments: [(false, 19.0), (true, 19), (false, 25), (true, 25)], [18.0, 9])
+    func aNewTurnsFailureBehindAPermissionIsAnnouncedOnce(order: (promptFirst: Bool, askedAt: Double),
+                                                          promptAt: Double) async throws {
+        let (promptFirst, askedAt) = order
         let news = promptAt > 10
         let row = try TurnRig("codex")
         defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
         row.fail(at: 10)
         try #require(try await row.phoneErrors() == 1)
         row.moveOn()
-        row.ingest("PermissionRequest", at: 19, workerAsks("w1"))
+        row.ingest("PermissionRequest", at: askedAt, workerAsks("w1"))
         try #require(row.sounded == 2)
         let told = try row.session.peekAlertSince
         row.moveOn()
@@ -2218,7 +2221,8 @@ private struct TurnRig {
         #expect(row.sounded == (news ? 3 : 2))
         #expect(row.rig.controller.ui.mode == (news ? .peek : .collapsed))
         let retold = try row.session.peekAlertSince
-        #expect(retold == (news ? at(20) : told))
+        #expect(news ? retold > told : retold == told)
+        #expect(try row.session.phaseSince == at(news ? max(askedAt, 20) : askedAt))
 
         row.moveOn()
         row.prompt(at: promptAt)
