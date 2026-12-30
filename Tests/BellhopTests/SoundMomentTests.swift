@@ -2248,6 +2248,33 @@ private struct TurnRig {
         if news { #expect(try await row.phoneErrors() == 2) }
     }
 
+    /// A worker's clock is its own, so its request can be asked and answered at later times than a failure that
+    /// arrives after it. The waiting shortcut takes only a later wait than the one it visited for a new one.
+    @Test func aNewTurnsFailureNeverMovesTheWaitBack() throws {
+        let row = try TurnRig("codex")
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.fail(at: 10)
+        row.ingest("PermissionRequest", at: 30, workerAsks("w1"))
+        let visited = try row.session.peekAlertSince
+        row.ingest("PostToolUse", at: 31, workerAsks("w1"))
+        row.moveOn()
+        let sounded = row.sounded
+        row.ingest("Notification", at: 19)
+        row.prompt(at: 18)
+
+        row.fail(at: 20)
+
+        #expect(row.sounded == sounded + 1)
+        #expect(try row.session.phaseSince == at(31))
+
+        row.moveOn()
+        row.ingest("PermissionRequest", at: 25, workerAsks("w2"))
+
+        try #require(try row.session.isFailedBehindWorkerPermission)
+        #expect(row.sounded == sounded + 2)
+        #expect(try row.session.peekAlertSince > visited)
+    }
+
     /// A row whose failure, stamped 101, was spooled after the first read of the spool, so nobody has heard it.
     private func replayedFailure(_ agent: String) throws -> TurnRig {
         var row = try TurnRig(agent)

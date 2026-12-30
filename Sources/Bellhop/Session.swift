@@ -1104,7 +1104,9 @@ extension AgentSession {
             if let toldSince {
                 (announcedFailedAt, failureAlertSince) = (ts, toldSince)
             } else if phase == .error {
-                phaseSince = ts  // another failure to wait on, though the phase does not change
+                // Another failure to wait on, though the phase does not change. A Codex worker's request can have
+                // been answered at a later time than this, and the wait must not move back.
+                phaseSince = max(phaseSince, ts)
             }
             setPhase(.error, at: ts)
 
