@@ -503,9 +503,10 @@ struct AgentSession: Identifiable, Equatable {
         (replayedFailedAt, repeatedFailureAt) = (failedAt, nil)
     }
 
-    /// A prompt that arrived after newer events still began a turn, at `ts`. It says nothing of a failure it is
-    /// older than. One dated after it, and taken for a repeat, is a failure nobody has heard. Codex's hooks report
-    /// no failed turn, so its prompts have none to tell apart.
+    /// A prompt that arrived after newer events still began a turn, at `ts`. After the newest failure, it makes the
+    /// next one news. Between that failure and the one it was taken to repeat, it shows that they ended two turns
+    /// and that nobody has heard the newer. Otherwise it says nothing. Codex's hooks report no failed turn, so its
+    /// prompts have none to tell apart.
     private mutating func noteLateTurn(at ts: Date) {
         guard !isCodexSession, let failedAt, ts > repeatedFailureAt ?? failedAt else { return }
         if ts > failedAt {
