@@ -507,23 +507,18 @@ struct AgentSession: Identifiable, Equatable {
         } else {
             (repeatedFailureAt, announcedFailedAt) = (nil, nil)
             // A question shown over the row keeps its own wait.
-            if phaseForDisplay == .error { phaseSince = max(phaseSince, failedAt) }
+            if phase == .error { phaseSince = max(phaseSince, failedAt) }
         }
     }
 
-    /// Whether the change from `previous` leaves on show a failure to announce: one nobody has heard, which was
-    /// taken for heard before or which the live event behind the change reports, `liveFailure` being when that
-    /// `StopFailure` happened. A failure read from the spool alerts nobody, so where its live copy follows, that
-    /// copy is its first alert, though the row already shows it.
-    private func hasFailureToAnnounce(after previous: AgentSession, liveFailure: Date?) -> Bool {
-        showsUnheardFailure && (previous.hasKnownFailure || failedAt == liveFailure)
-    }
-
     /// The phase a change from `old` is reported as coming from. A row can stay in Failed and come to have a
-    /// failure to announce, and a phase that has not changed reports nothing. Such a failure is reported as
-    /// coming from work: no alert for a failure reads what came before it.
+    /// failure to announce: one nobody has heard, which was taken for heard before or which the live event behind
+    /// the change reports, `liveFailure` being when that `StopFailure` happened. A phase that has not changed
+    /// reports nothing, so such a failure is reported as coming from work: no alert for a failure reads what came
+    /// before it. A failure read from the spool alerts nobody, so where its live copy follows, that copy is its
+    /// first alert, though the row already shows it.
     func reportedPhase(from old: Phase, replacing previous: AgentSession, liveFailure: Date?) -> Phase {
-        phase == .error && hasFailureToAnnounce(after: previous, liveFailure: liveFailure) ? .working : old
+        phase == .error && !hasKnownFailure && (previous.hasKnownFailure || failedAt == liveFailure) ? .working : old
     }
 
     private var newestAlertSince: Date {
@@ -533,20 +528,15 @@ struct AgentSession: Identifiable, Equatable {
     }
 
     /// A new human-facing Mac alert can replace a pending review, or a failure shown over worker
-    /// permissions, the last prompt going, however it goes, can uncover that failure, and a failure to
-    /// announce can come to stand behind them, all without changing the hook phase.
-    mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date,
-                                             liveFailure: Date? = nil) -> Bool {
+    /// permissions, and the last prompt going, however it goes, can uncover that failure, all without
+    /// changing the hook phase.
+    mutating func noteWorkerReviewEscalation(from previous: AgentSession?, at time: Date) -> Bool {
         guard let previous, phase == .attention, !hasOnlyCodexWorkerPermissions else { return false }
         let prompts = attentionForDisplay.attention != nil
-        // A change of phase reports itself, so a failure escalates only a row that already stood behind them.
         guard (previous.hasOnlyCodexWorkerPermissions || previous.isFailedBehindWorkerPermission) && prompts
-                || isFailedBehindWorkerPermission && (previous.phaseForDisplay == .attention
-                    || previous.isFailedBehindWorkerPermission
-                        && hasFailureToAnnounce(after: previous, liveFailure: liveFailure))
+                || previous.phaseForDisplay == .attention && isFailedBehindWorkerPermission
         else { return false }
-        // Events can arrive out of order, and the waiting shortcut takes a wait for new only if its time moved.
-        workerReviewEscalatedAt = max(time, previous.peekAlertSince.addingTimeInterval(0.001))
+        workerReviewEscalatedAt = time
         return true
     }
 
@@ -1098,8 +1088,8 @@ extension AgentSession {
             }
             // Failing again is no news to a row that reads Failed and has said so, unless a turn began since.
             // Looked at before anything is cleared, while the row is still as it was shown.
-            let readFailed = phaseForDisplay == .error
-            let repeated = readFailed && hasKnownFailure && !turnFollowsFailure ? repeatedFailureAt ?? failedAt : nil
+            let repeated = phaseForDisplay == .error && hasKnownFailure && !turnFollowsFailure
+                ? repeatedFailureAt ?? failedAt : nil
             let toldSince = repeated == nil ? nil : peekAlertSince
             tool = nil
             clearRequests(from: nil, at: ts)
@@ -1113,8 +1103,8 @@ extension AgentSession {
             // Requests are dated against the newer failure, which is as known as the one it repeats.
             if let toldSince {
                 (announcedFailedAt, failureAlertSince) = (ts, toldSince)
-            } else if readFailed {
-                phaseSince = max(phaseSince, ts)  // another failure to wait on, though the phase may not change
+            } else if phase == .error {
+                phaseSince = ts  // another failure to wait on, though the phase does not change
             }
             setPhase(.error, at: ts)
 

@@ -54,8 +54,7 @@ final class SessionStore {
     /// announce, which is passed as coming from `.working`.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
     /// A live Mac alert while the phase stays `.attention`: a pending worker review gives way to a prompt or a
-    /// failure, a failure over worker permissions gives way to a prompt, a question over such a failure goes, or
-    /// such a failure turns out to be one to announce.
+    /// failure, a failure over worker permissions gives way to a prompt, or a question over such a failure goes.
     @ObservationIgnored var onWorkerReviewEscalation: ((AgentSession) -> Void)?
     /// Called at the end of a live event (never during replay) with the session as it now stands and the
     /// hook event's name. Smart text is the only user.
@@ -928,8 +927,8 @@ final class SessionStore {
         // Sticky: a session the classifier command started stays one, whichever event says so first.
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
-        // The row keeps the time of the `StopFailure` it shows, which tells whether that was this event.
-        let liveFailure = name == "StopFailure" ? ts : nil
+        // The row keeps the time of the main thread's failure it shows, which tells whether that was this event.
+        let liveFailure = name == "StopFailure" && AgentSession.agentID(ev) == nil ? ts : nil
         if ts < s.updatedAt {
             let applied = s.applyOvertakenAttention(name, ev, at: ts)
             if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
@@ -1018,8 +1017,7 @@ final class SessionStore {
             bumpRoutingRevision(for: id)
         }
         let addedCodexRoot = s.agent == "codex" && sessions[id]?.agent != "codex"
-        let escalated = !replay && !recoveredAttention
-            && s.noteWorkerReviewEscalation(from: previous, at: ts, liveFailure: liveFailure)
+        let escalated = !replay && !recoveredAttention && s.noteWorkerReviewEscalation(from: previous, at: ts)
         sessions[id] = s
         if addedCodexRoot { syncCodexSubagents(at: ts) }
         let outcome: Bool? = switch (name, s.basePhase) {
@@ -1749,7 +1747,7 @@ final class SessionStore {
         let from = session.reportedPhase(from: previous.phase, replacing: previous, liveFailure: liveFailure)
         if from != session.phase {
             onTransition?(session, from)
-        } else if session.noteWorkerReviewEscalation(from: previous, at: time, liveFailure: liveFailure) {
+        } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
             sessions[id] = session
             onWorkerReviewEscalation?(session)
         }
