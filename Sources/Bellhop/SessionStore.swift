@@ -50,7 +50,8 @@ final class SessionStore {
     @ObservationIgnored private(set) var liveSessionHookAgents: Set<AgentID> = []
     @ObservationIgnored private var hookReceiptRevisions: [AgentID: Int] = [:]
 
-    /// Called after a live event moves a session to a new phase.
+    /// Called after a live event moves a session to a new phase, or gives one that stays in Failed a failure to
+    /// announce, which is passed as coming from `.working`.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
     /// A live Mac alert while the phase stays `.attention`: a pending worker review gives way to a prompt or a
     /// failure, a failure over worker permissions gives way to a prompt, or a question over such a failure goes.
@@ -926,6 +927,8 @@ final class SessionStore {
         // Sticky: a session the classifier command started stays one, whichever event says so first.
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
+        // The row keeps the time of the main thread's failure it shows, which tells whether that was this event.
+        let liveFailure = name == "StopFailure" && AgentSession.agentID(ev) == nil ? ts : nil
         if ts < s.updatedAt {
             let applied = s.applyOvertakenAttention(name, ev, at: ts)
             if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
@@ -950,7 +953,9 @@ final class SessionStore {
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, !recoveredAttention { report(id, replacing: previous ?? s, at: ts, joined: joined) }
+            if !replay, !recoveredAttention {
+                report(id, replacing: previous ?? s, at: ts, liveFailure: liveFailure, joined: joined)
+            }
             return
         }
         metadataRevision += 1
@@ -965,7 +970,7 @@ final class SessionStore {
         // A failure spooled after the first read found no socket, and has not been heard.
         if replay, s.failedAt != previous?.failedAt, let failedAt = s.failedAt,
            failedAt <= watchingSince ?? .distantFuture {
-            s.replayedFailedAt = failedAt
+            s.noteFailureReplayed()
         }
         if replay, name == "Stop", AgentSession.agentID(ev) == nil { s.holdRestoredMainShells(stoppedAt: ts, now: clock()) }
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
@@ -1039,7 +1044,8 @@ final class SessionStore {
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitleAndDetails || refreshRevivedTitle,
                         includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
-        if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+        let from = previous.map { s.reportedPhase(replacing: $0, liveFailure: liveFailure) } ?? old
+        if !replay, !recoveredAttention, from != s.phase { onTransition?(s, from) }
         if escalated { onWorkerReviewEscalation?(s) }
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
@@ -1735,10 +1741,12 @@ final class SessionStore {
 
     /// Reports what a change did to a row, however it came about, `previous` being the row before all of
     /// it: a new phase, or else a new alert within attention.
-    private func report(_ id: String, replacing previous: AgentSession, at time: Date, joined: Set<String> = []) {
+    private func report(_ id: String, replacing previous: AgentSession, at time: Date, liveFailure: Date? = nil,
+                        joined: Set<String> = []) {
         guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return }
-        if previous.phase != session.phase {
-            onTransition?(session, previous.phase)
+        let from = session.reportedPhase(replacing: previous, liveFailure: liveFailure)
+        if from != session.phase {
+            onTransition?(session, from)
         } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
             sessions[id] = session
             onWorkerReviewEscalation?(session)

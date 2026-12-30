@@ -474,9 +474,14 @@ struct AgentSession: Identifiable, Equatable {
     private var workerReviewEscalatedAt: Date?
     private(set) var failedAt: Date?
     /// The failure replayed from before the spool was first read, and the one last announced.
-    var replayedFailedAt: Date?
+    private(set) var replayedFailedAt: Date?
     private(set) var announcedFailedAt: Date?
     private var failureAlertSince: Date?
+    /// While the failure is taken for a repeat, when the one it repeats happened.
+    private var repeatedFailureAt: Date?
+    /// A main-thread turn began after the newest failure, as a prompt that arrived late says. A prompt on time
+    /// needs no record: it takes the row out of Failed.
+    private var turnFollowsFailure = false
 
     var hasReplayedFailure: Bool { failedAt != nil && failedAt == replayedFailedAt }
     var hasKnownFailure: Bool { hasReplayedFailure || failedAt != nil && failedAt == announcedFailedAt }
@@ -491,6 +496,36 @@ struct AgentSession: Identifiable, Equatable {
     /// The failure is being told, by the newest alert over it.
     mutating func noteFailureAnnounced() {
         (announcedFailedAt, failureAlertSince) = (failedAt, newestAlertSince)
+    }
+
+    /// The failure was there before the spool was first read, which makes it known whatever it repeats.
+    mutating func noteFailureReplayed() {
+        (replayedFailedAt, repeatedFailureAt) = (failedAt, nil)
+    }
+
+    /// A prompt that arrived after newer events still began a turn, at `ts`. After the newest failure, it makes the
+    /// next one news. Between that failure and the one it was taken to repeat, it shows that they ended two turns
+    /// and that nobody has heard the newer. Otherwise it says nothing. Codex's hooks report no failed turn, so its
+    /// prompts have none to tell apart.
+    private mutating func noteLateTurn(at ts: Date) {
+        guard !isCodexSession, let failedAt, ts > repeatedFailureAt ?? failedAt else { return }
+        if ts > failedAt {
+            turnFollowsFailure = true
+        } else {
+            (repeatedFailureAt, announcedFailedAt) = (nil, nil)
+            phaseSince = max(phaseSince, failedAt)  // a request made since keeps its own wait
+        }
+    }
+
+    /// The phase a change from `previous` is reported as coming from. A row that stays in Failed can come to have a
+    /// failure to announce: one nobody has heard, which was taken for heard before or which the live event behind
+    /// the change reports, `liveFailure` being when that `StopFailure` happened. A phase that has not changed
+    /// reports nothing, so such a failure is reported as coming from work: no alert for a failure reads what came
+    /// before it. A failure read from the spool alerts nobody, so where its live copy follows, that copy is its
+    /// first alert, though the row already shows it.
+    func reportedPhase(replacing previous: AgentSession, liveFailure: Date?) -> Phase {
+        previous.phase == .error && phase == .error && !hasKnownFailure
+            && (previous.hasKnownFailure || failedAt == liveFailure) ? .working : previous.phase
     }
 
     private var newestAlertSince: Date {
@@ -768,10 +803,13 @@ extension AgentSession {
     }
 
     /// A main-thread prompt that arrived after newer events. The phase, the requests, the clock and the last
-    /// message belong to the events that overtook it, so it changes only what it is newer than the last one for:
-    /// the user's own prompt, and whether the newest prompt held a secret.
+    /// message belong to the events that overtook it. It still began a turn, whoever wrote it, and otherwise it
+    /// changes only what it is newer than the last one for: the user's own prompt, and whether the newest prompt
+    /// held a secret.
     mutating func noteLatePrompt(_ ev: [String: Any], at ts: Date) {
-        guard !classifierRun, effectiveAgentID("UserPromptSubmit", ev) == nil else { return }
+        guard effectiveAgentID("UserPromptSubmit", ev) == nil else { return }
+        noteLateTurn(at: ts)
+        guard !classifierRun else { return }
         let prompt = ev["prompt"] as? String
         if ts > (promptJudgedAt ?? .distantPast) { judgeSecret(in: prompt, at: ts) }
         if ts > (lastPromptAt ?? .distantPast) { noteUserPrompt(prompt, at: ts) }
@@ -1055,9 +1093,11 @@ extension AgentSession {
                 _ = endSubagent(agentID, at: ts)
                 break
             }
-            // Failing again is no news to a row that reads Failed and has said so. Looked at before anything
-            // is cleared, while the row is still as it was shown.
-            let toldSince = phaseForDisplay == .error && hasKnownFailure ? peekAlertSince : nil
+            // Failing again is no news to a row that reads Failed and has said so, unless a turn began since.
+            // Looked at before anything is cleared, while the row is still as it was shown.
+            let repeated = phaseForDisplay == .error && hasKnownFailure && !turnFollowsFailure
+                ? repeatedFailureAt ?? failedAt : nil
+            let toldSince = repeated == nil ? nil : peekAlertSince
             tool = nil
             clearRequests(from: nil, at: ts)
             clearWorkerRequests(at: ts)
@@ -1066,9 +1106,15 @@ extension AgentSession {
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
             lastMessage = Self.clean(err)
             lastMessageTail = nil
-            failedAt = ts
+            (failedAt, repeatedFailureAt, turnFollowsFailure) = (ts, repeated, false)
             // Requests are dated against the newer failure, which is as known as the one it repeats.
-            if let toldSince { (announcedFailedAt, failureAlertSince) = (ts, toldSince) }
+            if let toldSince {
+                (announcedFailedAt, failureAlertSince) = (ts, toldSince)
+            } else if phase == .error {
+                // Another failure to wait on, though the phase does not change. An answer given in Bellhop is timed
+                // when it is given, which can be later than this, and the wait must not move back.
+                phaseSince = max(phaseSince, ts)
+            }
             setPhase(.error, at: ts)
 
         case "Interrupt":
