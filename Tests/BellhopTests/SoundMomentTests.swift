@@ -2043,6 +2043,38 @@ private struct TurnRig {
         #expect(try await row.phoneErrors() == 1)
     }
 
+    /// The turn it began is the one that failed at that time.
+    @Test(arguments: ["claude", "agy"], [(10.0, 0), (20, 1)])
+    func aLatePromptStampedLikeAFailureBeganItsTurn(agent: String, prompt: (at: Double, alerts: Int)) throws {
+        let row = try TurnRig(agent)
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.fail(at: 10)
+        row.moveOn()
+        row.fail(at: 20)
+        row.ingest("Notification", at: 21)
+        let sounded = row.sounded
+
+        row.prompt(at: prompt.at)
+
+        #expect(row.sounded == sounded + prompt.alerts)
+    }
+
+    /// Only a failure in a row that already read Failed is said to come from work.
+    @Test func aFailureThatChangesThePhaseIsReportedFromTheRealOne() throws {
+        let row = try TurnRig("claude")
+        defer { try? FileManager.default.removeItem(at: row.rig.store.codexHome) }
+        row.ingest("Stop", at: 5)
+        var origins: [Phase] = []
+        let announce = row.rig.store.onTransition
+        row.rig.store.onTransition = { origins.append($1); announce?($0, $1) }
+
+        row.fail(at: 10)
+        row.fail(at: 20)
+        row.prompt(at: 19.9)
+
+        #expect(origins == [.yourTurn, .working])
+    }
+
     @Test(arguments: [false, true])
     func aLatePromptOlderThanTheFailureLeavesTheRowAlone(repeated: Bool) throws {
         let row = try TurnRig("claude")

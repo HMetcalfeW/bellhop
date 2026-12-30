@@ -511,14 +511,15 @@ struct AgentSession: Identifiable, Equatable {
         }
     }
 
-    /// The phase a change from `old` is reported as coming from. A row can stay in Failed and come to have a
+    /// The phase a change from `previous` is reported as coming from. A row that stays in Failed can come to have a
     /// failure to announce: one nobody has heard, which was taken for heard before or which the live event behind
     /// the change reports, `liveFailure` being when that `StopFailure` happened. A phase that has not changed
     /// reports nothing, so such a failure is reported as coming from work: no alert for a failure reads what came
     /// before it. A failure read from the spool alerts nobody, so where its live copy follows, that copy is its
     /// first alert, though the row already shows it.
-    func reportedPhase(from old: Phase, replacing previous: AgentSession, liveFailure: Date?) -> Phase {
-        phase == .error && !hasKnownFailure && (previous.hasKnownFailure || failedAt == liveFailure) ? .working : old
+    func reportedPhase(replacing previous: AgentSession, liveFailure: Date?) -> Phase {
+        previous.phase == .error && phase == .error && !hasKnownFailure
+            && (previous.hasKnownFailure || failedAt == liveFailure) ? .working : previous.phase
     }
 
     private var newestAlertSince: Date {

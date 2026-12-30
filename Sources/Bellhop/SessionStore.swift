@@ -1044,7 +1044,7 @@ final class SessionStore {
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitleAndDetails || refreshRevivedTitle,
                         includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
-        let from = previous.map { s.reportedPhase(from: old, replacing: $0, liveFailure: liveFailure) } ?? old
+        let from = previous.map { s.reportedPhase(replacing: $0, liveFailure: liveFailure) } ?? old
         if !replay, !recoveredAttention, from != s.phase { onTransition?(s, from) }
         if escalated { onWorkerReviewEscalation?(s) }
         // Process the phase change before onboarding presents its first-session peek.
@@ -1744,7 +1744,7 @@ final class SessionStore {
     private func report(_ id: String, replacing previous: AgentSession, at time: Date, liveFailure: Date? = nil,
                         joined: Set<String> = []) {
         guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return }
-        let from = session.reportedPhase(from: previous.phase, replacing: previous, liveFailure: liveFailure)
+        let from = session.reportedPhase(replacing: previous, liveFailure: liveFailure)
         if from != session.phase {
             onTransition?(session, from)
         } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
