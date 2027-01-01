@@ -1142,9 +1142,12 @@ async function standInPage(t, { hash = "", hold = false, second = false } = {}) 
   const seal = (rid, show = "swift build", to = pairing) => sealBox(to.kEnc, to.pid, "req", JSON.stringify(sampleRequest({ rid, title: rid, show, exp })));
   // "C" arrives with two different texts, so it is a conflict and has no row.
   const topic = await Promise.all([seal("A"), seal("B"), seal("C", "one"), seal("C", "two")]);
-  // A second Mac shares no pid, topic or key with the first, so neither can stand in for the other.
+  // A second Mac shares nothing with the first, its relay included, so neither can stand in for the other.
   const other = second
-    ? { ...(await deriveAll(S.map((b) => b + 32))), ...(await generateSigningKey()), server: pairing.server }
+    ? {
+      ...(await deriveAll(S.map((b) => b + 32))), ...(await generateSigningKey()),
+      server: "https://second.example", token: "second",
+    }
     : null;
   const otherTopic = other ? [await seal("E", "swift test", other)] : [];
 
@@ -1230,11 +1233,11 @@ async function standInPage(t, { hash = "", hold = false, second = false } = {}) 
     fetch: (url, init) => {
       if (init.method !== "GET") {
         const reply = pending();
-        page.posts.push({ url, body: JSON.parse(init.body), ...reply });
+        page.posts.push({ url, headers: init.headers, body: JSON.parse(init.body), ...reply });
         return reply.promise;
       }
       const read = pending();
-      const cached = other && url.includes(other.topics.data) ? otherTopic : topic;
+      const cached = other && url.startsWith(`${other.server}/${other.topics.data}/`) ? otherTopic : topic;
       const lines = () => cached.map((message) => JSON.stringify({ event: "message", message })).join("\n");
       read.answer = () => read.resolve({ ok: true, text: async () => lines() });
       page.reads.push(read);
@@ -1442,9 +1445,16 @@ test("page: a second Mac's request is answered as that Mac, from its row or its 
     assert.deepEqual(page.request(), [false, "E", true, false], how);
     $("deny").onclick();
     await page.idle();
-    const { url, body } = page.posts.at(-1);
+    const { url, headers, body } = page.posts.at(-1);
     assert.equal(url, `${other.server}/${other.topics.reply}`, how);
+    assert.deepEqual(headers, { Authorization: "Bearer second" }, how);
     assert.equal(await verifyReply(other.publicKey, signed, body.sig), true, how);
   }
   assert.equal(page.posts.length, 2);
+  const mac = await ackMac(other.kAck, other.pid, "E", "applied");
+  page.otherTopic.push(JSON.stringify({ v: 1, t: "ack", p: other.pid, rid: "E", r: "applied", mac }));
+  page.posts[1].resolve({ ok: true });
+  await page.idle();
+  await page.tick(2000);
+  assert.equal($("req-result").textContent, "Applied on your Mac");
 });
