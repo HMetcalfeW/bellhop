@@ -119,6 +119,7 @@ linked_to_copy() { [ -L "$1" ] && [ "$(readlink "$1")" = "$copy/test-fake-runner
 plain_executable() { [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] && [ ! -e "$1.body" ]; }
 # shellcheck disable=SC2329
 write_to() { { echo 'echo overwritten' > "$1"; } 2>/dev/null; }
+chmod +x "$own/echoes"
 link_in_copy "$own"/*
 check "a linked fake is a symlink to the runner" linked_to_copy "$own/echoes"
 check "its text is beside it, not executable" test -f "$own/echoes.body" -a ! -x "$own/echoes.body"
@@ -132,8 +133,10 @@ out="$(echo "one line" | "$own/echoes" "a b" "" c)" || code=$?
 check "a linked fake gets its \$0, arguments and stdin" test "$out" = "<$own/echoes><a b><><c> stdin=one line"
 check "a linked fake's exit status is its own" code_is 7
 code=0
-out="$(cd "$own" && echo x | bash echoes)" || code=$?
-check "a linked fake run by bare name finds its text" test "$out" = "<echoes> stdin=x"
+mkdir "$dir/decoys"
+echo 'echo wrong text' > "$dir/decoys/echoes.body"
+out="$(cd "$own" && echo x | PATH="$dir/decoys:$PATH" bash echoes)" || code=$?
+check "a linked fake run by bare name finds its own text, not one on PATH" test "$out" = "<echoes> stdin=x"
 "$own/waits" "$own/started" &
 echo $! > "$dir/waits.pid"
 until [ -e "$own/started" ] || ! kill -0 "$(cat "$dir/waits.pid")" 2>/dev/null; do sleep 0.05; done
@@ -251,8 +254,8 @@ run 3 -- "$fakes/steady"
 check "steady output for longer than the limit is not a hang" code_is 0
 check "steady output is relayed to the end" out_has "progress 20"
 
-# No Swift Testing lines: the last 20 lines are the report. 5 s, because a new file's first run can take
-# over a second to start on a busy Mac, and a 1 s limit could leave the report empty.
+# No Swift Testing lines: the last 20 lines are the report. 5 s, because on a busy Mac the fake can take over a
+# second to print, and a 1 s limit could leave the report empty.
 run 5 -- "$fakes/plain-hang"
 check "a hang without Swift Testing lines exits 124" code_is 124
 check "the last line is in the report" err_has "fakeline-25"
