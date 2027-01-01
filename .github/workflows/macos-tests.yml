@@ -86,7 +86,7 @@ jobs:
         # The nightly run gives scripts macos-26. Every other event gives it macos-26-intel, a different pool from
         # unit's, so the two jobs do not queue for the same machines. The release build covers only the runner's
         # architecture: a pull request compiles only the x86_64 release, and the nightly run builds the arm64 one
-        # and runs the hook on it. GitHub ends Intel macOS runners in fall 2027, and the scripts entry then
+        # and runs the hook stages on arm64. GitHub ends Intel macOS runners in fall 2027, and the scripts entry then
         # returns to macos-26.
         # Some macos-26-intel jobs freeze partway until the job's time limit ends them (actions/runner-images#15596).
         # rerun-runner-loss.yml re-runs only jobs that ran no step, so a frozen one needs a re-run by hand.

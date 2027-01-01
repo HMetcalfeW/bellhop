@@ -1061,7 +1061,7 @@ rel="$TMP/release-clean"
 release_case "$rel" "Build complete!" 0
 check "a clean release build passes and its log is printed" \
   bash -c '[ "$1" = 0 ] && [ "$2" = 0 ] && grep -qx "Build complete!" "$3"' _ "$start_rc" "$judge_rc" "$rel/judge.out"
-check "the release build has its own scratch path, not .build, and the shared download cache" \
+check "the release build has its own scratch path, not .build, and its own download cache" \
   test "$(cat "$rel/swift.args")" = "build -c release --cache-path $rel/release-cache --scratch-path $rel/release-scratch"
 rel="$TMP/release-warning"
 release_case "$rel" "a.swift:1:1: warning: unused" 0
@@ -1098,7 +1098,7 @@ check "a build killed before writing its exit code fails, saying so, with its lo
   _ "$judge_rc" "$rel/release-build.exit" "$rel/judge.out"
 
 # Only SwiftPM's download cache is restored, never .build. Its key changes with the toolchain and pins,
-# and both swift calls use that directory.
+# 'Run tests' uses that directory and the release build a copy of it.
 cache_block="$(step_block "$MACOS" "Cache SwiftPM downloads")"
 check "the SwiftPM cache step exists" test -n "$cache_block"
 check "the cache action is pinned by a full commit SHA" \
@@ -1135,14 +1135,14 @@ guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p
 # outlasts_guard MINUTES LONGEST_SECONDS
 outlasts_guard() { [ -n "$1" ] && [ -n "$guard_s" ] && [ $(($1 * 60)) -ge $(($2 + guard_s)) ]; }
 # group|longest hosted seconds. unit is measured on macos-26. scripts is an estimate for macos-26-intel, the
-# slower of its two runners: 1124 s measured there for every stage with nothing else building, times 1.41, the
-# most the other stages slowed beside the release build. That is not measured with test-entry and hang-guard.
+# slower of its two runners: 747 s, the longest the stages without test-entry and hang-guard took there beside
+# the release build, plus the 595 s those two took with nothing else building. They run last.
 while IFS='|' read -r group longest; do
   minutes="$(sed -n "s/^$group|[^|]*|//p" <<<"$matrix_entries")"
   check "the $group part's limit outlasts its longest run plus the run guard's silence limit" outlasts_guard "$minutes" "$longest"
 done <<'TABLE'
 unit|1114
-scripts|1590
+scripts|1342
 TABLE
 check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
 # job_covers_steps PARTS_JOB: the job limit covers the step limits plus five minutes for the steps with none.
