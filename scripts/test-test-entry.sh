@@ -201,7 +201,7 @@ caller_env_cases() {
   check "the summary table has its own row for the release stage" grep -Eqx 'PASS +[0-9]+s  release' <<<"$out"
   check "the summary table has its own row for the swift stage" grep -Eqx 'PASS +[0-9]+s  swift tests' <<<"$out"
   check "the summary table follows the per-stage lines" grep -qx '== summary' <<<"$out"
-  check "the hook binary is built before the hook stages" grep -q "^build|build --product bellhop-hook|" "$dir/swift.log"
+  check "the hook binary is built before the hook stages" grep -Eq "^build\|build --product bellhop-hook[ |]" "$dir/swift.log"
 
   check "stages do not run under the caller's HOME" test "$(grep -c "|$caller" "$dir/stages.log" || true)" -eq 0
   check "every stage gets a HOME under TMPDIR" test "$(grep -c "^[^|]*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/stages.log")" -eq "$n_stages"
@@ -896,6 +896,9 @@ RUN_HOME=""
 RUN_ENV=(BELLHOP_SWIFTPM_FLAGS=--disable-sandbox)
 run
 check "BELLHOP_SWIFTPM_FLAGS reaches swift test" grep -q "^test|test --disable-sandbox" "$dir/swift.log"
+hook_flags="$(sed -n 's/^build|\([^|]*\)|.*/\1/p' "$dir/swift.log" | grep -oE -- '-X(swiftc|linker) [^ ]+' || true)"
+test_flags="$(grep -xE -A 1 -- '-X(swiftc|linker)' "$dir/test.args" | grep -vx -- -- | paste -d ' ' - - || true)"
+check "the hook build takes the compiler and linker flags of the tests" test "$hook_flags" = "$test_flags"
 check "BELLHOP_SWIFTPM_FLAGS reaches the hook build" grep -q "^build|build --disable-sandbox --product bellhop-hook" "$dir/swift.log"
 RUN_ENV=()
 
@@ -960,7 +963,7 @@ for name in $portable_stages; do
   check "mac never runs $name" never_ran "$name"
 done
 check "mac runs the Swift tests" grep -q '^test|' "$dir/swift.log"
-check "mac builds the hook" grep -q '^build|build --product bellhop-hook|' "$dir/swift.log"
+check "mac builds the hook" grep -Eq '^build\|build --product bellhop-hook[ |]' "$dir/swift.log"
 check "mac prints a row for the swift stage" has "== swift tests: PASS ("
 check "mac prints no row for a portable stage" lacks "== check-banned:"
 mac_ran="$(ran_stages)"
@@ -1041,7 +1044,7 @@ for group in unit scripts; do
       check "unit runs no stage script" test "$(stage_count)" -eq 0 ;;
     scripts)
       check "scripts builds the hook and calls swift for nothing else" \
-        test "$(cut -d'|' -f1,2 "$dir/swift.log")" = "build|build --product bellhop-hook"
+        test "$(cut -d'|' -f1,2 "$dir/swift.log" | sed 's/ -Xswiftc .*//')" = "build|build --product bellhop-hook"
       check "scripts runs every script stage of mac" ran_exactly "$mac_stages" ;;
   esac
   split_rows="$split_rows${split_rows:+$'\n'}$(stage_rows)"
