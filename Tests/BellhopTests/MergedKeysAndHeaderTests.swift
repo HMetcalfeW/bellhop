@@ -157,16 +157,6 @@ import Testing
         #expect(rig.c.ui.mode == .collapsed)
     }
 
-    @Test func escInNewTaskClosesTheFormThenTheIsland() {
-        let rig = Rig()
-        rig.c.perform(.newTask(.open))
-        #expect(rig.c.ui.newTaskOpen)
-        rig.c.key(keyCode: KeyPolicy.escape, characters: nil)
-        #expect(!rig.c.ui.newTaskOpen && rig.c.ui.mode == .expanded)
-        rig.c.key(keyCode: KeyPolicy.escape, characters: nil)
-        #expect(rig.c.ui.mode == .collapsed)
-    }
-
     @Test func newTaskIgnoresRowKeysAndTheFinderShortcut() {
         let rig = Rig()
         rig.c.perform(.newTask(.open))

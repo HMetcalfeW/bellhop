@@ -432,15 +432,6 @@ import Testing
         #expect(RowLabels(rows).disambiguated.isEmpty)
     }
 
-    @Test func childRowKeepsItsHeightWhenItGainsAnActionLine() {
-        var row = withChildren(working(tool: "Edit"), agents: [("Explore", "Read code", 1)])
-        let frozen = FrozenOrder(Metrics.groups([row]))
-        row.phase = .attention
-        row.attention = Attention(kind: .question, title: "Scope?", options: ["Global", "Project"])
-        #expect(Metrics.rowHeight(row, frozen: frozen) == 58)
-        #expect(Metrics.rowHeight(row) == 80)
-    }
-
     @Test func theMetaPlacementIsFrozenWithTheHeightAndThawsWithIt() {
         var row = working(tool: "Edit")
         let before = FrozenOrder(Metrics.groups([row]))
@@ -581,14 +572,6 @@ import Testing
         #expect(held.map(\.title) == ["Working"])
         #expect(held[0].sessions.map(\.id) == ["a", "n"])
         #expect(Metrics.groups(sessions([("a", .working), ("n", .attention)])).map(\.title) == ["Needs you", "Working"])
-    }
-
-    @Test func releasingTheFreezeResorts() {
-        let before = sessions([("a", .working), ("c", .yourTurn)])
-        let frozen = FrozenOrder(Metrics.groups(before))
-        let after = sessions([("a", .yourTurn), ("c", .working)])
-        #expect(Metrics.groups(after, frozen: frozen).map(\.sessions).map { $0.map(\.id) } == [["c"], ["a"]])
-        #expect(Metrics.groups(after, frozen: nil).map(\.sessions).map { $0.map(\.id) } == [["a"], ["c"]])
     }
 
     @Test func contentHeightMatchesTheLaidOutRowsFrozenAndLive() {

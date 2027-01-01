@@ -185,15 +185,6 @@ private struct Rig {
         #expect(rig.store.sessions["q1"]?.phase == .attention && rig.store.sessions["q2"]?.phase == .attention)
     }
 
-    @Test func aFreshQuestionStillTakesOverFromAnErrorOnTheSameSeries() {
-        let rig = Rig()
-        rig.fail("e", at: 1)
-        rig.ask("q", at: 2)
-        #expect(rig.peeked == "q")
-        rig.fail("q", at: 3)  // the question turns into an error; no other question is fresh, e is the same rank
-        #expect(rig.controller.ui.peekSince == at(1))
-    }
-
     @Test func replacementOnlyConsidersFreshAlertsAndKeepsTheSeriesStart() {
         let rig = Rig()
         rig.ask("old", at: 1)

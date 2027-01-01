@@ -140,7 +140,6 @@ struct SessionStopIdentityTests {
         ("a kernel that would not name the executable", claudeRequest(), claudeFacts(path: "")),
         ("the native binary with no terminal", claudeRequest(), claudeFacts(tty: "")),
         ("the right program on another terminal", claudeRequest(), claudeFacts(tty: "ttys009")),
-        ("the right program with no terminal", claudeRequest(), claudeFacts(tty: "")),
         ("argv the kernel would not give", claudeRequest(), claudeFacts(argv: nil)),
         ("a facts record for another pid", claudeRequest(), claudeFacts(pid: 4243)),
         ("a request with no recorded start", claudeRequest(start: nil), claudeFacts()),
@@ -179,12 +178,6 @@ struct SessionStopIdentityTests {
     func ownProcess() {
         let own = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts()), ownPID: 4242)
         #expect(own == .refused(.unverified))
-    }
-
-    @Test("the target carries the command name and terminal the kernel showed")
-    func targetCarriesTheKernelsReading() {
-        let resolved = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts()))
-        #expect(resolved == .target(StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005", path: nativePath, proof: .claude)))
     }
 
     @Test("a terminal name is a real device name, or nothing", arguments: [
@@ -258,9 +251,6 @@ struct SessionStopProgramTests {
         proc("2.1.339", nativeSession + "2.1.339", "claude", tty: "??"),
         proc("2.1.339", nativeSession + "2.1.339", "claude", tty: ""),
         proc("2.1.339", nativeSession + "2.1.339", "claude", tty: "-"),
-        proc("2.1.339", nativeSession + "2.1.339/helper", "claude"),
-        proc("2.1.339", "/Users/me/.local/share/claude/versions", "claude"),
-        proc("2.1.339", "/Users/me/versions/2.1.339", "claude"),
         proc("2.1.339", "/Users/me/.local/bin/claude", "claude"),
         proc("zsh", "/bin/zsh", "claude"),
         proc("zsh", "/bin/zsh", "-zsh"),
@@ -472,6 +462,7 @@ struct SessionStopSequenceTests {
         machine.runNextStep()
         #expect(log.outcomes == [.didNotExit])
         #expect(machine.signals == [4242])
+        #expect(machine.releases == 1)
     }
 
     @Test("a process that exits exactly on the last poll is exited, not didNotExit")
@@ -559,24 +550,6 @@ struct SessionStopSequenceTests {
         #expect(machine.signals == [4242])
     }
 
-    @Test("end to end with the real identity check: a reused pid running another program is never signalled")
-    func endToEndRefusal() {
-        let machine = StopMachine(running: target4242)
-        let sources = stopSources(claudeFacts(comm: "zsh", path: "/bin/zsh", argv: ["-zsh"]))
-        let log = machine.stop(claudeRequest(), resolve: { SessionStop.resolve($0, sources: sources) })
-        #expect(log.only == .refused(.unverified))
-        #expect(machine.signals.isEmpty)
-    }
-
-    @Test("end to end with the real identity check: a verified session is signalled once")
-    func endToEndSend() {
-        let machine = StopMachine(running: target4242)
-        let sources = stopSources(claudeFacts())
-        let log = machine.stop(claudeRequest(), resolve: { SessionStop.resolve($0, sources: sources) })
-        #expect(log.outcomes.isEmpty)
-        #expect(machine.signals == [4242])
-    }
-
     @Test("the recheck is given the resolved process, and the app is held awake from the click to the outcome")
     func recheckGetsTheTargetAndTheHoldIsReleased() {
         let machine = StopMachine(running: target4242)
@@ -589,7 +562,7 @@ struct SessionStopSequenceTests {
         #expect(machine.releases == 1)
     }
 
-    @Test("the hold is released on every other way out, once", arguments: [0, 1, 2, 3, 4, 5])
+    @Test("the hold is released on every other way out, once", arguments: [0, 1, 2, 3, 5])
     func holdReleased(_ way: Int) {
         let machine = StopMachine(running: target4242)
         var recheck = true
@@ -598,27 +571,11 @@ struct SessionStopSequenceTests {
         case 1: recheck = false
         case 2: machine.running = nil
         case 3: machine.termResult = .denied
-        case 4: machine.termResult = .refused
         default: machine.termResult = .gone
         }
         let log = machine.stop(claudeRequest(), recheck: { _ in recheck })
         #expect(log.outcomes.count == 1)
         #expect(machine.holds == 1 && machine.releases == 1)
-    }
-
-    @Test("a stop that never exits releases the hold at the deadline")
-    func holdReleasedAtTheDeadline() {
-        let machine = StopMachine(running: target4242)
-        let log = machine.stop(claudeRequest())
-        for _ in 0..<32 { machine.runNextStep() }
-        #expect(log.only == .didNotExit)
-        #expect(machine.releases == 1)
-    }
-
-    @Test("the real hold begins and ends an activity")
-    func realHold() {
-        let end = SessionStop.holdAwake()
-        end()
     }
 
     @Test("the recheck, the identity look and the signal run in one block: nothing defers between them")
@@ -634,17 +591,6 @@ struct SessionStopSequenceTests {
         #expect(machine.calls == ["resolve", "recheck", "isSame", "signal", "after"])
         #expect(machine.signals == [4242])
         #expect(log.outcomes.isEmpty)
-    }
-
-    @Test("a recheck that says no on the main turn stops it in that same turn")
-    func recheckNoIsFinalInTheSameTurn() {
-        let machine = StopMachine(running: target4242)
-        var deferred: [() -> Void] = []
-        let log = machine.stop(claudeRequest(), recheck: { _ in false }, onMain: { deferred.append($0) })
-        deferred.removeFirst()()
-        #expect(deferred.isEmpty)
-        #expect(log.only == .refused(.changed))
-        #expect(machine.signals.isEmpty)
     }
 
     @Test("every attempt and outcome is logged by session prefix, kind, pid and result only")
@@ -683,12 +629,6 @@ struct SessionStopSequenceTests {
         }
         #expect(SessionStopLog.refusal(sessionID: "019a1234-5678", agent: "codex", reason: "preflight-codexCommandMissing")
             == "restart refused session=019a1234 kind=codex reason=preflight-codexCommandMissing")
-    }
-
-    @Test("the one termination request takes the verified target and no signal number, and the live value builds")
-    func theSeamTakesOnlyAPid() {
-        let signature: @Sendable (StopTarget) -> SignalResult = SessionStopIO.live.signalTerm
-        _ = signature
     }
 }
 

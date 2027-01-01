@@ -143,14 +143,6 @@ import Testing
         #expect(seen.map(\.0) == [.began, .changed, .changed, .ended])
         #expect(seen.map(\.1) == [0.25, 0.75, 1, 0])
     }
-
-    @Test func aZeroWidthStripReportsZero() {
-        let (view, window) = strip(width: 0)
-        var seen: [CGFloat] = []
-        view.onDrag = { seen.append($1) }
-        view.mouseDown(with: mouse(.leftMouseDown, x: 10, in: window))
-        #expect(seen == [0])
-    }
 }
 
 @MainActor

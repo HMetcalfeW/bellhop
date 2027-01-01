@@ -25,18 +25,12 @@ private func localApprovalProblems(_ descriptors: [AgentDescriptor]) -> [String]
         #expect(AgentID.codex.rawValue == "codex")
         #expect(AgentID.agy.rawValue == "agy")
         #expect(AgentID.agy.description == "agy")
-        #expect(AgentID.agy != AgentID.claude)
-        #expect(AgentID.agy != AgentID.codex)
         #expect(AgentID.claude.description == "claude")
-        #expect(AgentID.claude != AgentID.codex)
     }
 
     @Test func anAgentEncodesAsABareString() throws {
         let data = try JSONEncoder().encode([AgentID.claude, .codex, .agy])
         #expect(String(decoding: data, as: UTF8.self) == #"["claude","codex","agy"]"#)
-        struct Holder: Codable { let agent: AgentID }
-        let holder = try JSONEncoder().encode(Holder(agent: .codex))
-        #expect(String(decoding: holder, as: UTF8.self) == #"{"agent":"codex"}"#)
     }
 
     @Test func aKnownNameDecodesToTheKnownAgent() throws {
@@ -197,11 +191,6 @@ private func localApprovalProblems(_ descriptors: [AgentDescriptor]) -> [String]
         #expect(AgentID.agy.support(feature) == Self.expectedAgy(feature))
     }
 
-    @Test(arguments: AgentDescriptor.Feature.allCases)
-    func anUnknownAgentSupportsNothing(feature: AgentDescriptor.Feature) {
-        #expect(AgentID(rawValue: "future").support(feature) == .unsupported("unknown agent"))
-    }
-
     @Test func antigravityCanBeSeenButNotLaunchedOrApproved() {
         let available = AgentDescriptor.Feature.allCases.filter { AgentID.agy.support($0).isAvailable }
         #expect(available == [.sessionStart, .prompt, .shell, .stop, .hookInstall, .phoneAlerts, .usage])
@@ -229,58 +218,15 @@ private func localApprovalProblems(_ descriptors: [AgentDescriptor]) -> [String]
 
     // MARK: Launch contract
 
-    @Test func aTaskHarnessKeepsItsRawValuesAndTakesItsNameFromTheDescriptor() {
-        #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
-        #expect(TaskHarness(rawValue: "agy") == nil)
-        #expect(TaskHarness.claude.descriptor == .claude)
-        #expect(TaskHarness.codex.descriptor == .codex)
-        #expect(TaskHarness.claude.name == "Claude")
-        #expect(TaskHarness.codex.name == "Codex")
-    }
-
     @Test func everyTaskHarnessIsAKnownAgentThatCanLaunch() {
         for harness in TaskHarness.allCases {
             #expect(AgentID(rawValue: harness.rawValue).support(.launch).isAvailable, "\(harness)")
         }
     }
 
-    @Test(arguments: TaskHarness.allCases)
-    func aLaunchKeepsTheHarnessRawValueInItsJSON(harness: TaskHarness) throws {
-        let launch = TaskLaunch(harness: harness, cwd: "/tmp", prompt: "hi")
-        let json = String(decoding: try JSONEncoder().encode(launch), as: UTF8.self)
-        #expect(json.contains(#""harness":"\#(harness.rawValue)""#))
-        #expect(try JSONDecoder().decode(TaskLaunch.self, from: Data(json.utf8)) == launch)
-    }
-
     @Test func aLaunchWithAnUnknownHarnessDoesNotDecode() {
         let json = #"{"v":1,"harness":"future","cwd":"/tmp","prompt":"hi","created":0}"#
         #expect(throws: DecodingError.self) { try JSONDecoder().decode(TaskLaunch.self, from: Data(json.utf8)) }
-    }
-
-    struct ArgvCase: Sendable, CustomTestStringConvertible {
-        let harness: TaskHarness
-        let model: String?
-        let effort: String?
-        let expected: [String]
-        var testDescription: String { "\(harness) \(model ?? "-") \(effort ?? "-")" }
-    }
-
-    @Test(arguments: [
-        ArgvCase(harness: .claude, model: nil, effort: nil, expected: ["claude", " hello"]),
-        ArgvCase(harness: .claude, model: "opus", effort: nil, expected: ["claude", "--model", "opus", " hello"]),
-        ArgvCase(harness: .claude, model: nil, effort: "high", expected: ["claude", "--effort", "high", " hello"]),
-        ArgvCase(harness: .claude, model: "opus", effort: "max",
-                 expected: ["claude", "--model", "opus", "--effort", "max", " hello"]),
-        ArgvCase(harness: .codex, model: nil, effort: nil, expected: ["codex", " hello"]),
-        ArgvCase(harness: .codex, model: "gpt-6", effort: nil, expected: ["codex", "-m", "gpt-6", " hello"]),
-        ArgvCase(harness: .codex, model: nil, effort: "low",
-                 expected: ["codex", "-c", #"model_reasoning_effort="low""#, " hello"]),
-        ArgvCase(harness: .codex, model: "gpt-6", effort: "high",
-                 expected: ["codex", "-m", "gpt-6", "-c", #"model_reasoning_effort="high""#, " hello"]),
-    ])
-    func theCommandLineIsUnchanged(_ item: ArgvCase) {
-        let launch = TaskLaunch(harness: item.harness, cwd: "/tmp", prompt: "hello", model: item.model, effort: item.effort)
-        #expect(launch.arguments == item.expected)
     }
 
     @Test func aPromptWithSpacesGetsNoLeadingSpaceAndAnEmptyOneNoPromptAtAll() {

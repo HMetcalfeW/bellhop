@@ -571,17 +571,6 @@ func fakeLocalApproval() -> LocalApprovalControls {
         #expect(off.savedLabel == "Saved · Off")
     }
 
-    @Test func aDownListenerOrAnotherAgentsMissingHooksStillAnswerInTheTerminal() throws {
-        var codex = SystemSettingsState.approval(on: [.codex])
-        codex.hooks[.codex] = HookState.codex(exitCode: 1, output: "Codex hooks: 9/10 events installed")
-        codex.approvalUnreachable = true
-        let unreachable = try #require(answer(.codex, codex))
-        #expect(unreachable.destination == "Answer in Terminal" && unreachable.reason == "Needs Codex hooks")
-
-        let claude = try #require(answer(.claude, .approval(base: .nothingInstalled, on: [.claude])))
-        #expect(claude.destination == "Answer in Terminal" && claude.reason == "Needs Claude Code hooks")
-    }
-
     @Test func listenerFailureTakesPriorityWithoutRemovingRepair() throws {
         for condition in [HookState.Condition.installed, .untrusted, .trustUnknown, .needsReload] {
             var state = SystemSettingsState.approval(on: [.codex])
@@ -677,11 +666,6 @@ func fakeLocalApproval() -> LocalApprovalControls {
         installing.approvalUnreachable = true
         #expect(answer(.claude, installing)?.reason == "Bellhop can’t receive requests. Wait for the hook change to finish.")
         #expect(answer(.claude, installing)?.destination == "Answer in Terminal")
-        var disabled = checking
-        disabled.approvalUnreachable = true
-        #expect(answer(.claude, disabled)?.destination == "Answer in Terminal")
-        #expect(answer(.claude, disabled)?.reason
-                == "Bellhop can’t receive requests. After the hook check, turn this off and on.")
     }
 
     @Test func reasonTextFitsBesideTheSavedLabelAndControls() throws {

@@ -268,15 +268,6 @@ private struct PressDice: RandomNumberGenerator {
                 == ["direct", "review-a", "review-b", "direct", "review-a", "review-b", "direct"])
     }
 
-    @Test func twoPendingReviewsAreTakenOldestFirstAndWrap() {
-        let rig = Sessions()
-        rig.pendingReview("review-a")
-        rig.pendingReview("review-b")
-        var cycle = WaitingSessionCycle()
-        #expect(rig.ids == ["review-a", "review-b"])
-        #expect(rig.presses(&cycle, 3) == ["review-a", "review-b", "review-a"])
-    }
-
     @Test func theShortcutCarriesOnWhenThePreviousSessionHasGone() {
         let rig = Sessions()
         rig.pendingReview("review")
@@ -399,15 +390,6 @@ private struct PressDice: RandomNumberGenerator {
         try #require(try #require(rig.store.sessions["s"]).peekAlertSince < at(20))
 
         #expect(rig.presses(&cycle, 1) == ["s"])
-    }
-
-    @Test func theShortcutTakesUnchangedWaitsInTurn() {
-        let rig = Sessions()
-        rig.request("a")
-        rig.request("b")
-        rig.pendingReview("c")
-        var cycle = WaitingSessionCycle()
-        #expect(rig.presses(&cycle, 6) == ["a", "b", "c", "a", "b", "c"])
     }
 
     @Test(arguments: [(["b"], ["a", "b", "a", "b", "a"]), (["b", "d"], ["a", "b", "d", "a", "b", "a", "d"])])

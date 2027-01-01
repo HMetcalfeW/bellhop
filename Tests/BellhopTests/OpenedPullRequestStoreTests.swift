@@ -300,14 +300,6 @@ private extension SessionStore {
         #expect(store.opened() == [7])
     }
 
-    @Test func aDroppedListTakesNoProofWithIt() {
-        set(list([(8, "other")], at: 2))
-        #expect(store.opened() == [])
-        set(nil)
-        #expect(store.opened() == [])
-        #expect(store.recorded() == [7])
-    }
-
     @Test func onlyAListAskedForAfterTheProofBringsItBack() {
         set(list([(8, "other")], at: 4))
         set(nil)

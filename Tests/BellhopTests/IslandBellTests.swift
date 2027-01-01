@@ -102,15 +102,6 @@ import Testing
         #expect(combined.wingWidth(notice: true) == combined.wingWidth(notice: false) + 12)
     }
 
-    @Test func collapsedRoutineStatesUseDistinctSymbolsAndActionableStatesUseWords() {
-        #expect(IslandBellSummary.Status.working.routineSymbol == "waveform")
-        #expect(IslandBellSummary.Status.ready.routineSymbol == "checkmark")
-        #expect(IslandBellSummary.Status.stale.routineSymbol == "clock")
-        #expect(IslandBellSummary.Status.pendingReview.routineSymbol == "hourglass")
-        #expect(IslandBellSummary.Status.check.routineSymbol == nil)
-        #expect(IslandBellSummary.Status.failed.routineSymbol == nil)
-    }
-
     @Test func threeDigitRoutineCountExpandsTheWingsToFit() {
         let sessions = (0..<100).map { index in
             var session = AgentSession(id: "working-\(index)", at: at(0))

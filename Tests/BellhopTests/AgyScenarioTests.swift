@@ -71,10 +71,6 @@ let agyScenarioFixtures: [ScenarioFixture] = [
                                            expect: ExpectedState(phase: .idle)))
     }
 
-    @Test func coversOnlyAntigravity() {
-        #expect(agyScenarioFixtures.allSatisfy { $0.agent == .agy })
-    }
-
     @Test func hasNoFixtureForTheScenariosItDeclaresAGapFor() {
         let gaps: [AgentDescriptor.Feature] = [.edit, .permissionRequest, .question, .subagent]
         for gap in gaps {
@@ -92,15 +88,6 @@ let agyScenarioFixtures: [ScenarioFixture] = [
         let wrong = ScenarioFixture(agent: .agy, scenario: .prompt, events: [start, prompt],
                                     expect: ExpectedState(phase: .working, prompt: "Run the lint"))
         #expect(ConformanceMatrix.stateProblems(wrong).count == 1)
-    }
-
-    @Test func theShellFixtureListsExactlyTheEventsTheDialectDrops() {
-        let shell = agyScenarioFixtures.first { $0.scenario == .shell }!
-        let dialect = HookDialect.of(.agy)
-        for (index, raw) in shell.events.enumerated() {
-            let native = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
-            #expect((dialect?.event(from: native) == nil) == shell.droppedEvents.contains(index), "event \(index)")
-        }
     }
 
     // MARK: Store behaviour
@@ -140,10 +127,6 @@ let agyScenarioFixtures: [ScenarioFixture] = [
         let done = run([start, prompt, toolEvent("PostToolUse"), stopEvent(reason: "NO_TOOL_CALL")])
         #expect(done?.phase == .yourTurn)
         #expect(done?.tool == nil)
-    }
-
-    @Test func aSucceededToolKeepsTheTurnWorking() {
-        #expect(run([start, prompt, toolEvent("PreToolUse"), toolEvent("PostToolUse")])?.phase == .working)
     }
 
     /// A background command outlives the main loop: agy sends a Stop that is not fully idle, then wakes

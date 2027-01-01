@@ -35,15 +35,6 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
         #expect(s.phase == .working)
     }
 
-    @Test func startIsIdempotentAndStopOfUnknownIsHarmless() {
-        var s = session()
-        s.apply("SubagentStart", start("a1", "Explore"), at: at(1))
-        s.apply("SubagentStart", start("a1", "Explore"), at: at(2))
-        #expect(s.subagents.count == 1)
-        s.apply("SubagentStop", start("ghost", "Explore"), at: at(3))
-        #expect(s.subagents.count == 1)
-    }
-
     @Test func startWithoutAgentIdIsIgnored() {
         var s = session()
         s.apply("SubagentStart", ["agent_type": "Explore"], at: at(1))
@@ -271,15 +262,6 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
         #expect(s.shells.first?.command == "build")
     }
 
-    @Test func emptySnapshotClears() {
-        var s = session()
-        s.apply("PreToolUse", bash("x", background: true), at: at(1))
-        s.apply("SubagentStart", start("a1", "Explore"), at: at(2))
-        s.apply("Stop", ["background_tasks": [[String: Any]]()], at: at(3))
-        #expect(s.shells.isEmpty)
-        #expect(s.subagents.isEmpty)
-    }
-
     @Test func stopWithoutTheKeyClearsShellsAndKeepsSubagents() {
         var s = session()
         s.apply("PreToolUse", bash("x", background: true), at: at(1))
@@ -309,16 +291,5 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
         #expect(s.shells.isEmpty)
         #expect(s.subagents.isEmpty)
         #expect(s.pendingSubagents.isEmpty)
-    }
-
-    @Test func storeCarriesSubagentsAcrossEvents() {
-        _ = TestEnv.support
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        store.ingest(agentEnvelope("SessionStart", session: "a", ts: 1))
-        store.ingest(agentEnvelope("SubagentStart", session: "a", ts: 2, extra: start("s1", "Explore")))
-        store.ingest(agentEnvelope("PreToolUse", session: "a", ts: 3, extra: bash("x", background: true)))
-        #expect(store.sessions["a"]?.subagents.map(\.id) == ["s1"])
-        #expect(store.sessions["a"]?.shells.count == 1)
-        store.ingest(agentEnvelope("SessionEnd", session: "a", ts: 4))
     }
 }

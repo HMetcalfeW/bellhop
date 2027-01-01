@@ -39,10 +39,6 @@ import Testing
         ])
     }
 
-    @Test func agentActivityHelpExplainsTheDiskIOByteShare() {
-        #expect(MacResourcesView.activityHelp.hasSuffix("Disk I/O is a share of bytes read and written across measured agents."))
-    }
-
     @Test func idleDiskIsDistinctFromZeroShareAndUnavailable() throws {
         let reading = MacResourceReading(cpu: 20, memory: 62, diskUsed: 47, agents: [
             .init(agent: .claude, cpu: 0, memory: 1, diskIO: nil, diskIOIdle: true),

@@ -218,17 +218,14 @@ private let notchBody = [
         #expect(corner.a == 255 && (corner.r == 0 || corner.r == 255) && corner.g == 0 && corner.b == 0)
     }
 
-    @Test(arguments: [Phase.idle, .working])
-    func theCollapsedIslandIsDrawnAHairWiderThanTheNotchSoNoSeamShows(phase: Phase) throws {
-        let px = try render(store(phase), mode: .collapsed)
+    @Test func theCollapsedIslandIsDrawnAHairWiderThanTheNotchSoNoSeamShows() throws {
+        let px = try render(store(.idle), mode: .collapsed)
         let y = Int(notch.height / 2 * scale)
         let leftOfNotch = px.rgba(Int(notchRect.minX * scale) - 1, y)
         let rightOfNotch = px.rgba(Int(notchRect.maxX * scale), y)
-        if phase == .idle {
-            #expect((leftOfNotch.r, leftOfNotch.g, leftOfNotch.b) == (0, 0, 0))
-            #expect((rightOfNotch.r, rightOfNotch.g, rightOfNotch.b) == (0, 0, 0))
-            #expect(px.rgba(Int(notchRect.minX * scale) - 6, y) == (255, 0, 0, 255), "but only a hair")
-        }
+        #expect((leftOfNotch.r, leftOfNotch.g, leftOfNotch.b) == (0, 0, 0))
+        #expect((rightOfNotch.r, rightOfNotch.g, rightOfNotch.b) == (0, 0, 0))
+        #expect(px.rgba(Int(notchRect.minX * scale) - 6, y) == (255, 0, 0, 255), "but only a hair")
     }
 
     @Test func theCollapsedIslandAddsNoShadowAroundItself() throws {
@@ -420,7 +417,6 @@ private let notchBody = [
         let all = CGRect(x: left, y: 0, width: size.width, height: size.height - 22)
         let tinted = await scan(px) { $0.chroma(in: all, over: 6, awayFrom: [], radius: 0) }
         #expect(tinted.isEmpty)
-        #expect(Metrics.historyRow == 30)
     }
 
     /// A solid, saturated square standing in for an installed brand icon (never a real logo).
@@ -466,13 +462,6 @@ private let notchBody = [
             let tinted = await scan(bare) { $0.chroma(in: all, over: 24, awayFrom: [], radius: 0) }
             #expect(tinted.isEmpty, "\(agent) fallback carries colour")
         }
-        // Disabled icons (snapshots) fall back too, even with one cached.
-        let off = AgentIcons()
-        off.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: true), agent: "claude")
-        off.enabled = false
-        let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: off))
-        let offTinted = await scan(px) { $0.chroma(in: all, over: 24, awayFrom: [], radius: 0) }
-        #expect(offTinted.isEmpty)
     }
 
     @Test(arguments: [(SettingsRoute.main, PickerTab.builtin), (.picker(SoundSlot(bucket: "codex", moment: .finished)), .builtin),

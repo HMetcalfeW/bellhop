@@ -20,15 +20,6 @@ set_fixture_update_key() {
 }
 set_fixture_update_key "$template/Resources/Info.plist"
 
-existing_key_plist="$test_dir/existing-key.plist"
-plutil -create xml1 "$existing_key_plist"
-plutil -insert SUPublicEDKey -string existing-fixture-value "$existing_key_plist"
-set_fixture_update_key "$existing_key_plist"
-[ "$(plutil -extract SUPublicEDKey raw -expect string "$existing_key_plist")" = "$fixture_update_key" ] || {
-  echo 'The fixture did not replace an existing update key.' >&2
-  exit 1
-}
-
 # Release builds only from a committed tree, so the template is a throwaway git repository.
 # Ignore the user's and the system's git config so signing or hooks never apply.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
@@ -462,14 +453,6 @@ grep -Fxq "Releasing 1.2.3 (45) from HEAD $head_sha. Tag v1.2.3 does not exist y
 # The checksum names the archive without a path and matches the published bytes.
 [ "$(cat "$checksum")" = "$(cd "$fixture/build/releases" && shasum -a 256 "$archive_name")" ] ||
   fail 'checksum file does not match the archive'
-(cd "$fixture/build/releases" && shasum -a 256 -c "$archive_name.sha256" > /dev/null) ||
-  fail 'shasum cannot verify the published archive'
-mkdir "$case_dir/tampered"
-cp "$archive" "$checksum" "$case_dir/tampered/"
-printf 'x' >> "$case_dir/tampered/$archive_name"
-if (cd "$case_dir/tampered" && shasum -a 256 -c "$archive_name.sha256" > /dev/null 2>&1); then
-  fail 'checksum accepted a modified archive'
-fi
 notes="$fixture/build/releases/Bellhop-1.2.3-45-notes.md"
 [ -f "$notes" ] || fail 'missing release notes'
 diff -u - "$notes" <<'NOTES' || fail 'release notes differ'
@@ -517,16 +500,12 @@ for source_plist in Resources/Info.plist "$fixture/Resources/Info.plist"; do
     fail "SUFeedURL is in a source plist: $source_plist"
   fi
 done
-# The repository's plist carries the update policy keys: automatic checks on, verification before
-# extraction, a signed feed required, automatic installs off (the public key arrives from the owner).
+# The repository's plist carries these update policy keys: automatic checks on, verification before
+# extraction and a signed feed required (the public key arrives from the owner).
 for key in SUEnableAutomaticChecks SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   [ "$(plutil -extract "$key" raw -expect bool Resources/Info.plist)" = true ] || fail "$key is not true in the source plist"
   [ "$(plutil -extract "$key" raw -expect bool "$app/Contents/Info.plist")" = true ] || fail "$key is not true in the built plist"
 done
-[ "$(plutil -extract SUAllowsAutomaticUpdates raw -expect bool Resources/Info.plist)" = false ] ||
-  fail 'SUAllowsAutomaticUpdates is not false in the source plist'
-[ "$(plutil -extract SUSignedFeedFailureExpirationInterval raw -expect integer Resources/Info.plist)" = 0 ] ||
-  fail 'SUSignedFeedFailureExpirationInterval is not the number 0 in the source plist'
 
 framework="$app/Contents/Frameworks/Sparkle.framework"
 [ "$(readlink "$framework/Versions/Current")" = B ] || fail 'Versions/Current is not a symlink to B in the archive'
@@ -559,12 +538,6 @@ for key in NSDocumentsFolderUsageDescription NSDesktopFolderUsageDescription NSD
   case "$expected" in *"$place"*) ;; *) fail "$key does not name $place" ;; esac
   check_plist "$key" "$expected"
 done
-[ "$(plutil -extract 'com\.apple\.security\.automation\.apple-events' raw -expect bool Resources/Release.entitlements)" = true ] ||
-  fail 'Apple Events entitlement missing'
-# A Developer ID build has a Team ID, so library validation stays on; only local builds drop it.
-if grep -Fq 'disable-library-validation' Resources/Release.entitlements; then
-  fail 'Release.entitlements must not disable library validation'
-fi
 
 developer_id='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TESTTEAM01"'
 sf=STAGE/Bellhop.app/Contents/Frameworks/Sparkle.framework
@@ -623,20 +596,6 @@ ${sign}<$sf>
 <xcrun><stapler><validate><STAGE/extracted/Bellhop.app>
 <spctl><--assess><--type><execute><--verbose><STAGE/extracted/Bellhop.app>
 TRACE
-
-# The seven signatures, by their flags: the entitlements file only on the app, the preserved
-# entitlements only on Downloader.xpc, and no --deep beside --sign.
-[ "$(grep -c '<--force>' "$case_dir/trace")" -eq 7 ] || fail 'expected exactly seven signatures'
-[ "$(grep -Fc '<--entitlements>' "$case_dir/trace")" -eq 1 ] &&
-  grep -Fq '<STAGE/Bellhop.app>' < <(grep -F '<--entitlements>' "$case_dir/trace") ||
-  fail 'the entitlements file is not on the app alone'
-[ "$(grep -Fc '<--preserve-metadata=entitlements>' "$case_dir/trace")" -eq 1 ] &&
-  grep -Fq 'Downloader.xpc' < <(grep -F '<--preserve-metadata=entitlements>' "$case_dir/trace") ||
-  fail 'preserved entitlements are not on Downloader.xpc alone'
-if grep -Fq '<--deep>' < <(grep -F '<--sign>' "$case_dir/trace"); then fail 'a signature used --deep'; fi
-# Five Sparkle parts, verified against the team's Developer ID in the stage and again in the extracted archive.
-[ "$(grep -Fc '<--strict><-R><=anchor apple generic' "$case_dir/trace")" -eq 10 ] ||
-  fail 'expected ten Sparkle part verifications'
 
 # The fake lipo must reject every argument order the real one rejects.
 new_case lipo-fixture

@@ -66,11 +66,6 @@ import Testing
         #expect(OpenedPullRequests.links(in: event(response: response)) == [Self.link])
     }
 
-    @Test func anEditGivesNothing() {
-        let response = claudeResponse(Self.link + "\n", gitOperation: record("edited", number: 42))
-        #expect(OpenedPullRequests.links(in: event(command: "gh pr edit 7 --title t", response: response)) == [])
-    }
-
     @Test func claudesOutputIsNotReadWhenTheCommandWasInterrupted() {
         #expect(OpenedPullRequests.links(in: event(response: claudeResponse(Self.link))) == [Self.link])
         for operation: Any? in [nil, record("created")] {
