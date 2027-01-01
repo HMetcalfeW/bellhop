@@ -586,9 +586,10 @@ fi
 # ---- macos-tests.yml ----
 parts_job="$(job_block "$MACOS" parts)"
 gate_job="$(job_block "$MACOS" test | grep -v '^ *#')"
-check "the parts job runs on macos-26" grep -qx '    runs-on: macos-26' <<<"$parts_job"
+check "the parts job takes its runner from the matrix" grep -qxF '    runs-on: ${{ matrix.runner }}' <<<"$parts_job"
 check "the parts job timeout is 60 minutes" grep -qx '    timeout-minutes: 60' <<<"$parts_job"
-check "only the parts job uses macOS runners" test "$(grep -c 'runs-on: macos' "$MACOS")" -eq 1
+check "only the parts job uses macOS runners" \
+  test "$(grep '^    runs-on:' "$MACOS" | grep -vxc '    runs-on: ubuntu-latest')" -eq 1
 check "triggers include push and the nightly schedule" \
   bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
@@ -763,6 +764,12 @@ matrix_entries="$(awk '
   /^            minutes: / { sub(/^            minutes: /, ""); print group "|" name "|" $0 }
 ' <<<"$parts_job")"
 matrix_groups="$(cut -d'|' -f1 <<<"$matrix_entries" | sort | tr '\n' ' ')"
+matrix_runners="$(awk '
+  /^          - group: / { group = $3 }
+  /^            runner: / { print group "|" $2 }
+' <<<"$parts_job" | sort)"
+check "'unit' runs on macos-26 and 'scripts' on macos-26-intel, with no other runner label" \
+  test "$matrix_runners" = $'scripts|macos-26-intel\nunit|macos-26'
 if [ "$matrix_groups" = "scripts unit " ]; then ok "the matrix has exactly the groups unit and scripts, once each"; else bad "matrix groups are: $matrix_groups"; fi
 check "the matrix has the two job names" test "$(cut -d'|' -f1,2 <<<"$matrix_entries")" = \
   $'unit|Swift tests\nscripts|Hook, script and release checks'
@@ -952,17 +959,19 @@ check "the release build passes --cache-path with the same directory" \
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' takes its limit from the matrix" grep -qxF '        timeout-minutes: ${{ matrix.minutes }}' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
-# log: each part's limit leaves its longest measured hosted time plus the guard's default silence limit.
+# log: each part's limit leaves its longest hosted time plus the guard's default silence limit.
 guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$ROOT/scripts/hang-guard.sh")"
 # outlasts_guard MINUTES LONGEST_SECONDS
 outlasts_guard() { [ -n "$1" ] && [ -n "$guard_s" ] && [ $(($1 * 60)) -ge $(($2 + guard_s)) ]; }
-# group|longest measured hosted seconds
+# group|longest hosted seconds. unit is measured on macos-26. scripts is an estimate for macos-26-intel:
+# 417 s measured there without test-entry and hang-guard, plus those two (449 s on macos-26) slowed as much
+# as the release build is (517 s against 312 s), about 1160 s, with room for a slow machine.
 while IFS='|' read -r group longest; do
   minutes="$(sed -n "s/^$group|[^|]*|//p" <<<"$matrix_entries")"
   check "the $group part's limit outlasts its longest run plus the run guard's silence limit" outlasts_guard "$minutes" "$longest"
 done <<'TABLE'
 unit|1114
-scripts|884
+scripts|1350
 TABLE
 check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
 # job_covers_steps PARTS_JOB: the job limit covers the step limits plus five minutes for the steps with none.
@@ -981,7 +990,13 @@ check_not "a 50 minute part would not fit in the job's limit" \
 check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" grep -qx '        shell: bash' <<<"$run_block"
 check "'Release build has no warnings' keeps its limit and command" bash -c "
   step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }
-  step_block | grep -q 'timeout-minutes: 10' && step_block | grep -q 'swift build -c release'"
+  step_block | grep -q 'timeout-minutes: 20' && step_block | grep -q 'swift build -c release'"
+# The Intel runner builds the release far more slowly than an Apple silicon one.
+# release_covers MINUTES LONGEST_SECONDS: the step limit is at least twice the longest measured build.
+release_covers() { [ -n "$1" ] && [ $(($1 * 60)) -ge $(($2 * 2)) ]; }
+release_limit="$(step_block "$MACOS" "Release build has no warnings" | sed -n 's/^        timeout-minutes: //p')"
+check "the release build's limit is twice its longest measured time on macos-26-intel" release_covers "$release_limit" 517
+check_not "a 10 minute limit could cut off a release build on macos-26-intel" release_covers 10 517
 
 # Run the real step with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
 extract_run "$MACOS" "Run tests" > "$TMP/run-tests.sh"
