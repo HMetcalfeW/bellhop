@@ -15,7 +15,8 @@ done
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-banned.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# Checks still running after an early exit write here, so they end before it goes.
+trap 'wait; rm -rf "$TMP"' EXIT
 
 PASS=0
 FAIL=0
@@ -47,20 +48,39 @@ fi
 # run_check <dir or empty> <output file>: returns the first combination's exit code and reports any
 # combination that differs. An empty dir runs the check with no argument (its default: this repo).
 run_check() {
-  local dir="$1" out="$2" sh loc rc first=""
+  local dir="$1" out="$2" sh loc rc first="" i
+  local pids=() names=()
+  # The combinations only read the repo, so they run at the same time, each with its own output file.
   for sh in "${SHELLS[@]}"; do
     for loc in "${LOCALES[@]}"; do
-      rc=0
-      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.next" 2>&1 || rc=$?
-      if [ -z "$first" ]; then
-        first="$rc"; cp "$out.next" "$out"
-      elif [ "$rc" != "$first" ]; then
-        FAIL=$((FAIL + 1)); echo "FAIL - ${dir:-the real tree}: exit $rc under $sh with LC_ALL=$loc, but $first under the first combination"
-      fi
+      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.${#pids[@]}" 2>&1 &
+      pids+=("$!")
+      names+=("$sh with LC_ALL=$loc")
     done
+  done
+  for ((i = 0; i < ${#pids[@]}; i++)); do
+    rc=0
+    wait "${pids[i]}" || rc=$?
+    if [ -z "$first" ]; then
+      first="$rc"; cp "$out.$i" "$out"
+    elif [ "$rc" != "$first" ]; then
+      FAIL=$((FAIL + 1)); echo "FAIL - ${dir:-the real tree}: exit $rc under ${names[i]}, but $first under the first combination"
+    fi
   done
   return "$first"
 }
+
+# A combination that disagrees with the first must be reported, whichever one it is.
+if [ -n "$utf8_locale" ]; then
+  # shellcheck disable=SC2016  # the fake expands it, not this script
+  echo '[ "$LC_ALL" = C ]' >"$TMP/disagree.sh"
+  report="$(CHECK_SCRIPT="$TMP/disagree.sh"; run_check "" "$TMP/out.disagree")" || true
+  if [ "$(grep -c "^FAIL - the real tree: exit 1 under .* with LC_ALL=$utf8_locale, but 0 under" <<<"$report")" -eq "${#SHELLS[@]}" ]; then
+    PASS=$((PASS + 1)); echo "ok   - a combination that disagrees is reported, once per bash"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - a combination that disagrees was not reported: $report"
+  fi
+fi
 
 # The signal check (d) needs the one file that may signal, and every pinned file with its pinned lines:
 # a missing file or line is a stale pin. Each baseline repo holds them, as the real tree does.
