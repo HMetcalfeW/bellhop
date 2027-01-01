@@ -459,14 +459,27 @@ check "an empty .git folder does not show the outer checkout's data" \
   grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
 check "a clone in a worktree's place is not shown as that worktree" \
   grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
-rm -rf "$wts/act-three"
-git clone -q "$dir/proj" "$dir/other-clone"
-git -C "$dir/other-clone" worktree add -q -b feat/other "$wts/act-three"
-wt_lsof list
-check "another clone's worktree in a worktree's place is not shown as that worktree" \
-  grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
-rm -rf "$dir/proj/nested" "$wts/act-three" "$dir/other-clone"
+# The second clone is beside .git in the main checkout.
+for clone in "$dir/other-clone" "$dir/proj/mirror.git"; do
+  rm -rf "$wts/act-three"
+  git clone -q --bare "$dir/proj" "$clone"
+  git -C "$clone" worktree add -q -b feat/foreign "$wts/act-three"
+  wt_lsof list
+  check "a worktree of $(basename "$clone") in a worktree's place is not shown as that worktree" \
+    grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
+done
+rm -rf "$dir/proj/nested" "$wts/act-three" "$dir/other-clone" "$dir/proj/mirror.git"
 git -C "$dir/proj" worktree prune
+
+GIT_DIR="$dir/proj/.git/worktrees/act" wt_lsof list
+check "a git hook's GIT_DIR does not change the other rows" other_rows_listed
+if [ "$dir/PROJ" -ef "$dir/proj" ]; then
+  gitfile="$(cat "$target/.git")"
+  echo "gitdir: $dir/PROJ/.git/worktrees/act" >"$target/.git"
+  wt_lsof list
+  check "a worktree that spells the checkout in another case keeps its row" row_has act feat/act
+  printf '%s\n' "$gitfile" >"$target/.git"
+fi
 
 # A conflict, no common history and no commit yet are answers, not failures.
 git -C "$wts/act" checkout -q --orphan feat/unborn

@@ -12,7 +12,10 @@
 # branches are kept.
 set -euo pipefail
 
-main="$(cd -P "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
+main="$(cd -P "$common/.." && pwd -P)"
+# A git hook is given these, and they would make `git -C` answer for the hook's checkout everywhere.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
 root="${BELLHOP_WORKTREES:-$main-worktrees}"
 case "$root" in /*) ;; *) root="$PWD/$root" ;; esac
 patches="$root/_removed-patches"
@@ -150,9 +153,10 @@ cmd_list() {
       # or for any checkout that holds the folder.
       own=""
       if [ -f "$phys/.git" ]; then
-        own="$(git -C "$phys" rev-parse --path-format=absolute --git-common-dir)" && own="$(canonical_path "$own/..")" || ok=0
+        own="$(git -C "$phys" rev-parse --path-format=absolute --git-common-dir)" || ok=0
       fi
-      if [ "$own" = "$main" ]; then
+      # The same folder, not the same text: a path can be spelled in another case.
+      if [ "$own" -ef "$common" ]; then
         changes="$(git -C "$phys" status --porcelain)" || ok=0
         [ -z "$changes" ] || flags=" dirty$flags"
         landed_rc=0
