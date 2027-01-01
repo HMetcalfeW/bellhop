@@ -30,14 +30,11 @@ canonical_path() {
   printf '%s\n' "$p"
 }
 
-# Directories some process has as its cwd. Non-zero if lsof fails or lists nothing (it should at least see
-# itself), so callers fail closed instead of treating an error as idle.
+# Leaves in $cwds the directories some process has as its cwd. Non-zero, with $cwds empty, if lsof fails or lists
+# nothing (it should at least see itself), so callers fail closed instead of treating an error as idle. Not
+# printed for the caller to capture: bash 3.2 can fail that printf with "Interrupted system call".
 active_cwds() {
-  local raw cwds
-  raw="$(lsof -nP -d cwd -Fn 2>/dev/null)" || return 1
-  cwds="$(printf '%s\n' "$raw" | sed -n 's/^n//p')"
-  [ -n "$cwds" ] || return 1
-  printf '%s\n' "$cwds"
+  cwds="$(lsof -nP -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" && [ -n "$cwds" ] || { cwds=""; return 1; }
 }
 
 # cwd_match PATH CWDS: 0 if a line of CWDS is at or under PATH (resolved physically), 1 if none is, 2 if CWDS
@@ -56,7 +53,7 @@ cwd_match() {
 # is_active PATH: cwd_match against a snapshot taken now; 2 if lsof fails.
 is_active() {
   local cwds
-  cwds="$(active_cwds)" || return 2
+  active_cwds || return 2
   cwd_match "$1" "$cwds"
 }
 
@@ -122,30 +119,42 @@ list_row() {
     "$(git -C "$phys" symbolic-ref --short -q HEAD || echo '(detached)')" "$flags"
 }
 
-# Rows built at once. Small, because sessions share one per-user process limit.
+# Rows `list` builds at once. Small, because sessions share one per-user process limit.
 list_jobs=4
 list_tmp=""
 
+# list_job DIR NUMBER PATH: one of the jobs xargs runs. Builds a row into DIR/NUMBER, moved there only when
+# whole. Status 255 makes xargs start no more once `list` has removed DIR.
+list_job() {
+  local dir="$1" n="$2"
+  [ -d "$dir" ] || exit 255
+  list_row "$3" "$(<"$dir/cwds")" >"$dir/$n.part" && mv "$dir/$n.part" "$dir/$n" 2>/dev/null
+}
+
 cmd_list() {
   git -C "$main" fetch --quiet origin main || echo "(fetch failed; 'landed' uses the last fetched origin/main)" >&2
-  local paths path cwds n=0 rows=()
+  local paths path cwds line n=0
   paths="$(git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p')"
   # Taken before any row starts: the git commands of a row run inside the worktree and would count as activity.
-  cwds="$(active_cwds)" || cwds=""
-  list_tmp="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-worktree-list.XXXXXXXX")"
-  trap 'rm -rf "$list_tmp"' EXIT
+  active_cwds || true
+  if list_tmp="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-worktree-list.XXXXXXXX" 2>/dev/null)"; then
+    # Renamed first, so a row still running cannot add a file while rm empties the folder. No signal traps:
+    # bash would hold one until xargs returned, but on an untrapped signal it runs this one at once.
+    trap 'mv "$list_tmp" "$list_tmp.gone" && rm -rf "$list_tmp.gone"' EXIT
+    printf '%s\n' "$cwds" >"$list_tmp/cwds"
+    while IFS= read -r path; do n=$((n + 1)); printf '%s\0%s\0' "$n" "$path"; done <<<"$paths" >"$list_tmp/jobs"
+    # The status does not matter: a row that is missing is built below.
+    xargs -0 -n 2 -P "$list_jobs" "$BASH" "$0" _row "$list_tmp" <"$list_tmp/jobs" || true
+  fi
+  n=0
   while IFS= read -r path; do
     n=$((n + 1))
-    list_row "$path" "$cwds" >"$list_tmp/$n" &
-    rows+=("$list_tmp/$n")
-    if [ "${#rows[@]}" -ge "$list_jobs" ]; then
-      wait
-      cat "${rows[@]}"
-      rows=()
+    if [ -n "$list_tmp" ] && [ -f "$list_tmp/$n" ]; then
+      while IFS= read -r line; do printf '%s\n' "$line"; done <"$list_tmp/$n"
+    else
+      ( list_row "$path" "$cwds" ) || die "Could not list $path"
     fi
   done <<<"$paths"
-  wait
-  [ "${#rows[@]}" -eq 0 ] || cat "${rows[@]}"
 }
 
 # clean_one PATH SAVE APPLY DRY_CWDS: refuses the main checkout, install-main, an unregistered or locked worktree, one
@@ -217,11 +226,11 @@ cmd_clean() {
     die "Worktree removal is denied inside the Codex sandbox. Run the dry run here; hand '--apply' to a host session."
   fi
   git -C "$main" fetch --quiet origin main
-  local failed=0 path dry_cwds=""
-  if [ "$apply" = 0 ]; then dry_cwds="$(active_cwds)" || dry_cwds=""; fi
+  local failed=0 path cwds=""
+  if [ "$apply" = 0 ]; then active_cwds || true; fi
   for n in "${names[@]}"; do
     case "$n" in /*) path="$n" ;; *) path="$root/$n" ;; esac
-    ( clean_one "$path" "$save" "$apply" "$dry_cwds" ) || failed=$((failed + 1))
+    ( clean_one "$path" "$save" "$apply" "$cwds" ) || failed=$((failed + 1))
   done
   [ "$apply" = 0 ] || git -C "$main" worktree prune
   [ "$failed" = 0 ] || die "$failed of ${#names[@]} not cleaned; see above."
@@ -229,5 +238,6 @@ cmd_clean() {
 
 case "${1:-}" in
   new|role|list|clean) c="$1"; shift; "cmd_$c" "$@" ;;
+  _row) shift; list_job "$@" ;;
   *) sed -n '2,12p' "$0" >&2; exit 2 ;;
 esac

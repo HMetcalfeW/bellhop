@@ -343,6 +343,11 @@ check "a failing lsof marks no row ACTIVE" lacks " ACTIVE"
 PATH="$dir/fake-lsof-empty:$PATH" wt list
 check "an empty lsof marks every row lsof-err" every_row_has " lsof-err"
 check "an empty lsof marks no row ACTIVE" lacks " ACTIVE"
+mkdir -p "$dir/fake-lsof-partial"
+printf '#!/bin/bash\nprintf "p1\\nfcwd\\nn/\\n"\nexit 1\n' > "$dir/fake-lsof-partial/lsof"
+chmod +x "$dir/fake-lsof-partial/lsof"
+PATH="$dir/fake-lsof-partial:$PATH" wt list
+check "a failing lsof that printed cwds still marks every row lsof-err" every_row_has " lsof-err"
 
 # Rows keep git's order when an earlier one is the slowest, and no temp files are left behind.
 listed="$(git -C "$dir/proj" worktree list --porcelain | sed -n 's/^worktree //p' | grep -vxF "$dir/proj")"
@@ -375,6 +380,106 @@ check "apply refuses one that became active after an earlier name was checked" \
   has "A process is running in $wts/stays"
 check "the newly active worktree is kept" exists "$wts/stays"
 check "apply runs lsof again for each name" lsof_runs 2
+
+wt new pruned feat/pruned
+rm -rf "$wts/pruned"
+wt_lsof list
+check "a worktree whose directory is gone is listed as prunable" \
+  grep -qxF "$(printf '%-60s prunable' "$wts/pruned")" <<<"$out"
+check "no other row is listed as prunable" count_is " prunable" 1
+git -C "$dir/proj" worktree prune
+
+# A row whose job dies is built again. The rows are compared with an ordinary list, as out also holds what
+# xargs says about a dead job.
+wt_lsof list
+plain="$out"
+target="$(sed -n 2p <<<"$(git -C "$dir/proj" worktree list --porcelain | sed -n 's/^worktree //p' | grep -vxF "$dir/proj")")"
+# shellcheck disable=SC2329  # invoked through check
+same_rows() { [ "$(grep "^$dir/" <<<"$out")" = "$plain" ]; }
+
+# Kills the shell building KILL_ROW's row, the first time only unless KILL_ALWAYS is set.
+mkdir -p "$dir/fake-git-kill"
+cat > "$dir/fake-git-kill/git" <<STUB
+#!/bin/bash
+if [ "\${2:-} \${3:-}" = "\${KILL_ROW:-} status" ]; then
+  echo run >>"\$KILL_LOG"
+  if [ -n "\${KILL_ALWAYS:-}" ] || [ "\$(grep -c run "\$KILL_LOG")" -eq 1 ]; then kill -KILL "\$PPID"; exit 1; fi
+fi
+exec "$real_git" "\$@"
+STUB
+chmod +x "$dir/fake-git-kill/git"
+KILL_ROW="$target" KILL_LOG="$dir/kill-once.log" PATH="$dir/fake-git-kill:$PATH" wt_lsof list
+check "a row whose job is killed is built again, in its place" same_rows
+check "a list with a rebuilt row succeeds" test "$code" -eq 0
+check "a killed row is built exactly once more" test "$(grep -c run "$dir/kill-once.log")" -eq 2
+KILL_ALWAYS=1 KILL_ROW="$target" KILL_LOG="$dir/kill-always.log" PATH="$dir/fake-git-kill:$PATH" wt_lsof list
+check "a row that dies twice fails the list" test "$code" -ne 0
+check "a row that dies twice is named" has "Could not list $target"
+
+# With no usable TMPDIR the rows are built one at a time.
+TMPDIR="$dir/no-such-tmp" wt_lsof list
+check "an unusable TMPDIR gives the same output" test "$out" = "$plain"
+check "an unusable TMPDIR still succeeds" test "$code" -eq 0
+
+# A signal stops list. The fake git logs each row it starts and blocks in `status` until released, which
+# happens only once list has exited. perl, so that it has no child and dies of the signal itself.
+mkdir -p "$dir/fake-git-hang"
+cat > "$dir/fake-git-hang/git" <<'STUB'
+#!/usr/bin/perl
+sub note { open(my $log, ">>", $ENV{HANG_LOG}) or die; print $log "$_[0]\n" }
+if (($ARGV[2] // "") eq "status") {
+  note("started");
+  select(undef, undef, undef, 0.1) while !-e $ENV{HANG_RELEASE} && -e $ENV{HANG_LOG};
+  note("ran on");
+}
+exec $ENV{REAL_GIT}, @ARGV;
+STUB
+chmod +x "$dir/fake-git-hang/git"
+hang_log="$dir/hang.log"
+# shellcheck disable=SC2329  # invoked through check
+logged() { [ "$(grep -c "$1" "$hang_log")" -eq "$2" ]; }
+# shellcheck disable=SC2329
+no_temp() { [ -z "$(ls -A "$dir/sig-tmp")" ]; }
+# signal_list SIG TARGET: runs list in its own process group, as a terminal does, and once four rows are
+# blocked sends SIG to TARGET (the "group" or the "script"). Returns when the whole group is gone. perl
+# restores signals a caller may have left ignored, which bash cannot trap.
+signal_list() {
+  local pid
+  rm -rf "$dir/sig-tmp" "$dir/release"
+  mkdir "$dir/sig-tmp"
+  : >"$hang_log"
+  set -m
+  (cd "$dir/proj" && HANG_LOG="$hang_log" HANG_RELEASE="$dir/release" REAL_GIT="$real_git" TMPDIR="$dir/sig-tmp" \
+    PATH="$dir/fake-git-hang:$dir/fake-lsof-script:$PATH" \
+    exec perl -e '$SIG{$_} = "DEFAULT" for qw(INT TERM); exec @ARGV or die' "$SCRIPT" list) \
+    >"$dir/sig.out" 2>&1 </dev/null &
+  pid=$!
+  set +m
+  bg_pids+=("$pid")
+  until [ "$(grep -c started "$hang_log")" -ge 4 ] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  if [ "$2" = group ]; then kill -"$1" -- "-$pid"; else kill -"$1" "$pid"; fi
+  # The bound only turns a list that waits for its rows into a failure instead of a hang.
+  for _ in {1..600}; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  : >"$dir/release"
+  code=0
+  wait "$pid" || code=$?
+  while kill -0 -- "-$pid" 2>/dev/null; do sleep 0.1; done
+  out="$(cat "$dir/sig.out")"
+}
+signal_list INT group
+check "Ctrl-C exits 130" test "$code" -eq 130
+check "Ctrl-C leaves no row running" logged "ran on" 0
+check "Ctrl-C starts no further row" logged started 4
+check "Ctrl-C removes the temp folder" no_temp
+signal_list TERM script
+check "SIGTERM exits 143" test "$code" -eq 143
+check "SIGTERM lets only the started rows finish" logged "ran on" 4
+check "SIGTERM starts no further row" logged started 4
+check "SIGTERM stops xargs" has "exited with status 255"
+check "SIGTERM removes the temp folder" no_temp
 
 wt bogus
 check "an unknown subcommand is a usage error" test "$code" -eq 2
