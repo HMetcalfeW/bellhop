@@ -117,13 +117,26 @@ import Testing
         #expect(text((exact["tool_input"] as? [String: Any])?["command"]) == String(repeating: grapheme, count: 1500))
     }
 
-    @Test(arguments: ["a", "é", "e\u{301}", "🇺🇸", "👨\u{200D}👩\u{200D}👧", "\r\n"])
-    func theLengthCheckAgreesWithACountAtEveryBoundary(character: String) {
-        for length in 0...4 {
-            let text = String(repeating: character, count: length)
-            for limit in 0...5 {
-                #expect(HookDialect.isLonger(text, than: limit) == (text.count > limit), "\(length) against \(limit)")
+    @Test(arguments: [["a"], ["é"], ["e\u{301}"], ["🇺🇸"], ["👨\u{200D}👩\u{200D}👧"], ["\r\n"], ["a", "🇺🇸", "e\u{301}", "\r\n"]])
+    func theLengthCheckAgreesWithACountAtEveryBoundary(characters: [String]) throws {
+        for length in 0...5 {
+            let text = (0..<length).map { characters[$0 % characters.count] }.joined()
+            // The hook's strings come from JSONSerialization, which stores them differently.
+            let json = try JSONSerialization.data(withJSONObject: [text])
+            let parsed = try #require(try JSONSerialization.jsonObject(with: json) as? [String]).first
+            for string in [text, try #require(parsed)] {
+                for limit in 0...6 {
+                    #expect(HookDialect.isLonger(string, than: limit) == (length > limit), "\(length) against \(limit)")
+                }
             }
+        }
+    }
+
+    @Test func theLengthCheckAgreesWithACountForAnUnpairedSurrogate() {
+        let units: [unichar] = [0x61, 0xD83D, 0x62]
+        let text = NSString(characters: units, length: units.count) as String
+        for limit in 0...4 {
+            #expect(HookDialect.isLonger(text, than: limit) == (text.count > limit), "limit \(limit)")
         }
     }
 

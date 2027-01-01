@@ -170,7 +170,8 @@ public enum HookDialect: Equatable, Sendable {
         var mask: UInt32 = 0
         for (index, item) in items.prefix(listLimit).enumerated() {
             guard let question = (item as? [String: Any])?["question"] as? String,
-                  question.unicodeScalars.last == truncationMark, question.count == stringLimit,
+                  question.unicodeScalars.last == truncationMark,
+                  isLonger(question, than: stringLimit - 1), !isLonger(question, than: stringLimit),
                   isClippedToolInputString(question) else { continue }
             mask |= 1 << index
         }
@@ -236,9 +237,8 @@ public enum HookDialect: Equatable, Sendable {
     }
 
     /// `s.count > n` without walking the rest of a long string: a tool call can carry a whole file, and the
-    /// agent waits while the hook runs. No character is shorter than one UTF-8 byte.
+    /// agent waits while the hook runs. Not `utf8.count` first: a string parsed from JSON walks itself for that.
     static func isLonger(_ s: String, than n: Int) -> Bool {
-        guard s.utf8.count > n else { return false }
         guard let end = s.index(s.startIndex, offsetBy: n, limitedBy: s.endIndex) else { return false }
         return end != s.endIndex
     }
