@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SRC="$PWD"
+# shellcheck source=/dev/null
+. scripts/test-linked-fakes.bash
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-build-tests.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
@@ -182,7 +184,7 @@ if [ "${FAKE_RM_FAILS:-}" = dest ] && [ "$*" = "-rf $HOME/Applications/Bellhop.a
 fi
 exec /bin/rm "$@"
 STUB
-chmod +x "$fakes"/*
+link_fakes "$fakes"/*
 
 cat > "$proj/scripts/relaunch.sh" <<'STUB'
 #!/bin/bash
@@ -195,7 +197,7 @@ if [ "${1:-}" = start ] && [ -n "${FAKE_START_FAILS_FIRST:-}" ] && [ "$(grep -c 
   exit 1
 fi
 STUB
-chmod +x "$proj/scripts/relaunch.sh"
+link_fakes "$proj/scripts/relaunch.sh"
 
 export FAKE_DIR="$dir"
 # A temp HOME and keychain path keep the owner's ~/Applications and signing keychain out of reach.

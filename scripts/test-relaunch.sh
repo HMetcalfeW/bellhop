@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/relaunch.sh"
+# shellcheck source=/dev/null
+. scripts/test-linked-fakes.bash
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-relaunch-tests.XXXXXXXX")"
 spawned=()
@@ -68,7 +70,7 @@ echo "$n" > "$FAKE_DIR/opens"
 [ "$n" -gt "$FAKE_OPEN_FAILS" ] || { echo "fake open failed ($n)" >&2; exit 1; }
 [ -n "${FAKE_NO_LAUNCH:-}" ] || touch "$FAKE_DIR/launched"
 STUB
-chmod +x "$fakes"/*
+link_fakes "$fakes"/*
 
 fail=0
 out=""
