@@ -1079,5 +1079,49 @@ check "a signal during the sample removes its temporary file" no_sample_files
 check "a signal during the sample stops the test process" gone helper
 reset_sample
 
+# The guard built into the test bundle (Tests/TestOrphanGuard), in a plain C program, without the hang guard.
+# `waiter` records itself and waits for ever; its parent is killed with SIGKILL, which no cleanup can catch.
+cat >"$dir/waiter.c" <<'EOF'
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    FILE *alive = argc > 1 ? fopen(argv[1], "w") : NULL;
+    if (alive == NULL) return 2;
+    fclose(alive);
+    for (;;) pause();
+}
+EOF
+guard_source=Tests/TestOrphanGuard
+code=0
+cc -Wall -Wextra -Werror -DORPHAN_POLL_MICROSECONDS=20000 -I "$guard_source/include" \
+  "$guard_source/TestOrphanGuard.c" "$dir/waiter.c" -o "$dir/guarded-waiter" >"$dir/out" 2>"$dir/err" || code=$?
+err="$(cat "$dir/err")"
+check "the orphan guard compiles without warnings" code_is 0
+cc "$dir/waiter.c" -o "$dir/plain-waiter" 2>/dev/null || true
+cat >"$dir/orphan-parent" <<'EOF'
+#!/usr/bin/env bash
+"$1/$2-waiter" "$1/$2.alive" &
+echo $! >"$1/$2.pid"
+wait
+EOF
+# orphan NAME: starts NAME-waiter under a parent of its own and leaves the parent's pid in orphan_parent.
+orphan() {
+  bash "$dir/orphan-parent" "$dir" "$1" 2>>"$dir/err" &
+  orphan_parent=$!
+  until { [ -s "$dir/$1.pid" ] && [ -e "$dir/$1.alive" ]; } || ! kill -0 "$orphan_parent" 2>/dev/null; do sleep 0.02; done
+}
+end_orphan_parent() { kill -KILL "$orphan_parent" 2>/dev/null || true; { wait "$orphan_parent"; } 2>/dev/null || true; }
+orphan guarded
+sleep 0.2  # ten polls
+check "a guarded test process runs on while its parent lives" alive guarded
+end_orphan_parent
+for _ in $(seq 250); do gone guarded && break; sleep 0.02; done
+check "a guarded test process ends when its parent is killed" gone guarded
+orphan plain
+end_orphan_parent
+sleep 0.2
+check "without the guard the process outlives its parent" alive plain
+forget guarded plain
+
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"

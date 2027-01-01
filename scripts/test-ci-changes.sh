@@ -95,6 +95,7 @@ expect true "a leading ./" ./docs/TODO.md
 # What test-test-entry.sh and test-hang-guard.sh read: each of these runs their stages, wherever it sits
 # in the list. A test script that does not exist yet counts, because it has to be wired into test.sh.
 for read_path in scripts/test.sh scripts/hang-guard.sh scripts/blocking-test-suites.txt scripts/ci-changes.sh \
+  Tests/TestOrphanGuard/TestOrphanGuard.c Tests/TestOrphanGuard/include/TestOrphanGuard.h \
   scripts/test-test-entry.sh scripts/test-hang-guard.sh scripts/test-ci-changes.sh scripts/test-ci-workflows.sh \
   scripts/test-hook.sh scripts/test-task-hook.py scripts/test-not-written-yet.sh \
   .github/workflows/macos-tests.yml .github/workflows/lint.yml .github/workflows/release.yml \
