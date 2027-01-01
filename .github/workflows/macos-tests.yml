@@ -106,12 +106,72 @@ jobs:
           persist-credentials: false
       - name: Cache SwiftPM downloads
         # Only SwiftPM's download cache, out of HOME because test.sh runs under a throwaway one. It holds no build
-        # products (.build is never cached) and SwiftPM checks binary artifacts against Sparkle's checksums. The key
-        # changes with Swift, Xcode and the pins, with no restore-keys fallback.
+        # products (.build is cached on its own, below) and SwiftPM checks binary artifacts against Sparkle's
+        # checksums. The key changes with Swift, Xcode and the pins, with no restore-keys fallback.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/swiftpm-cache
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+      - name: Restore compiled output
+        # Only pull requests restore and only main's runs save, so main always builds from nothing and stays the
+        # check on reused output. A pull request saves nothing, so it cannot put output into another one's build.
+        # The commit ends the key, so restore-keys takes the newest output saved with this toolchain and these pins.
+        id: restore-build
+        if: github.event_name == 'pull_request' && matrix.group == 'unit'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swift-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ github.sha }}
+          restore-keys: swift-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
+      - name: Reuse compiled output
+        # A checkout stamps every file with the present, which SwiftPM reads as a change. A file whose blob is the
+        # one main built gets main's time back; any other keeps its own, so it is rebuilt.
+        if: github.event_name == 'pull_request' && matrix.group == 'unit'
+        shell: bash
+        env:
+          # Empty unless the whole archive was restored: a download or unpack that broke off leaves part of one.
+          MATCHED_KEY: ${{ steps.restore-build.outputs.cache-matched-key }}
+        run: |
+          if [ -z "$MATCHED_KEY" ]; then
+            reason="nothing was restored"
+          elif python3 -I - <<'PY'
+          import json, os, re, subprocess
+
+          with open(".build/bellhop-mtimes.json", encoding="utf-8") as manifest:
+              saved = json.load(manifest)
+          commit, files = saved["commit"], saved["files"]
+          if not re.fullmatch("[0-9a-f]{40}", commit):
+              raise SystemExit("the manifest names no commit")
+          for entry in files.values():
+              blob, mtime = entry
+              if type(blob) is not str or type(mtime) is not int or mtime <= 0:
+                  raise SystemExit("the manifest has an odd entry")
+
+          listing = subprocess.run(["git", "ls-files", "-s", "-z"], check=True, capture_output=True).stdout
+          kept = other = 0
+          for item in filter(None, listing.split(b"\0")):
+              meta, name = item.split(b"\t", 1)
+              mode, blob = meta.split()[:2]
+              # Regular files only: setting the time of a symlink would set its target's.
+              if mode not in (b"100644", b"100755"):
+                  continue
+              path = os.fsdecode(name)
+              old = files.get(path)
+              if old and old[0] == blob.decode():
+                  os.utime(path, ns=(old[1], old[1]))
+                  kept += 1
+              else:
+                  other += 1
+          print(f"build reuse: output from {commit[:12]}; {kept} files kept their time, {other} changed or new")
+          PY
+          then
+            exit 0
+          else
+            reason="what was restored cannot be used"
+          fi
+          rm -rf .build || echo "::warning::could not remove .build"
+          echo "build reuse: none, $reason; building from nothing"
       - name: Release build has no warnings
         if: matrix.group == 'scripts'
         timeout-minutes: 10
@@ -129,6 +189,7 @@ jobs:
         # guard stops a silent stage after 300 s and names what hung, and the step limit leaves room for that
         # report. bash's pipefail keeps the step failing through tee.
         timeout-minutes: ${{ matrix.minutes }}
+        id: tests
         shell: bash
         env:
           BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache
@@ -142,6 +203,43 @@ jobs:
             args+=(--skip-runner-tests)
           fi
           scripts/test.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Record file times
+        # The times this output was built from, kept inside it for the pull requests that restore it.
+        id: record-build
+        if: matrix.group == 'unit' && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.tests.outcome == 'success'
+        shell: bash
+        run: |
+          if python3 -I - <<'PY'
+          import json, os, subprocess
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+          files = {}
+          for item in filter(None, git("ls-files", "-s", "-z").split(b"\0")):
+              meta, name = item.split(b"\t", 1)
+              mode, blob = meta.split()[:2]
+              path = os.fsdecode(name)
+              if mode in (b"100644", b"100755") and os.path.isfile(path) and not os.path.islink(path):
+                  files[path] = [blob.decode(), os.stat(path).st_mtime_ns]
+          commit = git("rev-parse", "HEAD").decode().strip()
+          with open(".build/bellhop-mtimes.json", "w", encoding="utf-8") as manifest:
+              json.dump({"commit": commit, "files": files}, manifest)
+          print(f"build reuse: recorded the times of {len(files)} files at {commit[:12]}")
+          PY
+          then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::the file times were not recorded, so no compiled output is saved"
+          fi
+      - name: Save compiled output
+        # Only with its times recorded: without them a pull request would restore it just to remove it.
+        if: steps.record-build.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: swift-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ github.sha }}
       - name: Failure summary
         if: failure()
         shell: bash
